@@ -1336,6 +1336,9 @@ main()
 
         def finish(body):
             messages = json.dumps(body["messages"])
+            if case == "stale-edit":
+                with (tmp_path / "edit-request-messages.jsonl").open("a", encoding="utf-8") as wire:
+                    print(messages, file=wire)
             assert "strategic planning agent" not in messages
             if "You are a reflective AI agent" in messages:
                 return "STEP_COMPLETED: no\nPROGRESS: 0.5"
@@ -1349,11 +1352,16 @@ main()
                     return "stale-edit", "patch_file", {"path": source.name, "old_string": changed, "new_string": "REPAIRED",
                                                         "expected_revision": original_revision}
                 if decisions == ["stale"]:
-                    assert "Stale file revision" in messages and source.read_text() == changed + "\n"
+                    assert source.read_text() == changed + "\n"
+                    assert "Stale file revision" in messages
                     decisions.append("fresh-read")
                     return "fresh-read", tool, read
                 if decisions == ["stale", "fresh-read"]:
                     assert changed in messages and changed_revision in messages
+                    decisions.append("duplicate-read")
+                    return "duplicate-read", tool, read
+                if decisions == ["stale", "fresh-read", "duplicate-read"]:
+                    assert "REPEATED ACTION" in messages
                     decisions.append("current-edit")
                     return "current-edit", "patch_file", {"path": source.name, "old_string": changed, "new_string": "REPAIRED",
                                                           "expected_revision": changed_revision}
@@ -1362,7 +1370,7 @@ main()
 
         provider.answer = finish
         resumed = run(*resume)
-        assert resumed.returncode == 0 and not provider.failures, resumed.stdout + resumed.stderr
+        assert resumed.returncode == 0 and not provider.failures, (resumed.stdout, resumed.stderr, provider.failures)
         result = json.loads(resumed.stdout)
         assert result["response"] == "The original source observation was recovered."
         recovered = [item for item in result["tool_calls"] if item.get("recovered")]
@@ -1370,7 +1378,7 @@ main()
         closed = json.loads(run("turn", "show", turn).stdout)
         assert closed["state"] == "completed" and "pending_read_observation" not in closed
         if case == "stale-edit":
-            assert decisions == ["stale", "fresh-read", "current-edit", "answer"]
+            assert decisions == ["stale", "fresh-read", "duplicate-read", "current-edit", "answer"]
             assert source.read_text() == "REPAIRED\n" and ledger.read_text().splitlines() == [tool, tool, "patch_file"]
         else:
             assert len(provider.requests) == 3 and source.read_text() == changed + "\n"

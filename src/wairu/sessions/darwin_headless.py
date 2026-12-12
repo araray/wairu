@@ -294,6 +294,7 @@ async def run_headless_darwin_turn(
     correct_edit_prefixes = False
     policy_shell_review = False
     policy_file_review = False
+    recovered_read_iteration = None
     native_decision_stream_bytes = None
     earlier = recording.extra if recording is not None else {}
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
@@ -488,6 +489,7 @@ async def run_headless_darwin_turn(
                 and (persona_tool_allow is None or tool.name in persona_tool_allow)
             }
             observe_resume = read_observation.load(saved_read, eligible_readers)
+            recovered_read_iteration = observe_resume.iteration
             if interactive is None and not any(call.get("observation") == saved_read["digest"] for call in executed):
                 executed.append({"name": observe_resume.action.name, "approved": True, "ok": True,
                                  "observation": saved_read["digest"], "recovered": True})
@@ -678,6 +680,9 @@ async def run_headless_darwin_turn(
     async def verify_before_publish(update: dict[str, Any]) -> None:
         iteration = prior_iterations + update["darwin_iteration"]
         if recording is not None:
+            if recovered_read_iteration == state.iteration_count:
+                # OBSERVE recorded a historical result in the current read cache.
+                state.invalidate_workspace_reads()
             snapshot = state.to_resume_snapshot(**checkpoint_limits)
             if state.final_answer:
                 snapshot["final_answer"] = state.final_answer
