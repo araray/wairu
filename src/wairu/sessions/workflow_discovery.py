@@ -29,7 +29,7 @@ def is_roster_path(item):
     if not isinstance(item, str) or "\x00" in item:
         return False
     path = Path(item)
-    return bool(path.parts) and not path.is_absolute() and ".." not in path.parts and path.as_posix() == item
+    return bool(path.parts) and not path.anchor and ".." not in path.parts and path.as_posix() == item
 
 
 def pattern_parts(pattern: str) -> tuple[str, ...]:

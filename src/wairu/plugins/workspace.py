@@ -75,10 +75,19 @@ def missing_workspace_read_path(
     return {"error": error}
 
 
+def _supports_directory_descriptors() -> bool:
+    return os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+
+
+def supports_nofollow_reads() -> bool:
+    """Whether the canonical file reader can reject links throughout the path."""
+    return os.name == "nt" or _supports_directory_descriptors()
+
+
 @contextmanager
 def open_canonical_directory(path: Path, *, create: bool = False):
     """Open a resolved directory without following new links in its ancestry."""
-    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+    if not _supports_directory_descriptors():
         if create and path.resolve() == path:
             path.mkdir(parents=True, exist_ok=True)
         if path.resolve(strict=True) != path:

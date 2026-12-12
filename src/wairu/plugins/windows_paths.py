@@ -79,7 +79,10 @@ def handle_stream(handle, *, writable=False):
 @contextmanager
 def open_canonical_windows_file(path):
     components = path.parts[1:]
-    if not path.is_absolute() or not components or any(part == ".." or ":" in part for part in components):
+    # Win32 can trim trailing periods and spaces when resolving a component.
+    if not path.is_absolute() or not components or any(
+        part.endswith((".", " ")) or ":" in part or "\0" in part for part in components
+    ):
         raise OSError("Expected a canonical local file path")
     kernel = kernel_file_api()
     with ExitStack() as pinned:

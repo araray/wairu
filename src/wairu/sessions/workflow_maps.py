@@ -2,12 +2,12 @@
 
 import asyncio
 import json
-import os
 import re
 from pathlib import Path
 from uuid import UUID, uuid5
 
 from wairu.plugins.text_edits import byte_revision
+from wairu.plugins.workspace import supports_nofollow_reads
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.workflow_artifacts import read_workflow_source
@@ -52,7 +52,7 @@ def _roster(step, outcomes):
 def freeze_items(host, step, outcomes):
     source, roster, pins = _roster(step, outcomes)
     drift = _INDEX_DRIFT if "index" in source else _GIT_DRIFT
-    if roster and (os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW")):
+    if roster and not supports_nofollow_reads():
         raise ValueError("Mapped workflow files require filesystem support for no-follow opens")
     items = []
     for item in roster:

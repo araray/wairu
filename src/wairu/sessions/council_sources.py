@@ -16,7 +16,7 @@ from threading import Event
 
 from wairu.git_environment import git_blob_blocks, repository_environment
 from wairu.plugins.text_edits import byte_revision
-from wairu.plugins.workspace import open_canonical_file
+from wairu.plugins.workspace import open_canonical_file, supports_nofollow_reads
 from wairu.sessions.council_findings import CheckedFindingGrant, inspect_checked_fragment
 from wairu.sessions.council_json import JsonPointer, JsonSelectionError, locate_json_values
 from wairu.sessions.council_research import (
@@ -289,8 +289,10 @@ def _scan_workspace(source, windows, comparisons=(), *, max_mib, stop=None, expe
         )
     except ImportError as exc:
         raise ValueError("Workspace citations require Semantiscan with streaming passage support") from exc
-    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+    if not supports_nofollow_reads():
         raise ValueError("Workspace citations require filesystem support for no-follow opens")
+    if os.name == "nt" and ("\\" in source or ":" in source):
+        raise ValueError("Cited paths must use workspace-relative paths with forward slashes")
     path = Path.cwd().resolve().joinpath(*_relative_source(source).parts)
     try:
         with open_canonical_file(path) as stream:

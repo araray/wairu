@@ -9,7 +9,7 @@ import stat
 from pathlib import Path
 
 from wairu.plugins.text_edits import byte_revision
-from wairu.plugins.workspace import open_canonical_file
+from wairu.plugins.workspace import open_canonical_file, supports_nofollow_reads
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
 from wairu.sessions.tool_artifacts import (
     ArtifactExpired,
@@ -27,7 +27,7 @@ SOURCE_LIMIT = 16 * 1024 * 1024
 
 def read_workflow_source(path: Path, *, limit: int = SOURCE_LIMIT) -> bytes:
     """Open a canonical workspace path without following replacements in its ancestry."""
-    if os.name != "nt" and (os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW")):
+    if not supports_nofollow_reads():
         raise ValueError("Workflow snapshots require filesystem support for no-follow opens")
     with open_canonical_file(path) as stream:
         info = os.fstat(stream.fileno())
