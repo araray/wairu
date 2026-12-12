@@ -11698,6 +11698,9 @@ the worker's settled changes automatically as well.
 batch when its prerequisites have landed. A dependent checkout starts from
 the target commit that includes those landings. Use the existing review and
 landing commands on the assignments shown by `/tower graph PLAN`.
+Tower uses `[wairu.subagents] max_parallel` for active missions in each batch.
+Queued missions start as slots free up. Any configured per-route provider
+limits still apply to the requests each mission makes.
 
 Running an opted-in plan also rebases eligible finished missions. A watcher
 picks them up as the target advances, even while siblings are still working.

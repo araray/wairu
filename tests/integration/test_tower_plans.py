@@ -307,6 +307,8 @@ def test_installed_tower_rebases_only_opted_in_missions_and_keeps_conflicts(tmp_
     with fixture.serve(model) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        with (tmp_path / "wairu.toml").open("a", encoding="utf-8") as profile:
+            profile.write(f"\n[wairu.subagents]\nmax_parallel={len(edits)}\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         tower = Tower(Worktrees(journal, origin))
         original = tower.set_mode(True)["head"]
