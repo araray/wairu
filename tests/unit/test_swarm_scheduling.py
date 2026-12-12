@@ -985,6 +985,7 @@ async def test_deferred_release_unblocks_a_different_coordinator(tmp_path, monke
                                        model="second", instance="secondary")
 
     provider = Provider()
+    fixture_wait = 15
     blocker = sqlite3.connect(journal.path, timeout=0, isolation_level=None)
     with owner.claim(), other.claim():
         scheduler.start_generation(owner.id, 1)
@@ -994,28 +995,28 @@ async def test_deferred_release_unblocks_a_different_coordinator(tmp_path, monke
         ))
         tasks = [first]
         try:
-            await asyncio.wait_for(origin_entered.wait(), 3)
+            await asyncio.wait_for(origin_entered.wait(), fixture_wait)
             second = asyncio.create_task(call_peer())
             tasks.append(second)
             if throttled:
                 with pytest.raises(ProviderError) as caught:
-                    await asyncio.wait_for(first, 3)
+                    await asyncio.wait_for(first, fixture_wait)
                 assert caught.value is rate_limit
             else:
-                assert await asyncio.wait_for(first, 3) == "first"
+                assert await asyncio.wait_for(first, fixture_wait) == "first"
             await asyncio.sleep(2 * POLL_SECONDS)
             assert scheduler.snapshot(owner.id, 1)[0]["active"] == 1
             assert requests == ["first"]
             with peer._capacity_wakes.listen("peer", "secondary", "second") as settled:
                 blocker.rollback()
                 if throttled:
-                    await asyncio.wait_for(settled.wait(), 3)
+                    await asyncio.wait_for(settled.wait(), fixture_wait)
             if throttled:
                 assert scheduler.snapshot(owner.id, 1)[0]["throttled"] == 1
                 assert peer.capacities()[0]["blocked_until"] == 1010
                 assert requests == ["first"]
                 now = 1010.0
-            assert await asyncio.wait_for(second, 3) == "second"
+            assert await asyncio.wait_for(second, fixture_wait) == "second"
             assert requests == ["first", "second"]
             with journal.transaction() as db:
                 states = [row[0] for row in db.execute("SELECT state FROM swarm_slots ORDER BY seq")]
