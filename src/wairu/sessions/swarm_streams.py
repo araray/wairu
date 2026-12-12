@@ -548,6 +548,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 or self.worker.engine is not None or self.worker.checkout is None or self.worker.draft_check is None
             ):
                 raise ValueError("A cutoff repair requires a checked Lite writer with another admitted iteration")
+            if "repair_timed_out_draft" in body and (
+                body["repair_timed_out_draft"] is not True
+                or self.worker.checkout is None or self.worker.draft_check is None
+            ):
+                raise ValueError("Timeout repair requires a checked worktree writer")
             if "native_argument_repair_hint" in body and (
                 body["native_argument_repair_hint"] is not True or self.worker.engine is not None
             ):
@@ -678,7 +683,8 @@ class RecordedWorkerTurn(CodingReceipts):
             # Earlier Darwin builds could append a failure pin without authorizing another turn.
             legacy_darwin_failure = (self.worker.engine is not None and self.worker.draft_check is not None
                                      and "max_draft_repair_turns" not in self.worker.engine)
-            if (not valid_draft_repair_pin(repair) or repair["edit_receipt"] not in self.result_sequences.values()
+            if (not valid_draft_repair_pin(repair, allow_timeout=self.opened.get("repair_timed_out_draft") is True)
+                    or repair["edit_receipt"] not in self.result_sequences.values()
                     or not (self.allows_draft_repair() or legacy_darwin_failure)):
                 raise ValueError("Invalid draft repair receipt in the worker turn")
             if body.get("output_truncated") and self.worker.engine is None and (
@@ -966,6 +972,7 @@ class RecordedWorkerTurn(CodingReceipts):
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,
                    reasoning_tokens=0, retry_checked_summary=True, repair_failed_draft_after_cutoff=True,
+                   repair_timed_out_draft=True,
                    native_argument_repair_hint=True,
                    native_argument_nested_repair_hint=True,
                    native_argument_repair_scope="selected", retry_buffered_once=False,
@@ -993,6 +1000,8 @@ class RecordedWorkerTurn(CodingReceipts):
             raise ValueError("wairu.protocol.checked_draft_summary_retry must be a boolean")
         if type(repair_failed_draft_after_cutoff) is not bool:
             raise ValueError("wairu.protocol.repair_failed_draft_after_cutoff must be a boolean")
+        if type(repair_timed_out_draft) is not bool:
+            raise ValueError("wairu.protocol.repair_timed_out_draft must be a boolean")
         if type(native_argument_repair_hint) is not bool:
             raise ValueError("wairu.protocol.native_argument_repair_hint must be a boolean")
         if type(native_argument_nested_repair_hint) is not bool:
@@ -1074,6 +1083,11 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"repair_failed_draft_after_cutoff": True} if (
                 repair_failed_draft_after_cutoff and can_continue and self.worker.engine is None
                 and self.worker.checkout is not None and self.worker.draft_check is not None
+            ) else {}),
+            **({"repair_timed_out_draft": True} if (
+                repair_timed_out_draft and can_continue and self.worker.checkout is not None
+                and self.worker.draft_check is not None
+                and (self.worker.engine is None or self.iteration < self.worker.engine.get("max_draft_repair_turns", 0))
             ) else {}),
             **({"native_argument_repair_hint": True} if native_argument_repair_hint and self.worker.engine is None else {}),
             **({"native_argument_nested_repair_hint": True} if (
@@ -1159,7 +1173,8 @@ class RecordedWorkerTurn(CodingReceipts):
                     raise JournalConflict("The passing draft check changed before the summary retry")
             if kind == "turn.closed" and (
                 body.get("darwin_host_handoff") or (
-                    "draft_repair" in body and (self.opened.get("focus_failed_draft") or body.get("output_truncated"))
+                    "draft_repair" in body and (self.opened.get("focus_failed_draft") or body.get("output_truncated")
+                                                or body["draft_repair"].get("state") == "timed_out")
                 )
             ):
                 from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin

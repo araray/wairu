@@ -1205,9 +1205,11 @@ main()
 
 @pytest.mark.parametrize("boundary", ["check", "transcript", "tool-limit", "tool-limit-failed-check",
                                      "recover-failed", "recover-passed", "tool-limit-auto-repair", "tool-limit-host-handoff",
+                                     "tool-limit-timeout-handoff",
                                      "context-failed", "context-passed"])
 def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_delivery(tmp_path, boundary):
-    host_handoff = boundary == "tool-limit-host-handoff"
+    timed_out = boundary == "tool-limit-timeout-handoff"
+    host_handoff = boundary == "tool-limit-host-handoff" or timed_out
     if host_handoff:
         import inspect
 
@@ -1223,14 +1225,17 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
     counter = tmp_path / "verifier-calls"
     verifier = (
-        "from pathlib import Path\n"
+        "import time\nfrom pathlib import Path\n"
         "text = Path('source.txt').read_text().strip()\n"
         f"with Path({str(counter)!r}).open('a') as output:\n    output.write(text + '\\n')\n"
-        "if text != 'verified':\n    print('Expected the text verified.')\n    raise SystemExit(9)\n"
+        + ("if text == 'incomplete':\n    print('source.txt:1: expected verified', flush=True)\n    time.sleep(30)\n"
+           if timed_out else "")
+        + "if text != 'verified':\n    print('Expected the text verified.')\n    raise SystemExit(9)\n"
     )
     argv = json.dumps([sys.executable, "-B", "-c", verifier])
     profile = tmp_path / "verifier.toml"
-    profile.write_text(f'version=1\n[[checks]]\nname="candidate"\ntimeout_seconds=10\nargv={argv}\n')
+    timeout = 3 if timed_out else 10
+    profile.write_text(f'version=1\n[[checks]]\nname="candidate"\ntimeout_seconds={timeout}\nargv={argv}\n')
     entry = Path(sys.executable).with_name("wairu")
     wrapper = tmp_path / "cut-draft-writer"
     wrapper.write_text(f"#!{sys.executable}\n" + _CUT_DRAFT_WRITER)
@@ -1258,7 +1263,11 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
                 phase += 1  # The host used the failed check instead of requesting phase five's synthesis.
             if auto_repair and phase >= 6:
                 assert "Deliver the verified source" in text
-                assert "The selected verifier still fails" in text and "Expected the text verified." in text
+                if timed_out:
+                    assert "The selected verifier timed out" in text and '"timeout_seconds": 3' in text
+                    assert '"lines": ["1|incomplete"]' in text
+                else:
+                    assert "The selected verifier still fails" in text and "Expected the text verified." in text
                 if phase == 6:
                     assert not wire.get("tools")
                     return "Plan:\n1. Read and repair the source.\nReasoning:\nThe saved draft failed its verifier."
@@ -1349,7 +1358,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         if "PYTHONPATH" in os.environ:
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
-        env.update(DARWIN_DRAFT_CUT="transcript" if limited and not auto_repair else boundary,
+        cut_point = "tool-limit-host-handoff" if timed_out else "transcript" if limited and not auto_repair else boundary
+        env.update(DARWIN_DRAFT_CUT=cut_point,
                    DARWIN_DRAFT_COUNT=str(counter))
         env.update(GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@invalid",
                    GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@invalid")
@@ -1547,7 +1557,7 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             [handoff] = [event for event in timeline["worker_events"] if "draft_repair" in event]
             repair = handoff["draft_repair"]
             [failed, passed] = [event["draft_check"] for event in timeline["worker_events"] if "draft_check" in event]
-            assert repair["run"] == failed["run"] and repair["state"] == "failed"
+            assert repair["run"] == failed["run"] and repair["state"] == ("timed_out" if timed_out else "failed")
             assert handoff.get("darwin_host_handoff", False) is host_handoff
             assert any(event.get("darwin_tool_limit") for event in timeline["worker_events"]) is not host_handoff
             assert passed == result["verified_draft"]

@@ -10907,6 +10907,14 @@ turn and edit receipts.
 check, verified draft, and any measured counts above the worker's summary.
 `wairu swarm status` includes this evidence as `result.verified_draft`.
 
+When a settled check times out, Wairu can use a remaining worker iteration
+if the checker identified a source line in the edited revision. The worker
+receives the original task, the verified excerpt and the pinned timeout.
+The host checks the repaired draft with the same command and timeout. Set
+`repair_timed_out_draft = false` under `[wairu.protocol]` to turn off this
+handoff for new turns. Use `wairu swarm recover-draft BATCH MEMBER --output`
+to inspect a retained timeout and choose how to continue.
+
 #### Send a failed check back to its writer
 
 After committing a swarm writer's candidate and running its pinned verifier,

@@ -30,6 +30,7 @@ DEFAULT_DIAGNOSTIC_CONTEXT_LINES = 2
 DEFAULT_DIAGNOSTIC_BYTES = 2048
 MIN_DIAGNOSTIC_BYTES = 128
 MAX_DIAGNOSTIC_BYTES = 8192
+MAX_VERIFIER_TIMEOUT_SECONDS = 3600
 _DIAGNOSTIC_STREAMS = ("stdout", "stderr")
 DIAGNOSTIC_STREAM_FIELDS = {*_DIAGNOSTIC_STREAMS, *(f"{name}_truncated" for name in _DIAGNOSTIC_STREAMS)}
 _DIAGNOSTIC_OMISSION = b"\n... (middle omitted) ...\n"
@@ -153,9 +154,9 @@ def _profile_payload(document):
             or not all(isinstance(arg, str) and "\x00" not in arg and len(arg.encode()) <= 4096 for arg in argv)
             or not Path(argv[0]).is_absolute()):
             raise ValueError("Verifier checks require literal argv and an absolute executable path")
-        if type(timeout) is not int or not 1 <= timeout <= 3600:
+        if type(timeout) is not int or not 1 <= timeout <= MAX_VERIFIER_TIMEOUT_SECONDS:
             raise ValueError("Verifier check timeout must be 1 to 3600 seconds")
-    if sum(check["timeout_seconds"] for check in checks) > 3600:
+    if sum(check["timeout_seconds"] for check in checks) > MAX_VERIFIER_TIMEOUT_SECONDS:
         raise ValueError("The total verifier profile timeout cannot exceed 3600 seconds")
     if "writer_check" in document:
         selection = document["writer_check"]
@@ -270,9 +271,10 @@ def verifier_output(run, *, head_bytes=0, diagnostic_bytes=None):
     return {"state": run["state"], "exit_code": run.get("returncode"), **counter_evidence(run), **preview}
 
 
-def failed_diagnostic_locations(diagnostics):
+def failed_diagnostic_locations(diagnostics, *, include_timeout=False):
     """Read source coordinates from the bounded diagnostic text."""
-    if not isinstance(diagnostics, dict) or diagnostics.get("state") != "failed":
+    states = ("failed", "timed_out") if include_timeout else ("failed",)
+    if not isinstance(diagnostics, dict) or diagnostics.get("state") not in states:
         return []
     text = "\n".join(str(diagnostics.get(key, "")) for key in ("stderr", "stdout"))
     return [(path.strip(), int(line))

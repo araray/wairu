@@ -970,7 +970,7 @@ class SubagentRunner:
                 message = draft_repair_prompt(
                     repair_input, guidance=_focused_edit_guidance(focus_reads) if repair_focus else "",
                 )
-                if self._recorded_worker.engine is not None:
+                if self._recorded_worker.engine is not None or repair_input["evidence"]["state"] == "timed_out":
                     message = f"{self._initial_message(description)}\n\n{message}"
                 continue
             missing_paths = []
@@ -1267,6 +1267,7 @@ class SubagentRunner:
                     **guarded_context,
                     retry_checked_summary=(protocol or {}).get("checked_draft_summary_retry", True),
                     repair_failed_draft_after_cutoff=(protocol or {}).get("repair_failed_draft_after_cutoff", True),
+                    repair_timed_out_draft=(protocol or {}).get("repair_timed_out_draft", True),
                     native_argument_repair_hint=(protocol or {}).get("native_argument_repair_hint", True),
                     native_argument_nested_repair_hint=(protocol or {}).get("native_argument_nested_repair_hint", True),
                     native_argument_repair_scope=(protocol or {}).get("native_argument_repair_scope", "selected"),

@@ -479,7 +479,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                                            timing=True):
                     draft_checks[row["seq"]] = check
             if draft_source and row["kind"] == "turn.closed" and (repair := row["body"].get("draft_repair")):
-                if not valid_draft_repair_pin(repair) or (check := draft_checks.get(repair["edit_receipt"])) is None:
+                if not valid_draft_repair_pin(repair, allow_timeout=True) or (check := draft_checks.get(repair["edit_receipt"])) is None:
                     raise ValueError("Draft repair has no matching edit in the worker timeline")
                 if any(repair[key] != value for key, value in check.items() if key not in {"timing", "source_excerpt_count"}):
                     raise ValueError("Draft repair differs from the worker timeline's selected check")
@@ -1191,7 +1191,8 @@ def format_swarm_worker_entry(entry):
         action = "Repair handoff" if entry.get("darwin_host_handoff") else "Repair planned"
         if entry.get("output_truncated"):
             action = "Output cutoff · " + action
-        details += ("\n" if details else "") + f"  {action} · failed {repair['check']} · edit #{repair['edit_receipt']}"
+        state = repair["state"].replace("_", " ")
+        details += ("\n" if details else "") + f"  {action} · {state} {repair['check']} · edit #{repair['edit_receipt']}"
     if entry.get("required_edit_reverted"):
         details += ("\n" if details else "") + "  Required edit missing · worktree matches its admitted checkout"
     if report := entry.get("required_findings"):

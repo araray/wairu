@@ -1194,7 +1194,7 @@ class Worktrees:
             )
             if preserved:
                 collect_verifier_counters(result, report_path)
-                if state == "failed" and failure_source is not None:
+                if state in {"failed", "timed_out"} and failure_source is not None:
                     result["source_excerpts"] = failure_source(checkout, result)
             return result
 

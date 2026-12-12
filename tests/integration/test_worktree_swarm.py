@@ -2467,6 +2467,7 @@ main()
     "partial-repair", "partial-exclusive", "partial-restart", "partial-no-edit", "partial-blocker",
     "partial-cutoff", "partial-cutoff-restart", "partial-cutoff-disabled", "partial-cutoff-last-round",
     "partial-cutoff-stream", "partial-cutoff-stream-restart",
+    "timeout-repair-restart", "timeout-repair-disabled", "timeout-no-location",
 ])
 def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch, case):
     from benchmarks import replacement as fixture
@@ -2491,6 +2492,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
     gates = [tmp_path / f"allow-check-{i}" for i in range(1, 3)]
     follow_failure = case in {"follow", "follow-required"}
     focused_failure = case.startswith("partial-")
+    draft_timeout = case.startswith("timeout-")
     cutoff = case.startswith("partial-cutoff")
     guarded_cutoff = case.startswith("partial-cutoff-stream")
     limit = 1 if follow_failure or case == "partial-cutoff-last-round" else 3 if focused_failure else 2
@@ -2507,7 +2509,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
             return mime, content
 
         monkeypatch.setattr(fixture, "completion", clipped_reply)
-    diagnostic_source = follow_failure or case == "resume"
+    diagnostic_source = follow_failure or case in {"resume", "timeout-repair-restart", "timeout-repair-disabled"}
     verbose_failure = case == "resume"
     location = "source.txt:1: expected verified"
     count = tmp_path / "check-count.txt"
@@ -2529,14 +2531,15 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
         "if report := os.environ.get('WAIRU_VERIFIER_REPORT'):\n"
         "    Path(report).write_text(json.dumps({'version': 1, 'counters': {'faults_rejected': 9 if passing else 0}}))\n"
         "if not passing:\n"
-        "    print('Expected the text verified.')\n"
-        + (f"    print({location!r})\n" if diagnostic_source else "")
+        "    print('Expected the text verified.', flush=True)\n"
+        + (f"    print({location!r}, flush=True)\n" if diagnostic_source else "")
         + ("    print('é' * 20_000)\n    print('1 failed, 4 passed')\n" if verbose_failure else "")
-        + f"    print('authorization: Bearer {secret}', file=sys.stderr)\n"
-        "    raise SystemExit(9)\n"
+        + f"    print('authorization: Bearer {secret}', file=sys.stderr, flush=True)\n"
+        + ("    time.sleep(30)\n" if draft_timeout else "")
+        + "    raise SystemExit(9)\n"
     )
     profile = tmp_path / "checks.toml"
-    timeout = 30 if case == "watch" else 10
+    timeout = 30 if case == "watch" else 3 if draft_timeout else 10
     profile.write_text(f'version=1\n[[checks]]\nname="candidate"\ntimeout_seconds={timeout}\n'
                        f'argv={json.dumps([sys.executable, "-B", "-c", checker])}\n'
                        + ("diagnostic_source_bytes=512\n" if case == "resume" else "")
@@ -2608,7 +2611,11 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
                         return "The first edit passed.\n\nNEEDS_ESCALATION: There is still a second requested edit."
                     return "Ten faults rejected. GOAL_COMPLETE"
                 self.failed = edit["draft_check"]
-                assert self.failed["state"] == "failed" and self.failed["exit_code"] == 9
+                if draft_timeout:
+                    assert self.failed["state"] == "timed_out"
+                    assert "[REDACTED]" in self.failed["stderr"] and secret not in self.failed["stderr"]
+                else:
+                    assert self.failed["state"] == "failed" and self.failed["exit_code"] == 9
                 opening = "Expected the text verified.\n" + (f"{location}\n" if diagnostic_source else "")
                 if verbose_failure:
                     assert self.failed["stdout"].startswith(opening)
@@ -2620,7 +2627,7 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
                     assert "[REDACTED]" in self.failed["stderr"] and secret not in self.failed["stderr"]
                 else:
                     assert self.failed["stdout"] == opening
-                if diagnostic_source:
+                if diagnostic_source and not draft_timeout:
                     assert self.failed["source_excerpts"] == [{
                         "path": "source.txt", "revision": edit["revision"], "line": 1, "offset": 1, "lines": ["1|incomplete"],
                     }]
@@ -2691,10 +2698,23 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
                 return "Verified candidate. GOAL_COMPLETE"
             if step == 3 or (follow_failure and step == 4):
                 prompt = messages[-1]["content"]
-                assert ("Recorded failed draft check" if limit == 1 else "still fails on the latest edited draft") in prompt
+                expected = ("Recorded failed draft check" if limit == 1 else
+                            "timed out on the latest edited draft" if draft_timeout else "still fails on the latest edited draft")
+                assert expected in prompt
                 evidence = json.loads(prompt.splitlines()[-1])
-                assert evidence["run"] == self.failed["run"] and evidence["diagnostics"]["exit_code"] == 9
-                if diagnostic_source:
+                assert evidence["run"] == self.failed["run"]
+                if draft_timeout:
+                    assert "Draft the candidate" in prompt
+                    assert evidence["diagnostics"]["timeout_seconds"] == timeout
+                else:
+                    assert evidence["diagnostics"]["exit_code"] == 9
+                if diagnostic_source and draft_timeout:
+                    revision = json.loads(fixture.native_feedback(messages, "edit")[-1][1])["revision"]
+                    assert evidence["diagnostics"]["source_excerpts"] == [{
+                        "path": "source.txt", "revision": revision, "line": 1, "offset": 1, "lines": ["1|incomplete"],
+                    }]
+                    assert evidence["diagnostics"]["source_excerpts"] == self.failed["source_excerpts"]
+                elif diagnostic_source:
                     assert evidence["diagnostics"]["source_excerpts"] == self.failed["source_excerpts"]
                 if verbose_failure:
                     assert evidence["diagnostics"]["stdout"] == self.failed["stdout"]
@@ -2723,6 +2743,8 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
     script = Writer()
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if draft_timeout:
+            env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = Path(flags[1])
         if case == "resume":
             config.write_text(config.read_text().replace(
@@ -2735,6 +2757,10 @@ def test_fresh_writer_repairs_against_a_named_draft_check(tmp_path, monkeypatch,
         if case == "partial-cutoff-disabled":
             config.write_text(config.read_text().replace(
                 '[wairu.protocol]\n', '[wairu.protocol]\nrepair_failed_draft_after_cutoff=false\n',
+            ))
+        if case == "timeout-repair-disabled":
+            config.write_text(config.read_text().replace(
+                '[wairu.protocol]\n', '[wairu.protocol]\nrepair_timed_out_draft=false\n',
             ))
         cli = Path(sys.executable).with_name("wairu")
 
@@ -2884,7 +2910,7 @@ main()
             assert len(script.requests) == 4
             started = run("swarm", "resume", interrupted["batch_id"], "--generation", "1", "--member", "1",
                           "--retry-unknown")
-        elif focused_failure and case.endswith("-restart"):
+        elif (focused_failure or draft_timeout) and case.endswith("-restart"):
             cut = """
 import os
 import signal
@@ -2900,7 +2926,9 @@ async def stop_after_open(self, kind, key, **body):
 RecordedWorkerTurn.add = stop_after_open
 main()
 """
-            if cutoff:
+            if draft_timeout:
+                cut = cut.replace('"still fails on the latest edited draft"', '"timed out on the latest edited draft"')
+            elif cutoff:
                 cut = cut.replace(
                     'kind == "turn.opened" and "still fails on the latest edited draft" in body["prompt"]',
                     'kind == "turn.closed" and body.get("output_truncated") and body.get("draft_repair")',
@@ -2910,7 +2938,11 @@ main()
             )
             assert code == -signal.SIGKILL and not expired and len(script.requests) == 3, (output, error, script.failures)
             assert count.read_text().splitlines() == ["checked"]
-            if cutoff:
+            if draft_timeout:
+                config.write_text(config.read_text().replace(
+                    '[wairu.protocol]\n', '[wairu.protocol]\nrepair_timed_out_draft=false\n',
+                ))
+            elif cutoff:
                 config.write_text(config.read_text().replace(
                     '[wairu.protocol]\n', '[wairu.protocol]\nrepair_failed_draft_after_cutoff=false\n',
                 ))
@@ -2934,6 +2966,22 @@ main()
         [member] = started["members"]
         assert member["draft_check"]["check"] == "candidate"
         assert member["draft_check"]["base"] == base
+        if draft_timeout:
+            timeline = run("swarm", "timeline", started["batch_id"])
+            repairs = [row["draft_repair"] for row in timeline["worker_events"] if "draft_repair" in row]
+            assert script.failed["timeout_seconds"] == timeout
+            if case == "timeout-repair-restart":
+                [repair] = repairs
+                assert repair["state"] == "timed_out" and repair["run"] == script.failed["run"]
+                assert member["state"] == "completed" and member["result"]["worktree_writes"] == 2
+                assert member["result"]["verified_draft"]["state"] == "passed"
+                assert member["result"]["verified_draft"]["run"] != repair["run"]
+                assert len(script.requests) == 5 and count.read_text().splitlines() == ["checked", "checked"]
+            else:
+                assert member["state"] == "failed" and member["result"]["worktree_writes"] == 1 and not repairs
+                assert len(script.requests) == 3 and count.read_text().splitlines() == ["checked"]
+            assert (origin / "source.txt").read_text() == "original\n"
+            return
         if focused_failure:
             timeline = run("swarm", "timeline", started["batch_id"])
             plans = [row["draft_repair"] for row in timeline["worker_events"] if "draft_repair" in row]

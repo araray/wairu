@@ -86,7 +86,7 @@ def collect_diagnostic_source(checkout, checked_root, diagnostics, profile, edit
     radius = profile.get("diagnostic_context_lines", DEFAULT_DIAGNOSTIC_CONTEXT_LINES)
     revisions = _edited_revisions(checkout, edits)
     excerpts, sampled = [], set()
-    for name, line in failed_diagnostic_locations(diagnostics):
+    for name, line in failed_diagnostic_locations(diagnostics, include_timeout=True):
         path = Path(name)
         if path.is_absolute():
             if not path.is_relative_to(checked_root):
