@@ -30,7 +30,9 @@ def test_windows_cli_redirected_output(override):
 
     child = """
 import sys
-from wairu.cli import main as cli
+from importlib import import_module
+
+cli = import_module("wairu.cli.main")
 cli.app = lambda **kwargs: (sys.stdout.write("Caf\u00e9 \U0001f680"), sys.stderr.write("Caf\u00e9 \U0001f680"))
 cli.main()
 """
