@@ -982,8 +982,9 @@ class RouteScheduler:
         ).fetchone()
         if not ticket:
             return False
-        if ticket["state"] == state == "cancelled":
-            return ticket["started_at"] is None
+        if state == "cancelled" and ticket["state"] in {"cancelled", "expired", "expired_before_dispatch"}:
+            # Cancellation can race delivery of a committed admission expiry.
+            return ticket["started_at"] is None or ticket["state"] == "expired_before_dispatch"
         if ticket["state"] not in {"active", "queued", "held"}:
             return False
         if ticket["state"] != "held":

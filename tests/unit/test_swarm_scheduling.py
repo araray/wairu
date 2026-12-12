@@ -1955,6 +1955,31 @@ async def test_cancellation_and_deadline_retire_waiters(tmp_path, monkeypatch):
         ]
 
 
+async def test_cancellation_at_expiry_delivery_keeps_the_exact_unsent_proof(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    batch, turn = uuid.uuid4().hex, uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    assert scheduler.poll("throttled", scheduler.bind(batch, 1, 1, 2000), "p", "m") == 0
+    scheduler.finish("throttled", "throttled", 50)
+    owner = scheduler.bind(batch, 1, 2, 1005).for_request(turn, 5)
+    admit = scheduler.admit
+
+    async def cancel_after_expiry(*args):
+        assert await admit(*args) is None
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(scheduler, "admit", cancel_after_expiry)
+    with pytest.raises(asyncio.CancelledError):
+        async with owner.slot("p", "m"):
+            pytest.fail("An expired request entered the provider")
+    assert owner.ended_before_admission
+    with journal.transaction() as db:
+        assert worker_request_waited_without_dispatch(db, "repo", batch, 1, 2, turn, 5)
+        ticket = db.execute("SELECT state,started_at FROM swarm_slots WHERE member=2").fetchone()
+        assert tuple(ticket) == ("expired", None)
+
+
 @pytest.mark.parametrize("batch_size", [1, 4])
 @pytest.mark.parametrize("already_dispatched", [False, True])
 async def test_deadline_after_route_grant_proves_only_the_expired_dispatch_is_unsent(
