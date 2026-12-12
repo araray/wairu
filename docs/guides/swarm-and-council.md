@@ -1,9 +1,8 @@
 # Review with a Swarm, decide with a Council
 
-> **Status: experimental.** Swarm and Council are large, fast-moving
-> surfaces on the NEXT branch. Command names below are checked against the
-> current `--help`; option sets change. Run `wairu-next swarm run --help` and
-> `wairu-next council run --help` before scripting them.
+> Swarm and Council are available in preview on `main`. Run
+> `wairu-next swarm run --help` and `wairu-next council run --help` to check
+> the options in your installed build before scripting them.
 
 - A **swarm** runs independent reviewer workers in parallel. Each worker
   gets one assignment, reads the workspace with built-in readers (read-only

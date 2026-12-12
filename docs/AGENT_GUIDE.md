@@ -1,9 +1,8 @@
 # Operating Wairu as an AI agent
 
-For an automated agent (or its author) that drives Wairu through the CLI,
-parses its output, and recovers from failures. Written for the
-`feature/wairu-next` branch. Humans should start at the
-[README](../README.md) instead.
+This guide covers driving Wairu through the CLI, parsing its output, and
+recovering from failures. For installation and a first interactive turn,
+start with the [README](../README.md).
 
 ## Rules of engagement
 

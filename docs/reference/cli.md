@@ -1,9 +1,7 @@
 # CLI reference
 
-Command map for the `feature/wairu-next` branch. Each entry is checked
-against `src/wairu/cli/main.py` and the installed `--help` output. For the
-exact options of any command, run `wairu-next COMMAND [SUBCOMMAND] --help`.
-That output is authoritative if it differs from this page.
+Run `wairu-next COMMAND [SUBCOMMAND] --help` to see the exact options for
+your installed build.
 
 ## Entry points
 

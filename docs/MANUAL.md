@@ -1,7 +1,6 @@
 # Wairu manual
 
-A short, structured tour of how Wairu works on the `feature/wairu-next`
-branch. Each section links to the task guide or reference that goes deeper.
+Each section links to the guide or reference for that part of Wairu.
 
 1. [What Wairu is](#1-what-wairu-is)
 2. [Surfaces: pick how you drive it](#2-surfaces-pick-how-you-drive-it)

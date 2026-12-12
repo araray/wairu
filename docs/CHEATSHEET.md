@@ -1,8 +1,8 @@
 # Wairu reference card
 
-One page for `feature/wairu-next`. `wairu` and `wairu-next` accept the same
-commands; `wairu-next` records Lite turns and opens AVUI by default.
-Exact flags: `wairu-next COMMAND --help`. Placeholders are in CAPS.
+`wairu` and `wairu-next` accept the same commands. `wairu-next` records Lite
+turns and opens AVUI by default. Run `wairu-next COMMAND --help` for the
+exact flags. Placeholders are in capitals.
 
 ## Launch
 
