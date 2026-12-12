@@ -313,17 +313,21 @@ def test_new_generation_options_are_canonical_only_when_admitted():
         "strict_numbered_ballots": False, "tokenizer_seat_time_fraction": 0.0,
         "include_prior_citation_feedback": False, "deduplicate_citations": False, "verified_reply_max_bytes": 0,
         "include_prior_output_feedback": False, "stop_on_transport_failure": False, "enforce_output_budget": False,
+        "peer_ballot_field_bytes": 0, "facilitator_ballot_field_bytes": 0,
     }, fit_model_output=False)
     assert new == {**legacy, "constrain_line_citations": True, "reserve_output_context": True,
                    "refit_output_on_context_refusal": True,
                    "tokenizer_seat_time_fraction": defaults["tokenizer_seat_time_fraction"],
                    "strict_numbered_ballots": True,
+                   "peer_ballot_field_bytes": defaults["peer_ballot_field_bytes"],
+                   "facilitator_ballot_field_bytes": defaults["facilitator_ballot_field_bytes"],
                    "include_prior_ballot_tally": True, "include_prior_citation_feedback": True, "citation_feedback_version": 2,
                    "deduplicate_citations": True, "fit_model_output": True, "verified_reply_max_bytes": reply_limit,
                    "include_prior_output_feedback": True, "stop_on_transport_failure": True,
                    "enforce_output_budget": True, "output_budget_fit": "answer_first"}
     assert disabled == {**legacy, "enforce_output_budget": False, "output_budget_fit": "answer_first",
-                        "tokenizer_seat_time_fraction": 0.0}
+                        "tokenizer_seat_time_fraction": 0.0,
+                        "peer_ballot_field_bytes": 0, "facilitator_ballot_field_bytes": 0}
     without_preflight = council_generation_policy(context_preflight=False, settings={})
     assert "reserve_output_context" not in without_preflight
     assert "tokenizer_seat_time_fraction" not in without_preflight
