@@ -363,27 +363,43 @@ class _MeteredDarwinProvider:
                 logger.debug("Darwin attempt accounting failed (%s)", type(exc).__name__)
 
     async def _guarded_chat(self, model, kwargs, wire, native_budget):
+        while True:
+            try:
+                return await self._guarded_phase(model, kwargs, wire, native_budget)
+            except DarwinStop as exc:
+                if exc.reason != "steering_advanced_before_dispatch":
+                    raise
+
+    async def _guarded_phase(self, model, kwargs, wire, native_budget):
         from llmcore.providers.base import adapter_name
 
         spend, checkpoint = self._usage.parent_spend, self._usage.fly_attempts
         if wire.get("stream") and native_budget is None:
             raise DarwinStop("guarded_parent_changed", "The native phase has no verified stream consumer.")
+        steering = self._usage.steering
+        prepared = None
+        if steering is not None:
+            wire, prepared = await steering.prepare_guarded(self._phase, wire, spend.next_steering)
         state = _workspace_state.get()
         current = state.current_iteration if state is not None else None
         iteration = current.iteration_number if current is not None else 0
         coordinate = (adapter_name(self._provider), self._instance, model, self._phase, wire, iteration)
-        binding, response, rejected = await spend.recover(*coordinate)
+        binding, response, rejected = await spend.recover(*coordinate, steering=prepared)
         if binding is not None and not spend.already_completed(binding):
             await self._finish_guarded(checkpoint, binding, response, kwargs, recovering=True)
         if response is not None:
             self._guarded_finish_reason(response, native_budget)
             return response
 
+        started = checkpoint.started
+
         async def dispatch(offer=None, options=None):
-            self._usage.admit_model_attempt()
             member = spend.binding(checkpoint.started + 1, *coordinate, offer=offer, options=options)
             selected_wire = spend.offer_wire(offer, wire, options) if offer is not None else wire
-            return await self._dispatch_guarded(member, checkpoint, kwargs, selected_wire, native_budget)
+            return await self._dispatch_guarded(
+                member, checkpoint, kwargs, selected_wire, native_budget, steering=prepared,
+                bind_queued=checkpoint.started == started,
+            )
 
         if spend.pool is None:
             response = await dispatch()
@@ -395,19 +411,35 @@ class _MeteredDarwinProvider:
         self._guarded_finish_reason(response, native_budget)
         return response
 
-    async def _dispatch_guarded(self, binding, checkpoint, kwargs, wire, native_budget):
+    async def _dispatch_guarded(self, binding, checkpoint, kwargs, wire, native_budget, *, steering, bind_queued):
         from llmcore.routing.reservations import pooled_fallback_error
         from llmcore.routing.scheduling import call_provider
 
         from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT
+        from wairu.sessions.darwin_steering import STEERING_BINDING
+        from wairu.sessions.turn_steering import SteeringAdvanced, bind_steering
 
         spend = self._usage.parent_spend
         provider, instance, model = spend.route(binding)
         adapter = spend.provider(instance)
         trace = self._usage.trace
         link = trace.darwin_request_link(self._request) if trace is not None and self._request is not None else None
-        await checkpoint.begin(provider, model, instance=instance, phase=self._phase.replace(".", "_"), trace=link,
-                               extra={PARENT_ATTEMPT: binding})
+        extra = {PARENT_ATTEMPT: binding}
+        guard = None
+        if steering is not None:
+            number = binding["number"]
+            extra[STEERING_BINDING] = steering.receipt(number, self._phase)
+            if bind_queued and steering.queued is not None:
+                guard = partial(bind_steering, receipts=self._usage.steering.writer, step=number, selected=steering.queued)
+        self._usage.admit()
+        self._usage.require_model_capacity()
+        try:
+            await checkpoint.begin(provider, model, instance=instance, phase=self._phase.replace(".", "_"), trace=link,
+                                   extra=extra, before_insert=guard)
+        except SteeringAdvanced as exc:
+            # Replan without recording a provider failure or consuming an attempt.
+            raise DarwinStop("steering_advanced_before_dispatch") from exc
+        self._usage.note_model_attempt()
         started = monotonic_ns()
         failure = None
         response = None
@@ -814,6 +846,9 @@ class DarwinUsage:
     def admit_model_attempt(self) -> None:
         self.admit()
         self.require_model_capacity()
+        self.note_model_attempt()
+
+    def note_model_attempt(self) -> None:
         self._started_model_attempts += 1
 
     @contextmanager

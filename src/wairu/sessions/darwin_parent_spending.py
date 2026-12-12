@@ -253,6 +253,10 @@ class DarwinParentSpending:
     def pending_replay(self):
         return bool(self._replay)
 
+    @property
+    def next_steering(self):
+        return self._recording.parent_steering.get(self._replay[0]["number"]) if self._replay else None
+
     def route(self, binding):
         selected = _route_scope(self._scope, binding)
         return selected["adapter"], selected["quote"]["configured_instance"], selected["quote"]["model"]
@@ -423,16 +427,19 @@ class DarwinParentSpending:
         except ValueError as exc:
             raise DarwinStop("guarded_reply_unconfirmed", str(exc)) from None
 
-    async def recover(self, adapter, instance, model, phase, wire, iteration):
+    async def recover(self, adapter, instance, model, phase, wire, iteration, *, steering=None):
         from wairu.sessions.darwin_stream import DarwinStop
 
         rejected = []
         while self._replay:
             binding = self._replay[0]
-            if binding != self.binding(binding["number"], adapter, instance, model, phase, wire, iteration,
+            number = binding["number"]
+            if steering is not None and self._recording.parent_steering.get(number) != steering.receipt(number, phase):
+                raise DarwinStop("steering_changed", "The saved guarded attempts disagree on their original steering.")
+            if binding != self.binding(number, adapter, instance, model, phase, wire, iteration,
                                        offer=binding.get("offer"), options=binding.get("options")):
                 raise DarwinStop("guarded_parent_changed", "The rebuilt Darwin phase differs from its recorded input.")
-            if binding["number"] not in self._recording.parent_rejections:
+            if number not in self._recording.parent_rejections:
                 response = await self.confirmed(binding, recover=True)
                 self._replay.popleft()
                 return binding, response, rejected

@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import re
+from dataclasses import dataclass
 from functools import partial
 
 from wairu.sessions.darwin_retry import (
@@ -22,6 +24,7 @@ from wairu.sessions.turn_steering import (
     _eligible_command_id,
     bind_steering,
     has_steering_inbox,
+    valid_steering_command_id,
     with_steering_guidance,
 )
 
@@ -30,6 +33,34 @@ DARWIN_TERMINAL = "SELECT 1 FROM events WHERE stream=? AND kind IN ('darwin.comp
 STEERING_BINDING = "darwin_steering_binding"
 STEERING_PLAN = "darwin_steering_plan"
 _GUIDANCE_PHASES = frozenset({"plan", "think", "finalize"})
+
+
+def carries_steering(phase):
+    return phase in _GUIDANCE_PHASES
+
+
+def _binding(attempt, phase, selected):
+    return {"attempt": attempt, "phase": phase, "commands": [item["command_id"] for item in selected],
+            "sha256": contract_digest(selected)}
+
+
+def validate_guarded_steering(binding, *, attempt, phase):
+    if (not isinstance(binding, dict) or binding.keys() != {"attempt", "phase", "commands", "sha256"}
+            or type(binding["attempt"]) is not int or binding["attempt"] != attempt or binding["phase"] != phase
+            or not isinstance(binding["commands"], list)
+            or not all(valid_steering_command_id(key) for key in binding["commands"])
+            or len(set(binding["commands"])) != len(binding["commands"])
+            or not isinstance(binding["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", binding["sha256"])):
+        raise ValueError("Invalid recorded steering for a guarded Darwin phase.")
+
+
+@dataclass(frozen=True)
+class GuardedSteering:
+    selected: list[dict[str, str]]
+    queued: list[dict[str, str]] | None
+
+    def receipt(self, attempt, phase):
+        return _binding(attempt, phase, self.selected)
 
 
 def install_darwin_steering_guard(db):
@@ -144,7 +175,7 @@ class DarwinSteering:
         return {STEERING_PLAN: {"attempt": number, "input": self._plan_input(provider, model, wire, state),
                                 "text": plan, "sha256": contract_digest(plan)}}
 
-    def _selection(self, phase):
+    def _selection(self, phase, *, guarded=None):
         writer = self.writer
         with writer.journal.transaction() as db:
             db.execute("BEGIN")
@@ -152,6 +183,8 @@ class DarwinSteering:
                 SELECT command_id,text,attempt_seq FROM coding_turn_steering
                 WHERE workspace=? AND turn_id=? AND {_eligible_command_id()} ORDER BY position
             """, (writer.workspace, writer.id)).fetchall() if has_steering_inbox(db) else []
+            if guarded is not None:
+                return self._restore_selection(all_rows, guarded, phase), None
             if self.retry_at is not None:
                 binding = db.execute("""
                     SELECT json_extract(body,'$.darwin_steering_binding') FROM events WHERE stream=? AND kind='darwin.checkpoint'
@@ -160,18 +193,33 @@ class DarwinSteering:
                 if binding is None:
                     return [], None
                 saved = json.loads(binding[0])
-                if (not isinstance(saved, dict) or saved.keys() != {"attempt", "phase", "commands", "sha256"}
-                        or not isinstance(saved["commands"], list)):
-                    raise ValueError("The saved Darwin steering binding is invalid.")
-                selected = [{"command_id": item["command_id"], "text": item["text"]} for item in all_rows
-                            if item["command_id"] in saved["commands"]]
-                if (saved["commands"] != [item["command_id"] for item in selected]
-                        or saved["sha256"] != contract_digest(selected) or (selected and saved["phase"] != phase)):
-                    raise ValueError("The original Darwin steering or its request phase changed before retry.")
-                return selected, None
+                return self._restore_selection(all_rows, saved, phase), None
         queued = [{"command_id": item["command_id"], "text": item["text"]} for item in all_rows if item["attempt_seq"] is None]
         selected = [{"command_id": item["command_id"], "text": item["text"]} for item in all_rows]
         return selected, queued
+
+    @staticmethod
+    def _restore_selection(rows, saved, phase):
+        if (not isinstance(saved, dict) or saved.keys() != {"attempt", "phase", "commands", "sha256"}
+                or not isinstance(saved["commands"], list)):
+            raise ValueError("The saved Darwin steering binding is invalid.")
+        selected = [{"command_id": row["command_id"], "text": row["text"]} for row in rows
+                    if row["command_id"] in saved["commands"]]
+        if (saved["commands"] != [item["command_id"] for item in selected]
+                or saved["sha256"] != contract_digest(selected) or (selected and saved["phase"] != phase)):
+            raise ValueError("The original Darwin steering or its request phase changed before retry.")
+        return selected
+
+    async def prepare_guarded(self, phase, wire, saved):
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        if not self._steering_enabled or not carries_steering(phase):
+            return wire, None
+        try:
+            selected, queued = await asyncio.to_thread(self._selection, phase, guarded=saved)
+            return self._guided(wire, selected), GuardedSteering(selected, queued)
+        except ValueError as exc:
+            raise DarwinStop("steering_changed", str(exc)) from exc
 
     async def begin(self, checkpoint, provider, model, *, instance, phase, trace, wire, iteration=None):
         from wairu.sessions.darwin_stream import DarwinStop
@@ -181,7 +229,7 @@ class DarwinSteering:
             extra = {}
             guard = None
             guided = wire
-            if self._steering_enabled and phase in _GUIDANCE_PHASES:
+            if self._steering_enabled and carries_steering(phase):
                 try:
                     # Rebuilt prerequisite phases cannot consume new guidance or the reviewed retry.
                     selected, queued = ([], None) if self.retry_at is not None and not replacement else (
@@ -191,8 +239,7 @@ class DarwinSteering:
                 except ValueError as exc:
                     raise DarwinStop("steering_changed", str(exc)) from exc
                 attempt = checkpoint.started + 1
-                extra = {STEERING_BINDING: {"attempt": attempt, "phase": phase, "commands": [item["command_id"] for item in selected],
-                                            "sha256": contract_digest(selected)}}
+                extra = {STEERING_BINDING: _binding(attempt, phase, selected)}
                 if queued is not None:
                     guard = partial(bind_steering, receipts=self.writer, step=attempt, selected=queued)
             must_pin = (

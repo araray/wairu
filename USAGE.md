@@ -13623,7 +13623,15 @@ phase has a saved reply, a provider rejection or an unresolved charge.
 `/resume-turn` verifies the receipt before continuing. A saved native
 edit proposal still goes through the terminal's ordinary approval.
 Guarded terminal recovery covers text-only card-priced native routes.
-Live steering and operator-forced resends require separate qualification.
+
+Use Ctrl+S in AVUI or `/steer TEXT` to queue a correction while a
+guarded turn is running. Each eligible model phase fixes the order and
+text of its corrections when it admits its first request. A pool
+fallback and a restarted terminal use that same set. A correction
+arriving after admission waits for the next fresh phase. Configure
+`[wairu.darwin].repl_shared_steering` to grant the same queue to an
+attached terminal. Guarded recovery verifies the original reply and
+charge before marking a correction delivered.
 The saved verifier still asks for separate shell approval.
 
 On compatible llmcore versions, Wairu can resume an approved local

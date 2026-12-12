@@ -36,6 +36,7 @@ from wairu.sessions.darwin_recording import (
     DARWIN_EDITOR_PATCH_VERSION,
     DARWIN_EDITOR_READER_VERSION,
     DARWIN_EDITOR_VERSION,
+    DARWIN_TERMINAL_GUARDED_STEERING_VERSION,
     DARWIN_TERMINAL_GUARDED_VERSION,
     DarwinRecording,
     latest_interactive_darwin,
@@ -393,17 +394,13 @@ async def start_recorded_darwin(
             version = DARWIN_EDITOR_HANDOFF_VERSION if handoff else DARWIN_EDITOR_PATCH_VERSION
         if inline_images:
             version = DARWIN_EDITOR_IMAGES_VERSION
-        if parent_scope is not None:
-            version = DARWIN_TERMINAL_GUARDED_VERSION
         if (coordination
                 and not all(getattr(cycle, capability, False) is True
                             for capability in ("supports_act_resume", "supports_unregistered_observe_resume"))):
             raise ValueError("The installed llmcore cannot restore completed calls after a coordination grant closes.")
         steering = _steering_admission(cfg, session._ui, editor=editor)
         if parent_scope is not None:
-            if steering.get("darwin_attached_steering"):
-                raise ValueError("Guarded Darwin cannot admit shared steering until it can replay the exact steered phase.")
-            steering = {}
+            version = DARWIN_TERMINAL_GUARDED_STEERING_VERSION if steering else DARWIN_TERMINAL_GUARDED_VERSION
         shared_provider_retry = cfg.get("repl_shared_provider_retry", False)
         if type(shared_provider_retry) is not bool:
             raise ValueError("[wairu.darwin].repl_shared_provider_retry must be a boolean.")

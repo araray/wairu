@@ -1,11 +1,14 @@
 """Drive guarded Darwin through a real terminal and its original SQLite receipts."""
 
+import asyncio
 import json
 import os
 import select
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -14,6 +17,14 @@ from tests.integration.test_recorded_darwin import invoke, profile_for
 from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.turn_steering import steering_receipts
+
+
+def wait_for(peer, ready):
+    while not ready() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+        if select.select([peer.output], [], [], 0.05)[0]:
+            peer.read("a native Darwin boundary")
+    assert ready(), peer.log
 
 
 @pytest.mark.parametrize("kind", ["direct", "pool", "ambiguous"])
@@ -74,6 +85,7 @@ main()
             config.write(f"""
 repl_stream_native_decisions = true
 repl_stream_decision_bytes = 4096
+repl_owner_steering = false
 [providers.standby]
 type = "kimi"
 base_url = "{second}/v1"
@@ -99,10 +111,7 @@ targets = ["deepseek:{replacement.MODEL}", "standby:moonshot-v1-8k"]
             if kind == "ambiguous":
                 peer.terminal(b"no confirmed reply")
             else:
-                while not barrier.exists() and peer.process.poll() is None and time.monotonic() < peer.deadline:
-                    if select.select([peer.output], [], [], 0.05)[0]:
-                        peer.read("the retained Darwin reply")
-                assert barrier.exists(), (primary.failures, fallback.failures, peer.log)
+                wait_for(peer, barrier.exists)
             assert not target.exists()
             peer.kill()
         before = ledger.status(budget, attempts=True)["attempts"]
@@ -141,3 +150,211 @@ targets = ["deepseek:{replacement.MODEL}", "standby:moonshot-v1-8k"]
             assert after[-1]["state"] == "settled"
             closed = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
             assert closed["state"] == "completed" and closed["native_effects_count"] == 1
+
+
+@pytest.mark.parametrize("boundary", ["direct", "fallback-reply", "pool-rejection"])
+def test_guarded_terminal_freezes_steering_at_phase_admission(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from tests.integration.test_companion_socket import local_host, ready_socket
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "result.txt"
+    barrier = tmp_path / "cut"
+    first = "Include the first exact correction."
+    raced = "Include the correction committed before admission."
+    later = "Keep the later correction for a fresh phase."
+    plan_started, tool_started, release_plan, release_tool = (Event() for _ in range(4))
+    primary, standby = Script(), Script()
+    requests = []
+    shared = boundary == "pool-rejection"
+
+    def respond(body, member):
+        messages = json.dumps(body["messages"])
+        seen = [marker for marker in (first, raced, later) if marker in messages]
+        if "strategic planning agent" in messages:
+            requests.append((member, "plan", seen))
+            plan_started.set()
+
+            def plan():
+                assert release_plan.wait(45)
+                return "1. Write the original file.\n2. Report the result."
+
+            return plan
+        if not target.exists():
+            requests.append((member, "tool", seen))
+            assert seen == [first, raced]
+            assert messages.index(first) < messages.index(raced)
+            if member == "standby":
+                return "steered-write", "write_file", {"path": target.name, "content": "Approved once\n"}
+            tool_started.set()
+
+            def tool():
+                assert release_tool.wait(45)
+                if boundary == "direct":
+                    return "steered-write", "write_file", {"path": target.name, "content": "Approved once\n"}
+                return replacement.HttpFailure(429, {"message": "Fixture rate limit"})
+
+            return tool
+        requests.append((member, "answer", seen))
+        assert seen == [first, raced, later]
+        return "Final Answer: The guarded corrections survived."
+
+    primary.answer = lambda body: respond(body, "primary")
+    standby.answer = lambda body: respond(body, "standby")
+    launcher = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_attempts import FlyDarwinAttempts
+from wairu.sessions.journal import JournalWriter
+from wairu.sessions.turn_steering import queue_steering
+
+begin, finish, record = FlyDarwinAttempts.begin, FlyDarwinAttempts.finish, JournalWriter.record
+raced = False
+
+async def race(self, provider, model, **kwargs):
+    global raced
+    if kwargs["phase"] == "think" and not raced:
+        raced = True
+        writer = self._manager.writer
+        await asyncio.to_thread(queue_steering, writer.journal, writer.workspace, writer.id,
+                                {"c" * 32!r}, None, {raced!r})
+    return await begin(self, provider, model, **kwargs)
+
+async def cut_reply(self, number, row, **kwargs):
+    if {boundary!r} != "pool-rejection" and row["phase"] == "think" and row["outcome"] == "completed":
+        Path({str(barrier)!r}).touch()
+        await asyncio.Event().wait()
+    return await finish(self, number, row, **kwargs)
+
+async def cut_rejection(self, key, kind, body, **kwargs):
+    result = await record(self, key, kind, body, **kwargs)
+    if {boundary!r} == "pool-rejection" and body.get("darwin_parent_rejection"):
+        Path({str(barrier)!r}).touch()
+        await asyncio.Event().wait()
+    return result
+
+FlyDarwinAttempts.begin, FlyDarwinAttempts.finish, JournalWriter.record = race, cut_reply, cut_rejection
+main()
+"""]
+    with ExitStack() as stack:
+        first_url = stack.enter_context(replacement.serve(primary))
+        second_url = stack.enter_context(replacement.serve(standby))
+        stack.callback(release_plan.set)
+        stack.callback(release_tool.set)
+        env, profile = profile_for(tmp_path, first_url)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        with profile.open("a") as config:
+            config.write(f"""
+repl_stream_native_decisions = true
+repl_stream_decision_bytes = 4096
+repl_max_model_attempts = {3 if boundary == "direct" else 4}
+repl_shared_steering = {str(shared).lower()}
+[providers.standby]
+type = "kimi"
+base_url = "{second_url}/v1"
+default_model = "moonshot-v1-8k"
+responses_api = "never"
+api_key = "{replacement.KEY}"
+[routing.pools.parent]
+strategy = "priority"
+affinity = "session"
+max_attempts = 2
+targets = ["deepseek:{replacement.MODEL}", "standby:moonshot-v1-8k"]
+""")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        budget = ledger.create(1_000_000_000, 256)
+        choice = ["--model", f"deepseek:{replacement.MODEL}"] if boundary == "direct" else ["--pool", "parent"]
+        entry = str(Path(sys.executable).with_name("wairu"))
+        options = ["--config", str(profile), "run", "--tui-backend", "avui", "--session", "guard-steering"]
+        launch = [*launcher, *options, "--engine", "darwin", "--budget", budget, *choice]
+        if shared:
+            socket = tmp_path / "host.sock"
+            host = stack.enter_context(local_host(workspace, env["HOME"], socket, command=(entry, "host"), env=env))
+
+            async def steer_from_companion(turn):
+                async with ready_socket(host, socket, workspace) as client:
+                    activity = await client.darwin_activity(turn)
+                    assert activity["steering_enabled"]
+                    at = activity["through_seq"]
+                    command = "d" * 32
+                    receipt = await client.steer_turn(turn, command, at=at, text=later)
+                    assert receipt["state"] == "queued"
+                    assert await client.steer_turn(turn, command, at=at, text=later) == receipt
+
+        with Peer(launch, env, workspace, 120, tmp_path / "owner.log") as owner:
+            owner.terminal(b"Enter sends")
+            owner.send(b"Write the original fixture file and report the result.\r")
+            wait_for(owner, plan_started.is_set)
+            owner.send(first.encode() + b"\x13\x13")
+            owner.terminal(b"Steering queued for the next model step")
+            release_plan.set()
+            wait_for(owner, tool_started.is_set)
+            if shared:
+                [running] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+                asyncio.run(steer_from_companion(running["id"]))
+            else:
+                owner.send(later.encode() + b"\x13\x13")
+                owner.terminal(b"Steering queued for the next model step")
+            release_tool.set()
+            wait_for(owner, barrier.exists)
+            assert not target.exists()
+            owner.kill()
+
+        before = ledger.status(budget, attempts=True)["attempts"]
+        [turn] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+        turn_id = turn["id"]
+        original = steering_receipts(journal, str(workspace), turn_id)
+        assert [row["state"] for row in original] == ["admitted", "admitted", "queued"]
+        assert original[0]["attempt_seq"] == original[1]["attempt_seq"]
+
+        if boundary == "fallback-reply":
+            def set_first(text):
+                with journal.transaction(write=True) as db:
+                    db.execute("UPDATE coding_turn_steering SET text=? WHERE turn_id=? AND command_id=?",
+                               (text, turn_id, original[0]["command_id"]))
+
+            set_first("Changed fixture correction.")
+            try:
+                with Peer([entry, *options], env, workspace, 90, tmp_path / "changed.log") as peer:
+                    peer.terminal(b"Enter sends")
+                    peer.send(b"/resume-turn\r")
+                    peer.terminal(b"changed before retry.")
+                    assert len(requests) == 3 and not target.exists()
+                    assert ledger.status(budget, attempts=True)["attempts"] == before
+                    peer.send(b"/quit\r")
+                    assert peer.process.wait(timeout=10) == 0
+            finally:
+                set_first(first)
+
+        with Peer([entry, *options], env, workspace, 120, tmp_path / "successor.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/recovery\r")
+            peer.terminal(b"saved rejection" if boundary == "pool-rejection" else b"has a saved reply")
+            peer.send(b"/resume-turn\r")
+            peer.terminal(b"/allow 1")
+            assert not target.exists()
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"The guarded corrections survived")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        assert target.read_text() == "Approved once\n"
+        expected = [("primary", "plan", []), ("primary", "tool", [first, raced])]
+        if boundary != "direct":
+            expected.append(("standby", "tool", [first, raced]))
+        expected.append(("primary" if boundary == "direct" else "standby", "answer", [first, raced, later]))
+        assert requests == expected and not (primary.failures or standby.failures)
+        after = ledger.status(budget, attempts=True)["attempts"]
+        assert [row["id"] for row in after[:len(before)]] == [row["id"] for row in before]
+        assert len(after) == len(expected)
+        receipts = steering_receipts(journal, str(workspace), turn_id)
+        assert [row["state"] for row in receipts] == ["delivered", "delivered", "delivered"]
+        assert [row["command_id"] for row in receipts] == [row["command_id"] for row in original]
+        assert receipts[2]["attempt_seq"] > receipts[0]["attempt_seq"]

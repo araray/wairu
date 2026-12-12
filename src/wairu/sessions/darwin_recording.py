@@ -47,8 +47,11 @@ DARWIN_HEADLESS_COUNCIL_VERSION = 15
 DARWIN_HEADLESS_GUARDED_VERSION = 16
 DARWIN_HEADLESS_GUARDED_POOL_VERSION = 64
 DARWIN_TERMINAL_GUARDED_VERSION = 65
+DARWIN_TERMINAL_GUARDED_STEERING_VERSION = 66
 _GUARDED_HEADLESS_VERSIONS = (DARWIN_HEADLESS_GUARDED_VERSION, DARWIN_HEADLESS_GUARDED_POOL_VERSION)
-_GUARDED_VERSIONS = (*_GUARDED_HEADLESS_VERSIONS, DARWIN_TERMINAL_GUARDED_VERSION)
+_GUARDED_TERMINAL_VERSIONS = (DARWIN_TERMINAL_GUARDED_VERSION, DARWIN_TERMINAL_GUARDED_STEERING_VERSION)
+_GUARDED_VERSIONS = (*_GUARDED_HEADLESS_VERSIONS, *_GUARDED_TERMINAL_VERSIONS)
+_EXTENDED_GUARDED_VERSIONS = (DARWIN_HEADLESS_GUARDED_POOL_VERSION, *_GUARDED_TERMINAL_VERSIONS)
 _HEADLESS_SWARM_VERSIONS = (DARWIN_HEADLESS_SWARM_VERSION, DARWIN_HEADLESS_SWARM_STREAM_VERSION)
 _HEADLESS_STREAM_VERSIONS = (DARWIN_HEADLESS_STREAM_VERSION, DARWIN_HEADLESS_STREAM_RESEND_VERSION,
                              DARWIN_HEADLESS_SWARM_STREAM_VERSION)
@@ -76,7 +79,7 @@ _SKIPPED_UNSTARTED_HOOK_GUIDANCE = (
 
 def _base_recording_version(version: int | None) -> int | None:
     if type(version) is int:
-        for guarded in (DARWIN_HEADLESS_GUARDED_POOL_VERSION, DARWIN_TERMINAL_GUARDED_VERSION):
+        for guarded in _EXTENDED_GUARDED_VERSIONS:
             if version in (guarded, guarded + _DARWIN_VITEST_OUTPUT_OFFSET):
                 return guarded
     if type(version) is int and version > _DARWIN_VITEST_OUTPUT_OFFSET:
@@ -162,6 +165,7 @@ class DarwinRecording:
         self.attempt_sequences: dict[int, int] = {}
         self.parent_attempts: dict[int, dict] = {}
         self.parent_rejections: dict[int, dict] = {}
+        self.parent_steering: dict[int, dict] = {}
         self.parent_phase_anchor = 0
         self.provider_request_pins: dict[int, str] = {}
         self.provider_resends: dict[int, int] = {}
@@ -236,7 +240,7 @@ class DarwinRecording:
         from wairu.sessions.required_check import ShellTestPolicy
 
         version = self.opening.get("version", 0)
-        if version in (DARWIN_HEADLESS_GUARDED_POOL_VERSION, DARWIN_TERMINAL_GUARDED_VERSION):
+        if version in _EXTENDED_GUARDED_VERSIONS:
             return ShellTestPolicy.STANDARD
         if version > _DARWIN_VITEST_OUTPUT_OFFSET:
             return ShellTestPolicy.VITEST
@@ -296,7 +300,7 @@ class DarwinRecording:
             interactive = self.writer.category == INTERACTIVE_DARWIN_RECORDING
             schema_version = INTERACTIVE_DARWIN_RESPONSE_VERSION if interactive else DARWIN_RESPONSE_VERSION
             supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION, DARWIN_COORDINATION_OBSERVATION_VERSION,
-                          DARWIN_COORDINATION_HOOK_VERSION, schema_version, *_EDITOR_VERSIONS, DARWIN_TERMINAL_GUARDED_VERSION)
+                          DARWIN_COORDINATION_HOOK_VERSION, schema_version, *_EDITOR_VERSIONS, *_GUARDED_TERMINAL_VERSIONS)
                          if interactive else (1, schema_version, *_HEADLESS_STREAM_VERSIONS, *_HEADLESS_SWARM_VERSIONS,
                                               DARWIN_HEADLESS_COUNCIL_VERSION, *_GUARDED_HEADLESS_VERSIONS))
             version = _base_recording_version(body.get("version"))
@@ -369,8 +373,11 @@ class DarwinRecording:
                     raise ValueError("The guarded Darwin parent pool requires its recorded format.")
                 if body.get("attachments"):
                     raise ValueError("Guarded Darwin parent turns require text-only input.")
-                if interactive and (body.get("darwin_steering") or body.get(SHARED_PROVIDER_RETRY)):
-                    raise ValueError("Guarded terminal Darwin uses spending receipts for recovery.")
+                if interactive and (
+                    ("darwin_steering" in body) != (version == DARWIN_TERMINAL_GUARDED_STEERING_VERSION)
+                    or SHARED_PROVIDER_RETRY in body
+                ):
+                    raise ValueError("Invalid guarded terminal steering or provider recovery authority.")
             elif PARENT_SPEND in body:
                 raise ValueError("Unexpected Darwin parent spending authority.")
             editor = interactive and version in _EDITOR_VERSIONS
@@ -490,9 +497,16 @@ class DarwinRecording:
                 saved = read_fly_attempts(body, self.writer.workspace, self.session_id)
                 if PARENT_ATTEMPT in body:
                     from wairu.sessions.darwin_parent_spending import validate_parent_attempt
+                    from wairu.sessions.darwin_steering import STEERING_BINDING, carries_steering, validate_guarded_steering
 
                     binding = body[PARENT_ATTEMPT]
                     validate_parent_attempt(self, binding, saved["recent"][-1] if saved and saved["recent"] else {})
+                    if self.base_version == DARWIN_TERMINAL_GUARDED_STEERING_VERSION and carries_steering(binding["phase"]):
+                        steering = body.get(STEERING_BINDING)
+                        validate_guarded_steering(steering, attempt=binding["number"], phase=binding["phase"])
+                        self.parent_steering[binding["number"]] = steering
+                    elif STEERING_BINDING in body:
+                        raise ValueError("Unexpected steering for a guarded Darwin phase.")
                     self.parent_attempts[binding["number"]] = binding
                 elif (PARENT_SPEND in self.opening and saved and saved["recent"]
                       and saved["started"] > len(self.attempts)):
