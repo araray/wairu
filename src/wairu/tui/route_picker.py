@@ -221,10 +221,22 @@ class RoutePicker:
         if self._closed:
             action.close()
             return
-        task = self.pending = asyncio.create_task(action)
-        task.add_done_callback(self._action_done)
+        task = self.pending = asyncio.create_task(self._run_action(action))
+        task.add_done_callback(partial(self._action_done, action))
 
-    def _action_done(self, task):
+    async def _run_action(self, action):
+        try:
+            await action
+        finally:
+            self._release_action(asyncio.current_task())
+
+    def _action_done(self, action, task):
+        # A task cancelled before its first step has not awaited the action.
+        if task.cancelled():
+            action.close()
+        self._release_action(task)
+
+    def _release_action(self, task):
         if self.pending is task:
             self.pending = None
             self._saving = False
