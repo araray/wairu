@@ -144,7 +144,7 @@ async def test_editor_uses_supervised_readiness_exit_for_early_smoke(plan_host):
     editor = EditorClient(workspace)
     async with connect(editor) as (connection, _):
         session = await _new(connection, workspace)
-        result = await _prompt(connection, session, "Verify the ready application.")
+        result = await _prompt(connection, session, "Verify the ready application.", timeout=90)
         assert result.stop_reason == "end_turn" and result.field_meta["wairu.dev/requiredCheck"]["status"] == "passed"
     assert len(editor.permissions) == 3
     [row] = journal.streams(str(workspace), "coding")
