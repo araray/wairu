@@ -3450,8 +3450,11 @@ main()
     }) + "\n")
 
 
-def test_streaming_worker_recovers_compacted_continuation_at_tool_limit(tmp_path):
+@pytest.mark.parametrize("guarded", [False, True], ids=["direct", "guarded-steering"])
+def test_streaming_worker_recovers_compacted_continuation_at_tool_limit(tmp_path, guarded):
     from benchmarks import replacement
+
+    from wairu.sessions.swarm_inbox import submit_message
 
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -3460,6 +3463,7 @@ def test_streaming_worker_recovers_compacted_continuation_at_tool_limit(tmp_path
         (workspace / f"source-{number}.txt").write_text(f"{number} {old_line}\n")
     (workspace / "pending.txt").write_text("Final source agrees.\n")
     assignment = "Verify the six sources and check whether the final source agrees."
+    correction = "Use the project label cobalt in the final verification."
     report = "Checked the six sources. Verify pending.txt before concluding.\n\nNEEDS_ESCALATION"
 
     class Review(DirectReviews):
@@ -3467,6 +3471,13 @@ def test_streaming_worker_recovers_compacted_continuation_at_tool_limit(tmp_path
             step = len(self.requests) - 1
             messages = body["messages"]
             assert body["stream"] is True
+            if guarded and step == 0:
+                [batch] = journal.streams(str(workspace), "swarm")
+                submit_message(journal, str(workspace), batch["parent"], batch["id"], 1, 1, "label", correction)
+            if guarded and step in {1, 7, 8}:
+                required = [message["content"] for message in messages if message["role"] == "system"]
+                required.append(messages[-1]["content"])
+                assert "\n".join(required).count(correction) == 1
             if 0 < step <= 6:
                 previous = step - 1
                 pair = replacement.native_feedback(messages, f"read-{previous}")
@@ -3513,15 +3524,28 @@ main()
     script = Review(False)
     with replacement.serve(script) as endpoint:
         env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
         profile = Path(flags[1])
+        base_profile = profile.read_text()
         common = [*flags[:2], "swarm"]
-        initial = ["run", "--task", assignment, "--model", f"deepseek:{replacement.MODEL}", "--stream"]
-        code, expired, _, error = replacement.invoke(
-            sys.executable, ["-B", "-c", cutoff, *common, *initial], env, workspace, 45,
-        )
-        assert code == 74 and not expired, (error, script.failures)
-        assert len(script.requests) == 7
+        initial = ["run", "--task", assignment, "--model", f"deepseek:{replacement.MODEL}"]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        entry = Path(sys.executable).with_name("wairu")
+        if guarded:
+            profile.write_text(base_profile + '\n[wairu.swarm_compaction]\nauto="literal"\n'
+                               'keep_recent=1\ncontinuation_threshold_tokens=6000\n')
+            budget = replacement.invoke(entry, [*flags[:2], "budget", "create", "--usd", "1",
+                                                "--max-output-tokens", "320"], env, workspace, 30)
+            assert budget[:2] == (0, False), budget[3]
+            initial.extend(["--budget", json.loads(budget[2])["budget_id"]])
+        else:
+            initial.append("--stream")
+        code, expired, _, error = replacement.invoke(
+            sys.executable, ["-B", "-c", cutoff, *common, *initial], env, workspace, 75,
+        )
+        assert code == 74 and not expired, (error.decode(errors="replace"), script.failures)
+        assert len(script.requests) == 7
         [batch] = journal.streams(str(workspace), "swarm")
         turns = journal.streams(str(workspace), "swarm-turn")
         assert len(turns) == 2
@@ -3530,12 +3554,17 @@ main()
                                  if rows[0]["body"]["worker"]["iteration"] == 1]
         [cut] = [row for row in second if row["kind"] == "context.pressure"]
         assert cut["body"]["after_tokens"] < cut["body"]["watermark_tokens"] == 6000 < cut["body"]["before_tokens"]
-        profile.write_text(profile.read_text() + "\n[wairu.swarm_compaction]\nauto=false\n")
-        entry = Path(sys.executable).with_name("wairu")
+        new_settings = "\n[wairu.swarm_compaction]\nauto=false\n"
+        if guarded:
+            [inherited] = second[0]["body"]["inherited_operator_instructions"]
+            assert inherited["text"] == correction
+            base_profile = base_profile.replace("[wairu.protocol]\n",
+                                                "[wairu.protocol]\nretain_delivered_worker_steering=false\n", 1)
+        profile.write_text(base_profile + new_settings)
         code, expired, output, error = replacement.invoke(
-            entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1"], env, workspace, 45,
+            entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1"], env, workspace, 75,
         )
-        assert code == 0 and not expired, (error, script.failures)
+        assert code == 0 and not expired, (error.decode(errors="replace"), script.failures)
         assert len(script.requests) == 9 and not script.failures
         [member] = json.loads(output)["members"]
         assert member["state"] == "completed" and member["result"]["iterations"] == 2
