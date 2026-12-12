@@ -1,24 +1,23 @@
 """Keep retained outputs private on Windows filesystems with persistent ACLs."""
 
 import ctypes
-import os
-import stat
 from contextlib import contextmanager
 from ctypes import wintypes
 from functools import lru_cache
 from uuid import uuid4
 
-_INVALID_HANDLE = ctypes.c_void_p(-1).value
-_READ = 0x80000000
-_WRITE = 0x40000000
+from wairu.plugins.windows_paths import (
+    GENERIC_READ,
+    GENERIC_WRITE,
+    SHARE_READ,
+    SHARE_WRITE,
+    handle_stream,
+    kernel_file_api,
+    open_path_handle,
+)
+
 _READ_CONTROL = 0x20000
 _DELETE = 0x10000
-_OPEN_EXISTING = 3
-_CREATE_NEW = 1
-_SHARE_READ_WRITE = 3
-_OPEN_REPARSE_POINT = 0x00200000
-_BACKUP_SEMANTICS = 0x02000000
-_FILE_ATTRIBUTE_TAG_INFO = 9
 _FILE_DISPOSITION_INFO = 4
 _SE_FILE_OBJECT = 1
 _OWNER_AND_DACL = 5
@@ -52,7 +51,7 @@ class _SharedOutput(OSError):
 
 @lru_cache(maxsize=1)
 def _api():
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel = kernel_file_api()
     security = ctypes.WinDLL("advapi32", use_last_error=True)
     handle, dword, boolean, string = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR
     ptr = ctypes.c_void_p
@@ -60,11 +59,8 @@ def _api():
     out_dword = ctypes.POINTER(dword)
     for library, name, result, args in (
         (kernel, "GetCurrentProcess", handle, ()),
-        (kernel, "CloseHandle", boolean, (handle,)),
         (kernel, "LocalFree", ptr, (ptr,)),
         (kernel, "CreateDirectoryW", boolean, (string, ptr)),
-        (kernel, "CreateFileW", handle, (string, dword, dword, ptr, dword, dword, handle)),
-        (kernel, "GetFileInformationByHandleEx", boolean, (handle, ctypes.c_int, ptr, dword)),
         (kernel, "SetFileInformationByHandle", boolean, (handle, ctypes.c_int, ptr, dword)),
         (kernel, "SetFileTime", boolean, (handle, ptr, ptr, ptr)),
         (security, "OpenProcessToken", boolean, (handle, dword, out)),
@@ -131,14 +127,8 @@ def _private_attributes(*, directory=False):
         kernel.LocalFree(descriptor)
 
 
-def _verify(handle, *, directory):
+def _verify(handle):
     kernel, security = _api()
-    attributes = (wintypes.DWORD * 2)()
-    _check(kernel.GetFileInformationByHandleEx(handle, _FILE_ATTRIBUTE_TAG_INFO, attributes, ctypes.sizeof(attributes)))
-    if bool(attributes[0] & stat.FILE_ATTRIBUTE_DIRECTORY) != directory or (
-        attributes[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    ):
-        raise OSError("Tool output must be a regular file or directory without reparse points")
     owner, acl, descriptor = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
     result = security.GetSecurityInfo(
         handle, _SE_FILE_OBJECT, _OWNER_AND_DACL, ctypes.byref(owner), None, ctypes.byref(acl), None,
@@ -166,15 +156,9 @@ def _verify(handle, *, directory):
 
 def _open_handle(path, access, *, directory=False, create=None, replace_empty=False):
     kernel, _ = _api()
-    flags = _OPEN_REPARSE_POINT | (_BACKUP_SEMANTICS if directory else 0)
-    handle = kernel.CreateFileW(
-        str(path), access, _SHARE_READ_WRITE, ctypes.byref(create) if create else None,
-        _CREATE_NEW if create else _OPEN_EXISTING, flags, None,
-    )
-    if handle == _INVALID_HANDLE:
-        raise ctypes.WinError(ctypes.get_last_error())
+    handle = open_path_handle(path, access, share=SHARE_READ | SHARE_WRITE, directory=directory, create=create)
     try:
-        _verify(handle, directory=directory)
+        _verify(handle)
     except _SharedOutput:
         try:
             if not replace_empty:
@@ -220,28 +204,18 @@ def private_directory(path, *, create=False):
         _api()[0].CloseHandle(handle)
 
 
-def _stream(handle, *, writable):
-    import msvcrt
-
-    try:
-        fd = msvcrt.open_osfhandle(handle, os.O_BINARY | (os.O_RDWR if writable else os.O_RDONLY))
-    except BaseException:
-        _api()[0].CloseHandle(handle)
-        raise
-    return os.fdopen(fd, "w+b" if writable else "rb")
-
-
 def stage_output(directory):
     path = directory / f"{uuid4().hex}.part"
     with private_directory(directory.parent), private_directory(directory), _private_attributes() as attributes:
-        return _stream(_open_handle(path, _READ | _WRITE, create=attributes), writable=True), path
+        handle = _open_handle(path, GENERIC_READ | GENERIC_WRITE, create=attributes)
+        return handle_stream(handle, writable=True), path
 
 
 @contextmanager
 def open_output(directory, path, *, writable=False):
     with private_directory(directory.parent), private_directory(directory):
-        handle = _open_handle(path, _READ | (_WRITE if writable else 0))
-        with _stream(handle, writable=writable) as stream:
+        handle = _open_handle(path, GENERIC_READ | (GENERIC_WRITE if writable else 0))
+        with handle_stream(handle, writable=writable) as stream:
             yield stream
 
 

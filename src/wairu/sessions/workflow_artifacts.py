@@ -27,7 +27,7 @@ SOURCE_LIMIT = 16 * 1024 * 1024
 
 def read_workflow_source(path: Path, *, limit: int = SOURCE_LIMIT) -> bytes:
     """Open a canonical workspace path without following replacements in its ancestry."""
-    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+    if os.name != "nt" and (os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW")):
         raise ValueError("Workflow snapshots require filesystem support for no-follow opens")
     with open_canonical_file(path) as stream:
         info = os.fstat(stream.fileno())

@@ -109,6 +109,12 @@ def open_canonical_directory(path: Path, *, create: bool = False):
 @contextmanager
 def open_canonical_file(path: Path):
     """Open the lexical target after containment has already been checked."""
+    if os.name == "nt":
+        from wairu.plugins.windows_paths import open_canonical_windows_file
+
+        with open_canonical_windows_file(path) as stream:
+            yield stream
+        return
     with open_canonical_directory(path.parent) as parent:
         if parent is None:
             if path.resolve(strict=True) != path:
