@@ -36,7 +36,7 @@ def _attempt_fields(record: dict) -> dict:
     for key in ("provider", "configured_instance", "model"):
         if isinstance(value := record.get(key), str) and _IDENTITY.fullmatch(value) and "://" not in value:
             fields[key] = value
-    if isinstance(phase := record.get("phase"), str) and re.fullmatch(r"[a-z_]{1,40}", phase):
+    if isinstance(phase := record.get("phase"), str) and (phase == "think.activity" or re.fullmatch(r"[a-z_]{1,40}", phase)):
         fields["phase"] = phase
     if (outcome := record.get("outcome")) in ("completed", "failed", "interrupted"):
         fields["outcome"] = outcome
@@ -144,12 +144,13 @@ class FlyDarwinAttempts:
                              extra=extra, before_insert=before_insert)
             return number
 
-    async def finish(self, number, record, *, extra=None, before_insert=None):
+    async def finish(self, number, record, *, extra=None, before_insert=None, recovering=False):
         from wairu.sessions.darwin_stream import DarwinStop
 
         async with self._lock:
             recent = self._snapshot["recent"]
-            if not recent or recent[-1]["number"] != number or recent[-1]["outcome"] != "started":
+            open_outcomes = {"started", "unconfirmed", "interrupted", "failed"} if recovering else {"started"}
+            if not recent or recent[-1]["number"] != number or recent[-1]["outcome"] not in open_outcomes:
                 raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not match the Darwin model attempt to its checkpoint.")
             fields = _attempt_fields(record)
             tokens = attempt_total_tokens(record)

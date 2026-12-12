@@ -284,6 +284,11 @@ class _MeteredDarwinProvider:
         if native_budget is not None:
             options = getattr(self._provider, "stream_receipt_options", None)
             wire_kwargs = {**kwargs, **(options() if callable(options) else {}), "stream": True}
+        if self._usage.parent_spend is not None:
+            try:
+                return await self._guarded_chat(model, kwargs, wire_kwargs, native_budget)
+            except Exception as exc:
+                raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not record the guarded Darwin phase.") from exc
         self._usage.admit_model_attempt()
         checkpoint = self._usage.fly_attempts
         exact_resend = steering is not None and steering.matching_resend_pending
@@ -353,6 +358,88 @@ class _MeteredDarwinProvider:
                     raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not record the Darwin model attempt.") from exc
                 logger.debug("Darwin attempt accounting failed (%s)", type(exc).__name__)
 
+    async def _guarded_chat(self, model, kwargs, wire, native_budget):
+        from llmcore.exceptions import RequestScheduleError
+        from llmcore.routing.reservations import DestinationChanged, SpendError, SpendUnconfirmed
+        from llmcore.routing.scheduling import call_provider
+
+        from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT
+
+        spend, checkpoint = self._usage.parent_spend, self._usage.fly_attempts
+        if wire.get("stream") and native_budget is None:
+            raise DarwinStop("guarded_parent_changed", "The native phase has no verified stream consumer.")
+        state = _workspace_state.get()
+        current = state.current_iteration if state is not None else None
+        iteration = current.iteration_number if current is not None else 0
+        provider = self._provider.get_name()
+        coordinate = (provider, self._instance, model, self._phase, wire, iteration)
+        binding, response = await spend.recover(*coordinate)
+        if binding is not None and not spend.already_completed(binding):
+            await self._finish_guarded(checkpoint, binding, response, kwargs, recovering=True)
+        if response is not None:
+            self._guarded_finish_reason(response, native_budget)
+            return response
+
+        self._usage.admit_model_attempt()
+        binding = spend.binding(checkpoint.started + 1, *coordinate)
+        trace = self._usage.trace
+        link = trace.darwin_request_link(self._request) if trace is not None and self._request is not None else None
+        await checkpoint.begin(provider, model, instance=self._instance, phase=self._phase, trace=link,
+                               extra={PARENT_ATTEMPT: binding})
+        started = monotonic_ns()
+        failure = None
+        try:
+            reply = await call_provider(self._provider, schedule=spend.schedule, model=model, instance=self._instance,
+                                        observations=self._request, guarded_attempt=spend.attempt(binding), **wire)
+            if native_budget is not None:
+                await _collect_native_decision(
+                    self._provider, reply, self._request.latest if self._request is not None else None, native_budget,
+                )
+            response = await spend.confirmed(binding, recover=False)
+        except BaseException as exc:
+            failure = exc
+            if isinstance(exc, DestinationChanged):
+                raise DarwinStop("guarded_parent_changed", str(exc)) from None
+            if isinstance(exc, RequestScheduleError) and not exc.during_release:
+                raise DarwinStop("provider_schedule_denied", "The guarded Darwin phase could not acquire route capacity.") from None
+            if isinstance(exc, SpendError) and not isinstance(exc, SpendUnconfirmed):
+                raise DarwinStop("budget_denied", str(exc)) from None
+            # Unwind before the provider manager can retry a paid or unconfirmed request.
+            if isinstance(exc, Exception):
+                raise DarwinStop("guarded_reply_unconfirmed", "The guarded Darwin request did not confirm its outcome.") from None
+            raise
+        finally:
+            await self._finish_guarded(checkpoint, binding, response, kwargs, failure=failure,
+                                       elapsed=monotonic_ns() - started)
+        self._guarded_finish_reason(response, native_budget)
+        return response
+
+    def _guarded_finish_reason(self, response, native_budget):
+        if self._phase in {"think", "think.activity", "finalize"}:
+            self._usage.answer_truncated = reply_choice(response).get("finish_reason") == "length"
+            if native_budget is not None and self._usage.answer_truncated:
+                raise DarwinStop("native_stream_unconfirmed", "The saved native decision reached its output limit.")
+
+    async def _finish_guarded(self, checkpoint, binding, response, kwargs, *, recovering=False, failure=None, elapsed=0):
+        extra = None
+        guard = None
+        if response is not None:
+            if self._checkpoint_result is not None:
+                extra = self._checkpoint_result(response)
+                if isawaitable(extra):
+                    extra = await extra
+            elif self._phase == "think" and kwargs.get("tools") and self._usage.approvals is not None:
+                extra = self._usage.approvals.stage_response(_workspace_state.get(), response, binding["number"])
+            guard = self._usage.parent_spend.settlement_check(binding, response)
+        record = self._usage.observe(self._provider.get_name(), self._usage.parent_spend.model,
+                                     response, instance=self._instance, phase=self._phase, elapsed_ns=elapsed,
+                                     failure=failure)
+        if response is None and recovering:
+            record["outcome"] = "failed"
+        await checkpoint.finish(binding["number"], record, extra=extra, before_insert=guard, recovering=recovering)
+        self._usage.checkpointed = len(self._usage.records)
+        await self._usage.save_attempts()
+
 
 async def repair_darwin_answer(adapter, instance, model, usage, request, checkpoint):
     from llmcore.models import Message
@@ -386,7 +473,8 @@ class _MeteredDarwinProviderManager:
         if usage is None:
             return await self._manager.chat_completion_with_retry(provider, **kwargs)
         remaining = usage.admit()
-        usage.require_model_capacity()
+        if usage.parent_spend is None or not usage.parent_spend.pending_replay:
+            usage.require_model_capacity()
         trace = usage.trace
         phase = kwargs.get("operation", "").removeprefix("cognitive.")
         if usage.inline_images and phase in {"plan", "think", "think.activity", "finalize"}:
@@ -639,6 +727,7 @@ class DarwinUsage:
         correct_edit_prefixes: bool = False,
         native_decision_stream_bytes: int | None = None,
         steering: DarwinSteering | None = None,
+        parent_spend: Any = None,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -659,6 +748,7 @@ class DarwinUsage:
         self.correct_edit_prefixes = correct_edit_prefixes
         self.native_decision_stream_bytes = native_decision_stream_bytes
         self.steering = steering
+        self.parent_spend = parent_spend
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
         self._started_model_attempts = 0

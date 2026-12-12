@@ -119,7 +119,8 @@ class DarwinResponse:
         request = saved.get("response_repair")
         check = (AnswerCheck(request["reason"]) if request else
                  await self.check(state.final_answer, truncated=usage.answer_truncated, moderation=moderation))
-        if check.reason is None or check.reason == "moderation_blocked" or not usage.has_model_capacity():
+        replay = usage.parent_spend is not None and usage.parent_spend.pending_replay
+        if check.reason is None or check.reason == "moderation_blocked" or (not replay and not usage.has_model_capacity()):
             repaired = recording is not None and any(row.get("phase") == "response_repair" for row in recording.attempts.values())
             outcome = self._result(check, repaired=repaired)
             if recording is not None:

@@ -23,12 +23,16 @@ HOST_STOP_MESSAGES = {
     "provider_resend_changed": "The rebuilt Darwin request differs from the reviewed attempt.",
     "provider_resend_failed": "The authorized Darwin resend failed. Inspect the recorded attempt.",
     "approval_changed": "The saved Darwin approval could not be reopened.",
+    "budget_denied": "The workspace budget could not admit the Darwin model phase.",
     "deadline": "Darwin reached its cycle deadline.",
+    "guarded_parent_changed": "The guarded Darwin phase differs from the recorded route or input.",
+    "guarded_reply_unconfirmed": "The guarded Darwin phase has no confirmed reply. Inspect turn recovery and the spending receipt.",
     "image_unavailable": "Darwin could not deliver the required image. Select a direct model with known vision support.",
     "model_attempt_limit": "Darwin reached its model attempt limit.",
     "native_stream_unconfirmed": "The Darwin stream did not finish with a verified decision.",
     "limits_unavailable": "Darwin could not enforce the configured headless limits.",
     "operator_interrupt": "Darwin was interrupted by the operator.",
+    "provider_schedule_denied": "Darwin could not acquire capacity on the recorded provider route.",
     "verification_unavailable": "Darwin could not start with the required local verifier.",
 }
 

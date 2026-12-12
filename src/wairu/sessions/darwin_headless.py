@@ -170,6 +170,7 @@ async def run_headless_darwin_turn(
     swarm=None,
     swarm_retry: tuple[str, dict] | None = None,
     private_council=None,
+    parent_spend=None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -704,6 +705,7 @@ async def run_headless_darwin_turn(
         correct_edit_prefixes=correct_edit_prefixes,
         native_decision_stream_bytes=native_decision_stream_bytes,
         steering=steering,
+        parent_spend=parent_spend,
         **({"tally": interactive.tally, "observer_factory": interactive.observer_factory,
             "attempt_writer": interactive.attempt_writer, "on_tool_outcome": publish} if interactive else {}),
     )
@@ -878,9 +880,12 @@ async def run_headless_darwin_turn(
                     effort=effort, listed_effort=listed_effort, on_repair=on_response_repair,
                     verifier=required_check.report if required_check is not None else None,
                 )
+            if parent_spend is not None:
+                parent_spend.require_replayed()
     except DarwinStop as stop:
         host_stop = stop.reason
         final_error = stop.detail or None
+        structured_output = None
     except asyncio.CancelledError:
         if claim_interrupt is None or not claim_interrupt():
             raise

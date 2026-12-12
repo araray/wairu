@@ -1,0 +1,259 @@
+"""Exercise guarded parent replies through the real headless Darwin CLI."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from benchmarks import replacement
+from tests.integration.test_recorded_darwin import cut, invoke, profile_for
+from tests.integration.test_repl_route_picker import Script
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.swarm_scheduling import RouteScheduler
+
+
+@pytest.mark.parametrize("boundary", ["before-admission", "plan", "streamed-tool", "settled-tool", "after-proposal"])
+def test_guarded_parent_resumes_saved_native_reply(tmp_path, boundary):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "answer.txt"
+    sent = []
+    provider = Script()
+    text = "The guarded result was written and verified."
+
+    def respond(body):
+        wire = json.dumps(body["messages"])
+        assert body["max_tokens"] == 256
+        if "strategic planning agent" in wire:
+            sent.append("plan")
+            return "1. Write the result.\n2. Report it."
+        if not target.exists():
+            sent.append("tool")
+            assert bool(body["stream"]) is (boundary == "streamed-tool")
+            return "guarded-write", "write_file", {"path": target.name, "content": "Confirmed result\n"}
+        if "You are a reflective AI agent" in wire:
+            sent.append("reflect")
+            return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+        sent.append("final")
+        return f"Final Answer: {text}"
+
+    provider.answer = respond
+    marker = tmp_path / "cut"
+    attempt = 0 if boundary == "before-admission" else 1 if boundary == "plan" else 2
+    launcher = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_attempts import FlyDarwinAttempts
+from wairu.sessions.darwin_parent_spending import DarwinParentSpending
+
+finish = FlyDarwinAttempts.finish
+save = DarwinParentSpending._save
+
+async def hold(self, number, receipt, **kwargs):
+    if number == {attempt}:
+        if {boundary!r} == 'after-proposal':
+            await finish(self, number, receipt, **kwargs)
+        Path({str(marker)!r}).touch()
+        await asyncio.Event().wait()
+    return await finish(self, number, receipt, **kwargs)
+
+def retain(self, binding, key, proof):
+    save(self, binding, key, proof)
+    if binding['number'] == {attempt}:
+        Path({str(marker)!r}).touch()
+        import threading
+        threading.Event().wait()
+
+def before_admission(self, binding):
+    Path({str(marker)!r}).touch()
+    import threading
+    threading.Event().wait()
+
+if {boundary!r} == 'before-admission':
+    DarwinParentSpending.attempt = before_admission
+elif {boundary!r} in ('settled-tool', 'after-proposal'):
+    FlyDarwinAttempts.finish = hold
+else:
+    DarwinParentSpending._save = retain
+main()
+"""]
+
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        if boundary == "streamed-tool":
+            with profile.open("a") as settings:
+                settings.write("headless_stream_decision_bytes = 4096\n")
+        ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
+        if boundary == "streamed-tool":
+            RouteScheduler(ledger.journal, str(workspace)).set_route_limit("deepseek", replacement.MODEL, 1)
+        budget = ledger.create(500_000_000, 256)
+        turn = cut(workspace, env, profile, ["--engine", "darwin", "--record-turn", "--budget", budget,
+                   "--output-format", "jsonl", "--allowed-tools", "write_file", "-p", "Write the result once."],
+                   marker.is_file, cli=launcher, timeout=85)
+        assert len(sent) == attempt and not target.exists()
+        before = ledger.status(budget, attempts=True)["attempts"]
+        assert len(before) == attempt
+        if attempt:
+            assert before[-1]["state"] == ("settled" if boundary in {"settled-tool", "after-proposal"} else "started")
+        recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json", timeout=85)
+        assert recovery.returncode == 0, recovery.stderr
+        recovery = json.loads(recovery.stdout)
+        assert recovery["parent_budget_id"] == budget
+        saved_reply = bool(attempt) and boundary != "after-proposal"
+        assert recovery.get("parent_phase", {}).get("reply_saved", False) is saved_reply
+        assert recovery["recovery"]["kind"] == ("recover_provider_reply" if saved_reply else "resume")
+        assert "--retry-provider-at" not in recovery["recovery"]["command"]
+
+        if boundary == "settled-tool":
+            original = profile.read_text()
+            drift = Script()
+            with replacement.serve(drift) as changed:
+                profile.write_text(original.replace(endpoint, changed))
+                refused = invoke(workspace, env, profile, "--resume-turn", turn, timeout=85)
+                assert refused.returncode and "configuration changed" in refused.stderr.lower(), refused.stderr
+                assert not drift.requests and len(sent) == attempt
+            profile.write_text(original)
+
+        resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=85)
+        assert resumed.returncode == 0 and not provider.failures, (resumed.stdout, resumed.stderr, provider.failures)
+        output = json.loads(resumed.stdout)
+        assert output["response"] == text and target.read_text() == "Confirmed result\n"
+        assert len([effect for effect in output["native_effects"] if effect["tool"] == "write_file"]) == 1
+        assert sent.count("plan") == sent.count("tool") == sent.count("final") == 1
+        settled = ledger.status(budget, attempts=True)["attempts"]
+        assert len(settled) == len(sent) and all(row["state"] == "settled" for row in settled)
+        assert [r["id"] for r in settled[:attempt]] == [r["id"] for r in before]
+        assert ledger.status(budget, by_workload=True)["workloads"]["darwin-parent"]["attempts"] == len(sent)
+        with ledger.journal.transaction() as db:
+            assert not db.execute("SELECT 1 FROM darwin_guarded_replies WHERE turn=?", (turn,)).fetchone()
+            if boundary == "streamed-tool":
+                states = [row["state"] for row in db.execute("SELECT state FROM swarm_slots WHERE batch=?", (turn,))]
+                assert states and "started" not in states and "queued" not in states
+
+
+def test_guarded_parent_budget_extension_preserves_completed_plan(tmp_path):
+    from llmcore.model_cards.registry import ModelCardRegistry
+    from llmcore.routing.reservations import SpendQuote
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    provider = Script()
+    phases = []
+
+    def respond(body):
+        planning = "strategic planning agent" in json.dumps(body["messages"])
+        phases.append("plan" if planning else "answer")
+        return "1. Deliver the answer." if planning else "Final Answer: The original plan was retained."
+
+    provider.answer = respond
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        registry = ModelCardRegistry()
+        registry.load(user_path=tmp_path / "cards")
+        card = registry.get("deepseek", replacement.MODEL)
+        cap = SpendQuote.from_card("deepseek", replacement.MODEL, card, 256).ceiling_nusd
+        ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
+        budget = ledger.create(cap, 256)
+        original = invoke(workspace, env, profile, "--engine", "darwin", "--record-turn", "--budget", budget,
+                          "--output-format", "json", "-p", "Answer according to the plan.", timeout=85)
+        result = json.loads(original.stdout)
+        assert result["termination_reason"] == "budget_denied" and phases == ["plan"]
+        [plan_charge] = ledger.status(budget, attempts=True)["attempts"]
+        assert plan_charge["state"] == "settled"
+        ledger.extend(budget, cap * 3)
+        resumed = invoke(workspace, env, profile, "--resume-turn", result["turn_id"], "--output-format", "json", timeout=85)
+        assert resumed.returncode == 0 and not provider.failures, (resumed.stdout, resumed.stderr, provider.failures)
+        assert json.loads(resumed.stdout)["response"] == "The original plan was retained."
+        assert phases == ["plan", "answer"]
+        assert ledger.status(budget, attempts=True)["attempts"][0] == plan_charge
+
+
+def test_guarded_parent_does_not_resend_without_a_retained_reply(tmp_path):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    provider = Script()
+    provider.answer = lambda _: "1. Plan a guarded reply."
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        with profile.open("a") as settings:
+            settings.write("headless_guarded_reply_bytes = 64\n")
+        ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
+        budget = ledger.create(500_000_000, 256)
+        initial = invoke(workspace, env, profile, "--engine", "darwin", "--record-turn", "--budget", budget,
+                         "-p", "Answer once.", "--output-format", "json", timeout=85)
+        state = json.loads(initial.stdout)
+        turn = state["turn_id"]
+        assert state["termination_reason"] == "guarded_reply_unconfirmed"
+        [charge] = ledger.status(budget, attempts=True)["attempts"]
+        assert charge["state"] == "settled"
+        report = json.loads(invoke(workspace, env, profile, "turn", "recovery", turn, "--json", timeout=85).stdout)
+        assert report["recovery"]["kind"] == "inspect" and report["parent_phase"]["reply_saved"] is False
+        resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=85)
+        assert json.loads(resumed.stdout)["termination_reason"] == "guarded_reply_unconfirmed"
+        assert len(provider.requests) == 1 and ledger.status(budget, attempts=True)["attempts"] == [charge]
+
+
+def test_guarded_parent_recovers_schema_repair_at_model_attempt_limit(tmp_path):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    schema = workspace / "contract.json"
+    schema.write_text(json.dumps({"type": "object", "properties": {"status": {"type": "string"}}, "required": ["status"]}))
+    provider = Script()
+    phases = []
+
+    def respond(body):
+        wire = json.dumps(body["messages"])
+        if "strategic planning agent" in wire:
+            phases.append("plan")
+            return "1. Return the result."
+        if "The previous final answer did not satisfy the JSON Schema" in wire:
+            phases.append("repair")
+            return '{"status":"recovered"}'
+        phases.append("answer")
+        return 'Final Answer: {"status":7}'
+
+    marker = tmp_path / "cut"
+    launcher = [sys.executable, "-c", f"""
+import threading
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_parent_spending import DarwinParentSpending
+
+save = DarwinParentSpending._save
+
+def retain(self, binding, key, proof):
+    save(self, binding, key, proof)
+    if binding['phase'] == 'response_repair':
+        Path({str(marker)!r}).touch()
+        threading.Event().wait()
+
+DarwinParentSpending._save = retain
+main()
+"""]
+    provider.answer = respond
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        profile.write_text(profile.read_text().replace("headless_max_model_attempts = 12", "headless_max_model_attempts = 2"))
+        ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
+        budget = ledger.create(500_000_000, 256)
+        turn = cut(workspace, env, profile, ["--engine", "darwin", "--record-turn", "--budget", budget,
+                   "--response-schema", str(schema), "--output-format", "jsonl", "-p", "Report a status."],
+                   marker.is_file, cli=launcher, timeout=85)
+        assert phases == ["answer", "repair"]
+        resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=85)
+        assert resumed.returncode == 0 and not provider.failures, (resumed.stdout, resumed.stderr, provider.failures)
+        assert json.loads(resumed.stdout)["structured_response"] == {"status": "recovered"}
+        assert phases == ["answer", "repair"]
+        assert [row["state"] for row in ledger.status(budget, attempts=True)["attempts"]] == ["settled"] * 2

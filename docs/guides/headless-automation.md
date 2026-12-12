@@ -109,6 +109,17 @@ wairu-next budget show "$budget" --by-workload
 set with `--max-output-tokens`). Budgets live in the workspace journal and
 can be shared by turns, swarms, and councils.
 
+Add `--engine darwin` to the command above to cover the recorded parent
+cycle on a direct card-priced native route. The parent stores a verified
+reply and its spending evidence before using it. Run `wairu turn recovery
+TURN_ID` to see whether the phase has a saved reply, then use
+`wairu --resume-turn TURN_ID` to reopen it. Extend an exhausted budget
+with `wairu budget extend` to keep the same plan and prior charges.
+`[wairu.darwin].headless_guarded_reply_bytes` controls the bounded private
+reply storage. If only a charge is available, recovery shows the attempt
+for inspection. Parent pools and managed generation billing have separate
+transport requirements. Council and Swarm grants keep their own budgets.
+
 ## Pattern 5: structured answers
 
 ```sh

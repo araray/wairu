@@ -15,6 +15,7 @@ from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, pend
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
 from wairu.sessions.darwin_attempts import read_fly_attempts
+from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_SPEND
 from wairu.sessions.darwin_retry import (
     REQUEST_PIN,
     RESEND_OF,
@@ -43,6 +44,7 @@ DARWIN_HEADLESS_STREAM_RESEND_VERSION = 12
 DARWIN_HEADLESS_SWARM_VERSION = 13
 DARWIN_HEADLESS_SWARM_STREAM_VERSION = 14
 DARWIN_HEADLESS_COUNCIL_VERSION = 15
+DARWIN_HEADLESS_GUARDED_VERSION = 16
 _HEADLESS_SWARM_VERSIONS = (DARWIN_HEADLESS_SWARM_VERSION, DARWIN_HEADLESS_SWARM_STREAM_VERSION)
 _HEADLESS_STREAM_VERSIONS = (DARWIN_HEADLESS_STREAM_VERSION, DARWIN_HEADLESS_STREAM_RESEND_VERSION,
                              DARWIN_HEADLESS_SWARM_STREAM_VERSION)
@@ -150,6 +152,8 @@ class DarwinRecording:
         self.extra: dict = {}
         self.attempts: dict[int, dict] = {}
         self.attempt_sequences: dict[int, int] = {}
+        self.parent_attempts: dict[int, dict] = {}
+        self.parent_phase_anchor = 0
         self.provider_request_pins: dict[int, str] = {}
         self.provider_resends: dict[int, int] = {}
         self.provider_retry_authorizations: dict[int, dict] = {}
@@ -232,7 +236,8 @@ class DarwinRecording:
     @property
     def binds_coordination_at_dispatch(self) -> bool:
         version = self.base_version
-        return version in (DARWIN_COORDINATION_HOOK_VERSION, *_HEADLESS_SWARM_VERSIONS, DARWIN_HEADLESS_COUNCIL_VERSION) or (
+        return version in (DARWIN_COORDINATION_HOOK_VERSION, *_HEADLESS_SWARM_VERSIONS, DARWIN_HEADLESS_COUNCIL_VERSION,
+                           DARWIN_HEADLESS_GUARDED_VERSION) or (
             version in (INTERACTIVE_DARWIN_RESPONSE_VERSION, *_EDITOR_VERSIONS)
             and bool(self.opening.get("private_council_scope") or self.opening.get("swarm_scope"))
         )
@@ -282,12 +287,12 @@ class DarwinRecording:
             supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION, DARWIN_COORDINATION_OBSERVATION_VERSION,
                           DARWIN_COORDINATION_HOOK_VERSION, schema_version, *_EDITOR_VERSIONS)
                          if interactive else (1, schema_version, *_HEADLESS_STREAM_VERSIONS, *_HEADLESS_SWARM_VERSIONS,
-                                              DARWIN_HEADLESS_COUNCIL_VERSION))
+                                              DARWIN_HEADLESS_COUNCIL_VERSION, DARWIN_HEADLESS_GUARDED_VERSION))
             version = _base_recording_version(body.get("version"))
             if type(version) is not int or version not in supported:
                 raise ValueError("This Darwin turn uses an unsupported recording version.")
             streamed = not interactive and headless_stream_decision_limit(body.get("darwin_config", {})) > 0
-            if not interactive and version != DARWIN_HEADLESS_COUNCIL_VERSION and streamed != (
+            if not interactive and version not in (DARWIN_HEADLESS_COUNCIL_VERSION, DARWIN_HEADLESS_GUARDED_VERSION) and streamed != (
                 version in _HEADLESS_STREAM_VERSIONS
             ):
                 raise ValueError("Invalid recorded headless Darwin stream limit.")
@@ -296,7 +301,7 @@ class DarwinRecording:
             ):
                 headless_stream_retry_limit(body["darwin_config"])
             if not interactive:
-                if version in _HEADLESS_SWARM_VERSIONS or (version == DARWIN_HEADLESS_COUNCIL_VERSION
+                if version in _HEADLESS_SWARM_VERSIONS or (version in (DARWIN_HEADLESS_COUNCIL_VERSION, DARWIN_HEADLESS_GUARDED_VERSION)
                                                           and {"swarm_scope", "swarm_session_id"} & body.keys()):
                     from wairu.sessions.swarm_parent import validate_headless_darwin_swarm_scope
 
@@ -305,7 +310,8 @@ class DarwinRecording:
                     validate_headless_darwin_swarm_scope(body["swarm_scope"])
                 elif {"swarm_scope", "swarm_session_id"} & body.keys():
                     raise ValueError("Unexpected Swarm authority in this headless Darwin recording.")
-                if version == DARWIN_HEADLESS_COUNCIL_VERSION:
+                if version == DARWIN_HEADLESS_COUNCIL_VERSION or (version == DARWIN_HEADLESS_GUARDED_VERSION
+                        and {"private_council_scope", "private_council_deadline"} & body.keys()):
                     from wairu.sessions.private_council import admission_from_scope
 
                     scope = body.get("private_council_scope")
@@ -340,8 +346,16 @@ class DarwinRecording:
                 if (not isinstance(arguments := body.get("verifier_arguments"), dict)
                         or not valid_check_command(arguments.get("command"))):
                     raise ValueError("The recorded Darwin verifier is missing its command.")
-            if FlyDarwinRoute.from_extra(body) is None:
+            if (route := FlyDarwinRoute.from_extra(body)) is None:
                 raise ValueError("The Darwin turn has no saved route.")
+            if version == DARWIN_HEADLESS_GUARDED_VERSION:
+                from wairu.sessions.darwin_parent_spending import validate_parent_spend
+
+                validate_parent_spend(body.get(PARENT_SPEND), route, config)
+                if body.get("attachments"):
+                    raise ValueError("Guarded Darwin parent turns require text-only input.")
+            elif PARENT_SPEND in body:
+                raise ValueError("Unexpected Darwin parent spending authority.")
             editor = interactive and version in _EDITOR_VERSIONS
             if (editor and body.get("editor_buffer_guard") is not True) or (not editor and "editor_buffer_guard" in body):
                 raise ValueError("Invalid recorded Darwin editor authority.")
@@ -353,7 +367,8 @@ class DarwinRecording:
                     config.get(name) is True for name in ("headless_observe_shell_results", "headless_observe_file_edits")
                 )
                 if body["local_hook_recovery"] is not True or not (
-                    interactive or headless_effect or version in (*_HEADLESS_SWARM_VERSIONS, DARWIN_HEADLESS_COUNCIL_VERSION)
+                    interactive or headless_effect or version in (*_HEADLESS_SWARM_VERSIONS, DARWIN_HEADLESS_COUNCIL_VERSION,
+                                                                  DARWIN_HEADLESS_GUARDED_VERSION)
                 ):
                     raise ValueError("Invalid recorded Darwin local hook policy.")
             if SHARED_DARWIN_PAUSE in body and (not interactive or body[SHARED_DARWIN_PAUSE] is not True):
@@ -402,7 +417,8 @@ class DarwinRecording:
             elif "editor_images" in body:
                 raise ValueError("Unexpected editor images in a Darwin recording.")
             if version == schema_version or (
-                (editor or version in (*_HEADLESS_STREAM_VERSIONS, *_HEADLESS_SWARM_VERSIONS, DARWIN_HEADLESS_COUNCIL_VERSION))
+                (editor or version in (*_HEADLESS_STREAM_VERSIONS, *_HEADLESS_SWARM_VERSIONS, DARWIN_HEADLESS_COUNCIL_VERSION,
+                                       DARWIN_HEADLESS_GUARDED_VERSION))
                 and "response_contract" in body
             ):
                 self.response_contract = DarwinResponse.from_record(body.get("response_contract"))
@@ -455,6 +471,17 @@ class DarwinRecording:
                     if "structured_outcome" in body:
                         self.response_contract.check_outcome(body["structured_outcome"])
                 saved = read_fly_attempts(body, self.writer.workspace, self.session_id)
+                if PARENT_ATTEMPT in body:
+                    from wairu.sessions.darwin_parent_spending import validate_parent_attempt
+
+                    binding = body[PARENT_ATTEMPT]
+                    validate_parent_attempt(self, binding, saved["recent"][-1] if saved and saved["recent"] else {})
+                    self.parent_attempts[binding["number"]] = binding
+                elif (PARENT_SPEND in self.opening and saved and saved["recent"]
+                      and saved["started"] > len(self.attempts)):
+                    raise ValueError("Guarded Darwin started a phase without its spending binding.")
+                if "state" in body and PARENT_SPEND in self.opening:
+                    self.parent_phase_anchor = len(self.parent_attempts)
                 if RESEND_OF in body:
                     original = body[RESEND_OF]
                     if (type(original) is not int or original != self.unconfirmed_provider_attempt
@@ -742,7 +769,16 @@ class DarwinRecording:
             from wairu.sessions.darwin_stream import DarwinStop
 
             raise DarwinStop("awaiting_question", "Settle the recorded question before advancing Darwin.")
-        await self._append("darwin.checkpoint", extra, before_insert=before_insert)
+        guard = before_insert
+        if "state" in extra and PARENT_SPEND in self.opening:
+            from wairu.sessions.darwin_parent_spending import discard_parent_replies
+
+            def guard(db):
+                if before_insert is not None:
+                    before_insert(db)
+                discard_parent_replies(db, self.writer.id, len(self.parent_attempts))
+
+        await self._append("darwin.checkpoint", extra, before_insert=guard)
 
     async def open_question(self, kind: str, request: dict):
         from wairu.sessions.turn_pausing import require_no_pause
@@ -762,6 +798,10 @@ class DarwinRecording:
         if self.opening.get("darwin_steering") == 1:
             result = {**result, "darwin_steering": 1}
         discard = partial(discard_headless_stream_request, turn=self.writer.id) if self.pins_headless_stream_requests else None
+        if PARENT_SPEND in self.opening:
+            from wairu.sessions.darwin_parent_spending import discard_parent_replies
+
+            discard = partial(discard_parent_replies, turn=self.writer.id)
         await self._append("darwin.completed", result, before_insert=discard)
 
     async def record_operator_interrupt(self):
@@ -937,6 +977,7 @@ class DarwinRecording:
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
             "pending_provider_at": self.unconfirmed_provider_attempt,
+            **({"parent_budget_id": scope["budget"]} if (scope := self.opening.get(PARENT_SPEND)) else {}),
             **({"native_decision_stream_bytes": stream_bytes} if stream_bytes else {}),
             **({"swarm_reviewer": {"route": worker["grant"], "budget_id": worker_scope["budget_id"],
                                    "guarded": worker_scope["guarded_streams"]}}
@@ -1035,7 +1076,7 @@ class DarwinRecording:
                 message += self._headless_hook_skip_hint()
             raise ValueError(message)
         latest = self.attempts.get(len(self.attempts))
-        if (latest and latest.get("phase") == "response_repair" and latest.get("outcome") == "failed"
+        if (PARENT_SPEND not in self.opening and latest and latest.get("phase") == "response_repair" and latest.get("outcome") == "failed"
                 and self.extra.get("response_repair") and not self.extra.get("structured_outcome")):
             raise ValueError("The recorded Darwin response correction failed. Inspect its provider attempt before starting a new turn.")
 
@@ -1045,6 +1086,10 @@ class DarwinRecording:
 
     def assert_can_resume(self, retry_provider_at: int | None):
         self.check_resume_boundary()
+        if PARENT_SPEND in self.opening:
+            if retry_provider_at is not None:
+                raise ValueError("Use --resume-turn to recover a guarded phase from its original spending receipt.")
+            return
         pending = self.unconfirmed_provider_attempt
         if pending is not None and retry_provider_at != pending:
             resume = ("/resume-turn" if self.writer.category == INTERACTIVE_DARWIN_RECORDING

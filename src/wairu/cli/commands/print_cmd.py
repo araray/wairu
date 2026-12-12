@@ -763,7 +763,10 @@ def print_command(
         if council_preset is not None and council_budget is None:
             print("Error: Headless Darwin private Council requires its own --council-budget.", file=sys.stderr)
             return EXIT_FATAL
-        if any((budget, pool, route, preview_context, spec_workflow_scope,
+        if pool is not None:
+            print("Error: Recorded Darwin parent spending currently requires a direct provider and model.", file=sys.stderr)
+            return EXIT_FATAL
+        if any((route, preview_context, spec_workflow_scope,
                 pin_task, allow_steering, allow_questions, review_tools, require_edit,
                 retry_read_timeout, reserve_check_round)):
             print("Error: These Lite turn options are unavailable for recorded Darwin turns.", file=sys.stderr)
@@ -792,6 +795,7 @@ def print_command(
                 "response_schema": response_schema, "native_response_repair": native_response_repair,
                 "darwin_swarm_scope": swarm_scope, "swarm_retry": swarm_recovery,
                 "darwin_swarm_route": swarm_route, "darwin_swarm_budget": swarm_budget,
+                "darwin_parent_budget": budget,
                 "council_preset": council_preset, "council_budget": council_budget,
                 "council_settings": wairu_config.get("council", {}),
                 "coordination_settings": wairu_config.get("coordination", {}),
@@ -1434,6 +1438,7 @@ async def _run_headless(
     darwin_swarm_scope: dict | None = None,
     darwin_swarm_route: str | None = None,
     darwin_swarm_budget: str | None = None,
+    darwin_parent_budget: str | None = None,
     validate_config: Callable[[Any], None] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
@@ -1623,7 +1628,10 @@ async def _run_headless(
 
             await bind_headless_context(llmcore, receipts, enrollment.get("member_route"))
         darwin_session_start = True
+        parent_spend = None
         if darwin_recording is not None:
+            from wairu.sessions.darwin_parent_spending import PARENT_SPEND, DarwinParentSpending, prepare_parent_spend
+            from wairu.sessions.darwin_recording import headless_stream_decision_limit
             from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 
             if not darwin_recording.opening:
@@ -1632,8 +1640,8 @@ async def _run_headless(
                 from wairu.sessions.darwin_approval import edit_preview_bytes
                 from wairu.sessions.darwin_read_observation import read_observation_limit
                 from wairu.sessions.darwin_recording import (
-                    DARWIN_HEADLESS_COUNCIL_VERSION, DARWIN_HEADLESS_STREAM_RESEND_VERSION, DARWIN_HEADLESS_SWARM_STREAM_VERSION,
-                    DARWIN_HEADLESS_SWARM_VERSION, headless_stream_decision_limit,
+                    DARWIN_HEADLESS_COUNCIL_VERSION, DARWIN_HEADLESS_GUARDED_VERSION, DARWIN_HEADLESS_STREAM_RESEND_VERSION,
+                    DARWIN_HEADLESS_SWARM_STREAM_VERSION, DARWIN_HEADLESS_SWARM_VERSION,
                 )
                 from wairu.sessions.darwin_retry import headless_stream_retry_limit
                 from wairu.sessions.darwin_stream import reflection_context_enabled, supports_native_decision_stream
@@ -1687,6 +1695,13 @@ async def _run_headless(
                     and (getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False))
                 )
                 route = FlyDarwinRoute.from_client(llmcore, provider, model)
+                parent_scope = None
+                if darwin_parent_budget is not None:
+                    parent_scope = await asyncio.to_thread(
+                        prepare_parent_spend, llmcore, darwin_recording, route, darwin_parent_budget, recorded_config,
+                        stream=bool(headless_stream_decision_limit(recorded_config)),
+                    )
+                    version = DARWIN_HEADLESS_GUARDED_VERSION
                 if darwin_swarm_route is not None or darwin_swarm_budget is not None:
                     from wairu.sessions.darwin_swarm import prepare_headless_darwin_swarm
 
@@ -1699,6 +1714,7 @@ async def _run_headless(
                     "request_guidance": request_guidance, "darwin_config": recorded_config,
                     "verifier_arguments": darwin_verifier, "effort": route_options.get("effort"),
                     "listed_effort": route_options.get("listed_effort", False), "isolated_key": key_from_dotenv is not None,
+                    **({PARENT_SPEND: parent_scope} if parent_scope is not None else {}),
                     **({"local_hook_recovery": True} if recover_hooks else {}),
                     **({"response_contract": answer_contract.record} if answer_contract else {}),
                     **({"swarm_scope": darwin_swarm_scope, "swarm_session_id": session_id}
@@ -1711,6 +1727,12 @@ async def _run_headless(
                 if stream:
                     stream.turn_id = darwin_recording.writer.id
                     stream.emit("turn.opened", engine="darwin")
+            if PARENT_SPEND in darwin_recording.opening:
+                parent_spend = await asyncio.to_thread(
+                    DarwinParentSpending, llmcore, darwin_recording, provider=provider, model=model,
+                    stream=bool(headless_stream_decision_limit(darwin_recording.opening["darwin_config"])),
+                )
+                await parent_spend.bind_schedule()
             if recorder is not None:
                 from wairu.sessions.trace_catalog import index_capture
 
@@ -1797,6 +1819,7 @@ async def _run_headless(
                 initial_context=workspace_guidance_as_context(request_guidance) if request_guidance else "",
                 **({"verifier_arguments": darwin_verifier} if darwin_verifier is not None else {}),
                 **({"recording": darwin_recording} if darwin_recording is not None else {}),
+                **({"parent_spend": parent_spend} if parent_spend is not None else {}),
                 **({"response_contract": answer_contract} if answer_contract is not None else {}),
                 **({"swarm": darwin_swarm, "swarm_retry": swarm_retry} if darwin_swarm is not None else {}),
                 **({"private_council": council_source} if council_source is not None and darwin_recording is not None else {}),
@@ -2391,6 +2414,7 @@ async def _run_headless_darwin(
     swarm=None,
     swarm_retry=None,
     private_council=None,
+    parent_spend=None,
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
 
@@ -2479,6 +2503,7 @@ async def _run_headless_darwin(
                 **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
                 **({"trace": recorder} if recorder is not None else {}),
                 **({"recording": recording} if recording is not None else {}),
+                **({"parent_spend": parent_spend} if parent_spend is not None else {}),
                 **({"swarm": swarm, "swarm_retry": swarm_retry} if swarm is not None else {}),
                 **({"private_council": private_council} if private_council is not None else {}),
                 **({"response_contract": response_contract, "response_snapshot_limits": snapshot_limits(darwin_config),

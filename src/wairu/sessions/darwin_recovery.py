@@ -15,7 +15,7 @@ def inspect_headless_darwin_recovery(recording, *, config_path=None):
     kind, detail, command = _next_boundary(recording, snapshot)
     if config_path is not None:
         command = [command[0], "--config", str(config_path), *command[1:]]
-    if kind in {"resume", "retry_provider", "recover_swarm"} and recording.opening.get("isolated_key"):
+    if kind in {"resume", "retry_provider", "recover_provider_reply", "recover_swarm"} and recording.opening.get("isolated_key"):
         command = [*command, "--key-from-dotenv", "KEY_FILE", "KEY_VARIABLE"]
         snapshot["requires_dotenv_key"] = True
     snapshot["recovery"] = {"kind": kind, "detail": detail, "command": command}
@@ -47,7 +47,16 @@ def _next_boundary(recording, snapshot):
     if (deadline := recording.opening.get("deadline")) is not None and deadline <= time.time():
         return "inspect", "The recorded cycle deadline has elapsed. Review the saved work.", inspect
 
-    if (attempt := snapshot["pending_provider_at"]) is not None:
+    if "parent_budget_id" in snapshot:
+        from wairu.sessions.darwin_parent_spending import parent_recovery_status
+
+        if attempt := parent_recovery_status(recording):
+            snapshot["parent_phase"] = attempt
+            if attempt["reply_saved"]:
+                return "recover_provider_reply", f"Check the saved guarded reply for phase {attempt['number']} and its charge.", resume
+            if attempt["charge_state"] is not None:
+                return "inspect", f"Guarded phase {attempt['number']} has a charge record but no saved reply.", inspect
+    elif (attempt := snapshot["pending_provider_at"]) is not None:
         limit = recording.opening.get("darwin_config", {}).get("headless_max_model_attempts")
         if limit is not None and len(recording.attempts) >= limit:
             return "inspect", "The recorded model-attempt limit is exhausted. Review the unconfirmed request.", inspect

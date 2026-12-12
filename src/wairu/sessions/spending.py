@@ -36,6 +36,7 @@ _OPENROUTER_ACCOUNTING: ContextVar[tuple[str, Callable | None, bool] | None] = C
 )
 SPEND_WORKLOAD_LABELS = {
     "coding": "Coding turns",
+    "darwin-parent": "Darwin parent turns",
     "swarm": "Swarm workers",
     "council": "Councils",
     "participant": "Conversation participants",
