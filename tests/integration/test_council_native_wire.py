@@ -541,8 +541,10 @@ main()
         assert finished.stdout.startswith("{"), (finished.stdout, finished.stderr, script.failures)
         memo = json.loads(finished.stdout)
         assert len(script.requests) == 2 and not script.failures
-        assert all(row["body"]["max_tokens"] == 150 and row["body"].get("thinking_token_budget") == (None if sdk else 50)
-                   for row in script.requests)
+        for request, route in zip(script.requests, routes, strict=True):
+            body = request["body"]
+            cap = "max_completion_tokens" if route == "kimi" else "max_tokens"
+            assert body[cap] == 150 and body.get("thinking_token_budget") == (None if sdk else 50)
         first, second = memo["seats"]
         assert first.get("completion_recovered", False) is cut
         assert second["status"] == "voted" and second["usage"]["reasoning_tokens"] == 25
