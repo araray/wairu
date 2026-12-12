@@ -20,7 +20,7 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.spending import BudgetLedger
-from wairu.sessions.swarm_submissions import operator_manifest, read_manifest
+from wairu.sessions.swarm_submissions import read_manifest
 from wairu.sessions.swarm_tasks import MAX_TASKS, _validate_dependencies
 from wairu.sessions.tower_artifacts import artifact_address, changes_requested, deliverables
 from wairu.sessions.tower_findings import FINDINGS_PROTOCOL, valid_finding_selection
@@ -262,7 +262,7 @@ def _landed(tower, assignment, progress, head, *, historical=False):
 
 def _view(tower, identifier, events, *, historical_landings=False):
     plan = events[0]["body"]
-    state, _ = tower._snapshot()
+    state, _ = tower._snapshot(include_owners=False)
     head = tower.worktrees._ref(plan["target"])
     paused = _paused(events)
     active = state["enabled"] and state["base"] == plan["target"] and _ancestor(tower, plan["anchor"], head)
@@ -273,9 +273,9 @@ def _view(tower, identifier, events, *, historical_landings=False):
     pending = None
     for wave in waves:
         batch = wave.get("batch")
-        has_batch = batch and operator_manifest(tower.journal, plan["workspace"], batch)
-        launch, roster = batch_status(tower, batch) if has_batch else (None, None)
-        if not has_batch:
+        status = batch_status(tower, batch, workspace=plan["workspace"]) if batch else None
+        launch, roster = status or (None, None)
+        if status is None:
             pending = wave
         for ordinal, mission in enumerate(wave["missions"], 1):
             row = rows[mission]

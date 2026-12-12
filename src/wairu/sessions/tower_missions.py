@@ -322,12 +322,21 @@ def launch_record(tower, batch):
     return operator_manifest(tower.journal, workspace, batch)["operator_submission"]["tower"]
 
 
-def batch_status(tower, batch):
+def batch_status(tower, batch, *, workspace=None):
+    """Read a batch, allowing a planned wave in its known workspace to be unopened."""
     from wairu.sessions.swarm_receipts import read_swarm
     from wairu.sessions.tower_auto_commit import attach_commit_states
     from wairu.sessions.tower_auto_review import attach_review_states
 
-    plan = launch_record(tower, batch)
+    if workspace is None:
+        plan = launch_record(tower, batch)
+    else:
+        opening = operator_manifest(tower.journal, workspace, batch)
+        if opening is None:
+            return None
+        plan = opening["operator_submission"].get("tower")
+        if not plan or plan["repository"] != tower.workspace:
+            raise ValueError("Unknown Tower batch in this repository")
     roster = read_swarm(tower.journal, plan["workspace"], batch)
     attach_commit_states(tower, plan, roster)
     attach_review_states(tower, plan, roster)

@@ -21,7 +21,7 @@ def tower_identity(repository: str) -> str:
     return uuid5(NAMESPACE_URL, f"wairu:tower:{repository}").hex
 
 
-def tower_configuration(db, repository: str, identity: str):
+def tower_configuration(db, repository: str, identity: str, *, include_members=True):
     state = {"enabled": False, "base": None, "anchored_head": None, "through_seq": 0}
     members = set()
     for event in db.execute("""SELECT e.seq,e.kind,e.body FROM streams s JOIN events e ON e.stream=s.id
@@ -29,9 +29,11 @@ def tower_configuration(db, repository: str, identity: str):
         body = json.loads(event["body"])
         if event["kind"] == "tower.mode":
             state.update(body)
-        elif event["kind"] == "tower.enrolled":
+        elif include_members and event["kind"] == "tower.enrolled":
             members.add(body["assignment"])
         state["through_seq"] = event["seq"]
+    if not include_members:
+        return state, members
     categories = ",".join("?" for _ in WORKTREE_CATEGORIES)
     members.update(row["id"] for row in db.execute(f"""SELECT s.id FROM streams s
         JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind='worktree.reserved'
@@ -48,12 +50,12 @@ class Tower:
         identity = tower_identity(self.workspace)
         self.coordinator = JournalWriter(self.journal, self.workspace, "", _CATEGORY, identity)
 
-    def _snapshot(self):
+    def _snapshot(self, *, include_owners=True):
         state = {"enabled": False, "base": None, "anchored_head": None, "through_seq": 0}
         owners = {}
         with suppress(FileNotFoundError, UninitializedJournal), self.journal.transaction() as db:
             db.execute("BEGIN")
-            state, members = tower_configuration(db, self.workspace, self.coordinator.id)
+            state, members = tower_configuration(db, self.workspace, self.coordinator.id, include_members=include_owners)
             owners = {member: worktree_owner(db, member) for member in members}
         return state, owners
 
