@@ -4733,6 +4733,12 @@ byte limit, or set it to zero to disable single-file undo capture on new
 Darwin turns. Captures are skipped for editor handoffs, tool hooks, and
 images that contain recognized credentials.
 
+New recorded Lite and Darwin single-file edits verify the staged file's
+identity during recovery. `/diff` shows **publication unconfirmed** when the
+target matches the proposed bytes and the recorded write cannot be confirmed.
+The turn receives that result and can re-read the file. Undo leaves the
+independent write in place.
+
 ### Navigate code with a language server
 
 Add a profile to your Wairu config for a local language server you already use.
