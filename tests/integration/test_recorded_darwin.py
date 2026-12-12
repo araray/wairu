@@ -969,7 +969,7 @@ main()
             release.touch()
 
         def run(*args):
-            return invoke(workspace, env, profile, *args)
+            return invoke(workspace, env, profile, *args, timeout=90)
 
         def resume():
             return run("--resume-turn", turn, "--output-format", "json")
