@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from functools import partial
+from itertools import count
 from sqlite3 import Connection, Error as SQLiteError, OperationalError, Row
 from threading import Lock
 from typing import Callable, Generic, TypeVar
@@ -261,6 +262,7 @@ class _RouteWrites(Generic[_Request, _Result]):
 
 
 _CapacityKey = tuple[str, str | None, str | None]
+_CapacityListener = tuple[int, asyncio.AbstractEventLoop, asyncio.Event]
 _capacity_wakes = WeakValueDictionary()
 _capacity_wakes_lock = Lock()
 
@@ -270,18 +272,20 @@ class _CapacityWakes:
 
     def __init__(self):
         self._lock = Lock()
-        self._listeners: dict[_CapacityKey, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
+        self._order = count()
+        self._listeners: dict[_CapacityKey, set[_CapacityListener]] = {}
 
     @contextmanager
     def listen(self, workspace: str, provider: str, model: str, *, batch: str | None = None):
         event = asyncio.Event()
-        listener = (asyncio.get_running_loop(), event)
+        loop = asyncio.get_running_loop()
         keys: set[_CapacityKey] = {
             (workspace, provider, model), (workspace, provider, None), (ACCOUNT_SCOPE, provider, None),
         }
         if batch is not None:
             keys.add((workspace, None, batch))
         with self._lock:
+            listener = (next(self._order), loop, event)
             for key in keys:
                 self._listeners.setdefault(key, set()).add(listener)
         try:
@@ -312,12 +316,21 @@ class _CapacityWakes:
         yield keys
         with self._lock:
             listeners = {listener for key in keys for listener in self._listeners.get(key, ())}
-        for loop, event in listeners:
+        events_by_loop: dict[asyncio.AbstractEventLoop, list[asyncio.Event]] = {}
+        # Older local subscriptions check first. The SQLite ticket still governs admission.
+        for _, loop, event in sorted(listeners):
+            events_by_loop.setdefault(loop, []).append(event)
+        for loop, events in events_by_loop.items():
             try:
-                loop.call_soon_threadsafe(event.set)
+                loop.call_soon_threadsafe(self._signal, events)
             except RuntimeError:
                 # The owning loop can close before a committed release is published.
                 continue
+
+    @staticmethod
+    def _signal(events: list[asyncio.Event]) -> None:
+        for event in events:
+            event.set()
 
 
 def _local_capacity_wakes(journal: SessionJournal) -> _CapacityWakes:

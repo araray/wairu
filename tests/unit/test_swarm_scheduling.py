@@ -763,6 +763,48 @@ async def test_grouped_slot_releases_retry_the_same_tickets_and_publish_after_co
 
 
 @pytest.mark.asyncio
+async def test_local_capacity_wakes_notify_a_loop_once_in_subscription_order(tmp_path, monkeypatch):
+    scheduler = RouteScheduler(SessionJournal(tmp_path), "repo")
+    wakes = scheduler._capacity_wakes
+    loop = asyncio.get_running_loop()
+    publish = loop.call_soon_threadsafe
+    calls = []
+    awakened = []
+
+    def record(callback, *args, **kwargs):
+        calls.append(callback)
+        return publish(callback, *args, **kwargs)
+
+    async def wait(position, event):
+        await event.wait()
+        awakened.append(position)
+
+    with ExitStack() as stack:
+        events = [
+            stack.enter_context(wakes.listen("repo", provider, "text"))
+            for provider in ("peer", "main", "peer", "main")
+        ]
+        unrelated = stack.enter_context(wakes.listen("repo", "unrelated", "text"))
+        tasks = [asyncio.create_task(wait(position, event)) for position, event in enumerate(events)]
+        try:
+            await asyncio.sleep(0)
+            with monkeypatch.context() as patch:
+                patch.setattr(loop, "call_soon_threadsafe", record)
+                with wakes.publish_after_commit() as keys:
+                    keys.update({("repo", "main", "text"), ("repo", "main", None), ("repo", "peer", None)})
+                    assert not calls and not any(event.is_set() for event in events)
+            assert len(calls) == 1
+            await asyncio.wait_for(asyncio.gather(*tasks), 5)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert awakened == [0, 1, 2, 3]
+    assert not unrelated.is_set()
+
+
+@pytest.mark.asyncio
 async def test_local_release_signals_matching_waiters_only_after_commit(tmp_path, monkeypatch):
     journal = SessionJournal(tmp_path)
     holder = RouteScheduler(journal, "first")
