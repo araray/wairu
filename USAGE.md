@@ -1590,6 +1590,9 @@ The JSON page contains a half-open byte range and its `base64` data. Wairu
 verifies the stored stream against the settled receipt on each read. The
 capture caps are 64 MiB per stream and 128 MiB per turn. The receipt reports
 the number of observed and retained bytes and any storage or quota gap.
+On Windows, the journal must be on a filesystem that supports Windows file
+ACLs. Retained files are created with a private access list. Reads check
+ownership and access on the opened objects before verifying their bytes.
 Artifact reads expire after 24 hours. A 512 MiB workspace limit includes
 retained files and active capture reservations. Wairu reclaims expired output
 and abandoned staging files before a new capture. On POSIX it also starts a

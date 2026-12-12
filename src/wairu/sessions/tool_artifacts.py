@@ -45,6 +45,11 @@ def _sync_directory(path: Path) -> None:
 
 
 def _private_directory(path: Path, *, create: bool = False) -> None:
+    if os.name == "nt":
+        from wairu.sessions.windows_output import private_directory
+
+        with private_directory(path, create=create):
+            return
     if create:
         try:
             path.mkdir(mode=0o700)
@@ -57,6 +62,26 @@ def _private_directory(path: Path, *, create: bool = False) -> None:
         hasattr(os, "getuid") and info.st_uid != os.getuid()
     ):
         raise OSError("Tool output directory is not private")
+
+
+def _stage_output(directory: Path):
+    if os.name == "nt":
+        from wairu.sessions.windows_output import stage_output
+
+        return stage_output(directory)
+    stream = tempfile.NamedTemporaryFile(mode="wb", dir=directory, suffix=".part", delete=False)
+    return stream, Path(stream.name)
+
+
+def _stamp_output(stream, stage: Path | None, expires: int) -> None:
+    published = expires - RETENTION_SECONDS
+    if os.name == "nt":
+        from wairu.sessions.windows_output import stamp_output
+
+        stamp_output(stream.fileno(), published)
+    else:
+        os.utime(stage if stage is not None else stream.fileno(), (published, published))
+    os.fsync(stream.fileno())
 
 
 def artifact_directory(journal_path: Path, turn_id: str) -> Path:
@@ -100,7 +125,11 @@ def _output_files(directory: Path) -> list[tuple[Path, os.stat_result]]:
         except FileNotFoundError:
             # A live publisher can have just renamed its staging file.
             continue
-        if not stat.S_ISREG(info.st_mode) or path.suffix not in {".bin", ".part"}:
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+            or path.suffix not in {".bin", ".part"}
+        ):
             raise OSError("Unexpected tool output directory entry")
         files.append((path, info))
     return files
@@ -261,16 +290,18 @@ class _SpillStream:
             return {**record, "gap": self.failure or "quota"}
         artifact_id = uuid4().hex
         final = directory / f"{artifact_id}.bin"
+        moved = False
         try:
             self.file.flush()
-            published = expires - RETENTION_SECONDS
-            os.utime(self.stage, (published, published))
-            os.fsync(self.file.fileno())
+            _stamp_output(self.file, self.stage, expires)
+            self.file.close()
             os.replace(self.stage, final)
+            moved = True
             _sync_directory(directory)
         except OSError:
-            with suppress(OSError):
-                final.unlink()
+            if moved:
+                with suppress(OSError):
+                    final.unlink()
             return {**record, "gap": "storage_error"}
         record.update(
             artifact_id=artifact_id,
@@ -324,10 +355,7 @@ class ShellOutputSpill:
                 self.remaining = max(0, TURN_LIMIT - used)
             if self.remaining:
                 for stream in self.streams.values():
-                    stream.file = tempfile.NamedTemporaryFile(
-                        mode="wb", dir=self.directory, suffix=".part", delete=False,
-                    )
-                    stream.stage = Path(stream.file.name)
+                    stream.file, stream.stage = _stage_output(self.directory)
         except (OSError, sqlite3.Error):
             for stream in self.streams.values():
                 stream.failure = "storage_error"
@@ -398,21 +426,21 @@ def publish_snapshot(
     try:
         if not granted or len(payload) > granted:
             raise ValueError("The artifact exceeds the available output quota")
-        with tempfile.NamedTemporaryFile(mode="wb", dir=directory, suffix=".part", delete=False) as sink:
-            stage = Path(sink.name)
-            try:
+        sink, stage = _stage_output(directory)
+        try:
+            with sink:
                 if sink.write(payload) != len(payload):
                     raise OSError("Short artifact write")
                 sink.flush()
-                published = expires - RETENTION_SECONDS
-                os.utime(stage, (published, published))
-                os.fsync(sink.fileno())
-                # A deterministic ID may already have a snapshot after process loss.
+                _stamp_output(sink, stage, expires)
+            # A deterministic ID may already have a snapshot after process loss.
+            if os.name == "nt":
+                stage.rename(final)
+            else:
                 os.link(stage, final)
-                stage.unlink()
-                _sync_directory(directory)
-            finally:
-                stage.unlink(missing_ok=True)
+            _sync_directory(directory)
+        finally:
+            stage.unlink(missing_ok=True)
     finally:
         if granted:
             with suppress(OSError, sqlite3.Error):
@@ -420,13 +448,21 @@ def publish_snapshot(
 
 
 @contextmanager
-def _open_retained_artifact(directory: Path, record: dict):
+def _open_retained_artifact(directory: Path, record: dict, *, writable=False):
     size = record["retained_bytes"]
     if time.time() >= record["expires_at"]:
         raise ArtifactExpired("Tool output expired")
+    path = directory / f"{UUID(record['artifact_id']).hex}.bin"
+    if os.name == "nt":
+        from wairu.sessions.windows_output import open_output
+
+        with open_output(directory, path, writable=writable) as stream:
+            if os.fstat(stream.fileno()).st_size != size:
+                raise ValueError("Tool output size differs from its receipt")
+            yield stream
+        return
     for parent in (directory.parent, directory):
         _private_directory(parent)
-    path = directory / f"{UUID(record['artifact_id']).hex}.bin"
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "rb") as stream:
         info = os.fstat(stream.fileno())
@@ -556,9 +592,7 @@ def recover_snapshot(directory: Path, record: dict, *, renew_expiry: bool = Fals
     except FileNotFoundError:
         return False
     if renew_expiry:
-        with _open_retained_artifact(directory, record) as stream:
-            published = record["expires_at"] - RETENTION_SECONDS
-            os.utime(stream.fileno(), (published, published))
-            os.fsync(stream.fileno())
+        with _open_retained_artifact(directory, record, writable=True) as stream:
+            _stamp_output(stream, None, record["expires_at"])
     _sync_directory(directory)
     return True
