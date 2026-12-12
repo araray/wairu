@@ -225,7 +225,7 @@ main()
                 if row["kind"] == "attempt.started" and "http_read_timeout" in row] == [8]
 
 
-@pytest.mark.parametrize("cut", ["queued", "deadline", "sent"])
+@pytest.mark.parametrize("cut", ["queued", "deadline", "grant-deadline", "sent"])
 def test_operator_swarm_recovers_tool_feedback_only_when_proved_unsent(tmp_path, cut):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import JournalWriter
@@ -235,8 +235,9 @@ def test_operator_swarm_recovers_tool_feedback_only_when_proved_unsent(tmp_path,
     workspace.mkdir()
     (workspace / "answer.txt").write_text("The fixture answer is 42.\n")
     feedback_seen, release_feedback = threading.Event(), threading.Event()
-    queued = cut != "sent"
+    queued = cut in ("queued", "deadline")
     expires = cut == "deadline"
+    expires_after_grant = cut == "grant-deadline"
 
     class Reviewer:
         def __init__(self):
@@ -255,6 +256,8 @@ def test_operator_swarm_recovers_tool_feedback_only_when_proved_unsent(tmp_path,
     script = Reviewer()
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
         cli = Path(sys.executable).with_name("wairu")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         scheduler = RouteScheduler(journal, str(workspace))
@@ -265,7 +268,17 @@ import asyncio
 import os
 from pathlib import Path
 from wairu.cli.main import main
+from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+admit = RouteScheduler.admit
+async def expire_feedback_grant(self, token, owner, provider, model):
+    delay = await admit(self, token, owner, provider, model)
+    if delay == 0 and owner.request_stream and Path('expire-feedback').exists():
+        owner.deadline = self.clock()
+    return delay
+
+RouteScheduler.admit = expire_feedback_grant
 
 original = RecordedWorkerTurn.add
 async def pause_after_read(self, kind, *args, **body):
@@ -302,6 +315,8 @@ main()
                     scheduler.start_generation(holder.id, 1)
                     member = scheduler.bind(holder.id, 1, 1, time.time() + 45)
                     assert scheduler.poll("occupier", member, "deepseek", fixture.MODEL) == 0
+                if expires_after_grant:
+                    (workspace / "expire-feedback").touch()
                 (workspace / "allow-feedback").touch()
                 if queued:
                     with journal.transaction() as db:
@@ -314,6 +329,11 @@ main()
                         failed = json.loads(out)["members"][0]
                         assert failed["state"] == "failed" and failed["result"]["timed_out"] is True
                         assert failed["dispatch_state"] == "saved_capacity_request"
+                elif expires_after_grant:
+                    out, err = child.communicate(timeout=25)
+                    assert child.returncode == 0, (out.decode(), err.decode())
+                    failed = json.loads(out)["members"][0]
+                    assert failed["state"] == "failed" and failed["dispatch_state"] == "saved_capacity_request"
                 else:
                     assert feedback_seen.wait(30)
             finally:
@@ -324,7 +344,7 @@ main()
             if queued:
                 scheduler.finish("occupier", "completed")
 
-        requests_before_resume = 1 if queued else 2
+        requests_before_resume = 2 if cut == "sent" else 1
         assert len(script.requests) == requests_before_resume
         [batch] = journal.streams(str(workspace), "swarm")
         batch = batch["id"]
@@ -337,15 +357,21 @@ main()
             completed = run(*retry_args, "--retry-unknown")
             assert script.requests[1] == script.requests[2]
         elif expires:
-            assert "expired while it waited for a route slot" in worker["reason"]
+            assert "expired before provider dispatch" in worker["reason"]
             [observed] = run("watch", batch, "--once", "--json")["members"]
             assert observed["deadline_scope"] == "route_queue"
             pending = run("usage", batch, "--attempts")["attempts"][-1]
             assert pending["state"] == "not_sent" and pending["deadline_scope"] == "route_queue"
             assert pending["usage"] is None and pending["batch_deadline_sequence"] > pending["batch_start_sequence"]
             completed = run(*retry_args)
+        elif expires_after_grant:
+            assert "never sent" in worker["reason"]
+            with journal.transaction() as db:
+                [slot] = db.execute("SELECT started_at,ended_at FROM swarm_slots WHERE state='expired_before_dispatch'")
+                assert slot["started_at"] <= slot["ended_at"]
+            completed = run(*retry_args)
         else:
-            assert "never got a route slot" in worker["reason"]
+            assert "never sent" in worker["reason"]
             code, expired, out, err = fixture.invoke(
                 sys.executable, ["-B", "-c", pause_after_read, *flags[:2], "swarm", *retry_args], env, workspace, 40,
             )
@@ -359,13 +385,13 @@ main()
         starts = [row for row in timeline if row["kind"] == "attempt.started"]
         assert len(starts) == 3 and len({row["turn_id"] for row in starts}) == 1
         [retry] = [row for row in timeline if row["kind"] in {"attempt.capacity_retry", "attempt.owner_retry"}]
-        assert retry["kind"] == ("attempt.capacity_retry" if queued else "attempt.owner_retry")
+        assert retry["kind"] == ("attempt.owner_retry" if cut == "sent" else "attempt.capacity_retry")
         assert retry["original_attempt_sequence"] == starts[1]["sequence"]
         assert starts[2]["retry_sequence"] == retry["sequence"]
         assert len([row for row in timeline if row["kind"] == "tool.result"]) == 1
         usage = run("usage", batch, "--attempts")
         [original] = [row for row in usage["attempts"] if row["start_sequence"] == starts[1]["sequence"]]
-        assert original["state"] == ("not_sent" if queued else "unconfirmed")
+        assert original["state"] == ("unconfirmed" if cut == "sent" else "not_sent")
         if expires:
             assert original["batch_deadline_sequence"] == pending["batch_deadline_sequence"]
 

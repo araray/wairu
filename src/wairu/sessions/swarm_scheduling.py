@@ -12,6 +12,7 @@ from collections.abc import Set
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field, replace
+from functools import partial
 from sqlite3 import Connection, Error as SQLiteError, OperationalError, Row
 from threading import Lock
 from typing import Callable
@@ -46,6 +47,8 @@ SHRINK_INTERVAL = 2
 POLL_SECONDS = 0.15
 logger = logging.getLogger(__name__)
 _wait_observer: ContextVar[Callable[[str, str, str], None] | None] = ContextVar("route_wait_observer", default=None)
+_ADMISSION_COUNT = "count(CASE WHEN state<>'expired_before_dispatch' THEN started_at END)"
+_UNSENT_COUNT = "sum(state IN ('queued','held','abandoned','cancelled','expired','expired_before_dispatch'))"
 
 
 @contextmanager
@@ -102,12 +105,11 @@ def _configured_route_ceiling(db: Connection, key: tuple[str, str, str]) -> int 
 
 
 def queued_before_dispatch(db: Connection, workspace: str, turn: str, attempt: int) -> bool:
-    """Prove that this recorded attempt waited and never obtained any admission."""
+    """Prove that this recorded attempt stopped before handing off to a provider."""
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='swarm_slots' AND type='table'").fetchone():
         return False
     row = db.execute(
-        """SELECT count(started_at) AS admitted,
-        SUM(state IN ('queued','held','abandoned','cancelled')) AS waited FROM swarm_slots
+        f"""SELECT {_ADMISSION_COUNT} AS admitted,{_UNSENT_COUNT} AS waited FROM swarm_slots
         WHERE workspace=? AND batch=? AND generation=?""",
         (workspace, turn, attempt),
     ).fetchone()
@@ -119,15 +121,14 @@ def _slot_columns(db: Connection) -> set[str]:
 
 
 def queued_requests_before_dispatch_in(db: Connection, workspace: str, batch: str, members: dict[int, int]) -> set[int]:
-    """Prove exact request starts enrolled at least one ticket and received no grant."""
+    """Prove exact recorded request starts never handed off a ticket to a provider."""
     if not members or "request_start_seq" not in _slot_columns(db):
         return set()
-    return {row["request_start_seq"] for row in db.execute("""
+    return {row["request_start_seq"] for row in db.execute(f"""
         SELECT request_start_seq,min(member) AS first,max(member) AS last
         FROM swarm_slots WHERE workspace=? AND batch=? AND request_start_seq IS NOT NULL
         AND request_start_seq IN (SELECT value FROM json_each(?))
-        GROUP BY request_start_seq HAVING count(started_at)=0
-        AND sum(state IN ('queued','held','abandoned','cancelled','expired'))>0
+        GROUP BY request_start_seq HAVING {_ADMISSION_COUNT}=0 AND {_UNSENT_COUNT}>0
     """, (workspace, batch, json.dumps(list(members))))
         if row["first"] == row["last"] == members[row["request_start_seq"]]}
 
@@ -136,8 +137,7 @@ def worker_request_waited_without_dispatch(db: Connection, workspace: str, batch
                                            member: int, turn: str, sequence: int) -> bool:
     if "request_stream" not in _slot_columns(db):
         return False
-    row = db.execute("""SELECT count(started_at) AS admitted,
-        sum(state IN ('queued','held','abandoned','cancelled','expired')) AS waited
+    row = db.execute(f"""SELECT {_ADMISSION_COUNT} AS admitted,{_UNSENT_COUNT} AS waited
         FROM swarm_slots WHERE workspace=? AND batch=? AND generation=? AND member=?
         AND request_stream=? AND request_start_seq=?""", (workspace, batch, generation, member, turn, sequence)).fetchone()
     return bool(row["waited"]) and row["admitted"] == 0
@@ -270,7 +270,7 @@ class RouteScheduler:
         self.clock = clock
         self._capacity_wakes = _local_capacity_wakes(journal)
         self._release_lock = Lock()
-        self._pending_releases: dict[str, tuple[str, float | None, bool]] = {}
+        self._pending_releases: dict[str, Callable[[], bool]] = {}
         self.admission_batch_size = admission_batch_size
         self._admission_lock = Lock()
         self._admissions: list[_Admission] = []
@@ -361,18 +361,18 @@ class RouteScheduler:
                 outcomes[index] = outcome
         return outcomes
 
-    def defer_release(self, token: str, state: str, hint: float | None, *, share_cooldown: bool) -> None:
+    def defer_release(self, token: str, release: Callable[[], bool]) -> None:
         """Keep the active ticket counted until its terminal state is written."""
         with self._release_lock:
-            self._pending_releases[token] = (state, hint, share_cooldown)
+            self._pending_releases[token] = release
         logger.warning("Swarm route ticket release deferred after journal contention")
 
     def reconcile_releases(self) -> None:
         """Resolve outstanding releases without re-entering any provider call."""
         with self._release_lock:
             pending = tuple(self._pending_releases.items())
-        for token, (state, hint, share_cooldown) in pending:
-            self.finish(token, state, hint, share_cooldown=share_cooldown)
+        for token, release in pending:
+            release()
             with self._release_lock:
                 self._pending_releases.pop(token, None)
 
@@ -767,6 +767,27 @@ class RouteScheduler:
         )
         return 0.0
 
+    def expire_before_dispatch(self, token: str, owner: MemberSchedule, provider: str, model: str) -> bool:
+        """Record a local deadline fence before this invocation entered the provider call."""
+        with self._capacity_wakes.publish_after_commit() as wake, self.journal.transaction(write=True) as db:
+            now = self.clock()
+            row = db.execute(
+                """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,
+                state,queued_at,ended_at,request_start_seq,request_stream)
+                VALUES(?,?,?,?,?,?,?,'expired',?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET
+                state=CASE WHEN swarm_slots.started_at IS NULL THEN 'expired' ELSE 'expired_before_dispatch' END,
+                ended_at=excluded.ended_at
+                WHERE swarm_slots.state IN ('queued','held','active','released')
+                RETURNING id""",
+                (token, self.workspace, provider, model, owner.batch, owner.generation, owner.member,
+                 now, now, owner.request_start_seq, owner.request_stream),
+            ).fetchone()
+            if row is None:
+                return False
+            wake.update(self._capacity_wakes.release_keys(db, self.workspace, provider, model))
+            return True
+
     def finish(self, token: str, state: str, hint: float | None = None, *, share_cooldown: bool = True) -> bool:
         """Retire a slot and report whether its ticket ended before admission."""
         with self._capacity_wakes.publish_after_commit() as wake, self.journal.transaction(write=True) as db:
@@ -962,6 +983,7 @@ class MemberSchedule:
     track_dispatch: bool = False
     request_start_seq: int | None = None
     request_stream: str | None = None
+    # A slot can expire after its grant, before the SDK takes control.
     ended_before_admission: bool = field(default=False, init=False)
 
     _delay_managed_error: Exception | None = None
@@ -979,6 +1001,7 @@ class MemberSchedule:
         share_cooldown = True
         observer = _wait_observer.get()
         waiting = False
+        provider_entered = False
         self.ended_before_admission = False
         try:
             with self.scheduler._capacity_wakes.listen(self.scheduler.workspace, provider, model) as change:
@@ -988,11 +1011,6 @@ class MemberSchedule:
                     if delay is None:
                         raise ScheduleDeadline("Route cannot admit another call before the swarm deadline")
                     if delay == 0:
-                        if self.scheduler.admission_batch_size > 1 and self.scheduler.clock() >= self.deadline:
-                            raise ScheduleDeadline("Swarm deadline passed before provider dispatch")
-                        if waiting:
-                            waiting = False
-                            observer(provider, model, "admitted")
                         break
                     if observer is not None and not waiting:
                         observer(provider, model, "queued")
@@ -1005,7 +1023,13 @@ class MemberSchedule:
                                 break
                             remaining = max(0.0, self.deadline - self.scheduler.clock())
                             await _wait_for_capacity(change, min(POLL_SECONDS, remaining))
+            if waiting and self.scheduler.clock() < self.deadline:
+                observer(provider, model, "admitted")
+                waiting = False
+            if self.scheduler.clock() >= self.deadline:
+                raise ScheduleDeadline("Request reached its scheduling deadline before provider dispatch")
             self._delay_managed_error = None
+            provider_entered = True
             yield
             state = "completed"
         except StopBeforeDispatch:
@@ -1031,19 +1055,20 @@ class MemberSchedule:
         finally:
             if waiting:
                 observer(provider, model, "ended")
+            if state == "expired" and not provider_entered:
+                release = partial(self.scheduler.expire_before_dispatch, token, self, provider, model)
+            else:
+                release = partial(self.scheduler.finish, token, state, hint, share_cooldown=share_cooldown)
             try:
                 cancelled_with_turn = (
                     state == "cancelled" and self.cancel_retires_ticket is not None
                     and await asyncio.to_thread(self.cancel_retires_ticket)
                 )
                 if not cancelled_with_turn:
-                    self.ended_before_admission = await _write(
-                        self.scheduler.journal, self.scheduler.finish, token, state, hint,
-                        share_cooldown=share_cooldown,
-                    )
+                    self.ended_before_admission = await _write(self.scheduler.journal, release)
             except OperationalError as exc:
                 if not _is_contention(exc):
                     raise
                 # Preserve the provider's reply or error. The lease still consumes
                 # capacity and a later poll can commit its release without resending.
-                self.scheduler.defer_release(token, state, hint, share_cooldown=share_cooldown)
+                self.scheduler.defer_release(token, release)

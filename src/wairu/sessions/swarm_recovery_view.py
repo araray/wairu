@@ -147,9 +147,9 @@ def _worker_action(roster, member, *, findings_required=False):
         reason = "The OpenRouter reply is saved. Resume to verify the original charge and recover the reply."
     elif member.get("dispatch_state") == SAVED_CAPACITY_REQUEST:
         action = "resume"
-        reason = ("The worker's deadline expired while it waited for a route slot. Resume can queue the same input."
+        reason = ("The worker's deadline expired before provider dispatch. Resume can queue the same input."
                   if (member.get("result") or {}).get("timed_out") is True
-                  else "The saved request never got a route slot. Resume can queue the same input.")
+                  else "The saved request was never sent. Resume can queue the same input.")
     elif member.get("dispatch_state") == SAVED_CONTEXT_PREFLIGHT:
         action = "resume"
         preflight = row["context_preflight"] = member["context_preflight"]

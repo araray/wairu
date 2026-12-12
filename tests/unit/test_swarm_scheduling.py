@@ -1420,6 +1420,92 @@ async def test_cancellation_and_deadline_retire_waiters(tmp_path):
         ]
 
 
+@pytest.mark.parametrize("batch_size", [1, 4])
+@pytest.mark.parametrize("already_dispatched", [False, True])
+async def test_deadline_after_route_grant_proves_only_the_expired_dispatch_is_unsent(
+    tmp_path, monkeypatch, batch_size, already_dispatched,
+):
+    now = 1000
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: now, admission_batch_size=batch_size)
+    batch, turn = uuid.uuid4().hex, uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    member = scheduler.bind(batch, 1, 1, 1001).for_request(turn, 5)
+    if already_dispatched:
+        assert scheduler.poll("prior-send", member, "fallback", "model") == 0
+        scheduler.finish("prior-send", "failed")
+
+    admit = scheduler.admit
+
+    async def commit_at_deadline(*args):
+        nonlocal now
+        result = await admit(*args)
+        assert result == 0
+        now = member.deadline
+        return result
+
+    monkeypatch.setattr(scheduler, "admit", commit_at_deadline)
+    with pytest.raises(ScheduleDeadline):
+        async with member.slot("p", "m"):
+            pytest.fail("A committed slot reached the provider after the deadline")
+
+    assert member.ended_before_admission
+    successor = RouteScheduler(journal, "repo")
+    successor.start_generation(batch, 2)
+    with journal.transaction() as db:
+        expired = db.execute("SELECT state,started_at,ended_at FROM swarm_slots WHERE provider='p'").fetchone()
+        assert tuple(expired) == ("expired_before_dispatch", 1000, 1001)
+        assert queued_before_dispatch(db, "repo", batch, 1) is not already_dispatched
+        assert queued_requests_before_dispatch_in(db, "repo", batch, {5: 1}) == ({5} if not already_dispatched else set())
+        assert worker_request_waited_without_dispatch(db, "repo", batch, 1, 1, turn, 5) is not already_dispatched
+
+
+async def test_deadline_before_route_enqueue_records_exact_unsent_request(tmp_path):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    batch, turn = uuid.uuid4().hex, uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    member = scheduler.bind(batch, 1, 1, 1000, shared_only=True).for_request(turn, 5)
+    with pytest.raises(ScheduleDeadline):
+        async with member.slot("p", "m"):
+            pytest.fail("An already expired provider request was sent")
+    assert member.ended_before_admission
+    with journal.transaction() as db:
+        expired = db.execute("SELECT state,started_at,ended_at FROM swarm_slots").fetchone()
+        assert tuple(expired) == ("expired", None, 1000)
+        assert worker_request_waited_without_dispatch(db, "repo", batch, 1, 1, turn, 5)
+        assert not worker_request_waited_without_dispatch(db, "repo", batch, 1, 1, turn, 6)
+
+
+async def test_deferred_deadline_release_keeps_the_pre_dispatch_proof(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    batch, turn = uuid.uuid4().hex, uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    member = scheduler.bind(batch, 1, 1, 1000).for_request(turn, 5)
+    expire = scheduler.expire_before_dispatch
+    busy = True
+
+    def release(*args):
+        if busy:
+            error = sqlite3.OperationalError("fixture journal is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+        return expire(*args)
+
+    monkeypatch.setattr(scheduler, "expire_before_dispatch", release)
+    with pytest.raises(ScheduleDeadline):
+        async with member.slot("p", "m"):
+            pytest.fail("Provider entered after its deadline")
+    with journal.transaction() as db:
+        assert not worker_request_waited_without_dispatch(db, "repo", batch, 1, 1, turn, 5)
+
+    busy = False
+    scheduler.reconcile_releases()
+    with journal.transaction() as db:
+        assert worker_request_waited_without_dispatch(db, "repo", batch, 1, 1, turn, 5)
+
+
 async def test_durable_stop_beats_an_eligible_route_slot_before_monitor_observes_it(tmp_path):
     from wairu.sessions.swarm_control import MEMBER_STOP, request_member_stop
     from wairu.sessions.swarm_receipts import SwarmReceipts

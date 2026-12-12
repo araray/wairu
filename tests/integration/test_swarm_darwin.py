@@ -436,7 +436,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                     assert "Ineligible swarm members" in command(*retry, expected=2)
                 retry += ("--retry-unknown",)
             else:
-                assert "never got a route slot" in writer_action["reason"]
+                assert "never sent" in writer_action["reason"]
             command(*retry, cut=True, cut_boundary="recovery")
             assert model.phases == stopped_at
             if needs_resend_authority:
