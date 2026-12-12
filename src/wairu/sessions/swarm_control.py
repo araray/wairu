@@ -60,10 +60,12 @@ def _has_dispatch_control(db) -> bool:
 
 def set_dispatch_hold(journal, workspace, batch, generation, *, pause: bool) -> dict:
     """Commit a dispatch hold and update the generation's queued tickets atomically."""
+    from wairu.sessions.swarm_scheduling import _local_capacity_wakes
+
     if type(generation) is not int or generation < 1:
         raise ValueError("Use the generation displayed in the swarm roster")
     batch = UUID(batch).hex
-    with journal.transaction(write=True) as db:
+    with _local_capacity_wakes(journal).publish_after_commit() as wake, journal.transaction(write=True) as db:
         _, body = _current_admission(db, workspace, batch, generation)
         row = db.execute(
             "SELECT generation,paused_at FROM swarm_dispatch_control WHERE batch=?", (batch,),
@@ -83,6 +85,7 @@ def set_dispatch_hold(journal, workspace, batch, generation, *, pause: bool) -> 
                 "UPDATE swarm_slots SET state=? WHERE batch=? AND generation=? AND state=?",
                 (target, batch, generation, source),
             )
+            wake.add((workspace, None, batch))
         return {"batch_id": batch, "generation": body["generation"], "paused_at": paused_at}
 
 

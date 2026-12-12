@@ -978,6 +978,112 @@ def test_dispatch_pause_honors_inflight_requests_and_releases_fifo_and_account_c
         scheduler.finish("recovered", "completed")
 
 
+@pytest.mark.parametrize("wait_batch_size", [1, 8])
+async def test_held_tickets_wait_read_only_and_keep_their_order(tmp_path, monkeypatch, wait_batch_size):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", wait_batch_size=wait_batch_size)
+    batch = JournalWriter(journal, "repo", "owner", "swarm")
+    route = ("primary", "chat")
+    journal.append(workspace="repo", parent="owner", category="swarm", stream=batch.id, expected_tail=0,
+                   command="open", kind="batch.opened",
+                   body={"generation": 1, "member_control": 1, "items": ["stop", "first", "second"]})
+    observed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    admissions, sends = [], []
+    polls, reads = scheduler._poll_in, scheduler._check_wait_group
+    blocked_reads = 0
+
+    def count_poll(db, token, owner, *args):
+        admissions.append(owner.member)
+        return polls(db, token, owner, *args)
+
+    def count_reads(checks):
+        nonlocal blocked_reads
+        outcomes = reads(checks)
+        blocked_reads += sum(outcome is True for _, outcome in outcomes)
+        if blocked_reads >= 6:
+            loop.call_soon_threadsafe(observed.set)
+        return outcomes
+
+    monkeypatch.setattr(scheduler, "_poll_in", count_poll)
+    monkeypatch.setattr(scheduler, "_check_wait_group", count_reads)
+
+    async def wait(member):
+        async with member.slot(*route):
+            sends.append(member.member)
+
+    with batch.claim():
+        scheduler.start_generation(batch.id, 1, dispatch_control=True)
+        scheduler.set_route_limit(*route, 1)
+        set_dispatch_hold(journal, "repo", batch.id, 1, pause=True)
+        tasks = []
+        try:
+            roster = []
+            for ordinal in (1, 2, 3):
+                member = scheduler.bind(batch.id, 1, ordinal, scheduler.clock() + 25)
+                roster.append(member)
+                queued = asyncio.Event()
+                with observe_schedule_wait(lambda _p, _m, state: queued.set() if state == "queued" else None):
+                    tasks.append(asyncio.create_task(wait(member)))
+                await asyncio.wait_for(queued.wait(), 4)
+            await asyncio.wait_for(observed.wait(), 5)
+            assert admissions == [1, 2, 3] and sends == []
+            assert scheduler.snapshot(batch.id, 1)[0]["held_members"] == [1, 2, 3]
+            await asyncio.to_thread(request_member_stop, journal, "repo", batch.id, 1, 1)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(tasks[0], 4)
+            assert roster[0].ended_before_admission
+            assert admissions == [1, 2, 3, 1] and sends == []
+            await asyncio.to_thread(set_dispatch_hold, journal, "repo", batch.id, 1, pause=False)
+            await asyncio.wait_for(asyncio.gather(*tasks[1:]), 5)
+            assert sends == [2, 3]
+            with journal.transaction() as db:
+                slots = db.execute("SELECT member,state,started_at FROM swarm_slots ORDER BY seq").fetchall()
+            assert [tuple(row)[:2] for row in slots] == [(1, "cancelled"), (2, "completed"), (3, "completed")]
+            assert slots[0]["started_at"] is None
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_continuing_a_held_batch_wakes_its_local_waiter(tmp_path, monkeypatch):
+    from wairu.sessions import swarm_scheduling
+
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo")
+    batch = JournalWriter(journal, "repo", "owner", "swarm")
+    journal.append(workspace="repo", parent="owner", category="swarm", stream=batch.id, expected_tail=0,
+                   command="open", kind="batch.opened",
+                   body={"generation": 1, "member_control": 1, "items": ["waiting"]})
+    parked = asyncio.Event()
+
+    async def await_notification(change, delay):
+        parked.set()
+        await change.wait()
+
+    monkeypatch.setattr(swarm_scheduling, "_wait_for_capacity", await_notification)
+
+    async def run():
+        async with scheduler.bind(batch.id, 1, 1, scheduler.clock() + 20).slot("primary", "chat"):
+            return True
+
+    with batch.claim():
+        scheduler.start_generation(batch.id, 1, dispatch_control=True)
+        set_dispatch_hold(journal, "repo", batch.id, 1, pause=True)
+        task = asyncio.create_task(run())
+        try:
+            await asyncio.wait_for(parked.wait(), 5)
+            assert scheduler.snapshot(batch.id, 1)[0]["held"] == 1
+            await asyncio.to_thread(set_dispatch_hold, SessionJournal(tmp_path), "repo", batch.id, 1, pause=False)
+            assert await asyncio.wait_for(task, 5)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
 def test_persisted_cooldown_and_gradual_successful_probes(tmp_path):
     journal = SessionJournal(tmp_path)
     now = 1000.0

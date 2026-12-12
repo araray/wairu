@@ -189,7 +189,7 @@ class _WaitCheck:
     context: Context
 
 
-_CapacityKey = tuple[str, str, str | None]
+_CapacityKey = tuple[str, str | None, str | None]
 _capacity_wakes = WeakValueDictionary()
 _capacity_wakes_lock = Lock()
 
@@ -202,10 +202,14 @@ class _CapacityWakes:
         self._listeners: dict[_CapacityKey, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
 
     @contextmanager
-    def listen(self, workspace: str, provider: str, model: str):
+    def listen(self, workspace: str, provider: str, model: str, *, batch: str | None = None):
         event = asyncio.Event()
         listener = (asyncio.get_running_loop(), event)
-        keys = {(workspace, provider, model), (workspace, provider, None), (ACCOUNT_SCOPE, provider, None)}
+        keys: set[_CapacityKey] = {
+            (workspace, provider, model), (workspace, provider, None), (ACCOUNT_SCOPE, provider, None),
+        }
+        if batch is not None:
+            keys.add((workspace, None, batch))
         with self._lock:
             for key in keys:
                 self._listeners.setdefault(key, set()).add(listener)
@@ -644,10 +648,10 @@ class RouteScheduler:
     def _wait_ticket(self, db: Connection, check: _WaitCheck) -> Row | None:
         key = (self.workspace, check.provider, check.model)
         return db.execute(
-            """SELECT t.seq,r.capacity,r.blocked_until
+            """SELECT t.seq,t.state,r.capacity,r.blocked_until
             FROM swarm_slots t JOIN swarm_routes r USING(workspace,provider,model)
             WHERE t.id=? AND t.workspace=? AND t.provider=? AND t.model=?
-            AND t.batch=? AND t.generation=? AND t.state='queued'
+            AND t.batch=? AND t.generation=? AND t.state IN ('queued','held')
             AND NOT EXISTS (SELECT 1 FROM swarm_member_stops
             WHERE batch=t.batch AND member=t.member AND generation<=t.generation)""",
             (check.token, *key, check.owner.batch, check.owner.generation),
@@ -656,26 +660,31 @@ class RouteScheduler:
     def _wait_blockers_in(
         self, db: Connection, check: _WaitCheck, ticket: Row | None, planned: set[int] | None,
     ) -> set[tuple[str, str]] | None | Exception:
-        """An empty set proves cooldown. None asks the writer to check admission."""
+        """An empty set proves a hold or cooldown. None asks the writer to check admission."""
         owner = check.owner
         now = self.clock()
-        if ticket is None or now >= owner.deadline or dispatch_hold_in(db, owner.batch) is not None:
+        if ticket is None or now >= owner.deadline:
             return None
-        key = (self.workspace, check.provider, check.model)
-        limits = capacity_limits(db, self.workspace, check.provider)
-        if owner.shared_only and not limits and _configured_route_ceiling(db, key) is None:
+        held = dispatch_hold_in(db, owner.batch) is not None
+        if held != (ticket["state"] == "held"):
             return None
-        blocked_until = max(ticket["blocked_until"], account_cooldown(db, check.provider))
-        if blocked_until >= owner.deadline:
-            return None
-        cooling = blocked_until > now
-        blockers = set() if cooling else self._capacity_blockers(
-            db, key, ticket["seq"], ticket["capacity"], limits, now, planned=planned or frozenset(),
-        )
-        if not cooling and not blockers:
-            if planned is not None:
-                planned.add(ticket["seq"])
-            return None
+        blockers = set()
+        if not held:
+            key = (self.workspace, check.provider, check.model)
+            limits = capacity_limits(db, self.workspace, check.provider)
+            if owner.shared_only and not limits and _configured_route_ceiling(db, key) is None:
+                return None
+            blocked_until = max(ticket["blocked_until"], account_cooldown(db, check.provider))
+            if blocked_until >= owner.deadline:
+                return None
+            if blocked_until <= now:
+                blockers = self._capacity_blockers(
+                    db, key, ticket["seq"], ticket["capacity"], limits, now, planned=planned or frozenset(),
+                )
+                if not blockers:
+                    if planned is not None:
+                        planned.add(ticket["seq"])
+                    return None
         if owner.check_waiting is not None:
             try:
                 check.context.run(owner.check_waiting, db)
@@ -1033,7 +1042,7 @@ class MemberSchedule:
         provider_entered = False
         self.ended_before_admission = False
         try:
-            with self.scheduler._capacity_wakes.listen(self.scheduler.workspace, provider, model) as change:
+            with self.scheduler._capacity_wakes.listen(self.scheduler.workspace, provider, model, batch=self.batch) as change:
                 while True:
                     change.clear()
                     delay = await self.scheduler.admit(token, self, provider, model)
@@ -1044,14 +1053,14 @@ class MemberSchedule:
                     if observer is not None and not waiting:
                         observer(provider, model, "queued")
                         waiting = True
+                    interval = max(POLL_SECONDS, delay)
                     await _wait_for_capacity(change, delay)
-                    if delay <= POLL_SECONDS:
-                        while True:
-                            change.clear()
-                            if not await self.scheduler.check_capacity_wait(token, self, provider, model):
-                                break
-                            remaining = max(0.0, self.deadline - self.scheduler.clock())
-                            await _wait_for_capacity(change, min(POLL_SECONDS, remaining))
+                    while True:
+                        change.clear()
+                        if not await self.scheduler.check_capacity_wait(token, self, provider, model):
+                            break
+                        remaining = max(0.0, self.deadline - self.scheduler.clock())
+                        await _wait_for_capacity(change, min(interval, remaining))
             if waiting and self.scheduler.clock() < self.deadline:
                 observer(provider, model, "admitted")
                 waiting = False
