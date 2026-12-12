@@ -292,6 +292,7 @@ async def run_headless_darwin_turn(
     read_observation = None
     correct_read_prefixes = False
     correct_edit_prefixes = False
+    policy_shell_review = False
     native_decision_stream_bytes = None
     earlier = recording.extra if recording is not None else {}
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
@@ -319,6 +320,7 @@ async def run_headless_darwin_turn(
         from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
 
         darwin_config = recording.opening["darwin_config"]
+        policy_shell_review = interactive is None and darwin_config.get("headless_observe_shell_results") is True
         correct_edit_prefixes = interactive is not None and darwin_config.get("repl_correct_edit_prefixes") is True
         observe_file_edits = interactive is not None and darwin_config.get("repl_observe_file_edits") is True
         read_observation_bytes = read_observation_limit(darwin_config) if interactive is not None else 0
@@ -332,13 +334,16 @@ async def run_headless_darwin_turn(
            **({"edit_observation": 1} if observe_file_edits else {}),
            **({"read_observation_bytes": read_observation_bytes} if read_observation_bytes else {}),
            **({"reflect_initial_context": True} if reflect_context else {}),
+           **({"policy_shell_observation": 1} if policy_shell_review else {}),
            **({"local_hook_recovery": 1} if record_due_local_hooks else {}),
            **({"shared_darwin_reviews": 1} if shared_review_bytes is not None else {})})
         if earlier.get("runtime", runtime) != runtime:
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
         checkpoint_limits = snapshot_limits(darwin_config)
         cycle = cognitive_cycle_of(manager)
-        supports_observe_resume = interactive is not None and getattr(cycle, "supports_observe_resume", False) is True
+        supports_observe_resume = (interactive is not None or policy_shell_review) and getattr(
+            cycle, "supports_observe_resume", False,
+        ) is True
         if read_observation_bytes or earlier.get(READ_OBSERVATION) is not None:
             if not (read_observation_bytes and supports_observe_resume):
                 raise DarwinUnavailable("The installed llmcore cannot observe the saved Darwin file read.")
@@ -366,12 +371,17 @@ async def run_headless_darwin_turn(
                 and getattr(cycle, "supports_unregistered_observe_resume", False) is not True):
             raise DarwinUnavailable("The installed llmcore cannot observe saved Darwin coordination results.")
         safe_shell_text = safe_hook_evidence = compiler_resolver = None
-        if interactive is not None:
-            from wairu.sessions.darwin_source_guidance import workspace_read_resolver
-            from wairu.sessions.saved_commands import approval_evidence_allowed, shell_evidence_allowed
+        if interactive is not None or policy_shell_review:
+            from wairu.sessions.saved_commands import (
+                approval_evidence_allowed,
+                shell_evidence_allowed,
+            )
 
             safe_shell_text = partial(shell_evidence_allowed, llmcore)
             safe_hook_evidence = partial(approval_evidence_allowed, llmcore)
+        if interactive is not None:
+            from wairu.sessions.darwin_source_guidance import workspace_read_resolver
+
             correct_read_prefixes = darwin_config.get("repl_correct_read_prefixes") is True
             if (darwin_config.get("repl_diagnostic_read_hints") is True
                     and (persona_tool_allow is None or "read_file_lines" in persona_tool_allow)):
@@ -437,6 +447,17 @@ async def run_headless_darwin_turn(
                 )
                 act_resume = approvals.saved_action()
                 decision_resume = approvals.saved_decision()
+        elif policy_shell_review:
+            from wairu.sessions.darwin_approval import DarwinApprovalRecorder, recorded_local_shell
+
+            if (not supports_observe_resume or getattr(cycle, "supports_act_resume", False) is not True
+                    or getattr(cycle, "supports_native_decision_resume", False) is not True
+                    or getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False)):
+                raise DarwinUnavailable("The saved headless shell recovery policy requires a hook-free Darwin runtime.")
+            shell = next((tool for tool in tools if recorded_local_shell(tool)), None)
+            approvals = DarwinApprovalRecorder(recording, checkpoint_limits, shell=shell, safe_shell_text=safe_shell_text)
+            act_resume = approvals.saved_action()
+            decision_resume = approvals.saved_decision()
         if "runtime" not in earlier:
             await recording.checkpoint(session_id=session_id, extra={"runtime": runtime})
         if "darwin_effect" in earlier:
@@ -445,6 +466,10 @@ async def run_headless_darwin_turn(
         if guidance := recording.skipped_hook_guidance():
             initial_context = "\n\n".join(filter(None, (initial_context, guidance)))
         observe_resume = effects.saved_file_observation(earlier) or effects.saved_shell_observation(earlier)
+        if policy_shell_review and observe_resume is not None and (pending_shell := earlier.get("pending_shell_observation")):
+            shell_exit = recording.shell_exits[pending_shell["effect"]]
+            executed.append({"name": "run_command", "approved": True, "ok": not observe_resume.result.is_error,
+                             "exit_code": shell_exit["exit_code"], "timed_out": shell_exit["timed_out"], "recovered": True})
         if earlier.get(READ_OBSERVATION) is not None:
             eligible_readers = {
                 tool.name for tool in tools if is_observation_reader(tool)
@@ -513,6 +538,7 @@ async def run_headless_darwin_turn(
             hooks=lambda: hooks,
             moderation=lambda: moderation,
             approval=_policy_approval_strategy,
+            policy_shell_review=policy_shell_review,
             on_outcome=publish,
             tool_argument_feedback=tool_argument_feedback,
         )

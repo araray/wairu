@@ -153,6 +153,8 @@ repl_max_iterations = 10
 # darwin the default without passing --engine every time.
 engine = "lite"
 
+# headless_observe_shell_results = false # use historical summary recovery for ordinary shell exits
+
 # Darwin iteration budget for ONE headless `wairu -p --engine darwin` turn
 # (falls back to repl_max_iterations when unset).  Keep this modest: each
 # iteration is ~7 phase LLM calls, so a large budget makes even trivial turns

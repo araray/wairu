@@ -1253,6 +1253,7 @@ def build_darwin_tool_handler(
     private_council=None,
     swarm=None,
     coordination_replay=None,
+    policy_shell_review: bool = False,
     recorder: Optional[Callable[[str, Any], None]] = None,
     on_outcome: Optional[Callable[[dict[str, Any]], None]] = None,
     tool_argument_feedback: bool = True,
@@ -1491,6 +1492,8 @@ def build_darwin_tool_handler(
                 preview = await approval(tool_def, reviewed, **review_options)
                 if reviewed != arguments:
                     raise PermissionError(f"Tool '{name}' arguments changed during approval")
+                if policy_shell_review and effects is not None and approvals is not None and name == "run_command":
+                    await approvals.prepare_shell(state, tool_def, arguments)
                 if preview is not None:
                     if batch is not None and effects is not None and effects.editor_patch is batch:
                         if not approvals or (approvals.pending or {}).get("decision") != "approved":

@@ -800,6 +800,90 @@ def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_pat
     assert "verify.py" not in watched.stdout and "The verifier ran." not in watched.stdout
 
 
+@pytest.mark.parametrize(("exit_code", "confirmed"), [(0, True), (7, True), (0, False)],
+                         ids=["success", "failure", "unconfirmed"])
+def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp_path, exit_code, confirmed):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    ledger, barrier = tmp_path / "runs", tmp_path / "native-exit"
+    release, finished = tmp_path / "release-child", tmp_path / "child-exited"
+    marker = "ORIGINAL_ORDINARY_SHELL_EXIT"
+    private = "--token synthetic-credential-do-not-save"
+    hold = "" if confirmed else (
+        "import time\ndeadline = time.monotonic() + 18\n"
+        f"while not Path({str(release)!r}).exists() and time.monotonic() < deadline: time.sleep(0.05)\n"
+        f"Path({str(finished)!r}).touch()\n"
+    )
+    (workspace / "script.py").write_text(
+        "import sys\nfrom pathlib import Path\n"
+        f"with Path({str(ledger)!r}).open('a') as log: print('ran', file=log)\n"
+        + hold + f"print({private!r})\nprint({marker!r}, file=sys.stderr)\nraise SystemExit({exit_code})\n"
+    )
+    command = f"{sys.executable} -B script.py"
+    provider = Script()
+
+    def propose(body):
+        if "strategic planning agent" in json.dumps(body):
+            return "1. Run the shell command.\n2. Report the observed exit."
+        return "ordinary-shell", "run_command", {"command": command, "timeout": 12, "output_tail_lines": 3}
+
+    provider.answer = propose
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        try:
+            turn = cut(workspace, env, profile, [
+                "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
+                "-p", "Run the ordinary shell command and report the confirmed exit.",
+            ], barrier.is_file if confirmed else ledger.is_file, cli=hold_after_shell_exit(barrier) if confirmed else CLI)
+        finally:
+            release.touch()
+        assert ledger.read_text() == "ran\n" and len(provider.requests) == 2
+        before = invoke(workspace, env, profile, "turn", "show", turn)
+        assert before.returncode == 0, before.stderr
+        status = json.loads(before.stdout)
+        if not confirmed:
+            assert status["effect"]["state"] == "started"
+            assert "pending_shell_observation" not in status and "last_shell_exit" not in status
+            resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+            assert resumed.returncode != 0 and "has an unknown outcome" in resumed.stderr
+            assert len(provider.requests) == 2 and ledger.read_text() == "ran\n"
+            assert finished.is_file()
+            return
+        assert status["last_shell_exit"]["exit_code"] == exit_code
+        assert status["pending_shell_observation"] == status["last_shell_exit"]["effect"]
+        assert marker not in before.stdout and private not in before.stdout
+
+        seen = []
+
+        def finish(body):
+            messages = json.dumps(body["messages"])
+            assert "strategic planning agent" not in messages and private not in messages
+            assert "saved_shell_exit" in messages and marker in messages
+            seen.append(True)
+            if "You are a reflective AI agent" in messages:
+                return "STEP_COMPLETED: yes\nPROGRESS: 0.5"
+            return "Final Answer: The original ordinary shell exit was observed."
+
+        provider.answer = finish
+        profile.write_text(profile.read_text() + "\nheadless_observe_shell_results = false\n")
+        resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        assert resumed.returncode == 0 and not provider.failures, resumed.stdout + resumed.stderr
+        payload = json.loads(resumed.stdout)
+        assert payload["response"] == "The original ordinary shell exit was observed." and seen
+        assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": exit_code == 0,
+                                          "exit_code": exit_code, "timed_out": False, "recovered": True}]
+        assert ledger.read_text() == "ran\n"
+        closed = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
+        assert closed["state"] == "completed" and "pending_shell_observation" not in closed
+        assert closed["last_shell_exit"]["sequence"] == status["last_shell_exit"]["sequence"]
+        total = len(provider.requests)
+        replay = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        assert replay.returncode == 0 and json.loads(replay.stdout) == payload
+        assert len(provider.requests) == total and ledger.read_text() == "ran\n"
+
+
 @pytest.mark.parametrize("masked_runner", [None, "go_test", "vitest"], ids=["nonzero", "masked-go", "masked-vitest"])
 def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_runner):
     workspace = tmp_path / "checkout"

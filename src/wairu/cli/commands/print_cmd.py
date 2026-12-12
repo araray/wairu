@@ -1596,6 +1596,13 @@ async def _run_headless(
                     recorded_config,
                     supported=getattr(CognitiveCycle, "supports_initial_context_in_reflection", False) is True,
                 )
+                shell_recovery = all(getattr(CognitiveCycle, feature, False) is True for feature in (
+                    "supports_observe_resume", "supports_act_resume", "supports_native_decision_resume",
+                )) and not (getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False))
+                observe_shell = recorded_config.get("headless_observe_shell_results", shell_recovery)
+                if type(observe_shell) is not bool or (observe_shell and not shell_recovery):
+                    raise ValueError("headless_observe_shell_results requires a boolean and a hook-free Darwin recovery runtime.")
+                recorded_config["headless_observe_shell_results"] = observe_shell
                 route = FlyDarwinRoute.from_client(llmcore, provider, model)
                 await darwin_recording.open({
                     **(darwin_opening or {}), "prompt": prompt, "attachments": attachments,
