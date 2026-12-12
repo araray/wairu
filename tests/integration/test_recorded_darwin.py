@@ -1497,7 +1497,8 @@ main()
         assert len(provider.requests) == requests and verifier_calls.read_text() == "verified\n"
 
 
-@pytest.mark.parametrize("boundary", ["partial", "external-write", "legacy-external", "all", "stale-review", "post-hook", "skip-hook"])
+@pytest.mark.parametrize("boundary", ["partial", "external-write", "legacy-external", "early-external", "all",
+                                      "stale-review", "post-hook", "skip-hook"])
 def test_headless_darwin_recovers_a_grouped_patch(tmp_path, boundary):
     from wairu.plugins.text_edits import byte_revision
     from wairu.sessions.journal import SessionJournal
@@ -1511,11 +1512,12 @@ def test_headless_darwin_recovers_a_grouped_patch(tmp_path, boundary):
     for source in (first, second):
         source.write_text(initial)
     marker = tmp_path / "cut"
-    independent_write = boundary in {"external-write", "legacy-external"}
+    independent_write = boundary in {"external-write", "legacy-external", "early-external"}
     partial = boundary == "partial" or independent_write
     stopped_at = first.name if partial else second.name if boundary in {"all", "skip-hook"} else None
     launcher = [sys.executable, "-c", f"""
 import asyncio
+import json
 import time
 from pathlib import Path
 from wairu.cli.main import main
@@ -1528,13 +1530,22 @@ install = _Target.install
 checkpoint = DarwinRecording.checkpoint
 settle = DarwinEffectCheckpoint.settle
 retain = PatchUndo.record
+observe = PatchUndo.observe
 marker = Path({str(marker)!r})
 
-def retain_legacy(self, token, plan, *, tool=None, darwin_turn=None):
-    return retain(self, token, plan, tool=tool)
+def retain_legacy(self, token, plan, *, darwin_turn=None, **options):
+    return retain(self, token, plan, **options)
 
 if {boundary == 'legacy-external'!r}:
     PatchUndo.record = retain_legacy
+
+def stop_after_observation(self, proof, resolve):
+    rows = observe(self, proof, resolve)
+    Path({str(tmp_path / 'observed.json')!r}).write_text(json.dumps(rows))
+    time.sleep(120)
+
+if {boundary == 'early-external'!r}:
+    PatchUndo.observe = stop_after_observation
 
 def install_file(self, *args, **kwargs):
     install(self, *args, **kwargs)
@@ -1590,8 +1601,12 @@ main()
         if "You are a reflective AI agent" in messages:
             return "STEP_COMPLETED: no\nPROGRESS: 0.33"
         if independent_write and actions == ["original-group"]:
-            assert "saved_patch_files" in messages and "stopped" in messages and second.read_text() == initial
-            second.write_text(expected)
+            assert "saved_patch_files" in messages and "stopped" in messages
+            if boundary == "early-external":
+                assert "diverged" in messages and second.read_text() == expected
+            else:
+                assert second.read_text() == initial
+                second.write_text(expected)
             actions.append("independent-write")
             return "Final Answer: Ready to verify both modules."
         if boundary == "partial" and actions[-1] == "original-group":
@@ -1655,6 +1670,23 @@ main()
             assert not pending.ok and "Settle the recorded Darwin edit" in pending.message
             assert first.read_text() == expected and second.read_text() == initial
         resume = ("--resume-turn", turn, "--output-format", "json")
+        if boundary == "early-external":
+            second.write_text(expected)
+            observed = tmp_path / "observed.json"
+            with subprocess.Popen([*launcher, "--config", str(profile), *resume], cwd=workspace, env=env,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                try:
+                    deadline = time.monotonic() + 60
+                    while not observed.is_file() and process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    reached = observed.is_file() and process.poll() is None
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                    _, stderr = process.communicate(timeout=6)
+                assert reached, stderr.decode()
+            assert [row["state"] for row in json.loads(observed.read_text())] == ["after", "diverged"]
+            assert not list(workspace.glob(".wairu-patch-*")) and len(provider.requests) == 2
         if boundary == "all":
             profile.write_text(profile.read_text() + "headless_grouped_patches = false\n")
         if boundary == "skip-hook":
@@ -1690,6 +1722,9 @@ main()
         assert json.loads(invoke(workspace, env, profile, *resume).stdout) == outcome
         assert len(provider.requests) == attempts and verdicts.read_text() == "verified\n"
         if independent_write:
+            if boundary == "early-external":
+                diff = json.loads(invoke(workspace, env, profile, "turn", "diff", turn, "--json").stdout)
+                assert [row["state"] for row in diff["selected"]["files"]] == ["post-image confirmed", "diverged"]
             second_mtime = second.stat().st_mtime_ns
             restored = undo.undo_last(resolve_patch=resolve)
             assert restored.ok, restored.message

@@ -182,6 +182,32 @@ def test_selected_undo_of_partial_move_checks_but_does_not_rewrite_source(histor
     assert not destination.exists() and source.stat().st_mtime_ns == unchanged
 
 
+@pytest.mark.parametrize("interrupted", [False, True], ids=["recorded-removal", "missing-removal-receipt"])
+def test_absence_requires_a_publication_receipt(history, monkeypatch, interrupted):
+    from wairu.plugins.patch_files import _Target
+    from wairu.sessions.batch_patch import patch_execution_proof
+
+    store, undo, resolve = history
+    target = undo.workspace / "removed.txt"
+    target.write_bytes(b"original")
+    plan = prepare_files([{"path": str(target), "expected_revision": byte_revision(b"original"), "delete": True}], resolve)
+    proof = patch_execution_proof(uuid4().hex, [edit.receipt() for edit in plan])
+    install = _Target.install
+
+    def cut_before_receipt(self, stage, edit):
+        install(self, stage, edit)
+        raise OSError("Stopped before recording removal")
+
+    if interrupted:
+        monkeypatch.setattr(_Target, "install", cut_before_receipt)
+    outcome = store.apply(plan, proof["token"], resolve, Event())
+    state = "diverged" if interrupted else "after"
+    assert not target.exists() and outcome["files"][0]["state"] == state
+    assert store.observe(proof, resolve)[0]["state"] == state
+    store.discard(proof["token"])
+    assert store.observe(proof, resolve)[0]["state"] == "diverged"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="exercise a hard stop on a POSIX workspace")
 def test_repeat_after_process_exits_during_reverse_install(history):
     store, undo, resolve = history

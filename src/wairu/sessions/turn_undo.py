@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import UUID
 
 from wairu.plugins.patch_files import inspect_patch_files
-from wairu.sessions.batch_patch import PATCH_FILES
+from wairu.sessions.batch_patch import PATCH_FILES, patch_file_states
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING
 from wairu.sessions.journal import contract_digest
@@ -42,7 +42,7 @@ def parse_turn_undo(args: str) -> tuple[str, dict]:
     return turn_id, {"operation": operation, "expected": expected}
 
 
-def _bound_patch(journal, workspace, turn_id, operation, *, darwin_token=None):
+def _bound_patch(journal, workspace, turn_id, operation, *, token=None):
     with journal.transaction() as db:
         db.execute("BEGIN")
         stream = db.execute("SELECT category, parent FROM streams WHERE workspace=? AND id=?",
@@ -51,8 +51,8 @@ def _bound_patch(journal, workspace, turn_id, operation, *, darwin_token=None):
             from wairu.sessions.darwin_edit_views import load_darwin_edit_history
 
             _, history = load_darwin_edit_history(db, journal, str(workspace), turn_id, stream)
-            if darwin_token is not None:
-                operation = next((index for index, proof in history.proofs.items() if proof["token"] == darwin_token), None)
+            if token is not None:
+                operation = next((index for index, proof in history.proofs.items() if proof["token"] == token), None)
                 if operation is None:
                     raise ValueError("Settle the recorded Darwin edit before undoing its saved images")
             selected = len(history.rows) if operation is None else operation
@@ -63,11 +63,17 @@ def _bound_patch(journal, workspace, turn_id, operation, *, darwin_token=None):
                 raise ValueError("Select a settled local Darwin edit with confirmed effects and saved undo images")
             return proof, {"turn": turn_id, "operation": selected, "effect": entry["effect_sequence"],
                            "result": entry["result_sequence"], "tool": entry["tool"]}
-        if darwin_token is not None:
-            raise ValueError("The original recorded Darwin turn is unavailable in this workspace")
         turn = CodingReceipts(journal, str(workspace), turn_id)
         turn.load_in(db)
     edits = recorded_file_edits(turn)
+    if token is not None:
+        for index, (step, call) in enumerate(edits, 1):
+            effect = turn.effects.get(turn.call_key(step, call["id"]), {})
+            if ((effect.get("proof") or {}).get("patch_files") or {}).get("token") == token:
+                operation = index
+                break
+        else:
+            raise ValueError("The recorded turn has no dispatch matching the saved undo images")
     selected = len(edits) if operation is None else operation
     if not 1 <= selected <= len(edits):
         raise ValueError("No edit at that operation number")
@@ -79,24 +85,32 @@ def _bound_patch(journal, workspace, turn_id, operation, *, darwin_token=None):
         raise ValueError("Select a recorded local edit with saved undo images")
     if key not in turn.results:
         raise ValueError("Settle the interrupted patch before undoing it")
+    saved = turn.results[key]
+    result = saved["result"]
+    payload = result.get("result")
     if proof is None:
-        saved = turn.results[key]
-        result = saved["result"]
-        payload = result.get("result")
         if (not saved["executed"] or not result.get("success") or not isinstance(payload, dict)
                 or payload.get("path") != original["path"] or payload.get("revision") != original["after"]):
             raise ValueError("The single-file edit does not have a confirmed post-image")
         proof = {"token": original["undo_token"], "files": [
             {field: original[field] for field in ("path", "before", "after")}
         ]}
+    elif proof.get("publication"):
+        states = patch_file_states(proof, payload) if saved["executed"] and result.get("success") else None
+        if not states or "after" not in states:
+            raise ValueError("The recorded patch has no confirmed file effects")
+        proof = {**proof, "applied_paths": [file["path"] for file, state in zip(proof["files"], states, strict=True)
+                                           if state == "after"]}
     return proof, {"turn": turn.id, "operation": selected, "effect": turn.effect_sequences[key],
                    "result": turn.result_sequences[key], "tool": call["name"]}
 
 
-def recorded_darwin_inverse(store, workspace, token, resolve, *, grouped=False):
-    """A staged snapshot alone cannot authorize undo of a Darwin effect."""
+def recorded_patch_inverse(store, workspace, token, resolve, *, grouped=False):
+    """Bind retained images to the settled native effect before undo."""
     with store.journal.transaction() as db:
         turn = store.darwin_sources(db, store.workspace).get(token)
+        if turn is None and grouped:
+            turn = store.coding_source(db, store.workspace, token)
         if turn is None and grouped:
             # Older grouped snapshots kept the effect token only in the dispatch receipt.
             candidates = db.execute("""SELECT s.id FROM streams AS s JOIN events AS e ON e.stream=s.id
@@ -110,7 +124,7 @@ def recorded_darwin_inverse(store, workspace, token, resolve, *, grouped=False):
                 turn = candidates[0]["id"]
     if turn is None:
         return None
-    proof, source = _bound_patch(store.journal, workspace, turn, None, darwin_token=token)
+    proof, source = _bound_patch(store.journal, workspace, turn, None, token=token)
     plan, _ = _prepare(store, proof, source, resolve)
     return plan
 

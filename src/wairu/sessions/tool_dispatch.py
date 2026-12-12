@@ -147,7 +147,7 @@ from wairu.sessions.live_response import (
     publish_mcp_progress,
     record_live_text,
 )
-from wairu.sessions.batch_patch import PATCH_FILES, PATCH_OBSERVED, BatchPatch, bound_patch
+from wairu.sessions.batch_patch import PATCH_FILES, PATCH_OBSERVED, BatchPatch, bound_patch, patch_execution_proof
 from wairu.sessions.managed_jobs import (
     MANAGED_ADOPTED,
     MANAGED_ARTIFACT_TOOLS,
@@ -7673,6 +7673,8 @@ class ToolDispatcher:
                     observed = await asyncio.to_thread(patch.recover, patch_proof, receipts.journal)
                 except CoordinatorBusy as exc:
                     raise UnsettledTurn("outcome_unknown", "Retry when the workspace patch operation finishes") from exc
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    raise UnsettledTurn("outcome_unknown", f"Could not verify patch publication. {exc}") from exc
                 result = {"tool_name": PATCH_FILES, "call_id": call_id, "success": True, "result": observed,
                           "recovery": PATCH_OBSERVED}
             else:
@@ -8863,7 +8865,7 @@ class ToolDispatcher:
                                                call["name"], proof)
                 if batch is not None:
                     token = uuid.uuid4().hex
-                    proof = {"patch_files": {"token": token, "files": preview.files}}
+                    proof = {"patch_files": patch_execution_proof(token, preview.files)}
                 grant = receipts.approvals.get(receipts.call_key(step, call["id"]), {}).get("shell_grant")
                 try:
                     if grant is not None and (
@@ -8966,8 +8968,10 @@ class ToolDispatcher:
             )
             if batch is not None:
                 before_install = receipts.worker.check_patch_install if isinstance(receipts, RecordedWorkerTurn) else None
+                coding_turn = receipts.id if receipts.stream_category == "coding" else None
                 with guard_directory_retry(partial(_can_retry_patch_directory, receipts)), file_stage:
-                    payload = await batch.commit(plan, token, receipts.journal, before_install=before_install)
+                    payload = await batch.commit(plan, token, receipts.journal, before_install=before_install,
+                                                 coding_turn=coding_turn)
                 exec_result = {"success": True, "result": payload}
             elif recorded_swarm:
                 exec_result = await self._recorded_swarm_call(tool_source, receipts, call, recorded_swarm)

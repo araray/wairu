@@ -15,7 +15,7 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
 from wairu.plugins.patch_files import PATCH_FILES
-from wairu.sessions.batch_patch import valid_patch_proof
+from wairu.sessions.batch_patch import patch_execution_proof, patch_file_states, valid_patch_proof
 from wairu.sessions.compiler_feedback import CompilerDiagnosticPrefix, compiler_error_locations, valid_compiler_locations
 from wairu.sessions.darwin_editor_handoff import HANDOFF_OUTCOMES
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION
@@ -45,21 +45,6 @@ _COMPILER_READ_GUIDANCE = ("Compiler output already captured. Use the focused wo
                            "to inspect the current source near the diagnostic before editing.")
 _PATCH_STATES = ("before", "after", "diverged")
 _LOG = logging.getLogger(__name__)
-
-
-def _patch_states(proof, payload):
-    """Keep the file classifications only when they match the approved manifest."""
-    files = payload.get("files") if isinstance(payload, dict) else None
-    if not isinstance(files, list) or len(files) != len(proof["files"]):
-        return None
-    states = []
-    for image, result in zip(proof["files"], files, strict=True):
-        if not isinstance(result, dict) or (state := result.get("state")) not in _PATCH_STATES:
-            return None
-        if result != {**image, "state": state}:
-            return None
-        states.append(state)
-    return states
 
 
 def confirmed_grouped_patch(effect: dict) -> bool:
@@ -199,7 +184,7 @@ class DarwinEffectCheckpoint:
                     result = await asyncio.to_thread(self.grouped_patch.recover, patch, self._manager.writer.journal)
                 except (CoordinatorBusy, OSError, ValueError) as exc:
                     raise ValueError("Could not inspect the recorded patch images. Reopen the saved turn to retry.") from exc
-                states = _patch_states(patch, result)
+                states = patch_file_states(patch, result)
                 if states is None:
                     raise ValueError("Recovered patch images differ from the approved manifest.")
                 state = "succeeded" if all(image == "after" for image in states) else "failed"
@@ -879,7 +864,7 @@ class DarwinEffectCheckpoint:
             receipt["reviewed_shell"] = True
             receipt["shell_command"] = contract_digest({"command": arguments["command"]})
         if patch_files is not None:
-            receipt["patch_files"] = {"files": patch_files, "token": receipt["id"]}
+            receipt["patch_files"] = patch_execution_proof(receipt["id"], patch_files)
         if editor_offer is not None:
             if not closes_approval or (file_approval or {}).get("decision") != "approved":
                 raise ValueError("An editor handoff must settle its approved proposal at dispatch.")
@@ -994,7 +979,7 @@ class DarwinEffectCheckpoint:
         if isinstance(payload, dict) and _REVISION.fullmatch(str(payload.get("revision", ""))):
             evidence["revision"] = payload["revision"]
         if patch := receipt.get("patch_files"):
-            states = _patch_states(patch, payload)
+            states = patch_file_states(patch, payload)
             state = "unknown"
             if states is not None:
                 evidence["patch_states"] = states

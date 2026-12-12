@@ -95,13 +95,13 @@ class BatchPatch:
         return plan, MutationPreview(path=f"{len(plan)} workspace files", diff=diff,
                                      files=[edit.receipt() for edit in plan])
 
-    async def commit(self, plan, token, journal, *, before_install=None, darwin_turn=None):
+    async def commit(self, plan, token, journal, *, before_install=None, darwin_turn=None, coding_turn=None):
         stop = Event()
         deadline = None
         try:
             while True:
                 result = await run_file_worker(
-                    self._commit, stop, plan, token, journal, stop, before_install, darwin_turn,
+                    self._commit, stop, plan, token, journal, stop, before_install, darwin_turn, coding_turn,
                 )
                 if result.get("error_code") != DIRECTORY_BUSY:
                     return result
@@ -115,13 +115,14 @@ class BatchPatch:
         finally:
             stop.set()
 
-    def _commit(self, plan, token, journal, stop, before_install, darwin_turn):
+    def _commit(self, plan, token, journal, stop, before_install, darwin_turn, coding_turn):
         try:
             return PatchUndo(journal, self.workspace).apply(
                 plan, token, self.resolve, stop, before_install=before_install, darwin_turn=darwin_turn,
+                coding_turn=coding_turn,
             )
         except (CoordinatorBusy, OSError, sqlite3.Error) as exc:
-            files = inspect_patch_files([edit.receipt() for edit in plan], token, self.resolve)
+            files = inspect_patch_files([edit.receipt() for edit in plan], None, self.resolve, publications={})
             return {"status": "stopped", "files": files, "error": str(exc)}
 
     def recover(self, proof, journal):
@@ -129,7 +130,7 @@ class BatchPatch:
         if all(row["state"] == "after" for row in files):
             return {"status": "applied", "files": files, "recovery": "observed"}
         return {"status": "stopped", "files": files, "recovery": "observed",
-                "error": "The interrupted patch did not reach every approved post-image"}
+                "error": "The interrupted patch could not confirm publication of every approved post-image"}
 
     def confirm_scope(self, files: list[dict]) -> bool:
         return all(self.resolve(file["path"], write=True) == Path(file["path"]) for file in files)
@@ -181,8 +182,27 @@ def _mode(value) -> bool:
     return type(value) is int and 0 <= value <= 0o7777
 
 
+def patch_execution_proof(token, files) -> dict:
+    return {"token": token, "files": files, "publication": 1}
+
+
+def patch_file_states(proof, payload):
+    files = payload.get("files") if isinstance(payload, dict) else None
+    if not isinstance(files, list) or len(files) != len(proof["files"]):
+        return None
+    states = []
+    for image, result in zip(proof["files"], files, strict=True):
+        if not isinstance(result, dict) or (state := result.get("state")) not in {"before", "after", "diverged"}:
+            return None
+        if result != {**image, "state": state}:
+            return None
+        states.append(state)
+    return states
+
+
 def valid_patch_proof(value) -> bool:
-    return (isinstance(value, dict) and set(value) == {"files", "token"}
+    return (isinstance(value, dict) and {"files", "token"} <= value.keys() <= {"files", "token", "publication"}
+            and ("publication" not in value or (type(value["publication"]) is int and value["publication"] == 1))
             and isinstance(value["token"], str) and bool(re.fullmatch(r"[a-f0-9]{32}", value["token"]))
             and valid_patch_manifest(value["files"]))
 

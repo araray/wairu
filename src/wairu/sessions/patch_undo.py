@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import time
@@ -58,7 +59,8 @@ class PatchUndo:
         lease_id = contract_digest({"patch_undo": self.workspace})[:32]
         return JournalWriter(self.journal, self.workspace, "", "patch_undo", lease_id).claim()
 
-    def record(self, token: str, plan: tuple[PreparedFile, ...], *, tool=None, darwin_turn=None) -> None:
+    def record(self, token: str, plan: tuple[PreparedFile, ...], *, tool=None, darwin_turn=None, coding_turn=None,
+               manifest=None) -> None:
         try:
             with self.journal.transaction(write=True) as db:
                 db.execute("""CREATE TABLE IF NOT EXISTS patch_undo_groups (
@@ -90,6 +92,14 @@ class PatchUndo:
                       edit.post_mode if edit.after is not None else None,
                       str(edit.move_to) if edit.move_to is not None else None) for seq, edit in enumerate(plan)),
                 )
+                if manifest is not None:
+                    db.execute("""CREATE TABLE IF NOT EXISTS patch_undo_publications (
+                        token TEXT PRIMARY KEY REFERENCES patch_undo_groups(token) ON DELETE CASCADE,
+                        manifest TEXT NOT NULL, files TEXT NOT NULL, coding_turn TEXT
+                    )""")
+                    db.execute("INSERT INTO patch_undo_publications VALUES (?, ?, ?, ?)",
+                               (token, contract_digest(manifest), json.dumps([edit.staged_identity for edit in plan]),
+                                coding_turn))
                 db.execute("""DELETE FROM patch_undo_groups WHERE token IN (
                     SELECT token FROM patch_undo_groups WHERE workspace=?
                     ORDER BY recorded_ns DESC, rowid DESC LIMIT -1 OFFSET ?
@@ -122,6 +132,14 @@ class PatchUndo:
             return {}
         return dict(db.execute("""SELECT token, turn FROM patch_undo_darwin JOIN patch_undo_groups USING(token)
             WHERE workspace=?""", (workspace,)))
+
+    @staticmethod
+    def coding_source(db, workspace, token):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='patch_undo_publications'").fetchone():
+            return None
+        row = db.execute("""SELECT coding_turn FROM patch_undo_publications JOIN patch_undo_groups USING(token)
+            WHERE workspace=? AND token=?""", (workspace, token)).fetchone()
+        return row["coding_turn"] if row is not None else None
 
     def inverse_plan(self, token: str, resolve, *, approved=None, applied_paths=None) -> tuple[PreparedFile, ...]:
         with self.journal.transaction() as db:
@@ -200,20 +218,59 @@ class PatchUndo:
             db.execute("DELETE FROM patch_undo_groups WHERE token=? AND workspace=?", (token, self.workspace))
 
     def apply(self, plan: tuple[PreparedFile, ...], token: str, resolve, stop: Event, *, before_install=None,
-              darwin_turn=None) -> dict:
+              darwin_turn=None, coding_turn=None) -> dict:
         with self.claim():
             recorded = False
+            manifest = [edit.receipt() for edit in plan]
 
             def record(staged):
                 nonlocal recorded
-                self.record(token, staged, darwin_turn=darwin_turn)
+                self.record(token, staged, darwin_turn=darwin_turn, coding_turn=coding_turn, manifest=manifest)
                 recorded = True
 
-            payload = apply_prepared_files(plan, token, resolve, stop, on_staged=record, before_install=before_install)
+            def record_removal(index):
+                try:
+                    with self.journal.transaction(write=True) as db:
+                        updated = db.execute("""UPDATE patch_undo_publications SET files=json_set(files, ?, json('true'))
+                            WHERE token=?""", (f"$[{index}]", token))
+                        if updated.rowcount != 1:
+                            raise ValueError("The patch's publication receipt is missing")
+                except sqlite3.Error as exc:
+                    raise ValueError("The patch's removal receipt could not be saved") from exc
+
+            payload = apply_prepared_files(
+                plan, token, resolve, stop, on_staged=record, before_install=before_install, record_removal=record_removal,
+            )
             if recorded and payload["status"] == "stopped" and all(row["state"] == "before" for row in payload["files"]):
                 self.discard(token)
             return payload
 
     def observe(self, proof: dict, resolve) -> list[dict]:
         with self.claim():
-            return inspect_patch_files(proof["files"], proof["token"], resolve)
+            return inspect_patch_files(proof["files"], proof["token"], resolve, publications=self._publications(proof))
+
+    def _publications(self, proof):
+        with self.journal.transaction() as db:
+            stored = None
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='patch_undo_publications'").fetchone():
+                stored = db.execute("""SELECT manifest, files FROM patch_undo_publications
+                    JOIN patch_undo_groups USING(token) WHERE workspace=? AND token=?""",
+                    (self.workspace, proof["token"])).fetchone()
+        if stored is None:
+            return {} if proof.get("publication") else None
+        manifest = proof["files"]
+        values = json.loads(stored["files"])
+        if stored["manifest"] != contract_digest(manifest) or not isinstance(values, list) or len(values) != len(manifest):
+            raise ValueError("The saved patch publication evidence differs from the dispatch")
+        publications = {}
+        for index, (value, image) in enumerate(zip(values, manifest, strict=True)):
+            if value is None:
+                continue
+            if image["after"] == "absent" and value is True:
+                publications[index] = True
+            elif (image["after"] != "absent" and isinstance(value, list) and len(value) == 4
+                  and all(type(part) is int for part in value) and value[1] > 0 and 0 <= value[3] <= 0o7777):
+                publications[index] = tuple(value)
+            else:
+                raise ValueError("Invalid recorded patch publication evidence")
+        return publications

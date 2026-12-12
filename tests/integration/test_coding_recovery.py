@@ -5791,7 +5791,8 @@ def test_native_patch_binds_all_files_to_one_approval(workspace, denied):
         assert store.latest()[0] == latest
 
 
-@pytest.mark.parametrize("operator_edit", [False, True], ids=["untouched", "changed"])
+@pytest.mark.parametrize("operator_edit", [None, b"newer operator content\n", b"new\r\n"],
+                         ids=["untouched", "changed", "matching"])
 def test_native_patch_classifies_partial_install_after_process_death(workspace, operator_edit):
     from wairu.plugins.workspace import resolve_workspace_path
     from wairu.sessions.turn_diff import read_turn_diff
@@ -5803,14 +5804,23 @@ def test_native_patch_classifies_partial_install_after_process_death(workspace, 
     assert (workspace / "answer.py").read_bytes() == b"value = 2\n"
     assert (workspace / "sibling.txt").read_bytes() == b"old\r\n"
     if operator_edit:
-        (workspace / "sibling.txt").write_bytes(b"newer operator content\n")
+        (workspace / "sibling.txt").write_bytes(operator_edit)
+    undo = UndoManager(workspace, journal=turn.journal)
+
+    def resolve(path, *, write):
+        return resolve_workspace_path(path, [str(workspace)])
+
+    pending = undo.undo_last(resolve_patch=resolve)
+    assert not pending.ok and "Settle the interrupted patch" in pending.message
+    assert (workspace / "answer.py").read_bytes() == b"value = 2\n"
     trace = workspace / "batch-recovery.jsonl"
     code, payload, _ = run_host(workspace, ["--resume-turn", turn.id, "--trace-file", str(trace)])
     assert code == 0 and payload["response"] == "Reported the patch outcomes.", payload
     turn.load()
     result = turn.results[turn.call_key(0, "batch")]["result"]["result"]
     assert result["status"] == "stopped" and result["recovery"] == "observed"
-    assert (workspace / "sibling.txt").read_bytes() == (b"newer operator content\n" if operator_edit else b"old\r\n")
+    sibling = workspace / "sibling.txt"
+    assert sibling.read_bytes() == (operator_edit or b"old\r\n")
     assert not list(workspace.glob(".wairu-patch-*"))
     sequence = turn.result_sequences[turn.call_key(0, "batch")]
     link = select_effect_link(inspect_trace(trace), str(sequence))
@@ -5824,17 +5834,11 @@ def test_native_patch_classifies_partial_install_after_process_death(workspace, 
     ]
     assert "newer operator content" not in report["reviewed_diff"]
 
-    undo = UndoManager(workspace, journal=turn.journal)
-    result = undo.undo_last(resolve_patch=lambda path, *, write: resolve_workspace_path(path, [str(workspace)]))
-    if operator_edit:
-        assert not result.ok and "changed since patch" in result.message
-        assert "-value = 2" in result.diff and "+value = 1" in result.diff
-        assert (workspace / "answer.py").read_bytes() == b"value = 2\n"
-        assert (workspace / "sibling.txt").read_bytes() == b"newer operator content\n"
-    else:
-        assert result.ok
-        assert (workspace / "answer.py").read_bytes() == b"value = 1\n"
-        assert (workspace / "sibling.txt").read_bytes() == b"old\r\n"
+    mtime = sibling.stat().st_mtime_ns
+    result = undo.undo_last(resolve_patch=resolve)
+    assert result.ok, result.message
+    assert (workspace / "answer.py").read_bytes() == b"value = 1\n"
+    assert sibling.read_bytes() == (operator_edit or b"old\r\n") and sibling.stat().st_mtime_ns == mtime
 
 
 def test_native_patch_recovers_nested_creation_after_first_install(workspace):

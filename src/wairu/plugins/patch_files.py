@@ -91,6 +91,7 @@ class PreparedFile:
     installed_mode: int | None = None
     move_to: Path | None = None
     create_parents: bool = False
+    staged_identity: tuple[int, int, int, int] | None = None
 
     @property
     def post_mode(self) -> int | None:
@@ -150,6 +151,10 @@ class _Target:
                 raise ValueError(f"Patch file changed during read: {self.path}")
 
     def read(self, name: str | None = None, *, max_bytes: int = MAX_BYTES) -> tuple[bytes | None, int | None]:
+        data, info = self.snapshot(name, max_bytes=max_bytes)
+        return data, stat.S_IMODE(info.st_mode) if info is not None else None
+
+    def snapshot(self, name: str | None = None, *, max_bytes: int = MAX_BYTES):
         with self.open_file(name) as (stream, info):
             if stream is None:
                 return None, None
@@ -158,7 +163,7 @@ class _Target:
             data = stream.read(max_bytes + 1)
             if len(data) > max_bytes:
                 raise ValueError(f"Patch file exceeds its byte limit: {self.path}")
-        return data, stat.S_IMODE(info.st_mode)
+        return data, info
 
     def stage(self, name: str, edit: PreparedFile, cleanup: ExitStack):
         return self.stage_bytes(name, edit.after, edit.post_mode, cleanup)
@@ -180,7 +185,7 @@ class _Target:
                 else:
                     os.chmod(self.name(name), mode)
             os.fsync(stream.fileno())
-            return stat.S_IMODE(os.fstat(stream.fileno()).st_mode)
+            return os.fstat(stream.fileno())
 
     def install(self, staged: str, edit: PreparedFile):
         if edit.after is None:
@@ -188,8 +193,9 @@ class _Target:
             args = {"dir_fd": self.parent} if self.parent is not None else {}
             os.unlink(self.name(self.path.name), **args)
             return
-        data, mode = self.read(staged)
-        if data != edit.after or (edit.post_mode is not None and mode != edit.post_mode):
+        data, info = self.snapshot(staged)
+        if (data != edit.after or (edit.post_mode is not None and stat.S_IMODE(info.st_mode) != edit.post_mode)
+                or (edit.staged_identity is not None and _publication_identity(info) != edit.staged_identity)):
             raise ValueError(f"Staged patch image changed: {edit.path}")
         self.require_before(edit)
         self.publish(staged, create=edit.before is None)
@@ -417,7 +423,7 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
             if before is not None:
                 target.require_writable(before)
             _enter_file_stage(stop)
-            staged_mode = target.stage_bytes(staged, data, mode, cleanup, source=source)
+            staged_mode = stat.S_IMODE(target.stage_bytes(staged, data, mode, cleanup, source=source).st_mode)
             observer = _WRITE_IMAGES.get()
             remaining = MAX_BYTES - len(data)
             if observer is not None and expected != revision and remaining >= (before.st_size if before else 0):
@@ -582,13 +588,19 @@ def _stage_name(token: str, index: int) -> str:
     return f".wairu-patch-{token}-{index}"
 
 
-def inspect_patch_files(manifest: list[dict], token: str | None, resolve, *, size_limits: dict[str, int] | None = None) -> list[dict]:
+def _publication_identity(info: os.stat_result | None) -> tuple[int, int, int, int] | None:
+    if info is None or info.st_ino <= 0:
+        return None
+    return info.st_dev, info.st_ino, info.st_mtime_ns, stat.S_IMODE(info.st_mode)
+
+
+def inspect_patch_files(manifest: list[dict], token: str | None, resolve, *, size_limits=None, publications=None) -> list[dict]:
     """Classify observed images. A token also allows cleanup of matching stages."""
     with _PATCH_WRITER:
-        return _inspect_locked(manifest, token, resolve, size_limits=size_limits)
+        return _inspect_locked(manifest, token, resolve, size_limits=size_limits, publications=publications)
 
 
-def _inspect_locked(manifest: list[dict], token: str | None, resolve, *, size_limits: dict[str, int] | None = None) -> list[dict]:
+def _inspect_locked(manifest: list[dict], token: str | None, resolve, *, size_limits=None, publications=None) -> list[dict]:
     rows = []
     for index, receipt in enumerate(manifest):
         state = "diverged"
@@ -596,19 +608,23 @@ def _inspect_locked(manifest: list[dict], token: str | None, resolve, *, size_li
             path = _path(resolve, receipt["path"])
             with _open_target(path, allow_missing_parent=receipt["before"] == "absent") as target:
                 limit = size_limits.get(receipt["path"], MAX_BYTES) if size_limits else MAX_BYTES
-                data, mode = (None, None) if target is None else target.read(max_bytes=limit)
+                data, info = (None, None) if target is None else target.snapshot(max_bytes=limit)
+                mode = stat.S_IMODE(info.st_mode) if info is not None else None
                 revision = "absent" if data is None else byte_revision(data)
+                publication = True if publications is None else publications.get(index)
+                published = publication is True or (publication is not None and publication == _publication_identity(info))
                 if revision == receipt["after"] and (
                     data is None or (expected_mode := receipt.get("post_mode", receipt["mode"])) is None or mode == expected_mode
                 ):
-                    state = "after"
+                    state = "after" if published else "diverged"
                 elif revision == receipt["before"] and (data is None or receipt["mode"] is None or mode == receipt["mode"]):
                     state = "before"
                 if token is not None and target is not None:
                     staged = _stage_name(token, index)
-                    candidate, _ = target.read(staged)
+                    candidate, staged_info = target.snapshot(staged)
                     if candidate is not None and byte_revision(candidate) == receipt["after"]:
-                        target.remove_stage(staged)
+                        if not isinstance(publication, tuple) or publication == _publication_identity(staged_info):
+                            target.remove_stage(staged, staged_info)
         except (OSError, ValueError, RuntimeError):
             pass
         rows.append({**receipt, "state": state})
@@ -616,11 +632,13 @@ def _inspect_locked(manifest: list[dict], token: str | None, resolve, *, size_li
 
 
 def apply_prepared_files(
-    plan: tuple[PreparedFile, ...], token: str, resolve, stop: Event, *, on_staged=None, before_install=None, resume=False,
+    plan: tuple[PreparedFile, ...], token: str, resolve, stop: Event, *, on_staged=None, before_install=None,
+    record_removal=None, resume=False,
 ) -> dict:
     """Stage all images, then install individually with last-moment checks."""
     manifest = [edit.receipt() for edit in plan]
     failure = None
+    installed = {} if record_removal is not None else None
     with _PATCH_WRITER:
         if resume:
             _inspect_locked(manifest, token, resolve)
@@ -661,9 +679,11 @@ def apply_prepared_files(
                 for index, (target, edit, unchanged) in enumerate(targets):
                     _check_file_stop(stop)
                     if not unchanged and edit.after is not None:
-                        mode = target.stage(_stage_name(token, index), edit, stack)
+                        info = target.stage(_stage_name(token, index), edit, stack)
+                        edit = replace(edit, staged_identity=_publication_identity(info))
                         if edit.post_mode is None:
-                            targets[index] = (target, replace(edit, installed_mode=mode), unchanged)
+                            edit = replace(edit, installed_mode=stat.S_IMODE(info.st_mode))
+                        targets[index] = (target, edit, unchanged)
                 for target, edit, unchanged in targets:
                     if unchanged:
                         desired_mode = edit.post_mode if edit.after is not None else None
@@ -682,17 +702,23 @@ def apply_prepared_files(
                         if edit.move_to is not None:
                             _path(resolve, str(edit.move_to))
                             destination, post = installed_targets[edit.move_to]
-                            if destination.read() != (post.after, post.post_mode):
+                            data, info = destination.snapshot()
+                            if (data != post.after or stat.S_IMODE(info.st_mode) != post.post_mode
+                                    or (post.staged_identity is not None and _publication_identity(info) != post.staged_identity)):
                                 raise ValueError(f"Move destination changed before removing {edit.path}: {edit.move_to}")
                         if before_install is not None:
                             before_install()
                         target.install(_stage_name(token, index), edit)
+                        if installed is not None:
+                            installed[index] = edit.staged_identity or True
+                        if record_removal is not None and edit.after is None:
+                            record_removal(index)
                     installed_targets[edit.path] = target, edit
         except (PatchDirectoryBusy, StalePatchTarget) as exc:
             failure = exc.tool_result()
         except (OSError, ValueError, RuntimeError) as exc:
             failure = {"error": str(exc)}
-        observed = _inspect_locked(manifest, token, resolve)
+        observed = _inspect_locked(manifest, token, resolve, publications=installed)
     if failure is None and all(row["state"] == "after" for row in observed):
         return {"files": observed, "status": "applied"}
     if not failure or not failure["error"]:
