@@ -15,7 +15,7 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 
 
-@pytest.mark.parametrize("boundary", ["parent", "seat", "seal", "swarm-seal", "denied"])
+@pytest.mark.parametrize("boundary", ["approval", "parent", "seat", "seal", "swarm-seal", "denied"])
 def test_headless_darwin_recovers_its_original_private_council(tmp_path, boundary):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -98,7 +98,10 @@ record = JournalWriter.record
 async def checkpoint(self, command, kind, body, **kwargs):
     sequence = await record(self, command, kind, body, **kwargs)
     effect = body.get('darwin_effect') or {{}}
-    if ({boundary!r} == 'parent' and kind == 'darwin.checkpoint' and effect.get('private_council')
+    approval = body.get('pending_approval') or {{}}
+    if ({boundary!r} == 'approval' and kind == 'darwin.checkpoint' and approval.get('kind') == 'coordination'
+            and approval['decision'] == 'approved'
+            or {boundary!r} == 'parent' and kind == 'darwin.checkpoint' and effect.get('private_council')
             and effect['state'] == 'started'
             or {boundary!r} == 'seat' and kind == 'seat.returned'
             or {boundary!r} == 'seal' and kind == 'council.closed'
@@ -164,7 +167,7 @@ allow_tools=["read_file_lines"]
             args += ["--trace-file", str(trace), "--trace-council"]
         turn = cut(workspace, env, profile, args, barrier.is_file, cli=launcher, timeout=120)
 
-        assert len(ballots) == {"parent": 0, "seat": 1, "seal": 2, "swarm-seal": 0}[boundary]
+        assert len(ballots) == {"approval": 0, "parent": 0, "seat": 1, "seal": 2, "swarm-seal": 0}[boundary]
         state = run("turn", "recovery", turn, "--json")
         assert state.returncode == 0, state.stderr
         status = json.loads(state.stdout)
@@ -183,6 +186,10 @@ allow_tools=["read_file_lines"]
             assert sealed["council_child"] == child and sealed["recovery"]["kind"] == "resume"
         else:
             assert status["recovery"]["kind"] == "resume"
+        if boundary == "approval":
+            original = profile.read_bytes()
+            profile.write_bytes(original.replace(b"revision=1", b"revision=2")
+                                .replace(b'analyst=deepseek:council-analyst', b'analyst=deepseek:unapproved-model'))
         if mixed:
             resume_trace = ["--trace-file", str(trace), "--trace-council"]
         else:
@@ -192,7 +199,7 @@ allow_tools=["read_file_lines"]
         result = json.loads(output.stdout)
         assert result["response"] == final
         [effect] = [effect for effect in result["native_effects"] if effect["tool"] == "agent_council"]
-        assert effect["state"] == "succeeded" and effect["recovered"] is (not mixed)
+        assert effect["state"] == "succeeded" and effect["recovered"] is (boundary in {"parent", "seat", "seal"})
         [delivered] = [call for call in result["tool_calls"] if call["name"] == "agent_council" and call["ok"]]
         assert delivered["effect"] == effect["id"]
         assert set(ballots) == set(seats)

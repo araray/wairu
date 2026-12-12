@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import FrozenInstanceError, replace
+from time import monotonic
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -65,6 +66,30 @@ def decision(options):
 
 async def unexpected_call(*_):
     pytest.fail("Admission was bypassed.")
+
+
+def test_restored_headless_grant_keeps_its_original_expiry_and_used_requests(admission):
+    source = LocalCouncilConsult(
+        session_id=admission.session_id, admission=admission, consult=unexpected_call,
+        recorded_consult=unexpected_call, clock=lambda: 5,
+    )
+    scope = source.recorded_scope()
+    original = {**REQUEST, "question": "  Choose a storage format  "}
+    remaining = {**REQUEST, "question": "How should we verify the change?"}
+    deadline = monotonic() + 60
+    reopened = LocalCouncilConsult.resume_recorded(scope, deadline, [original], unexpected_call)
+    assert reopened.recorded_scope() == scope and reopened.remaining_calls == 1
+    assert reopened.admission.expires_at == deadline
+    assert reopened.review_arguments(remaining)["budget"] == admission.budget_id
+    with pytest.raises(ValueError, match="already used"):
+        reopened.review_arguments({**REQUEST, "options": list(reversed(REQUEST["options"]))})
+    with pytest.raises(ValueError, match="exceed"):
+        LocalCouncilConsult.resume_recorded(scope, deadline, [original, REQUEST], unexpected_call)
+
+    expired = LocalCouncilConsult.resume_recorded(scope, monotonic() - 1, [original], unexpected_call)
+    assert expired.recorded_scope() is None and expired.remaining_calls == 0
+    with pytest.raises(ValueError, match="No live Council"):
+        expired.review_arguments(remaining)
 
 
 @pytest.mark.parametrize("approved", [True, False])
