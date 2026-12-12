@@ -293,6 +293,7 @@ async def run_headless_darwin_turn(
     correct_read_prefixes = False
     correct_edit_prefixes = False
     policy_shell_review = False
+    policy_file_review = False
     native_decision_stream_bytes = None
     earlier = recording.extra if recording is not None else {}
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
@@ -321,11 +322,13 @@ async def run_headless_darwin_turn(
 
         darwin_config = recording.opening["darwin_config"]
         policy_shell_review = interactive is None and darwin_config.get("headless_observe_shell_results") is True
+        policy_file_review = interactive is None and darwin_config.get("headless_observe_file_edits") is True
+        policy_effect_review = policy_shell_review or policy_file_review
         correct_edit_prefixes = interactive is not None and darwin_config.get("repl_correct_edit_prefixes") is True
-        observe_file_edits = interactive is not None and darwin_config.get("repl_observe_file_edits") is True
+        observe_file_edits = policy_file_review or (interactive is not None and darwin_config.get("repl_observe_file_edits") is True)
         read_observation_bytes = read_observation_limit(darwin_config) if interactive is not None else 0
         shared_review_bytes = darwin_config.get("repl_shared_approval_bytes") if interactive is not None else None
-        record_due_local_hooks = (interactive is not None or policy_shell_review) and (
+        record_due_local_hooks = (interactive is not None or policy_effect_review) and (
             recording.opening.get("local_hook_recovery") is True
         )
         runtime = contract_digest({"agents": llmcore.config.get("agents", {}), "tools": [
@@ -343,7 +346,7 @@ async def run_headless_darwin_turn(
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
         checkpoint_limits = snapshot_limits(darwin_config)
         cycle = cognitive_cycle_of(manager)
-        supports_observe_resume = (interactive is not None or policy_shell_review) and getattr(
+        supports_observe_resume = (interactive is not None or policy_effect_review) and getattr(
             cycle, "supports_observe_resume", False,
         ) is True
         if read_observation_bytes or earlier.get(READ_OBSERVATION) is not None:
@@ -354,7 +357,8 @@ async def run_headless_darwin_turn(
             read_observation = DarwinReadObservation(
                 recording, read_observation_bytes, checkpoint_limits, partial(approval_evidence_allowed, llmcore),
             )
-        if earlier.get("pending_shell_observation") and not supports_observe_resume:
+        observe_shell_results = supports_observe_resume and (interactive is not None or policy_shell_review)
+        if earlier.get("pending_shell_observation") and not observe_shell_results:
             raise DarwinUnavailable("The installed llmcore cannot observe the saved Darwin result.")
         handoff = interactive.editor_handoff if interactive is not None else None
         if bool(handoff) != bool(recording.opening.get("editor_handoff")) or (handoff and not supports_observe_resume):
@@ -373,7 +377,7 @@ async def run_headless_darwin_turn(
                 and getattr(cycle, "supports_unregistered_observe_resume", False) is not True):
             raise DarwinUnavailable("The installed llmcore cannot observe saved Darwin coordination results.")
         safe_shell_text = safe_hook_evidence = compiler_resolver = None
-        if interactive is not None or policy_shell_review:
+        if interactive is not None or policy_effect_review:
             from wairu.sessions.saved_commands import (
                 approval_evidence_allowed,
                 shell_evidence_allowed,
@@ -402,7 +406,7 @@ async def run_headless_darwin_turn(
             record_due_local_hooks=record_due_local_hooks,
             safe_shell_text=safe_shell_text, safe_hook_evidence=safe_hook_evidence,
             shell_feedback_chars=checkpoint_limits["max_observation_chars"],
-            observe_shell_results=supports_observe_resume,
+            observe_shell_results=observe_shell_results,
             observe_file_edits=observe_file_edits,
             observe_coordination_results=observes_coordination,
             bind_coordination_at_dispatch=binds_coordination_at_dispatch,
@@ -449,16 +453,22 @@ async def run_headless_darwin_turn(
                 )
                 act_resume = approvals.saved_action()
                 decision_resume = approvals.saved_decision()
-        elif policy_shell_review:
+        elif policy_effect_review:
+            from wairu.sessions.coding_receipts import local_edit
             from wairu.sessions.darwin_approval import DarwinApprovalRecorder, recorded_local_shell
 
             if (not supports_observe_resume or getattr(cycle, "supports_act_resume", False) is not True
                     or getattr(cycle, "supports_native_decision_resume", False) is not True):
-                raise DarwinUnavailable("The saved headless shell recovery policy requires a supporting Darwin runtime.")
+                raise DarwinUnavailable("The saved headless tool recovery policy requires a supporting Darwin runtime.")
             if not record_due_local_hooks and (getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False)):
-                raise DarwinUnavailable("The saved headless shell recovery policy requires a hook-free profile.")
-            shell = next((tool for tool in tools if recorded_local_shell(tool)), None)
-            approvals = DarwinApprovalRecorder(recording, checkpoint_limits, shell=shell, safe_shell_text=safe_shell_text)
+                raise DarwinUnavailable("The saved headless tool recovery policy requires a hook-free profile.")
+            shell = next((tool for tool in tools if recorded_local_shell(tool)), None) if policy_shell_review else None
+            native_edits = tuple(tool.name for tool in tools if local_edit(tool) and tool.requires_approval and not tool.idempotent)
+            approvals = DarwinApprovalRecorder(
+                recording, checkpoint_limits, shell=shell, safe_shell_text=safe_shell_text,
+                native_tools=native_edits if policy_file_review else (),
+                native_tool_evidence=safe_hook_evidence if policy_file_review else None,
+            )
             act_resume = approvals.saved_action()
             decision_resume = approvals.saved_decision()
         if "runtime" not in earlier:
@@ -466,6 +476,8 @@ async def run_headless_darwin_turn(
         if "darwin_effect" in earlier:
             recovered = await effects.restore(earlier)
             initial_context = "\n\n".join(filter(None, (initial_context, recovered)))
+            if policy_file_review and recording.extra.get(DUE_LOCAL_POST_HOOK):
+                recording.check_resume_boundary()
         if guidance := recording.skipped_hook_guidance():
             initial_context = "\n\n".join(filter(None, (initial_context, guidance)))
         observe_resume = effects.saved_file_observation(earlier) or effects.saved_shell_observation(earlier)
@@ -538,6 +550,7 @@ async def run_headless_darwin_turn(
             moderation=lambda: moderation,
             approval=_policy_approval_strategy,
             policy_shell_review=policy_shell_review,
+            policy_file_review=policy_file_review,
             on_outcome=publish,
             tool_argument_feedback=tool_argument_feedback,
         )
@@ -715,6 +728,11 @@ async def run_headless_darwin_turn(
                     executed.append({"name": "run_command", "approved": True, "ok": not observe_resume.result.is_error,
                                      "exit_code": shell_exit["exit_code"], "timed_out": shell_exit["timed_out"],
                                      "effect": shell_exit["effect"], "recovered": True})
+            if policy_file_review and observe_resume is not None and (pending_edit := recording.extra.get(FILE_OBSERVATION)):
+                if not any(call.get("effect") == pending_edit["effect"] for call in executed):
+                    executed.append({"name": observe_resume.action.name, "approved": True,
+                                     "ok": not observe_resume.result.is_error,
+                                     "effect": pending_edit["effect"], "recovered": True})
             updates = await scope.enter_async_context(aclosing(stream_cognitive_updates(
                 manager,
                 agent_state=state,

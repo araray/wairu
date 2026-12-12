@@ -242,8 +242,10 @@ class DarwinRecording:
                 raise ValueError("Invalid recorded Darwin provider recovery authority.")
             if "local_hook_recovery" in body:
                 config = body.get("darwin_config")
-                headless_shell = isinstance(config, dict) and config.get("headless_observe_shell_results") is True
-                if body["local_hook_recovery"] is not True or not (interactive or headless_shell):
+                headless_effect = isinstance(config, dict) and any(
+                    config.get(name) is True for name in ("headless_observe_shell_results", "headless_observe_file_edits")
+                )
+                if body["local_hook_recovery"] is not True or not (interactive or headless_effect):
                     raise ValueError("Invalid recorded Darwin local hook policy.")
             if SHARED_DARWIN_PAUSE in body and (not interactive or body[SHARED_DARWIN_PAUSE] is not True):
                 raise ValueError("Invalid recorded Darwin pause authority.")
@@ -563,8 +565,15 @@ class DarwinRecording:
             name = hook["tool"]
         else:
             return None
-        if not interactive and name != "run_command":
-            return None
+        if not interactive:
+            from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
+
+            config = self.opening["darwin_config"]
+            if name == "run_command":
+                if config.get("headless_observe_shell_results") is not True:
+                    return None
+            elif name not in MUTATING_FILE_TOOLS or config.get("headless_observe_file_edits") is not True:
+                return None
         if name not in _COORDINATION_CHILD_IDS:
             return self._local_post_tool_hook_recovery(name)
         if not self.binds_coordination_at_dispatch:

@@ -1254,6 +1254,7 @@ def build_darwin_tool_handler(
     swarm=None,
     coordination_replay=None,
     policy_shell_review: bool = False,
+    policy_file_review: bool = False,
     recorder: Optional[Callable[[str, Any], None]] = None,
     on_outcome: Optional[Callable[[dict[str, Any]], None]] = None,
     tool_argument_feedback: bool = True,
@@ -1310,6 +1311,7 @@ def build_darwin_tool_handler(
     from wairu.sessions.batch_patch import bound_patch
     from wairu.sessions.coding_receipts import local_edit
     from wairu.sessions.darwin_approval import recorded_local_shell
+    from wairu.sessions.darwin_effects import approved_file_image
     from wairu.sessions.darwin_read_observation import is_observation_reader
     from wairu.sessions.darwin_source_guidance import correct_workspace_reads, workspace_read_resolver
     from wairu.sessions.tool_dispatch import (
@@ -1330,7 +1332,8 @@ def build_darwin_tool_handler(
     schema = deepcopy(tool_argument_schema(tool_def))
     metadata = darwin_tool_metadata(tool_def)
     native_edit = local_edit(tool_def)
-    records_headless_hooks = policy_shell_review and recorded_local_shell(tool_def)
+    records_headless_edit = policy_file_review and native_edit and metadata["requires_approval"] and not idempotent
+    records_headless_hooks = records_headless_edit or (policy_shell_review and recorded_local_shell(tool_def))
     source_read = is_observation_reader(tool_def)
     batch = bound_patch(tool_def) if name == PATCH_FILES and tool_def.execution_target != "remote" else None
     resolve_edit_path = None
@@ -1431,7 +1434,8 @@ def build_darwin_tool_handler(
                 raise PermissionError("Internal Swarm arguments are unavailable to the model.")
             coordination_review, swarm_routes = await swarm.review(arguments)
         hook_checkpoint = checkpoint if (
-            checkpoint is not None and checkpoint.record_tool_hooks and (not policy_shell_review or records_headless_hooks)
+            checkpoint is not None and checkpoint.record_tool_hooks
+            and (not (policy_shell_review or policy_file_review) or records_headless_hooks)
         ) else None
         if effects is not None:
             effects.check(name, arguments)
@@ -1498,6 +1502,9 @@ def build_darwin_tool_handler(
                     raise PermissionError(f"Tool '{name}' arguments changed during approval")
                 if policy_shell_review and effects is not None and approvals is not None and name == "run_command":
                     await approvals.prepare_shell(state, tool_def, arguments)
+                if (records_headless_edit and effects is not None and approvals is not None and preview is not None
+                        and (restored_review or (pending_decision and approved_file_image(effects.workspace, preview)))):
+                    await approvals.prepare(state, name, arguments, preview)
                 if preview is not None:
                     if batch is not None and effects is not None and effects.editor_patch is batch:
                         if not approvals or (approvals.pending or {}).get("decision") != "approved":
@@ -1569,12 +1576,16 @@ def build_darwin_tool_handler(
                 shell_approval = approvals.saved_action()
             closes_approval = approvals is not None and approvals.pending is not None
             link = current_darwin_tool_link(effects.turn_id) if closes_approval and effects.turn_id else None
+            file_post_hook = local_post_hook if file_approval is not None and records_headless_edit else None
             receipt = await effects.begin(
                 name, arguments, None if editor_offer is not None or (tool_hooks and hook_checkpoint is None) else preview,
                 **({"closes_approval": True} if closes_approval else {}),
                 **({"reviewed_shell": True} if shell_cwd is not None else {}),
                 **({"trace_call": link} if link is not None else {}),
-                **({"file_approval": file_approval} if file_approval is not None and not has_post_hook else {}),
+                **({"file_approval": file_approval} if file_approval is not None
+                   and (not has_post_hook or file_post_hook is not None) else {}),
+                **({"file_post_hook": file_post_hook} if file_post_hook is not None else {}),
+                **({"closes_file_decision": True} if records_headless_edit and pending_decision and not closes_approval else {}),
                 **({"patch_files": preview.files} if patch_plan is not None and editor_offer is None else {}),
                 **({"editor_offer": editor_offer} if editor_offer is not None else {}),
                 **({"council_scope": coordination_scope} if private_council is not None else {}),

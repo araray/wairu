@@ -469,7 +469,9 @@ def test_recorded_darwin_recovers_native_edit_and_replays_verified_result(tmp_pa
     provider.answer = answer
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
-        profile.write_text(profile.read_text() + "\n[wairu.hooks]\n"
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile.write_text(profile.read_text() + "headless_observe_file_edits = false\n\n[wairu.hooks]\n"
                            + "pre_tool=" + json.dumps([sys.executable, "-B", str(guard)]) + "\n"
                            + "post_tool=" + json.dumps([sys.executable, "-B", str(hook)]) + "\n")
         options = ["--engine", "darwin", "--record-turn", "--allowed-tools", "patch_file,run_command",
@@ -1047,6 +1049,186 @@ main()
         assert ledger.read_text().splitlines() == (["pre", "shell"] if boundary == "private" else ["pre", "shell", "post"])
         calls = len(provider.requests)
         assert json.loads(resume().stdout) == result and len(provider.requests) == calls
+
+
+@pytest.mark.parametrize("boundary", [
+    "post-image", "diverged", "partial", "create", "review", "stale-review", "due-hook", "started-hook", "post-image-hook",
+])
+def test_headless_darwin_continues_a_policy_approved_file_edit(tmp_path, boundary):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "candidate.txt"
+    if boundary != "create":
+        target.write_text("BEFORE\n")
+    barrier, hook_ledger, release = (tmp_path / name for name in ("edit", "hook-calls", "release-hook"))
+    tool, arguments = "patch_file", {"path": target.name, "old_string": "BEFORE", "new_string": "AFTER"}
+    if boundary == "create":
+        tool, arguments = "write_file", {"path": target.name, "content": "AFTER\n"}
+    elif boundary == "partial":
+        tool, arguments = "edit_file", {"path": target.name, "atomic": False, "edits": [
+            {"old": "BEFORE", "new": "AFTER"},
+            {"old": "ABSENT", "new": "DO NOT APPLY"},
+        ]}
+    settled = boundary in {"due-hook", "partial", "create"}
+    during_review = boundary in {"review", "stale-review"}
+    launcher = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+from wairu.sessions.darwin_recording import DarwinRecording
+original_settle = DarwinEffectCheckpoint.settle
+original_checkpoint = DarwinRecording.checkpoint
+
+async def stop():
+    Path({str(barrier)!r}).touch()
+    await asyncio.sleep(60)
+
+async def settle(self, receipt, result, **options):
+    at_edit = receipt['tool'] == {tool!r} and {not during_review and boundary != 'started-hook'!r}
+    if at_edit and not {settled!r}:
+        await stop()
+    await original_settle(self, receipt, result, **options)
+    if at_edit and {settled!r}:
+        await stop()
+
+async def checkpoint(self, *, extra, **options):
+    await original_checkpoint(self, extra=extra, **options)
+    if {during_review!r} and extra.get('pending_approval'):
+        await stop()
+
+DarwinEffectCheckpoint.settle = settle
+DarwinRecording.checkpoint = checkpoint
+main()
+"""]
+    provider = Script()
+
+    def propose(body):
+        if "strategic planning agent" in json.dumps(body["messages"]):
+            return "1. Edit the candidate.\n2. Report the verified edit."
+        return "original-file-call", tool, arguments
+
+    provider.answer = propose
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        if during_review:
+            guard = tmp_path / "guard.py"
+            guard.write_text("from pathlib import Path\n"
+                             f"with Path({str(hook_ledger)!r}).open('a') as log: print('guard', file=log)\n")
+            profile.write_text(profile.read_text() + "\n[wairu.hooks]\npre_tool = "
+                               + json.dumps([sys.executable, "-B", str(guard)]) + "\n")
+        elif boundary.endswith("hook"):
+            hook = tmp_path / "post.py"
+            hook.write_text(
+                "import json, sys, time\nfrom pathlib import Path\ndata = json.load(sys.stdin)\n"
+                f"assert data['tool'] == {tool!r} and data['success']\n"
+                f"with Path({str(hook_ledger)!r}).open('a') as log: print('post', file=log)\n"
+                + (f"Path({str(barrier)!r}).touch()\ndeadline = time.monotonic() + 18\n"
+                   f"while not Path({str(release)!r}).exists() and time.monotonic() < deadline: time.sleep(0.05)\n"
+                   if boundary == "started-hook" else "")
+            )
+            profile.write_text(profile.read_text() + "headless_observe_shell_results = false\n\n[wairu.hooks]\npost_tool = "
+                               + json.dumps([sys.executable, "-B", str(hook)]) + "\n")
+        allowed_tools = f"{tool},run_command" if boundary == "post-image" else tool
+        options = ["--engine", "darwin", "--record-turn", "--allowed-tools", allowed_tools, "--output-format", "jsonl"]
+        if boundary == "post-image":
+            verifier, verifier_ledger = tmp_path / "verify.py", tmp_path / "verified"
+            verifier.write_text("from pathlib import Path\nassert Path('candidate.txt').read_text() == 'AFTER\\n'\n"
+                                f"with Path({str(verifier_ledger)!r}).open('a') as log: print('verified', file=log)\n")
+            options.extend(["--require-check", f"{sys.executable} -B ../verify.py"])
+
+        def run(*args):
+            return invoke(workspace, env, profile, *args, timeout=90)
+
+        try:
+            turn = cut(workspace, env, profile, [*options, "-p", "Edit the candidate and report the result."],
+                       barrier.is_file, cli=launcher, timeout=120)
+        finally:
+            release.touch()
+        assert len(provider.requests) == 2 and not provider.failures
+        assert target.read_text() == ("BEFORE\n" if during_review else "AFTER\n")
+        shown = run("turn", "show", turn)
+        assert shown.returncode == 0, shown.stderr
+        status = json.loads(shown.stdout)
+        if during_review:
+            assert status["effect"] is None and status["pending_approval"]["tool"] == tool
+            assert hook_ledger.read_text() == "guard\n"
+        elif boundary.endswith("hook"):
+            assert "pending_file_observation" not in status
+            if boundary == "due-hook":
+                assert status["due_local_post_tool_hook"]["has_saved_input"] and not hook_ledger.exists()
+            elif boundary == "started-hook":
+                assert status["pending_tool_hook"] == {"tool": tool, "phase": "post_tool"}
+            else:
+                assert status["effect"]["state"] == "started" and not hook_ledger.exists()
+        else:
+            assert status["pending_file_observation"] == {"effect": status["effect"]["id"], "tool": tool, "iteration": 1}
+
+        resume = ("--resume-turn", turn, "--output-format", "json")
+        if boundary == "diverged":
+            target.write_text("EXTERNAL CHANGE\n")
+            refused = run(*resume)
+            assert refused.returncode != 0 and "has an unknown outcome" in refused.stderr
+            assert len(provider.requests) == 2 and target.read_text() == "EXTERNAL CHANGE\n"
+            return
+        if boundary == "stale-review":
+            target.write_text("EXTERNAL CHANGE\nBEFORE\n")
+            refused = run(*resume)
+            assert refused.returncode != 0 and json.loads(refused.stdout)["termination_reason"] == "approval_changed"
+            assert len(provider.requests) == 2 and target.read_text() == "EXTERNAL CHANGE\nBEFORE\n"
+            assert hook_ledger.read_text() == "guard\n"
+            return
+        if boundary in {"started-hook", "post-image-hook"}:
+            refused = run(*resume)
+            reason = "has an unknown outcome" if boundary == "started-hook" else "hook input could not be retained"
+            assert refused.returncode != 0 and reason in refused.stderr
+            assert len(provider.requests) == 2
+            reviewed = json.loads(run("turn", "show", turn).stdout)
+            if boundary == "post-image-hook":
+                assert reviewed["due_local_post_tool_hook"]["has_saved_input"] is False
+            skipped = run("turn", "skip-hook", turn, "--at", str(reviewed["through_seq"]))
+            expected = "unknown" if boundary == "started-hook" else "not_run"
+            assert skipped.returncode == 0 and json.loads(skipped.stdout)["outcome"] == expected, skipped.stderr
+
+        def finish(body):
+            messages = json.dumps(body["messages"])
+            assert "strategic planning agent" not in messages and target.name in messages
+            if boundary != "review":
+                assert "saved_file_edit" in messages
+            if boundary == "partial":
+                assert "Only part of the approved edit applied" in messages
+            if "You are a reflective AI agent" in messages:
+                return "STEP_COMPLETED: yes\nPROGRESS: 0.5"
+            return "Final Answer: The original file edit was observed."
+
+        provider.answer = finish
+        if boundary == "post-image":
+            profile.write_text(profile.read_text() + "headless_observe_file_edits = false\n")
+        resumed = run(*resume)
+        assert resumed.returncode == 0 and not provider.failures, resumed.stdout + resumed.stderr
+        outcome = json.loads(resumed.stdout)
+        assert outcome["response"] == "The original file edit was observed."
+        [call] = [row for row in outcome["tool_calls"] if row["name"] == tool]
+        assert call["name"] == tool and call["approved"] and call["ok"] == (boundary != "partial")
+        [effect] = outcome["native_effects"]
+        assert effect["tool"] == tool and effect["state"] == ("failed" if boundary == "partial" else "succeeded")
+        if boundary != "review":
+            assert call["effect"] == status["effect"]["id"] and call["recovered"]
+        if boundary in {"due-hook", "started-hook"}:
+            assert hook_ledger.read_text() == "post\n"
+        elif boundary == "post-image-hook":
+            assert not hook_ledger.exists()
+        elif during_review:
+            assert hook_ledger.read_text() == "guard\n"
+        assert target.read_text() == "AFTER\n"
+        if boundary == "post-image":
+            assert outcome["required_check"]["status"] == "passed" and verifier_ledger.read_text() == "verified\n"
+            calls = len(provider.requests)
+            replay = run(*resume)
+            assert replay.returncode == 0 and json.loads(replay.stdout) == outcome
+            assert len(provider.requests) == calls and verifier_ledger.read_text() == "verified\n"
 
 
 @pytest.mark.parametrize("masked_runner", [None, "go_test", "vitest"], ids=["nonzero", "masked-go", "masked-vitest"])

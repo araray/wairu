@@ -36,6 +36,7 @@ EDITOR_IDEMPOTENT_TOOL = "darwin_editor_idempotent_tool"
 FILE_OBSERVATION = "pending_file_observation"
 LOCAL_POST_HOOK = "pending_local_post_hook"
 DUE_LOCAL_POST_HOOK = "due_local_post_hook"
+FILE_EFFECT_HOOK = "file_effect_hook"
 _EFFECT_OBSERVATIONS = ("pending_shell_observation", FILE_OBSERVATION, "pending_coordination_observation")
 OBSERVATION_KEYS = (*_EFFECT_OBSERVATIONS, READ_OBSERVATION)
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
@@ -203,7 +204,8 @@ class DarwinEffectCheckpoint:
             self._recovered.pop(recorded["signature"], None)
             self._recovered[recorded["signature"]] = recorded
         if recorded is not None or history:
-            await self._save(None, history={})
+            fields = self._recover_file_hook(extra, recorded) if extra.get(FILE_EFFECT_HOOK) is not None else None
+            await self._save(None, history={}, fields=fields)
         observing = {binding["effect"] for key in _EFFECT_OBSERVATIONS
                      if (binding := self._observation_binding(extra, key)) is not None}
         if due := extra.get(DUE_LOCAL_POST_HOOK):
@@ -418,6 +420,21 @@ class DarwinEffectCheckpoint:
             name, due["risk"], None, settled_fields=self.local_hook_settlement(draft),
         )
         return observation
+
+    def _recover_file_hook(self, extra: dict, receipt: dict | None) -> dict:
+        """A verified post-image proves the edit but supplies no original hook input."""
+        hook = extra[FILE_EFFECT_HOOK]
+        if (not self.record_due_local_hooks or not isinstance(hook, dict)
+                or hook.keys() != {"effect", "risk", "scope", "observation"}
+                or hook["risk"] not in {"low", "medium", "high"} or not isinstance(hook["scope"], str)
+                or receipt is None or receipt["id"] != hook["effect"]
+                or not isinstance(draft := hook["observation"], dict) or draft.keys() != {FILE_OBSERVATION}
+                or (self._observation_binding(draft, FILE_OBSERVATION) or {}).get("effect") != hook["effect"]
+                or self.saved_file_observation(draft) is None):
+            raise ValueError("The pending file hook does not match the verified Darwin edit.")
+        return {FILE_EFFECT_HOOK: None, LOCAL_POST_HOOK: draft, DUE_LOCAL_POST_HOOK: {
+            "effect": hook["effect"], "risk": hook["risk"], "scope": hook["scope"], "summary": None,
+        }}
 
     @staticmethod
     def local_hook_settlement(observation: dict) -> dict:
@@ -800,6 +817,7 @@ class DarwinEffectCheckpoint:
         file_approval: dict | None = None, patch_files: list[dict] | None = None, editor_offer: dict | None = None,
         coordination_action: ActResumeCheckpoint | None = None,
         coordination_snapshot: dict | None = None, coordination_post_hook: str | None = None,
+        file_post_hook: tuple[str, str] | None = None, closes_file_decision: bool = False,
     ) -> dict:
         self.ensure_resolved()
         receipt = {
@@ -834,15 +852,8 @@ class DarwinEffectCheckpoint:
                 raise ValueError("An editor handoff must settle its approved proposal at dispatch.")
             receipt["editor_handoff"] = editor_offer
             self._verify_editor_action(receipt, self._file_observation_fields(receipt, file_approval)[FILE_OBSERVATION])
-        if review is not None and review.proposed_text is not None and review.revision != review.proposed_revision:
-            path = Path(review.path)
-            relative = str(path.relative_to(self.workspace)) if path.is_relative_to(self.workspace) else None
-            if _relative_file_path(relative):
-                proof = {"path": relative, "before": review.revision, "after": review.proposed_revision,
-                         "size": len(review.proposed_text.encode("utf-8"))}
-                if review.failed_edits is not None:
-                    proof["failed_edits"] = review.failed_edits
-                receipt["file_edit"] = proof
+        if proof := approved_file_image(self.workspace, review):
+            receipt["file_edit"] = proof
         self._validate(receipt)
         history = self._history.copy()
         if previous := self._effect:
@@ -851,6 +862,11 @@ class DarwinEffectCheckpoint:
             history.pop(previous["signature"], None)
             history[previous["signature"]] = previous
         fields = self._file_observation_fields(receipt, file_approval) if file_approval is not None else {}
+        if fields and file_post_hook is not None:
+            risk, scope = file_post_hook
+            fields = {FILE_EFFECT_HOOK: {"effect": receipt["id"], "risk": risk, "scope": scope, "observation": fields}}
+        if closes_file_decision:
+            fields["pending_native_decision"] = None
         if coordination_action is not None:
             fields.update(self._observation_fields("pending_coordination_observation", receipt, coordination_action))
             if coordination_snapshot is not None:
@@ -962,6 +978,9 @@ class DarwinEffectCheckpoint:
                     settled["compiler_locations"] = locations
         if self._effect != settled:
             fields = {}
+            dispatched_hook = getattr(self._manager, "extra", {}).get(FILE_EFFECT_HOOK) or {}
+            if state != "unknown" and dispatched_hook.get("effect") == receipt["id"]:
+                fields[FILE_EFFECT_HOOK] = None
             shell_observation = self._shell_observation(settled, shell_approval)
             if post_hook is not None:
                 observation = {}
@@ -1012,6 +1031,20 @@ class DarwinEffectCheckpoint:
             raise DarwinStop("effect_checkpoint_failed", "Could not save the Darwin effect checkpoint.") from exc
         self._effect = receipt
         self._history = history
+
+
+def approved_file_image(workspace: str, preview: MutationPreview | None) -> dict | None:
+    if preview is None or preview.proposed_text is None or preview.revision == preview.proposed_revision:
+        return None
+    path = Path(preview.path)
+    relative = str(path.relative_to(workspace)) if path.is_relative_to(workspace) else None
+    if not _relative_file_path(relative):
+        return None
+    proof = {"path": relative, "before": preview.revision, "after": preview.proposed_revision,
+             "size": len(preview.proposed_text.encode("utf-8"))}
+    if preview.failed_edits is not None:
+        proof["failed_edits"] = preview.failed_edits
+    return proof
 
 
 def _relative_file_path(value: Any) -> bool:

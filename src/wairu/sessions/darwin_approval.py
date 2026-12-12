@@ -31,7 +31,8 @@ def recorded_local_shell(tool) -> bool:
 
 class DarwinApprovalRecorder:
     def __init__(self, recording, snapshot_limits: dict, *, native_tools=(), shell=None, safe_shell_text=None,
-                 coordination_tools=(), recovered_coordination=(), safe_approval_evidence=None, shared_review_bytes=None):
+                 coordination_tools=(), recovered_coordination=(), safe_approval_evidence=None, shared_review_bytes=None,
+                 native_tool_evidence=None):
         self._recording = recording
         self._limits = snapshot_limits
         self._native_tools = frozenset(native_tools)
@@ -40,6 +41,7 @@ class DarwinApprovalRecorder:
         self._coordination_tools = frozenset(coordination_tools)
         self._recovered_coordination = frozenset(recovered_coordination)
         self._safe_approval_evidence = safe_approval_evidence
+        self._native_tool_evidence = native_tool_evidence
         self._shared_review_bytes = shared_review_bytes
 
     @property
@@ -77,7 +79,9 @@ class DarwinApprovalRecorder:
             return self._shell is not None and self._shell_text_allowed(action.arguments)
         if action.name in self._coordination_tools:
             return self._safe_approval_evidence(action.arguments)
-        return action.name in self._native_tools
+        return action.name in self._native_tools and (
+            self._native_tool_evidence is None or self._native_tool_evidence(action.arguments)
+        )
 
     def _shell_text_allowed(self, arguments) -> bool:
         return (arguments.keys() <= {"command", "timeout", "output_tail_lines"}
@@ -150,6 +154,9 @@ class DarwinApprovalRecorder:
             saved = ActResumeCheckpoint.model_validate(pending["act"])
             if pending.get("kind") == "shell" and (saved.action.name != "run_command" or not self._recoverable(saved.action)):
                 raise ValueError("The saved Darwin shell command cannot be reviewed under the current tool policy.")
+            if (pending.get("kind") == "file" and self._native_tool_evidence is not None
+                    and (saved.action.name not in self._native_tools or not self._recoverable(saved.action))):
+                raise ValueError("The saved Darwin file edit cannot be reviewed under the current tool policy.")
             if pending.get("kind") == "coordination" and (
                 saved.action.name not in self._coordination_tools or not self._recoverable(saved.action)
             ):
