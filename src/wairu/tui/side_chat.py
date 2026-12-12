@@ -33,7 +33,7 @@ class SideChatView(Stack):
             WidgetConfig("side-question", focusable=True, tab_index=1), AgentComposerConfig(persist_history=False),
         )
         self.composer.set_submission_handler(self._submit)
-        title = Label("Side conversation · read-only workspace tools")
+        title = Label(f"Side conversation · {'read-only workspace tools' if conversation.tool_rounds else 'text only'}")
         transcript = AgentTranscript(WidgetConfig("side-transcript", focusable=True, tab_index=2), model=self.model)
         super().__init__(title, transcript, self.attention, self.status, self.composer, id="side-conversation")
         self.set_tracks([Length.cells(1), Length.fill(), Length.cells(1), Length.cells(1), Length.cells(3)])

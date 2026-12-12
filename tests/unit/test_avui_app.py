@@ -2047,7 +2047,7 @@ async def test_side_question_toggle_and_cancel_preserve_the_main_draft_and_appro
         finally:
             cancelled.set()
 
-    monkeypatch.setattr(side_chat, "SideConversation", lambda _: SimpleNamespace(ask=ask))
+    monkeypatch.setattr(side_chat, "SideConversation", lambda _: SimpleNamespace(ask=ask, tool_rounds=3))
     backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
     session = ReviewSession()
     host = WairuAvui(session, backend)

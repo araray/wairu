@@ -14,6 +14,30 @@ from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.usage import UsageTally
 
 
+def test_side_snapshot_replays_only_completed_exchanges():
+    from wairu.repl.side_chat import _completed_history
+
+    transcript = [
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer"},
+        {"role": "user", "content": "Unanswered draft"},
+        {"role": "user", "content": "Failed question"},
+        {"role": "assistant", "content": "Provider diagnostic", "kind": "diagnostic"},
+        {"role": "user", "content": "Orphan prompt", "turn_id": "old"},
+        {"role": "assistant", "content": "Unrelated reply", "turn_id": "different"},
+        {"role": "user", "content": "Latest question", "turn_id": "latest"},
+        {"role": "user", "content": "Unrelated steering", "kind": "steering", "turn_id": "old"},
+        {"role": "user", "content": "Delivered steering", "kind": "steering", "turn_id": "latest"},
+        {"role": "assistant", "content": "Tool narration", "kind": "tool_text", "turn_id": "latest"},
+        {"role": "assistant", "content": "Latest answer", "turn_id": "latest"},
+        {"role": "user", "content": "Waiting for approval"},
+    ]
+    assert _completed_history(transcript) == [
+        ("user", "Earlier question"), ("assistant", "Earlier answer"),
+        ("user", "Latest question"), ("user", "Delivered steering"), ("assistant", "Latest answer"),
+    ]
+
+
 async def test_side_reader_scope_intersects_the_parent_persona_and_workspace(tmp_path):
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.repl.side_chat import _workspace_readers
@@ -74,6 +98,35 @@ async def test_cancelled_side_question_keeps_settled_usage_and_discards_transien
     assert identity.startswith("btw-")
     assert owner._side_usage.calls == 1 and owner._side_usage.total_tokens == 20
     assert not side.history
+
+
+async def test_side_question_deadline_covers_route_preparation(monkeypatch):
+    from wairu.repl import side_chat
+    from wairu.repl.session import REPLSession
+
+    release = Event()
+    owner = REPLSession(enable_tui=False)
+    owner._config = {"wairu": {"side_chat": {"timeout_seconds": 0.05, "max_tool_rounds": 0}}}
+    owner._llmcore = SimpleNamespace(discard_transient_state=lambda _identity: None)
+    monkeypatch.setattr(owner, "_require_grimoire_runtime", lambda: SimpleNamespace(
+        render_system=lambda _name: "side system", render=lambda _name: "continuation",
+    ))
+
+    def prepare(*_args):
+        release.wait(2)
+        return {}, {}
+
+    def unexpected_scope(*_args):
+        pytest.fail("Text-only side chat must skip workspace tool preparation")
+
+    monkeypatch.setattr(side_chat.SideConversation, "_route", prepare)
+    monkeypatch.setattr(side_chat, "_workspace_readers", unexpected_scope)
+    try:
+        with pytest.raises(TimeoutError):
+            await side_chat.SideConversation(owner).ask("Can the route prepare in time?")
+    finally:
+        release.set()
+    assert owner._side_usage.calls == 0
 
 
 @pytest.mark.parametrize("profile", ["direct", "budgeted", "pool"])
@@ -247,6 +300,10 @@ def test_classic_side_question_leaves_the_prompt_history_and_session_clean(tmp_p
     import replacement as fixture
     from replacement_interactive import Peer
 
+    failed = "Unsettled main question for this fixture."
+    settled = "Remember the color for this fixture."
+    answer = "COMPLETED-MAIN-HISTORY-BLUE"
+
     class Script:
         def __init__(self):
             self.lock = Lock()
@@ -256,6 +313,14 @@ def test_classic_side_question_leaves_the_prompt_history_and_session_clean(tmp_p
             messages = body["messages"]
             question = messages[-1]["content"]
             previous = json.dumps(messages[:-1])
+            if question == failed:
+                return fixture.HttpFailure(400, {"message": "The fixture rejected this input."})
+            if question == settled:
+                return answer
+            if question in {"inline side question", "pane side question", "follow-up side question"}:
+                assert not body.get("tools")
+                assert failed not in previous and "The fixture rejected this input." not in previous
+                assert settled in previous and answer in previous
             if question == "inline side question":
                 return "INLINE-SIDE-ANSWER"
             if question == "pane side question":
@@ -274,9 +339,16 @@ def test_classic_side_question_leaves_the_prompt_history_and_session_clean(tmp_p
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
                    TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
+        with (tmp_path / "wairu.toml").open("a", encoding="utf-8") as config:
+            config.write("\n[wairu.side_chat]\nmax_tool_rounds=0\n")
         command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite",
                    "--provider", "deepseek", "--model", fixture.MODEL, "--session", "owner"]
-        with Peer(command, env, workspace, 45, tmp_path / "classic.log") as peer:
+        with Peer(command, env, workspace, 90, tmp_path / "classic.log") as peer:
+            peer.terminal(b"wairu [owner]")
+            peer.send(failed.encode() + b"\r")
+            peer.terminal(b"wairu [owner]")
+            peer.send(settled.encode() + b"\r")
+            peer.terminal(answer.encode())
             peer.terminal(b"wairu [owner]")
             peer.send(b"/btw inline side question\r")
             peer.terminal(b"INLINE-SIDE-ANSWER")
@@ -303,4 +375,4 @@ def test_classic_side_question_leaves_the_prompt_history_and_session_clean(tmp_p
     history = Path(env["XDG_DATA_HOME"]) / "wairu" / "history"
     prompts = history.read_text()
     assert "Only the main chat should be saved." in prompts and "side question" not in prompts
-    assert len(script.requests) == 4 and not script.failures
+    assert len(script.requests) == 6 and not script.failures

@@ -9395,6 +9395,17 @@ reports the main conversation's turn. A budgeted run charges side requests to
 the same workspace budget. The pane belongs to the open conversation and keeps
 its messages in memory for the lifetime of the terminal view.
 
+To change the side request deadline or use a text-only side conversation,
+set these values in your Wairu profile. The deadline covers route and tool
+preparation through completion. Set `max_tool_rounds` above zero to allow
+that many rounds of scoped read-only tools.
+
+```toml
+[wairu.side_chat]
+timeout_seconds = 90
+max_tool_rounds = 0
+```
+
 #### Start, name, and export conversations
 
 - `/new` opens an empty conversation in the same terminal. It keeps the

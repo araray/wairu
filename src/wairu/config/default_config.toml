@@ -277,6 +277,11 @@ max_history_turns = 40
 # (0 = no token cap).
 max_history_tokens = 24000
 
+# Side questions open an independent, temporary conversation.
+[wairu.side_chat]
+timeout_seconds = 90              # covers tool and route preparation through the final answer
+max_tool_rounds = 3                # 0 makes side questions text-only
+
 # -----------------------------------------------------------------------------
 # Resilience (retry/backoff for LLM chat calls and tool execution)
 # -----------------------------------------------------------------------------
