@@ -742,11 +742,18 @@ async def run_headless_darwin_turn(
                 observe_resume = await effects.saved_local_hook_observation(earlier, hook_runner=hook_runner, state=state)
             if (policy_shell_review and observe_resume is not None
                     and (pending_shell := recording.extra.get("pending_shell_observation"))):
-                shell_exit = recording.shell_exits[pending_shell["effect"]]
-                if not any(call.get("effect") == shell_exit["effect"] for call in executed):
+                effect = pending_shell["effect"]
+                if not any(call.get("effect") == effect for call in executed):
+                    if saved := recording.shell_owner_observations.get(effect):
+                        receipt, observation = saved
+                        evidence = {"source": "operator_observation", "outcome": receipt["outcome"],
+                                    **({"exit_code": observation["returncode"], "timed_out": observation["timed_out"]}
+                                       if "returncode" in observation else {})}
+                    else:
+                        shell_exit = recording.shell_exits[effect]
+                        evidence = {"exit_code": shell_exit["exit_code"], "timed_out": shell_exit["timed_out"]}
                     executed.append({"name": "run_command", "approved": True, "ok": not observe_resume.result.is_error,
-                                     "exit_code": shell_exit["exit_code"], "timed_out": shell_exit["timed_out"],
-                                     "effect": shell_exit["effect"], "recovered": True})
+                                     "effect": effect, "recovered": True, **evidence})
             if policy_file_review and observe_resume is not None and (pending_edit := recording.extra.get(FILE_OBSERVATION)):
                 if not any(call.get("effect") == pending_edit["effect"] for call in executed):
                     executed.append({"name": observe_resume.action.name, "approved": True,

@@ -196,7 +196,11 @@ class DarwinEffectCheckpoint:
             elif skip is None and (verified := await self._observe_file_effect(recorded)) is not None:
                 recorded = verified
             else:
-                raise ValueError(self.review_message(recorded, turn_id=self.turn_id))
+                message = self.review_message(recorded, turn_id=self.turn_id)
+                pending_shell = getattr(self._manager, "pending_shell_recovery", None)
+                if pending_shell is not None and pending_shell():
+                    message += " Record your observation with `wairu turn resolve-shell` before resuming."
+                raise ValueError(message)
         elif skip is not None:
             raise ValueError("No unresolved Darwin invocation matches --skip-unknown-effect.")
         self._recovered = {receipt["signature"]: receipt for receipt in [*recovered, *history]}
@@ -311,6 +315,19 @@ class DarwinEffectCheckpoint:
         from llmcore.models import ToolResult
 
         action, effect = self._observation_action(binding)
+        owner_observations = getattr(self._manager, "shell_owner_observations", {})
+        if self.observe_shell_results and action.action.name == "run_command" and effect["state"] == "skipped":
+            if saved := owner_observations.get(effect["id"]):
+                receipt, observation = saved
+                feedback = {"source": "operator_observation", "outcome": receipt["outcome"]}
+                feedback.update({name: value for name, value in observation.items()
+                                 if not isinstance(value, str) or (self._safe_shell_text and self._safe_shell_text(value))})
+                return ObserveResumeCheckpoint(
+                    **action.model_dump(), result=ToolResult(
+                        tool_call_id=action.action.id, content=json.dumps(feedback, ensure_ascii=False),
+                        is_error=observation.get("returncode") != 0,
+                    ),
+                )
         evidence = effect.get("evidence", {})
         if (not self.observe_shell_results or action.action.name != "run_command"
                 or effect.get("reviewed_shell") is not True
@@ -754,6 +771,8 @@ class DarwinEffectCheckpoint:
                     break
                 if (effect.get("shell_command") == command_id
                         and effect["id"] == self._recovered.get(effect["signature"], {}).get("id")):
+                    if effect["state"] == "skipped":
+                        raise PermissionError("This shell command was settled during recovery. Use the saved observation.")
                     detail = "This exact shell command already ran under the recovered turn. Use its saved exit and diagnostic evidence."
                     if reads := self._compiler_reads(effect):
                         detail += " " + self._compiler_guidance(reads)

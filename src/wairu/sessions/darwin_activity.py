@@ -4,7 +4,7 @@ from wairu.sessions.darwin_attempts import FLY_ATTEMPTS
 from wairu.sessions.darwin_effects import EDITOR_IDEMPOTENT_TOOL
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_retry import RETRY_AUTHORIZATION, RETRY_AUTHORIZED_EVENT
-from wairu.sessions.darwin_recording import DARWIN_HOOK_SKIPPED, DARWIN_OPERATOR_INTERRUPTED
+from wairu.sessions.darwin_recording import DARWIN_HOOK_SKIPPED, DARWIN_OPERATOR_INTERRUPTED, DARWIN_SHELL_OBSERVED
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
 from wairu.sessions.darwin_steering import STEERING_BINDING
 from wairu.sessions.journal import format_elapsed_us
@@ -68,6 +68,9 @@ class DarwinWatch:
             return [{"type": "darwin.hook_skipped", **{key: skipped[key] for key in (
                 "tool", "phase", "effect", "state", "outcome", "reviewed_at",
             )}}]
+        if event["kind"] == DARWIN_SHELL_OBSERVED:
+            receipt, _ = recording.shell_owner_observations[body["effect"]]
+            return [{"type": DARWIN_SHELL_OBSERVED, "tool": "run_command", **receipt}]
         if event["kind"] in ("question.requested", "question.form.requested", "question.resolved", "question.form.resolved",
                              "question.background.requested", "question.background.resolved"):
             return [{"type": "darwin.question", "tool": body["call_id"], "model_call": body["step"],

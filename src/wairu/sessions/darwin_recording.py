@@ -45,6 +45,7 @@ _DARWIN_VITEST_OUTPUT_OFFSET = 32
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
 DARWIN_HOOK_SKIPPED = "darwin.hook.skipped"
+DARWIN_SHELL_OBSERVED = "darwin.shell.observed"
 DARWIN_OPERATOR_INTERRUPTED = "darwin.operator_interrupted"
 _COORDINATION_CHILD_IDS = {"agent_council": "council_id", "agent_swarm": "swarm_id"}
 _SKIPPED_COORDINATION_HOOK_GUIDANCE = (
@@ -148,6 +149,8 @@ class DarwinRecording:
         self.provider_retry_authorizations: dict[int, dict] = {}
         self.native_effects: dict[str, dict] = {}
         self.shell_exits: dict[str, dict] = {}
+        self.shell_owner_observations: dict[str, tuple[dict, dict]] = {}
+        self.inflight_shell_action: dict | None = None
         self.tool_lineage = DarwinToolLineage()
         self.file_edit_receipts: dict[str, tuple[dict, str]] = {}
         self.reviewed_shell_commands: dict[str, str] = {}
@@ -390,6 +393,8 @@ class DarwinRecording:
                         number = row["number"]
                         self.attempt_sequences.setdefault(number, sequence)
                         self.attempts[number] = row
+                if "darwin_effect" in body:
+                    self.inflight_shell_action = self._shell_action_at_dispatch(body.get("darwin_effect"))
                 if effect := body.get("darwin_effect"):
                     self._project_effect(effect, recovered=False)
                     self._project_shell_exit(effect, sequence)
@@ -416,6 +421,23 @@ class DarwinRecording:
                     "state": "skipped", "outcome": "unknown" if self.extra.get("pending_tool_hook") else "not_run",
                 }
                 self.extra.update(recovery[1], pending_tool_hook=None)
+            elif kind == DARWIN_SHELL_OBSERVED:
+                from wairu.sessions.shell_recovery import validate_shell_observation
+
+                effect = self.extra.get("darwin_effect") or {}
+                binding = self.pending_shell_recovery()
+                if (binding is None or body.keys() != {"effect", "reviewed_at", "observation"}
+                        or body["effect"] != binding["effect"] or type(body["reviewed_at"]) is not int
+                        or body["reviewed_at"] != sequence - 1):
+                    raise ValueError("The observation does not match the pending reviewed local shell invocation.")
+                observation = body["observation"]
+                validate_shell_observation(observation)
+                receipt = {"turn_id": self.writer.id, "effect": effect["id"], "reviewed_at": sequence - 1,
+                           "sequence": sequence, "outcome": "unknown" if "unknown" in observation else "observed"}
+                self.shell_owner_observations[effect["id"]] = (receipt, observation)
+                skipped = {**effect, "state": "skipped"}
+                self._project_effect(skipped, recovered=True)
+                self.extra.update(darwin_effect=skipped, pending_shell_observation=binding)
             elif kind in ("question.requested", "question.resolved", "question.form.requested", "question.form.resolved",
                           "question.background.requested", "question.background.resolved"):
                 from wairu.sessions.darwin_questions import apply_question_receipt
@@ -492,6 +514,62 @@ class DarwinRecording:
                 and valid_compiler_locations(locations := effect.get("compiler_locations"))):
             shell_exit["compiler_locations"] = locations
         self.shell_exits[effect["id"]] = shell_exit
+
+    def _shell_action_at_dispatch(self, effect: dict | None) -> dict | None:
+        if not effect or effect.get("state") != "started":
+            return self.inflight_shell_action if effect and effect.get("state") == "unknown" else None
+        if (self.writer.category != DARWIN_RECORDING or effect.get("reviewed_shell") is not True
+                or self.opening.get("darwin_config", {}).get("headless_observe_shell_results") is not True):
+            return None
+        approval = self.extra.get("pending_approval") or {}
+        act = approval.get("act") or {}
+        action = act.get("action") or {}
+        if (approval.get("kind") != "shell" or approval.get("decision") not in {"waiting", "approved"}
+                or effect["tool"] != action.get("name") or act.get("session_id") != self.session_id
+                or effect["signature"] != contract_digest({"tool": "run_command", "arguments": action.get("arguments")})):
+            return None
+        return {"effect": effect["id"], "act": act}
+
+    def pending_shell_recovery(self) -> dict | None:
+        from wairu.sessions.darwin_effects import OBSERVATION_KEYS
+
+        effect = self.extra.get("darwin_effect") or {}
+        binding = self.inflight_shell_action
+        if (binding is None or binding["effect"] != effect.get("id") or effect.get("state") not in {"started", "unknown"}
+                or effect["id"] in self.shell_exits or not self.pending or self.unconfirmed_provider_attempt is not None
+                or self.extra.get("pending_verifier") or self.extra.get("pending_tool_hook")
+                or self.extra.get("pending_approval") or self.extra.get("pending_native_decision")
+                or any(self.extra.get(key) is not None for key in OBSERVATION_KEYS)):
+            return None
+        return binding
+
+    async def resolve_shell(self, effect: str, at: int, observation: dict) -> dict:
+        from wairu.sessions.saved_commands import shell_evidence_allowed
+        from wairu.sessions.shell_recovery import validate_shell_observation
+        from wairu.sessions.turn_cancellation import require_no_cancel
+
+        validate_shell_observation(observation)
+        texts = [value for value in observation.values() if isinstance(value, str)]
+        if not shell_evidence_allowed(None, *texts):
+            raise ValueError("Remove credential values from the shell observation.")
+        if "returncode" in observation:
+            observation = {"timed_out": False, **observation}
+        with self.writer.claim():
+            await asyncio.to_thread(self.load)
+            if saved := self.shell_owner_observations.get(effect):
+                receipt, existing = saved
+                if receipt["reviewed_at"] != at or existing != observation:
+                    raise ValueError("This shell invocation already has an operator observation.")
+                return receipt
+            if self.writer.tail != at:
+                raise JournalConflict("Turn changed. Inspect its current recovery cursor.")
+            binding = self.pending_shell_recovery()
+            if binding is None or effect != binding["effect"]:
+                raise ValueError("Choose the pending reviewed local shell invocation in this turn.")
+            await self._append(DARWIN_SHELL_OBSERVED, {"effect": effect, "reviewed_at": at, "observation": observation},
+                               before_insert=partial(require_no_cancel, workspace=self.writer.workspace,
+                                                     turn=self.writer.id, kind="effect.started"))
+            return self.shell_owner_observations[effect][0]
 
     async def _append(self, kind: str, body: dict, *, before_insert=None):
         sequence = await self.writer.record(str(self.writer.tail + 1), kind, body, before_insert=before_insert)
@@ -779,6 +857,9 @@ class DarwinRecording:
                 **({"post_tool_pending": True} if self.extra.get("pending_coordination_post_hook") else {}),
             }} if (observation := self.extra.get("pending_coordination_observation")) else {}),
             **({"last_shell_exit": last_shell_exit} if last_shell_exit else {}),
+            **({"resolvable_shell": binding["effect"]} if (binding := self.pending_shell_recovery()) else {}),
+            **({"shell_owner_observation": next(reversed(self.shell_owner_observations.values()))[0]}
+               if self.shell_owner_observations else {}),
             **({"pending_tool_hook": hook} if (hook := self.extra.get("pending_tool_hook")) else {}),
             **({"due_local_post_tool_hook": due} if (due := self._due_local_hook_status()) else {}),
             **({"skippable_post_tool_hook": recovery[0]} if (recovery := self._post_tool_hook_recovery()) else {}),

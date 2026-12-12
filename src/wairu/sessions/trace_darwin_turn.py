@@ -5,6 +5,7 @@ from wairu.sessions.darwin_recording import (
     DARWIN_HOOK_SKIPPED,
     DARWIN_OPERATOR_INTERRUPTED,
     DARWIN_RECORDING,
+    DARWIN_SHELL_OBSERVED,
     INTERACTIVE_DARWIN_RECORDING,
     DarwinRecording,
 )
@@ -58,6 +59,9 @@ def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe
             "outcome": "failed" if exit_receipt["exit_code"] or exit_receipt["timed_out"] else "succeeded",
             "shell_exit": exit_receipt, "recovered": effect["recovered"], **lineage,
         })
+    for receipt, _ in recording.shell_owner_observations.values():
+        lineage = recording.tool_lineage.coordinates(recording.tool_lineage.effects.get(receipt["effect"]))
+        events.append({"kind": DARWIN_SHELL_OBSERVED, "tool": "run_command", **receipt, **lineage})
     for skipped in recording.skipped_post_tool_hooks.values():
         lineage = recording.tool_lineage.coordinates(recording.tool_lineage.effects.get(skipped["effect"]))
         events.append({"kind": DARWIN_HOOK_SKIPPED, **skipped, **lineage})

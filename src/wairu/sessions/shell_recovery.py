@@ -35,7 +35,7 @@ def resolvable_shell_effect(turn, step, key):
     )
 
 
-def _validate(observation):
+def validate_shell_observation(observation):
     valid = False
     if isinstance(observation, dict):
         if observation.keys() == {"unknown"}:
@@ -69,7 +69,7 @@ def read_shell_observation(path):
         observation = json.loads(data.decode("utf-8"), object_pairs_hook=unique_observation_fields)
     except (ValueError, RecursionError) as exc:
         raise ValueError("Use valid UTF-8 JSON with unique field names.") from exc
-    _validate(observation)
+    validate_shell_observation(observation)
     return observation
 
 
@@ -100,7 +100,7 @@ def validate_shell_owner_result(turn, body, sequence):
         observed = {"unknown": error.removeprefix(_UNKNOWN_PREFIX)}
     else:
         raise ValueError("The observed shell result is invalid.")
-    _validate(observed)
+    validate_shell_observation(observed)
     if type(result.get("success")) is not bool or result != _result(call_id, observed):
         raise ValueError("The shell result differs from the recorded observation.")
 
@@ -126,7 +126,7 @@ def record_shell_observation(turn, effect, at, observation):
     """Settle one exact call under its coordinator lease with the owner's evidence."""
     from wairu.sessions.turn_cancellation import require_no_cancel
 
-    _validate(observation)
+    validate_shell_observation(observation)
     with turn.claim():
         turn.load()
         parent = turn.opened.get("parent_session", "")

@@ -136,6 +136,11 @@ wairu-next turn resolve-mcp --help
 Inspect the workspace, then attach what you observed so the turn can
 continue without repeating the effect.
 
+For headless Darwin, `turn show` gives the `resolvable_shell` invocation
+ID and the `through_seq` to pass to `resolve-shell --at`. For Lite, use the
+effect sequence and cursor from `turn recovery`. Supply `--result FILE`
+with the observed exit or `--unknown REASON` when the exit is uncertain.
+
 ### A post-tool hook was interrupted after an edit or command
 
 For a recorded Darwin turn, open `/recovery`. If the hook has yet to

@@ -693,20 +693,27 @@ def skip_hook(
 @app.command("resolve-shell")
 def resolve_shell(
     turn_id: str,
-    effect: int = typer.Argument(..., min=1, help="Pending shell effect receipt from turn recovery."),
+    effect: str = typer.Argument(..., help="Pending shell effect sequence for Lite or invocation ID for Darwin."),
     at: int = typer.Option(..., "--at", min=1, help="Reviewed through_seq from turn recovery."),
     result: Path | None = typer.Option(None, "--result", help="JSON file with the outcome you observed."),
     unknown: str | None = typer.Option(None, "--unknown", help="Reason the original exit could not be verified."),
 ) -> None:
     """Attach an operator's observation to an interrupted local shell command."""
+    from wairu.sessions.darwin_recording import find_darwin_recording
     from wairu.sessions.shell_recovery import read_shell_observation, record_shell_observation
 
     if (result is None) == (unknown is None):
         raise typer.BadParameter("Provide either --result FILE or --unknown REASON.")
     try:
-        turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn_id)
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
         observation = read_shell_observation(result) if result is not None else {"unknown": unknown}
-        receipt = record_shell_observation(turn, effect, at, observation)
+        if darwin := find_darwin_recording(turn_id, journal=journal, workspace=workspace):
+            receipt = asyncio.run(darwin.resolve_shell(UUID(effect).hex, at, observation))
+        else:
+            sequence = int(effect)
+            if sequence < 1:
+                raise ValueError("Use a positive Lite effect sequence.")
+            receipt = record_shell_observation(CodingReceipts(journal, workspace, turn_id), sequence, at, observation)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(receipt))

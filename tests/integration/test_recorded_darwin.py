@@ -808,9 +808,10 @@ def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_pat
     assert "verify.py" not in watched.stdout and "The verifier ran." not in watched.stdout
 
 
-@pytest.mark.parametrize(("exit_code", "confirmed"), [(0, True), (7, True), (0, False)],
-                         ids=["success", "failure", "unconfirmed"])
-def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp_path, exit_code, confirmed):
+@pytest.mark.parametrize(("exit_code", "confirmed", "observed"), [
+    (0, True, False), (7, True, False), (0, False, False), (7, False, True),
+], ids=["success", "failure", "unconfirmed", "operator-exit"])
+def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp_path, exit_code, confirmed, observed):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     ledger, barrier = tmp_path / "runs", tmp_path / "native-exit"
@@ -858,6 +859,61 @@ def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp
             assert resumed.returncode != 0 and "has an unknown outcome" in resumed.stderr
             assert len(provider.requests) == 2 and ledger.read_text() == "ran\n"
             assert finished.is_file()
+            effect, cursor = status["effect"]["id"], status["through_seq"]
+            resolve = ("turn", "resolve-shell", turn, effect)
+            evidence = "Owner found the child marker but could not confirm its exit."
+            if observed:
+                result = tmp_path / "observed-exit.json"
+                result.write_text(json.dumps({"returncode": exit_code, "stdout": "", "stderr": evidence}))
+                choice, outcome = ("--result", str(result)), "observed"
+            else:
+                choice, outcome = ("--unknown", evidence), "unknown"
+            stale = invoke(workspace, env, profile, *resolve, "--at", str(cursor - 1), *choice)
+            assert stale.returncode and "Inspect its current recovery cursor" in stale.stderr
+            wrong = invoke(workspace, env, profile, *resolve[:-1], "f" * 32, "--at", str(cursor), *choice)
+            assert wrong.returncode and "pending reviewed local shell invocation" in wrong.stderr
+            resolved = invoke(workspace, env, profile, *resolve, "--at", str(cursor), *choice)
+            assert resolved.returncode == 0, resolved.stderr
+            receipt = json.loads(resolved.stdout)
+            assert receipt == {"turn_id": turn, "effect": effect, "reviewed_at": cursor,
+                               "sequence": cursor + 1, "outcome": outcome}
+            repeated = invoke(workspace, env, profile, *resolve, "--at", str(cursor), *choice)
+            assert repeated.returncode == 0 and json.loads(repeated.stdout) == receipt
+            conflict = invoke(workspace, env, profile, *resolve, "--at", str(cursor), "--unknown", "Changed observation")
+            assert conflict.returncode and "already has an operator observation" in conflict.stderr
+            projection = invoke(workspace, env, profile, "turn", "show", turn)
+            inspected = json.loads(projection.stdout)
+            assert inspected["pending_shell_observation"] == effect and "last_shell_exit" not in inspected
+            assert inspected["shell_owner_observation"] == receipt and evidence not in projection.stdout
+            watched = invoke(workspace, env, profile, "turn", "watch", turn, "--after", str(cursor), "--once", "--json")
+            assert watched.returncode == 0 and evidence not in watched.stdout
+            observations = [row for line in watched.stdout.splitlines()
+                            if (row := json.loads(line))["type"] == "darwin.shell.observed"]
+            assert len(observations) == 1 and observations[0]["outcome"] == outcome
+            assert len(provider.requests) == 2
+
+            def finish_observation(body):
+                messages = json.dumps(body["messages"])
+                assert "strategic planning agent" not in messages and private not in messages
+                assert "operator_observation" in messages and evidence in messages
+                assert "saved_shell_exit" not in messages
+                if "You are a reflective AI agent" in messages:
+                    return "STEP_COMPLETED: yes\nPROGRESS: 0.5"
+                return "Final Answer: Used the operator's shell observation."
+
+            provider.answer = finish_observation
+            settled = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+            assert settled.returncode == 0 and not provider.failures, settled.stdout + settled.stderr
+            payload = json.loads(settled.stdout)
+            assert payload["response"] == "Used the operator's shell observation."
+            assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": False,
+                "effect": effect, "recovered": True, "source": "operator_observation", "outcome": outcome,
+                **({"exit_code": exit_code, "timed_out": False} if observed else {}),
+            }]
+            request_count = len(provider.requests)
+            replay = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+            assert replay.returncode == 0 and json.loads(replay.stdout) == payload
+            assert len(provider.requests) == request_count and ledger.read_text() == "ran\n"
             return
         assert status["last_shell_exit"]["exit_code"] == exit_code
         assert status["pending_shell_observation"] == status["last_shell_exit"]["effect"]

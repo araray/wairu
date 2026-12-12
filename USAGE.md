@@ -1224,6 +1224,13 @@ and `wairu turn show`.
 Use `--unknown "REASON"` in place of `--result FILE.json` to record an
 unverified exit. In chat, use `/resolve-shell TURN EFFECT CURSOR --unknown "REASON"`.
 
+For a recorded headless Darwin turn, use `wairu turn show TURN` to get
+`resolvable_shell` and `through_seq`. Pass that invocation ID as `EFFECT`
+and that sequence as `CURSOR`. Resume with `wairu --resume-turn TURN`.
+Darwin delivers the observation to the original tool call and labels it
+as operator evidence. The interrupted command and its post-tool hook
+are skipped, and any separate required check retains its own policy.
+
 After a crash, try ordinary resume first. With compatible llmcore, Wairu can
 recover a reply saved for the exact recorded attempt. Any tools in
 the reply still go through catalog validation and the original turn's approval
