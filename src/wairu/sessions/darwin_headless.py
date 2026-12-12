@@ -298,6 +298,7 @@ async def run_headless_darwin_turn(
     if recording is not None:
         from wairu.sessions.batch_patch import PATCH_FILES, bound_patch
         from wairu.sessions.darwin_effects import (
+            DUE_LOCAL_POST_HOOK,
             FILE_OBSERVATION,
             OBSERVATION_KEYS,
             DarwinEffectCheckpoint,
@@ -362,12 +363,13 @@ async def run_headless_darwin_turn(
         if ((observes_coordination or earlier.get("pending_coordination_observation"))
                 and getattr(cycle, "supports_unregistered_observe_resume", False) is not True):
             raise DarwinUnavailable("The installed llmcore cannot observe saved Darwin coordination results.")
-        safe_shell_text = compiler_resolver = None
+        safe_shell_text = safe_hook_evidence = compiler_resolver = None
         if interactive is not None:
             from wairu.sessions.darwin_source_guidance import workspace_read_resolver
-            from wairu.sessions.saved_commands import shell_evidence_allowed
+            from wairu.sessions.saved_commands import approval_evidence_allowed, shell_evidence_allowed
 
             safe_shell_text = partial(shell_evidence_allowed, llmcore)
+            safe_hook_evidence = partial(approval_evidence_allowed, llmcore)
             correct_read_prefixes = darwin_config.get("repl_correct_read_prefixes") is True
             if (darwin_config.get("repl_diagnostic_read_hints") is True
                     and (persona_tool_allow is None or "read_file_lines" in persona_tool_allow)):
@@ -383,7 +385,8 @@ async def run_headless_darwin_turn(
         effects = DarwinEffectCheckpoint(
             recording, Path(recording.writer.workspace), session_id,
             turn_id=recording.writer.id, record_tool_hooks=interactive is not None,
-            safe_shell_text=safe_shell_text, shell_feedback_chars=checkpoint_limits["max_observation_chars"],
+            safe_shell_text=safe_shell_text, safe_hook_evidence=safe_hook_evidence,
+            shell_feedback_chars=checkpoint_limits["max_observation_chars"],
             observe_shell_results=supports_observe_resume,
             observe_file_edits=observe_file_edits,
             observe_coordination_results=observes_coordination,
@@ -566,6 +569,14 @@ async def run_headless_darwin_turn(
         if remaining <= 0:
             raise DarwinStop("deadline")
         return remaining
+
+    if effects is not None and earlier.get(DUE_LOCAL_POST_HOOK):
+        if any((observe_resume, act_resume, decision_resume, earlier.get("pending_coordination_observation"))):
+            raise ValueError("Conflicting saved Darwin continuation boundaries.")
+        async with asyncio.timeout(check_deadline()):
+            observe_resume = await effects.saved_local_hook_observation(
+                earlier, hook_runner=hook_runner, state=state,
+            )
 
     model_capacity = limits.max_model_attempts if limits else None
     if attempts is not None and model_capacity is not None:

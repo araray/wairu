@@ -53,7 +53,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, attempt_budget_cost, attempt_total_tokens
 from wairu.sessions.darwin_response import reply_choice
-from wairu.sessions.hooks import check_pre_tool_hook, observe_post_tool_hook
+from wairu.sessions.hooks import HookRunner, check_pre_tool_hook, observe_post_tool_hook
 from wairu.sessions.tool_outcomes import (
     format_nested_tool_argument_contract,
     format_tool_argument_contract,
@@ -1536,6 +1536,8 @@ def build_darwin_tool_handler(
             _emit_outcome(on_outcome, name, False, False, denied=True)
             raise PermissionError("The coordination grant closed or changed before dispatch.")
         has_post_hook = getattr(runner, "has_post_tool", False)
+        local_post_hook = ((risk, runner.post_tool_scope())
+                           if has_post_hook and hook_checkpoint is not None and isinstance(runner, HookRunner) else None)
         if effects is not None:
             tool_hooks = getattr(runner, "has_pre_tool", False) or has_post_hook
             # Recorded hooks establish the order: the pre-hook settled before
@@ -1612,11 +1614,12 @@ def build_darwin_tool_handler(
                                        if shell_cwd is not None and shell_output_sink.get() is None else None)
 
                     async def record_exit(payload: dict) -> None:
-                        approval = shell_approval if not has_post_hook else None
+                        approval = shell_approval if not has_post_hook or local_post_hook is not None else None
                         await effects.observe_shell_exit(
                             receipt, payload, **({"approval": approval} if approval is not None else {}),
                             **({"command": arguments["command"]} if shell_cwd is not None else {}),
                             **({"compiler_prefix": compiler_prefix} if compiler_prefix is not None else {}),
+                            **({"post_hook": local_post_hook} if local_post_hook is not None else {}),
                         )
 
                     token = shell_exit_receipt.set(record_exit)
@@ -1637,8 +1640,17 @@ def build_darwin_tool_handler(
                     result = {"success": True, "result": payload}
                 else:
                     result = await execute_tool(tool_def, execution_arguments)
+            structured = result.get("result")
+            if edit_path is not None:
+                result["edit_path_corrected"] = True
+                if isinstance(structured, dict):
+                    structured["edit_path_resolution"] = {"requested_path": path, "path": edit_path}
             if receipt is not None and editor_offer is None:
-                await effects.settle(receipt, result)
+                await effects.settle(
+                    receipt, result,
+                    **({"file_approval": file_approval, "post_hook": local_post_hook}
+                       if file_approval is not None and local_post_hook is not None else {}),
+                )
         except asyncio.CancelledError:
             _emit_outcome(on_outcome, name, True, False, unconfirmed=True)
             raise
@@ -1646,15 +1658,10 @@ def build_darwin_tool_handler(
         ok = tool_outcome_ok(name, result)
         if idempotent_activity is not None:
             await idempotent_activity("succeeded" if ok else "failed")
-        structured = result.get("result")
         if read_paths:
             result["read_path_corrections"] = len(read_paths)
             if isinstance(structured, dict):
                 structured["read_path_resolution"] = read_paths
-        if edit_path is not None:
-            result["edit_path_corrected"] = True
-            if isinstance(structured, dict):
-                structured["edit_path_resolution"] = {"requested_path": path, "path": edit_path}
         if returned and isinstance(structured, dict) and (
             (native_edit and isinstance(structured.get("revision"), str)) or batch is not None
         ):
@@ -1693,7 +1700,7 @@ def build_darwin_tool_handler(
                         return effects.observed_coordination_fields(receipt, coordination_action, result)
                 if local_observation:
                     started_fields = {LOCAL_POST_HOOK: local_observation}
-                    settled_fields = {**local_observation, LOCAL_POST_HOOK: None}
+                    settled_fields = effects.local_hook_settlement(local_observation)
                 post_tool = await hook_checkpoint.run_tool_hook(
                     "post_tool", name, observe_post_tool_hook, runner, name, risk, payload,
                     settlement=settlement, started_fields=started_fields, settled_fields=settled_fields,

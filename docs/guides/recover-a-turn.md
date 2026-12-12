@@ -138,10 +138,15 @@ continue without repeating the effect.
 
 ### A post-tool hook was interrupted after an edit or command
 
-For a recorded Darwin turn, inspect the hook's effects and open
-`/recovery`. If the report offers `skip-hook`, use its cursor with
-`/recovery skip-hook CURSOR --resume`. Darwin continues from the
-original tool result and records the hook outcome as unknown.
+For a recorded Darwin turn, open `/recovery`. If the hook has yet to
+start and its input is saved, `/resume-turn` runs it and continues
+from the original tool result.
+
+If the hook might have started, inspect its effects first. When
+`/recovery` offers `skip-hook`, use
+`/recovery skip-hook CURSOR --resume` to continue from the original
+result. The receipt distinguishes an unstarted hook from one whose
+outcome is unknown.
 
 From another terminal in the same workspace, use
 `wairu turn show TURN_ID` to read `through_seq`, then run

@@ -532,7 +532,8 @@ class TurnRecovery:
             if turn is None or cursor[1] != turn.writer.id[:8]:
                 raise ValueError("Recorded turn changed. Refresh /recovery before skipping the hook.")
             result = await turn.skip_post_tool_hook(int(cursor[2]))
-            notice = f"Skipped the interrupted post-tool hook for {result['tool']}. Its outcome remains unknown."
+            outcome = "The hook did not run." if result["outcome"] == "not_run" else "Its outcome remains unknown."
+            notice = f"Skipped the post-tool hook for {result['tool']}. {outcome}"
             if len(fields) == 3:
                 self._session._recorded_notice(notice)
                 return await resume_recorded_darwin(self._session, turn)
@@ -633,7 +634,8 @@ class TurnRecovery:
             if observation.get("post_tool_pending"):
                 lines.append("Saved post-tool hook · its settlement precedes the tool result.")
         if skipped := status.get("last_skipped_post_tool_hook"):
-            lines.append(f"Post-tool hook for {skipped['tool']} skipped at #{skipped['sequence']} · outcome unknown.")
+            outcome = "did not run" if skipped["outcome"] == "not_run" else "outcome unknown"
+            lines.append(f"Post-tool hook for {skipped['tool']} skipped at #{skipped['sequence']} · {outcome}.")
         if shell_exit := status.get("last_shell_exit"):
             lines.extend(format_darwin_shell_exit(shell_exit))
         if gate := status.get("edit_gate"):
@@ -649,6 +651,12 @@ class TurnRecovery:
                 lines.append(f"The {hook['phase']} hook for {hook['tool']} has an unknown outcome.")
                 if status.get("skippable_post_tool_hook"):
                     lines.append(f"/recovery skip-hook {turn.cursor} --resume continues from the saved result.")
+            elif due := status.get("due_local_post_tool_hook"):
+                if due["has_saved_input"]:
+                    lines.append(f"Use /resume-turn to run the saved post-tool hook for {due['tool']} and continue.")
+                else:
+                    lines.append(f"The post-tool hook for {due['tool']} has not run. Its input could not be saved.")
+                lines.append(f"/recovery skip-hook {turn.cursor} --resume continues from the saved result.")
             elif number := status["pending_provider_at"]:
                 if saved := status.get("shared_provider_retry"):
                     lines.append(f"Model attempt {number} is unconfirmed. Resend authorized at journal #{saved['sequence']}. "

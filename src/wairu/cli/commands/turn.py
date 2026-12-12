@@ -677,7 +677,7 @@ def skip_hook(
     turn_id: str,
     at: int = typer.Option(..., "--at", min=1, help="Reviewed through_seq from turn show."),
 ) -> None:
-    """Skip an interrupted post-tool hook after its tool result has settled."""
+    """Skip a post-tool hook after its tool result has settled."""
     from wairu.sessions.darwin_recording import find_darwin_recording
 
     try:

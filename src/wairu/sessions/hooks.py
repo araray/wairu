@@ -247,6 +247,11 @@ class HookRunner:
             stdin_payload=summary,
         )
 
+    def post_tool_scope(self) -> str:
+        from wairu.sessions.journal import contract_digest
+
+        return contract_digest({"command": self._settings.post_tool, "timeout": self._settings.timeout})
+
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
@@ -303,12 +308,12 @@ async def check_pre_tool_hook(runner, name, risk, arguments):
     return HookOutcome("passed" if allowed else "nonzero", allowed, monotonic_ns() - started)
 
 
-async def observe_post_tool_hook(runner, name, risk, result):
+async def observe_post_tool_hook(runner, name, risk, result, *, prepared_summary=None):
     if runner is None or not getattr(runner, "has_post_tool", False):
         return None
     started = monotonic_ns()
     try:
-        summary = build_post_tool_summary(name, result)
+        summary = prepared_summary if prepared_summary is not None else build_post_tool_summary(name, result)
         if isinstance(runner, HookRunner):
             return await runner.observe_post_tool(name, risk, summary)
         await asyncio.to_thread(runner.run_post_tool, name, risk, summary)
@@ -344,6 +349,16 @@ def build_post_tool_summary(tool_name: str, exec_result: dict[str, Any]) -> dict
         "error": exec_result.get("error"),
         "result": result_str[:_MAX_SUMMARY_RESULT_CHARS],
     }
+
+
+def valid_post_tool_summary(tool_name: str, summary: Any) -> bool:
+    return (
+        isinstance(summary, dict) and summary.keys() == {"tool", "success", "error", "result"}
+        and summary["tool"] == tool_name and type(summary["success"]) is bool
+        and isinstance(summary["result"], str) and len(summary["result"]) <= _MAX_SUMMARY_RESULT_CHARS
+        and (summary["error"] is None or isinstance(summary["error"], str)
+             and len(summary["error"]) <= _MAX_SUMMARY_RESULT_CHARS)
+    )
 
 
 __all__ = [

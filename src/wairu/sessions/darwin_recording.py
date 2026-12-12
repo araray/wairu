@@ -44,6 +44,10 @@ _SKIPPED_LOCAL_HOOK_GUIDANCE = (
     "The operator skipped an interrupted local post-tool hook. Its outcome remains unknown. "
     "Continue from the saved tool result and check any work that depends on the hook."
 )
+_SKIPPED_UNSTARTED_HOOK_GUIDANCE = (
+    "The operator skipped a local post-tool hook that had not started. "
+    "The hook did not run. Check any work that depends on it."
+)
 
 
 def _base_recording_version(version: int | None) -> int | None:
@@ -369,7 +373,7 @@ class DarwinRecording:
                     raise ValueError("The Darwin hook skip does not match its interrupted invocation.")
                 self.skipped_post_tool_hooks[body["reviewed_at"]] = {
                     **body, "turn_id": self.writer.id, "sequence": sequence,
-                    "state": "skipped", "outcome": "unknown",
+                    "state": "skipped", "outcome": "unknown" if self.extra.get("pending_tool_hook") else "not_run",
                 }
                 self.extra.update(recovery[1], pending_tool_hook=None)
             elif kind in ("question.requested", "question.resolved", "question.form.requested", "question.form.resolved",
@@ -547,6 +551,8 @@ class DarwinRecording:
         if self.writer.category != INTERACTIVE_DARWIN_RECORDING or not self.pending:
             return None
         hook = self.extra.get("pending_tool_hook") or {}
+        if not hook and (due := self._due_local_hook_status()):
+            return self._local_post_tool_hook_recovery(due["tool"])
         if hook.get("phase") != "post_tool":
             return None
         name = hook["tool"]
@@ -566,6 +572,14 @@ class DarwinRecording:
         target = {"effect": observation["effect"], "tool": name, "phase": "post_tool"}
         return target, {"pending_coordination_post_hook": None}
 
+    def _due_local_hook_status(self) -> dict | None:
+        from wairu.sessions.darwin_effects import DUE_LOCAL_POST_HOOK
+
+        due = self.extra.get(DUE_LOCAL_POST_HOOK)
+        if due and not self.extra.get("pending_tool_hook") and (effect := self.native_effects.get(due["effect"])):
+            return {"effect": due["effect"], "tool": effect["tool"], "has_saved_input": due["summary"] is not None}
+        return None
+
     def _local_post_tool_hook_recovery(self, name: str) -> tuple[dict, dict] | None:
         from wairu.sessions.darwin_effects import FILE_OBSERVATION, LOCAL_POST_HOOK, DarwinEffectCheckpoint
 
@@ -574,8 +588,11 @@ class DarwinRecording:
         if not isinstance(draft, dict) or draft.keys() != {key} or self.extra.get(key):
             return None
         binding = DarwinEffectCheckpoint._observation_binding(draft, key)
-        receipt = self.extra.get("darwin_effect")
-        if binding is None or receipt is None or receipt["id"] != binding["effect"] or receipt["tool"] != name:
+        if binding is None:
+            return None
+        candidates = [self.extra.get("darwin_effect"), *self.extra.get("darwin_recovered_effects", ())]
+        receipt = next((row for row in candidates if row and row["id"] == binding["effect"]), None)
+        if receipt is None or receipt["tool"] != name:
             return None
         confirmed = self.shell_exits if name == "run_command" else self.file_edit_receipts
         if receipt["id"] not in confirmed or receipt["state"] not in {"succeeded", "failed"}:
@@ -589,15 +606,18 @@ class DarwinRecording:
                 or receipt["signature"] != contract_digest({"tool": name, "arguments": arguments})):
             return None
         target = {"effect": receipt["id"], "tool": name, "phase": "post_tool"}
-        return target, {key: binding, LOCAL_POST_HOOK: None}
+        return target, DarwinEffectCheckpoint.local_hook_settlement({key: binding})
 
     def skipped_hook_guidance(self) -> str:
-        tools = {entry["tool"] for entry in self.skipped_post_tool_hooks.values()}
+        skipped = self.skipped_post_tool_hooks.values()
+        tools = {entry["tool"] for entry in skipped if entry["outcome"] == "unknown"}
         guidance = []
         if tools.intersection(_COORDINATION_CHILD_IDS):
             guidance.append(_SKIPPED_COORDINATION_HOOK_GUIDANCE)
         if tools.difference(_COORDINATION_CHILD_IDS):
             guidance.append(_SKIPPED_LOCAL_HOOK_GUIDANCE)
+        if any(entry["outcome"] == "not_run" for entry in skipped):
+            guidance.append(_SKIPPED_UNSTARTED_HOOK_GUIDANCE)
         return "\n\n".join(guidance)
 
     async def skip_post_tool_hook(self, at: int) -> dict:
@@ -702,6 +722,7 @@ class DarwinRecording:
             }} if (observation := self.extra.get("pending_coordination_observation")) else {}),
             **({"last_shell_exit": last_shell_exit} if last_shell_exit else {}),
             **({"pending_tool_hook": hook} if (hook := self.extra.get("pending_tool_hook")) else {}),
+            **({"due_local_post_tool_hook": due} if (due := self._due_local_hook_status()) else {}),
             **({"skippable_post_tool_hook": recovery[0]} if (recovery := self._post_tool_hook_recovery()) else {}),
             **({"last_skipped_post_tool_hook": next(reversed(self.skipped_post_tool_hooks.values()))}
                if self.skipped_post_tool_hooks else {}),
@@ -737,6 +758,8 @@ class DarwinRecording:
             raise ValueError("The recorded Darwin verifier has an unknown outcome. Inspect its effects before a new turn.")
         if hook := self.extra.get("pending_tool_hook"):
             raise ValueError(f"Darwin's {hook['phase']} hook for {hook['tool']} has an unknown outcome. Inspect its effects.")
+        if (due := self._due_local_hook_status()) and not due["has_saved_input"]:
+            raise ValueError("The saved post-tool hook input could not be retained. Inspect /recovery to skip the unstarted hook.")
         latest = self.attempts.get(len(self.attempts))
         if (latest and latest.get("phase") == "response_repair" and latest.get("outcome") == "failed"
                 and self.extra.get("response_repair") and not self.extra.get("structured_outcome")):

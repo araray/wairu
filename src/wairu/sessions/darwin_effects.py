@@ -35,6 +35,7 @@ EFFECT_STOP_REASONS = frozenset({"effect_outcome_unknown", "effect_checkpoint_fa
 EDITOR_IDEMPOTENT_TOOL = "darwin_editor_idempotent_tool"
 FILE_OBSERVATION = "pending_file_observation"
 LOCAL_POST_HOOK = "pending_local_post_hook"
+DUE_LOCAL_POST_HOOK = "due_local_post_hook"
 _EFFECT_OBSERVATIONS = ("pending_shell_observation", FILE_OBSERVATION, "pending_coordination_observation")
 OBSERVATION_KEYS = (*_EFFECT_OBSERVATIONS, READ_OBSERVATION)
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
@@ -110,7 +111,7 @@ class DarwinEffectCheckpoint:
     def __init__(
         self, manager: Any, workspace: Path, session_id: str, *,
         turn_id: str | None = None, record_tool_hooks: bool = False,
-        safe_shell_text=None, shell_feedback_chars: int = 0,
+        safe_shell_text=None, safe_hook_evidence=None, shell_feedback_chars: int = 0,
         observe_shell_results: bool = False,
         observe_file_edits: bool = False,
         observe_coordination_results: bool = False,
@@ -124,6 +125,7 @@ class DarwinEffectCheckpoint:
         self.turn_id = turn_id
         self.record_tool_hooks = record_tool_hooks
         self._safe_shell_text = safe_shell_text
+        self._safe_hook_evidence = safe_hook_evidence
         self._shell_feedback_chars = shell_feedback_chars
         self.observe_shell_results = observe_shell_results
         self.observe_file_edits = observe_file_edits
@@ -203,6 +205,8 @@ class DarwinEffectCheckpoint:
             await self._save(None, history={})
         observing = {binding["effect"] for key in _EFFECT_OBSERVATIONS
                      if (binding := self._observation_binding(extra, key)) is not None}
+        if due := extra.get(DUE_LOCAL_POST_HOOK):
+            observing.add(due["effect"])
         receipts = [receipt for receipt in self._recovered.values() if receipt["id"] not in observing]
         if not receipts:
             return ""
@@ -381,6 +385,64 @@ class DarwinEffectCheckpoint:
                 tool_call_id=action.action.id, content=json.dumps(feedback, ensure_ascii=False), is_error=bool(failed),
             ),
         )
+
+    async def saved_local_hook_observation(self, extra: dict, *, hook_runner, state):
+        if (due := extra.get(DUE_LOCAL_POST_HOOK)) is None:
+            return None
+        from functools import partial
+
+        from wairu.sessions.hooks import HookRunner, observe_post_tool_hook, valid_post_tool_summary
+
+        draft = extra.get(LOCAL_POST_HOOK)
+        if (not isinstance(due, dict) or due.keys() != {"effect", "risk", "scope", "summary"}
+                or due["risk"] not in {"low", "medium", "high"} or not isinstance(draft, dict)
+                or len(draft) != 1 or extra.get("pending_tool_hook")
+                or not isinstance(hook_runner, HookRunner) or not hook_runner.has_post_tool
+                or due["scope"] != hook_runner.post_tool_scope()):
+            raise ValueError("The saved local post-tool hook does not match its recording or hook policy.")
+        observation = self.saved_shell_observation(draft) or self.saved_file_observation(draft)
+        binding = next(iter(draft.values()))
+        if (observation is None or binding["effect"] != due["effect"] or state.session_id != observation.session_id
+                or state.final_answer or state.iteration_count + 1 != observation.iteration):
+            raise ValueError("The saved local post-tool hook does not match the original iteration.")
+        name = observation.action.name
+        summary = due["summary"]
+        if summary is None:
+            raise ValueError("The saved post-tool hook input could not be retained. Inspect /recovery to skip the unstarted hook.")
+        if (not valid_post_tool_summary(name, summary) or summary["success"] == observation.result.is_error
+                or not self._hook_summary_allowed(summary)):
+            raise ValueError("The saved local post-tool hook input failed its evidence checks.")
+        await self.run_tool_hook(
+            "post_tool", name, partial(observe_post_tool_hook, prepared_summary=summary), hook_runner,
+            name, due["risk"], None, settled_fields=self.local_hook_settlement(draft),
+        )
+        return observation
+
+    @staticmethod
+    def local_hook_settlement(observation: dict) -> dict:
+        return {**observation, LOCAL_POST_HOOK: None, DUE_LOCAL_POST_HOOK: None}
+
+    def _hook_summary_allowed(self, summary: dict) -> bool:
+        return self._safe_hook_evidence is not None and self._safe_hook_evidence(summary)
+
+    def _due_local_hook(self, receipt: dict, execution: dict, observation: dict, post_hook: tuple[str, str]) -> dict:
+        from wairu.sessions.hooks import build_post_tool_summary, valid_post_tool_summary
+
+        name = receipt["tool"]
+        risk, scope = post_hook
+        summary = build_post_tool_summary(name, {**execution, "success": tool_outcome_ok(name, execution)})
+        shell_output_allowed = True
+        if name == "run_command":
+            payload = execution["result"]
+            streams = [text for key in ("stdout", "stderr") if isinstance(text := payload.get(key), str) and text]
+            shell_output_allowed = self._safe_shell_text is not None and self._safe_shell_text(*streams)
+        if (not valid_post_tool_summary(name, summary) or not self._hook_summary_allowed(summary)
+                or not shell_output_allowed or not self._safe_hook_evidence(execution)):
+            summary = None
+        return {
+            LOCAL_POST_HOOK: observation,
+            DUE_LOCAL_POST_HOOK: {"effect": receipt["id"], "risk": risk, "scope": scope, "summary": summary},
+        }
 
     @staticmethod
     def _observation_binding(extra: dict, key: str) -> dict | None:
@@ -832,17 +894,21 @@ class DarwinEffectCheckpoint:
             return CompilerDiagnosticPrefix(self._diagnostic_prefix_bytes)
         return None
 
-    async def observe_shell_exit(self, receipt: dict, payload: dict, *, approval=None, command=None, compiler_prefix=None) -> None:
+    async def observe_shell_exit(
+        self, receipt: dict, payload: dict, *, approval=None, command=None, compiler_prefix=None, post_hook=None,
+    ) -> None:
         execution = {"success": True, "result": payload}
         if shell_exit_details(receipt["tool"], execution):
             await self.settle(
                 receipt, execution, **({"shell_approval": approval} if approval is not None else {}),
                 **({"shell_command": command} if command is not None else {}),
                 **({"compiler_prefix": compiler_prefix} if compiler_prefix is not None else {}),
+                **({"post_hook": post_hook} if post_hook is not None else {}),
             )
 
     async def settle(self, receipt: dict, execution: dict, *, shell_approval=None, shell_command=None,
-                     compiler_prefix: CompilerDiagnosticPrefix | None = None) -> None:
+                     compiler_prefix: CompilerDiagnosticPrefix | None = None,
+                     file_approval=None, post_hook: tuple[str, str] | None = None) -> None:
         from wairu.sessions.darwin_stream import DarwinStop
 
         shell = shell_result_summary(receipt["tool"], execution)
@@ -895,6 +961,16 @@ class DarwinEffectCheckpoint:
                     settled["compiler_locations"] = locations
         if self._effect != settled:
             fields = {}
+            shell_observation = self._shell_observation(settled, shell_approval)
+            if post_hook is not None:
+                observation = {}
+                if shell_observation is not None:
+                    observation["pending_shell_observation"] = shell_observation
+                elif file_approval is not None and (image := settled.get("file_edit")) and _confirmed_edit(settled, image):
+                    observation = self._file_observation_fields(settled, file_approval)
+                if observation:
+                    fields.update(self._due_local_hook(settled, execution, observation, post_hook))
+                shell_observation = None
             clear_coordination = (
                 (receipt.get("private_council") or receipt.get("swarm"))
                 and state == "failed"
@@ -907,7 +983,7 @@ class DarwinEffectCheckpoint:
                     and (getattr(self._manager, "extra", {}).get(FILE_OBSERVATION) or {}).get("effect") == receipt["id"]):
                 fields[FILE_OBSERVATION] = None
             await self._save(
-                settled, pending_observation=self._shell_observation(settled, shell_approval),
+                settled, pending_observation=shell_observation,
                 fields=fields,
             )
         if state == "unknown":
