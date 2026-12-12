@@ -1408,6 +1408,8 @@ main()
             assert "denied" in messages and file.read_text() == "BEFORE\n"
         elif denied_by_guard:
             assert "blocked by pre_tool hook" in messages and file.read_text() == "BEFORE\n"
+        elif boundary in {"changed", "corrected-competing-path"}:
+            assert "stale_target" in messages
         else:
             assert "AFTER-EXACT" in messages and file.read_text() == "AFTER-EXACT\n"
         return "Final Answer: The resumed proposal was settled."
@@ -1481,12 +1483,12 @@ main()
                 peer.send(b"/allow 1\r")
                 peer.terminal(b"The resumed proposal was settled.")
             elif boundary == "changed":
-                peer.terminal(b"The saved patch preview is stale")
-                assert len(provider.requests) == before
+                assert peer.terminal(b"The resumed proposal was settled.", b"/allow 1") == b"The resumed proposal was settled."
+                assert len(provider.requests) > before
                 assert file.read_text() == "BEFORE\nUNRELATED CHANGE\n"
             elif boundary == "corrected-competing-path":
-                peer.terminal(b"The saved patch path correction is stale")
-                assert len(provider.requests) == before
+                assert peer.terminal(b"The resumed proposal was settled.", b"/allow 1") == b"The resumed proposal was settled."
+                assert len(provider.requests) > before
                 assert file.read_text() == competing.read_text() == "BEFORE\n"
             else:
                 marker = peer.terminal(b"The resumed proposal was settled.", b"/allow 1")
