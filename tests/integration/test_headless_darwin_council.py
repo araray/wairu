@@ -15,7 +15,7 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 
 
-@pytest.mark.parametrize("boundary", ["approval", "parent", "seat", "seal", "swarm-seal", "denied"])
+@pytest.mark.parametrize("boundary", ["approval", "parent", "seat", "seal", "swarm-seal", "metered-swarm-seal", "denied"])
 def test_headless_darwin_recovers_its_original_private_council(tmp_path, boundary):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -28,7 +28,8 @@ def test_headless_darwin_recovers_its_original_private_council(tmp_path, boundar
     final = "The recovered Council preferred SQLite."
     denied_final = "The Council consultation was denied."
     seats = ("council-analyst", "council-reviewer")
-    mixed = boundary == "swarm-seal"
+    metered = boundary == "metered-swarm-seal"
+    mixed = metered or boundary == "swarm-seal"
     proposed_council = challenged_limit = False
     ballots = []
     worker_requests = dict.fromkeys(evidence, 0)
@@ -48,6 +49,7 @@ def test_headless_darwin_recovers_its_original_private_council(tmp_path, boundar
                                "strongest_objection": "More dependencies.", "verification": "Test rollback."})
         if prompt not in wire:
             assert mixed and names <= {"read_file_lines"}
+            assert bool(body.get("stream")) is metered
             [path] = [path for path in evidence if f"Inspect only {path}" in wire]
             worker_requests[path] += 1
             if worker_requests[path] == 1:
@@ -105,7 +107,7 @@ async def checkpoint(self, command, kind, body, **kwargs):
             and effect['state'] == 'started'
             or {boundary!r} == 'seat' and kind == 'seat.returned'
             or {boundary!r} == 'seal' and kind == 'council.closed'
-            or {boundary!r} == 'swarm-seal' and kind == 'batch.closed' and body.get('coding_result')):
+            or {mixed!r} and kind == 'batch.closed' and body.get('coding_result')):
         Path({str(barrier)!r}).touch()
         await asyncio.Event().wait()
     return sequence
@@ -120,6 +122,7 @@ main()
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         ledger = BudgetLedger(journal, str(workspace))
         budget = ledger.create(1_000_000, 256)
+        reviewer_budget = ledger.create(500_000_000, 256) if metered else None
         cards = tmp_path / "cards"
         (cards / "deepseek").mkdir(parents=True)
         for model in seats:
@@ -162,12 +165,18 @@ allow_tools=["read_file_lines"]
         args.extend(("--output-format", "jsonl", "--allowed-tools", "agent_swarm,agent_council" if mixed else "agent_council"))
         if mixed:
             args.append("--swarm")
+        if metered:
+            args.extend(("--swarm-budget", reviewer_budget))
         trace = tmp_path / "trace.jsonl"
         if boundary == "seal":
             args += ["--trace-file", str(trace), "--trace-council"]
         turn = cut(workspace, env, profile, args, barrier.is_file, cli=launcher, timeout=120)
 
-        assert len(ballots) == {"approval": 0, "parent": 0, "seat": 1, "seal": 2, "swarm-seal": 0}[boundary]
+        assert len(ballots) == {"seat": 1, "seal": 2}.get(boundary, 0)
+        if metered:
+            reviewer_charges = ledger.status(reviewer_budget, attempts=True)["attempts"]
+            assert len(reviewer_charges) == 4 and all(charge["state"] == "settled" for charge in reviewer_charges)
+            assert not ledger.status(budget, attempts=True)["attempts"]
         state = run("turn", "recovery", turn, "--json")
         assert state.returncode == 0, state.stderr
         status = json.loads(state.stdout)
@@ -207,6 +216,8 @@ allow_tools=["read_file_lines"]
         assert set(ballots) == set(seats)
         charges = ledger.status(budget, attempts=True)["attempts"]
         assert len(charges) == 2 and all(charge["state"] == "settled" for charge in charges)
+        if metered:
+            assert ledger.status(reviewer_budget, attempts=True)["attempts"] == reviewer_charges
         if mixed:
             assert list(worker_requests.values()) == [2, 2]
             assert [row["tool"] for row in result["native_effects"]] == ["agent_swarm", "agent_council"]
