@@ -97,6 +97,17 @@ class TestWindowsToolOutput(unittest.TestCase):
         records, data = self.publish()
         self.assertEqual(output.read_artifact(self.directory, records["stdout"], 0, 64), data[:64])
 
+    def test_supervised_snapshot_provisions_an_empty_legacy_store(self):
+        self.directory.parent.mkdir()
+        self.allow_other_readers(self.directory.parent)
+        data = b"supervisor output"
+        record = output.shell_snapshot_record(uuid4().hex, data, len(data), 0, int(time.time()) + 60)
+        with self.turn.claim():
+            self.assertFalse(output.recover_snapshot(self.directory, record))
+            output.publish_snapshot(self.directory, record, data, self.quota)
+            self.assertTrue(output.recover_snapshot(self.directory, record))
+        self.assertEqual(output.read_artifact(self.directory, record, 0, 64), data)
+
     def test_existing_shared_output_is_preserved_without_accepting_new_bytes(self):
         self.directory.parent.mkdir()
         self.allow_other_readers(self.directory.parent)

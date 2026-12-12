@@ -587,7 +587,12 @@ def read_artifact_chunk(directory: Path, record: dict, offset: int, expected: by
 
 def recover_snapshot(directory: Path, record: dict, *, renew_expiry: bool = False) -> bool:
     """Adopt an intact snapshot whose publication acknowledgement was lost."""
+    if time.time() >= record["expires_at"]:
+        raise ArtifactExpired("Tool output expired")
     try:
+        # A missing snapshot needs a new publication. The publisher can
+        # provision an empty legacy Windows store before opening any bytes.
+        (directory / f"{UUID(record['artifact_id']).hex}.bin").lstat()
         read_artifact(directory, record, 0, 1)
     except FileNotFoundError:
         return False
