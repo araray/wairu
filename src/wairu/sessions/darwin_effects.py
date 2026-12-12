@@ -775,6 +775,10 @@ class DarwinEffectCheckpoint:
     @staticmethod
     def review_message(receipt: dict, *, turn_id: str | None = None) -> str:
         if effect := receipt.get("private_council"):
+            if effect.get("headless"):
+                return (f"Private Council {effect['child']} has no confirmed delivery. "
+                        f"Run `wairu council resume {effect['child']} --parent-turn {effect['turn']}`, "
+                        f"then `wairu --resume-turn {effect['turn']}`.")
             return (f"Darwin private Council {effect['child']} has no authorized sealed result. "
                     f"Inspect it with /council show {effect['child']} or resume it before /resume-turn.")
         if effect := receipt.get("swarm"):

@@ -313,7 +313,7 @@ def main_callback(
     allow_questions: bool = typer.Option(False, "--allow-questions", help="Let a recorded headless turn ask blocking questions."),
     swarm: bool = typer.Option(False, "--swarm", help="Expose an independent reviewer Swarm to a new recorded prompt."),
     council_preset: str | None = typer.Option(
-        None, "--council-preset", metavar="PRESET", help="Expose a private Council preset to a recorded Lite prompt.",
+        None, "--council-preset", metavar="PRESET", help="Expose a private Council preset to a recorded headless prompt.",
     ),
     council_budget: str | None = typer.Option(
         None, "--council-budget", metavar="ID", help="Use a separate workspace budget for the headless private Council.",
@@ -583,8 +583,8 @@ def main_callback(
             raise typer.BadParameter("Headless worker tracing requires --trace-file.")
         if not swarm and resume_turn is None:
             raise typer.BadParameter("Headless worker tracing requires --swarm or --resume-turn.")
-    if trace_council and (trace_file is None or council_preset is None):
-        raise typer.BadParameter("--trace-council requires --trace-file and --council-preset.")
+    if trace_council and (trace_file is None or (council_preset is None and resume_turn is None)):
+        raise typer.BadParameter("--trace-council requires --trace-file and a recorded private Council grant.")
     if print_prompt is not None or resume_turn is not None:
         if ctx.invoked_subcommand is not None:
             if output_format == "jsonl":

@@ -6,7 +6,7 @@ import math
 import re
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from threading import Lock
 from time import monotonic
 from typing import Any
@@ -211,6 +211,22 @@ class LocalCouncilConsult:
         source._recovery_only = True
         return source
 
+    @classmethod
+    def resume_recorded(cls, scope, expires_at, started_arguments, consult):
+        """Restore a headless grant with the calls already admitted by its journal."""
+        from wairu.sessions.private_council import admission_from_scope
+
+        admission = replace(admission_from_scope(scope), expires_at=expires_at)
+        source = cls(session_id=admission.session_id, admission=admission, consult=consult,
+                     recorded_consult=consult, recorded_launch=scope.get("launch"))
+        source._activation_id = scope["activation"]
+        for arguments in started_arguments:
+            question, options = _parse_arguments(arguments, admission)
+            source._requests.add(_request_fingerprint(question, options))
+        if len(source._requests) != len(started_arguments) or len(source._requests) > admission.max_calls:
+            raise ValueError("The recorded Council calls exceed the original grant.")
+        return source
+
     @property
     def remaining_calls(self) -> int:
         with self._lock:
@@ -236,7 +252,7 @@ class LocalCouncilConsult:
             if admission is None or len(self._requests) >= admission.max_calls:
                 raise ValueError("No live Council consultation is available for this session.")
             question, options = _parse_arguments(arguments, admission)
-            if contract_digest({"question": question, "options": sorted(options)}) in self._requests:
+            if _request_fingerprint(question, options) in self._requests:
                 raise ValueError("This consultation already used its admitted request.")
             sources = {}
             if admission.source_sha256:
@@ -348,7 +364,7 @@ class LocalCouncilConsult:
             if effect is not None and (not self._recorded_consult or effect["activation"] != self.activation_id):
                 raise ValueError("The private Council invocation differs from its admitted activation.")
             question, options = _parse_arguments(arguments, admission)
-            fingerprint = contract_digest({"question": question, "options": sorted(options)})
+            fingerprint = _request_fingerprint(question, options)
             if fingerprint in self._requests:
                 raise RuntimeError("This consultation already started under the current admission.")
             # Once dispatch begins, failure or cancellation cannot refund this
@@ -386,6 +402,10 @@ def _request_text(value: Any, limit: int, field: str) -> str:
     if redact_known_secrets(value) != value:
         raise ValueError(f"Remove credentials from the Council question and {field}.")
     return value.strip()
+
+
+def _request_fingerprint(question, options):
+    return contract_digest({"question": question, "options": sorted(options)})
 
 
 def _parse_arguments(arguments: dict, admission: CouncilConsultAdmission) -> tuple[str, tuple[str, ...]]:

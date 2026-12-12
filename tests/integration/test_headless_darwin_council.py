@@ -1,0 +1,211 @@
+"""Exercise headless native Council effects through the CLI and its journal."""
+
+import json
+import os
+import sys
+import uuid
+from pathlib import Path
+
+import pytest
+
+from benchmarks import replacement
+from tests.integration.test_recorded_darwin import cut, invoke, profile_for
+from tests.integration.test_repl_route_picker import Script
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.spending import BudgetLedger
+
+
+@pytest.mark.parametrize("boundary", ["parent", "seat", "seal", "swarm-seal", "denied"])
+def test_headless_darwin_recovers_its_original_private_council(tmp_path, boundary):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    evidence = {"format.txt": "CHECKED-JOURNAL-RECORD-261", "rollback.txt": "VERIFIED-ROLLBACK-913"}
+    for path, finding in evidence.items():
+        (workspace / path).write_text(f"{finding}\n")
+    prompt = "Audit the recovery journal and ask the private Council about durability."
+    question = "Which storage format supports safe transactional writes?"
+    rationale = "Atomic rollback keeps the original journal readable."
+    final = "The recovered Council preferred SQLite."
+    denied_final = "The Council consultation was denied."
+    seats = ("council-analyst", "council-reviewer")
+    mixed = boundary == "swarm-seal"
+    proposed_council = challenged_limit = False
+    ballots = []
+    worker_requests = dict.fromkeys(evidence, 0)
+    provider = Script()
+
+    def respond(body):
+        nonlocal proposed_council, challenged_limit
+        messages = body["messages"]
+        wire = json.dumps(messages)
+        names = {tool["function"]["name"] for tool in body.get("tools", ())}
+        if body["model"] in seats:
+            assert question in wire and prompt not in wire and not names
+            assert all((finding in wire) is mixed for finding in evidence.values())
+            assert body["model"] not in ballots
+            ballots.append(body["model"])
+            return json.dumps({"choice": "SQLite", "rationale": rationale,
+                               "strongest_objection": "More dependencies.", "verification": "Test rollback."})
+        if prompt not in wire:
+            assert mixed and names <= {"read_file_lines"}
+            [path] = [path for path in evidence if f"Inspect only {path}" in wire]
+            worker_requests[path] += 1
+            if worker_requests[path] == 1:
+                return "read-evidence", "read_file_lines", {"path": path, "limit": 1}
+            assert worker_requests[path] == 2
+            assert evidence[path] in json.dumps(replacement.native_feedback(messages, "read-evidence"))
+            assert all(finding not in wire for other, finding in evidence.items() if other != path)
+            return f"Verified {evidence[path]}\nGOAL_COMPLETE"
+        if "strategic planning agent" in wire:
+            return "1. Obtain the necessary review.\n2. Report the Council advice."
+        if mixed and not any(worker_requests.values()):
+            assert "agent_swarm" in names
+            return "check-source", "agent_swarm", {
+                "description": "Check journal evidence", "items": list(evidence), "prompt_template": "Inspect only {{item}}.",
+            }
+        if "You are a reflective AI agent" in wire:
+            return "STEP_COMPLETED: yes\nPROGRESS: 0.8"
+        if not proposed_council:
+            assert "agent_council" in names
+            assert all((finding in wire) is mixed for finding in evidence.values())
+            proposed_council = True
+            return "consult-storage", "agent_council", {
+                "question": f"{question} Input: {', '.join(evidence.values())}" if mixed else question,
+                "options": ["SQLite", "JSON"],
+            }
+        if boundary == "denied":
+            assert "denied" in wire.lower() and not ballots
+            return f"Final Answer: {denied_final}"
+        if challenged_limit:
+            assert "No live Council consultation" in wire
+            return f"Final Answer: {final}"
+        assert len(ballots) == 2 and rationale in wire and "Executed agent_council" in wire
+        if boundary == "seal" and not challenged_limit:
+            challenged_limit = True
+            return "consult-again", "agent_council", {"question": "What should we do next?", "options": ["A", "B"]}
+        return f"Final Answer: {final}"
+
+    provider.answer = respond
+    barrier = tmp_path / "interrupted"
+    launcher = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+record = JournalWriter.record
+
+async def checkpoint(self, command, kind, body, **kwargs):
+    sequence = await record(self, command, kind, body, **kwargs)
+    effect = body.get('darwin_effect') or {{}}
+    if ({boundary!r} == 'parent' and kind == 'darwin.checkpoint' and effect.get('private_council')
+            and effect['state'] == 'started'
+            or {boundary!r} == 'seat' and kind == 'seat.returned'
+            or {boundary!r} == 'seal' and kind == 'council.closed'
+            or {boundary!r} == 'swarm-seal' and kind == 'batch.closed' and body.get('coding_result')):
+        Path({str(barrier)!r}).touch()
+        await asyncio.Event().wait()
+    return sequence
+
+JournalWriter.record = checkpoint
+main()
+"""]
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = path
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        budget = ledger.create(1_000_000, 256)
+        cards = tmp_path / "cards"
+        (cards / "deepseek").mkdir(parents=True)
+        for model in seats:
+            (cards / "deepseek" / f"{model}.json").write_text(json.dumps({
+                "provider": "deepseek", "model_id": model, "model_type": "chat",
+                "context": {"max_input_tokens": 65536, "max_output_tokens": 1024},
+                "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+            }))
+        with profile.open("a") as settings:
+            if mixed:
+                settings.write("headless_stream_decision_bytes=4096\n")
+            settings.write(f"""[model_cards]
+user_cards_path={json.dumps(str(cards))}
+[wairu.coordination]
+council_tool_calls=1
+[wairu.council]
+max_output_tokens=256
+[wairu.council.presets.recovery]
+revision=1
+order="fixed"
+seats=["analyst=deepseek:{seats[0]}","reviewer=deepseek:{seats[1]}"]
+[wairu.subagents]
+max_parallel=1
+allow_tools=["read_file_lines"]
+""")
+        args = ["--engine", "darwin", "-p", prompt,
+                "--council-preset", "recovery", "--council-budget", budget]
+
+        def run(*options):
+            return invoke(workspace, env, profile, *options, timeout=90)
+
+        if boundary == "denied":
+            output = run(*args, "--permission-mode", "deny-all", "--output-format", "json")
+            assert output.returncode == 0 and not provider.failures, (output.stderr, provider.failures)
+            result = json.loads(output.stdout)
+            assert result["response"] == denied_final and not result["native_effects"] and not ballots
+            assert not ledger.status(budget, attempts=True)["attempts"]
+            return
+
+        args.extend(("--output-format", "jsonl", "--allowed-tools", "agent_swarm,agent_council" if mixed else "agent_council"))
+        if mixed:
+            args.append("--swarm")
+        trace = tmp_path / "trace.jsonl"
+        if boundary == "seal":
+            args += ["--trace-file", str(trace), "--trace-council"]
+        turn = cut(workspace, env, profile, args, barrier.is_file, cli=launcher, timeout=120)
+
+        assert len(ballots) == {"parent": 0, "seat": 1, "seal": 2, "swarm-seal": 0}[boundary]
+        state = run("turn", "recovery", turn, "--json")
+        assert state.returncode == 0, state.stderr
+        status = json.loads(state.stdout)
+        resume = ["--resume-turn", turn, "--output-format", "json"]
+        if boundary in ("parent", "seat"):
+            child = status["council_child"]
+            assert status["recovery"]["kind"] == "recover_council"
+            command = status["recovery"]["command"]
+            assert command[-5:] == ["council", "resume", child, "--parent-turn", turn]
+            calls = len(provider.requests)
+            refused = run(*command[-5:-1], uuid.uuid4().hex)
+            assert refused.returncode != 0 and len(provider.requests) == calls
+            resumed = run(*command[-5:])
+            assert resumed.returncode == 0 and not provider.failures, (resumed.stdout, resumed.stderr, provider.failures)
+            sealed = json.loads(run("turn", "recovery", turn, "--json").stdout)
+            assert sealed["council_child"] == child and sealed["recovery"]["kind"] == "resume"
+        else:
+            assert status["recovery"]["kind"] == "resume"
+        if mixed:
+            resume_trace = ["--trace-file", str(trace), "--trace-council"]
+        else:
+            resume_trace = []
+        output = run(*resume, *resume_trace)
+        assert output.returncode == 0 and not provider.failures, (output.stdout, output.stderr, provider.failures)
+        result = json.loads(output.stdout)
+        assert result["response"] == final
+        [effect] = [effect for effect in result["native_effects"] if effect["tool"] == "agent_council"]
+        assert effect["state"] == "succeeded" and effect["recovered"] is (not mixed)
+        [delivered] = [call for call in result["tool_calls"] if call["name"] == "agent_council" and call["ok"]]
+        assert delivered["effect"] == effect["id"]
+        assert set(ballots) == set(seats)
+        charges = ledger.status(budget, attempts=True)["attempts"]
+        assert len(charges) == 2 and all(charge["state"] == "settled" for charge in charges)
+        if mixed:
+            assert list(worker_requests.values()) == [2, 2]
+            assert [row["tool"] for row in result["native_effects"]] == ["agent_swarm", "agent_council"]
+        if boundary == "seal":
+            assert challenged_limit
+            [blocked] = [call for call in result["tool_calls"] if call["name"] == "agent_council" and not call["ok"]]
+            assert not blocked["approved"] and "effect" not in blocked
+        if boundary == "seal" or mixed:
+            assert list(trace.with_name("trace.jsonl.councils").rglob("*.jsonl"))
+        calls = len(provider.requests)
+        assert json.loads(run(*resume).stdout) == result and len(provider.requests) == calls

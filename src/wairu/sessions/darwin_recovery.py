@@ -56,6 +56,16 @@ def _next_boundary(recording, snapshot):
 
     effect = recording.extra.get("darwin_effect") or {}
     if effect.get("state") in {"started", "unknown"}:
+        if council := effect.get("private_council"):
+            from wairu.sessions.private_council import darwin_council_result
+
+            delivery, _ = darwin_council_result(recording, effect)
+            child = council["child"]
+            snapshot["council_child"] = child
+            if delivery in {"delivered", "withheld"}:
+                return "resume", f"Resume observes the sealed Council {child} in its original iteration.", resume
+            return ("recover_council", f"Continue the approved Council {child} before resuming its parent turn.",
+                    ["wairu", "council", "resume", child, "--parent-turn", ident])
         if swarm := effect.get("swarm"):
             from wairu.sessions.swarm_parent import darwin_swarm_result
 

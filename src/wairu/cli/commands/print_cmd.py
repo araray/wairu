@@ -43,6 +43,7 @@ import signal
 import sqlite3
 import sys
 import threading
+import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
@@ -407,7 +408,7 @@ def print_command(
         print("Error: --council-budget requires --council-preset", file=sys.stderr)
         return EXIT_FATAL
     if council_preset is not None and ((not council_budget and not budget) or resume_turn is not None):
-        print("Error: --council-preset requires a new recorded Lite turn and a Council budget", file=sys.stderr)
+        print("Error: --council-preset requires a new recorded turn and a Council budget", file=sys.stderr)
         return EXIT_FATAL
     headless_cancellation = record_turn and CODING_RECEIPT_VERSION > 1
     headless_pause = headless_cancellation
@@ -702,8 +703,8 @@ def print_command(
     if capture_workers and (trace_file is None or (not swarm and resume_turn is None)):
         print("Error: headless worker tracing requires --trace-file and a recorded swarm.", file=sys.stderr)
         return EXIT_FATAL
-    if trace_council and (trace_file is None or council_preset is None):
-        print("Error: --trace-council requires --trace-file and --council-preset.", file=sys.stderr)
+    if trace_council and (trace_file is None or (council_preset is None and darwin_recording is None)):
+        print("Error: --trace-council requires --trace-file and a recorded private Council grant.", file=sys.stderr)
         return EXIT_FATAL
     try:
         response_schema = ResponseSchema.read(response_schema_path) if response_schema_path is not None else None
@@ -754,8 +755,11 @@ def print_command(
     if recorded_darwin:
         from wairu.cli.commands.print_darwin_recorded import run_recorded_darwin
 
-        if any((budget, pool, route, council_preset, preview_context, spec_workflow_scope,
-                trace_council, pin_task, allow_steering, allow_questions, review_tools, require_edit,
+        if council_preset is not None and council_budget is None:
+            print("Error: Headless Darwin private Council requires its own --council-budget.", file=sys.stderr)
+            return EXIT_FATAL
+        if any((budget, pool, route, preview_context, spec_workflow_scope,
+                pin_task, allow_steering, allow_questions, review_tools, require_edit,
                 retry_read_timeout, reserve_check_round)):
             print("Error: These Lite turn options are unavailable for recorded Darwin turns.", file=sys.stderr)
             return EXIT_FATAL
@@ -782,8 +786,12 @@ def print_command(
                 "request_guidance": (workspace_instructions or {}).get("text"), "key_from_dotenv": key_from_dotenv,
                 "response_schema": response_schema, "native_response_repair": native_response_repair,
                 "darwin_swarm_scope": swarm_scope, "swarm_retry": swarm_recovery,
+                "council_preset": council_preset, "council_budget": council_budget,
+                "council_settings": wairu_config.get("council", {}),
+                "coordination_settings": wairu_config.get("coordination", {}),
             },
             worker_trace=(trace_context, trace_http, trace_worker_http_bodies) if capture_workers else None,
+            council_trace=(trace_context, trace_http or trace_http_bodies is not None) if trace_council else None,
         )
     direct_route |= response_schema is not None and effective_engine == "darwin"
     recorder = None
@@ -1108,16 +1116,8 @@ def print_command(
                         asyncio.run(_open_headless_turn(receipts, opening))
             worker_capture = (headless_worker_capture(trace_file, trace_context, trace_http, trace_worker_http_bodies)
                               if capture_workers else None)
-            council_capture = None
-            if trace_council:
-                from wairu.sessions.tool_artifacts import _private_directory
-                from wairu.sessions.trace_capture import CouncilCapture
-
-                directory = trace_file.absolute().with_name(trace_file.name + ".councils")
-                _private_directory(directory, create=True)
-                council_capture = CouncilCapture(
-                    directory, context=trace_context, http=trace_http or trace_http_bodies is not None,
-                )
+            council_capture = (headless_council_capture(trace_file, trace_context, trace_http or trace_http_bodies is not None)
+                               if trace_council else None)
             # Keep plugin_config for binding; default only applies to the lite run.
             headless_plugin_config = plugin_config
             if batch_reads_default and run_engine == "lite":
@@ -1253,6 +1253,15 @@ def headless_worker_capture(trace_file, context, http, http_bodies):
     directory = trace_file.with_name(trace_file.name + ".workers")
     _private_directory(directory, create=True)
     return WorkerCapture(directory, context=context, http=http, http_bodies=http_bodies)
+
+
+def headless_council_capture(trace_file, context, http):
+    from wairu.sessions.tool_artifacts import _private_directory
+    from wairu.sessions.trace_capture import CouncilCapture
+
+    directory = trace_file.absolute().with_name(trace_file.name + ".councils")
+    _private_directory(directory, create=True)
+    return CouncilCapture(directory, context=context, http=http)
 
 
 async def _bind_headless_swarm(registry, dispatcher, provider, model, scope, journal, runtime, worker_capture, stream):
@@ -1576,6 +1585,7 @@ async def _run_headless(
                 llmcore, runtime, receipts, session_id, config, council_preset, council_budget,
                 council_settings or {}, coordination_settings or {},
                 capture=council_capture,
+                darwin=darwin_recording,
             )
             if opening_to_record is not None:
                 opening_to_record["private_council_scope"] = council_source.recorded_scope()
@@ -1614,7 +1624,7 @@ async def _run_headless(
                 from wairu.sessions.darwin_approval import edit_preview_bytes
                 from wairu.sessions.darwin_read_observation import read_observation_limit
                 from wairu.sessions.darwin_recording import (
-                    DARWIN_HEADLESS_STREAM_RESEND_VERSION, DARWIN_HEADLESS_SWARM_STREAM_VERSION,
+                    DARWIN_HEADLESS_COUNCIL_VERSION, DARWIN_HEADLESS_STREAM_RESEND_VERSION, DARWIN_HEADLESS_SWARM_STREAM_VERSION,
                     DARWIN_HEADLESS_SWARM_VERSION, headless_stream_decision_limit,
                 )
                 from wairu.sessions.darwin_retry import headless_stream_retry_limit
@@ -1642,10 +1652,10 @@ async def _run_headless(
                 if read_bytes and getattr(CognitiveCycle, "supports_observe_resume", False) is not True:
                     raise ValueError("headless_read_observation_bytes requires Darwin observation recovery support.")
                 recorded_config["headless_read_observation_bytes"] = read_bytes
-                if darwin_swarm_scope is not None and (
+                if (darwin_swarm_scope is not None or council_source is not None) and (
                     not effect_recovery or getattr(CognitiveCycle, "supports_unregistered_observe_resume", False) is not True
                 ):
-                    raise ValueError("Headless Darwin Swarm requires native proposal and observation recovery.")
+                    raise ValueError("Headless Darwin coordination requires native proposal and observation recovery.")
                 version = DARWIN_RESPONSE_VERSION if answer_contract else 1
                 if darwin_swarm_scope is not None:
                     version = DARWIN_HEADLESS_SWARM_VERSION
@@ -1655,8 +1665,15 @@ async def _run_headless(
                     recorded_config["headless_stream_retry_bytes"] = headless_stream_retry_limit(recorded_config)
                     version = (DARWIN_HEADLESS_SWARM_STREAM_VERSION if darwin_swarm_scope is not None
                                else DARWIN_HEADLESS_STREAM_RESEND_VERSION)
+                council_scope = None
+                if council_source is not None:
+                    council_scope = council_source.recorded_scope()
+                    if not council_scope:
+                        raise ValueError("The private Council grant expired before the Darwin turn opened.")
+                    council_expires = time.time() + (council_source.admission.expires_at - time.monotonic())
+                    version = DARWIN_HEADLESS_COUNCIL_VERSION
                 recover_hooks = (
-                    (darwin_swarm_scope is not None or any(
+                    (darwin_swarm_scope is not None or council_scope is not None or any(
                         recorded_config[name] for name in ("headless_observe_shell_results", "headless_observe_file_edits")
                     ))
                     and (getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False))
@@ -1671,6 +1688,8 @@ async def _run_headless(
                     **({"response_contract": answer_contract.record} if answer_contract else {}),
                     **({"swarm_scope": darwin_swarm_scope, "swarm_session_id": session_id}
                        if darwin_swarm_scope is not None else {}),
+                    **({"private_council_scope": council_scope, "private_council_deadline": council_expires}
+                       if council_scope is not None else {}),
                 }, route, darwin_limits.timeout_seconds if darwin_limits is not None else None,
                     version=version)
                 print(f"Recorded Darwin turn {darwin_recording.writer.id}", file=sys.stderr, flush=True)
@@ -1700,6 +1719,18 @@ async def _run_headless(
                 tools = [*tools, patch_tool]
         if darwin_recording is not None and darwin_session_start:
             await darwin_recording.checkpoint(session_id=session_id, extra={"session_start": "settled"})
+
+        if darwin_recording is not None and (scope := darwin_recording.opening.get("private_council_scope")):
+            if council_source is None:
+                from wairu.cli.commands.print_council import restore_print_darwin_council
+
+                council_source = await asyncio.to_thread(
+                    restore_print_darwin_council, llmcore, runtime, darwin_recording, council_settings or {},
+                    capture=council_capture,
+                )
+            from wairu.plugins.council_consult import LocalCouncilConsult
+
+            tools = [*tools, *LocalCouncilConsult.recovery_catalog(scope).get_tool_definitions()]
 
         darwin_swarm = None
         if darwin_recording is not None and (scope := darwin_recording.opening.get("swarm_scope")) is not None:
@@ -1752,6 +1783,7 @@ async def _run_headless(
                 **({"recording": darwin_recording} if darwin_recording is not None else {}),
                 **({"response_contract": answer_contract} if answer_contract is not None else {}),
                 **({"swarm": darwin_swarm, "swarm_retry": swarm_retry} if darwin_swarm is not None else {}),
+                **({"private_council": council_source} if council_source is not None and darwin_recording is not None else {}),
             )
             if handled:
                 return exit_code
@@ -2342,6 +2374,7 @@ async def _run_headless_darwin(
     response_contract: Any = None,
     swarm=None,
     swarm_retry=None,
+    private_council=None,
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
 
@@ -2431,6 +2464,7 @@ async def _run_headless_darwin(
                 **({"trace": recorder} if recorder is not None else {}),
                 **({"recording": recording} if recording is not None else {}),
                 **({"swarm": swarm, "swarm_retry": swarm_retry} if swarm is not None else {}),
+                **({"private_council": private_council} if private_council is not None else {}),
                 **({"response_contract": response_contract, "response_snapshot_limits": snapshot_limits(darwin_config),
                     "on_response_repair": partial(stream.emit, "response.repair_requested", engine="darwin") if stream else None}
                    if response_contract is not None else {}),

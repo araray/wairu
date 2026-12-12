@@ -304,6 +304,24 @@ wairu-next council usage COUNCIL_ID
 wairu-next council resume COUNCIL_ID          # finish an interrupted owner-reviewed round
 ```
 
+### Let the assistant call Swarm and Council
+
+A recorded Darwin turn can use both tools under the approval policy.
+Supply a configured Council preset and a workspace budget ID for its
+seats. The assistant passes a focused question with the relevant Swarm
+findings. Each seat receives its own brief and uses its own route.
+
+```sh
+wairu --engine darwin --swarm --council-preset release --council-budget "$budget" \
+  --allowed-tools agent_swarm,agent_council \
+  --print 'Have reviewers inspect the release checks. Consult the Council on whether their findings block release.'
+```
+
+If the turn stops, use `wairu turn recovery TURN_ID` to find the next
+command. A pending Council keeps its original brief and seat receipts.
+Once its memo is sealed, `wairu --resume-turn TURN_ID` returns it to the
+waiting assistant.
+
 ## 3. Hand swarm evidence to the council
 
 Preview first. Nothing is sent to a model:

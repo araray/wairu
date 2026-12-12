@@ -6654,6 +6654,16 @@ opening context preview shows the eligible tool without sending a model request.
 If the child has sealed its memo, `--resume-turn TURN_ID` with the original
 approval settings feeds that memo into the waiting headless turn.
 
+Use `--engine darwin` with the same preset and a dedicated
+`--council-budget` to consult from a recorded Darwin turn. Add `--swarm`
+and allow both tools with `--allowed-tools agent_swarm,agent_council`
+when the assistant needs independent review before consulting.
+After an interruption, run `wairu turn recovery TURN_ID` from the
+original workspace. Its command resumes an unfinished Council under
+its original budget and brief. When the Council is sealed, run
+`wairu --resume-turn TURN_ID` to deliver its memo to the original call.
+Use the recorded journal cursor to review any unconfirmed seat request.
+
 Add `--trace-file review.jsonl --trace-council` to capture each private
 Council started by the turn. Wairu writes one private file per child in
 `review.jsonl.councils/`. The child capture follows the parent flags for
@@ -6661,7 +6671,8 @@ context comparison and HTTP metadata. HTTP body retention applies only to
 the parent when set on this launch. Inspect the indexed child capture with
 `wairu council timeline COUNCIL_ID --recorded-captures`. Use
 `--swarm --trace-workers` on the same launch to capture any Swarm work
-separately.
+separately. Set the parent Council trace flags on a Darwin resume to
+capture a Council subsequently launched by that resumed turn.
 
 For consultations with committed source passages, use the following profile
 options on a route that supports native JSON Schema:

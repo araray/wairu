@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from time import monotonic
@@ -306,10 +307,14 @@ def council_effect(turn, step, call):
 
 
 def darwin_council_effect(recording, invocation: str, arguments: dict) -> dict:
+    from wairu.sessions.darwin_recording import DARWIN_RECORDING
+
     scope = recording.opening["private_council_scope"]
+    headless = recording.writer.category == DARWIN_RECORDING
     identity = {
         "schema": DARWIN_COUNCIL_EFFECT,
-        "parent": recording.writer.parent,
+        "parent": recording.session_id if headless else recording.writer.parent,
+        **({"headless": True} if headless else {}),
         "turn": recording.writer.id,
         "invocation": invocation,
         "arguments": contract_digest(arguments),
@@ -329,7 +334,7 @@ def _parent_council_scope(db, effect):
 
 def require_parent_effect(db, workspace, effect):
     if effect["schema"] == DARWIN_COUNCIL_EFFECT:
-        from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
+        category, owner = _darwin_parent_identity(effect)
 
         original = db.execute(
             """SELECT json_extract(e.body, '$.darwin_effect.private_council') AS proof
@@ -338,7 +343,7 @@ def require_parent_effect(db, workspace, effect):
                  AND e.kind='darwin.checkpoint' AND json_extract(e.body, '$.darwin_effect.id')=?
                  AND json_extract(e.body, '$.darwin_effect.state')='started'
                ORDER BY e.seq LIMIT 1""",
-            (effect["turn"], workspace, INTERACTIVE_DARWIN_RECORDING, effect["parent"], effect["invocation"]),
+            (effect["turn"], workspace, category, owner, effect["invocation"]),
         ).fetchone()
         if original is None or original["proof"] is None or json.loads(original["proof"]) != effect:
             raise ValueError("The private Council child has no matching parent effect")
@@ -356,6 +361,14 @@ def require_parent_effect(db, workspace, effect):
 
 def parent_accepts_delivery(db, workspace, effect):
     if effect["schema"] == DARWIN_COUNCIL_EFFECT:
+        if effect.get("headless"):
+            row = db.execute("SELECT body FROM events WHERE stream=? AND seq=1 AND kind='darwin.opened'",
+                             (effect["turn"],)).fetchone()
+            if row is None:
+                return False
+            deadline = json.loads(row["body"]).get("deadline")
+            if deadline is not None and time.time() >= deadline:
+                return False
         latest = db.execute(
             """SELECT kind, body FROM events WHERE stream=? AND (
                  kind IN ('darwin.completed', 'darwin.abandoned')
@@ -393,11 +406,22 @@ def _check_opening(scope, arguments, effect, opened):
     return admission, options
 
 
+def _darwin_parent_identity(effect):
+    from wairu.sessions.darwin_recording import DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING
+
+    if effect.get("headless") is True:
+        if effect["parent"] != f"headless-{effect['turn']}":
+            raise ValueError("The private Council has a different headless owner")
+        return DARWIN_RECORDING, ""
+    return INTERACTIVE_DARWIN_RECORDING, effect["parent"]
+
+
 def _darwin_parent_call(db, journal, workspace, effect):
-    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.darwin_recording import DarwinRecording
     from wairu.sessions.journal import JournalWriter
 
-    turn = DarwinRecording(JournalWriter(journal, workspace, effect["parent"], INTERACTIVE_DARWIN_RECORDING, effect["turn"]))
+    category, owner = _darwin_parent_identity(effect)
+    turn = DarwinRecording(JournalWriter(journal, workspace, owner, category, effect["turn"]))
     turn.load_in(db)
     receipt = turn.extra.get("darwin_effect") or {}
     arguments = receipt.get("council_arguments")
@@ -444,16 +468,18 @@ class UnopenedPrivateCouncil:
     launch: dict | None
 
 
-def _unopened_darwin_council(db, journal, workspace, owner, child):
-    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
+def _unopened_darwin_council(db, journal, workspace, owner, child, parent_turn):
+    from wairu.sessions.darwin_recording import DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING
 
+    category = DARWIN_RECORDING if parent_turn is not None else INTERACTIVE_DARWIN_RECORDING
     row = db.execute(
         """SELECT e.seq, json_extract(e.body, '$.darwin_effect.private_council') AS proof
            FROM streams AS s JOIN events AS e ON e.stream=s.id
            WHERE s.workspace=? AND s.category=? AND s.parent=? AND e.kind='darwin.checkpoint'
+             AND (? IS NULL OR s.id=?)
              AND json_extract(e.body, '$.darwin_effect.state')='started'
              AND json_extract(e.body, '$.darwin_effect.private_council.child')=?
-           ORDER BY e.seq LIMIT 1""", (workspace, INTERACTIVE_DARWIN_RECORDING, owner, child),
+           ORDER BY e.seq LIMIT 1""", (workspace, category, owner, parent_turn, parent_turn, child),
     ).fetchone()
     if row is None:
         return None
@@ -476,7 +502,7 @@ def unopened_private_council(journal, workspace, owner, child, *, parent_turn=No
             db.execute("BEGIN")
             if db.execute("SELECT 1 FROM streams WHERE id=?", (child,)).fetchone() is not None:
                 return None
-            if parent_turn is None and (pending := _unopened_darwin_council(db, journal, workspace, owner, child)):
+            if pending := _unopened_darwin_council(db, journal, workspace, owner, child, parent_turn):
                 return pending
             parent = parent_turn if parent_turn is not None else pending_interactive_in(db, workspace, owner)
             if parent is None:
@@ -509,14 +535,13 @@ def unopened_private_council(journal, workspace, owner, child, *, parent_turn=No
     return None
 
 
-def restore_private_launch(pending: UnopenedPrivateCouncil):
+def restore_private_launch(launch):
     """Reopen the frozen preset and generation options shared by both clients."""
     from wairu.sessions.council import council_generation_policy
     from wairu.sessions.council_presets import restore_preset
 
-    if pending.launch is None:
+    if launch is None:
         raise ValueError("This recorded Council call predates recovery before opening")
-    launch = pending.launch
     generation = {"structured_ballots": False, "line_citations": False, **launch["generation_policy"]}
     try:
         valid_generation = (generation["structured_ballots"] != "auto"

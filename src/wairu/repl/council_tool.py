@@ -21,7 +21,7 @@ async def resume_unopened_council(session, pending, **trace_options):
     engine = "darwin" if pending.call.effect["schema"] == DARWIN_COUNCIL_EFFECT else "lite"
     if session.active_engine != engine:
         raise ValueError(f"Switch to {engine} to resume this private Council in its original conversation")
-    preset, seat_seconds, generation = restore_private_launch(pending)
+    preset, seat_seconds, generation = restore_private_launch(pending.launch)
     members = (*preset.seats, *([preset.facilitator] if preset.facilitator else []))
     return await consult_options(
         **_consultation_options(session, pending.question, pending.options, pending.admission.budget_id,

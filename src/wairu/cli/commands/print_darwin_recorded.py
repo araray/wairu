@@ -12,9 +12,9 @@ from wairu.sessions.trace import TraceRecorder
 
 def run_recorded_darwin(
     recording, *, output_format, stream, trace_file, trace_context, trace_http, trace_http_bodies,
-    policy, authority, route_hint, retry_provider_at, options, worker_trace=None,
+    policy, authority, route_hint, retry_provider_at, options, worker_trace=None, council_trace=None,
 ):
-    from wairu.cli.commands.print_cmd import _emit_headless, _run_headless, headless_worker_capture
+    from wairu.cli.commands.print_cmd import _emit_headless, _run_headless, headless_council_capture, headless_worker_capture
     from wairu.repl.route_picker import RouteChoice
     from wairu.repl.startup_route import StartupRoute
     from wairu.sessions.approval_policy import build_approval_callback
@@ -87,6 +87,10 @@ def run_recorded_darwin(
                 if grant is None:
                     raise ValueError("Worker tracing requires a recorded headless Darwin Swarm grant.")
                 options["worker_capture"] = headless_worker_capture(trace_file, *worker_trace)
+            if council_trace is not None:
+                if resume and not recording.opening.get("private_council_scope"):
+                    raise ValueError("Council tracing requires a recorded headless Darwin Council grant.")
+                options["council_capture"] = headless_council_capture(trace_file, *council_trace)
             exit_code = asyncio.run(_run_headless(
                 **options, output_format=output_format, stream=stream, engine="darwin", recorder=recorder,
                 darwin_recording=recording, darwin_opening={"policy": list(policy), "authority": authority},

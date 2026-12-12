@@ -1105,6 +1105,7 @@ def _emit_outcome(
     *,
     denied: bool = False,
     unconfirmed: bool = False,
+    effect: str | None = None,
     hook=None,
     argument_issue: dict | None = None,
 ) -> None:
@@ -1135,6 +1136,8 @@ def _emit_outcome(
 
     try:
         outcome = {"name": name, "approved": approved, "ok": ok}
+        if effect is not None:
+            outcome["effect"] = effect
         if execution is not None:
             outcome.update(tool_error_summary({**execution, "tool_name": name}))
             outcome.update(shell_result_summary(name, execution))
@@ -1348,7 +1351,8 @@ def build_darwin_tool_handler(
     records_headless_edit = (policy_file_review and metadata["requires_approval"] and not idempotent
                              and (native_edit or (batch is not None and batch.workspace_only)))
     source_read = is_observation_reader(tool_def)
-    records_headless_hooks = (records_headless_edit or swarm is not None or (policy_shell_review and recorded_local_shell(tool_def))
+    records_headless_hooks = (records_headless_edit or swarm is not None or private_council is not None
+                              or (policy_shell_review and recorded_local_shell(tool_def))
                               or (policy_read_observation and source_read))
     resolve_edit_path = None
     if native_edit and name in ("patch_file", "edit_file"):
@@ -1459,7 +1463,11 @@ def build_darwin_tool_handler(
                 raise PermissionError("Coordination requires a recorded Darwin turn.")
             coordination_scope = source.recorded_scope()
         if private_council is not None:
-            coordination_review = private_council.review_arguments(arguments)
+            try:
+                coordination_review = private_council.review_arguments(arguments)
+            except ValueError:
+                _emit_outcome(on_outcome, name, False, False)
+                raise
         if swarm is not None:
             if any(key.startswith("_") for key in arguments):
                 raise PermissionError("Internal Swarm arguments are unavailable to the model.")
@@ -1619,8 +1627,8 @@ def build_darwin_tool_handler(
                         coordination_post_hook = risk
             if shell_cwd is not None and effects.observe_shell_results:
                 shell_approval = approvals.saved_action()
-            if swarm is not None and effects.bind_coordination_at_dispatch and coordination_action is None:
-                raise PermissionError("A recorded Darwin Swarm requires its own approved native proposal.")
+            if source is not None and effects.bind_coordination_at_dispatch and coordination_action is None:
+                raise PermissionError(f"Recorded Darwin tool '{name}' requires its own approved native proposal.")
             closes_approval = approvals is not None and approvals.pending is not None
             link = current_darwin_tool_link(effects.turn_id) if closes_approval and effects.turn_id else None
             file_post_hook = local_post_hook if file_approval is not None and (records_headless_edit or grouped_patch) else None
@@ -1728,7 +1736,8 @@ def build_darwin_tool_handler(
                        if file_approval is not None and local_post_hook is not None else {}),
                 )
         except asyncio.CancelledError:
-            _emit_outcome(on_outcome, name, True, False, unconfirmed=True)
+            _emit_outcome(on_outcome, name, True, False, unconfirmed=True,
+                          effect=receipt["id"] if source is not None and receipt is not None else None)
             raise
         returned = bool(result.get("success"))
         ok = tool_outcome_ok(name, result)
@@ -1785,6 +1794,7 @@ def build_darwin_tool_handler(
                 post_tool = await observe_post_tool_hook(runner, name, risk, payload)
         finally:
             _emit_outcome(on_outcome, name, True, ok, result,
+                          effect=receipt["id"] if source is not None and receipt is not None else None,
                           hook=post_tool.trace_fields("post_tool") if post_tool is not None else None)
         if active is not None and ok and source_read:
             active.source_read = True
