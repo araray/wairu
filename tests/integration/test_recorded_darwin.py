@@ -828,7 +828,7 @@ def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp
         f"with Path({str(ledger)!r}).open('a') as log: print('ran', file=log)\n"
         + hold + f"print({private!r})\nprint({marker!r}, file=sys.stderr)\nraise SystemExit({exit_code})\n"
     )
-    command = f"{sys.executable} -B script.py"
+    command = f"{Path(sys.executable).name} -B script.py"
     provider = Script()
 
     def propose(body):
@@ -839,6 +839,7 @@ def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp
     provider.answer = propose
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         try:
@@ -990,7 +991,7 @@ def test_headless_darwin_recovers_the_original_shell_with_hooks(tmp_path, bounda
         + f"print({marker!r}, file=sys.stderr)\nraise SystemExit(7)\n"
     )
     provider = Script()
-    command = f"{sys.executable} -B script.py"
+    command = f"{Path(sys.executable).name} -B script.py"
 
     def propose(body):
         if "strategic planning agent" in json.dumps(body):
@@ -1000,6 +1001,7 @@ def test_headless_darwin_recovers_the_original_shell_with_hooks(tmp_path, bounda
     provider.answer = propose
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         original_profile = profile.read_text() + "\n[wairu.hooks]\n" + "".join(
