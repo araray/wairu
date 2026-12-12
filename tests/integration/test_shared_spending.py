@@ -61,6 +61,9 @@ def routes(tmp_path, monkeypatch, request):
     budgeted = mode == "budgeted"
 
     async def transport(_transport, request):
+        if request.method == "GET" and request.url.path == "/v1/models":
+            # Generation and ledger assertions below count chat dispatches only.
+            return response_types[type(request)](200, json={"object": "list", "data": []})
         data = await request.aread() if request.method == "POST" else b""
         if calls.record_raw_requests and request.method == "POST":
             calls.raw_requests.append(data)
