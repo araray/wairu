@@ -921,7 +921,8 @@ class SwarmLaunchView(Stack):
             if self.patch_preview is not None:
                 action = self._close_patch
             elif self.model_picker is not None:
-                action = partial(self.model_picker.close, None)
+                self.model_picker.cancel()
+                action = None
             elif self.task is not None:
                 action = None
             elif self.creating_worktree:

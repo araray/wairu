@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import sqlite3
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -439,11 +440,11 @@ async def provider_default_command(session, tokens) -> str:
     return f"Preferred provider model · {route.choice}"
 
 
-async def apply_named_route(session, route: StartupRoute) -> RouteChoice:
+async def apply_named_route(session, route: StartupRoute, *, before_save: Callable[[], None] | None = None) -> RouteChoice:
     choice = route.choice
     return await apply_route(session, provider=choice.provider, model=choice.model, effort=choice.effort or "default",
                              saved_scope=route.scope, saved_listed_effort=route.listed_effort,
-                             selection_source="saved route selected in chat")
+                             selection_source="saved route selected in chat", before_save=before_save)
 
 
 async def prepare_saved_worker_route(session, route: StartupRoute, *, detached=False, allow_listed_effort=False):

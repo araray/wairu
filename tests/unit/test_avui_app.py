@@ -1324,11 +1324,17 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
     if worker_choices:
         from wairu.tui import route_picker
 
+        provider_opening, provider_ready = asyncio.Event(), asyncio.Event()
+        prepared_providers = []
+
         async def providers(_session):
             return [ProviderChoice("review", "environment")]
 
         async def prepare(_session, provider, *, detached):
             assert provider == "review" and detached
+            provider_opening.set()
+            await provider_ready.wait()
+            prepared_providers.append(provider)
 
         monkeypatch.setattr(route_picker, "provider_choices", providers)
         monkeypatch.setattr(route_picker, "prepare_provider_selection", prepare)
@@ -1388,6 +1394,17 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
                 assert "Keep {{item}} literal." in backend.plain_text()
                 key("Esc")
                 await wait_for(lambda: host.surface.tree.focused_widget is view.roster)
+            key("Enter")
+            await wait_for(lambda: "Choose a worker provider" in backend.plain_text())
+            key("Enter")
+            await asyncio.wait_for(provider_opening.wait(), 4)
+            provider_ready.set()
+            key("Esc")
+            await wait_for(lambda: view.model_picker is None and host.surface.tree.focused_widget is view.roster)
+            assert prepared_providers == []
+            assert view.editor.value == draft and not view.model_overrides
+            await view._picker_cleanup
+
             key("Enter")
             await wait_for(lambda: "Choose a worker provider" in backend.plain_text())
             key("Enter")

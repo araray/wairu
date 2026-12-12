@@ -126,7 +126,9 @@ class RoutePicker:
                  assignment=False, route_group=None, effort_model=None, model_query=None, pools=(), preview_pool=None,
                  vision_required=False, draft=None, key_menu=False):
         self.session = session
-        self.close = close
+        self._on_close = close
+        self._closed = False
+        self._saving = False
         self.provider_only = provider_only
         self.key_menu = key_menu
         self.key_return = None
@@ -174,7 +176,7 @@ class RoutePicker:
             widget.tree.focus_manager.request_focus(widget, "route-picker")
 
     def _activate(self, callback):
-        if self.pending is not None:
+        if self._closed or self.pending is not None:
             return
         try:
             callback()
@@ -185,7 +187,7 @@ class RoutePicker:
         entries = [*choices]
         if back:
             entries.append(("Back", back))
-        entries.append(("Return to assignments" if self.assignment else "Return to chat", partial(self.close, None)))
+        entries.append(("Return to assignments" if self.assignment else "Return to chat", self.cancel))
         self.list.clear_filter()
         self.list.actions = [partial(self._activate, callback) for _, callback in entries]
         self.list.model.replace_all([
@@ -215,9 +217,39 @@ class RoutePicker:
             Length.fill(), Length.cells(1), Length.cells(search_rows), Length.cells(filter_rows),
         ])
 
+    def _start(self, action):
+        if self._closed:
+            action.close()
+            return
+        task = self.pending = asyncio.create_task(action)
+        task.add_done_callback(self._action_done)
+
+    def _action_done(self, task):
+        if self.pending is task:
+            self.pending = None
+            self._saving = False
+
+    def _saving_selection(self):
+        self._saving = True
+        self.hint.set_text("Saving the selected route…")
+
+    def cancel(self):
+        """Cancel the pending action before scheduling the widget unmount."""
+        if self._closed or self._saving:
+            return
+        self._closed = True
+        if self.pending is not None:
+            self.pending.cancel()
+        asyncio.get_running_loop().call_soon(self._on_close, None)
+
+    def _finish(self, route):
+        if not self._closed:
+            self._closed = True
+            self._on_close(route)
+
     def providers(self):
         self._menu("Loading configured providers…", [])
-        self.pending = asyncio.create_task(self._show_providers())
+        self._start(self._show_providers())
 
     async def _show_providers(self):
         current = worker_route_text(self.session) if self.worker else current_route(self.session)
@@ -230,8 +262,6 @@ class RoutePicker:
             self._render_provider_matches("")
         except ValueError as exc:
             self.hint.set_text(str(exc))
-        finally:
-            self.pending = None
 
     def _render_provider_matches(self, query):
         title, rows = self.provider_page
@@ -287,15 +317,13 @@ class RoutePicker:
     def show_keys(self, provider, *, back=None):
         self.key_return = back or self.key_providers
         self._menu("Reading provider key status…", [], back=self.key_return)
-        self.pending = asyncio.create_task(self._read_keys(provider))
+        self._start(self._read_keys(provider))
 
     async def _read_keys(self, provider):
         try:
             self._key_actions(await asyncio.to_thread(provider_key_menu, self.session, provider))
         except (CredentialError, ValueError) as exc:
             self.hint.set_text(plain_output(str(exc)))
-        finally:
-            self.pending = None
 
     def _key_actions(self, menu):
         choices = [
@@ -313,7 +341,7 @@ class RoutePicker:
                    back=partial(self._key_actions, menu), details=menu.details())
 
     def _start_key_action(self, menu, action):
-        self.pending = asyncio.create_task(self._key_action(menu, action))
+        self._start(self._key_action(menu, action))
 
     async def _key_action(self, menu, action):
         try:
@@ -325,12 +353,10 @@ class RoutePicker:
         else:
             self._key_actions(updated)
             self.hint.set_text(plain_output(message))
-        finally:
-            self.pending = None
 
     def _select_pool(self, name):
         self.hint.set_text("Reading local pool and budget…")
-        self.pending = asyncio.create_task(self._show_pool(name))
+        self._start(self._show_pool(name))
 
     async def _show_pool(self, name):
         try:
@@ -344,14 +370,12 @@ class RoutePicker:
             if count > 2:
                 details[-1] += f" · +{count - 2} more"
             self._menu(f"pool:{name} · Guarded provider pool",
-                       [(f"Use pool:{name}", partial(self.close, f"pool:{name}"))], back=self.providers, details=details)
-        finally:
-            self.pending = None
+                       [(f"Use pool:{name}", partial(self._finish, f"pool:{name}"))], back=self.providers, details=details)
 
     def saved_routes(self, *, recent=False):
         title = "Recent routes" if recent else "Saved routes"
         self._menu(f"Loading {title.lower()}…", [], back=self.providers)
-        self.pending = asyncio.create_task(self._show_saved_routes(title, recent=recent))
+        self._start(self._show_saved_routes(title, recent=recent))
 
     async def _show_saved_routes(self, title, *, recent):
         from wairu.repl.startup_route import read_named_routes, recent_route_choices
@@ -368,12 +392,10 @@ class RoutePicker:
             self._menu(title if choices else empty, choices, back=self.providers)
         except ValueError as exc:
             self.hint.set_text(str(exc))
-        finally:
-            self.pending = None
 
     def select_saved_route(self, saved):
         self.hint.set_text("Selecting saved route…")
-        self.pending = asyncio.create_task(self._apply_saved_route(saved))
+        self._start(self._apply_saved_route(saved))
 
     async def _apply_saved_route(self, saved):
         from wairu.repl.startup_route import apply_named_route, prepare_saved_worker_route
@@ -386,13 +408,11 @@ class RoutePicker:
                 )
                 route = saved
             else:
-                route = await apply_named_route(self.session, saved)
+                route = await apply_named_route(self.session, saved, before_save=self._saving_selection)
         except ValueError as exc:
             self.hint.set_text(str(exc))
         else:
-            self.close(route)
-        finally:
-            self.pending = None
+            self._finish(route)
 
     def add_endpoint(self, values=()):
         from wairu.config.provider_setup import GUIDED_FIELDS, describe_provider_setup, guided_setup
@@ -425,7 +445,7 @@ class RoutePicker:
 
     def save_endpoint(self, setup):
         self.hint.set_text("Saving endpoint…")
-        self.pending = asyncio.create_task(self._save_endpoint(setup))
+        self._start(self._save_endpoint(setup))
 
     async def _save_endpoint(self, setup):
         from wairu.config.provider_setup import add_provider
@@ -442,15 +462,13 @@ class RoutePicker:
                 await self._apply(setup.name, None, "default")
             else:
                 await self._prepare_provider(setup.name)
-        finally:
-            self.pending = None
 
     def select_provider(self, provider, *, query="", model=None, back=None):
         if self.provider_only:
             self.apply(provider, None, None)
             return
         self.hint.set_text("Preparing provider…")
-        self.pending = asyncio.create_task(self._prepare_provider(provider, model, query=query, back=back))
+        self._start(self._prepare_provider(provider, model, query=query, back=back))
 
     async def _prepare_provider(self, provider, model=None, *, query="", back=None):
         try:
@@ -462,8 +480,6 @@ class RoutePicker:
                 self.select_model(provider, model, back=back or partial(self.find_models, self.route_search.value))
         except ValueError as exc:
             self.hint.set_text(str(exc))
-        finally:
-            self.pending = None
 
     def models(self, provider, query=""):
         self._show_models(provider, query)
@@ -472,7 +488,7 @@ class RoutePicker:
         if self.vision_required and not query:
             query = "has:vision"
         self._menu("Reading local models…", [], back=self.providers)
-        self.pending = asyncio.create_task(self._show_local_models(query))
+        self._start(self._show_local_models(query))
 
     async def _show_local_models(self, query):
         try:
@@ -483,8 +499,6 @@ class RoutePicker:
             self._render_local_matches(query)
         except ValueError as exc:
             self.hint.set_text(str(exc))
-        finally:
-            self.pending = None
 
     def _render_local_matches(self, query):
         rows = self.local_models_page
@@ -505,7 +519,7 @@ class RoutePicker:
 
     def _open_local_model(self, provider, model):
         self.hint.set_text("Preparing provider…")
-        self.pending = asyncio.create_task(self._prepare_provider(provider, model))
+        self._start(self._prepare_provider(provider, model))
 
     def _show_models(self, provider, query, notice=""):
         models, labels = model_picker_options(
@@ -526,7 +540,7 @@ class RoutePicker:
         self._focus(self.route_search)
 
     def _search_changed(self, _old, query):
-        if self.pending is not None:
+        if self._closed or self.pending is not None:
             return
         if self.provider_page is not None:
             self._render_provider_matches(query)
@@ -561,7 +575,7 @@ class RoutePicker:
         self.hint.set_text(notice or "Filter by name or has:vision · ↑↓ Choose · :refresh lists · =MODEL enters an ID")
 
     def _submit_search(self, query):
-        if self.pending is not None:
+        if self._closed or self.pending is not None:
             return False
         if self.provider_page is not None:
             if self.matches or not query.strip():
@@ -595,7 +609,7 @@ class RoutePicker:
 
     def refresh(self, provider, query):
         self.hint.set_text(f"Fetching models from {provider}…")
-        self.pending = asyncio.create_task(self._refresh_models(provider, query))
+        self._start(self._refresh_models(provider, query))
 
     async def _refresh_models(self, provider, query):
         try:
@@ -603,8 +617,6 @@ class RoutePicker:
             self._show_models(provider, query, str(result))
         except ValueError as exc:
             self.hint.set_text(str(exc))
-        finally:
-            self.pending = None
 
     def select_model(self, provider, model, *, back=None, notice=""):
         from wairu.repl.provider_check import allows_metered_probe
@@ -651,7 +663,7 @@ class RoutePicker:
 
     def pick_openrouter_endpoint(self, model, key_env, back):
         self._menu(f"Loading OpenRouter endpoints for {model}…", [], back=back)
-        self.pending = asyncio.create_task(self._show_openrouter_endpoints(model, key_env, back))
+        self._start(self._show_openrouter_endpoints(model, key_env, back))
 
     async def _show_openrouter_endpoints(self, model, key_env, back):
         from decimal import Decimal
@@ -669,8 +681,6 @@ class RoutePicker:
             self._menu(f"OpenRouter endpoints for {model}" if choices else "No endpoints listed", choices, back=back)
         except ValueError as exc:
             self.hint.set_text(str(exc))
-        finally:
-            self.pending = None
 
     def _name_openrouter_endpoint(self, model, endpoint, default_env, back):
         def submit(text, done):
@@ -685,7 +695,7 @@ class RoutePicker:
             key_env = fields[1] if len(fields) == 2 else default_env
             done(True, "")
             self.hint.set_text("Saving the provider profile…")
-            self.pending = asyncio.create_task(self._save_openrouter_endpoint(name, model, endpoint, key_env, back))
+            self._start(self._save_openrouter_endpoint(name, model, endpoint, key_env, back))
 
         previous = partial(self.pick_openrouter_endpoint, model, default_env, back)
         self._menu(f"Create provider for {endpoint}", [], search=submit, back=previous)
@@ -702,8 +712,6 @@ class RoutePicker:
             self.hint.set_text(str(exc))
         else:
             await self._prepare_provider(name, model, back=back)
-        finally:
-            self.pending = None
 
     def choose_probe_effort(self, provider, model, back, *, tools):
         choices = effort_choices(self.session, provider, model, draft_client=self.draft_client)
@@ -721,7 +729,7 @@ class RoutePicker:
 
     def probe_model(self, provider, model, back, *, effort, tools):
         self.hint.set_text(f"Testing {'native tool calling' if tools else 'chat'} on {provider}…")
-        self.pending = asyncio.create_task(self._probe_model(provider, model, back, effort=effort, tools=tools))
+        self._start(self._probe_model(provider, model, back, effort=effort, tools=tools))
 
     async def _probe_model(self, provider, model, back, *, effort, tools):
         from llmcore.exceptions import LLMCoreError
@@ -746,12 +754,10 @@ class RoutePicker:
             )
         except (LLMCoreError, OSError, ValueError, sqlite3.Error) as exc:
             self.hint.set_text(plain_output(str(exc)).split("\n", 1)[0])
-        finally:
-            self.pending = None
 
     def fetch_efforts(self, provider, model, back):
         self.hint.set_text(f"Fetching supported efforts from {provider}…")
-        self.pending = asyncio.create_task(self._fetch_efforts(provider, model, back))
+        self._start(self._fetch_efforts(provider, model, back))
 
     async def _fetch_efforts(self, provider, model, back):
         try:
@@ -759,12 +765,10 @@ class RoutePicker:
             self.select_model(provider, model, back=back, notice=notice)
         except ValueError as exc:
             self.hint.set_text(str(exc))
-        finally:
-            self.pending = None
 
     def preview_context(self, provider, model):
         self.hint.set_text("Preparing local context estimate…")
-        self.pending = asyncio.create_task(self._preview_context(provider, model))
+        self._start(self._preview_context(provider, model))
 
     async def _preview_context(self, provider, model):
         from llmcore.exceptions import LLMCoreError
@@ -775,19 +779,17 @@ class RoutePicker:
             self.hint.set_text(plain_output(str(exc)).split("\n", 1)[0])
         else:
             self.hint.set_text(summary)
-        finally:
-            self.pending = None
 
     def apply(self, provider, model, effort):
         self.hint.set_text("Selecting route…")
-        self.pending = asyncio.create_task(self._apply(provider, model, effort))
+        self._start(self._apply(provider, model, effort))
 
     async def _apply(self, provider, model, effort):
         try:
             if self.assignment:
                 route = detached_route_choice(self.session, provider, model, effort=effort, draft_client=self.draft_client)
             elif self.worker:
-                route = await apply_worker_route(self.session, provider, model, effort)
+                route = await apply_worker_route(self.session, provider, model, effort, before_save=self._saving_selection)
             else:
                 if self.vision_required:
                     from wairu.sessions.handoff_images import require_vision_route
@@ -796,21 +798,22 @@ class RoutePicker:
                     require_vision_route(client, provider, model)
                 route = await apply_route(
                     self.session, provider=provider, model=model, effort=effort, default_model=self.provider_only,
-                    draft_client=self.draft_client,
+                    draft_client=self.draft_client, before_save=self._saving_selection,
                 )
         except ValueError as exc:
             self.hint.set_text(str(exc))
         else:
-            self.close(route)
-        finally:
-            self.pending = None
+            self._finish(route)
 
     async def close_draft(self):
         client, self.draft_client = self.draft_client, None
         await close_provider_draft(self.session, client)
 
     async def shutdown(self):
-        if self.pending is not None:
-            self.pending.cancel()
-            await asyncio.gather(self.pending, return_exceptions=True)
+        pending = self.pending
+        if pending is not None and not (self._saving or self._closed):
+            pending.cancel()
+        self._closed = True
+        if pending is not None:
+            await asyncio.gather(pending, return_exceptions=True)
         await self.close_draft()

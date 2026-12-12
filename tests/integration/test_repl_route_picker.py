@@ -2674,6 +2674,93 @@ def _install_capable_model(session, model):
     session._llmcore.get_chat_model_card = lambda provider, name: card if name == model else None
 
 
+async def test_avui_escape_cancels_a_model_switch_ready_to_resume(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from avui.backend import HeadlessBackend, HeadlessConfig
+    from avui.core import Size
+    from avui.runtime import EventEmitter, VirtualClock
+
+    from tests.fixtures.interaction import wait_for
+    from wairu.repl import route_picker
+    from wairu.tui.avui_app import WairuAvui
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    session = picker_session(monkeypatch)
+    previous = current_route(session)
+    entered, release = asyncio.Event(), asyncio.Event()
+    saving, saved, escaped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def persist_selection(*args, **kwargs):
+        saving.set()
+        await saved.wait()
+
+    remember = AsyncMock(side_effect=persist_selection)
+    monkeypatch.setattr(REPLSession, "remember_route", remember)
+
+    async def validate_profile(*args, **kwargs):
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(route_picker, "_check_gateway_profile", validate_profile)
+    backend = HeadlessBackend(HeadlessConfig(Size(100, 24)))
+    host = WairuAvui(session, backend)
+    shortcut = host._question_shortcut
+
+    def release_at_escape(context):
+        is_escape = context.event.payload.get("key") == "Esc"
+        if is_escape:
+            # The validation has completed in the same event-loop turn as Esc.
+            release.set()
+        shortcut(context)
+        if is_escape:
+            escaped.set()
+
+    monkeypatch.setattr(host, "_question_shortcut", release_at_escape)
+    emitter = EventEmitter(lambda: 1, VirtualClock(), "cancel-route-test")
+    run = asyncio.create_task(host.run())
+
+    async def select_model():
+        host._open_model_shortcut()
+        await wait_for(lambda: host.route_picker is not None and host.route_picker.provider_page is not None)
+        picker = host.route_picker
+        picker.select_model("openrouter", "fixture-new")
+        assert picker.list.activate_cursor()
+
+    async def escape():
+        escaped.clear()
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Esc", "repeat": False}))
+        await asyncio.wait_for(escaped.wait(), 4)
+
+    try:
+        await wait_for(lambda: host.composer.mounted)
+        host.composer.set_text("Keep the unsent request.")
+        await select_model()
+        await asyncio.wait_for(entered.wait(), 4)
+        await escape()
+        await wait_for(lambda: host.route_picker is None)
+        assert current_route(session) == previous
+        remember.assert_not_awaited()
+        assert host.composer.value == "Keep the unsent request."
+
+        await select_model()
+        await asyncio.wait_for(saving.wait(), 4)
+        assert current_route(session).model == "fixture-new"
+        await escape()
+        assert host.route_picker is not None
+        assert "Saving the selected route" in host.route_picker.hint.text
+        saved.set()
+        await wait_for(lambda: host.route_picker is None)
+        remember.assert_awaited_once()
+        assert host.composer.value == "Keep the unsent request."
+    finally:
+        release.set()
+        saved.set()
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_avui_opens_vision_picker_without_submitting_a_staged_draft(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     from avui.backend import HeadlessBackend, HeadlessConfig

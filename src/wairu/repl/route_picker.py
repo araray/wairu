@@ -658,7 +658,7 @@ def parse_launch_model(
 async def apply_route(session, *, provider: str | None = None, model: str | None = None,
                       effort: str | None = None, default_model: bool = False, draft_client=None,
                       saved_scope: str | None = None, saved_listed_effort: bool = False,
-                      selection_source: str = "chat selection") -> RouteChoice:
+                      selection_source: str = "chat selection", before_save: Callable[[], None] | None = None) -> RouteChoice:
     """Validate all selection fields before mutating the session."""
     from wairu.credentials import compatible_provider_needs_key
 
@@ -751,6 +751,8 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
     router = getattr(session, "_router", None)
     if router is not None:
         router.enabled = False
+    if before_save is not None:
+        before_save()
     if remember:
         await remember(session, choice, previous=previous_selection)
     return choice
@@ -766,7 +768,8 @@ def worker_route_text(session) -> str:
     return f"Default worker route · {provider}:{model}" + (f" · effort {effort}" if effort else "")
 
 
-async def apply_worker_route(session, provider: str | None, model: str | None, effort="default") -> RouteChoice | None:
+async def apply_worker_route(session, provider: str | None, model: str | None, effort="default", *,
+                             before_save: Callable[[], None] | None = None) -> RouteChoice | None:
     """Choose an independent worker route without switching the parent client."""
     from wairu.sessions.swarm_routes import worker_grant
 
@@ -775,6 +778,8 @@ async def apply_worker_route(session, provider: str | None, model: str | None, e
     if getattr(session, "_record_coding_turns", False) and await session._pending_recorded_turn():
         raise ValueError("Settle the pending recorded turn before changing the worker default.")
     if provider is None and model is None:
+        if before_save is not None:
+            before_save()
         await session.remember_worker_route()
         return None
     if getattr(session, "active_engine", None) != "lite" or swarm is None or llm is None:
@@ -786,6 +791,8 @@ async def apply_worker_route(session, provider: str | None, model: str | None, e
     route = detached_route_choice(session, provider, model, effort=effort)
     grant = worker_grant(route.provider, route.model, route.effort)
     pinned = await asyncio.to_thread(swarm.prepare_worker_default, grant)
+    if before_save is not None:
+        before_save()
     await session.remember_worker_route(route, pinned=pinned)
     return route
 

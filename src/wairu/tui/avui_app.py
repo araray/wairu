@@ -281,7 +281,6 @@ class WairuAvui:
         self.lsp_results = None
         self.skill_picker = None
         self.route_picker = None
-        self.route_picker_cleanup: asyncio.Task | None = None
         self.evidence = None
         self.trace_browser = None
         self.attempt_history = None
@@ -1507,7 +1506,7 @@ class WairuAvui:
         elif self.picker is not None:
             self._close_picker(None)
         elif self.route_picker is not None:
-            asyncio.get_running_loop().call_soon(self._close_route_picker, None)
+            self.route_picker.cancel()
         elif self._start_recorded_cancel(done):
             return
         elif self.followups.entries:
@@ -2337,6 +2336,9 @@ class WairuAvui:
         if not (worker or key_menu) and (pool := getattr(self.session, "recorded_pool_name", None)):
             self.system(f"Guarded model pool · {pool}")
             return
+        if self._inspection_open():
+            self.error("Close the current inspection view first")
+            return
         try:
             picker = RoutePicker(
                 self.session, self._close_route_picker, provider_only=provider_only, worker=worker, start_add=start_add,
@@ -2375,7 +2377,9 @@ class WairuAvui:
         if self.composer.value.strip() and not self.composer.value.lstrip().startswith("/"):
             hint = "Enter opens model picker" if getattr(self.session, "needs_model_selection", False) is True else "Enter sends"
             self.status.set_text(f"Draft kept · {hint}")
-        self.route_picker_cleanup = asyncio.create_task(picker.shutdown())
+        cleanup = asyncio.create_task(picker.shutdown())
+        self.member_actions.add(cleanup)
+        cleanup.add_done_callback(self.member_actions.discard)
 
     async def _open_session_browser(self, query):
         from wairu.host.conversation_history import ConversationHistory
@@ -3225,7 +3229,7 @@ class WairuAvui:
             context.mark_handled()
             context.prevent_default()
             context.stop_propagation()
-            asyncio.get_running_loop().call_soon(self._close_route_picker, None)
+            self.route_picker.cancel()
             return
         if context.event.payload.get("key") != "F8" or not self._background_enabled():
             return
@@ -5586,8 +5590,6 @@ class WairuAvui:
                 await self.picker.shutdown()
             if self.route_picker is not None:
                 await self.route_picker.shutdown()
-            if self.route_picker_cleanup is not None:
-                await self.route_picker_cleanup
             if self.question_inbox is not None:
                 await self.question_inbox.shutdown()
             if self._side_chat_session is not None:
