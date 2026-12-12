@@ -81,7 +81,7 @@ Flags that imply recording: `--require-check`, `--swarm`,
 
 | Command | Purpose | Key options |
 |---|---|---|
-| `run` | Interactive terminal (AVUI, Textual, or classic REPL). | `-p/--provider`, `-m/--model`, `--effort`, `--route`, `--tui/--no-tui`, `--tui-backend avui\|textual`, `--persona`, `--engine`, `--record-turns/--no-record-turns`, `--resume-turn`, `--continue`, `--resume`, `--require-check`, `--response-schema`, `--budget`, `--trace-dir` |
+| `run` | Interactive terminal (AVUI, Textual, or classic REPL). | `-p/--provider`, `-m/--model`, `--effort`, `--route`, `--tui/--no-tui`, `--tui-backend avui\|textual`, `--persona`, `--engine`, `--record-turns/--no-record-turns`, `--resume-turn`, `--continue`, `--resume`, `--require-check`, `--response-schema`, `--budget`, `--pool`, `--trace-dir` |
 | `fly GOAL` | Autonomous goal loop. | `-n/--max-iterations` (10), `--max-hours` (24), `--max-cost` (10 USD), `--engine`, `--resume`, `--dry-run`, `--skip-unknown-effect ID`, `--persona` |
 | `research TOPIC` | Research preset of `fly` with citations. | `--depth shallow\|medium\|deep`, `-o/--output`, `--evidence-output`, `--retain-artifacts`, `--resume` |
 | `verify-research RECEIPT` | Offline check of a research evidence receipt. | `--expect SHA256`, `--source SHA256=FILE` |

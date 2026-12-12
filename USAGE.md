@@ -13606,6 +13606,24 @@ Reopen the same launch directory and session with
 `wairu run --engine darwin --session SESSION_ID`. Use `/recovery` to
 inspect the pending turn, then `/resume-turn` to continue. A verified
 post-image protects the matching approved edit from re-execution.
+
+To give terminal Darwin a workspace spending ceiling, start a new
+conversation with `--budget` and a card-priced native Chat Completions
+route. A configured llmcore pool can select the route for each phase.
+
+```sh
+wairu run --engine darwin --tui-backend avui --session coding --budget BUDGET_ID --model INSTANCE:MODEL
+wairu run --engine darwin --tui-backend avui --session pooled --budget BUDGET_ID --pool POOL_NAME
+wairu run --tui-backend avui --session pooled
+```
+
+The budget enables Darwin recording. Reopening by session ID restores
+the engine, budget and route. Use `/recovery` to see whether a pending
+phase has a saved reply, a provider rejection or an unresolved charge.
+`/resume-turn` verifies the receipt before continuing. A saved native
+edit proposal still goes through the terminal's ordinary approval.
+Guarded terminal recovery covers text-only card-priced native routes.
+Live steering and operator-forced resends require separate qualification.
 The saved verifier still asks for separate shell approval.
 
 On compatible llmcore versions, Wairu can resume an approved local

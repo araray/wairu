@@ -185,6 +185,9 @@ def run_command(
         resume_session: Reopen a recorded conversation by ID in this workspace.
         next_profile: Default to Lite recording, scoped instructions and terminal AVUI.
     """
+    guarded_darwin = budget is not None and normalize_engine(engine) == "darwin"
+    if guarded_darwin and record_turns is False:
+        raise ConfigurationError("Guarded Darwin requires recording. Omit --no-record-turns.")
     if reserve_check_round and required_check is None:
         raise ConfigurationError("Use --reserve-check-round with --require-check.")
     if check_tail_lines is not None and (required_check is None or not valid_check_tail_lines(check_tail_lines)):
@@ -196,7 +199,7 @@ def run_command(
         if resume_turn is not None:
             raise ConfigurationError("Omit --require-check with --resume-turn. The pending turn uses its saved verifier.")
         if normalize_engine(engine) == "darwin":
-            if record_turns is True or continue_session or resume_session is not None:
+            if (record_turns is True and not guarded_darwin) or continue_session or resume_session is not None:
                 raise ConfigurationError("A Darwin verifier uses a new unrecorded interactive turn.")
             if reserve_check_round:
                 raise ConfigurationError("--reserve-check-round configures recorded Lite. Darwin runs its verifier at completion.")
@@ -319,11 +322,11 @@ def run_command(
     # Use provided early_config or load fresh (for direct invocation without CLI)
     if early_config is None:
         early_config = _load_config_early(config)
-    record_turns = record_turns_enabled(early_config, record_turns, next_profile=next_profile, engine=engine)
+    record_turns = not guarded_darwin and record_turns_enabled(early_config, record_turns, next_profile=next_profile, engine=engine)
     if response_schema is not None:
         if normalize_engine(engine) == "darwin":
             darwin = early_config.get("wairu", {}).get("darwin", {})
-            if not isinstance(darwin, dict) or darwin.get("repl_record_turns") is not True:
+            if not guarded_darwin and (not isinstance(darwin, dict) or darwin.get("repl_record_turns") is not True):
                 raise ConfigurationError("Set [wairu.darwin] repl_record_turns = true to select a response schema in Darwin.")
             record_turns = False
         else:
@@ -332,10 +335,10 @@ def run_command(
             engine = "lite"
     if next_profile and engine is None:
         engine = "lite"
-    if budget is not None and (not record_turns or resume_turn is not None):
-        raise ConfigurationError("--budget requires --record-turns or profile recording for a new interactive run.")
+    if budget is not None and (not (record_turns or guarded_darwin) or resume_turn is not None):
+        raise ConfigurationError("--budget requires a new recorded Lite or Darwin conversation.")
     if pool is not None and (not pool.strip() or budget is None or provider is not None or model is not None):
-        raise ConfigurationError("--pool requires --budget and selects the route for recorded lite turns.")
+        raise ConfigurationError("--pool requires --budget and selects the route for recorded turns.")
 
     interactive = early_config.get("wairu", {}).get("interactive", {})
     backend = tui_backend or ("avui" if next_profile else interactive.get("tui_backend") or "textual")
@@ -539,10 +542,24 @@ async def _prepare_interactive(
                 launch_effort = fresh.effort or "default"
             else:
                 provider = model = None
-    elif session_id is not None and resume_turn is None:
+    saved_darwin_route = None
+    if fresh is None and session_id is not None and resume_turn is None:
+        from wairu.sessions.darwin_parent_spending import PARENT_SPEND
+        from wairu.sessions.darwin_recording import latest_interactive_darwin
+        from wairu.sessions.fly_checkpoint import FlyDarwinRoute
         from wairu.sessions.journal import default_journal
         from wairu.sessions.session_forks import read_rewind_guard
 
+        darwin = await asyncio.to_thread(latest_interactive_darwin, session_id, prefer_pending=True)
+        if darwin is not None and (spend := darwin.opening.get(PARENT_SPEND)) is not None:
+            if ((engine is not None and normalize_engine(engine) != "darwin")
+                    or any(value is not None for value in (budget, pool, provider, model, launch_effort, named_launch_route))):
+                raise ConfigurationError("Reopen this guarded Darwin conversation with its saved engine, budget and route.")
+            engine, record_turns = "darwin", False
+            budget, pool = spend["budget"], spend.get("pool", {}).get("name")
+            saved_darwin_route = FlyDarwinRoute.from_extra(darwin.opening)
+            provider, model = saved_darwin_route.provider, saved_darwin_route.model
+            launch_effort = darwin.opening.get("effort")
         guard = await asyncio.to_thread(read_rewind_guard, default_journal(), str(Path.cwd().resolve()), session_id)
         if guard is not None:
             if resume_route_override:
@@ -558,8 +575,18 @@ async def _prepare_interactive(
                 raise ConfigurationError("Open this guarded branch without route overrides.")
             engine, record_turns = "lite", True
 
+    darwin_pool = pool is not None and normalize_engine(engine) == "darwin"
+    if darwin_pool and saved_darwin_route is None:
+        from llmcore.api import LLMCore
+
+        from wairu.sessions.darwin_parent_spending import parent_pool_anchor
+
+        try:
+            provider, model = parent_pool_anchor(LLMCore.load_config(str(config) if config else None), pool)
+        except ValueError as exc:
+            raise ConfigurationError(str(exc)) from None
     explicit_launch_route = any(value is not None for value in (provider, model, launch_effort, named_launch_route))
-    route_source = "previous chat" if fresh is not None else "launch option"
+    route_source = "recorded turn" if saved_darwin_route else "previous chat" if fresh is not None else "launch option"
     provider_source = model_source = route_source
     receipts = None
     if resume_turn:
@@ -750,8 +777,8 @@ async def _prepare_interactive(
     # the correct values even when no CLI overrides were given.
     repl_session = REPLSession(
         config_path=config,
-        provider=None if pool else (effective_provider if effective_provider != "default" else provider),
-        model=None if pool or provider_default_model else (effective_model if effective_model != "default" else model),
+        provider=None if pool and not darwin_pool else (effective_provider if effective_provider != "default" else provider),
+        model=None if (pool and not darwin_pool) or provider_default_model else (effective_model if effective_model != "default" else model),
         session_id=session_id,
         enable_tui=enable_tui,
         explicit_model=explicit_model,

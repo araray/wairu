@@ -593,6 +593,9 @@ class TurnRecovery:
             f"Recorded Darwin turn {turn.writer.id} · {status['state']} · {status['iterations']} completed iterations",
             f"Model {status['provider']}:{status['model']} · {status['usage']['model_attempts']} recorded attempts.",
         ]
+        if budget := status.get("parent_budget_id"):
+            pool = status.get("parent_pool")
+            lines.append(f"Workspace budget {budget}" + (f" · pool {pool}." if pool else "."))
         if sequence := status.get("last_operator_interrupt"):
             lines.append(f"Last operator interruption recorded at #{sequence}.")
         if pause := status.get("paused"):
@@ -659,6 +662,18 @@ class TurnRecovery:
                 else:
                     lines.append(f"The post-tool hook for {due['tool']} has not run. Its input could not be saved.")
                 lines.append(f"/recovery skip-hook {turn.cursor} --resume continues from the saved result.")
+            elif budget:
+                from wairu.sessions.darwin_parent_spending import parent_recovery_status
+
+                attempt = await asyncio.to_thread(parent_recovery_status, turn)
+                if attempt is not None and attempt["reply_saved"]:
+                    lines.append(f"Guarded phase {attempt['number']} has a saved reply. Use /resume-turn to verify its charge and continue.")
+                elif attempt is not None and attempt.get("rejected_before_reply"):
+                    lines.append("Use /resume-turn to verify the saved rejection and continue under the original pool limit.")
+                elif attempt is not None and attempt["charge_state"] is not None:
+                    lines.append(f"Guarded phase {attempt['number']} has a charge record and no saved reply. Inspect the budget before continuing.")
+                else:
+                    lines.append("Use /resume-turn to continue with the saved route and workspace budget.")
             elif number := status["pending_provider_at"]:
                 if saved := status.get("shared_provider_retry"):
                     lines.append(f"Model attempt {number} is unconfirmed. Resend authorized at journal #{saved['sequence']}. "

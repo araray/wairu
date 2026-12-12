@@ -28,6 +28,7 @@ from wairu.sessions.darwin_headless import (
     run_headless_darwin_turn,
 )
 from wairu.sessions.darwin_read_observation import read_observation_limit
+from wairu.sessions.darwin_parent_spending import PARENT_SPEND, DarwinParentSpending, prepare_parent_pool, prepare_parent_spend
 from wairu.sessions.darwin_recording import (
     DARWIN_COORDINATION_HOOK_VERSION,
     DARWIN_EDITOR_HANDOFF_VERSION,
@@ -35,6 +36,7 @@ from wairu.sessions.darwin_recording import (
     DARWIN_EDITOR_PATCH_VERSION,
     DARWIN_EDITOR_READER_VERSION,
     DARWIN_EDITOR_VERSION,
+    DARWIN_TERMINAL_GUARDED_VERSION,
     DarwinRecording,
     latest_interactive_darwin,
     snapshot_limits,
@@ -212,6 +214,9 @@ async def start_recorded_darwin(
     if type(share_reviews) is not bool:
         raise ValueError("[wairu.darwin].repl_share_approvals must be a boolean.")
     editor = getattr(session._ui, "requires_recorded_darwin", False) is True
+    budget = session._recorded_budget
+    if budget is not None and editor:
+        raise ValueError("Guarded Darwin parent spending is available in terminal conversations.")
     if editor and getattr(cognitive_cycle_of(manager), "supports_act_resume", False) is not True:
         raise ValueError("The installed llmcore cannot restore recorded editor approvals.")
     handoff = None
@@ -333,6 +338,17 @@ async def start_recorded_darwin(
         if type(limit) is not int or limit < 1:
             raise ValueError("[wairu.darwin].repl_stream_decision_bytes must be a positive integer.")
         darwin_config["repl_stream_decision_bytes"] = limit
+    parent_scope = None
+    if budget is not None:
+        if "headless_guarded_reply_bytes" in cfg:
+            darwin_config["headless_guarded_reply_bytes"] = cfg["headless_guarded_reply_bytes"]
+        stream = "repl_stream_decision_bytes" in darwin_config
+        if pool := session.recorded_pool_name:
+            parent_scope = await asyncio.to_thread(prepare_parent_pool, session._llmcore, recording, route,
+                                                   budget, darwin_config, stream=stream, name=pool)
+        else:
+            parent_scope = await asyncio.to_thread(prepare_parent_spend, session._llmcore, recording, route,
+                                                   budget, darwin_config, stream=stream)
     with DarwinVerifierReceipts(session.session_id).writer.claim():
         if await session._pending_recorded_turn():
             raise ValueError("A recorded turn is pending. Use /recovery before sending another prompt.")
@@ -377,11 +393,17 @@ async def start_recorded_darwin(
             version = DARWIN_EDITOR_HANDOFF_VERSION if handoff else DARWIN_EDITOR_PATCH_VERSION
         if inline_images:
             version = DARWIN_EDITOR_IMAGES_VERSION
+        if parent_scope is not None:
+            version = DARWIN_TERMINAL_GUARDED_VERSION
         if (coordination
                 and not all(getattr(cycle, capability, False) is True
                             for capability in ("supports_act_resume", "supports_unregistered_observe_resume"))):
             raise ValueError("The installed llmcore cannot restore completed calls after a coordination grant closes.")
         steering = _steering_admission(cfg, session._ui, editor=editor)
+        if parent_scope is not None:
+            if steering.get("darwin_attached_steering"):
+                raise ValueError("Guarded Darwin cannot admit shared steering until it can replay the exact steered phase.")
+            steering = {}
         shared_provider_retry = cfg.get("repl_shared_provider_retry", False)
         if type(shared_provider_retry) is not bool:
             raise ValueError("[wairu.darwin].repl_shared_provider_retry must be a boolean.")
@@ -407,7 +429,8 @@ async def start_recorded_darwin(
             **({"response_contract": response_contract.record} if response_contract is not None else {}),
             **({"editor_buffer_guard": True} if editor else {}),
             **steering,
-            **({SHARED_PROVIDER_RETRY: True} if shared_provider_retry else {}),
+            **({SHARED_PROVIDER_RETRY: True} if shared_provider_retry and parent_scope is None else {}),
+            **({PARENT_SPEND: parent_scope} if parent_scope is not None else {}),
             **({SHARED_DARWIN_PAUSE: True, "pause_poll_seconds": pause_poll} if shared_pause else {}),
             **({DARWIN_QUESTION_POLICY: question_policy} if question_policy is not None else {}),
             **({"editor_reader": EDITOR_READER_VERSION} if editor_reader is not None else {}),
@@ -552,6 +575,13 @@ async def _drive(session, manager, recording, route, check) -> str:
 
     try:
         trace = await session._open_darwin_trace(turn_id=recording.writer.id)
+        parent_spend = None
+        if PARENT_SPEND in opening:
+            parent_spend = await asyncio.to_thread(
+                DarwinParentSpending, session._llmcore, recording, provider=route.provider, model=route.model,
+                stream="repl_stream_decision_bytes" in opening["darwin_config"],
+            )
+            await parent_spend.bind_schedule()
         council = _live_council(session)
         swarm = getattr(session, "_swarm", None)
         council_scope = opening.get("private_council_scope")
@@ -651,6 +681,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                 response_contract=recording.response_contract, moderation=session._moderation_guard,
                 inline_images=images,
                 claim_interrupt=claim_interrupt,
+                parent_spend=parent_spend,
                 interactive=DarwinInteractiveHost(
                     manager, session._show_darwin_update, session._darwin_usage_tally,
                     session._provider_attempts.observer, attempts, opening["options"]["native_decision_prompt"],
@@ -681,7 +712,8 @@ async def _drive(session, manager, recording, route, check) -> str:
         if result.breaker_reason:
             message += f"\n{BREAKER_LABELS[result.breaker_reason]}."
         if reason in ("approval_changed", "effect_outcome_unknown", "effect_checkpoint_failed", "steering_changed", "provider_resend_changed",
-                      "attempt_checkpoint_failed", "awaiting_question", "question_changed") and result.error:
+                      "attempt_checkpoint_failed", "awaiting_question", "question_changed",
+                      "guarded_parent_changed", "guarded_reply_unconfirmed", "budget_denied") and result.error:
             message += f"\n{result.error}"
         if result.provider_failure:
             from wairu.sessions.provider_failure import format_provider_failure

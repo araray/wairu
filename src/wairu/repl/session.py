@@ -1145,7 +1145,7 @@ class REPLSession:
         )
         cfg = self._wairu_config_section("darwin")
         recording = cfg.get("repl_record_verifier") is True or cfg.get("repl_record_turns") is True
-        if pending is None and (self._requested_session or recording):
+        if pending is None and (self._requested_session or recording or self.guarded_darwin):
             from wairu.sessions.darwin_recording import latest_interactive_darwin
 
             turn = await asyncio.to_thread(latest_interactive_darwin, self.session_id, prefer_pending=True)
@@ -1578,7 +1578,8 @@ class REPLSession:
         if self.active_engine == "lite":
             return self._record_coding_turns and self._tool_dispatcher is not None and enabled is True
         darwin = self._wairu_config_section("darwin")
-        recorded = darwin.get("repl_record_turns") is True or getattr(self._ui, "requires_recorded_darwin", False) is True
+        recorded = (self.guarded_darwin or darwin.get("repl_record_turns") is True
+                    or getattr(self._ui, "requires_recorded_darwin", False) is True)
         return recorded and darwin.get("repl_background_questions", enabled) is True
 
     def background_question_store(self):
@@ -2923,7 +2924,9 @@ class REPLSession:
         await self._resume_recorded_turn(receipts, swarm_retry=(batch, options))
 
     def _recorded_darwin_swarm(self) -> bool:
-        return self.active_engine == "darwin" and self._wairu_config_section("darwin").get("repl_record_turns") is True
+        return self.active_engine == "darwin" and (
+            self.guarded_darwin or self._wairu_config_section("darwin").get("repl_record_turns") is True
+        )
 
     async def _resume_recorded_turn(self, receipts: CodingReceipts, *, swarm_retry=None) -> bool:
         previous_attempt = self._provider_attempts.latest
@@ -3084,6 +3087,8 @@ class REPLSession:
             return _UnavailableReply("Restore the recorded Darwin profile to admit the queued answer.")
         if structured_darwin:
             return _UnavailableReply("Could not prepare the recorded Darwin turn with its response schema.")
+        if self.guarded_darwin:
+            return _UnavailableReply("Could not prepare the guarded Darwin turn. Check the configured provider and budget.")
         if getattr(self._ui, "requires_recorded_darwin", False) is True:
             return _UnavailableReply("Could not prepare the recorded Darwin editor turn. Check the configured provider.")
         if not self._record_coding_turns and self.required_check is not None:
@@ -3894,9 +3899,13 @@ class REPLSession:
         if engine == "lite":
             return self._record_coding_turns
         return (engine == "darwin" and not self._record_coding_turns and (
-            self._wairu_config_section("darwin").get("repl_record_turns") is True
+            self.guarded_darwin or self._wairu_config_section("darwin").get("repl_record_turns") is True
             or getattr(self._ui, "requires_recorded_darwin", False) is True
         ))
+
+    @property
+    def guarded_darwin(self) -> bool:
+        return self.active_engine == "darwin" and self._recorded_budget is not None
 
     def set_engine(self, engine: str) -> tuple[bool, str]:
         """Switch the runtime engine for subsequent turns (task, ``/engine``).
@@ -3916,6 +3925,8 @@ class REPLSession:
                 f"Unknown engine '{engine}'. Choose one of: "
                 f"{', '.join(VALID_ENGINES)}."
             )
+        if self.guarded_darwin and normalized != "darwin":
+            return False, "Open a new conversation to change engines for this guarded Darwin run."
         if self.required_check is not None and normalized != ("lite" if self._record_coding_turns else "darwin"):
             return False, "Clear the required shell check with /verify off before switching engines."
         if self.response_schema is not None and not self.can_admit_response_schema(normalized):
@@ -4175,7 +4186,7 @@ class REPLSession:
         record_turn = section.get("repl_record_turns", False)
         if type(record_turn) is not bool:
             return _UnavailableReply("[wairu.darwin].repl_record_turns must be a boolean.")
-        record_turn = record_turn or getattr(self._ui, "requires_recorded_darwin", False) is True
+        record_turn = record_turn or self.guarded_darwin or getattr(self._ui, "requires_recorded_darwin", False) is True
         if background_reply is not None and not record_turn:
             return _UnavailableReply("Enable recorded Darwin turns to admit the queued answer.")
         stream_decisions = section.get("repl_stream_native_decisions", False)

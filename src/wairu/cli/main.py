@@ -1131,8 +1131,8 @@ def run(
         None, "--resume", metavar="SESSION_ID",
         help="Reopen a recorded conversation by its session ID in this workspace.",
     ),
-    budget: str | None = typer.Option(None, "--budget", help="Workspace budget for recorded lite model rounds."),
-    pool: str | None = typer.Option(None, "--pool", help="Explicit llmcore pool for budgeted recorded lite turns."),
+    budget: str | None = typer.Option(None, "--budget", help="Workspace budget for recorded Lite or Darwin model phases."),
+    pool: str | None = typer.Option(None, "--pool", help="Explicit llmcore pool for budgeted recorded turns."),
     trace_dir: Path | None = typer.Option(
         None, "--trace-dir", file_okay=False, resolve_path=True,
         help="Write a private trace for each recorded Lite or Darwin turn.",
@@ -1179,10 +1179,11 @@ def run(
     reopening_conversation = continue_session or resume_session is not None
     if record_turns is False and resume_turn is not None:
         raise typer.BadParameter("--no-record-turns conflicts with --resume-turn.")
-    if budget is not None and (not recording or resume_turn is not None or reopening_conversation):
-        raise typer.BadParameter("--budget requires --record-turns or profile recording for a new interactive run.")
+    guarded_darwin = budget is not None and normalize_engine(engine) == "darwin" and record_turns is not False
+    if budget is not None and (not (recording or guarded_darwin) or resume_turn is not None or reopening_conversation):
+        raise typer.BadParameter("--budget requires a new recorded Lite or Darwin conversation.")
     if pool is not None and (not pool.strip() or budget is None or provider is not None or model is not None):
-        raise typer.BadParameter("--pool requires --budget and selects the route for recorded lite turns.")
+        raise typer.BadParameter("--pool requires --budget and selects the route for recorded turns.")
     darwin_capture = normalize_engine(engine) in ("darwin", "auto") and not (trace_workers or trace_worker_http_bodies)
     if trace_dir is not None and not (recording or resume_turn or reopening_conversation or darwin_capture):
         raise typer.BadParameter("--trace-dir requires recorded Lite turns, a saved conversation, or --engine darwin/auto.")

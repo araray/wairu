@@ -46,7 +46,9 @@ DARWIN_HEADLESS_SWARM_STREAM_VERSION = 14
 DARWIN_HEADLESS_COUNCIL_VERSION = 15
 DARWIN_HEADLESS_GUARDED_VERSION = 16
 DARWIN_HEADLESS_GUARDED_POOL_VERSION = 64
+DARWIN_TERMINAL_GUARDED_VERSION = 65
 _GUARDED_HEADLESS_VERSIONS = (DARWIN_HEADLESS_GUARDED_VERSION, DARWIN_HEADLESS_GUARDED_POOL_VERSION)
+_GUARDED_VERSIONS = (*_GUARDED_HEADLESS_VERSIONS, DARWIN_TERMINAL_GUARDED_VERSION)
 _HEADLESS_SWARM_VERSIONS = (DARWIN_HEADLESS_SWARM_VERSION, DARWIN_HEADLESS_SWARM_STREAM_VERSION)
 _HEADLESS_STREAM_VERSIONS = (DARWIN_HEADLESS_STREAM_VERSION, DARWIN_HEADLESS_STREAM_RESEND_VERSION,
                              DARWIN_HEADLESS_SWARM_STREAM_VERSION)
@@ -73,10 +75,10 @@ _SKIPPED_UNSTARTED_HOOK_GUIDANCE = (
 
 
 def _base_recording_version(version: int | None) -> int | None:
-    if type(version) is int and version in (
-        DARWIN_HEADLESS_GUARDED_POOL_VERSION, DARWIN_HEADLESS_GUARDED_POOL_VERSION + _DARWIN_VITEST_OUTPUT_OFFSET,
-    ):
-        return DARWIN_HEADLESS_GUARDED_POOL_VERSION
+    if type(version) is int:
+        for guarded in (DARWIN_HEADLESS_GUARDED_POOL_VERSION, DARWIN_TERMINAL_GUARDED_VERSION):
+            if version in (guarded, guarded + _DARWIN_VITEST_OUTPUT_OFFSET):
+                return guarded
     if type(version) is int and version > _DARWIN_VITEST_OUTPUT_OFFSET:
         return version - _DARWIN_VITEST_OUTPUT_OFFSET
     if type(version) is int and version > _DARWIN_TEST_OUTPUT_OFFSET:
@@ -234,7 +236,7 @@ class DarwinRecording:
         from wairu.sessions.required_check import ShellTestPolicy
 
         version = self.opening.get("version", 0)
-        if version == DARWIN_HEADLESS_GUARDED_POOL_VERSION:
+        if version in (DARWIN_HEADLESS_GUARDED_POOL_VERSION, DARWIN_TERMINAL_GUARDED_VERSION):
             return ShellTestPolicy.STANDARD
         if version > _DARWIN_VITEST_OUTPUT_OFFSET:
             return ShellTestPolicy.VITEST
@@ -246,7 +248,7 @@ class DarwinRecording:
     def binds_coordination_at_dispatch(self) -> bool:
         version = self.base_version
         return version in (DARWIN_COORDINATION_HOOK_VERSION, *_HEADLESS_SWARM_VERSIONS, DARWIN_HEADLESS_COUNCIL_VERSION,
-                           *_GUARDED_HEADLESS_VERSIONS) or (
+                           *_GUARDED_VERSIONS) or (
             version in (INTERACTIVE_DARWIN_RESPONSE_VERSION, *_EDITOR_VERSIONS)
             and bool(self.opening.get("private_council_scope") or self.opening.get("swarm_scope"))
         )
@@ -294,7 +296,7 @@ class DarwinRecording:
             interactive = self.writer.category == INTERACTIVE_DARWIN_RECORDING
             schema_version = INTERACTIVE_DARWIN_RESPONSE_VERSION if interactive else DARWIN_RESPONSE_VERSION
             supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION, DARWIN_COORDINATION_OBSERVATION_VERSION,
-                          DARWIN_COORDINATION_HOOK_VERSION, schema_version, *_EDITOR_VERSIONS)
+                          DARWIN_COORDINATION_HOOK_VERSION, schema_version, *_EDITOR_VERSIONS, DARWIN_TERMINAL_GUARDED_VERSION)
                          if interactive else (1, schema_version, *_HEADLESS_STREAM_VERSIONS, *_HEADLESS_SWARM_VERSIONS,
                                               DARWIN_HEADLESS_COUNCIL_VERSION, *_GUARDED_HEADLESS_VERSIONS))
             version = _base_recording_version(body.get("version"))
@@ -357,14 +359,18 @@ class DarwinRecording:
                     raise ValueError("The recorded Darwin verifier is missing its command.")
             if (route := FlyDarwinRoute.from_extra(body)) is None:
                 raise ValueError("The Darwin turn has no saved route.")
-            if version in _GUARDED_HEADLESS_VERSIONS:
+            if version in _GUARDED_VERSIONS:
                 from wairu.sessions.darwin_parent_spending import validate_parent_spend
 
                 validate_parent_spend(body.get(PARENT_SPEND), route, config)
-                if ("pool" in body[PARENT_SPEND]) != (version == DARWIN_HEADLESS_GUARDED_POOL_VERSION):
+                if version in _GUARDED_HEADLESS_VERSIONS and (
+                    ("pool" in body[PARENT_SPEND]) != (version == DARWIN_HEADLESS_GUARDED_POOL_VERSION)
+                ):
                     raise ValueError("The guarded Darwin parent pool requires its recorded format.")
                 if body.get("attachments"):
                     raise ValueError("Guarded Darwin parent turns require text-only input.")
+                if interactive and (body.get("darwin_steering") or body.get(SHARED_PROVIDER_RETRY)):
+                    raise ValueError("Guarded terminal Darwin uses spending receipts for recovery.")
             elif PARENT_SPEND in body:
                 raise ValueError("Unexpected Darwin parent spending authority.")
             editor = interactive and version in _EDITOR_VERSIONS
@@ -429,7 +435,7 @@ class DarwinRecording:
                 raise ValueError("Unexpected editor images in a Darwin recording.")
             if version == schema_version or (
                 (editor or version in (*_HEADLESS_STREAM_VERSIONS, *_HEADLESS_SWARM_VERSIONS, DARWIN_HEADLESS_COUNCIL_VERSION,
-                                       *_GUARDED_HEADLESS_VERSIONS))
+                                       *_GUARDED_VERSIONS))
                 and "response_contract" in body
             ):
                 self.response_contract = DarwinResponse.from_record(body.get("response_contract"))
@@ -495,7 +501,7 @@ class DarwinRecording:
                     rejection = body[PARENT_REJECTION]
                     recent = saved["recent"][-1] if saved and saved["recent"] else {}
                     number = recent.get("number")
-                    if (self.base_version != DARWIN_HEADLESS_GUARDED_POOL_VERSION or number not in self.parent_attempts
+                    if ("pool" not in self.opening.get(PARENT_SPEND, {}) or number not in self.parent_attempts
                             or number in self.parent_rejections or recent.get("outcome") not in {"failed", "interrupted", "unconfirmed"}
                             or rejection != {"number": number, "status": 429}):
                         raise ValueError("Invalid recorded Darwin parent pool rejection.")
@@ -1109,7 +1115,8 @@ class DarwinRecording:
         self.check_resume_boundary()
         if PARENT_SPEND in self.opening:
             if retry_provider_at is not None:
-                raise ValueError("Use --resume-turn to recover a guarded phase from its original spending receipt.")
+                resume = "/resume-turn" if self.writer.category == INTERACTIVE_DARWIN_RECORDING else "--resume-turn"
+                raise ValueError(f"Use {resume} to recover a guarded phase from its original spending receipt.")
             return
         pending = self.unconfirmed_provider_attempt
         if pending is not None and retry_provider_at != pending:
