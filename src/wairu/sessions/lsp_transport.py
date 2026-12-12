@@ -7,7 +7,9 @@ import json
 import os
 import re
 import signal
-from contextlib import suppress
+from contextlib import ExitStack, suppress
+
+from wairu.sessions.journal import drain_write
 
 MAX_MESSAGE = 8 * 1024 * 1024
 _HEADER_LIMIT = 8192
@@ -23,8 +25,9 @@ class LspError(ValueError):
 
 
 class StdioLanguageServer:
-    def __init__(self, process, root_uri, settings):
+    def __init__(self, process, root_uri, settings, *, job=None):
         self.process = process
+        self._job = job
         self.folder = {"uri": root_uri, "name": "workspace"}
         self.settings = settings
         self.failure = None
@@ -37,14 +40,24 @@ class StdioLanguageServer:
     @classmethod
     async def start(cls, command, root, settings):
         env = {key: value for key, value in os.environ.items() if key in _ENV or key.startswith("LC_")}
-        try:
-            process = await asyncio.create_subprocess_exec(
-                *command, cwd=root, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL, limit=_HEADER_LIMIT, start_new_session=(os.name == "posix"),
-            )
-        except OSError as exc:
-            raise LspError("unavailable", "The configured language server could not start") from exc
-        return cls(process, root.as_uri(), settings)
+        with ExitStack() as cleanup:
+            job = None
+            try:
+                if os.name == "nt":
+                    from wairu.sessions.windows_command_job import WindowsCommandJob
+
+                    job = WindowsCommandJob()
+                    cleanup.callback(job.close)
+                    command = job.wrap(list(command))
+                process = await asyncio.create_subprocess_exec(
+                    *command, cwd=root, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL, limit=_HEADER_LIMIT, start_new_session=(os.name == "posix"),
+                )
+            except OSError as exc:
+                raise LspError("unavailable", "The configured language server could not start") from exc
+            connection = cls(process, root.as_uri(), settings, job=job)
+            cleanup.pop_all()
+        return connection
 
     async def _send(self, message):
         if self.failure:
@@ -149,15 +162,26 @@ class StdioLanguageServer:
         return value
 
     async def close(self, *, graceful=True):
-        if graceful and self.process.returncode is None and not self.failure:
-            with suppress(TimeoutError, OSError, LspError):
-                async with asyncio.timeout(0.5):
-                    await self.request("shutdown")
-                    await self.notify("exit")
-                    await self.process.wait()
+        try:
+            if graceful and self.process.returncode is None and not self.failure:
+                with suppress(TimeoutError, OSError, LspError):
+                    async with asyncio.timeout(0.5):
+                        await self.request("shutdown")
+                        await self.notify("exit")
+                        await self.process.wait()
+        finally:
+            _, interrupted = await drain_write(self._finish_close())
+            if interrupted is not None:
+                raise interrupted
+
+    async def _finish_close(self):
+        job, self._job = self._job, None
+        if job is not None:
+            # A server can exit normally while a worker still owns its pipes.
+            job.close()
         with suppress(OSError):
             self.process.stdin.close()
-        if self.process.returncode is None:
+        if job is None and self.process.returncode is None:
             self._stop()
             try:
                 await asyncio.wait_for(self.process.wait(), 0.5)

@@ -27,6 +27,7 @@ from wairu.sessions.document_snapshot import (
     document_snapshot,
     read_editor_snapshot,
 )
+from wairu.sessions.journal import drain_write
 from wairu.sessions.lsp_transport import LspError, StdioLanguageServer
 
 OPERATIONS = {
@@ -189,6 +190,20 @@ def _has_provider(value):
     return value is True or isinstance(value, dict)
 
 
+def _server_executable(binary):
+    if not os.path.isabs(binary):
+        path = os.pathsep.join(part for part in os.environ.get("PATH", os.defpath).split(os.pathsep) if os.path.isabs(part))
+        return shutil.which(binary, path=path)
+    if os.name != "nt":
+        return binary
+    path = Path(binary)
+    if path.is_file():
+        return binary
+    if not path.suffix and (executable := path.with_suffix(".exe")).is_file():
+        return str(executable)
+    return None
+
+
 def _symbol_match(path, document, bounds, pattern, kind=None):
     if _EXTRA_SEARCH_NEWLINE.search(document.text):
         raise ValueError("Workspace symbol line numbers differ from numbered reads")
@@ -266,9 +281,7 @@ class WorkspaceNavigator:
             if not connection.failure and connection.process.returncode is None:
                 return state
             await self._drop(name)
-        binary = profile.command[0]
-        path = os.pathsep.join(part for part in os.environ.get("PATH", os.defpath).split(os.pathsep) if os.path.isabs(part))
-        executable = binary if os.path.isabs(binary) else shutil.which(binary, path=path)
+        executable = await asyncio.to_thread(_server_executable, profile.command[0])
         if not executable:
             raise LspError("unavailable", f"The executable for language server {name} is unavailable")
         connection = await StdioLanguageServer.start((executable, *profile.command[1:]), self.root, profile.settings)
@@ -306,8 +319,14 @@ class WorkspaceNavigator:
     async def close(self):
         async with self.lock:
             states, self.active = self.active, {}
-            for connection, _, _ in states.values():
-                await connection.close()
+            results, interrupted = await drain_write(asyncio.gather(
+                *(connection.close() for connection, _, _ in states.values()), return_exceptions=True,
+            ))
+            if interrupted is not None:
+                raise interrupted
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
 
     async def workspace_symbols(
         self, name: str, pattern: str, accepts_path: Callable[[Path], bool], deadline: float,

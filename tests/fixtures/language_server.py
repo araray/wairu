@@ -1,6 +1,8 @@
 """Small stdio server for exercising Wairu's LSP contracts without an SDK."""
 
 import json
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -22,6 +24,25 @@ def send(**message):
     sys.stdout.buffer.flush()
 
 
+def start_worker():
+    code = """
+import os
+import time
+from pathlib import Path
+
+Path("worker.pid").write_text(str(os.getpid()))
+time.sleep(45)
+"""
+    subprocess.Popen([sys._base_executable, "-B", "-c", code], stdin=subprocess.DEVNULL)
+    Path("server.pid").write_text(str(os.getpid()))
+
+
+def wait_for_gate(name):
+    deadline = time.monotonic() + 30
+    while not Path(name).exists() and time.monotonic() < deadline:
+        time.sleep(0.025)
+
+
 mode = sys.argv[1]
 encoding = "utf-32" if mode.endswith("utf-32") else "utf-8"
 version = 0
@@ -30,6 +51,8 @@ related = {}
 while (message := receive()) is not None:
     method, params = message["method"], message.get("params", {})
     if method == "initialize":
+        if mode.startswith("tree"):
+            start_worker()
         assert Path.cwd().resolve().as_uri() == params["rootUri"]
         assert encoding in params["capabilities"]["general"]["positionEncodings"]
         assert params["capabilities"]["workspace"]["applyEdit"] is False
@@ -100,6 +123,9 @@ while (message := receive()) is not None:
         continue
     elif method == "shutdown":
         assert document is None and not related
+        if mode == "tree-close":
+            Path("shutdown-requested").touch()
+            wait_for_gate("finish-shutdown")
         result = None
     elif method == "exit":
         break
@@ -107,6 +133,8 @@ while (message := receive()) is not None:
         assert document is not None and params["textDocument"]["uri"] == uri
         if mode == "hang":
             time.sleep(60)
+        if mode.startswith("tree"):
+            wait_for_gate("finish-query")
         if mode.startswith("related"):
             assert method in {"textDocument/definition", "textDocument/implementation", "textDocument/references"}
             target = Path.cwd() / "target.py"

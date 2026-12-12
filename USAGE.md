@@ -4697,6 +4697,11 @@ A change observed during the query returns `stale_document`. When a server or
 operation is unavailable, use `grep` for literal matches or `search_code`
 with a Semantiscan index for related code.
 
+On Windows, Wairu pins the resolved source path while it takes a snapshot
+and owns the configured language server and its workers for the lifetime
+of the connection. Closing the session, timing out a query, or losing the
+host shuts down the owned server processes.
+
 For definitions, references and implementations queried from an ACP buffer,
 Wairu can open up to eight returned cross-file targets from the same server's
 workspace and repeat the query with their editor text. Each location carries
