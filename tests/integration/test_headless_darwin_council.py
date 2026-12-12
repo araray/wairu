@@ -15,7 +15,8 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 
 
-@pytest.mark.parametrize("boundary", ["approval", "parent", "seat", "seal", "swarm-seal", "metered-swarm-seal", "denied"])
+@pytest.mark.parametrize("boundary", ["approval", "parent", "seat", "seal", "swarm-seal", "metered-swarm-seal", "denied",
+                                      "guarded-parent-swarm-seal"])
 def test_headless_darwin_recovers_its_original_private_council(tmp_path, boundary):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -28,7 +29,8 @@ def test_headless_darwin_recovers_its_original_private_council(tmp_path, boundar
     final = "The recovered Council preferred SQLite."
     denied_final = "The Council consultation was denied."
     seats = ("council-analyst", "council-reviewer")
-    metered = boundary == "metered-swarm-seal"
+    guarded_parent = boundary == "guarded-parent-swarm-seal"
+    metered = guarded_parent or boundary == "metered-swarm-seal"
     mixed = metered or boundary == "swarm-seal"
     proposed_council = challenged_limit = False
     ballots = []
@@ -123,6 +125,7 @@ main()
         ledger = BudgetLedger(journal, str(workspace))
         budget = ledger.create(1_000_000, 256)
         reviewer_budget = ledger.create(500_000_000, 256) if metered else None
+        parent_budget = ledger.create(500_000_000, 256) if guarded_parent else None
         cards = tmp_path / "cards"
         (cards / "deepseek").mkdir(parents=True)
         for model in seats:
@@ -167,6 +170,8 @@ allow_tools=["read_file_lines"]
             args.append("--swarm")
         if metered:
             args.extend(("--swarm-budget", reviewer_budget))
+        if guarded_parent:
+            args.extend(("--budget", parent_budget))
         trace = tmp_path / "trace.jsonl"
         if boundary == "seal":
             args += ["--trace-file", str(trace), "--trace-council"]
@@ -218,6 +223,11 @@ allow_tools=["read_file_lines"]
         assert len(charges) == 2 and all(charge["state"] == "settled" for charge in charges)
         if metered:
             assert ledger.status(reviewer_budget, attempts=True)["attempts"] == reviewer_charges
+        if guarded_parent:
+            parents = ledger.status(parent_budget, attempts=True)["attempts"]
+            parent_requests = [row for row in provider.requests if prompt in json.dumps(row["body"]["messages"])]
+            assert len(parents) == len(parent_requests) and len(parents) >= 4
+            assert all(row["state"] == "settled" and row["owner"] == f"darwin-parent/{turn}" for row in parents)
         if mixed:
             assert list(worker_requests.values()) == [2, 2]
             assert [row["tool"] for row in result["native_effects"]] == ["agent_swarm", "agent_council"]

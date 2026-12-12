@@ -384,7 +384,7 @@ class _MeteredDarwinProvider:
         binding = spend.binding(checkpoint.started + 1, *coordinate)
         trace = self._usage.trace
         link = trace.darwin_request_link(self._request) if trace is not None and self._request is not None else None
-        await checkpoint.begin(provider, model, instance=self._instance, phase=self._phase, trace=link,
+        await checkpoint.begin(provider, model, instance=self._instance, phase=self._phase.replace(".", "_"), trace=link,
                                extra={PARENT_ATTEMPT: binding})
         started = monotonic_ns()
         failure = None
@@ -432,7 +432,7 @@ class _MeteredDarwinProvider:
                 extra = self._usage.approvals.stage_response(_workspace_state.get(), response, binding["number"])
             guard = self._usage.parent_spend.settlement_check(binding, response)
         record = self._usage.observe(self._provider.get_name(), self._usage.parent_spend.model,
-                                     response, instance=self._instance, phase=self._phase, elapsed_ns=elapsed,
+                                     response, instance=self._instance, phase=self._phase.replace(".", "_"), elapsed_ns=elapsed,
                                      failure=failure)
         if response is None and recovering:
             record["outcome"] = "failed"

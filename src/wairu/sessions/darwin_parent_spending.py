@@ -55,7 +55,8 @@ def validate_parent_attempt(recording, binding, row):
             or binding["key"] != _charge_key(recording.writer.id, binding["number"])
             or not isinstance(binding["input"], str) or not _DIGEST.fullmatch(binding["input"])
             or type(binding["iteration"]) is not int or binding["iteration"] < 0
-            or row.get("phase") != binding["phase"] or row.get("number") != binding["number"]
+            or not isinstance(binding["phase"], str) or row.get("phase") != binding["phase"].replace(".", "_")
+            or row.get("number") != binding["number"]
             or row.get("outcome") != "started"
             or (row.get("provider"), row.get("model"), row.get("configured_instance")) != (
                 scope["adapter"], scope["quote"]["model"], scope["quote"]["configured_instance"],
