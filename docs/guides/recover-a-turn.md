@@ -186,6 +186,23 @@ for inspection. A verified post-image can recover the edit after a cut
 before tool settlement. In that case a configured post-tool hook needs
 a reviewed skip because its original input was never saved.
 
+### Recover a grouped patch from headless Darwin
+
+```sh
+wairu --engine darwin --record-turn -p "Update both modules and verify them." \
+  --allowed-tools patch_files,run_command --require-check "python -m pytest -q"
+wairu turn recovery TURN_ID
+wairu --resume-turn TURN_ID
+```
+
+After a stop during `patch_files`, resume checks the approved file
+images and gives the original tool call a result. A partial patch
+leaves completed writes in place. Darwin can re-read the unfinished
+files and propose a new patch against their current revisions. If
+the review became stale before dispatch, the original call receives
+`stale_target` and Darwin can propose a replacement. The required
+check runs under its own policy.
+
 ### Recover a source page from a headless Darwin turn
 
 Set `[wairu.darwin].headless_read_observation_bytes = 4096` in the

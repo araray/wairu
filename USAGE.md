@@ -13795,6 +13795,16 @@ committed before shell execution or, when configured, before the pre-tool
 hook. An admitted verifier with no saved outcome requires inspection.
 A saved early verifier supplies its diagnosis on resume.
 
+To review related file edits in one native call, grant `patch_files` in
+the recorded headless Darwin turn's `--allowed-tools`. Include
+`run_command` when you set `--require-check`. Each existing source
+needs its exact revision from a workspace read. If the process stops
+while installing the patch, `turn recovery` identifies the grouped
+edit. Resume reports which approved images reached disk and lets Darwin
+read and repair the remaining files. Set
+`[wairu.darwin].headless_grouped_patches = false` to disable grouped
+edits for new headless turns.
+
 Use `[wairu.darwin].headless_resume_snapshot` to set positive limits on
 saved iterations, string length, observation length and collection size.
 The admitted prompt and settled answer are saved in full. The original
