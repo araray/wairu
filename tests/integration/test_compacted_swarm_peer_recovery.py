@@ -172,7 +172,10 @@ class CompactedPeerScript:
         assert [row["role"] for row in messages[-3:]] == ["assistant", "tool", "user"]
         assert messages[-3]["tool_calls"][0]["id"] == "peer-read"
         self.receiver_input = json.loads(query.rsplit("evidence):\n", 1)[1])
-        _, self.saved_peer_query = query.split("\n\n", 1)
+        # The saved user occurrence starts after request-local assignment and authority guidance.
+        _, marker, suffix = query.partition("Analyze the tool output above and continue working toward the goal.")
+        assert marker
+        self.saved_peer_query = marker + suffix
         assert self.receiver_input == {
             "kind": "peer", "member": 2, "generation": 1,
             "observation": OBSERVATION, "sequence": self.sender_sequence,
