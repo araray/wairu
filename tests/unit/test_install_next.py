@@ -122,6 +122,19 @@ def test_editable_preview_excludes_provider_and_interface_extras(monkeypatch):
     assert set(report["packages"]) == {"confy", "grimoire", "llmcore", "wairu"}
     assert "darwin_act_resume" in report["capabilities"]
     assert "published_personas" in report["capabilities"]
+    assert report["capabilities"]["recorded_tool_feedback"] == {"status": "available"}
+
+
+def test_editable_feedback_probe_rejects_a_partial_chat_contract(monkeypatch):
+    from llmcore.api import LLMCore
+
+    from wairu.preview_check import _recorded_tool_feedback
+
+    async def old_chat_with_usage(self, message, *, extra_messages=None, **provider_kwargs):
+        return None
+
+    monkeypatch.setattr(LLMCore, "chat_with_usage", old_chat_with_usage)
+    assert not _recorded_tool_feedback()
 
 
 def test_editable_research_probe_accepts_unicode_temp_paths(tmp_path, monkeypatch):

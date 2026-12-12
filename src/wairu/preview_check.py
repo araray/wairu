@@ -85,6 +85,17 @@ def _tool_proposal_validation() -> bool:
     )
 
 
+def _recorded_tool_feedback() -> bool:
+    from llmcore.api import LLMCore
+
+    from wairu.sessions.tool_dispatch import native_tool_feedback_supported
+
+    required = {"retain_tool_requests", "required_tool_result_ids"}
+    return native_tool_feedback_supported(LLMCore) and all(
+        required <= signature(method).parameters.keys() for method in (LLMCore.chat, LLMCore.chat_with_usage)
+    )
+
+
 def _recorded_openrouter_trailer() -> bool:
     from llmcore.providers.openrouter_provider import OpenRouterProvider
     from llmcore.sessions.completion import NativeStreamEvidence
@@ -316,6 +327,7 @@ def preview_report(*, editable: bool = False) -> dict:
         "guarded_chat": _guarded_chat,
         "private_provider_loading": _private_provider_loading,
         "native_tool_proposal_validation": _tool_proposal_validation,
+        "recorded_tool_feedback": _recorded_tool_feedback,
         "recorded_openrouter_trailer": _recorded_openrouter_trailer,
         "recorded_tool_cutoff": _recorded_tool_cutoff,
         "recorded_request_observers": _recorded_request_observers,
