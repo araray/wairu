@@ -287,6 +287,10 @@ class DarwinRecording:
                 from wairu.sessions.darwin_approval import edit_preview_bytes
 
                 edit_preview_bytes(config)
+            if "reviewed_file_undo_bytes" in config:
+                from wairu.sessions.patch_undo import reviewed_file_undo_bytes
+
+                reviewed_file_undo_bytes(config)
             if "headless_grouped_patches" in config:
                 grouped = config["headless_grouped_patches"]
                 if interactive or type(grouped) is not bool or (grouped and config.get("headless_observe_file_edits") is not True):

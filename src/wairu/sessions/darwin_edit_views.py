@@ -7,6 +7,7 @@ from wairu.sessions.darwin_effects import confirmed_grouped_patch
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED, approval_display_state
 from wairu.sessions.journal import JournalWriter, contract_digest
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
+from wairu.sessions.patch_undo import PatchUndo
 
 _EDIT_TOOLS = MUTATING_FILE_TOOLS | {PATCH_FILES}
 _IMAGE_STATES = {"after": "post-image confirmed", "before": "pre-image observed", "diverged": "diverged"}
@@ -16,7 +17,9 @@ def load_darwin_edit_history(db, journal, workspace: str, turn_id: str, stream, 
     from wairu.sessions.darwin_recording import DarwinRecording
 
     recording = DarwinRecording(JournalWriter(journal, workspace, stream["parent"], stream["category"], turn_id))
-    history = DarwinEditHistory(Path(workspace), shared_only=shared_only)
+    sources = {} if shared_only else PatchUndo.darwin_sources(db, workspace)
+    history = DarwinEditHistory(Path(workspace), shared_only=shared_only,
+                                undo_tokens={token for token, turn in sources.items() if turn == turn_id})
     recording.load_in(db, on_receipt=history.observe)
     return recording, history
 
@@ -41,9 +44,10 @@ def _within_workspace(files, workspace):
 
 
 class DarwinEditHistory:
-    def __init__(self, workspace, *, shared_only):
+    def __init__(self, workspace, *, shared_only, undo_tokens):
         self.workspace = workspace
         self.shared_only = shared_only
+        self.undo_tokens = undo_tokens
         self.operations = {}
         self.proofs = {}
 
@@ -132,10 +136,14 @@ class DarwinEditHistory:
                                                if state == "after"],
                 }
                 entry["recorded_patch"] = True
-        elif (image := effect.get("file_edit")) and evidence.get("revision") == image["after"]:
+        elif ((image := effect.get("file_edit")) and effect["state"] in {"succeeded", "failed"}
+              and evidence.get("revision") == image["after"]):
             file = {**image, "path": str(self.workspace / image["path"]), "state": "post-image confirmed"}
             entry.update(files=[file], state="partially applied" if effect["state"] == "failed" else
                          "post-image observed" if recovered else "applied")
+            if effect["id"] in self.undo_tokens and entry["tool"] == effect["tool"] and _within_workspace([file], self.workspace):
+                self.proofs[entry["operation"]] = {"token": effect["id"], "files": [file]}
+                entry["single_file_undo"] = True
         elif (offer := effect.get("editor_handoff")) and evidence.get("editor_outcome") == "acknowledged":
             if files := offer.get("files"):
                 entry["files"] = [{**file, "state": "post-image confirmed"} for file in files]

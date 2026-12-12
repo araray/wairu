@@ -42,7 +42,7 @@ def parse_turn_undo(args: str) -> tuple[str, dict]:
     return turn_id, {"operation": operation, "expected": expected}
 
 
-def _bound_patch(journal, workspace, turn_id, operation):
+def _bound_patch(journal, workspace, turn_id, operation, *, darwin_token=None):
     with journal.transaction() as db:
         db.execute("BEGIN")
         stream = db.execute("SELECT category, parent FROM streams WHERE workspace=? AND id=?",
@@ -51,14 +51,20 @@ def _bound_patch(journal, workspace, turn_id, operation):
             from wairu.sessions.darwin_edit_views import load_darwin_edit_history
 
             _, history = load_darwin_edit_history(db, journal, str(workspace), turn_id, stream)
+            if darwin_token is not None:
+                operation = next((index for index, proof in history.proofs.items() if proof["token"] == darwin_token), None)
+                if operation is None:
+                    raise ValueError("Settle the recorded Darwin edit before undoing its saved images")
             selected = len(history.rows) if operation is None else operation
             if not 1 <= selected <= len(history.rows):
                 raise ValueError("No edit at that operation number")
             entry, _ = history.rows[selected - 1]
             if not (proof := history.proofs.get(selected)):
-                raise ValueError("Select a settled local Darwin patch with confirmed file effects")
+                raise ValueError("Select a settled local Darwin edit with confirmed effects and saved undo images")
             return proof, {"turn": turn_id, "operation": selected, "effect": entry["effect_sequence"],
-                           "result": entry["result_sequence"], "tool": PATCH_FILES}
+                           "result": entry["result_sequence"], "tool": entry["tool"]}
+        if darwin_token is not None:
+            raise ValueError("The original recorded Darwin turn is unavailable in this workspace")
         turn = CodingReceipts(journal, str(workspace), turn_id)
         turn.load_in(db)
     edits = recorded_file_edits(turn)
@@ -85,6 +91,17 @@ def _bound_patch(journal, workspace, turn_id, operation):
         ]}
     return proof, {"turn": turn.id, "operation": selected, "effect": turn.effect_sequences[key],
                    "result": turn.result_sequences[key], "tool": call["name"]}
+
+
+def recorded_darwin_inverse(store, workspace, token, resolve):
+    """A staged snapshot alone cannot authorize undo of a Darwin effect."""
+    with store.journal.transaction() as db:
+        turn = store.darwin_sources(db, store.workspace).get(token)
+    if turn is None:
+        return None
+    proof, source = _bound_patch(store.journal, workspace, turn, None, darwin_token=token)
+    plan, _ = _prepare(store, proof, source, resolve)
+    return plan
 
 
 def _prepare(store, proof, source, resolve):

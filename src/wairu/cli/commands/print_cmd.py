@@ -1594,9 +1594,11 @@ async def _run_headless(
                 from wairu.sessions.darwin_recording import DARWIN_HEADLESS_STREAM_RESEND_VERSION, headless_stream_decision_limit
                 from wairu.sessions.darwin_retry import headless_stream_retry_limit
                 from wairu.sessions.darwin_stream import reflection_context_enabled, supports_native_decision_stream
+                from wairu.sessions.patch_undo import reviewed_file_undo_bytes
 
                 recorded_config = dict(darwin_config or {})
                 recorded_config["reviewed_edit_preview_bytes"] = edit_preview_bytes(recorded_config)
+                recorded_config["reviewed_file_undo_bytes"] = reviewed_file_undo_bytes(recorded_config)
                 recorded_config["reflect_initial_context"] = reflection_context_enabled(
                     recorded_config,
                     supported=getattr(CognitiveCycle, "supports_initial_context_in_reflection", False) is True,

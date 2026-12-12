@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Event
 from uuid import UUID, uuid5
 
-from wairu.plugins.patch_files import PreparedFile, apply_prepared_files, inspect_patch_files
+from wairu.plugins.patch_files import MAX_BYTES, PreparedFile, apply_prepared_files, inspect_patch_files
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import (
     JournalWriter,
@@ -26,12 +26,19 @@ def single_edit_undo_token(turn: str, step: int, call_id: str) -> str:
     return contract_digest({"single_file_undo": turn, "step": step, "call": call_id})[:32]
 
 
-def record_single_edit(journal, workspace, tool, proof, image):
+def reviewed_file_undo_bytes(config: dict, *, default: int = MAX_BYTES) -> int:
+    limit = config.get("reviewed_file_undo_bytes", default)
+    if type(limit) is not int or not 0 <= limit <= MAX_BYTES:
+        raise ValueError(f"reviewed_file_undo_bytes must be an integer from 0 to {MAX_BYTES}.")
+    return limit
+
+
+def record_single_edit(journal, workspace, tool, proof, image, *, darwin_turn=None):
     recorded = image.receipt()
     if any(recorded[key] != proof[key] for key in ("path", "before", "after")):
         return
     try:
-        PatchUndo(journal, workspace).record(proof["undo_token"], (image,), tool=tool)
+        PatchUndo(journal, workspace).record(proof["undo_token"], (image,), tool=tool, darwin_turn=darwin_turn)
     except (OSError, ValueError, sqlite3.Error) as exc:
         logger.warning("Could not retain the native edit's undo images (%s)", type(exc).__name__)
 
@@ -46,7 +53,7 @@ class PatchUndo:
         lease_id = contract_digest({"patch_undo": self.workspace})[:32]
         return JournalWriter(self.journal, self.workspace, "", "patch_undo", lease_id).claim()
 
-    def record(self, token: str, plan: tuple[PreparedFile, ...], *, tool=None) -> None:
+    def record(self, token: str, plan: tuple[PreparedFile, ...], *, tool=None, darwin_turn=None) -> None:
         try:
             with self.journal.transaction(write=True) as db:
                 db.execute("""CREATE TABLE IF NOT EXISTS patch_undo_groups (
@@ -66,6 +73,12 @@ class PatchUndo:
                         token TEXT PRIMARY KEY REFERENCES patch_undo_groups(token) ON DELETE CASCADE, tool TEXT NOT NULL
                     )""")
                     db.execute("INSERT INTO patch_undo_writers VALUES (?, ?)", (token, tool))
+                if darwin_turn is not None:
+                    db.execute("""CREATE TABLE IF NOT EXISTS patch_undo_darwin (
+                        token TEXT PRIMARY KEY REFERENCES patch_undo_groups(token) ON DELETE CASCADE,
+                        turn TEXT NOT NULL
+                    )""")
+                    db.execute("INSERT INTO patch_undo_darwin VALUES (?, ?)", (token, darwin_turn))
                 db.executemany(
                     "INSERT INTO patch_undo_images VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     ((token, seq, str(edit.path), edit.before, edit.after, edit.mode,
@@ -97,6 +110,13 @@ class PatchUndo:
             row = db.execute("""SELECT tool FROM patch_undo_writers JOIN patch_undo_groups USING(token)
                 WHERE token=? AND workspace=?""", (token, self.workspace)).fetchone()
             return row["tool"] if row is not None else None
+
+    @staticmethod
+    def darwin_sources(db, workspace: str) -> dict[str, str]:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='patch_undo_darwin'").fetchone():
+            return {}
+        return dict(db.execute("""SELECT token, turn FROM patch_undo_darwin JOIN patch_undo_groups USING(token)
+            WHERE workspace=?""", (workspace,)))
 
     def inverse_plan(self, token: str, resolve, *, approved=None, applied_paths=None) -> tuple[PreparedFile, ...]:
         with self.journal.transaction() as db:

@@ -282,13 +282,16 @@ class UndoManager:
         )
 
     def _undo_patch(self, group, resolve, *, tool=None) -> UndoResult:
+        from wairu.sessions.turn_undo import recorded_darwin_inverse
+
         if resolve is None:
             return UndoResult(ok=False, message="The current session does not allow local patch undo.")
         try:
             with self._patches.claim():
                 if self._patches.latest() != group:
                     return UndoResult(ok=False, message="Undo history changed. Use /undo again to inspect the latest patch.")
-                plan, payload = self._patches.reverse(group[0], resolve)
+                inverse = recorded_darwin_inverse(self._patches, self.workspace, group[0], resolve) if tool else None
+                plan, payload = self._patches.reverse(group[0], resolve, plan=inverse)
         except CoordinatorBusy:
             return UndoResult(ok=False, message="A patch operation is still running in this workspace.")
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:

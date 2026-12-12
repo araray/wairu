@@ -43,6 +43,7 @@ from wairu.sessions.darwin_response import INTERACTIVE_DARWIN_RESPONSE_VERSION, 
 from wairu.sessions.darwin_retry import SHARED_PROVIDER_RETRY
 from wairu.sessions.darwin_approval import edit_preview_bytes
 from wairu.sessions.darwin_shared_review import DEFAULT_REVIEW_BYTES
+from wairu.sessions.patch_undo import reviewed_file_undo_bytes
 from wairu.sessions.darwin_stream import (
     DARWIN_INTERRUPTED_MESSAGE,
     DEFAULT_NATIVE_DECISION_STREAM_BYTES,
@@ -205,7 +206,8 @@ async def start_recorded_darwin(
     history_recall = DialogueRecall.from_config(cfg)
     limits = DarwinHeadlessLimits.from_config(cfg, surface="repl")
     darwin_config = {"headless_resume_snapshot": cfg.get("headless_resume_snapshot", {}),
-                     "reviewed_edit_preview_bytes": edit_preview_bytes(cfg)}
+                     "reviewed_edit_preview_bytes": edit_preview_bytes(cfg),
+                     "reviewed_file_undo_bytes": reviewed_file_undo_bytes(cfg)}
     share_reviews = cfg.get("repl_share_approvals", False)
     if type(share_reviews) is not bool:
         raise ValueError("[wairu.darwin].repl_share_approvals must be a boolean.")

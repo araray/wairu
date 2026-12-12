@@ -2003,6 +2003,58 @@ main()
                                      "--operation", "1", "--json").stdout) == history
 
 
+def test_avui_undoes_a_single_recorded_darwin_edit_after_reopening(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "candidate.txt"
+    source.write_bytes(b"ORIGINAL\r\n")
+    provider = Script()
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Apply the exact candidate edit.\n2. Report the change."
+        if len(provider.requests) == 2:
+            return "single-edit", "patch_file", {"path": source.name, "old_string": "ORIGINAL", "new_string": "REVIEWED"}
+        return "Final Answer: The single edit is complete."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text() + "repl_record_turns = true\n")
+        command = [str(entry), "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "single-edit-undo"]
+        with Peer(command, env, workspace, 50, tmp_path / "owner.log", screen=True) as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Apply a single exact edit to the candidate.\r")
+            peer.terminal(b"/allow 1")
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"The single edit is complete.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        turn = _recorded_darwin_status(workspace, env, profile)["turn_id"]
+        assert not provider.failures and source.read_bytes() == b"REVIEWED\r\n"
+
+    with Peer(command, env, workspace, 50, tmp_path / "undo.log", screen=True) as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(f"/diff {turn}\r".encode())
+        peer.terminal(b"u undo preview")
+        peer.send(b"u")
+        peer.terminal(b"a applies undo")
+        peer.send(b"a")
+        peer.terminal(b"Restored the selected edit.")
+        assert source.read_bytes() == b"ORIGINAL\r\n"
+        peer.kill()
+
+
 @pytest.mark.parametrize("cut_listener", [False, True], ids=["live", "lost-decision-reply"])
 def test_avui_attaches_to_a_shared_darwin_review(tmp_path, monkeypatch, cut_listener):
     pytest.importorskip("avui")

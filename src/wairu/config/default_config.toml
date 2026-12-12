@@ -223,6 +223,8 @@ repl_read_observation_bytes = 0
 headless_read_observation_bytes = 0
 # Save the exact diff of a durable Darwin file review. Zero disables local diff capture.
 reviewed_edit_preview_bytes = 65536
+# Retain exact images for reviewed local single-file undo. Zero disables capture on new turns.
+reviewed_file_undo_bytes = 4194304
 # Carry the admitted run context into model reflection on compatible llmcore.
 # reflect_initial_context = true
 

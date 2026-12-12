@@ -1166,11 +1166,15 @@ main()
     "stream-decision",
 ])
 def test_headless_darwin_continues_a_policy_approved_file_edit(tmp_path, boundary):
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.undo import UndoManager
+
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     target = workspace / "candidate.txt"
     if boundary != "create":
-        target.write_text("BEFORE\n")
+        target.write_bytes(b"BEFORE\r\n" if boundary == "post-image" else b"BEFORE\n")
+        target.chmod(0o640)
     barrier, hook_ledger, release = (tmp_path / name for name in ("edit", "hook-calls", "release-hook"))
     tool, arguments = "patch_file", {"path": target.name, "old_string": "BEFORE", "new_string": "AFTER"}
     if boundary == "create":
@@ -1258,6 +1262,12 @@ main()
         def run(*args):
             return invoke(workspace, env, profile, *args, timeout=90)
 
+        undo = UndoManager(workspace, journal=SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"))
+
+        def resolve(path, *, write):
+            assert path == str(target) and write
+            return target
+
         try:
             turn = cut(workspace, env, profile, [*options, "-p", "Edit the candidate and report the result."],
                        barrier.is_file, cli=launcher, timeout=120)
@@ -1288,6 +1298,9 @@ main()
                 assert status["effect"]["state"] == "started" and not hook_ledger.exists()
         else:
             assert status["pending_file_observation"] == {"effect": status["effect"]["id"], "tool": tool, "iteration": 1}
+        if boundary in {"post-image", "diverged"}:
+            unresolved = undo.undo_last(resolve_single=lambda _: resolve)
+            assert not unresolved.ok and "Settle the recorded Darwin edit" in unresolved.message
 
         resume = ("--resume-turn", turn, "--output-format", "json")
         if boundary == "diverged":
@@ -1349,6 +1362,26 @@ main()
             replay = run(*resume)
             assert replay.returncode == 0 and json.loads(replay.stdout) == outcome
             assert len(provider.requests) == calls and verifier_ledger.read_text() == "verified\n"
+        if boundary in {"post-image", "partial", "create"}:
+            saved = run("turn", "diff", turn, "--json")
+            assert saved.returncode == 0, saved.stderr
+            assert json.loads(saved.stdout)["selected"]["single_file_undo"]
+            calls = len(provider.requests)
+            if boundary == "create":
+                assert undo.undo_last(resolve_single=lambda _: resolve).ok
+                assert not target.exists()
+            else:
+                preview = undo.undo_patch_at(turn, resolve_tool=lambda _: resolve, operation=1)
+                assert preview["state"] == "ready" and preview["tool"] == tool
+                result = undo.undo_patch_at(turn, resolve_tool=lambda _: resolve, operation=1, expected=preview["digest"])
+                assert result["state"] == "applied"
+                assert target.read_bytes() == (b"BEFORE\r\n" if boundary == "post-image" else b"BEFORE\n")
+                if os.name != "nt":
+                    assert target.stat().st_mode & 0o777 == 0o640
+            assert len(provider.requests) == calls
+            finished = json.loads(run("turn", "diff", turn, "--json").stdout)
+            assert not finished["selected"]["single_file_undo"]
+            assert finished["through_seq"] == json.loads(saved.stdout)["through_seq"]
 
 
 @pytest.mark.parametrize("interrupt_stale", [False, True], ids=["changed-source", "restored-source"])
@@ -1655,7 +1688,7 @@ def test_headless_darwin_advertises_grouped_patches_only_when_allowed(tmp_path, 
         assert all("patch_files" not in names for names in advertised)
 
 
-@pytest.mark.parametrize("retention", ["paged", "disabled", "credential-context"])
+@pytest.mark.parametrize("retention", ["paged", "disabled", "credential-context", "no-undo"])
 def test_headless_darwin_diff_retains_only_allowed_review_text(tmp_path, retention):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -1681,6 +1714,8 @@ def test_headless_darwin_diff_retains_only_allowed_review_text(tmp_path, retenti
         env["WAIRU_REVIEW_FIXTURE_SECRET"] = credential
         if retention == "disabled":
             profile.write_text(profile.read_text() + "reviewed_edit_preview_bytes = 0\n")
+        if retention == "no-undo":
+            profile.write_text(profile.read_text() + "reviewed_file_undo_bytes = 0\n")
         result = invoke(workspace, env, profile, "--engine", "darwin", "--record-turn", "--allowed-tools", "patch_file",
                         "--output-format", "json", "-p", "Change the first line and keep the rest.")
         assert result.returncode == 0 and not provider.failures, (result.stdout, result.stderr, provider.failures)
@@ -1692,7 +1727,8 @@ def test_headless_darwin_diff_retains_only_allowed_review_text(tmp_path, retenti
         assert first.returncode == 0 and credential not in first.stdout, first.stderr
         original = json.loads(first.stdout)["selected"]
         assert original["state"] == "applied" and original["files"][0]["state"] == "post-image confirmed"
-        if retention == "paged":
+        assert original["single_file_undo"] == (retention in {"paged", "disabled"})
+        if retention in {"paged", "no-undo"}:
             assert original["page_count"] == 2 and original["has_reviewed_diff"]
             second = json.loads(invoke(workspace, env, profile, *options, "--page", "2").stdout)["selected"]
             diff = original["reviewed_diff"] + second["reviewed_diff"]

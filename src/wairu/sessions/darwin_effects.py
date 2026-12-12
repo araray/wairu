@@ -912,6 +912,29 @@ class DarwinEffectCheckpoint:
     async def commit_grouped_patch(self, receipt: dict, plan):
         return await self.grouped_patch.commit(plan, receipt["patch_files"]["token"], self._manager.writer.journal)
 
+    def file_undo_capture(self, receipt, preview):
+        from wairu.sessions.patch_undo import record_single_edit, reviewed_file_undo_bytes
+
+        if (not self.turn_id or self._manager.opening.get("editor_buffer_guard")
+                or not (image := receipt.get("file_edit")) or preview.image_bytes is None
+                or self._safe_hook_evidence is None):
+            return None
+        limit = reviewed_file_undo_bytes(self._manager.opening["darwin_config"], default=0)
+        if not 0 < preview.image_bytes <= limit:
+            return None
+        workspace = Path(self.workspace)
+        proof = {**image, "path": str(workspace / image["path"]), "undo_token": receipt["id"]}
+
+        def capture(staged):
+            # Check both complete images. A limited diff can omit a credential elsewhere in the file.
+            before = staged.before.decode("utf-8") if staged.before is not None else ""
+            after = staged.after.decode("utf-8")
+            if self._safe_hook_evidence(proof["path"], before, after):
+                record_single_edit(self._manager.writer.journal, workspace, receipt["tool"], proof, staged,
+                                   darwin_turn=self.turn_id)
+
+        return capture
+
     def _verify_editor_action(self, receipt, binding):
         from llmcore.agents.cognitive.models import ActResumeCheckpoint
 
