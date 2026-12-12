@@ -846,8 +846,28 @@ main()
         assert f"Journal #{skipped['sequence']} · Post-tool hook skipped · agent_council · unknown" in timeline.stdout
 
 
-@pytest.mark.parametrize("shared", [False, True], ids=["owner-only", "lost-companion-reply"])
-def test_avui_steers_a_recorded_darwin_turn_without_changing_its_approval(tmp_path, monkeypatch, shared):
+_CUT_CONTROL_REPLY = """\
+import json
+import os
+import sys
+from wairu.cli.main import main
+from wairu.host.protocol import HostConnection
+
+method = sys.argv.pop(1)
+reply = HostConnection.reply
+def cut_after_commit(self, frame):
+    result = reply(self, frame)
+    if json.loads(frame).get('method') == method and 'result' in json.loads(result):
+        os._exit(72)
+    return result
+
+HostConnection.reply = cut_after_commit
+main()
+"""
+
+
+@pytest.mark.parametrize("mode", ["owner-only", "lost-companion-reply", "mixed-lost-companion-reply"])
+def test_avui_steers_a_recorded_darwin_turn_without_changing_its_approval(tmp_path, monkeypatch, mode):
     pytest.importorskip("avui")
     from tests.integration.test_companion_socket import local_host, ready_socket
     from wairu.sessions.journal import SessionJournal
@@ -856,6 +876,7 @@ def test_avui_steers_a_recorded_darwin_turn_without_changing_its_approval(tmp_pa
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
 
+    shared, mixed = mode != "owner-only", mode.startswith("mixed")
     entry = str(Path(sys.executable).with_name("wairu"))
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -880,25 +901,18 @@ def test_avui_steers_a_recorded_darwin_turn_without_changing_its_approval(tmp_pa
         return "Final Answer: The steered edit settled."
 
     provider.answer = answer
-    cut = """\
-import json
-import os
-from wairu.cli.main import main
-from wairu.host.protocol import HostConnection
-reply = HostConnection.reply
-def cut_after_commit(self, frame):
-    result = reply(self, frame)
-    if json.loads(frame).get('method') == 'turn.steer' and 'result' in json.loads(result):
-        os._exit(72)
-    return result
-HostConnection.reply = cut_after_commit
-main()
-"""
     socket_path = tmp_path / "host.sock"
 
     async def feed(listener, turn):
         async with ready_socket(listener, socket_path, workspace) as client:
             return await client.darwin_activity(turn)
+
+    async def controls(listener, anchor, through=None):
+        async with ready_socket(listener, socket_path, workspace) as client:
+            pages = [page async for page in client.conversation_pages(
+                anchor, through_position=through, include_darwin=True, include_controls=True,
+            )]
+            return pages[-1]["controls"]
 
     with replacement.serve(provider) as endpoint, ExitStack() as resources:
         env, profile = profile_for(tmp_path, endpoint)
@@ -908,15 +922,20 @@ main()
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_share_approvals = true\n"
                            f"repl_shared_steering = {str(shared).lower()}\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        if mixed:
+            from tests.unit.test_session_history import add_turn
+
+            anchor = add_turn(journal, "steering-owner", "Earlier Lite task.", "Earlier Lite answer.", workspace=str(workspace))
         command = [entry, "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "steering-owner"]
-        launcher = (sys.executable, "-B", "-c", cut, "host") if shared else (entry, "host")
+        launcher = (sys.executable, "-B", "-c", _CUT_CONTROL_REPLY, "turn.steer", "host") if shared else (entry, "host")
         host = resources.enter_context(local_host(workspace, env["HOME"], socket_path, command=launcher, env=env))
         owner = resources.enter_context(Peer(command, env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "owner.log"))
         owner.terminal(b"Enter sends")
         owner.send(b"Apply the exact fixture edit and report its outcome.\r")
         owner.terminal(b"/allow 1")
-        [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+        [row] = [item for item in json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+                 if item.get("engine") == "darwin"]
         turn = row["id"]
         original = asyncio.run(feed(host, turn))
         assert original["steering_enabled"] is shared and original["review"]
@@ -925,9 +944,17 @@ main()
         [owner_receipt] = steering_receipts(journal, str(workspace), turn)
         assert owner_receipt["state"] == "queued"
 
-        attach = [entry, "turn", "attach", turn, "--socket", str(socket_path)]
+        attach = [entry, "turn", "attach", anchor if mixed else turn, "--socket", str(socket_path)]
+        if mixed:
+            attach.extend(("--conversation", "--include-darwin"))
+            assert asyncio.run(controls(host, anchor, through=1)) is None
+            assert asyncio.run(controls(host, anchor)) == {
+                "turn_id": turn, "engine": "darwin", "steering_at": original["through_seq"], "interrupt": None,
+            }
         viewer_env = {**env, "XDG_DATA_HOME": str(tmp_path / "viewer-data")}
-        viewer = resources.enter_context(Peer(attach, viewer_env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "viewer.log"))
+        viewer = resources.enter_context(Peer(
+            attach, viewer_env, workspace, COORDINATION_TERMINAL_TIMEOUT, tmp_path / "viewer.log", screen=mixed,
+        ))
         if shared:
             viewer.terminal(b"Ctrl+S steer")
             viewer.send(b"/steer " + second + b"\r")
@@ -935,8 +962,14 @@ main()
             viewer.terminal(b"reply unavailable. Retry the unchanged correction")
             queued = steering_receipts(journal, str(workspace), turn)
             assert len(queued) == 2 and [row["state"] for row in queued] == ["queued", "queued"]
-            host = resources.enter_context(local_host(workspace, env["HOME"], socket_path, command=(entry, "host"), env=env))
-            viewer.terminal(b"Ctrl+S steer")
+            readonly = ("--read-only",) if mixed else ()
+            host = resources.enter_context(local_host(
+                workspace, env["HOME"], socket_path, *readonly, command=(entry, "host"), env=env,
+            ))
+            if mixed:
+                viewer.visible("Mixed transcript connected", "retry the unchanged correction")
+            else:
+                viewer.terminal(b"Ctrl+S steer")
             viewer.send(b"\r")
             viewer.terminal(b"queued for the next model step")
             assert steering_receipts(journal, str(workspace), turn) == queued
@@ -2419,7 +2452,7 @@ main()
 
 
 @pytest.mark.parametrize("boundary", [
-    "provider-response", "waiting", "operator-waiting", "companion-waiting", "denied",
+    "provider-response", "waiting", "operator-waiting", "companion-waiting", "companion-mixed-waiting", "denied",
     "directory-changed", "admitted", "operator-admitted", "companion-admitted",
     "settled", "settled-success", "filtered-exit",
     "settled-post-hook", "skip-post-hook", "before-post-hook", "private-post-hook", "repeat-post-hook-cut",
@@ -2434,8 +2467,9 @@ def test_avui_recovers_ordinary_local_shell(tmp_path, monkeypatch, boundary):
     from replacement_interactive import Peer
 
     companion_pause = boundary.startswith("companion-")
+    mixed_pause = boundary == "companion-mixed-waiting"
     operator_stop = companion_pause or boundary.startswith("operator-")
-    boundary = boundary.removeprefix("operator-").removeprefix("companion-")
+    boundary = boundary.removeprefix("operator-").removeprefix("companion-").removeprefix("mixed-")
     skip_hook = boundary == "skip-post-hook"
     private_hook = boundary == "private-post-hook"
     repeat_cut = boundary == "repeat-post-hook-cut"
@@ -2666,8 +2700,33 @@ main()
             if operator_stop:
                 if companion_pause:
                     live = _recorded_darwin_status(workspace, env, profile)
-                    queued = invoke(workspace, env, profile, "turn", "pause", live["turn_id"], "--at", str(live["through_seq"]))
-                    assert json.loads(queued.stdout)["state"] in {"queued", "paused"}
+                    if mixed_pause:
+                        from tests.integration.test_companion_socket import local_host
+
+                        pause_socket = tmp_path / "pause.sock"
+                        listener = observers.enter_context(local_host(
+                            workspace, env["HOME"], pause_socket,
+                            command=(sys.executable, "-B", "-c", _CUT_CONTROL_REPLY, "turn.pause", "host"), env=env,
+                        ))
+                        attach = [str(entry), "turn", "attach", live["turn_id"], "--socket", str(pause_socket),
+                                  "--conversation", "--include-darwin"]
+                        follower_env = {**env, "XDG_DATA_HOME": str(tmp_path / "follower-data")}
+                        with Peer(attach, follower_env, workspace, timeout, tmp_path / "pause.log", screen=True) as follower:
+                            follower.visible("Ctrl+C or /pause")
+                            follower.send(b"\x03")
+                            assert listener.wait(timeout=10) == 72
+                            follower.visible("Pause reply unavailable")
+                            observers.enter_context(local_host(
+                                workspace, env["HOME"], pause_socket, "--read-only", command=(str(entry), "host"), env=env,
+                            ))
+                            follower.visible("Mixed transcript connected", "repeat /pause")
+                            follower.send(b"\x03")
+                            follower.visible("Darwin turn paused")
+                            follower.send(b"\x11")
+                            assert follower.process.wait(timeout=10) == 0
+                    else:
+                        queued = invoke(workspace, env, profile, "turn", "pause", live["turn_id"], "--at", str(live["through_seq"]))
+                        assert json.loads(queued.stdout)["state"] in {"queued", "paused"}
                     peer.terminal(b"Darwin turn paused. Use /recovery")
                 else:
                     peer.send(b"/cancel\r" if boundary == "waiting" else b"\x03")

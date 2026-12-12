@@ -5,11 +5,13 @@ from base64 import b64encode
 from hashlib import sha256
 
 from wairu.host.protocol import MAX_FRAME, HostError
+from wairu.sessions.coding_receipts import pending_interactive_in
 from wairu.sessions.conversation_index import (
     INTERACTIVE_DARWIN_RECORDING,
     conversation_parent,
     conversation_positions,
     conversation_tail,
+    pending_interactive_darwin_in,
 )
 from wairu.sessions.darwin_recording import DARWIN_RECORDING
 from wairu.sessions.response_schema import response_failure_text
@@ -26,7 +28,9 @@ from wairu.sessions.transcript_tool_text import (
     TOOL_TEXT_KIND,
     visible_tool_text,
 )
-from wairu.sessions.turn_steering import delivered_steering
+from wairu.sessions.turn_cancellation import cancel_target
+from wairu.sessions.turn_pausing import pause_target
+from wairu.sessions.turn_steering import attached_steering_at, delivered_steering
 from wairu.spec_verification import spec_completion_summary
 
 _PREVIEW_LIMIT = 8 * 1024
@@ -190,7 +194,22 @@ def read_page(db, workspace, turn, after, through, limit, *, include_tool_text=F
     }
 
 
-def read_conversation(db, workspace, anchor, after, through, limit, *, include_tool_text=False, include_darwin=False):
+def _mixed_turn_controls(db, workspace, parent):
+    if turn := pending_interactive_in(db, workspace, parent):
+        engine, action, target = "lite", "cancel", cancel_target(db, workspace, turn)
+    elif turn := pending_interactive_darwin_in(db, workspace, parent):
+        engine, action, target = "darwin", "pause", pause_target(db, workspace, turn)
+    else:
+        return None
+    interrupt = {"action": action, "at": target["at"], "state": target["state"]} if target["state"] != "idle" else None
+    steering = attached_steering_at(db, workspace, turn)
+    if interrupt is None and steering is None:
+        return None
+    return {"turn_id": turn, "engine": engine, "steering_at": steering, "interrupt": interrupt}
+
+
+def read_conversation(db, workspace, anchor, after, through, limit, *, include_tool_text=False, include_darwin=False,
+                      include_controls=False):
     """Follow a recorded parent across turns, including after an archive."""
     parent = conversation_parent(db, workspace, anchor, include_darwin=include_darwin)
     if parent is None:
@@ -217,11 +236,14 @@ def read_conversation(db, workspace, anchor, after, through, limit, *, include_t
             ORDER BY position""",
         (*bindings, *scope, after, end),
     )
-    return {
+    view = {
         "anchor_turn_id": anchor, "through_position": through,
         **({"include_darwin": True} if include_darwin else {}),
         **_project(db, workspace, rows, after, end, through, include_tool_text=include_tool_text),
     }
+    if include_controls:
+        view["controls"] = _mixed_turn_controls(db, workspace, parent) if view["next_after"] == tail else None
+    return view
 
 
 def window_approvals(db, workspace, turn, after, *, parent=None, include_darwin=False):

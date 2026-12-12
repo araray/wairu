@@ -2112,7 +2112,8 @@ def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(
 
 
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
-def test_attached_cancel_reuses_receipt_after_lost_reply_during_live_model(workspace):
+@pytest.mark.parametrize("mixed", [False, True], ids=["lite", "mixed"])
+def test_attached_cancel_reuses_receipt_after_lost_reply_during_live_model(workspace, mixed):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
 
@@ -2135,22 +2136,25 @@ def test_attached_cancel_reuses_receipt_after_lost_reply_during_live_model(works
             def replace_listener():
                 nonlocal successor
                 assert listener.wait(timeout=5) == 97
-                successor = stack.enter_context(local_host(workspace, workspace, endpoint))
+                readonly = ("--read-only",) if mixed else ()
+                successor = stack.enter_context(local_host(workspace, workspace, endpoint, *readonly))
                 return b""
 
             command = [
                 sys.executable, "-c", "from wairu.cli.main import main; main()",
                 "turn", "attach", turn.id, "--socket", str(endpoint), "--conversation",
             ]
+            if mixed:
+                command.append("--include-darwin")
             run_terminal_case(
                 command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
                 [
-                    (b"Response in progress.", b"/cancel\r"),
+                    (b"Ctrl+C or /cancel" if mixed else b"Response in progress.", b"/cancel\r"),
                     (b"unavailable", replace_listener),
-                    (b"watching conversation", b"\r"),
+                    (b"Mixed transcript connected" if mixed else b"watching conversation", b"\r"),
                     (b"cancelled and archived", b"\x11"),
                 ],
-                cwd=workspace, dimensions=(24, 80), line_input=False,
+                cwd=workspace, dimensions=(24, 80), line_input=False, visible=mixed,
             )
             stopped = _turn(workspace)
             assert stopped.cancelled and stopped.archived
@@ -2358,7 +2362,8 @@ _interactive_host(Path.cwd(), sys.argv[1:], None, Event(), None, False, terminal
     assert (workspace / "requests").read_text().splitlines() == ["after archive", FIRST_STEER, SECOND_STEER]
 
 
-def test_attached_steering_preserves_an_exact_pending_patch_approval(workspace, monkeypatch):
+@pytest.mark.parametrize("mixed", [False, True], ids=["lite-sdk", "mixed-terminal"])
+def test_attached_steering_preserves_an_exact_pending_patch_approval(workspace, monkeypatch, mixed):
     monkeypatch.setenv("HOME", str(workspace))
     _seed_conversation(workspace)
     with (workspace / "fixture.toml").open("a") as config:
@@ -2371,13 +2376,35 @@ def test_attached_steering_preserves_an_exact_pending_patch_approval(workspace, 
         turn = _eventually(owner, output, lambda: _pending(workspace))
         [approval] = turn.status()["pending_approvals"]
         command = uuid4().hex
+        if mixed:
+            pytest.importorskip("avui")
+            from tests.unit.test_avui_app import run_terminal_case
+            from wairu.sessions.turn_steering import steering_receipts
+
+            observer = workspace / "observer-home"
+            observer.mkdir()
+            with TemporaryDirectory(prefix="wairu-mixed-steer-") as directory:
+                socket_path = Path(directory) / "host.sock"
+                with local_host(workspace, workspace, socket_path):
+                    attach = [sys.executable, "-c", "from wairu.cli.main import main; main()", "turn", "attach",
+                              turn.id, "--conversation", "--include-darwin", "--socket", str(socket_path)]
+                    run_terminal_case(
+                        attach, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+                        [(b"Ctrl+S steer", FIRST_STEER.encode() + b"\x13"),
+                         (b"Steering queued for the next model step", b"\x11")],
+                        cwd=workspace, dimensions=(24, 100), line_input=False, visible=True,
+                    )
+            [steering] = steering_receipts(turn.journal, str(workspace), turn.id)
+            assert steering["state"] == "queued" and steering["at"] == turn.tail
+            command = steering["command_id"]
 
         async def queue_and_approve():
             target = {"turn_id": turn.id, "request_id": approval["request_id"]}
             async with connect_host(workspace, command=HOST) as client:
                 review = await client.call("interaction.read", **target)
                 at = review["through_seq"]
-                queued = await client.steer_turn(turn.id, command, at=at, text=FIRST_STEER)
+                queued = (await client.turn_steering(turn.id, command) if mixed
+                          else await client.steer_turn(turn.id, command, at=at, text=FIRST_STEER))
                 assert queued["state"] == "queued"
                 assert review == await client.call("interaction.read", **target)
                 decision = await client.call(

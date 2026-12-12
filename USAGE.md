@@ -14861,6 +14861,15 @@ or enter `/allow POSITION` or `/deny POSITION` after reviewing it.
 If the reply is lost, repeat the same choice to check the original receipt.
 Read-only hosts can show shared reviews. Darwin reviews that were offered
 locally remain with the owner.
+
+In the same mixed view, type a correction and press **Ctrl+S** or use
+`/steer TEXT` when the active turn allows companion steering. **Ctrl+C**
+runs the stop control displayed by the terminal. It uses `/cancel` for
+recorded Lite or `/pause` for Darwin when the owner enabled shared pause.
+Darwin retains the turn for `/resume-turn` in the owning terminal.
+After a lost reply, repeat the same control or unchanged correction.
+A read-only listener can confirm an already recorded receipt.
+
 In Python, pass `include_darwin=True` to `conversation_pages` and to text
 or structured-response reads that use these positions. For question
 discovery, use `pending_question(ANCHOR_ID, conversation=True, include_darwin=True)`.

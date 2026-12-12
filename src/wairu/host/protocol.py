@@ -120,6 +120,7 @@ class HostConnection:
                     "darwin_questions": 1,
                     "question_conversation_mixed": 1,
                     "transcript_mixed": 1,
+                    "mixed_turn_controls": 1,
                     "response_schema": 1,
                 }
                 self.negotiated = True

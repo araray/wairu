@@ -5,6 +5,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
 from time import time_ns
 from uuid import uuid4
 
@@ -61,6 +62,7 @@ _SYSTEM_ROWS = {
 _APPROVAL_BYTES = 128 * 1024
 _BACKGROUND_PAGE_SIZE = 8
 _PAUSE_REPLY_UNAVAILABLE = "Pause reply unavailable. Retry /pause after reconnecting"
+_CANCEL_REPLY_UNAVAILABLE = "Cancellation reply unavailable. Retry /cancel after reconnecting"
 _STEER_REPLY_UNAVAILABLE = "Steering reply unavailable. Retry the unchanged correction after reconnecting"
 _RESEND_REPLY_UNAVAILABLE = "Reply unavailable. Repeat the same /retry-provider command after reconnecting"
 _ANSWER_REPLY_UNAVAILABLE = "Answer reply unavailable. Repeat the unchanged answer after reconnecting"
@@ -137,6 +139,7 @@ class TurnObserver:
         self.steering = None
         self.unconfirmed_steer = None
         self.darwin_steering_at = None
+        self.mixed_steering_target = None
         self.provider_retry_review = None
         self.provider_retry_unconfirmed = False
         self.archive_review = None
@@ -174,7 +177,7 @@ class TurnObserver:
         self.composer = DraftComposer(
             WidgetConfig("turn-command", focusable=True, tab_index=1),
             suspend=getattr(self.app, "suspend_for", None), notice=lambda message: self.notices.announce(message),
-            steering=not include_darwin,
+            steering=True,
         )
         self.composer.set_submission_handler(self._submit)
         self.status = Label("Connecting to shared host…")
@@ -333,6 +336,8 @@ class TurnObserver:
         if self.conversation:
             if self.include_darwin:
                 options["include_darwin"] = True
+                if follow and client.hello.get("mixed_turn_controls") == 1:
+                    options["include_controls"] = True
             return client.conversation_pages(self.turn_id, after_position=after, through_position=through, **options)
         return client.transcript_pages(self.turn_id, after_seq=after, through_seq=through, **options)
 
@@ -440,15 +445,7 @@ class TurnObserver:
                                 if receipt["state"] != "queued":
                                     self.goal_run_watch = None
                                     self.notices.announce(format_goal_run_request(receipt))
-                            if (
-                                "turn.cancel.status" in methods and self.cancellation and not self.action
-                                and self.cancellation["state"] in ("queued", "stopped")
-                            ):
-                                current = await client.turn_cancellation(
-                                    self.cancellation["turn_id"], self.cancellation["command_id"],
-                                )
-                                if current != self.cancellation:
-                                    self._show_cancellation(current)
+                            await self._refresh_cancellation(client)
                             await self._refresh_pause(client)
                             await self._refresh_steering(client)
                         # A lost decision reply may remain unconfirmed even
@@ -462,6 +459,8 @@ class TurnObserver:
                 self._show_live(disconnected=True)
                 if self.unconfirmed_pause is not None:
                     self.status.set_text(_PAUSE_REPLY_UNAVAILABLE)
+                elif self.unconfirmed_cancel is not None:
+                    self.status.set_text(_CANCEL_REPLY_UNAVAILABLE)
                 elif self.unconfirmed_steer is not None:
                     self.status.set_text(_STEER_REPLY_UNAVAILABLE)
                 elif self.provider_retry_unconfirmed:
@@ -476,6 +475,7 @@ class TurnObserver:
             finally:
                 self.client = None
                 self.darwin_steering_at = None
+                self.mixed_steering_target = None
 
     async def _follow_mixed(self, client):
         if client.hello.get("transcript_mixed") != 1:
@@ -499,21 +499,52 @@ class TurnObserver:
                 self.ready_position = self.cursor
                 connected = self.client is None
                 if connected:
-                    writable = ((questions and "question.answer" in methods)
-                                or (approvals and "darwin.review.decide" in methods))
+                    writable = any(method in methods for method in (
+                        "question.answer", "interaction.decide", "darwin.review.decide", "turn.steer", "turn.pause", "turn.cancel",
+                    ))
                     label = "writable host" if writable else "read-only"
                     if self.unconfirmed_answer is not None:
                         label = "repeat the unchanged answer to check its receipt"
                     elif self.unconfirmed is not None:
                         label = "repeat the same decision to check its receipt"
+                    elif self.unconfirmed_pause is not None:
+                        label = "repeat /pause to check its receipt"
+                    elif self.unconfirmed_cancel is not None:
+                        label = "repeat /cancel to check its receipt"
+                    elif self.unconfirmed_steer is not None:
+                        label = "retry the unchanged correction to check its receipt"
                     self.status.set_text(self.approval_message or f"Mixed transcript connected · {label}")
                     self.client = client
+                self._mixed_control_targets(page.get("controls"), methods, hint)
                 if not self.action:
                     pending = await client.mixed_pending_approvals(self.turn_id) if approvals else ()
                     self.pending = {row["position"]: row for row in pending if row["position"] <= self.cursor}
                     self._sync_approval_notices()
                 if questions and "question.pending" in methods and not self.action:
                     await self._refresh_question(client, reconnect=connected)
+                await self._refresh_cancellation(client)
+                await self._refresh_pause(client)
+                await self._refresh_steering(client)
+
+    def _mixed_control_targets(self, controls, methods, hint):
+        self.mixed_steering_target = self.cancel_target = self.pause_target = None
+        if controls:
+            turn, at = controls["turn_id"], controls["steering_at"]
+            if at is not None and "turn.steer" in methods:
+                self.mixed_steering_target = (turn, at)
+            if interrupt := controls["interrupt"]:
+                target = {"turn_id": turn, "at": interrupt["at"], "state": interrupt["state"]}
+                if interrupt["action"] == "pause" and "turn.pause" in methods:
+                    self.pause_target = target
+                elif interrupt["action"] == "cancel" and "turn.cancel" in methods:
+                    self.cancel_target = target
+        if self.mixed_steering_target or self.unconfirmed_steer:
+            hint = f"Ctrl+S steer · {hint}"
+        if self.unconfirmed_pause or (self.pause_target and self.pause_target["state"] == "ready"):
+            hint = f"Ctrl+C or /pause · {hint}"
+        elif self.unconfirmed_cancel or (self.cancel_target and self.cancel_target["state"] == "ready"):
+            hint = f"Ctrl+C or /cancel · {hint}"
+        self.help.set_text(hint)
 
     async def _follow_darwin(self, client):
         try:
@@ -609,7 +640,10 @@ class TurnObserver:
         if self.approval_view is not None:
             asyncio.get_running_loop().call_soon(self.approval_view.back)
             return True
-        if self.darwin and (self.unconfirmed_pause or (self.pause_target and self.pause_target["state"] == "ready")):
+        if self.unconfirmed_pause or (
+            not self.unconfirmed_cancel and (self.darwin or self.include_darwin)
+            and self.pause_target and self.pause_target["state"] == "ready"
+        ):
             self._submit("/pause", self._interrupt_result)
             return True
         if not self.unconfirmed_cancel and (not self.cancel_target or self.cancel_target["state"] == "idle"):
@@ -641,9 +675,17 @@ class TurnObserver:
                         allowed.update(FORM_COMMANDS, ("/questions", "/question", "/withdraw"))
                     if "conversation.approvals" in self.client.hello["capabilities"]:
                         allowed.update(("/review", "/allow", "/deny"))
+                    if self.client.hello.get("mixed_turn_controls") == 1:
+                        allowed.update(("/pause", "/cancel", "/steer"))
                 if self.unconfirmed is not None:
                     allowed.update(("/allow", "/deny"))
-                if steer or command not in allowed:
+                if self.unconfirmed_pause is not None:
+                    allowed.add("/pause")
+                if self.unconfirmed_cancel is not None:
+                    allowed.add("/cancel")
+                if self.unconfirmed_steer is not None:
+                    allowed.add("/steer")
+                if ("/steer" if steer else command) not in allowed:
                     raise ValueError("Attach to the source turn for that action.")
             if steer:
                 await self._steer_turn(draft.strip())
@@ -1125,9 +1167,19 @@ class TurnObserver:
         self.cancellation = receipt
         self.status.set_text(describe_cancellation(receipt))
 
+    async def _refresh_cancellation(self, client):
+        receipt = self.cancellation
+        if ("turn.cancel.status" in client.hello["capabilities"] and receipt and not self.action
+                and receipt["state"] in ("queued", "stopped")):
+            current = await client.turn_cancellation(receipt["turn_id"], receipt["command_id"])
+            if current != receipt:
+                self._show_cancellation(current)
+
     async def _cancel_turn(self):
-        client = self._connected("turn.cancel")
-        if self.unconfirmed_cancel is not None:
+        recovering = self.unconfirmed_cancel is not None
+        client = self._connected("turn.cancel.status" if recovering else "turn.cancel")
+        writable = "turn.cancel" in client.hello["capabilities"]
+        if recovering:
             turn, command, at = self.unconfirmed_cancel
         else:
             target = self.cancel_target
@@ -1138,13 +1190,19 @@ class TurnObserver:
             turn, at = target["turn_id"], target["at"]
             command = uuid4().hex
         try:
-            receipt = await client.cancel_turn(turn, command, at=at)
+            if writable:
+                receipt = await client.cancel_turn(turn, command, at=at)
+            else:
+                receipt = await client.turn_cancellation(turn, command)
         except OSError as exc:
             self.unconfirmed_cancel = (turn, command, at)
-            raise ValueError("Cancellation reply unavailable. Retry /cancel after reconnecting") from exc
-        except HostError:
-            self.unconfirmed_cancel = None
+            raise ValueError(_CANCEL_REPLY_UNAVAILABLE) from exc
+        except HostError as exc:
+            if writable or exc.error["code"] != "not_found":
+                self.unconfirmed_cancel = None
             raise
+        if (receipt.get("turn_id"), receipt.get("command_id"), receipt.get("at")) != (turn, command, at):
+            raise ValueError("Cancellation receipt does not match the original request")
         self.unconfirmed_cancel = None
         self._show_cancellation(receipt)
 
@@ -1153,45 +1211,55 @@ class TurnObserver:
         self.status.set_text(self._pause_label(receipt["state"]))
 
     def _pause_label(self, state):
+        darwin = self.darwin or self.include_darwin
         return {
-            "queued": "Darwin pause queued" if self.darwin else "Pause queued · active work can settle",
-            "paused": "Darwin turn paused · resume from the original owner" if self.darwin else "Headless turn paused · resume from the owner CLI",
-            "resumed": "Darwin turn resumed" if self.darwin else "Headless turn resumed",
+            "queued": "Darwin pause queued" if darwin else "Pause queued · active work can settle",
+            "paused": "Darwin turn paused · resume from the original owner" if darwin else "Headless turn paused · resume from the owner CLI",
+            "resumed": "Darwin turn resumed" if darwin else "Headless turn resumed",
             "superseded": "Turn ended before continuation",
         }[state]
 
     async def _refresh_pause(self, client):
         if ("turn.pause.status" in client.hello["capabilities"] and self.pause_receipt and not self.action
                 and self.pause_receipt["state"] in ("queued", "paused")):
-            current = await client.turn_pause(self.turn_id, self.pause_receipt["command_id"])
+            current = await client.turn_pause(self.pause_receipt["turn_id"], self.pause_receipt["command_id"])
             if current != self.pause_receipt:
                 self._show_pause(current)
 
     async def _pause_turn(self):
-        if self.conversation:
+        if self.conversation and not self.include_darwin:
             raise ValueError("Attach directly to a recorded turn to pause it")
-        client = self._connected("turn.pause")
-        if self.unconfirmed_pause is not None:
-            command, at = self.unconfirmed_pause
-        elif self.darwin and self.pause_receipt and self.pause_receipt["state"] == "queued":
-            command, at = self.pause_receipt["command_id"], self.pause_receipt["at"]
+        recovering = self.unconfirmed_pause is not None
+        client = self._connected("turn.pause.status" if recovering else "turn.pause")
+        writable = "turn.pause" in client.hello["capabilities"]
+        target = self.pause_target
+        if recovering:
+            turn, command, at = self.unconfirmed_pause
+        elif ((self.darwin or self.include_darwin) and self.pause_receipt and self.pause_receipt["state"] == "queued"
+              and target and target["turn_id"] == self.pause_receipt["turn_id"]):
+            turn, command, at = (self.pause_receipt[key] for key in ("turn_id", "command_id", "at"))
         else:
-            target = self.pause_target
             if target and target["state"] == "queued":
                 raise ValueError("Pause is already queued for this turn")
             if target and target["state"] == "paused":
                 raise ValueError(self._pause_label("paused"))
             if not target or target["state"] != "ready":
                 raise ValueError("This turn cannot accept a pause now")
-            command, at = uuid4().hex, target["at"]
+            turn, command, at = target["turn_id"], uuid4().hex, target["at"]
         try:
-            receipt = await client.pause_turn(self.turn_id, command, at=at)
+            if writable:
+                receipt = await client.pause_turn(turn, command, at=at)
+            else:
+                receipt = await client.turn_pause(turn, command)
         except OSError as exc:
-            self.unconfirmed_pause = (command, at)
+            self.unconfirmed_pause = (turn, command, at)
             raise ValueError(_PAUSE_REPLY_UNAVAILABLE) from exc
-        except HostError:
-            self.unconfirmed_pause = None
+        except HostError as exc:
+            if writable or exc.error["code"] != "not_found":
+                self.unconfirmed_pause = None
             raise
+        if (receipt.get("turn_id"), receipt.get("command_id"), receipt.get("at")) != (turn, command, at):
+            raise ValueError("Pause receipt does not match the original request")
         self.unconfirmed_pause = None
         self._show_pause(receipt)
 
@@ -1208,11 +1276,18 @@ class TurnObserver:
                 self._show_steering(updated)
 
     async def _steer_turn(self, text):
-        client = self._connected("turn.steer")
-        if self.unconfirmed_steer is not None:
+        recovering = self.unconfirmed_steer is not None
+        client = self._connected("turn.steer.receipt" if recovering else "turn.steer")
+        writable = "turn.steer" in client.hello["capabilities"]
+        if recovering:
             turn, command, at, original = self.unconfirmed_steer
             if text != original:
                 raise ValueError("Retry the unchanged correction to check its receipt first")
+        elif self.include_darwin:
+            if self.mixed_steering_target is None:
+                raise ValueError("The active turn has not offered shared steering")
+            turn, at = self.mixed_steering_target
+            command = uuid4().hex
         elif self.darwin:
             if self.darwin_steering_at is None:
                 raise ValueError("This Darwin turn cannot accept steering now")
@@ -1224,13 +1299,19 @@ class TurnObserver:
             turn, at = target["turn_id"], target["at"]
             command = uuid4().hex
         try:
-            receipt = await client.steer_turn(turn, command, at=at, text=text)
+            if writable:
+                receipt = await client.steer_turn(turn, command, at=at, text=text)
+            else:
+                receipt = await client.steering_receipt(turn, command, at=at, text_sha256=sha256(text.encode()).hexdigest())
         except OSError as exc:
             self.unconfirmed_steer = (turn, command, at, text)
             raise ValueError(_STEER_REPLY_UNAVAILABLE) from exc
-        except HostError:
-            self.unconfirmed_steer = None
+        except HostError as exc:
+            if writable or exc.error["code"] != "not_found":
+                self.unconfirmed_steer = None
             raise
+        if (receipt.get("turn_id"), receipt.get("command_id"), receipt.get("at")) != (turn, command, at):
+            raise ValueError("Steering receipt does not match the original request")
         self.unconfirmed_steer = None
         self._show_steering(receipt)
 

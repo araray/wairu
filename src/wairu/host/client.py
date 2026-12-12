@@ -748,11 +748,12 @@ class HostClient:
     def conversation_pages(
         self, anchor_turn_id: str, *, after_position: int = 0, through_position: int | None = None,
         limit: int = 50, follow: bool = False,
-        include_tool_text: bool = False, include_darwin: bool = False,
+        include_tool_text: bool = False, include_darwin: bool = False, include_controls: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         """Read or follow a recorded conversation across turn boundaries."""
         return self._transcript_pages(UUID(anchor_turn_id).hex, after_position, through_position, limit, follow,
-                                      conversation=True, include_tool_text=include_tool_text, include_darwin=include_darwin)
+                                      conversation=True, include_tool_text=include_tool_text, include_darwin=include_darwin,
+                                      include_controls=include_controls)
 
     async def read_conversation_usage(self, anchor_turn_id: str) -> dict[str, Any]:
         """Read journaled usage for the conversation containing this interactive turn."""
@@ -1255,7 +1256,7 @@ class HostClient:
                                command_id=command_id, at=at)
 
     async def _transcript_pages(self, turn, after, through, limit, follow, *, conversation, include_tool_text,
-                                include_darwin=False):
+                                include_darwin=False, include_controls=False):
         method = "conversation.transcript" if conversation else "session.transcript"
         identity = "anchor_turn_id" if conversation else "turn_id"
         position = "position" if conversation else "seq"
@@ -1264,6 +1265,10 @@ class HostClient:
         terminal = ("archived", "closed", "cancelled") if include_headless else ("archived", "closed")
         states = (*terminal, "open", "archiving", "paused") if include_headless else (*terminal, "open", "archiving")
         mode = self._mixed_transcript(conversation, include_darwin)
+        if include_controls:
+            if not include_darwin or self.hello.get("mixed_turn_controls") != 1:
+                raise HostConnectionError("Mixed turn controls are unavailable on this host")
+            mode["include_controls"] = True
         while True:
             params = {identity: turn, after_field: after, "limit": limit, **mode}
             if include_tool_text and self.hello.get("transcript_tool_text") == 1:
@@ -1286,6 +1291,10 @@ class HostClient:
                 or not isinstance(records, list)
             ):
                 raise HostConnectionError("Invalid transcript page")
+            if include_controls and (
+                "controls" not in page or not self._valid_mixed_controls(page["controls"], cursor, tail)
+            ):
+                raise HostConnectionError("Invalid mixed turn controls")
             prev = after
             for record in records:
                 if not isinstance(record, dict):
@@ -1308,6 +1317,27 @@ class HostClient:
             else:
                 through = None
                 await asyncio.sleep(0.25)
+
+    @staticmethod
+    def _valid_mixed_controls(controls, cursor, tail):
+        if controls is None:
+            return True
+        if (cursor != tail or not isinstance(controls, dict)
+                or not isinstance(controls.get("turn_id"), str) or not _HANDLE.fullmatch(controls["turn_id"])
+                or controls.get("engine") not in ("lite", "darwin")
+                or controls.keys() != {"turn_id", "engine", "steering_at", "interrupt"}):
+            return False
+        steering, interrupt = controls["steering_at"], controls["interrupt"]
+        if steering is not None and (type(steering) is not int or not 1 <= steering <= cursor):
+            return False
+        if interrupt is None:
+            return steering is not None
+        darwin = controls["engine"] == "darwin"
+        states = ("ready", "queued", "paused") if darwin else ("ready", "queued")
+        return (isinstance(interrupt, dict) and interrupt.keys() == {"action", "at", "state"}
+                and interrupt["action"] == ("pause" if darwin else "cancel")
+                and interrupt["state"] in states and type(interrupt["at"]) is int
+                and 1 <= interrupt["at"] <= cursor and (steering is None or steering == interrupt["at"]))
 
     async def broadcast_swarm(self, batch_id: str, broadcast_id: str, generation: int, text: str) -> dict[str, Any]:
         return await self.call("swarm.broadcast", batch_id=batch_id, broadcast_id=broadcast_id,

@@ -429,8 +429,13 @@ class HostService:
                 return self._open_view("coding", view) if snapshot else view
             case "conversation.transcript":
                 require_fields(params, ("anchor_turn_id",),
-                               ("after_position", "through_position", "limit", "include_tool_text", "include_darwin"))
+                               ("after_position", "through_position", "limit", "include_tool_text", "include_darwin",
+                                "include_controls"))
                 anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
+                mixed = _boolean(params.get("include_darwin", False), "include_darwin")
+                controls = _boolean(params.get("include_controls", False), "include_controls")
+                if controls and not mixed:
+                    raise HostError("invalid_params", "Turn controls require a mixed conversation transcript")
                 after = _number(params.get("after_position", 0), "after_position", 0)
                 limit = _number(params.get("limit", 50), "limit", 1, 100)
                 through = (
@@ -442,7 +447,7 @@ class HostService:
                     return read_conversation(
                         db, self.workspace, anchor, after, through, limit,
                         include_tool_text=_boolean(params.get("include_tool_text", False), "include_tool_text"),
-                        include_darwin=_boolean(params.get("include_darwin", False), "include_darwin"),
+                        include_darwin=mixed, include_controls=controls,
                     )
             case "transcript.window":
                 require_fields(params, optional=("turn_id", "anchor_turn_id", "limit", "include_darwin"))
