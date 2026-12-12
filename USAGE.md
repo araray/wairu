@@ -4648,6 +4648,12 @@ states for stopped patches. A later working-tree edit leaves these historical
 results intact. Older recordings with missing previews show their available
 receipts.
 
+Recorded Darwin also saves eligible workspace previews. Set
+`[wairu.darwin].reviewed_edit_preview_bytes` to set the per-review UTF-8
+limit, or zero to disable local capture on new turns. Reviews containing
+recognized credential values keep their receipt metadata. A companion
+can open a Darwin diff when the original review was shared with it.
+
 Use `/diff workspace` to inspect the current checkout, including changes made
 through a shell command or outside Wairu. It shows staged and unstaged patches
 and lists untracked paths. Add `--staged`, `--unstaged`, or repeat
@@ -4709,6 +4715,10 @@ Applying a preview rechecks all paths against the retained images and modes.
 An intervening edit invalidates the preview and leaves the files in place.
 After an interrupted undo, open a fresh preview to restore the remaining
 paths. The original edit receipt remains visible in `/diff`.
+For a recorded Darwin `patch_files` operation, the selected undo uses
+the file effects confirmed under that patch's receipt. When a later
+patch changed another file from the original group, that later write
+keeps its own undo operation.
 New revision-guarded `patch_file`, `edit_file`, and `write_file` operations
 retain their original and staged bytes and modes before publication, within
 the 4 MiB image limit. The workspace keeps the most recent 20 retained
