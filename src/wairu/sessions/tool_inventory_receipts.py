@@ -9,6 +9,7 @@ from collections import Counter, deque
 from contextlib import nullcontext
 from uuid import UUID
 
+from wairu.plugins.line_reader import READ_FILE_RANGES_LIMIT
 from wairu.sessions.journal import contract_digest, format_elapsed_us, journal_elapsed_us, summarize_intervals
 from wairu.sessions.test_output import format_test_output_rows, observed_test_output
 from wairu.sessions.recorded_provider import provider_outcomes_in
@@ -490,11 +491,14 @@ def _valid_saved_text_page(row, proposal):
     numbered = "first_line" in page
     if numbered:
         fields.update(("first_line", "last_line"))
+    if "batch_index" in page:
+        fields.add("batch_index")
     return (row["tool"] == SAVED_TEXT_READ_TOOL and row["state"] == "succeeded" and row.get("executed") is True
             and page.keys() == fields and all(type(value) is int for value in page.values())
             and page["result_sequence"] == row["receipts"].get("result")
             and 0 < page["source_result_sequence"] < page[origin] < proposal
             and (not numbered or 1 <= page["first_line"] <= page["last_line"] < 2**53)
+            and ("batch_index" not in page or (numbered and 1 <= page["batch_index"] <= READ_FILE_RANGES_LIMIT))
             and 0 <= page["start"] <= page["end"] <= page["available_bytes"] < 2**63
             and page["end"] - page["start"] <= MODEL_RANGE_LIMIT)
 

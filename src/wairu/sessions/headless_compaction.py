@@ -15,6 +15,7 @@ from wairu.sessions.saved_commands import (
 from wairu.sessions.saved_text_reads import (
     MAX_SAVED_TEXT_READS,
     RETAIN_SAVED_TEXT_PAGES_POLICY,
+    SAVED_BATCH_PAGE_POLICY,
     SAVED_BATCH_READ_POLICY,
     SAVED_NUMBERED_READ_POLICY,
     SAVED_TEXT_READ_POLICY,
@@ -65,6 +66,10 @@ def _coding_compaction_policy(settings, scope):
     reopen = settings.get(reopen_setting, False)
     if type(reopen) is not bool or (reopen and not thresholds):
         raise ValueError(f"{reopen_setting} requires a boolean and an enabled {scope} watermark")
+    page_setting = f"{scope}_reopen_batch_pages"
+    batch_pages = settings.get(page_setting, reopen)
+    if type(batch_pages) is not bool or (batch_pages and not reopen):
+        raise ValueError(f"{page_setting} requires a boolean and {reopen_setting}")
     shell_setting = f"{scope}_reopen_shell_commands"
     shell = settings.get(shell_setting, False)
     if type(shell) is not bool or (shell and not thresholds):
@@ -73,8 +78,11 @@ def _coding_compaction_policy(settings, scope):
         return None
     from wairu.sessions.coding_handoff import DEFAULT_KEEP_RECENT
 
+    read_evidence = RETAIN_SAVED_TEXT_PAGES_POLICY if reopen else ROLLING_READ_EVIDENCE
+    if batch_pages:
+        read_evidence = SAVED_BATCH_PAGE_POLICY
     policy = {**thresholds, "keep_recent": settings.get("keep_recent", DEFAULT_KEEP_RECENT),
-              "rolling_read_evidence": RETAIN_SAVED_TEXT_PAGES_POLICY if reopen else ROLLING_READ_EVIDENCE,
+              "rolling_read_evidence": read_evidence,
               **({"reopen_shell_commands": True} if shell else {})}
     if not valid_headless_compaction_policy(policy):
         raise ValueError(f"{scope.capitalize()} compaction watermarks and keep_recent must be positive integers")
@@ -92,6 +100,7 @@ def valid_headless_compaction_policy(policy):
     return (type(version) is int and version in (
                 ROLLING_READ_EVIDENCE, SAVED_TEXT_READ_POLICY, SAVED_NUMBERED_READ_POLICY, SAVED_BATCH_READ_POLICY,
                 RETAIN_SAVED_TEXT_PAGES_POLICY,
+                SAVED_BATCH_PAGE_POLICY,
             )
             and "keep_recent" in base and bool(thresholds) and thresholds <= {"threshold_tokens", "threshold_bytes"}
             and all(type(value) is int and 0 < value < 2**53 for value in base.values()))

@@ -63,7 +63,9 @@ from wairu.plugins.lexical_search import (
     line_match,
     snapshot_text,
 )
-from wairu.plugins.line_reader import LINE_BREAK_RE, MAX_TAIL_LINES, LinePageRequest, read_line_page, read_line_pages
+from wairu.plugins.line_reader import (
+    LINE_BREAK_RE, MAX_TAIL_LINES, READ_FILE_RANGES_LIMIT, LinePageRequest, read_line_page, read_line_pages,
+)
 from wairu.plugins.patch_files import PatchDirectoryBusy, StalePatchTarget, write_revision_when_ready
 from wairu.plugins.text_edits import (
     apply_text_edits,
@@ -89,7 +91,6 @@ _DEFAULT_MAX_GLOB: int = 1_000  # max paths returned by glob
 DEFAULT_SEARCH_MATCH_BYTES = 64 * 1024
 _SEARCH_SECONDS = 30.0
 READ_FILE_RANGES = "read_file_ranges"
-READ_FILE_RANGES_LIMIT = 4
 _RANGE_CHAR_LIMIT = 4096
 _SYMBOL_SUGGESTIONS = ContextVar("symbol_suggestions", default=True)
 _DEPENDENCY_DIRS = frozenset({

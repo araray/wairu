@@ -2935,8 +2935,9 @@ main()
     (False, False, False, False, None), (True, False, False, False, None), (False, True, False, False, None),
     (False, False, True, False, None), (False, False, False, True, None), (True, False, False, True, None),
     (False, False, False, True, "current"), (False, False, False, True, "legacy"),
+    (False, False, False, "indexed", None),
 ], ids=["reviewer", "worktree", "guarded", "required-excerpt", "reviewer-batch", "worktree-batch", "successive-batches",
-        "legacy-successive-batches"])
+        "legacy-successive-batches", "indexed-batch"])
 def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path, managed, guarded, protected, batch_read, successive):
     from benchmarks import replacement
 
@@ -2949,6 +2950,7 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
     revision = file_revision(old)
     (workspace / "current.txt").write_text("current evidence\n")
     extra = workspace / "extra.txt"
+    indexed = batch_read == "indexed"
     if batch_read:
         extra.write_text("companion answer 17\n")
     later = workspace / "later.txt"
@@ -2996,6 +2998,8 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
                 return answer
             tools = {item["function"]["name"]: item["function"]["parameters"] for item in body["tools"]}
             assert "line" in tools["read_saved_text"]["properties"]
+            if indexed:
+                assert "batch_index" in tools["read_saved_text"]["properties"]
             if protected and self.awaiting_continuation:
                 text = "\n".join(message["content"] or "" for message in messages if message["role"] == "assistant")
                 assert '"required_read_excerpts"' in text and '"71|original answer 42"' in text
@@ -3003,6 +3007,15 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
                 return "Verified the required line in the next iteration. GOAL_COMPLETE"
             if feedback := replacement.native_feedback(messages, "opened-archive"):
                 page = json.loads(feedback[-1][1])
+                if indexed:
+                    assert page["lines"] == ["71|original answer 42"] and page["batch_index"] == 1
+                    assert page["revision"] == revision and "changed answer" not in feedback[-1][1]
+                    if companion := replacement.native_feedback(messages, "opened-companion"):
+                        companion_page = json.loads(companion[-1][1])
+                        assert companion_page["lines"] == ["1|companion answer 17"] and companion_page["batch_index"] == 2
+                        assert companion_page["ref"] == page["ref"]
+                        return "Reopened both archived ranges. GOAL_COMPLETE"
+                    return "opened-companion", "read_saved_text", {"ref": page["ref"], "batch_index": 2, "line": 1}
                 if batch_read:
                     assert page["data"].startswith("original answer 42") and "changed answer" not in feedback[-1][1]
                     assert page["data"].encode() == self.archive_bytes[page["start"]:page["end"]]
@@ -3030,6 +3043,10 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
                     assert excerpt["revision"] == revision
                     self.awaiting_continuation = True
                     return "The required line survived the cut. Continue to verify the saved evidence."
+                if indexed:
+                    return "opened-archive", "read_saved_text", {
+                        "ref": archive["saved_text"], "batch_index": 1, "match": "ORIGINAL ANSWER", "limit": 27,
+                    }
                 match = "original answer 42" if batch_read else "ORIGINAL ANSWER"
                 return "opened-archive", "read_saved_text", {"ref": archive["saved_text"], "match": match, "limit": 128 if batch_read else 27}
             if feedback := replacement.native_feedback(messages, "archive"):
@@ -3198,7 +3215,13 @@ main()
                                "read_saved_text", "read_saved_text"]
         elif batch_read:
             links = [row["saved_text_page"] for row in events if "saved_text_page" in row]
-            assert len(links) == 2 and links[0]["start"] < links[1]["start"]
+            assert len(links) == 2
+            if indexed:
+                assert [(link["batch_index"], link["first_line"], link["last_line"]) for link in links] == [
+                    (1, 71, 71), (2, 1, 1),
+                ]
+            else:
+                assert links[0]["start"] < links[1]["start"]
             assert all(link["source_result_sequence"] == source["receipt"]
                        and link["context_cut_sequence"] == cut["seq"] for link in links)
             projection = cut["body"]

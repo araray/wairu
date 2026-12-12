@@ -5,9 +5,10 @@ import json
 import re
 from base64 import b64encode
 from hashlib import sha256
-from pathlib import PurePosixPath
+from pathlib import PurePath, PurePosixPath
 
 from wairu.plugins.base import ToolDefinition
+from wairu.plugins.line_reader import READ_FILE_RANGES_LIMIT
 from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK
 from wairu.sessions.journal import contract_bytes, contract_digest
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
@@ -21,6 +22,7 @@ SAVED_TEXT_READ_POLICY = 3
 SAVED_NUMBERED_READ_POLICY = 4
 SAVED_BATCH_READ_POLICY = 5
 RETAIN_SAVED_TEXT_PAGES_POLICY = 6
+SAVED_BATCH_PAGE_POLICY = 7
 SEARCHABLE_FILE_FEEDBACK_POLICY = 2
 COMPACT_FILE_FEEDBACK_POLICY = 3
 ANCHORED_FILE_FEEDBACK_POLICY = 4
@@ -76,6 +78,12 @@ def worker_saved_batch_reads_enabled(turn):
     return worker_saved_text_enabled(turn) and turn.opened["compaction"].get("rolling_reopen_batch_reads") is True
 
 
+def saved_batch_pages_enabled(turn):
+    return ((turn.coding_rolling_policy or {}).get("rolling_read_evidence") == SAVED_BATCH_PAGE_POLICY
+            or (worker_saved_batch_reads_enabled(turn)
+                and turn.opened["compaction"].get("rolling_reopen_batch_pages") is True))
+
+
 def saved_text_root(turn):
     worktree = getattr(turn, "opened", {}).get("worker", {}).get("worktree")
     return worktree["path"] if worktree else turn.workspace
@@ -85,6 +93,7 @@ def saved_text_reads_enabled(policy):
     policy = policy or {}
     return policy.get("reopen_worker_reads") is True or policy.get("rolling_read_evidence") in (
         SAVED_TEXT_READ_POLICY, SAVED_NUMBERED_READ_POLICY, SAVED_BATCH_READ_POLICY, RETAIN_SAVED_TEXT_PAGES_POLICY,
+        SAVED_BATCH_PAGE_POLICY,
     )
 
 
@@ -93,7 +102,9 @@ def saved_numbered_reads_enabled(policy):
 
 
 def saved_batch_reads_enabled(policy):
-    return (policy or {}).get("rolling_read_evidence") in (SAVED_BATCH_READ_POLICY, RETAIN_SAVED_TEXT_PAGES_POLICY)
+    return (policy or {}).get("rolling_read_evidence") in (
+        SAVED_BATCH_READ_POLICY, RETAIN_SAVED_TEXT_PAGES_POLICY, SAVED_BATCH_PAGE_POLICY,
+    )
 
 
 def valid_saved_text_source(source):
@@ -129,7 +140,9 @@ def _source_paths(turn, execution):
 
     # A selector returns the exact native batch. Every page in it must have a
     # proven workspace source so no bytes can bypass the current path checks.
-    root = PurePosixPath(saved_text_root(turn))
+    root = PurePath(saved_text_root(turn))
+    if not root.is_absolute():
+        return ()
     sources = {}
     for page in execution["result"]["results"]:
         path = page.get("path")
@@ -137,10 +150,10 @@ def _source_paths(turn, execution):
         if ("error" in page or not isinstance(path, str)
                 or not isinstance(revision, str) or not revision.startswith("sha256:")
                 or not _DIGEST.fullmatch(revision[7:]) or not isinstance(page.get("lines"), list)
-                or not (target := PurePosixPath(path)).is_relative_to(root)):
+                or not (target := PurePath(path)).is_relative_to(root)):
             return ()
         source = target.relative_to(root).as_posix()
-        if not valid_saved_text_source(source) or path != (root / source).as_posix():
+        if not valid_saved_text_source(source) or path != str(root / source):
             return ()
         sources[source] = None
     return tuple(sources)
@@ -211,7 +224,9 @@ def match_saved_text_reads(turn, covered):
 def retained_saved_text_pages(turn, covered):
     """Carry a bounded set of exact, settled historical pages through later cuts."""
     if (not (worker_saved_text_enabled(turn)
-             or (turn.coding_rolling_policy or {}).get("rolling_read_evidence") == RETAIN_SAVED_TEXT_PAGES_POLICY)
+             or (turn.coding_rolling_policy or {}).get("rolling_read_evidence") in (
+                 RETAIN_SAVED_TEXT_PAGES_POLICY, SAVED_BATCH_PAGE_POLICY,
+             ))
             or not turn.saved_text_pages):
         return frozenset()
     candidates = list(covered_tool_results(turn, covered, SAVED_TEXT_READ_TOOL))
@@ -222,7 +237,7 @@ def retained_saved_text_pages(turn, covered):
         page = turn.saved_text_pages.get(key)
         if page is None or message.content != _saved_feedback(turn.results[key]["result"]):
             continue
-        span = (page["source_result_sequence"], page["start"], page["end"], "first_line" in page)
+        span = (page["source_result_sequence"], page.get("batch_index"), page["start"], page["end"], "first_line" in page)
         # Price the extra escaping when the stored native JSON becomes a quote.
         size = len(json.dumps(message.content, ensure_ascii=False).encode())
         if span in seen or size > remaining:
@@ -495,10 +510,8 @@ def _saved_text_match_page(text, offset, limit, match):
             "match_start": start, "match_end": start + len(needle)}
 
 
-def _numbered_window(execution, line, limit, match):
-    page = execution["result"]
-    if (execution["tool_name"] != "read_file_lines" or type(limit) is not int
-            or not 1 <= limit <= MODEL_RANGE_LIMIT):
+def _numbered_window(page, line, limit, match):
+    if type(limit) is not int or not 1 <= limit <= MODEL_RANGE_LIMIT:
         raise ValueError("Invalid saved numbered byte limit")
     first, rows = page.get("offset"), page.get("lines", [])
     if (type(first) is not int or not rows
@@ -539,14 +552,29 @@ def _numbered_window(execution, line, limit, match):
     }
 
 
-def _text_page(execution, entry, offset, limit, match=None, searchable=False, *, line=None, worker=False):
+def _text_page(
+    execution, entry, offset, limit, match=None, searchable=False, *, line=None, worker=False,
+    batch_index=None, batch_pages=False,
+):
     text = _saved_feedback(execution).encode()
     if sha256(text).hexdigest() != entry["sha256"]:
         raise ValueError("Saved text differs from its recorded feedback")
+    if batch_index is not None:
+        if not batch_pages or execution["tool_name"] != "read_file_ranges":
+            raise ValueError("Batch page selection is not admitted for this saved result")
+        pages = execution["result"]["results"]
+        if type(batch_index) is not int or not 1 <= batch_index <= len(pages):
+            raise ValueError(f"Pass a batch index from 1 to {len(pages)}")
+        if offset != 0 or (line is not None and match is not None):
+            raise ValueError("Choose line or match without a byte offset for a saved batch page")
+        page = pages[batch_index - 1]
+        selected = _numbered_window(page, page["offset"] if line is None else line, limit, match)
+        return {"ref": entry["ref"], "scope": "historical numbered lines", "batch_index": batch_index, **selected}
     if worker and execution["tool_name"] == "read_file_lines" and (line is not None or match is not None):
         if offset != 0 or (line is not None and match is not None):
             raise ValueError("Choose line or match without a byte offset for a saved numbered page")
-        return {"ref": entry["ref"], "scope": "historical numbered lines", **_numbered_window(execution, line, limit, match)}
+        return {"ref": entry["ref"], "scope": "historical numbered lines",
+                **_numbered_window(execution["result"], line, limit, match)}
     if line is not None:
         raise ValueError("Line selection is not admitted")
     if match is not None:
@@ -580,7 +608,8 @@ def observe_saved_text_page(turn, body, sequence):
     try:
         page = _text_page(source, entry, arguments.get("offset", 0), arguments.get("limit", 1024),
                           match=arguments.get("match"), line=arguments.get("line"), worker=worker,
-                          searchable=worker or searchable_file_feedback(file_feedback_policy(turn.opened)))
+                          searchable=worker or searchable_file_feedback(file_feedback_policy(turn.opened)),
+                          batch_index=arguments.get("batch_index"), batch_pages=saved_batch_pages_enabled(turn))
     except ValueError:
         return None
     if page.get("error") or execution.get("result") != page:
@@ -588,7 +617,7 @@ def observe_saved_text_page(turn, body, sequence):
     return {**origin, "source_result_sequence": entry["receipt"],
             "result_sequence": sequence, "start": page["start"], "end": page["end"],
             "available_bytes": page["available_bytes"],
-            **({key: page[key] for key in ("first_line", "last_line")} if "first_line" in page else {})}
+            **{key: page[key] for key in ("first_line", "last_line", "batch_index") if key in page}}
 
 
 def _projected_cut(attempt):
@@ -600,7 +629,8 @@ def format_saved_text_range(page):
     origin = f"{SAVED_TEXT_ORIGIN_LABELS[key]} #{page[key]}"
     span = (f"lines {page['first_line']:,}–{page['last_line']:,}" if "first_line" in page
             else f"bytes {page['start']:,}–{page['end']:,}")
-    return f"Historical {span} · source #{page['source_result_sequence']} · {origin}"
+    batch = f" · batch range {page['batch_index']}" if "batch_index" in page else ""
+    return f"Historical {span}{batch} · source #{page['source_result_sequence']} · {origin}"
 
 
 def saved_text_pages_in(db, journal, workspace, turn_id, *, through=None):
@@ -616,7 +646,7 @@ def saved_text_pages_in(db, journal, workspace, turn_id, *, through=None):
 
 
 def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_feedback=False, searchable=False,
-                               worker=False):
+                               worker=False, batch_pages=False):
     if worker:
         source = "read_file_lines or read_file_ranges" if batches else "read_file_lines"
     elif batches:
@@ -648,6 +678,19 @@ def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_f
         numbered_example = "an absolute file line in a saved single-file page" if batches else "an absolute file line"
         description += f" Pass line for {numbered_example}. Limit is an encoded byte count."
         properties["line"] = {"type": "integer", "minimum": 1, "description": "Absolute file line inside the saved page."}
+    if batch_pages:
+        description += " Pass batch_index to reopen one range in the original batch order with optional line or match."
+        properties["batch_index"] = {
+            "type": "integer", "minimum": 1, "maximum": READ_FILE_RANGES_LIMIT,
+            "description": "One-based position in the original read_file_ranges result.",
+        }
+        properties.setdefault("line", {"type": "integer", "minimum": 1,
+                                       "description": "Absolute file line inside the selected batch range."})
+        properties.setdefault("match", {
+            "type": "string", "minLength": 1, "maxLength": MAX_SAVED_TEXT_MATCH_CHARS,
+            "pattern": "^[^\\u0000-\\u001f]*$",
+            "description": "Case-insensitive literal to find in the selected batch range.",
+        })
     return ToolDefinition(
         name=SAVED_TEXT_READ_TOOL,
         description=description,
@@ -669,10 +712,11 @@ class SavedTextReader:
             batches=(worker_saved_batch_reads_enabled(self.turn) or saved_batch_reads_enabled(self.turn.coding_rolling_policy)),
             file_feedback=file_feedback_policy(self.turn.opened) is not None,
             searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)), worker=worker,
+            batch_pages=saved_batch_pages_enabled(self.turn),
         )
 
     async def read(self, ref: str, offset: int = 0, limit: int = 1024, match: str | None = None,
-                   line: int | None = None):
+                   line: int | None = None, batch_index: int | None = None):
         found = _saved_text_source(self.turn, ref)
         if found is None:
             raise ValueError("Saved text selector is unavailable")
@@ -689,7 +733,8 @@ class SavedTextReader:
             raise ValueError("Saved text access was withdrawn")
         worker = worker_saved_text_enabled(self.turn)
         page = _text_page(execution, entry, offset, limit, match=match, line=line, worker=worker,
-                          searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)))
+                          searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)),
+                          batch_index=batch_index, batch_pages=saved_batch_pages_enabled(self.turn))
         if not await asyncio.to_thread(allowed) or _saved_text_source(self.turn, ref) != (entry, execution, origin):
             raise ValueError("Saved text access was withdrawn")
         return page

@@ -20,6 +20,7 @@ _CHANGED = "File changed during read. Start a new read to inspect the current fi
 _COLUMN_ERROR = "Column offset is outside the starting line."
 COMPACT_LINE_PAGE_CHARS = 512
 MAX_TAIL_LINES = 10_000
+READ_FILE_RANGES_LIMIT = 4
 
 
 @dataclass(frozen=True)

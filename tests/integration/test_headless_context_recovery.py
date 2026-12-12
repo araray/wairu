@@ -947,7 +947,8 @@ def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids(r
 
 
 @pytest.mark.parametrize("archive", [False, True], ids=["literal-cut", "archive-cut"])
-def test_a_later_cut_keeps_verified_historical_pages_exact(archive):
+@pytest.mark.parametrize("indexed", [False, True], ids=["byte-pages", "indexed-pages"])
+def test_a_later_cut_keeps_verified_historical_pages_exact(archive, indexed):
     from types import SimpleNamespace
 
     from llmcore.models import Message
@@ -955,18 +956,22 @@ def test_a_later_cut_keeps_verified_historical_pages_exact(archive):
     from wairu.sessions.coding_handoff import _archive_extract, _literal_extract
     from wairu.sessions.journal import contract_bytes
     from wairu.sessions.saved_text_reads import (
-        RETAIN_SAVED_TEXT_PAGES_POLICY, SAVED_BATCH_READ_POLICY, retained_saved_text_pages,
+        RETAIN_SAVED_TEXT_PAGES_POLICY, SAVED_BATCH_PAGE_POLICY, SAVED_BATCH_READ_POLICY, retained_saved_text_pages,
     )
     from wairu.sessions.tool_dispatch import format_tool_result_content
 
     name = "read_saved_text"
     turn = SimpleNamespace(
         steps={}, results={}, saved_text_pages={}, call_key=lambda step, call: (step, call),
-        coding_rolling_policy={"rolling_read_evidence": RETAIN_SAVED_TEXT_PAGES_POLICY},
+        coding_rolling_policy={"rolling_read_evidence": SAVED_BATCH_PAGE_POLICY if indexed
+                               else RETAIN_SAVED_TEXT_PAGES_POLICY},
     )
     messages, results = [], []
     specs = [(0, "A" * 90), (90, "B" * 90), (90, "B" * 90), (180, "unverified"), (270, "C" * 5000)]
     for step, (offset, data) in enumerate(specs):
+        batch = ({"batch_index": 1 if step == 0 else 2, "first_line": 1, "last_line": 1} if indexed else {})
+        if indexed and step < 3:
+            offset = 0
         args = {"ref": "a" * 32, "offset": offset}
         call = {"id": "reused", "name": name, "arguments": args}
         declaration = {"id": call["id"], "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
@@ -979,7 +984,9 @@ def test_a_later_cut_keeps_verified_historical_pages_exact(archive):
         turn.steps[step] = {"request_id": assistant.id, "calls": [call]}
         if data != "unverified":
             turn.results[step, call["id"]] = {"result": execution}
-            turn.saved_text_pages[step, call["id"]] = {"source_result_sequence": 8, "start": offset, "end": offset + len(data)}
+            turn.saved_text_pages[step, call["id"]] = {
+                "source_result_sequence": 8, "start": offset, "end": offset + len(data), **batch,
+            }
 
     protected = retained_saved_text_pages(turn, messages)
     assert protected == {results[0].id, results[2].id}
@@ -1013,10 +1020,10 @@ def test_saved_file_seek_uses_utf8_offsets_and_returns_terminal_misses():
 def test_saved_numbered_windows_use_absolute_lines_and_byte_limits():
     from wairu.sessions.saved_text_reads import _numbered_window
 
-    evidence = {"tool_name": "read_file_lines", "result": {
+    evidence = {
         "path": "/work/source.py", "revision": "sha256:" + "a" * 64, "offset": 40,
         "column_offset": 2, "lines": ["40|α", "41|TokenHeader", "42|last"], "truncated": True,
-    }}
+    }
     first = _numbered_window(evidence, 40, 10, None)
     assert first["lines"] == ["40|α"] and first["next_line"] == 41 and first["column_offset"] == 2
     match = _numbered_window(evidence, None, 18, "TOKENHEADER")
@@ -1026,6 +1033,24 @@ def test_saved_numbered_windows_use_absolute_lines_and_byte_limits():
     assert outside["saved_first_line"] == 40 and outside["saved_last_line"] == 42 and "error" in outside
     assert "error" in _numbered_window(evidence, None, 16, "missing")
     assert "error" in _numbered_window(evidence, 40, 8, None)
+
+
+def test_saved_batch_source_binding_checks_every_native_windows_path(monkeypatch):
+    from pathlib import PureWindowsPath
+    from types import SimpleNamespace
+
+    from wairu.sessions import saved_text_reads
+
+    monkeypatch.setattr(saved_text_reads, "PurePath", PureWindowsPath)
+    root = PureWindowsPath(r"C:\Work\Sandbox")
+    turn = SimpleNamespace(workspace=str(root))
+    first = {"path": str(root / "src" / "one.py"), "revision": "sha256:" + "a" * 64, "lines": ["1|one"]}
+    second = {**first, "path": str(root / "two.py"), "lines": ["1|two"]}
+    saved = {"tool_name": "read_file_ranges", "result": {"results": [first, second]}}
+    assert saved_text_reads._source_paths(turn, saved) == ("src/one.py", "two.py")
+    for path in (r"D:\Work\Sandbox\two.py", r"C:\Work\Sandbox\..\two.py", r"C:\Work\Other\two.py"):
+        second["path"] = path
+        assert saved_text_reads._source_paths(turn, saved) == ()
 
 
 @pytest.mark.parametrize("mode", ["matched-anchor", "unmatched-anchor", "ambiguous-anchor", "explicit-inline"])
@@ -1745,11 +1770,11 @@ async def test_invalid_rolling_cut_is_rejected_before_journaling(tmp_path, kind)
     turn.record.assert_not_awaited()
 
 
-@pytest.mark.parametrize(("reopen", "reader"), [
-    (False, "read_file"), (True, "read_file"), (True, "read_file_lines"),
-    (True, "read_file_ranges"),
-], ids=["live-only", "whole-file", "numbered-page", "batch-pages"])
-def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, reopen, reader):
+@pytest.mark.parametrize(("reopen", "reader", "indexed"), [
+    (False, "read_file", False), (True, "read_file", False), (True, "read_file_lines", False),
+    (True, "read_file_ranges", False), (True, "read_file_ranges", True),
+], ids=["live-only", "whole-file", "numbered-page", "batch-pages", "indexed-batch-page"])
+def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, reopen, reader, indexed):
     from benchmarks import replacement as fixture
     from benchmarks.chess_observations import report_trial
     from wairu.sessions.coding_receipts import CodingReceipts
@@ -1766,9 +1791,15 @@ def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, re
     middle = "ORIGINAL-MIDDLE"
     original = "archived page " * 340 + middle + "-κ" + " archived page" * 330
     batched = reader == "read_file_ranges"
+    archived_row = "3|Original second α field."
+    notes_range = {"path": "notes.txt", "limit": 1}
     if batched:
         original = "archived page " * 130 + middle + "-κ" + " archived page" * 130
-        (workspace / "notes.txt").write_text("Old notes from the second workspace file. " * 91)
+        notes = "Old notes from the second workspace file. " * 91
+        if indexed:
+            notes_range.update(offset=3, limit=2)
+            notes = "first\nsecond\n" + archived_row.split("|", 1)[1] + "\n" + notes
+        (workspace / "notes.txt").write_text(notes)
     (workspace / "evidence.txt").write_text(original)
     (workspace / "task-state.txt").write_text("The historical field is in the middle.\n")
     task = "Read the evidence and locate the recorded middle field. Check whether the working copy changed."
@@ -1805,17 +1836,25 @@ main()
                 return "Compared the recorded and current evidence."
             if historic := fixture.native_feedback(messages, "historical-range"):
                 page = json.loads(historic[-1][1])
-                expected = self.archived.encode()[self.offset:self.offset + 160]
-                assert page["data"].encode() == expected and middle in page["data"]
-                assert page["scope"] == f"historical {reader} feedback"
-                assert page["ref"] == self.selector and page["next_offset"] == self.offset + 160
+                if indexed:
+                    assert page["lines"] == [archived_row] and page["next_line"] == 4
+                    assert page["path"] == str(workspace / "notes.txt")
+                    assert page["batch_index"] == 2 and page["scope"] == "historical numbered lines"
+                    assert page["revision"] == json.loads(self.archived)["results"][1]["revision"]
+                else:
+                    expected = self.archived.encode()[self.offset:self.offset + 160]
+                    assert page["data"].encode() == expected and middle in page["data"]
+                    assert page["scope"] == f"historical {reader} feedback"
+                    assert page["next_offset"] == self.offset + 160
+                assert page["ref"] == self.selector
                 return "current-lines", "read_file_lines", {"path": "evidence.txt", "limit": 1}
             if current := fixture.native_feedback(messages, "fresh-read"):
                 assert "CHANGED-WORKING-COPY" in current[-1][1] and middle not in current[-1][1]
                 return "Compared the recorded and current evidence."
             if invalid := fixture.native_feedback(messages, "foreign-ref"):
                 assert invalid[-1][1].startswith("Error:") and middle not in invalid[-1][1]
-                return "historical-range", "read_saved_text", {"ref": self.selector, "offset": self.offset, "limit": 160}
+                selection = {"batch_index": 2, "match": "SECOND Α"} if indexed else {"offset": self.offset}
+                return "historical-range", "read_saved_text", {"ref": self.selector, **selection, "limit": 160}
             if fixture.native_feedback(messages, "latest-read"):
                 assert not fixture.native_feedback(messages, "original-read")
                 handoff, = [message["content"] for message in messages if message["role"] == "assistant"
@@ -1827,6 +1866,10 @@ main()
                     self.selector = quote["saved_text"]
                     names = {tool["function"]["name"] for tool in body["tools"]}
                     assert "read_saved_text" in names
+                    if indexed:
+                        definition, = [tool["function"]["parameters"] for tool in body["tools"]
+                                       if tool["function"]["name"] == "read_saved_text"]
+                        assert "batch_index" in definition["properties"]
                     if reader == "read_file_lines":
                         original_page = json.loads(self.archived)
                         assert original_page["lines"] == [f"1|{original}"]
@@ -1839,7 +1882,7 @@ main()
                 self.archived = old[-1][1]
                 self.offset = self.archived.encode().index(middle.encode()) - 15
                 return "latest-read", "read_file_lines", {"path": "task-state.txt", "limit": 1}
-            arguments = {"ranges": [{"path": "evidence.txt", "limit": 1}, {"path": "notes.txt", "limit": 1}]} if batched else {
+            arguments = {"ranges": [{"path": "evidence.txt", "limit": 1}, notes_range]} if batched else {
                 "path": "evidence.txt",
             }
             return "original-read", reader, arguments
@@ -1871,6 +1914,9 @@ main()
         (workspace / "evidence.txt").write_text("CHANGED-WORKING-COPY\n")
         if batched:
             (workspace / "notes.txt").write_text("The second file also changed.\n")
+        if indexed:
+            profile.write_text(profile.read_text().replace("headless_reopen_text_reads=true\n",
+                                                           "headless_reopen_text_reads=true\nheadless_reopen_batch_pages=false\n"))
         if reopen:
             interrupted = run(resume, mode="range", expected=74)
             assert sum(row["type"] == "tool.settled" and row["name"] == "read_saved_text" for row in interrupted) == 2
@@ -1892,12 +1938,20 @@ main()
         reads = [saved for saved in turn.results.values() if saved["result"]["call_id"] == "historical-range"]
         assert len(reads) == 1 and reads[0]["executed"]
         [page] = turn.saved_text_pages.values()
+        if indexed:
+            saved_page = json.loads(script.archived)["results"][1]
+            recovered_size = len(archived_row.encode()) + 1
+            offset, size = 0, recovered_size
+            available = sum(len(row.encode()) + 1 for row in saved_page["lines"])
+            numbered = {"first_line": 3, "last_line": 3, "batch_index": 2}
+        else:
+            offset, size, available = script.offset, 160, len(script.archived.encode())
+            numbered = {}
         assert page == {"context_cut_sequence": cut["at"],
                         "source_result_sequence": turn.result_sequences[turn.call_key(0, "original-read")],
                         "result_sequence": turn.result_sequences[turn.call_key(3, "historical-range")],
-                        "start": script.offset, "end": script.offset + 160,
-                        "available_bytes": len(script.archived.encode())}
-        recovery = {"pages": 1, "bytes": 160, "source_results": 1, "recent_pages": [page]}
+                        "start": offset, "end": offset + size, "available_bytes": available, **numbered}
+        recovery = {"pages": 1, "bytes": size, "source_results": 1, "recent_pages": [page]}
         assert summaries["saved_text_recovery"] == recovery
         inventory = read_tool_inventory(journal, str(workspace), turn_id)
         attempt, = [row["sequence"] for row in inventory["attempts"] if row["step"] == 3]
@@ -1910,7 +1964,7 @@ main()
         assert code == 0 and not expired, stderr
         usage = json.loads(stdout)
         assert usage["tool_activity"]["saved_text_recovery"] == recovery
-        assert {"metric": "Historical text recovered", "value": "1 page · 160 bytes · 1 source result"} in usage["rows"]
+        assert {"metric": "Historical text recovered", "value": f"1 page · {size} bytes · 1 source result"} in usage["rows"]
         assert middle.encode() not in stdout and script.selector.encode() not in stdout
         calls = []
         sources = ["evidence.txt", "notes.txt"] if batched else ["evidence.txt"]
@@ -1921,7 +1975,8 @@ main()
             return len(calls) < len(expected_calls)
 
         with pytest.raises(ValueError, match="access was withdrawn"):
-            asyncio.run(SavedTextReader(turn, revoke_before_delivery).read(script.selector, script.offset, 160))
+            kwargs = {"batch_index": 2, "line": 3} if indexed else {}
+            asyncio.run(SavedTextReader(turn, revoke_before_delivery).read(script.selector, offset, 160, **kwargs))
         assert calls == expected_calls
         if reader == "read_file":
             unicode_tail = script.archived.encode().index("κ".encode()) + 1
