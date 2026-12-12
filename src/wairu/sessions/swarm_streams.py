@@ -20,7 +20,9 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import (
     BUDGETED_CODING_RECEIPT_VERSION,
     CODING_RECEIPT_VERSION,
+    GUARDED_WORKER_CONTEXT_VERSIONS,
     GUARDED_WORKER_CONTEXT_TURN_VERSION,
+    GUARDED_WORKER_FEEDBACK_TURN_VERSION,
     POOLED_CODING_RECEIPT_VERSION,
     CodingReceipts,
     UnsettledTurn,
@@ -436,9 +438,9 @@ class RecordedWorkerTurn(CodingReceipts):
             raise ValueError("Invalid buffered worker retry authorization")
         if kind == "turn.opened":
             version = body.get("version")
-            if version == GUARDED_WORKER_CONTEXT_TURN_VERSION:
+            if version in GUARDED_WORKER_CONTEXT_VERSIONS:
                 if not self.worker.guarded or self.worker.engine is not None:
-                    raise ValueError("Mandatory opening context requires a guarded Lite worker")
+                    raise ValueError("Mandatory worker context requires a guarded Lite worker")
                 version = body.get("guarded_worker_profile_version")
             if (
                 version != self._receipt_version() or body.get("pool_name") != (pool.name if pool else None)
@@ -950,9 +952,11 @@ class RecordedWorkerTurn(CodingReceipts):
                    focused_batch_revision_read_retry=True,
                    required_edit_opening_read_rounds=None, darwin_limit_edit_focus=False,
                    feedback_assignment_bytes=0, feedback_guidance_after_bytes=0,
-                   compact_tool_annotations=None, require_guarded_opening_input=False) -> None:
+                   compact_tool_annotations=None, require_guarded_opening_input=False,
+                   require_guarded_feedback_input=False) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         guarded_context = require_guarded_opening_input and self.worker.guarded and self.worker.engine is None
+        version = GUARDED_WORKER_FEEDBACK_TURN_VERSION if require_guarded_feedback_input else GUARDED_WORKER_CONTEXT_TURN_VERSION
         focused_edits = edit_focus_read_rounds is not None or required_edit_opening_read_rounds is not None
         if type(feedback_assignment_bytes) is not int or not 0 <= feedback_assignment_bytes <= MAX_GUIDANCE_BYTES:
             raise ValueError(f"wairu.protocol.worker_feedback_assignment_bytes must be an integer from 0 to {MAX_GUIDANCE_BYTES}")
@@ -1009,7 +1013,7 @@ class RecordedWorkerTurn(CodingReceipts):
             if pin:
                 context["history_handoff"] = pin
         await self.add(
-            "turn.opened", "", version=GUARDED_WORKER_CONTEXT_TURN_VERSION if guarded_context else self._receipt_version(),
+            "turn.opened", "", version=version if guarded_context else self._receipt_version(),
             **({"guarded_worker_profile_version": self._receipt_version()} if guarded_context else {}),
             host_tool_validation=validation_policy,
             **({

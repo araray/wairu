@@ -5562,9 +5562,9 @@ class ToolDispatcher:
         """Admit an exact request with its durable feedback projections."""
         if receipts.saved_answer_only:
             raise SavedAnswerNeedsReview
-        if receipts.requires_guarded_opening_context(step):
+        if receipts.requires_guarded_context(step):
             if self._spend_guard is None or not self._supports_chat_field("require_guarded_context"):
-                raise UnsettledTurn("contract_changed", "The worker cannot enforce its recorded guarded opening context")
+                raise UnsettledTurn("contract_changed", "The worker cannot enforce its recorded guarded context")
             options = {**options, "route_options": {**(options.get("route_options") or {}), "require_guarded_context": True}}
         from wairu.sessions.provider_failure import (
             buffered_retry_failure, format_provider_failure, provider_failure_metadata, unconfirmed_buffered_failure,
@@ -5577,6 +5577,18 @@ class ToolDispatcher:
             worker_rolling_policy,
         )
         from wairu.sessions.participant_inbox import ParticipantInputAdvanced, bind_participant_input, pending_participant_attempt
+
+        guarded_assignment = None
+        if step and receipts.guarded_feedback_context:
+            task = receipts.opened["prompt"]
+            steered = not task
+            if steered:
+                from wairu.sessions.swarm_history_inputs import steered_opening_message
+
+                session = await self._llmcore.get_session(receipts.opened["llmcore_session_id"])
+                opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages, required=True)
+                task = opening.content
+            guarded_assignment = worker_assignment_guidance(None, task, steered=steered)
 
         if receipts.headless_task_context:
             if not supports_request_guidance(self._llmcore):
@@ -5752,7 +5764,7 @@ class ToolDispatcher:
                     if len(combined.encode()) > MAX_GUIDANCE_BYTES:
                         raise UnsettledTurn("context_instructions_overflow", "Swarm memory exceeds the request guidance limit.")
                     prepared_options = {**prepared_options, "request_guidance": combined}
-            if worker_turn and prepared_options.get("required_tool_result_ids"):
+            if worker_turn and guarded_assignment is None and prepared_options.get("required_tool_result_ids"):
                 task = receipts.opened["prompt"]
                 allowance = receipts.opened.get("feedback_assignment_bytes", 0)
                 if allowance and len(task.encode("utf-8")) <= allowance:
@@ -5811,10 +5823,18 @@ class ToolDispatcher:
                         attempt_text = self._continuation + attempt_text[len(request_text):]
                         prepared_options = {**prepared_options, "request_guidance": guidance}
                         feedback_guidance_bytes = len(suffix.encode())
+            if guarded_assignment is not None:
+                prior = prepared_options.get("request_guidance")
+                guidance = f"{prior}\n\n{guarded_assignment}" if prior else guarded_assignment
+                if len(guidance.encode()) <= MAX_GUIDANCE_BYTES and supports_request_guidance(self._llmcore):
+                    prepared_options = {**prepared_options, "request_guidance": guidance}
+                else:
+                    attempt_text = f"{attempt_text}\n\n{guarded_assignment}"
             worker_options = prepared_options if worker_turn and reactive else None
             if worker_compaction:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, worker_compaction, worker=True,
+                    assignment_pinned=guarded_assignment is not None,
                 )
             if interactive_compaction:
                 prepared_options = await rolling_compaction_options(
@@ -5823,7 +5843,9 @@ class ToolDispatcher:
             if reactive:
                 input_options = (prepared_options if receipts.steering_enabled or reviews is not None or selection
                                  or interactive_compaction or worker_turn else options)
-                request = request_fingerprint(request_text, runtime_digest, input_options)
+                request = request_fingerprint(
+                    attempt_text if guarded_assignment is not None else request_text, runtime_digest, input_options,
+                )
                 if worker_turn and (handoff := input_options.get("history_handoff")):
                     request = contract_digest({"request": request, "source_digest": handoff.source_digest,
                                                "text": handoff.text})
@@ -5836,6 +5858,7 @@ class ToolDispatcher:
                 prepared_options = await recovery_options(
                     self._llmcore, receipts, step, request, input_options, compact_feedback=compact_feedback,
                     worker_options=worker_options, request_text=attempt_text,
+                    assignment_pinned=guarded_assignment is not None,
                 )
             retry = receipts.context_retry
             if retry and retry["step"] == step and (feedback := retry.get("feedback")):
@@ -9533,11 +9556,16 @@ class ToolDispatcher:
             return max(output_limit, default)
         return None
 
-    def worker_requires_guarded_opening_input(self, protocol) -> bool:
-        enabled = protocol.get("require_guarded_opening_input", True)
-        if type(enabled) is not bool:
+    def worker_guarded_context_policy(self, protocol) -> dict[str, bool]:
+        opening = protocol.get("require_guarded_opening_input", True)
+        feedback = protocol.get("require_guarded_feedback_input", True)
+        if type(opening) is not bool:
             raise ValueError("wairu.protocol.require_guarded_opening_input must be a boolean")
-        return enabled and self._supports_chat_field("require_guarded_context")
+        if type(feedback) is not bool:
+            raise ValueError("wairu.protocol.require_guarded_feedback_input must be a boolean")
+        if opening and self._supports_chat_field("require_guarded_context"):
+            return {"require_guarded_opening_input": True, "require_guarded_feedback_input": feedback}
+        return {}
 
     def _extra_messages_supported(self) -> bool:
         """Whether image attachments can be carried this run (F12, cached).

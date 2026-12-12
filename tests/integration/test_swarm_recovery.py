@@ -23,7 +23,7 @@ from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
-@pytest.mark.parametrize("mode", ["direct", "pool", "opt-out"])
+@pytest.mark.parametrize("mode", ["direct", "pool", "opt-out", "guarded-window", "guarded-no-fit"])
 def test_native_swarm_recovers_a_worker_when_tool_annotations_fill_context(tmp_path, mode):
     from benchmarks import replacement as fixture
     from wairu.sessions.spending import BudgetLedger
@@ -32,6 +32,10 @@ def test_native_swarm_recovers_a_worker_when_tool_annotations_fill_context(tmp_p
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "report.txt").write_text("First observation\n" + "word " * 12000 + "\nLast observation\n")
+    assignment = "Read report.txt and review the observation."
+    serving_window = mode.startswith("guarded-")
+    if serving_window:
+        (workspace / "serving-window").write_text("256" if mode == "guarded-no-fit" else "1660")
 
     class Review:
         def __init__(self):
@@ -50,21 +54,32 @@ def test_native_swarm_recovers_a_worker_when_tool_annotations_fill_context(tmp_p
             assert page["next_read"]["expected_revision"] == page["revision"]
             assert page["lines"][0] == "1|First observation"
             assert "Last observation" not in result[1]
+            if serving_window:
+                assert assignment in body["messages"][-1]["content"]
+                opening = [message for message in self.requests[0]["body"]["messages"] if message["role"] == "system"]
+                assert opening and [message for message in body["messages"] if message["role"] == "system"] == opening
             return "Recovered the review evidence. GOAL_COMPLETE"
 
     host = """
 import os
 from pathlib import Path
+from llmcore.context.budgeting import ContextWindowEvidence
 from llmcore.memory.manager import MemoryManager
 from wairu.cli.main import next_main
 from wairu.sessions.coding_receipts import CodingReceipts
 
-async def window(*args, **kwargs):
-    return 1660 if Path('read-recorded').exists() else 32000
+async def window(*args, observe=None, **kwargs):
+    serving = Path('serving-window')
+    tokens = 32000
+    if Path('read-recorded').exists():
+        tokens = int(serving.read_text()) if serving.exists() else 1660
+    if observe:
+        observe(ContextWindowEvidence(tokens, 'provider_catalog', 'advertised'))
+    return tokens
 
 prepare = MemoryManager.prepare_context
 async def context(self, **kwargs):
-    if Path('read-recorded').exists():
+    if Path('read-recorded').exists() and not Path('serving-window').exists():
         for key in ('local_context_limit', 'rendered_context_limit'):
             if kwargs.get(key) is not None:
                 kwargs[key] = min(kwargs[key], 1660)
@@ -76,7 +91,9 @@ async def record(self, kind, *args, **body):
     if self.category == 'swarm-turn':
         if kind == 'tool.result':
             Path('read-recorded').touch()
-        if kind == 'feedback.tool_schemas_compacted':
+        if kind == 'feedback.tool_schemas_compacted' and (
+            not Path('serving-window').exists() or Path('serving-window').read_text() != '256'
+        ):
             os._exit(74)
 
 MemoryManager._get_precise_context_length = window
@@ -90,10 +107,16 @@ next_main()
             env["PYTHONPATH"] = source_path
         profile = Path(flags[1])
         config = profile.read_text() + "max_output_tokens=256\n"
-        pooled = mode == "pool"
+        pooled = mode == "pool" or serving_window
+        if mode == "pool":
+            config += "require_guarded_feedback_input=false\n"
         if pooled:
             config += f'\n[routing.pools.review]\nstrategy="priority"\ntargets=["deepseek:{fixture.MODEL}"]\n'
         opted_out = config.replace("max_output_tokens=256", "max_output_tokens=256\ncompact_tool_annotations=false")
+        if serving_window:
+            opted_out = opted_out.replace("max_output_tokens=256", "max_output_tokens=256\nrequire_guarded_feedback_input=false")
+        elif mode == "pool":
+            opted_out = opted_out.replace("require_guarded_feedback_input=false\n", "")
         profile.write_text(opted_out if mode == "opt-out" else config)
 
         def invoke(*args):
@@ -110,14 +133,23 @@ next_main()
             budget_id = json.loads(output)["budget_id"]
         route = "pool:review" if pooled else f"deepseek:{fixture.MODEL}"
         budget = ["--budget", budget_id] if budget_id else []
-        code, output, error = invoke("swarm", "run", "--task", "Read report.txt and review the observation.",
-                                     "--model", route, *budget)
+        code, output, error = invoke("swarm", "run", "--task", assignment, "--model", route, *budget)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         [batch] = journal.streams(str(workspace), "swarm")
         [worker] = journal.streams(str(workspace), "swarm-turn")
         events = list(journal.replay(str(workspace), "swarm-turn", worker["id"]))
         failures = [event["body"] for event in events if event["kind"] == "attempt.not_sent"]
-        assert len(failures) == 2 and len(script.requests) == 1, (output, error, failures, script.failures)
+        assert len(failures) == (3 if mode == "guarded-no-fit" else 2) and len(script.requests) == 1, (
+            output, error, failures, script.failures,
+        )
+        if mode == "guarded-no-fit":
+            [member] = read_swarm(journal, str(workspace), batch["id"])["members"]
+            assert member["result"]["error"].startswith("context_feedback_overflow:")
+            assert len([event for event in events if event["kind"] == "feedback.tool_schemas_compacted"]) == 1
+            assert len([event for event in events if event["kind"] == "tool.result"]) == 1
+            balance = BudgetLedger(journal, str(workspace)).status(budget_id, attempts=True)
+            assert balance["held"] == 0 and [charge["state"] for charge in balance["attempts"]] == ["settled"]
+            return
         if mode == "opt-out":
             [member] = read_swarm(journal, str(workspace), batch["id"])["members"]
             assert member["state"] == "failed" and member["result"]["error"].startswith("context_feedback_overflow:")
@@ -165,7 +197,7 @@ next_main()
 def test_swarm_opening_compacts_tool_annotations_before_its_first_send(tmp_path, mode):
     from benchmarks import replacement as fixture
     from tests.integration.test_repl_route_picker import Script
-    from wairu.sessions.coding_receipts import GUARDED_WORKER_CONTEXT_TURN_VERSION
+    from wairu.sessions.coding_receipts import GUARDED_WORKER_FEEDBACK_TURN_VERSION
     from wairu.sessions.spending import BudgetLedger
     from wairu.sessions.trace_timeline import format_timeline_entry, project_coding_timeline
 
@@ -269,7 +301,7 @@ next_main()
         events = list(journal.replay(str(workspace), "swarm-turn", worker["id"]))
         refusals = [event for event in events if event["kind"] == "attempt.not_sent"]
         compacted = [event for event in events if event["kind"] == "request.tool_schemas_compacted"]
-        assert (events[0]["body"]["version"] == GUARDED_WORKER_CONTEXT_TURN_VERSION) is guarded
+        assert (events[0]["body"]["version"] == GUARDED_WORKER_FEEDBACK_TURN_VERSION) is guarded
         if mode == "fallback":
             assert len(script.requests) == 1 and not script.failures and not refusals and not compacted
             balance = BudgetLedger(journal, str(workspace)).status(budget_id, attempts=True)

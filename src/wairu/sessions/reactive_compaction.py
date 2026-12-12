@@ -189,7 +189,7 @@ async def _candidate(client, receipts, rejection, active):
     return result
 
 
-async def _settled_candidate(client, receipts, step, request_text, options, *, worker=False):
+async def _settled_candidate(client, receipts, step, request_text, options, *, worker=False, assignment_pinned=False):
     from wairu.sessions.headless_compaction import _prepare_cut, worker_rolling_policy
 
     source = receipts.opened["llmcore_session_id"]
@@ -203,7 +203,7 @@ async def _settled_candidate(client, receipts, step, request_text, options, *, w
     decision = await _prepare_cut(
         session, policy, receipts.rolling_cut, task, request_text, options,
         worker=worker, checkout=receipts.worker.checkout if policy.get("preserve_worktree_reads") else None,
-        receipts=receipts, reactive_step=step, worker_task_id=task_id,
+        receipts=receipts, reactive_step=step, worker_task_id=task_id, assignment_pinned=assignment_pinned,
     )
     if decision is None:
         raise ValueError("No smaller settled worker history handoff is available" if worker
@@ -245,7 +245,7 @@ async def _interactive_candidate(client, receipts, step, request_text, options):
 
 
 async def recovery_options(client, receipts, step, request, options, *, compact_feedback=None,
-                           worker_options=None, request_text=None):
+                           worker_options=None, request_text=None, assignment_pinned=False):
     from llmcore.context import ChatInputRejection
 
     authorized = receipts.opened.get("context_retry_target")
@@ -272,7 +272,9 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
                 headless = receipts.opened.get("headless_compaction") if receipts.headless_context else None
                 try:
                     if worker_options is not None:
-                        projection = await _settled_candidate(client, receipts, step, request_text, worker_options, worker=True)
+                        projection = await _settled_candidate(
+                            client, receipts, step, request_text, worker_options, worker=True, assignment_pinned=assignment_pinned,
+                        )
                     elif step and headless and not image_rejection and (
                         saved_text_reads_enabled(headless) or saved_commands_enabled(headless)
                     ):
@@ -310,7 +312,7 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
     if retry and (handoff := retry.get("handoff")):
         if handoff["storage"] != storage_binding(client):
             raise UnsettledTurn("handoff_changed", "The context retry's saved conversation store changed")
-        if worker_options is not None and handoff.get("retain_assignment"):
+        if worker_options is not None and handoff.get("retain_assignment") and not assignment_pinned:
             from wairu.sessions.headless_compaction import worker_assignment_guidance
             from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 

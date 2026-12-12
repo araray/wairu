@@ -297,7 +297,8 @@ def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False
     )
 
 
-async def rolling_compaction_options(client, receipts, step, request, options, policy, *, worker=False, interactive=False):
+async def rolling_compaction_options(client, receipts, step, request, options, policy, *, worker=False, interactive=False,
+                                     assignment_pinned=False):
     """Bind a compacted prefix to this and later requests without rewriting saved history."""
     from llmcore.exceptions import LLMCoreError
 
@@ -348,7 +349,7 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         prepare = dict(
             worker=worker, interactive=interactive, checkout=checkout, diagnose_skip=diagnostic, receipts=receipts,
             prior_prompt_tokens=prior_worker_prompt_tokens(receipts, receipts.steps[step - 1], policy) if worker else None,
-            worker_task_id=task_id,
+            worker_task_id=task_id, assignment_pinned=assignment_pinned,
         )
         native = None
         if (worker and policy.get("native_tokenizer")
@@ -397,7 +398,7 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         return options
     key = "active_history_handoff" if interactive else "history_handoff"
     prepared = {**options, key: _handoff(current)}
-    if current.get("retain_assignment"):
+    if current.get("retain_assignment") and not assignment_pinned:
         from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
         guidance = worker_assignment_guidance(options.get("request_guidance"), task)
@@ -483,7 +484,7 @@ def _replay_bytes(messages):
 
 async def _prepare_cut(session, policy, current, task, request, options, *, worker=False, interactive=False,
                        checkout=None, diagnose_skip=False, receipts=None, reactive_step=None, native_tokenizer=None,
-                       prior_prompt_tokens=None, worker_task_id=None):
+                       prior_prompt_tokens=None, worker_task_id=None, assignment_pinned=False):
     from llmcore.context.history_handoff import (
         MAX_HANDOFF_BYTES,
         history_handoff_digest,
@@ -568,7 +569,8 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     # The assistant declaration in extras repeats the last saved assistant message.
     feedback = extras if opening else extras[1:]
     guidance = options.get("request_guidance")
-    before_guidance = worker_assignment_guidance(guidance, task) if (current or {}).get("retain_assignment") else guidance
+    before_guidance = (worker_assignment_guidance(guidance, task)
+                       if (current or {}).get("retain_assignment") and not assignment_pinned else guidance)
     counter = LocalMessageCounter()
     watermarks = _rolling_watermarks(policy)
     tokenizer_window = None
@@ -610,9 +612,10 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     if not eligible:
         return {"outcome": "no_eligible_cut", **observation} if diagnose_skip else None
     retain_assignment = bool(worker and not opening and start <= task_index < start + len(covered))
+    add_assignment = retain_assignment and not assignment_pinned
     after_guidance = (worker_assignment_guidance(guidance, task, steered=retrying and worker_task_id is not None)
-                      if retain_assignment else guidance)
-    if retain_assignment and len(after_guidance.encode()) > MAX_GUIDANCE_BYTES:
+                      if add_assignment else guidance)
+    if add_assignment and len(after_guidance.encode()) > MAX_GUIDANCE_BYTES:
         return None
     prefix = base.text if base else ""
     reference_bytes = policy.get("research_reference_bytes", 0) if worker else 0

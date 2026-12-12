@@ -234,6 +234,8 @@ HEADLESS_ROUTE_TURN_VERSION = 25
 STRUCTURED_INTERACTIVE_TURN_VERSION = 26
 HEADLESS_TASK_CONTEXT_TURN_VERSION = 33
 GUARDED_WORKER_CONTEXT_TURN_VERSION = 48
+GUARDED_WORKER_FEEDBACK_TURN_VERSION = 49
+GUARDED_WORKER_CONTEXT_VERSIONS = (GUARDED_WORKER_CONTEXT_TURN_VERSION, GUARDED_WORKER_FEEDBACK_TURN_VERSION)
 _HEADLESS_CONTEXT_VERSIONS = (HEADLESS_CONTEXT_TURN_VERSION, HEADLESS_TASK_CONTEXT_TURN_VERSION)
 # Older readers must refuse these profiles before resuming a turn with an output contract.
 STRUCTURED_CODING_VERSIONS = {
@@ -795,7 +797,7 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = body.get("version")
-            if version == GUARDED_WORKER_CONTEXT_TURN_VERSION:
+            if version in GUARDED_WORKER_CONTEXT_VERSIONS:
                 version = body.get("guarded_worker_profile_version")
                 if (self.stream_category != "swarm-turn"
                         or version not in (BUDGETED_CODING_RECEIPT_VERSION, POOLED_CODING_RECEIPT_VERSION)):
@@ -1893,7 +1895,7 @@ class CodingReceipts(JournalWriter):
             valid_source = (
                 source is None or (source == "history_handoff" and (self.active_handoff or self.rolling_cut))
                 or (source == "chat_request" and (
-                    self.opened.get("response_token_reserve") is not None or self.requires_guarded_opening_context(step)
+                    self.opened.get("response_token_reserve") is not None or self.requires_guarded_context(step)
                 ))
                 or (source == "inline_images" and step == 0 and (
                     options.get("attachment_references") or (
@@ -1902,6 +1904,7 @@ class CodingReceipts(JournalWriter):
                 ))
                 or (source == "request_guidance" and (
                     self.opened.get("workspace_instructions")
+                    or (self.guarded_feedback_context and type(step) is int and step > 0)
                     or (attempt.get("review_notices") or {}).get("records")
                     or (self.opened.get("interactive_compaction") and type(step) is int and (
                         attempt.get("steering") or any(self.steering_steps.get(i) for i in self.steps if i < step)
@@ -3719,8 +3722,14 @@ class CodingReceipts(JournalWriter):
                 return self.opened[key]
         return None
 
-    def requires_guarded_opening_context(self, step: int) -> bool:
-        return step == 0 and self.opened.get("version") == GUARDED_WORKER_CONTEXT_TURN_VERSION
+    @property
+    def guarded_feedback_context(self) -> bool:
+        return self.opened.get("version") == GUARDED_WORKER_FEEDBACK_TURN_VERSION
+
+    def requires_guarded_context(self, step: int) -> bool:
+        return self.guarded_feedback_context or (
+            step == 0 and self.opened.get("version") == GUARDED_WORKER_CONTEXT_TURN_VERSION
+        )
 
     @property
     def planning(self) -> bool:

@@ -1646,12 +1646,15 @@ refusal of the first request. They retry with the complete assignment and
 the same tool validation rules. A reopened worker keeps the saved reduction
 through its next native tool call.
 
-New guarded Lite workers also require the complete role and assignment on
-their first request. The SDK uses the priced ceiling and any smaller verified
-serving window. A refused preparation can shorten the tool catalog once
-when llmcore proves that no member sent the request. The record preserves this
-policy on resume. Set `[wairu.protocol] require_guarded_opening_input = false`
-to opt out for new workers.
+New guarded Lite workers require the complete role and assignment on the
+opening request and throughout native tool follow-ups. Before reserving
+spend, llmcore checks the priced ceiling and any smaller verified serving
+window. If the follow-up is too large, Wairu can reuse a smaller,
+revision-bound page of a saved read and shorten tool descriptions. Both
+changes keep the original assignment and apply on resume. Set
+`[wairu.protocol] require_guarded_feedback_input = false` to keep the
+mandatory check on opening requests only, or
+`require_guarded_opening_input = false` to opt out for new workers.
 
 In a new recording, `turn show` includes a zero-based `step` beside each
 provider call `id`. For example, a read at step 0 and an edit at step 1 may
@@ -3713,9 +3716,10 @@ this for newly opened worker turns.
 
 ### Keep the Lite worker's assignment with its tool results
 
-Set a byte allowance in the Wairu profile when a recorded Lite worker
-needs to refer back to exact inputs or acceptance criteria after using a
-tool.
+Guarded Lite workers pin their full assignment alongside tool results by
+default. For a recorded Lite profile without mandatory feedback input, set
+a byte allowance to repeat the worker's exact inputs or acceptance criteria
+after it uses a tool.
 
 ```toml
 [wairu.protocol]

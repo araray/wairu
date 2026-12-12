@@ -365,7 +365,7 @@ interactive_native_response_repair = false
 # max_output_tokens = 8192  # recorded direct turns, including unguarded Swarm workers
 # worker_reasoning_tokens = 1024  # optional share of that total for direct Lite Swarm workers
 # worker_retry_buffered_once = false  # opt in to one resend after an unconfirmed buffered vLLM worker reply
-# worker_feedback_assignment_bytes = 0  # Repeat a complete recorded Lite assignment beside native tool feedback up to this UTF-8 size. Zero disables it.
+# worker_feedback_assignment_bytes = 0  # Optional UTF-8 allowance for repeating assignments without mandatory feedback input.
 # worker_feedback_guidance_after_bytes = 512  # Keep extra native continuation guidance request-local above this size. Zero disables it.
 # checked_draft_summary_retry = true  # one tools-disabled retry after a checked Lite draft's summary is cut off
 # repair_failed_draft_after_cutoff = true  # use the failed check in the next admitted Lite worker iteration
@@ -390,6 +390,8 @@ interactive_native_response_repair = false
 # compact_tool_annotations = true
 # Preserve the role and full assignment before the first guarded Lite worker send.
 # require_guarded_opening_input = true
+# Also preserve the assignment and enforce the verified window on guarded follow-ups.
+# require_guarded_feedback_input = true
 
 # Keep excerpts of large recorded whole-file reads in the model context.
 # Use read_saved_text to reopen the original result from the turn journal.
