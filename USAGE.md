@@ -4715,10 +4715,11 @@ Applying a preview rechecks all paths against the retained images and modes.
 An intervening edit invalidates the preview and leaves the files in place.
 After an interrupted undo, open a fresh preview to restore the remaining
 paths. The original edit receipt remains visible in `/diff`.
-For a recorded Darwin `patch_files` operation, the selected undo uses
-the file effects confirmed under that patch's receipt. When a later
-patch changed another file from the original group, that later write
-keeps its own undo operation.
+For a recorded Darwin `patch_files` operation, both plain and selected
+undo use the confirmed file effects under that patch's receipt. If the
+patch is still unresolved, resume the original turn to settle its file
+effects. Once a partial result is recorded, undo preserves later changes
+to the paths that the original patch left untouched.
 New revision-guarded `patch_file`, `edit_file`, and `write_file` operations
 retain their original and staged bytes and modes before publication, within
 the 4 MiB image limit. The workspace keeps the most recent 20 retained
