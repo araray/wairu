@@ -1,5 +1,6 @@
 """Exercise the installed headless Darwin recorder across process loss."""
 
+import asyncio
 import json
 import os
 import subprocess
@@ -854,6 +855,18 @@ def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp
         assert status["last_shell_exit"]["exit_code"] == exit_code
         assert status["pending_shell_observation"] == status["last_shell_exit"]["effect"]
         assert marker not in before.stdout and private not in before.stdout
+        outcome = {"name": "run_command", "approved": True, "ok": exit_code == 0, "exit_code": exit_code,
+                   "timed_out": False, "effect": status["last_shell_exit"]["effect"], "recovered": True}
+        if exit_code:
+            from wairu.sessions.darwin_recording import DARWIN_RECORDING, DarwinRecording
+            from wairu.sessions.journal import JournalWriter, SessionJournal
+
+            # Model a recovery checkpoint that published accounting before clearing the observation.
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            recording = DarwinRecording(JournalWriter(journal, str(workspace), "", DARWIN_RECORDING, turn))
+            with recording.writer.claim():
+                recording.load()
+                asyncio.run(recording.checkpoint(session_id=recording.session_id, extra={"tool_calls": [outcome]}))
 
         seen = []
 
@@ -872,9 +885,7 @@ def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp
         assert resumed.returncode == 0 and not provider.failures, resumed.stdout + resumed.stderr
         payload = json.loads(resumed.stdout)
         assert payload["response"] == "The original ordinary shell exit was observed." and seen
-        assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": exit_code == 0,
-                                          "exit_code": exit_code, "timed_out": False,
-                                          "effect": status["last_shell_exit"]["effect"], "recovered": True}]
+        assert payload["tool_calls"] == [outcome]
         assert ledger.read_text() == "ran\n"
         closed = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
         assert closed["state"] == "completed" and "pending_shell_observation" not in closed
