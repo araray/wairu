@@ -44,7 +44,7 @@ class Source:
 
 SOURCES = {
     "avui": Source("0629d67119c2d306db798aa5e840cd6dab81ed34", "python"),
-    "confy": Source("fe2f29b56cea17dddedd726e2383b29332546d34"),
+    "confy": Source("fb4848842358f825ed6b52463754c571c76dcb96"),
     "grimoire": Source("3748aed16a304621f825d9327a439fa1dd1c50b7"),
     "llmcore": Source("3c5b91e4d5a75311464fcd7ccfc3ba27e3bccd02",
                       extras="anthropic,chromadb,kimi,openai,openrouter,sandbox-docker"),
