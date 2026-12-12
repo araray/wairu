@@ -1056,6 +1056,89 @@ async def test_upcoming_goal_manager_reorders_edits_and_removes_saved_objectives
         await run
 
 
+async def test_busy_goal_journal_keeps_the_goal_armed_and_followups_moving(tmp_path, monkeypatch):
+    import sqlite3
+    from threading import Event
+
+    from wairu.repl.session import REPLSession
+    from wairu.sessions.conversation_goals import ConversationGoal
+    from wairu.sessions.journal import SessionJournal
+
+    goal = ConversationGoal(SessionJournal(tmp_path / "journal"), str(tmp_path), "owner")
+    armed = goal.control("start", "Verify the original objective")["id"]
+    next_round = goal.next_round
+    selection = next_round(armed)
+    unlocked = Event()
+    started, finish = asyncio.Event(), asyncio.Event()
+    failures, sent, admitted = [], [], []
+
+    def read_round(goal_id):
+        if not unlocked.is_set():
+            failures.append(goal_id)
+            exc = sqlite3.OperationalError("database is locked")
+            exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise exc
+        return next_round(goal_id)
+
+    monkeypatch.setattr(goal, "next_round", read_round)
+
+    class Session(ReviewSession):
+        conversation_goal_armed = armed
+        next_conversation_goal_round = REPLSession.next_conversation_goal_round
+
+        def _conversation_goal(self):
+            return goal
+
+        def _recorded_notice(self, text):
+            self.ui.system(text)
+
+        async def run_conversation_goal_round(self, round_):
+            admitted.append(round_)
+            self.conversation_goal_armed = None
+            return True
+
+        async def _chat(self, text):
+            sent.append(text)
+            if text == "First prompt":
+                started.set()
+                await finish.wait()
+            return True
+
+    backend = HeadlessBackend(HeadlessConfig(Size(110, 28)))
+    session = Session()
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+
+    async def submit(text):
+        host.composer.set_text(text)
+        assert host.composer.submit()
+        await wait_for(lambda: not host.composer.submission_pending)
+
+    try:
+        await wait_for(lambda: host.composer.mounted and (
+            "Conversation goal is waiting for the journal" in backend.plain_text()
+            or "Conversation goal stopped" in backend.plain_text()
+        ))
+        assert session.conversation_goal_armed == armed
+        await wait_for(lambda: len(failures) >= 2)
+        assert backend.plain_text().count("Conversation goal is waiting for the journal") == 1
+        await submit("First prompt")
+        await asyncio.wait_for(started.wait(), 4)
+        await submit("Queued prompt")
+        assert [row.text for row in host.followups.entries] == ["Queued prompt"]
+        finish.set()
+        await wait_for(lambda: sent == ["First prompt", "Queued prompt"] and not host.followups.entries)
+        assert admitted == []
+        unlocked.set()
+        await wait_for(lambda: admitted == [selection])
+        assert set(failures) == {armed}
+    finally:
+        unlocked.set()
+        finish.set()
+        host.app.stop(reason="test complete")
+        await run
+
+
 @pytest.mark.parametrize("interrupt", [False, True], ids=["failed", "cancelled"])
 async def test_incomplete_foreground_turn_pauses_waiting_followup(interrupt):
     started, finish = asyncio.Event(), asyncio.Event()

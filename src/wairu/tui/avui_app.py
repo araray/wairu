@@ -5379,6 +5379,7 @@ class WairuAvui:
 
         attempted, attempted_at, last_error = None, 0.0, None
         attempted_goal, attempted_goal_at, goal_error = None, 0.0, None
+        waiting_goal = None
         verified_checked_at, verified_error = 0.0, None
         while True:
             if self._idle_for_prompt() and (followup := self._ready_followup()) is not None:
@@ -5398,10 +5399,17 @@ class WairuAvui:
                     ):
                         attempted, attempted_at = request.turn_id, now
                         self._start_foreground_chat(self._accept_attached_prompt, request)
-            if getattr(self.session, "conversation_goal_armed", None) and self.goal_idle():
-                round_ = await self.session.next_conversation_goal_round()
-                if round_ is not None and self.goal_idle():
-                    self._start_foreground_chat(self.session.run_conversation_goal_round, round_)
+            if (armed_goal := getattr(self.session, "conversation_goal_armed", None)) and self.goal_idle():
+                try:
+                    round_ = await self.session.next_conversation_goal_round()
+                except sqlite3.OperationalError:
+                    if waiting_goal != armed_goal:
+                        self.system("Conversation goal is waiting for the journal. Wairu will retry.")
+                        waiting_goal = armed_goal
+                else:
+                    waiting_goal = None
+                    if round_ is not None and self.goal_idle():
+                        self._start_foreground_chat(self.session.run_conversation_goal_round, round_)
             elif getattr(self.session, "accepts_queued_goal_start", False) is True and self.goal_idle():
                 try:
                     round_ = await self.session.next_queued_goal_round()

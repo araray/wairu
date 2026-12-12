@@ -70,7 +70,7 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.deferred_tools import compact_tool_annotations_from_config, tool_schema_budget_from_config
 from wairu.sessions.saved_text_reads import offload_file_feedback_from_config
-from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
+from wairu.sessions.journal import JournalConflict, JournalWriter, _is_contention, contract_digest, default_journal
 from wairu.sessions.reference_dirs import read_reference_dirs
 from wairu.sessions.required_check import (
     EXIT_REQUIRED_CHECK_FAILED,
@@ -675,9 +675,14 @@ class REPLSession:
                         await self.accept_attached_prompt(followup)
                         continue
                 if self.conversation_goal_armed and not retained_draft:
-                    if goal_round := await self.next_conversation_goal_round():
-                        await self.run_conversation_goal_round(goal_round)
-                        continue
+                    try:
+                        goal_round = await self.next_conversation_goal_round()
+                    except sqlite3.OperationalError:
+                        self._recorded_notice("Conversation goal is waiting for the journal. Press Enter to retry.")
+                    else:
+                        if goal_round:
+                            await self.run_conversation_goal_round(goal_round)
+                            continue
                 user_input = await self._prompt_session.prompt_async(
                     f"wairu [{self.session_id}]> ", **({"default": retained_draft} if retained_draft else {}),
                 )
@@ -1417,13 +1422,17 @@ class REPLSession:
         armed = self.conversation_goal_armed
         if armed is None:
             return None
-        store = self._conversation_goal()
         try:
+            store = self._conversation_goal()
             round_ = await asyncio.to_thread(store.next_round, armed)
             if round_ is not None:
                 return round_ if self.conversation_goal_armed == armed else None
             goal = await asyncio.to_thread(store.read)
         except (OSError, ValueError, sqlite3.Error) as exc:
+            if self.conversation_goal_armed != armed:
+                return None
+            if _is_contention(exc):
+                raise
             self.conversation_goal_armed = None
             self._recorded_notice(f"Conversation goal stopped: {exc}")
             return None
@@ -1442,7 +1451,7 @@ class REPLSession:
             result = await self._chat(selection.text, submission=selection)
             return result
         finally:
-            if not result:
+            if not result and self.conversation_goal_armed == selection.goal_id:
                 self.conversation_goal_armed = None
 
     @property
