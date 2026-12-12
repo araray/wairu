@@ -4512,11 +4512,20 @@ class WairuAvui:
             self._show_report(report)
 
     async def _open_recovery(self, *, route_change=False):
-        from wairu.tui.recovery_view import RecoveryView
+        from wairu.tui.recovery_view import DarwinRecoveryView, RecoveryView
 
         try:
             recovery = self.session.turn_recovery
-            if (report := await recovery.darwin_command("recovery", "route" if route_change else "pick")) is not None:
+            if darwin := await recovery.inspect_darwin():
+                if route_change:
+                    self._show_report(darwin.details)
+                elif not self._closing:
+                    view = DarwinRecoveryView(recovery, darwin, can_change=self._can_change_recovery,
+                                              resume=self._resume_from_darwin_recovery, close=self._close_recovery)
+                    self._mount_view(view, view.selection)
+                    self.recovery_view = view
+                return
+            if report := await recovery.darwin_command("recovery", ""):
                 self._show_report(report)
                 return
             snapshot, review = await recovery.inspect()
@@ -4540,6 +4549,16 @@ class WairuAvui:
                 and (self.pending is None or self.pending.done())
                 and (self.pending_question is None or self.pending_question[1].done())
                 and not self._queue_busy())
+
+    async def _resume_from_darwin_recovery(self, review, action):
+        if self._staged_images():
+            raise ValueError("Clear staged images with /image clear before reopening this turn.")
+        self._finish_recovery(self.recovery_view)
+        self._start_foreground_chat(self._apply_darwin_recovery, review, action)
+
+    async def _apply_darwin_recovery(self, review, action):
+        response = await self.session.turn_recovery.apply_darwin(review, action)
+        return self.session.present_darwin_recovery_reply(response)
 
     async def _resume_from_recovery(self, review, *, authorize_resend=False):
         if self._staged_images():

@@ -133,8 +133,9 @@ def parent_recovery_status(recording):
     scope = recording.opening[PARENT_SPEND]
     route = _route_scope(scope, binding)
     return {"number": binding["number"], "phase": binding["phase"], "charge_state": state, "reply_saved": saved,
-            **({"offer": binding["offer"], "model": route["quote"]["model"], "instance": route["quote"]["configured_instance"],
-                "rejected_before_reply": binding["number"] in recording.parent_rejections} if "pool" in scope else {})}
+            "model": route["quote"]["model"], "instance": route["quote"]["configured_instance"],
+            **({"offer": binding["offer"], "rejected_before_reply": binding["number"] in recording.parent_rejections}
+               if "pool" in scope else {})}
 
 
 def _quote_route(client, provider, model, cap, stream):

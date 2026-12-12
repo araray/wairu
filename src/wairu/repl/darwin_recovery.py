@@ -474,10 +474,13 @@ def _steering_admission(cfg, ui, *, editor):
     return {"darwin_steering": 1, **grants} if grants else {}
 
 
-async def resume_recorded_darwin(session, recording, *, retry_provider_at: int | None = None) -> str:
+async def resume_recorded_darwin(
+    session, recording, *, retry_provider_at: int | None = None, reviewed_at: int | None = None,
+) -> str:
     with DarwinVerifierReceipts(session.session_id).writer.claim():
         latest = await asyncio.to_thread(latest_interactive_darwin, session.session_id, prefer_pending=True)
-        if latest is None or latest.writer.id != recording.writer.id:
+        if (latest is None or latest.writer.id != recording.writer.id
+                or (reviewed_at is not None and latest.writer.tail != reviewed_at)):
             raise ValueError("The recorded turn changed. Refresh /recovery before continuing.")
         if latest.abandoned:
             raise ValueError("This recorded Darwin turn was abandoned.")

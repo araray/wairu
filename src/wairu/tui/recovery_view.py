@@ -261,3 +261,50 @@ class RecoveryView(Stack):
     async def shutdown(self):
         if self._busy():
             await asyncio.gather(self.operation, return_exceptions=True)
+
+
+class DarwinRecoveryView(RecoveryView):
+    def __init__(self, recovery, snapshot, *, can_change, resume, close):
+        super().__init__(recovery, snapshot, None, can_change=can_change, resume=resume, close=close)
+
+    def show_summary(self):
+        from wairu.repl.recovery import DARWIN_RECOVERY_CONFIRMATIONS
+
+        snapshot = self.snapshot
+        choices = []
+        if snapshot is not None and self.can_change():
+            for key, label in snapshot.actions:
+                action = partial(self._start, self._apply_darwin, snapshot.review, key, change=True)
+                if key in DARWIN_RECOVERY_CONFIRMATIONS:
+                    action = partial(self._confirm_darwin, key, action)
+                choices.append((label, action))
+        choices.extend((("Refresh recovery", partial(self._start, self._refresh)), ("Return to chat", self.close)))
+        self._show("Darwin turn recovery", snapshot.details if snapshot else "No recorded Darwin turn.",
+                   choices)
+
+    def _confirm_darwin(self, key, action):
+        from wairu.repl.recovery import DARWIN_RECOVERY_CONFIRMATIONS
+
+        title, label = {
+            "resend": ("Review provider resend", "Authorize resend and resume"),
+            "abandon": ("Review abandoning the turn", "Abandon this turn"),
+            "skip_hook": ("Review skipping the post-tool hook", "Skip post-tool hook"),
+        }[key]
+        self._show(title, f"{self.snapshot.details}\n\n{DARWIN_RECOVERY_CONFIRMATIONS[key]}", [
+            ("Back to recovery", self.show_summary), (label, action),
+        ], confirming=True)
+
+    async def _apply_darwin(self, review, action):
+        if action in ("resume", "resend"):
+            await self.resume(review, action)
+        else:
+            message = await self.recovery.apply_darwin(review, action)
+            if action == "read_answer":
+                self._show("Saved Darwin answer", message, [("Back to recovery", self.show_summary)], confirming=True)
+            else:
+                await self._refresh()
+                self.hint.set_text(plain_output(message))
+
+    async def _refresh(self):
+        self.snapshot = await self.recovery.inspect_darwin()
+        self.show_summary()

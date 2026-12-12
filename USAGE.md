@@ -1455,6 +1455,21 @@ next `/resume-turn` checks for a saved reply first. Use
 `/retry-provider CURSOR --resume` to authorize and reopen in one command.
 The earlier request may already have incurred charges.
 
+For recorded Darwin, `/recovery pick` opens actions for the displayed
+turn and journal position. **Resume saved turn** uses the saved route and
+reuses any confirmed reply. **Review provider resend** is available when
+an unbudgeted attempt has an unconfirmed reply and room for another
+attempt. Review its phase and confirm the resend. The classic terminal
+uses the numbered menu and asks for `confirm`. A receipt arriving after
+the review requires a fresh review. When the profile enables shared
+Darwin retry, the same action writes the ordinary owner authorization
+before resuming the saved request.
+
+If a guarded Darwin reply is missing and its charge is unresolved, the
+menu shows the phase, route, charge state and budget inspection command.
+**Review abandoning the turn** closes the conversation's pending work
+after confirmation and preserves the existing effects and charges.
+
 If the closing model request is interrupted after a required check passes,
 the recovery notice reports both facts. Reopening the turn uses the saved
 verifier result and resumes the tools-disabled summary.

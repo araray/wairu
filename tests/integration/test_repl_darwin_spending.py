@@ -27,7 +27,7 @@ def wait_for(peer, ready):
     assert ready(), peer.log
 
 
-@pytest.mark.parametrize("kind", ["direct", "pool", "ambiguous"])
+@pytest.mark.parametrize("kind", ["direct", "pool", "pool-picker", "ambiguous"])
 def test_terminal_darwin_recovers_guarded_phases(tmp_path, monkeypatch, kind):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -119,7 +119,7 @@ tool_allow = ["write_file"]
             assert not target.exists()
             peer.kill()
         before = ledger.status(budget, attempts=True)["attempts"]
-        assert len(before) == (3 if kind == "pool" else 2)
+        assert len(before) == (3 if kind.startswith("pool") else 2)
         turns = invoke(workspace, env, profile, "turn", "list", timeout=35)
         [turn] = [row["id"] for row in json.loads(turns.stdout) if row.get("engine") == "darwin"]
         saved = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
@@ -134,14 +134,31 @@ tool_allow = ["write_file"]
         reopen = {
             "direct": ["--resume-turn", turn],
             "pool": ["--continue"],
+            "pool-picker": ["--session", "guard-test"],
             "ambiguous": ["--resume", "guard-test"],
         }[kind]
         with Peer([*entry, *options[:-2], *reopen], env, workspace, 85, tmp_path / "resumed.log") as peer:
             peer.terminal(b"Enter sends")
             if kind == "ambiguous":
                 peer.terminal(b"no confirmed reply")
+                peer.send(b"/recovery pick\r")
+                peer.terminal(b"Darwin turn recovery")
+                peer.terminal(b"charge unknown")
+                peer.terminal(b"Inspect the existing charge")
+                panel = (tmp_path / "resumed.log").read_bytes()
+                assert b"Review provider resend" not in panel and b"Resume saved turn" not in panel
+                peer.send(b"\r")
+                peer.terminal(b"Abandon this turn")
+                peer.send(b"\x1b[B\r")
+                peer.terminal(b"Its effect and charge receipts remain available")
+                peer.send(b"\x1b")
+                peer.terminal(b"Enter sends")
                 assert not target.exists()
             else:
+                if kind == "pool-picker":
+                    peer.send(b"/recovery pick\r")
+                    peer.terminal(b"Resume saved turn")
+                    peer.send(b"\r")
                 peer.terminal(b"/allow 1")
                 assert not target.exists()
                 peer.send(b"/allow 1\r")
@@ -153,10 +170,12 @@ tool_allow = ["write_file"]
         assert [row["id"] for row in after[:len(before)]] == [row["id"] for row in before]
         assert len(after) == len(calls)
         assert calls.count(("primary", "plan")) == calls.count(("primary", "write")) == 1
-        assert calls.count(("fallback", "write")) == (1 if kind == "pool" else 0)
+        assert calls.count(("fallback", "write")) == (1 if kind.startswith("pool") else 0)
         assert not (primary.failures or fallback.failures)
         if kind == "ambiguous":
             assert [row["state"] for row in after] == ["settled", "unknown"]
+            closed = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
+            assert closed["state"] == "abandoned" and closed["native_effects_count"] == 0
         else:
             assert after[-1]["state"] == "settled"
             closed = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)

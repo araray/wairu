@@ -35,12 +35,25 @@ from wairu.sessions.turn_recovery import (
 )
 from wairu.sessions.turn_usage import read_pending_model_usage
 
+DARWIN_RECOVERY_CONFIRMATIONS = {
+    "resend": "The earlier request may have incurred charges. This sends one replacement request.",
+    "abandon": "Abandon this turn and retain its existing effects and charges.",
+    "skip_hook": "Keep the saved tool result and skip its post-tool hook.",
+}
+
 
 @dataclass(frozen=True)
 class RecoveryReview:
     workspace: str
     turn_id: str
     cursor: int
+
+
+@dataclass(frozen=True)
+class DarwinRecovery:
+    review: RecoveryReview
+    details: str
+    actions: tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True)
@@ -510,21 +523,131 @@ class TurnRecovery:
         details = f" with {count} {'image' if count == 1 else 'images'}" if count else ""
         return f"Original prompt restored{details}."
 
-    async def darwin_command(self, name: str, args: str) -> str | None:
+    async def _darwin_target(self):
         load = getattr(self._session, "_darwin_verifier_receipts", None)
-        if not callable(load):
-            return None
-        from wairu.repl.darwin_recovery import resume_recorded_darwin
+        if not callable(load) or await self._pending() is not None:
+            return None, None
         from wairu.sessions.darwin_recording import latest_interactive_darwin
+
+        receipts = await load()
+        turn = await asyncio.to_thread(latest_interactive_darwin, self._session.session_id, prefer_pending=True)
+        return turn, receipts
+
+    def _current_darwin(self, turn, verifier):
+        return turn is not None and (turn.pending or (
+            self._session.active_engine == "darwin" and not verifier.pending and turn.opened_at >= verifier.opened_at
+        ))
+
+    async def inspect_darwin(self) -> DarwinRecovery | None:
+        turn, verifier = await self._darwin_target()
+        if self._current_darwin(turn, verifier):
+            return await self._darwin_recovery(turn, verifier.writer)
+        return None
+
+    async def _darwin_recovery(self, turn, coordinator) -> DarwinRecovery:
+        from wairu.sessions.darwin_parent_spending import PARENT_SPEND, parent_recovery_status
+        from wairu.sessions.darwin_retry import SHARED_PROVIDER_RETRY, retry_candidate
+
+        review = RecoveryReview(turn.writer.workspace, turn.writer.id, turn.writer.tail)
+        owner_live = await asyncio.to_thread(coordinator.claimed)
+        guard = await asyncio.to_thread(parent_recovery_status, turn) if turn.pending else None
+        status = turn.status()
+        actions = []
+        editor_bound = turn.opening.get("editor_buffer_guard", False)
+        guarded = PARENT_SPEND in turn.opening
+        blocked_charge = (guard is not None and guard["charge_state"] is not None
+                          and not (guard["reply_saved"] or guard.get("rejected_before_reply")))
+        if turn.completed is not None:
+            if not owner_live:
+                actions.append(("read_answer", "Open saved answer"))
+        elif turn.pending and not owner_live and not editor_bound:
+            try:
+                turn.check_resume_boundary()
+            except ValueError:
+                pass
+            else:
+                if blocked_charge:
+                    resume_label = None
+                elif not guarded and (attempt := turn.unconfirmed_provider_attempt):
+                    resume_label = None
+                    limit = turn.opening.get("max_model_attempts")
+                    if turn.pending_shared_provider_retry:
+                        resume_label = "Resume authorized request"
+                    elif (limit is None or len(turn.attempts) < limit) and (
+                        not turn.opening.get(SHARED_PROVIDER_RETRY) or retry_candidate(turn) == attempt
+                    ):
+                        actions.append(("resend", "Review provider resend"))
+                else:
+                    resume_label = "Resume saved turn"
+                if resume_label is not None:
+                    actions.append(("resume", resume_label))
+            if status.get("skippable_post_tool_hook"):
+                actions.append(("skip_hook", "Review skipping the post-tool hook"))
+            actions.append(("abandon", "Review abandoning the turn"))
+        details = await self._describe_recorded_darwin(turn, status, owner_live, guard, actions=actions)
+        return DarwinRecovery(review, details, tuple(actions))
+
+    async def apply_darwin(self, review: RecoveryReview, action: str) -> str:
+        from wairu.repl.darwin_recovery import resume_recorded_darwin
+        from wairu.sessions.darwin_retry import (
+            SHARED_PROVIDER_RETRY,
+            authorize_darwin_provider_retry,
+        )
+
+        turn, verifier = await self._darwin_target()
+        if (not self._current_darwin(turn, verifier)
+                or RecoveryReview(turn.writer.workspace, turn.writer.id, turn.writer.tail) != review):
+            raise ValueError("The Darwin turn changed. Refresh recovery before continuing.")
+        snapshot = await self._darwin_recovery(turn, verifier.writer)
+        if action not in dict(snapshot.actions):
+            raise ValueError("This action is unavailable. Refresh recovery before continuing.")
+        if action == "abandon":
+            with verifier.writer.claim():
+                await asyncio.to_thread(turn.load)
+                await turn.abandon(f"{review.turn_id[:8]}/{review.cursor}")
+            return "Recorded Darwin turn abandoned. Its effect and charge receipts remain available."
+        if action == "skip_hook":
+            result = await turn.skip_post_tool_hook(review.cursor)
+            text = "The hook did not run." if result["outcome"] == "not_run" else "Its outcome remains unknown."
+            return f"Skipped the post-tool hook for {result['tool']}. {text}"
+        retry = turn.unconfirmed_provider_attempt if action == "resend" else None
+        at = review.cursor
+        if retry is not None and turn.opening.get(SHARED_PROVIDER_RETRY):
+            saved = await asyncio.to_thread(
+                authorize_darwin_provider_retry, turn.writer.journal, review.workspace, review.turn_id, at,
+            )
+            at, retry = saved["sequence"], None
+        return await resume_recorded_darwin(self._session, turn, retry_provider_at=retry, reviewed_at=at)
+
+    async def _pick_darwin(self, snapshot: DarwinRecovery) -> str:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()) or not snapshot.actions:
+            return snapshot.details
+        from prompt_toolkit import PromptSession
+
+        prompt = PromptSession().prompt_async
+        menu = "\n".join(f"  {number}. {label}" for number, (_, label) in enumerate(snapshot.actions, 1))
+        answer = (await prompt(f"{snapshot.details}\n\n{menu}\nChoose an action, blank cancels > ")).strip()
+        if not answer:
+            return "Recovery closed."
+        if answer not in {str(number) for number in range(1, len(snapshot.actions) + 1)}:
+            raise ValueError("Choose a listed recovery action.")
+        action, _ = snapshot.actions[int(answer) - 1]
+        if confirmation := DARWIN_RECOVERY_CONFIRMATIONS.get(action):
+            answer = (await prompt(f"{confirmation} Type confirm to proceed > ")).strip().casefold()
+            if answer != "confirm":
+                return "Recovery closed."
+        return await self.apply_darwin(snapshot.review, action)
+
+    async def darwin_command(self, name: str, args: str) -> str | None:
+        from wairu.repl.darwin_recovery import resume_recorded_darwin
 
         fields = args.split()
         retry = fields[:1] == ["--retry-provider-at"] and name == "resume-turn"
         if fields and not retry and (name != "recovery" or fields[0] not in {"pick", "route", "abandon", "skip-hook"}):
             return None
-        if await self._pending() is not None:
+        turn, receipts = await self._darwin_target()
+        if receipts is None:
             return None
-        receipts = await load()
-        turn = await asyncio.to_thread(latest_interactive_darwin, self._session.session_id, prefer_pending=True)
         if fields[:1] == ["skip-hook"]:
             if (len(fields) not in (2, 3) or (len(fields) == 3 and fields[2] != "--resume")
                     or not (cursor := re.fullmatch(r"([0-9a-f]{8})/([1-9][0-9]{0,17})", fields[1]))):
@@ -538,9 +661,7 @@ class TurnRecovery:
                 self._session._recorded_notice(notice)
                 return await resume_recorded_darwin(self._session, turn)
             return notice + " Use /resume-turn to continue from the saved result."
-        if turn is not None and (turn.pending or (
-            self._session.active_engine == "darwin" and not receipts.pending and turn.opened_at >= receipts.opened_at
-        )):
+        if self._current_darwin(turn, receipts):
             if name == "resume-turn":
                 attempt = None
                 if retry:
@@ -555,7 +676,8 @@ class TurnRecovery:
                     await asyncio.to_thread(turn.load)
                     await turn.abandon(fields[1])
                 return "Recorded Darwin turn abandoned. Its effect receipts remain available."
-            return await self._describe_recorded_darwin(turn, receipts.writer)
+            snapshot = await self._darwin_recovery(turn, receipts.writer)
+            return await self._pick_darwin(snapshot) if fields == ["pick"] else snapshot.details
         if receipts.event is None or retry:
             return None
         if not receipts.pending and self._session.active_engine != "darwin":
@@ -585,12 +707,12 @@ class TurnRecovery:
             return f"{summary} {required_check_summary(report).capitalize()}. Use /resume-turn to view the saved answer."
         return f"{summary} Ready for shell approval. Use /resume-turn to verify the current workspace."
 
-    async def _describe_recorded_darwin(self, turn, coordinator) -> str:
+    async def _describe_recorded_darwin(self, turn, status, owner_live, guard, *, actions) -> str:
         from wairu.sessions.trace_darwin_turn import format_darwin_shell_exit
 
-        status = turn.status()
         lines = [
-            f"Recorded Darwin turn {turn.writer.id} · {status['state']} · {status['iterations']} completed iterations",
+            f"Recorded Darwin turn {turn.writer.id} · {status['state']} · journal #{turn.writer.tail}",
+            f"{status['iterations']} completed iterations.",
             f"Model {status['provider']}:{status['model']} · {status['usage']['model_attempts']} recorded attempts.",
         ]
         if budget := status.get("parent_budget_id"):
@@ -645,8 +767,8 @@ class TurnRecovery:
             lines.extend(format_darwin_shell_exit(shell_exit))
         if gate := status.get("edit_gate"):
             lines.append(f"Edit verifier {gate['status']} · {', '.join(gate['paths'])}.")
-        if await asyncio.to_thread(coordinator.claimed):
-            lines.append("The current terminal still owns this turn.")
+        if owner_live:
+            lines.append("A coordinator still owns this turn.")
         elif status["state"] == "completed":
             lines.append("Use /resume-turn to reopen the saved answer.")
         elif turn.pending:
@@ -663,27 +785,33 @@ class TurnRecovery:
                     lines.append(f"The post-tool hook for {due['tool']} has not run. Its input could not be saved.")
                 lines.append(f"/recovery skip-hook {turn.cursor} --resume continues from the saved result.")
             elif budget:
-                from wairu.sessions.darwin_parent_spending import parent_recovery_status
-
-                attempt = await asyncio.to_thread(parent_recovery_status, turn)
+                attempt = guard
                 if attempt is not None and attempt["reply_saved"]:
                     lines.append(f"Guarded phase {attempt['number']} has a saved reply. Use /resume-turn to verify its charge and continue.")
                 elif attempt is not None and attempt.get("rejected_before_reply"):
                     lines.append("Use /resume-turn to verify the saved rejection and continue under the original pool limit.")
                 elif attempt is not None and attempt["charge_state"] is not None:
-                    lines.append(f"Guarded phase {attempt['number']} has a charge record and no saved reply. Inspect the budget before continuing.")
+                    lines.append(f"Guarded phase {attempt['number']} has a charge record and no saved reply.")
+                    lines.append(f"{attempt['phase']} · {attempt['instance']}:{attempt['model']} · charge {attempt['charge_state']}.")
+                    lines.append(f"Inspect the existing charge with wairu budget show {budget} --attempts.")
                 else:
                     lines.append("Use /resume-turn to continue with the saved route and workspace budget.")
             elif number := status["pending_provider_at"]:
                 if saved := status.get("shared_provider_retry"):
                     lines.append(f"Model attempt {number} is unconfirmed. Resend authorized at journal #{saved['sequence']}. "
                                  "Use /resume-turn to rebuild and verify the request.")
+                elif "resend" in dict(actions):
+                    phase = turn.attempts[number].get("phase", "request")
+                    lines.append(f"Model attempt {number} · {phase} · reply unconfirmed. "
+                                 f"Use /recovery pick or /resume-turn --retry-provider-at {number}.")
                 else:
-                    lines.append(f"Model attempt {number} is unconfirmed. Use /resume-turn --retry-provider-at {number} "
-                                 "to authorize another request.")
+                    lines.append(f"Model attempt {number} is unconfirmed. No resend is available under the current recovery limits.")
             else:
                 lines.append("Use /resume-turn to continue with the saved route and remaining limits.")
-            lines.append(f"Use /recovery abandon {turn.cursor} to release the conversation.")
+            if turn.opening.get("editor_buffer_guard"):
+                lines.append("Use the original editor session to recover this turn.")
+            else:
+                lines.append(f"Use /recovery abandon {turn.cursor} to release the conversation.")
         return "\n".join(lines)
 
     async def command(self, name: str, args: str) -> str | None:

@@ -2917,15 +2917,18 @@ class REPLSession:
                 raise
             await self._report_provider_failure(detail)
         else:
-            if response:
-                self._record_turn("assistant", response)
-                if self._ui is not None:
-                    self._ui.assistant_message(response)
-                else:
-                    display_assistant_message(response, literal=recording.response_contract is not None)
-            self._show_usage_footer()
-            return not isinstance(response, _UnavailableReply)
+            return self.present_darwin_recovery_reply(response, structured=recording.response_contract is not None)
         return False
+
+    def present_darwin_recovery_reply(self, response: str, *, structured: bool = False) -> bool:
+        if response:
+            self._record_turn("assistant", response)
+            if self._ui is not None:
+                self._ui.assistant_message(response)
+            else:
+                display_assistant_message(response, literal=structured)
+        self._show_usage_footer()
+        return not isinstance(response, _UnavailableReply)
 
     async def accept_swarm_retry(self, request_id: str) -> dict:
         from wairu.sessions.swarm_retry import read_retry

@@ -1265,7 +1265,8 @@ main()
         assert duplicate["last_observation"] == "call.blocked" and duplicate["approval_wait_ns"] is None
 
 
-def test_avui_resumes_an_unconfirmed_darwin_attempt_only_after_explicit_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("method", ["command", "picker", "shared-picker", "classic-picker"])
+def test_avui_resumes_an_unconfirmed_darwin_attempt_only_after_explicit_retry(tmp_path, monkeypatch, method):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -1293,7 +1294,10 @@ def test_avui_resumes_an_unconfirmed_darwin_attempt_only_after_explicit_retry(tm
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
-        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_model_attempts = 2\n")
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_model_attempts = 2\n"
+                           + ("repl_shared_provider_retry = true\n" if method == "shared-picker" else ""))
         command = [str(entry), "--config", str(profile), "run", "--engine", "darwin",
                    "--session", "retry-fixture", "--tui-backend", "avui"]
         try:
@@ -1305,19 +1309,60 @@ def test_avui_resumes_an_unconfirmed_darwin_attempt_only_after_explicit_retry(tm
         finally:
             release.set()
 
-        with Peer(command, env, workspace, 45, tmp_path / "resumed.log") as peer:
-            peer.terminal(b"Enter sends")
+        turns = invoke(workspace, env, profile, "turn", "list")
+        [turn] = [row["id"] for row in json.loads(turns.stdout) if row.get("engine") == "darwin"]
+        classic = method == "classic-picker"
+        reopen = [*command[:-2], "--no-tui"] if classic else command
+        with Peer(reopen, env, workspace, 65, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"wairu [retry-fixture]" if classic else b"Enter sends")
             peer.send(b"/resume-turn\r")
             peer.terminal(b"Darwin model attempt 1 is unconfirmed")
             assert len(provider.requests) == 1
-            peer.send(b"/resume-turn --retry-provider-at 1\r")
+            if method == "command":
+                peer.send(b"/resume-turn --retry-provider-at 1\r")
+            elif classic:
+                peer.send(b"/recovery pick\r")
+                peer.terminal(b"Choose an action, blank cancels")
+                peer.send(b"1\r")
+                peer.terminal(b"Type confirm to proceed")
+                assert len(provider.requests) == 1
+                peer.send(b"confirm\r")
+            else:
+                def preview():
+                    peer.send(b"/recovery pick\r")
+                    peer.terminal(b"Darwin turn recovery")
+                    peer.terminal(b"Review provider resend")
+                    peer.send(b"\r")
+                    peer.terminal(b"Authorize resend and resume")
+
+                preview()
+                assert len(provider.requests) == 1
+                if method == "shared-picker":
+                    from wairu.sessions.darwin_recording import find_darwin_recording
+                    from wairu.sessions.journal import SessionJournal
+
+                    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+                    recording = find_darwin_recording(turn, include_interactive=True,
+                                                      journal=journal, workspace=str(workspace))
+                    recording.load()
+                    asyncio.run(recording.record_operator_interrupt())
+                    peer.send(b"\x1b[B\r")
+                    peer.terminal(b"The Darwin turn changed")
+                    assert len(provider.requests) == 1
+                    recording.load()
+                    assert not recording.provider_retry_authorizations
+                    preview()
+                peer.send(b"\x1b[B\r")
             peer.terminal(b"Darwin reached its model attempt limit")
             assert len(provider.requests) == 2
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
-        turns = invoke(workspace, env, profile, "turn", "list")
-        [turn] = [row["id"] for row in json.loads(turns.stdout) if row.get("engine") == "darwin"]
+        if method == "shared-picker":
+            recording.load()
+            [consent] = list(recording.provider_retry_authorizations.values())
+            assert consent["attempt"] == 1 and consent["attempt_at"] == recording.attempt_sequences[1]
+            assert provider.requests[0]["body"] == provider.requests[1]["body"]
         shown = invoke(workspace, env, profile, "turn", "show", turn)
         assert shown.returncode == 0, shown.stderr
         saved = json.loads(shown.stdout)
