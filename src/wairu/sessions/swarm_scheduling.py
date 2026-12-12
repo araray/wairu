@@ -562,13 +562,25 @@ class RouteScheduler:
             except CoordinatorBusy:
                 continue
 
-    def _capacity_blockers(self, db, key, seq, route_capacity, limits, now, *, planned: Set[int] = frozenset()):
-        rows = db.execute(
-            """SELECT batch,state,seq FROM swarm_slots
-            WHERE workspace=? AND provider=? AND model=? AND
-                (state='active' OR (state='queued' AND seq<?))""",
-            (*key, seq),
-        ).fetchall()
+    def _capacity_blockers(
+        self, db, key, seq, route_capacity, limits, now, *,
+        planned: Set[int] = frozenset(),
+        route_prefixes: dict[tuple[str, str, str], list[Row]] | None = None,
+    ):
+        route_slots = "SELECT batch,state,seq FROM swarm_slots WHERE workspace=? AND provider=? AND model=?"
+        if route_prefixes is None:
+            rows = db.execute(
+                route_slots + " AND (state='active' OR (state='queued' AND seq<?))", (*key, seq),
+            ).fetchall()
+        else:
+            if key not in route_prefixes:
+                # Active tickets count first. The oldest queued tickets fill the rest
+                # of the proof, and later tickets cannot change it in this snapshot.
+                route_prefixes[key] = db.execute(
+                    route_slots + " AND state IN ('active','queued') ORDER BY state,seq LIMIT ?",
+                    (*key, route_capacity),
+                ).fetchall()
+            rows = [row for row in route_prefixes[key] if row["state"] == "active" or row["seq"] < seq]
         if len(rows) >= route_capacity or any(row["state"] == "queued" and row["seq"] not in planned for row in rows):
             return {(key[0], row["batch"]) for row in rows}
         for limit in limits:
@@ -631,8 +643,10 @@ class RouteScheduler:
                 tickets.sort(key=lambda item: item[1]["seq"] if item[1] is not None else float("inf"))
                 # Earlier candidates in this snapshot still consume capacity in later checks.
                 planned: set[int] | None = set() if len(checks) > 1 and self.admission_batch_size > 1 else None
+                route_prefixes: dict[tuple[str, str, str], list[Row]] = {}
                 blockers_by_check = [
-                    (index, self._wait_blockers_in(db, checks[index], ticket, planned)) for index, ticket in tickets
+                    (index, self._wait_blockers_in(db, checks[index], ticket, planned, route_prefixes))
+                    for index, ticket in tickets
                 ]
         except OperationalError as exc:
             if not _is_contention(exc):
@@ -659,7 +673,8 @@ class RouteScheduler:
 
     def _wait_blockers_in(
         self, db: Connection, check: _WaitCheck, ticket: Row | None, planned: set[int] | None,
-    ) -> set[tuple[str, str]] | None | Exception:
+        route_prefixes: dict[tuple[str, str, str], list[Row]],
+    ) -> set[tuple[str, str]] | Exception | None:
         """An empty set proves a hold or cooldown. None asks the writer to check admission."""
         owner = check.owner
         now = self.clock()
@@ -680,6 +695,7 @@ class RouteScheduler:
             if blocked_until <= now:
                 blockers = self._capacity_blockers(
                     db, key, ticket["seq"], ticket["capacity"], limits, now, planned=planned or frozenset(),
+                    route_prefixes=route_prefixes,
                 )
                 if not blockers:
                     if planned is not None:

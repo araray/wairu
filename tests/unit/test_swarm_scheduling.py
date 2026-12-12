@@ -341,6 +341,46 @@ async def test_read_snapshot_preserves_fifo_and_keeps_foreign_lease_recovery(tmp
 
 
 @pytest.mark.asyncio
+async def test_wait_group_reads_the_same_route_prefix_once(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000, admission_batch_size=12, wait_batch_size=12)
+    batch = JournalWriter(journal, "repo", "parent", "swarm")
+    route = ("primary", "text")
+    scheduler.set_route_limit(*route, 3)
+    rows = []
+    read_transaction = journal.transaction
+
+    @contextmanager
+    def count_route_rows(**kwargs):
+        with read_transaction(**kwargs) as db:
+            def count(cursor, values):
+                if tuple(column[0] for column in cursor.description) == ("batch", "state", "seq"):
+                    rows.append(values[1])
+                return sqlite3.Row(cursor, values)
+
+            db.row_factory = count
+            yield db
+
+    with batch.claim():
+        scheduler.start_generation(batch.id, 1)
+        requests = [(str(n), scheduler.bind(batch.id, 1, n, 1200), *route) for n in range(1, 16)]
+        for request in requests[:3]:
+            assert scheduler.poll(*request) == 0
+        for request in requests[3:]:
+            assert scheduler.poll(*request) > 0
+        scheduler.finish("1", "completed")
+        scheduler.finish("2", "completed")
+        monkeypatch.setattr(journal, "transaction", count_route_rows)
+
+        waiting = await asyncio.gather(*(
+            scheduler.check_capacity_wait(*request) for request in reversed(requests[3:])
+        ))
+
+    assert waiting == [True] * 10 + [False] * 2
+    assert rows == ["active", "queued", "queued"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["route", "account"])
 async def test_grouped_wait_hints_fill_the_available_fifo_prefix(tmp_path, scope):
     journal = SessionJournal(tmp_path)
