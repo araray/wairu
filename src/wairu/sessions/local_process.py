@@ -14,6 +14,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
+from wairu.sessions.journal import drain_write
 from wairu.sessions.live_process_usage import observe_local_process
 from wairu.sessions.process_usage import encode_resource_usage, valid_resource_usage
 
@@ -180,20 +181,21 @@ async def _terminate_command(
     # POSIX shells and ordinary children share the private group created at spawn.
     # Close our read ends too: a detached descendant can retain a pipe descriptor.
     try:
-        if os.name == "posix":
-            if grace:
-                try:
-                    os.killpg(transport.get_pid(), signal.SIGTERM)
-                    await asyncio.wait_for(asyncio.shield(capture.closed), grace)
-                except (ProcessLookupError, TimeoutError):
-                    pass
-            try:
-                os.killpg(transport.get_pid(), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        if os.name == "posix" and grace:
+            with suppress(ProcessLookupError, TimeoutError):
+                os.killpg(transport.get_pid(), signal.SIGTERM)
+                await asyncio.wait_for(asyncio.shield(capture.closed), grace)
     finally:
-        transport.close()
-        await asyncio.shield(capture.closed)
+        try:
+            # An operator stop can interrupt the timeout's graceful wait.
+            if os.name == "posix":
+                with suppress(ProcessLookupError):
+                    os.killpg(transport.get_pid(), signal.SIGKILL)
+        finally:
+            transport.close()
+            _, interrupted = await drain_write(capture.closed)
+            if interrupted is not None:
+                raise interrupted
 
 
 async def _await_child_exit(pid: int) -> None:

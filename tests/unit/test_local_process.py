@@ -3,8 +3,11 @@
 import asyncio
 import os
 import shlex
+import signal
 import subprocess
 import sys
+from contextlib import suppress
+from pathlib import Path
 
 import pytest
 
@@ -87,3 +90,48 @@ async def test_accounted_shell_cancellation_kills_and_reaps_the_original_child(t
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
     assert usage == []
+
+
+async def test_interrupt_during_timeout_grace_still_kills_the_command_group(tmp_path):
+    child_code = """
+import os, signal, time
+from pathlib import Path
+
+signal.signal(signal.SIGTERM, lambda *_: Path('term-seen').touch())
+Path('child.pid').write_text(str(os.getpid()))
+time.sleep(60)
+"""
+    parent_code = f"""
+import subprocess, sys
+child = subprocess.Popen([sys.executable, '-B', '-c', {child_code!r}])
+child.wait()
+"""
+    task = asyncio.create_task(run_local_command(
+        [sys.executable, "-B", "-c", parent_code], cwd=tmp_path,
+        timeout_seconds=0.8, output_limit=100, termination_grace=5.0,
+    ))
+    marker = tmp_path / "child.pid"
+    try:
+        async with asyncio.timeout(4):
+            while not (tmp_path / "term-seen").exists():  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+        process = Path(f"/proc/{int(marker.read_text())}/stat")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        async with asyncio.timeout(1):
+            while True:
+                try:
+                    state = process.read_bytes().rsplit(b") ", 1)[1].split()[0]
+                except FileNotFoundError:
+                    break
+                if state == b"Z":
+                    break
+                await asyncio.sleep(0.01)
+    finally:
+        if marker.is_file() and marker.stat().st_size:
+            with suppress(ProcessLookupError):
+                os.kill(int(marker.read_text()), signal.SIGKILL)
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
