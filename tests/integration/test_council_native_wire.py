@@ -431,15 +431,19 @@ def test_installed_council_checks_a_valid_reply_against_the_wire_output_cap(tmp_
                 assert ("previous_output_feedback" in payload) is expected
 
 
-@pytest.mark.parametrize(("streamed", "cut", "enforce"), [
-    (False, False, True), (True, False, True), (False, True, True), (True, True, True), (False, False, False),
-], ids=["buffered", "streamed", "recover-buffered", "recover-streamed", "opt-out"])
-def test_guarded_council_enforces_separate_reasoning_after_settlement(tmp_path, monkeypatch, streamed, cut, enforce):
+@pytest.mark.parametrize(("streamed", "cut", "enforce", "sdk"), [
+    (False, False, True, None), (True, False, True, None), (False, True, True, None), (True, True, True, None),
+    (False, False, False, None), (False, True, True, "deepseek"), (True, True, True, "deepseek"),
+    (False, True, True, "kimi"), (True, True, True, "kimi"),
+], ids=["buffered", "streamed", "recover-buffered", "recover-streamed", "opt-out",
+        "deepseek-buffered", "deepseek-streamed", "kimi-buffered", "kimi-streamed"])
+def test_guarded_council_recovers_metered_text_and_checks_output(tmp_path, monkeypatch, streamed, cut, enforce, sdk):
     import os
     from types import SimpleNamespace
 
     from wairu.sessions.spending import BudgetLedger
 
+    routes = (sdk, "kimi" if sdk == "deepseek" else "deepseek") if sdk else ("review", "review")
     over, within = "fixture/over", "fixture/within"
     ballot = json.dumps({"choice": "A", "rationale": "Evidence supports A.",
                          "strongest_objection": "The change has a cost.", "verification": "Run checks."})
@@ -453,8 +457,11 @@ def test_guarded_council_enforces_separate_reasoning_after_settlement(tmp_path, 
                  "completion_tokens_details": {"reasoning_tokens": reasoning}, "prompt_tokens_details": {"cached_tokens": 4}}
         if body.get("stream"):
             return media, data.replace('"usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}',
-                                       '"usage": ' + json.dumps(usage))
-        return media, json.dumps({**json.loads(data), "usage": usage})
+                                       '"usage": ' + json.dumps(usage)).replace(
+                                           '"content":', '"reasoning_content": "private fixture marker", "content":')
+        reply = json.loads(data)
+        reply["choices"][0]["message"]["reasoning_content"] = "private fixture marker"
+        return media, json.dumps({**reply, "usage": usage})
 
     monkeypatch.setattr(replacement, "completion", complete)
     stop_after_stage = """
@@ -477,16 +484,23 @@ main()
             env["PYTHONPATH"] = pythonpath
         cards = tmp_path / "cards"
         cards.mkdir()
-        for name in (over, within):
+        for provider, name in zip(routes, (over, within), strict=True):
             (cards / (name.split("/")[1] + ".json")).write_text(json.dumps({
-                "provider": "review", "model_type": "chat", "model_id": name,
+                "provider": provider, "model_type": "chat", "model_id": name,
                 "context": {"max_input_tokens": 8192, "max_output_tokens": 150},
                 "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
             }))
         profile = tmp_path / "vllm.toml"
-        profile.write_text(
-            '[llmcore]\ndefault_provider="review"\n[providers.review]\ntype="vllm"\ntransport="httpx"\n'
+        providers = (
+            "".join(f'[providers.{provider}]\ntype="{provider}"\napi_key="{replacement.KEY}"\n'
+                    f'base_url="{endpoint}/v1"\ndefault_model="{name}"\n'
+                    for provider, name in zip(routes, (over, within), strict=True))
+            if sdk else
+            '[providers.review]\ntype="vllm"\ntransport="httpx"\n'
             f'base_url="{endpoint}/v1"\ndefault_model="{over}"\nfallback_context_length=8192\n'
+        )
+        profile.write_text(
+            f'[llmcore]\ndefault_provider="{routes[0]}"\n' + providers +
             f'[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
             '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
             f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
@@ -503,8 +517,9 @@ main()
 
         arguments = (
             "run", "--question", "Which change?", "--option", "A", "--option", "B", "--min-votes", "2",
-            "--seat", f"over=review:{over}", "--seat", f"within=review:{within}", "--record", "--prompt-ballots",
-            "--max-output-tokens", "100", "--reasoning-tokens", "50", "--budget", budget, "--order", "fixed",
+            "--seat", f"over={routes[0]}:{over}", "--seat", f"within={routes[1]}:{within}", "--record", "--prompt-ballots",
+            "--max-output-tokens", "150" if sdk else "100", "--reasoning-tokens", "50",
+            "--budget", budget, "--order", "fixed",
             *(("--guarded-stream",) if streamed else ()), *(("--no-enforce-output-budget",) if not enforce else ()),
         )
         if cut:
@@ -518,19 +533,23 @@ main()
             assert finished.returncode == 73 and len(script.requests) == 1, (finished.stdout, finished.stderr)
             [held] = ledger.status(budget, attempts=True)["attempts"]
             assert held["state"] == "started" and held["completion_saved"] is True
+            with journal.transaction() as db:
+                [saved] = db.execute("SELECT reply FROM council_verified_text_replies").fetchall()
+            assert "private fixture marker" not in saved["reply"] and json.loads(saved["reply"])["text"] == ballot
             [council] = journal.streams(str(tmp_path), "council")
             finished = invoke("resume", council["id"])
         assert finished.stdout.startswith("{"), (finished.stdout, finished.stderr, script.failures)
         memo = json.loads(finished.stdout)
         assert len(script.requests) == 2 and not script.failures
-        assert all(row["body"]["max_tokens"] == 150 and row["body"]["thinking_token_budget"] == 50
+        assert all(row["body"]["max_tokens"] == 150 and row["body"].get("thinking_token_budget") == (None if sdk else 50)
                    for row in script.requests)
         first, second = memo["seats"]
         assert first.get("completion_recovered", False) is cut
         assert second["status"] == "voted" and second["usage"]["reasoning_tokens"] == 25
         assert first["usage"]["reasoning_tokens"] == 65
-        assert first["status"] == ("invalid_ballot" if enforce else "voted")
-        if enforce:
+        assert first["status"] == ("invalid_ballot" if enforce and not sdk else "voted")
+        assert "private fixture marker" not in finished.stdout
+        if enforce and not sdk:
             assert first["completion_issue"] == "output_budget_exceeded"
             assert first["output_budget_overrun"] == {"component": "reasoning", "reported_tokens": 65, "limit": 50}
             assert memo["recommendation"] is None
@@ -540,6 +559,9 @@ main()
         assert [attempt["state"] for attempt in balance["attempts"]] == ["settled", "settled"]
         assert sum(attempt["receipt"]["usage"]["completion_tokens"] for attempt in balance["attempts"]) == 250
         assert balance["held"] == 0
+        if cut:
+            with journal.transaction() as db:
+                assert db.execute("SELECT count(*) FROM council_verified_text_replies").fetchone()[0] == 0
         spend = memo["spend"]
         assert spend["reasoning_tokens"] == 90 and spend["reasoning_samples"] == 2
         usage = invoke("usage", memo["council_id"], "--attempts")
