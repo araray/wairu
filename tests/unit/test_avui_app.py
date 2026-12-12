@@ -264,6 +264,7 @@ async def test_artifacts_command_reopens_verified_workspace_output(tmp_path, mon
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.sessions.tool_artifacts.ensure_output_reaper", lambda _root: None)
     journal = default_journal()
     workspace = str(tmp_path.resolve())
     monkeypatch.setattr("wairu.sessions.produced_artifacts.PRODUCED_CATALOG_PAGE_SIZE", 1)
@@ -564,20 +565,20 @@ async def test_owner_steering_recovers_lost_acknowledgement_without_retargeting(
         assert host.composer.submit()
         await wait_for(lambda: not host.composer.submission_pending)
 
-    async def steer(text):
+    async def steer(text, expected):
         host.composer.set_text(text)
         host.surface.tree.router.dispatch_input(Event("input.key.pressed", source="test", payload={"key": "Ctrl+S"}))
-        assert host.composer.submission_pending
+        await wait_for(lambda: expected in host.notices.history_text())
         await wait_for(lambda: not host.composer.submission_pending)
 
     try:
         await wait_for(lambda: host.composer.tree is not None)
         draft = "Keep the review focused."
-        await steer(draft)
+        await steer(draft, "No active recorded turn that supports steering")
         assert host.composer.value == draft and not turns and not host.followups.entries
         await submit("first.py")
         await wait_for(lambda: host.pending is not None)
-        await steer(draft)
+        await steer(draft, "Steering receipt unavailable")
         assert host.composer.value == draft and not host.pending.done()
         assert len(queued_steering(turns[0])) == 1
         await submit("/deny 1")
@@ -2207,33 +2208,34 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
 
     async def inspect(command, marker):
         await wait_for(lambda: not host.composer.submission_pending)
+        previous = host._stream_report
         host.composer.set_text(command)
         assert host.composer.submit()
-        await wait_for(lambda: host.inspection is not None and host.inspection.done())
-        if host.streaming_block is not None:
-            await wait_for(lambda: marker in backend.plain_text())
-            return backend.plain_text()
-        output = host.model.blocks[-1].content
-        assert marker in output
-        return output
+        await wait_for(lambda: host._stream_report is not None and host._stream_report is not previous
+                       and marker in host._stream_report.text)
+        await wait_for(lambda: "Esc hides" in backend.plain_text())
+        return host._stream_report.text
 
     try:
         await wait_for(lambda: getattr(session, "ui", None) is host)
         host.composer.set_text("Begin streaming")
         assert host.composer.submit()
         turn = host.turn
+        await wait_for(lambda: host.live_activity.text == "Running 2 tools · read_file_lines")
         report = await inspect("/usage last", "No settled Lite usage observed yet")
         assert "600" not in report
-        await wait_for(lambda: host.live_activity.text == "Running 2 tools · read_file_lines")
         await inspect("/status", "Activity · Running 2 tools · read_file_lines")
+        report_before_exit = host._stream_report
         first_read.set()
         await wait_for(lambda: host.live_activity.text == "Running mcp__fetch")
         host.tool_activity("mcp__fetch", {"progress": 2.0, "total": 5.0}, "progress")
         await wait_for(lambda: host.live_activity.text == "Running mcp__fetch · MCP progress 2/5")
         assert all("MCP progress" not in block.content for block in host.model.blocks)
+        assert host._stream_report is report_before_exit
         prepare.set()
         await wait_for(lambda: host.streaming_block is not None)
         await wait_for(lambda: host.live_activity.text == "Receiving a response")
+        assert host._stream_report is report_before_exit
         block = host.streaming_block
         await inspect("/status", "Activity · Receiving a response")
         emitter = EventEmitter(lambda: 1, VirtualClock(), "statistics-test")
@@ -3687,6 +3689,7 @@ def test_run_cli_avui_approves_edit_and_cancels_a_live_verifier(tmp_path):
     cfg = tmp_path / "wairu.toml"
     cfg.write_text(
         '[llmcore]\ndefault_provider="fixture"\ndefault_model="model"\n'
+        '[providers.fixture]\ntype="fixture"\ndefault_model="model"\n'
         '[storage.vector]\ntype=""\n'
         '[storage.session]\ntype="json"\n'
         f"path={json.dumps(str(tmp_path / 'sessions'))}\n"
@@ -3727,7 +3730,8 @@ def test_run_cli_avui_approves_edit_and_cancels_a_live_verifier(tmp_path):
             (b"/allow 1", b"/allow 1"),
             (b"File updated", b"Start verifier"),
             (b"/allow 2", b"/allow 2"),
-            (tmp_path / "verifier.ready", b"/cancel"),
+            (tmp_path / "verifier.ready", b"/usage last"),
+            ((b"Esc hides", b"Usage"), b"/cancel"),
             (b"Turn cancelled", b"/quit"),
         ],
         cwd=tmp_path,
@@ -4264,6 +4268,7 @@ def test_real_cli_can_select_a_layered_council_preset_at_80_columns(tmp_path, mo
                     'seats=["reader=fixture/one","reviewer=fixture/two"]\n')
     cfg = tmp_path / "wairu.toml"
     cfg.write_text('[llmcore]\ndefault_provider="fixture"\ndefault_model="model"\n'
+                   '[providers.fixture]\ntype="fixture"\ndefault_model="model"\n'
                    '[storage.vector]\ntype=""\n[embedding]\nenabled=false\n'
                    f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
                    '[wairu.council.presets.review]\nrevision=2\nmax_rounds=2\n'
@@ -4343,15 +4348,15 @@ def run_cli_with_fixture_provider():
     import sys
 
     from llmcore.providers.base import BaseProvider
-    from llmcore.providers.manager import ProviderManager
+    from llmcore.providers.manager import PROVIDER_MAP
 
     from wairu.cli.main import main
 
     class FixtureProvider(BaseProvider):
         default_model = "model"
 
-        def __init__(self):
-            super().__init__({"_instance_name": "fixture"})
+        def __init__(self, config, log_raw_payloads=False):
+            super().__init__(config, log_raw_payloads=log_raw_payloads)
 
         def get_name(self):
             return "fixture"
@@ -4419,11 +4424,7 @@ def run_cli_with_fixture_provider():
                 }
             }
 
-    def load_fixture(manager):
-        manager._providers["fixture"] = FixtureProvider()
-        manager._default_provider_name = "fixture"
-
-    ProviderManager._load_configured_providers = load_fixture
+    PROVIDER_MAP["fixture"] = FixtureProvider
     main()
 
 
@@ -4719,6 +4720,7 @@ def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path,
     cfg = tmp_path / "wairu.toml"
     cfg.write_text(
         '[llmcore]\ndefault_provider="fixture"\ndefault_model="model"\n'
+        '[providers.fixture]\ntype="fixture"\ndefault_model="model"\n'
         '[storage.vector]\ntype=""\n[embedding]\nenabled=false\n'
         f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
         '[wairu.council.presets.pair]\nrevision=2\nseats=["reader=fixture/one","critic=fixture/two"]\n'
@@ -4790,6 +4792,7 @@ def test_council_evidence_preview_stages_a_pinned_run_in_avui(tmp_path, monkeypa
     cfg = tmp_path / "wairu.toml"
     cfg.write_text(
         '[llmcore]\ndefault_provider="fixture"\ndefault_model="model"\n'
+        '[providers.fixture]\ntype="fixture"\ndefault_model="model"\n'
         '[storage.vector]\ntype=""\n[embedding]\nenabled=false\n'
         f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
         '[wairu.council.presets.pair]\nrevision=2\nseats=["reader=fixture/one","critic=fixture/two"]\n'

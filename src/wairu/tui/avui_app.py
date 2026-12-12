@@ -146,6 +146,13 @@ class _ForegroundChat:
     compacting: bool = False
 
 
+@dataclass(frozen=True)
+class _InlineReport:
+    text: str
+    status: TranscriptStatus
+    owner: asyncio.Task | None
+
+
 @dataclass
 class _RecordedTurn:
     owner: asyncio.Task
@@ -346,7 +353,7 @@ class WairuAvui:
         self.decision_id = 0
         self._temporary_decisions = 0
         self.streaming_block: int | None = None
-        self._stream_report: tuple[str, TranscriptStatus] | None = None
+        self._stream_report: _InlineReport | None = None
         self._tower_reports: deque[tuple[str, TranscriptStatus]] = deque(maxlen=64)
         self._tower_reports_omitted = 0
         self.prediction = PromptPrediction(session)
@@ -365,14 +372,14 @@ class WairuAvui:
             )
         self.model.append_chunk(self.streaming_block, delta)
 
-    def _settle_stream(self, status: TranscriptStatus) -> None:
+    def _settle_stream(self, status: TranscriptStatus, *, tool_activity: bool = False) -> None:
         if self.streaming_block is not None:
             self.model.set_status(self.streaming_block, status)
             self.streaming_block = None
-        if self._stream_report is not None:
-            report, report_status = self._stream_report
+        report = self._stream_report
+        if report is not None and (not tool_activity or not self._owns_live_report(report.owner)):
             self._close_stream_report()
-            self._append(TranscriptRole.SYSTEM, report, report_status)
+            self._append(TranscriptRole.SYSTEM, report.text, report.status)
         self._flush_tower_reports()
 
     def assistant_message(self, text: str) -> None:
@@ -396,7 +403,7 @@ class WairuAvui:
                 self._running_tools[task] = (tool_name, name or "tool")
             elif status in {"success", "error", "denied", "detached"}:
                 self._running_tools.pop(task, None)
-        self._settle_stream(TranscriptStatus.COMPLETE)
+        self._settle_stream(TranscriptStatus.COMPLETE, tool_activity=True)
         if status == "error" and arguments.get("error_code") == "stale_target":
             self._append(TranscriptRole.SYSTEM, tool_activity_label(tool_name, arguments, status), TranscriptStatus.FAILED)
             return
@@ -4033,15 +4040,15 @@ class WairuAvui:
                     history.set_visibility(Visibility.VISIBLE)
                     tree.focus_manager.request_focus(history.selection, "swarm-history-return")
 
-    async def _inspect_swarm_usage(self, args: str) -> None:
+    async def _inspect_swarm_usage(self, args: str, *, owner: asyncio.Task | None = None) -> None:
         from wairu.sessions.swarm_usage import format_swarm_usage, swarm_usage_command
 
         try:
             report = await asyncio.to_thread(swarm_usage_command, args)
         except (OSError, ValueError, sqlite3.Error) as exc:
-            self._show_report(str(exc), TranscriptStatus.FAILED)
+            self._show_report(str(exc), TranscriptStatus.FAILED, owner=owner)
         else:
-            self._show_report(format_swarm_usage(report))
+            self._show_report(format_swarm_usage(report), owner=owner)
 
     async def _stage_swarm_brief(self, draft, args, done):
         from wairu.sessions.swarm_brief import swarm_brief_command
@@ -4401,9 +4408,13 @@ class WairuAvui:
     async def _inspect_statistics(self, token: str, args: str) -> None:
         # The foreground handler may be streaming, using the shared console
         # capture, or awaiting an approval. Only append the independent read.
+        activity = self._terminal_activity()
+        owner = self.turn if activity.current_turn_meter is not None and self.question_form is None else None
+        if owner is not None:
+            activity = replace(activity, read_from_end=False)
         scope = args.split(maxsplit=1)
         if token == "usage" and scope and scope[0].casefold() == "swarm":
-            await self._inspect_swarm_usage(scope[1] if len(scope) == 2 else "")
+            await self._inspect_swarm_usage(scope[1] if len(scope) == 2 else "", owner=owner)
             return
         title, reader = ("Usage", usage_rows) if token == "usage" else (status_title(args), status_rows)
         lines_visible = 8
@@ -4412,7 +4423,6 @@ class WairuAvui:
             if token != "usage" and len(parts) >= 2 and parts[0].casefold() == "attempts" and parts[1] == "--turn":
                 await self._open_attempt_history(parts[1:])
                 return
-            activity = self._terminal_activity()
             rows = await reader(self.session, args, activity=activity)
             if any(name == "Dispatch timing" for name, _ in rows):
                 lines_visible = 9
@@ -4433,7 +4443,7 @@ class WairuAvui:
                 rows.append(("Prompt prediction · this run", observed))
                 rows.append(("Prediction budget · USD", await budget_balance(prediction.budget)))
             # Transcript blocks follow the bottom. Keep the outcome visible with long reports.
-            if self.streaming_block is None:
+            if self.streaming_block is None and not self._owns_live_report(owner):
                 summary_labels = {
                     "Local tool calls", "Tool round limit", "Tool stop", "Shell feedback offload", "File feedback offload",
                 }
@@ -4455,7 +4465,7 @@ class WairuAvui:
                         rows.append(row)
             lines = [title, *(f"{name} · {value}" for name, value in rows)]
             report, report_status = "\n".join(lines), TranscriptStatus.COMPLETE
-        self._show_report(report, report_status, lines=lines_visible)
+        self._show_report(report, report_status, lines=lines_visible, owner=owner)
 
     async def _open_attempt_history(self, terms):
         from wairu.sessions.journal import default_journal
@@ -4848,12 +4858,22 @@ class WairuAvui:
         args = shlex.join(["--worktree", view.report["assignment"], "--base", base, "--head", head])
         self.inspection = asyncio.create_task(self._open_picker(draft_args=args, from_worktree=view))
 
-    def _show_report(self, report: str, status: TranscriptStatus = TranscriptStatus.COMPLETE, *, lines=8) -> None:
-        if self.streaming_block is None:
+    def _owns_live_report(self, owner: asyncio.Task | None) -> bool:
+        return owner is not None and owner is self.turn and not owner.done() and self.question_form is None
+
+    def _show_report(
+        self, report: str, status: TranscriptStatus = TranscriptStatus.COMPLETE, *, lines=8,
+        owner: asyncio.Task | None = None,
+    ) -> None:
+        if owner is None and self._stream_report is not None:
+            owner = self._stream_report.owner
+        if not self._owns_live_report(owner):
+            owner = None
+        if self.streaming_block is None and owner is None:
             self._append(TranscriptRole.SYSTEM, report, status)
         else:
-            # AVUI only accepts chunks for the last transcript block.
-            self._stream_report = (report, status)
+            # Keep active tool output and answer chunks independent of the inspection.
+            self._stream_report = _InlineReport(report, status, owner)
             self._show_inline(f"Esc hides · Tab to scroll\n{report}", lines=lines)
 
     def _show_inline(self, text: str, *, lines: int) -> None:
