@@ -873,7 +873,8 @@ def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp
         payload = json.loads(resumed.stdout)
         assert payload["response"] == "The original ordinary shell exit was observed." and seen
         assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": exit_code == 0,
-                                          "exit_code": exit_code, "timed_out": False, "recovered": True}]
+                                          "exit_code": exit_code, "timed_out": False,
+                                          "effect": status["last_shell_exit"]["effect"], "recovered": True}]
         assert ledger.read_text() == "ran\n"
         closed = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
         assert closed["state"] == "completed" and "pending_shell_observation" not in closed

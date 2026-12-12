@@ -468,8 +468,10 @@ async def run_headless_darwin_turn(
         observe_resume = effects.saved_file_observation(earlier) or effects.saved_shell_observation(earlier)
         if policy_shell_review and observe_resume is not None and (pending_shell := earlier.get("pending_shell_observation")):
             shell_exit = recording.shell_exits[pending_shell["effect"]]
-            executed.append({"name": "run_command", "approved": True, "ok": not observe_resume.result.is_error,
-                             "exit_code": shell_exit["exit_code"], "timed_out": shell_exit["timed_out"], "recovered": True})
+            if not any(call.get("effect") == shell_exit["effect"] for call in executed):
+                executed.append({"name": "run_command", "approved": True, "ok": not observe_resume.result.is_error,
+                                 "exit_code": shell_exit["exit_code"], "timed_out": shell_exit["timed_out"],
+                                 "effect": shell_exit["effect"], "recovered": True})
         if earlier.get(READ_OBSERVATION) is not None:
             eligible_readers = {
                 tool.name for tool in tools if is_observation_reader(tool)
