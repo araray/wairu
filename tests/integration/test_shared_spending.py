@@ -153,7 +153,9 @@ def routes(tmp_path, monkeypatch, request):
         elif text.endswith("unknown"):
             usage = None
             message["content"] = "Awaiting evidence. NEEDS_ESCALATION"
-        elif "request a file" in text:
+        elif "request a file" in text and not any(
+            row["role"] == "tool" for row in payload["messages"][-2:-1]
+        ):
             message = {
                 "role": "assistant",
                 "content": None,
@@ -2521,6 +2523,9 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
             })
         if feedback.get("tool_call_id") == "read_file_lines":
             assert "Verified source." in feedback["content"] and "send_worker_observation" not in names
+            heading = "Original worker assignment:\nReview recipient\n\n"
+            assert query.startswith(heading) and "Your stable reviewer ID" not in query
+            query = query.removeprefix(heading)
             delivered.append(json.loads(query.split("evidence):\n", 1)[1]))
             saved_queries.append(query.split("\n\n", 1)[1])
         if feedback.get("tool_call_id") == "send_worker_observation":

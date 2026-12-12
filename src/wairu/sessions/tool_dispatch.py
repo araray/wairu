@@ -5580,7 +5580,7 @@ class ToolDispatcher:
 
         guarded_assignment = None
         if step and receipts.guarded_feedback_context:
-            task = receipts.opened["prompt"]
+            task = receipts.opened["guarded_feedback_assignment"]
             steered = not task
             if steered:
                 from wairu.sessions.swarm_history_inputs import steered_opening_message
@@ -5829,7 +5829,7 @@ class ToolDispatcher:
                 if len(guidance.encode()) <= MAX_GUIDANCE_BYTES and supports_request_guidance(self._llmcore):
                     prepared_options = {**prepared_options, "request_guidance": guidance}
                 else:
-                    attempt_text = f"{attempt_text}\n\n{guarded_assignment}"
+                    attempt_text = f"{guarded_assignment}\n\n{attempt_text}"
             worker_options = prepared_options if worker_turn and reactive else None
             if worker_compaction:
                 prepared_options = await rolling_compaction_options(

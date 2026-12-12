@@ -784,6 +784,7 @@ class SubagentRunner:
                 if self._recorded_worker:
                     turn, worker_output, turn_admission = await self._run_recorded_worker_turn(
                         dispatcher, turns, message, instruction, worker_output, prefix=prefix, repair_input=repair_input,
+                        assignment=description,
                         protocol=protocol, iteration_limit=iteration_limit,
                         retrying_boundary_argument=retrying_boundary_argument,
                         previous_edit=edit_recorded if edit_retry_limit else None,
@@ -1134,7 +1135,7 @@ class SubagentRunner:
         return session_id, instruction, prefix
 
     async def _run_recorded_worker_turn(self, dispatcher, iteration, prompt, system, previous_output, *, prefix,
-                                        iteration_limit, repair_input=None, protocol=None, edit_focus_read_rounds=None,
+                                        iteration_limit, assignment, repair_input=None, protocol=None, edit_focus_read_rounds=None,
                                         retrying_boundary_argument=False, previous_edit: bool | None = None,
                                         require_unchanged_checkout: bool = False, focus_darwin_edit: bool = False):
         from wairu.sessions.coding_archive import storage_binding
@@ -1255,6 +1256,7 @@ class SubagentRunner:
                 await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),
                 }, send_system=pin["digest"] is None, can_continue=iteration + 1 < iteration_limit,
+                    feedback_assignment=assignment.strip() if prompt else "",
                     output_limit=output_limit, response_token_reserve=reserve,
                     edit_focus_read_rounds=edit_focus_read_rounds,
                     darwin_limit_edit_focus=scope_darwin_edit,

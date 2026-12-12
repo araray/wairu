@@ -441,6 +441,10 @@ class RecordedWorkerTurn(CodingReceipts):
             if version in GUARDED_WORKER_CONTEXT_VERSIONS:
                 if not self.worker.guarded or self.worker.engine is not None:
                     raise ValueError("Mandatory worker context requires a guarded Lite worker")
+                if version == GUARDED_WORKER_FEEDBACK_TURN_VERSION:
+                    assignment = body.get("guarded_feedback_assignment")
+                    if not isinstance(assignment, str) or bool(assignment) != bool(body.get("prompt")):
+                        raise ValueError("Invalid guarded worker feedback assignment")
                 version = body.get("guarded_worker_profile_version")
             if (
                 version != self._receipt_version() or body.get("pool_name") != (pool.name if pool else None)
@@ -953,7 +957,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    required_edit_opening_read_rounds=None, darwin_limit_edit_focus=False,
                    feedback_assignment_bytes=0, feedback_guidance_after_bytes=0,
                    compact_tool_annotations=None, require_guarded_opening_input=False,
-                   require_guarded_feedback_input=False) -> None:
+                   require_guarded_feedback_input=False, feedback_assignment="") -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         guarded_context = require_guarded_opening_input and self.worker.guarded and self.worker.engine is None
         version = GUARDED_WORKER_FEEDBACK_TURN_VERSION if require_guarded_feedback_input else GUARDED_WORKER_CONTEXT_TURN_VERSION
@@ -1015,6 +1019,7 @@ class RecordedWorkerTurn(CodingReceipts):
         await self.add(
             "turn.opened", "", version=version if guarded_context else self._receipt_version(),
             **({"guarded_worker_profile_version": self._receipt_version()} if guarded_context else {}),
+            **({"guarded_feedback_assignment": feedback_assignment} if guarded_context and require_guarded_feedback_input else {}),
             host_tool_validation=validation_policy,
             **({
                 "repeated_tool_failure": REPEATED_TOOL_FAILURE_POLICY,
