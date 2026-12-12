@@ -65,9 +65,6 @@ class DarwinEditorTurn(EditorTurn):
             await self.activity.sync()
         return await super().prompt_question(question)
 
-    def assistant_message(self, text):
-        self.response = text
-
     async def finish_activity(self):
         if self.activity_observer is not None:
             self.recording.commit_event = None

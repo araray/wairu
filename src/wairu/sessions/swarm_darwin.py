@@ -28,7 +28,7 @@ from wairu.sessions.swarm_read_redirect import (
     redirect_pages,
 )
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
-from wairu.sessions.swarm_routes import MemberRoute, pinned_route
+from wairu.sessions.swarm_routes import pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_TOOLS, required_edit_members
 from wairu.sessions.tool_outcomes import format_tool_proposal_issue, tool_outcome_ok, valid_tool_proposal_issue
 from wairu.sessions.turn_steering import SteeringAdvanced

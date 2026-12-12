@@ -14,11 +14,12 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from tests.integration.test_companion_socket import local_host, ready_socket
-from tests.unit.test_swarm_lineage import lineage  # noqa: F401
+from tests.unit import test_swarm_lineage
 
 pytestmark = pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
 
 COMMAND = (sys.executable, "-c", "from wairu.cli.main import main; main()")
+lineage = test_swarm_lineage.lineage
 
 
 @contextmanager

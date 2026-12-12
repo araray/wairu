@@ -2880,7 +2880,6 @@ def _rolling_archive_fixture():
     from llmcore.models import Message
 
     task = "Keep the original task."
-    check_selector = "d" * 32
     annotation = {"status": "passed", "step": 11, "result_sequence": 42, "exit_code": 0, "timed_out": False}
     distinct = "A distinct mid-history instruction."
     messages = [Message(role="user", content=task)]

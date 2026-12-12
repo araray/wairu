@@ -2268,7 +2268,7 @@ async def test_reasoning_effort_reaches_each_tool_round(tmp_path, monkeypatch, r
                 assert client.can_record_tool_stream("fixture", target=f"fixture:{model}#fixture", model_name=model)
                 assert not client.can_record_tool_stream("fixture", target=f"fixture:{model}", model_name=model)
                 assert not client.can_record_tool_stream("fixture", target=f"fixture:{model}#missing", model_name=model)
-                assert not client.can_record_tool_stream("fixture", target=f"fixture:other#fixture", model_name=model)
+                assert not client.can_record_tool_stream("fixture", target="fixture:other#fixture", model_name=model)
                 pin = await client.get_session_input_pin(session.llmcore_session_id)
                 with pytest.raises(ValueError, match="Recorded effort requires one pinned provider instance and model"):
                     await client.chat(message="Do not send this.", session_id=session.llmcore_session_id, stream=True,
