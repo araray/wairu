@@ -126,7 +126,8 @@ async def test_cancelling_grouped_admission_retires_its_ticket_before_return(tmp
 
 
 @pytest.mark.asyncio
-async def test_grouped_admission_does_not_dispatch_on_a_rolled_back_write(tmp_path):
+@pytest.mark.parametrize("expired", [False, True], ids=["grant", "expiry"])
+async def test_grouped_admission_does_not_dispatch_on_a_rolled_back_write(tmp_path, expired):
     journal = SessionJournal(tmp_path)
     scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000, admission_batch_size=4)
     batch = uuid.uuid4().hex
@@ -143,8 +144,9 @@ async def test_grouped_admission_does_not_dispatch_on_a_rolled_back_write(tmp_pa
         db.execute("INSERT INTO nonexistent_table VALUES (1)")
 
     async def work(member, check=None):
-        async with scheduler.bind(batch, 1, member, 2000, check_admission=check).slot("main", "text"):
-            pytest.fail("An uncommitted grant must never enter the provider")
+        deadline = 1000 if expired and member == 1 else 2000
+        async with scheduler.bind(batch, 1, member, deadline, check_admission=check).slot("main", "text"):
+            pytest.fail("An uncommitted admission must never enter the provider")
 
     blocker = asyncio.create_task(journal.run_write(delay_writer))
     await asyncio.wait_for(started.wait(), 5)
@@ -476,11 +478,14 @@ async def test_waiters_defer_on_read_contention(tmp_path, monkeypatch, wait_batc
             with pytest.raises(ScheduleDeadline):
                 scheduler.poll("waiter", owner, *route)
 
-        now = 1000
-        assert await scheduler.check_capacity_wait("waiter", owner, *route)
+        with journal.transaction() as db:
+            assert db.execute("SELECT state FROM swarm_slots WHERE id='waiter'").fetchone()[0] == "expired"
+        next_owner = replace(owner, deadline=1300)
+        assert scheduler.poll("next", next_owner, *route) > 0
+        assert await scheduler.check_capacity_wait("next", next_owner, *route)
         holder.finish("held", "completed")
-        assert not await scheduler.check_capacity_wait("waiter", owner, *route)
-        assert scheduler.poll("waiter", owner, *route) == 0
+        assert not await scheduler.check_capacity_wait("next", next_owner, *route)
+        assert scheduler.poll("next", next_owner, *route) == 0
 
 
 @pytest.mark.asyncio
@@ -1231,7 +1236,7 @@ async def test_stop_wakes_the_selected_held_member_without_polling(tmp_path, mon
 @pytest.mark.parametrize("wait_batch_size", [1, 8])
 async def test_held_tickets_wait_read_only_and_keep_their_order(tmp_path, monkeypatch, wait_batch_size):
     journal = SessionJournal(tmp_path)
-    scheduler = RouteScheduler(journal, "repo", wait_batch_size=wait_batch_size)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000, wait_batch_size=wait_batch_size)
     batch = JournalWriter(journal, "repo", "owner", "swarm")
     route = ("primary", "chat")
     journal.append(workspace="repo", parent="owner", category="swarm", stream=batch.id, expected_tail=0,
@@ -1268,25 +1273,28 @@ async def test_held_tickets_wait_read_only_and_keep_their_order(tmp_path, monkey
         set_dispatch_hold(journal, "repo", batch.id, 1, pause=True)
         tasks = []
         try:
-            roster = []
-            for ordinal in (1, 2, 3):
-                member = scheduler.bind(batch.id, 1, ordinal, scheduler.clock() + 25)
-                roster.append(member)
-                queued = asyncio.Event()
-                with observe_schedule_wait(lambda _p, _m, state: queued.set() if state == "queued" else None):
-                    tasks.append(asyncio.create_task(wait(member)))
-                await asyncio.wait_for(queued.wait(), 4)
-            await asyncio.wait_for(observed.wait(), 5)
-            assert admissions == [1, 2, 3] and sends == []
-            assert scheduler.snapshot(batch.id, 1)[0]["held_members"] == [1, 2, 3]
-            await asyncio.to_thread(request_member_stop, journal, "repo", batch.id, 1, 1)
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(tasks[0], 4)
-            assert roster[0].ended_before_admission
-            assert admissions == [1, 2, 3] and sends == []
-            await asyncio.to_thread(set_dispatch_hold, journal, "repo", batch.id, 1, pause=False)
-            await asyncio.wait_for(asyncio.gather(*tasks[1:]), 5)
-            assert sends == [2, 3]
+            # This case checks ordering and write counts under an unchanged deadline.
+            # Use one watchdog for the fixture's journal operations.
+            async with asyncio.timeout(45):
+                roster = []
+                for ordinal in (1, 2, 3):
+                    member = scheduler.bind(batch.id, 1, ordinal, 2000)
+                    roster.append(member)
+                    queued = asyncio.Event()
+                    with observe_schedule_wait(lambda _p, _m, state: queued.set() if state == "queued" else None):
+                        tasks.append(asyncio.create_task(wait(member)))
+                    await queued.wait()
+                await observed.wait()
+                assert admissions == [1, 2, 3] and sends == []
+                assert scheduler.snapshot(batch.id, 1)[0]["held_members"] == [1, 2, 3]
+                await asyncio.to_thread(request_member_stop, journal, "repo", batch.id, 1, 1)
+                with pytest.raises(asyncio.CancelledError):
+                    await tasks[0]
+                assert roster[0].ended_before_admission
+                assert admissions == [1, 2, 3] and sends == []
+                await asyncio.to_thread(set_dispatch_hold, journal, "repo", batch.id, 1, pause=False)
+                await asyncio.gather(*tasks[1:])
+                assert sends == [2, 3]
             with journal.transaction() as db:
                 slots = db.execute("SELECT member,state,started_at FROM swarm_slots ORDER BY seq").fetchall()
             assert [tuple(row)[:2] for row in slots] == [(1, "cancelled"), (2, "completed"), (3, "completed")]
@@ -1692,7 +1700,9 @@ def test_account_cooldown_survives_reopen_and_preserves_unrelated_workspace_capa
         first.finish("in-flight", "completed")
         too_short = reopened.bind(b.id, 1, 2, 1030)
         assert reopened.poll("too-short", too_short, "alternate", "another-model") is None
-        reopened.finish("too-short", "expired")
+        with journal.transaction() as db:
+            ticket = db.execute("SELECT state,started_at FROM swarm_slots WHERE id='too-short'").fetchone()
+            assert tuple(ticket) == ("expired", None)
 
         now = 1050
         assert reopened.poll("queued", right, "alternate", "another-model") == 0
