@@ -3108,8 +3108,9 @@ transaction per check. Control simultaneous provider requests with
 `swarm capacity`.
 
 Set `route_wait_batch_size` under `[wairu.subagents]` to let queued
-tickets share a read-only capacity snapshot. The default of `1` opens a
-snapshot per check. Tickets in one snapshot also share probes of the same
+tickets share a read-only capacity snapshot. It defaults to
+`route_admission_batch_size`. Use `1` for one snapshot per check.
+Tickets in one snapshot also share probes of the same
 blocking coordinator lease. If a read hits temporary SQLite contention,
 an enrolled ticket retries the read within its existing deadline. Grants
 still use the scheduler's write transaction.

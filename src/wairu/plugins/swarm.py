@@ -3567,7 +3567,7 @@ class LocalSwarm:
                 scheduler = RouteScheduler(
                     self.journal, receipt.workspace,
                     admission_batch_size=admission_batch_size,
-                    wait_batch_size=getattr(self.plugin, "route_wait_batch_size", 1),
+                    wait_batch_size=getattr(self.plugin, "route_wait_batch_size", admission_batch_size),
                     release_batch_size=getattr(self.plugin, "route_release_batch_size", admission_batch_size),
                 )
                 await self.journal.run_write(

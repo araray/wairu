@@ -576,6 +576,18 @@ class TestFanOut:
 
 class TestSubagentsPlugin:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("config", "expected"), [
+        ({}, 8),
+        ({"route_admission_batch_size": 4}, 4),
+        ({"route_admission_batch_size": 1}, 1),
+        ({"route_admission_batch_size": 4, "route_wait_batch_size": 1}, 1),
+    ])
+    async def test_route_wait_batch_size_defaults_to_admissions_and_accepts_an_override(self, config, expected):
+        plugin = SubagentsPlugin(config)
+        await plugin.initialize()
+        assert plugin.route_wait_batch_size == expected
+
+    @pytest.mark.asyncio
     async def test_configured_native_tool_round_limit_reaches_worker(self):
         plugin = SubagentsPlugin({"max_tool_rounds_per_iteration": 12})
         await plugin.initialize()
