@@ -329,8 +329,10 @@ class DarwinApprovalRecorder:
         if correction is not None and (kind != "file" or digest != correction["preview"]):
             raise DarwinStop("approval_changed", "The saved patch preview is stale. Inspect the worktree.")
         patch_images = preview.files if preview is not None and self._recording.workspace_grouped_patches else None
-        share_allowed = not patch_images or (self._safe_approval_evidence is not None
-                                              and self._safe_approval_evidence(arguments, preview.diff))
+        share_allowed = (preview is None or not preview.files or (
+            self._recording.repl_grouped_patches and self._safe_approval_evidence is not None
+            and self._safe_approval_evidence(arguments, preview.diff)
+        ))
         shared = (make_shared_review(self._recording.writer, name, arguments, digest, preview, shell_review,
                                      self._shared_review_bytes, coordination_review=coordination_review)
                   if self._shared_review_bytes is not None and share_allowed else None)
