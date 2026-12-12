@@ -184,8 +184,10 @@ An inline repair admission means the worker opened a correction in the
 same turn. Read the worker timeline to see how that correction ended.
 
 From inside a conversation, `/swarm launch ...` takes the same arguments and
-runs as a background job; `--swarm` gives a headless Lite turn the
-`agent_swarm` tool.
+runs as a background job. In headless Lite and Darwin, `--swarm` exposes
+`agent_swarm`. Use `--allowed-tools agent_swarm` to authorize the native call
+from scripts. To recover a pending headless Darwin batch, start with
+`wairu turn recovery TURN` and follow the command for its recorded boundary.
 
 ### Recover a swarm
 

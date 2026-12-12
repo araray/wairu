@@ -13365,13 +13365,20 @@ linking a settlement to its request. `generation` identifies the coordinator
 invocation, and `stream_origin` identifies the original worker stream when a
 later generation resumes it. Worker model settlements include provider usage
 and aggregate context measurements when available. Tool activity shows names,
-call IDs, and outcome flags. Resuming the parent emits its committed batch and
+call IDs, and outcome flags. Resuming a Lite parent emits its committed batch and
 worker history with `replayed: true` before any new worker activity. Replay
 keeps worker receipt coordinates and does no model or tool work. Use
 `wairu swarm timeline BATCH` to inspect the same history independently.
 
-A budgeted swarm uses the same budget as the parent and the selected route or
-pool. Use a profile without pre-tool or post-tool hooks for a headless swarm.
+A budgeted Lite Swarm uses the same budget as the parent and the selected
+route or pool. Use a profile without pre-tool or post-tool hooks for a Lite
+headless Swarm. A headless Darwin Swarm uses the parent's direct provider
+instance and model and follows the saved Darwin tool approval policy.
+
+```sh
+wairu-next --engine darwin --swarm --allowed-tools agent_swarm \
+  -p 'Delegate independent checks of the parser and its tests.'
+```
 
 Use `[wairu.swarm_compaction]` to compact settled history in the recorded
 reviewers. For example, set `auto = "literal"` and
@@ -13398,6 +13405,8 @@ uses its own `--trace-http-bodies` setting.
 Resume with the original configuration and approval policy. A sealed batch
 replays its saved result. For an unfinished batch, `wairu swarm recovery BATCH`
 shows a command based on the current generation and available worker receipts.
+For Darwin, start with `wairu turn recovery TURN`. If the parent approved a
+batch and stopped before opening it, run `wairu --resume-turn TURN --swarm-retry BATCH`.
 
 ```sh
 wairu-next --resume-turn TURN --allowed-tools agent_swarm --output-format jsonl \
