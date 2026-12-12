@@ -309,12 +309,14 @@ class ProcessJobs:
     def start(
         self, argv, *, cwd=".", label="", timeout_seconds=1800, blocked=(), job_id=None,
         foreground_turn=None, detach_after_seconds=0, terminal=False, swarm_review=None, swarm_input=None,
-        large_swarm_input=False, env=None,
+        large_swarm_input=False, env=None, _windows_shell=False,
     ):
-        if os.name != "posix":
-            raise JobError("Persistent local jobs require POSIX process groups")
+        if os.name not in ("posix", "nt"):
+            raise JobError("Persistent local jobs require a POSIX or Windows supervisor")
         if type(terminal) is not bool or (terminal and foreground_turn is not None):
             raise JobError("Terminal mode requires a background job")
+        if terminal and os.name != "posix":
+            raise JobError("Interactive local jobs require a POSIX terminal")
         if not self.owner:
             raise JobError("A job must belong to a session")
         if swarm_review is not None:
@@ -338,7 +340,7 @@ class ProcessJobs:
         command = shlex.join(argv)
         if len(command.encode()) > 16 * 1024:
             raise JobError("Job arguments exceed 16 KiB")
-        if any(rule in command for rule in blocked):
+        if any(rule in (argv[-1] if _windows_shell else command) for rule in blocked):
             raise JobError("Command matches a blocked shell pattern")
         if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 86400:
             raise JobError("Job timeout must be between 1 and 86400 seconds")
@@ -354,7 +356,7 @@ class ProcessJobs:
         if (type(detach_after_seconds) is not int or not 0 <= detach_after_seconds <= 86400
                 or (detach_after_seconds and foreground_turn is None)):
             raise JobError("Automatic detachment requires a foreground job and a whole number from 0 to 86400")
-        args = json.dumps(argv, ensure_ascii=False)
+        args = json.dumps({"windows_shell": argv} if _windows_shell else argv, ensure_ascii=False)
         with self._db(write=True) as db:
             previous = db.execute("SELECT 1 FROM local_jobs WHERE id=?", (job_id,)).fetchone()
             if previous:
@@ -376,6 +378,9 @@ class ProcessJobs:
         self._launch_supervisor(job_id, env=env)
         return self._admission({"id": job_id, "owner": self.owner, "label": label, "terminal": terminal})
 
+    def start_shell(self, command, *, pipefail=False, **options):
+        return self.start(shell_command_argv(command, pipefail=pipefail), _windows_shell=os.name == "nt", **options)
+
     def _check_start_capacity(self, db, job_id):
         rows = db.execute(
             "SELECT * FROM local_jobs WHERE workspace=? AND id!=? AND state IN ('queued','running')",
@@ -392,11 +397,19 @@ class ProcessJobs:
             raise JobError(f"This workspace already has {MAX_ACTIVE} active local jobs")
 
     def _launch_supervisor(self, job_id, *, env=None):
+        if os.name == "nt":
+            # The worker passes the workspace to the command explicitly. Keep
+            # the supervisor's own current directory out of the job checkout.
+            startup = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE)
+            isolation = {"creationflags": subprocess.DETACHED_PROCESS, "cwd": Path(sys.executable).parent,
+                         "startupinfo": startup}
+        else:
+            isolation = {"start_new_session": True}
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-P", "-m", "wairu.sessions.job_worker", str(self.journal.path.parent), job_id],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True, env=env,
+                env=env, **isolation,
             )
         except OSError:
             self._settle(job_id, "queued", "failed", detail="Could not launch the local job supervisor.")
@@ -410,13 +423,20 @@ class ProcessJobs:
             if row["foreground_turn"] != turn:
                 raise JobError("The foreground command does not belong to this turn")
             admitted = json.loads(row["argv"])
-            if admitted not in (shell_command_argv(command, pipefail=False), shell_command_argv(command, pipefail=True)):
+            if os.name == "nt":
+                shell = admitted.get("windows_shell") if isinstance(admitted, dict) else None
+                matches = (isinstance(shell, list) and len(shell) == 3 and isinstance(shell[0], str)
+                           and Path(shell[0]).is_absolute() and shell[1:] == ["/c", command])
+            else:
+                matches = admitted in (shell_command_argv(command, pipefail=False), shell_command_argv(command, pipefail=True))
+                shell = admitted
+            if not matches:
                 raise JobError("The queued job differs from the approved command")
             if not self._unstarted_foreground(row) or self._alive(job_id):
                 return
             if not allow_launch:
                 raise JobError("Current shell policy blocks launching the queued command")
-            if admitted != shell_command_argv(command, pipefail=pipefail):
+            if shell != shell_command_argv(command, pipefail=pipefail):
                 raise JobError("Current shell policy differs from the queued command's shell")
             if before_launch is not None:
                 before_launch(db)

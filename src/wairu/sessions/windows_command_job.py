@@ -17,6 +17,13 @@ _EXTENDED_LIMIT = 9
 _ALREADY_EXISTS = 183
 
 
+def windows_shell_executable() -> str:
+    shell = os.environ.get("COMSPEC") or os.path.join(os.environ.get("SystemRoot", ""), "System32", "cmd.exe")
+    if not os.path.isabs(shell):
+        raise OSError("Windows shell commands require an absolute COMSPEC or SystemRoot")
+    return shell
+
+
 class _BasicLimit(ctypes.Structure):
     _fields_ = (
         ("process_time", ctypes.c_longlong), ("job_time", ctypes.c_longlong),
@@ -87,16 +94,13 @@ class WindowsCommandJob:
         if not self.kernel.SetInformationJobObject(self.handle, _EXTENDED_LIMIT, ctypes.byref(limits), ctypes.sizeof(limits)):
             raise ctypes.WinError(ctypes.get_last_error())
 
-    def wrap(self, command: str | list[str]) -> list[str]:
+    def wrap(self, command: str | list[str], *, shell_executable: str | None = None) -> list[str]:
         # The Windows venv redirector creates its own job. This stdlib-only
         # launcher runs on the base interpreter so only the host owns its job.
         python = getattr(sys, "_base_executable", None) or sys.executable
         launcher = [python, "-I", "-S", "-B", str(Path(__file__).resolve()), self.name]
         if isinstance(command, str):
-            shell = os.environ.get("COMSPEC") or os.path.join(os.environ.get("SystemRoot", ""), "System32", "cmd.exe")
-            if not os.path.isabs(shell):
-                raise OSError("Windows shell commands require an absolute COMSPEC or SystemRoot")
-            return [*launcher, "shell", shell, command]
+            return [*launcher, "shell", shell_executable or windows_shell_executable(), command]
         return [*launcher, "exec", *command]
 
     def release_completed(self) -> bool:

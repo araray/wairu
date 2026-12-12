@@ -47,7 +47,7 @@ class ProcessJobsPlugin(WairuPlugin):
     async def initialize(self) -> None:
         self.commands_enabled = self.config.get("enabled") is True
         self.background_reviews = self.config.get("background_reviews", self.commands_enabled) is True
-        self.enabled = os.name == "posix" and (self.commands_enabled or self.background_reviews)
+        self.enabled = os.name in ("posix", "nt") and (self.commands_enabled or self.background_reviews)
         self.jobs: ProcessJobs | None = None
         self._llmcore = None
 
@@ -62,7 +62,7 @@ class ProcessJobsPlugin(WairuPlugin):
             definition for definition in super().get_tools()
             if (self.background_reviews if definition.name in SWARM_REVIEW_TOOLS else self.commands_enabled)
             and (definition.name != START_CODE_INDEX or self._index_available())
-            and (definition.name not in TERMINAL_TOOLS or self.config.get("terminal", True) is True)
+            and (definition.name not in TERMINAL_TOOLS or (os.name == "posix" and self.config.get("terminal", True) is True))
         ]
 
     def set_llmcore(self, client) -> None:

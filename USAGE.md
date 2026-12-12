@@ -4716,7 +4716,8 @@ notification for the version Wairu opened.
 
 ### Run commands in the background
 
-From the workspace, start a command and copy its returned job ID.
+From the workspace on Windows, Linux or macOS, start a command and copy its
+returned job ID.
 
 ```sh
 wairu jobs start --label "Run tests" -- python -m pytest
@@ -4733,6 +4734,10 @@ it exits, you stop it, or it reaches its own `--timeout` in seconds. Use the
 returned `next_offset` as the next `--offset`. Each stream retains its latest
 512 KiB. A `gap` describes bytes that have been evicted. For exact bytes,
 including a UTF-8 character split across pages, use `--base64`.
+
+Windows jobs capture stdout and stderr in pipes. Use `/shell COMMAND` in the
+REPL to run Windows shell text as a background job. Interactive jobs
+started with `--pty` require a POSIX terminal.
 
 To let Wairu launch background commands in chat, enable the jobs tools:
 

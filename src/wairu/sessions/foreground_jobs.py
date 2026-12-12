@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.journal import drain_write
-from wairu.sessions.local_process import last_output_lines, shell_command_argv
+from wairu.sessions.local_process import last_output_lines
 from wairu.sessions.process_jobs import (
     ACTIVE_JOB_STATES, PAGE_BYTES, RETAIN_BYTES, STREAMS, JobError, JobNotFound, ProcessJobs,
 )
@@ -74,7 +74,7 @@ class ForegroundCommand:
 
     async def launch(self, command, timeout_seconds):
         return await self._launch(
-            self.jobs.start, shell_command_argv(command, pipefail=self.pipefail), label="Shell command",
+            self.jobs.start_shell, command, pipefail=self.pipefail, label="Shell command",
             timeout_seconds=timeout_seconds,
             job_id=self.job_id, foreground_turn=self.turn_id, detach_after_seconds=self.detach_after_seconds,
             env=self.env,

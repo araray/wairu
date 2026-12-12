@@ -1,4 +1,4 @@
-"""Detached local supervisor. It alone owns the command's process group."""
+"""Detached local supervisor that owns the command's process tree."""
 
 from __future__ import annotations
 
@@ -80,21 +80,27 @@ async def supervise(jobs, job_id, row, output_connection):
         nonlocal pending_process_sample
         pending_process_sample = sample
 
-    argv = json.loads(row["argv"])
+    command = json.loads(row["argv"])
+    shell_executable = None
+    if isinstance(command, dict):
+        # Preserve cmd.exe's raw command text instead of passing it through
+        # Windows argv quoting, which changes nested quotes and metacharacters.
+        shell_executable, _, command = command["windows_shell"]
     if row["terminal"]:
         from wairu.sessions.job_terminal import run_terminal
 
         task = asyncio.create_task(run_terminal(
-            jobs, job_id, argv, cwd=cwd, timeout_seconds=row["seconds"], output=output,
+            jobs, job_id, command, cwd=cwd, timeout_seconds=row["seconds"], output=output,
             on_process_sample=observe_process_sample,
         ))
     else:
         token = shell_output_sink.set(output)
         try:
             task = asyncio.create_task(run_local_command(
-                argv, cwd=cwd, timeout_seconds=row["seconds"], output_limit=0, termination_grace=0.5,
+                command, cwd=cwd, timeout_seconds=row["seconds"], output_limit=0, termination_grace=0.5,
                 on_started=arm_detach if 0 < detach_after < row["seconds"] else None,
                 on_process_sample=observe_process_sample,
+                shell_executable=shell_executable,
             ))
         finally:
             shell_output_sink.reset(token)

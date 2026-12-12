@@ -42,6 +42,12 @@ def valid_output_tail_lines(value: Any) -> bool:
 
 
 def shell_command_argv(command: str, *, pipefail: bool) -> list[str]:
+    if os.name == "nt":
+        from wairu.sessions.windows_command_job import windows_shell_executable
+
+        if pipefail:
+            raise ValueError("Windows shell commands do not support Bash pipefail")
+        return [windows_shell_executable(), "/c", command]
     if pipefail:
         return [BASH_PATH, "--noprofile", "--norc", "-o", "pipefail", "-c", command]
     return ["/bin/sh", "-c", command]
@@ -313,6 +319,7 @@ async def run_local_command(
     on_started: Callable[[], None] | None = None,
     on_usage: Callable[[dict], None] | None = None,
     on_process_sample: Callable[[dict], None] | None = None,
+    shell_executable: str | None = None,
 ) -> dict[str, Any]:
     """Run a command with isolated input, bounded output and process-tree cancellation."""
     capture = _CommandCapture(output_limit, excerpt=output_excerpt, tail_lines=output_tail_lines)
@@ -332,7 +339,7 @@ async def run_local_command(
         job_scope = closing(WindowsCommandJob())
     with job_scope as windows_job:
         if windows_job is not None:
-            command = windows_job.wrap(command)
+            command = windows_job.wrap(command, shell_executable=shell_executable)
         if isinstance(command, str):
             pending = loop.subprocess_shell(lambda: capture, command, **options)
         else:
