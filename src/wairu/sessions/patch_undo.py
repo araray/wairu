@@ -9,7 +9,12 @@ from pathlib import Path
 from threading import Event
 from uuid import UUID, uuid5
 
-from wairu.plugins.patch_files import MAX_BYTES, PreparedFile, apply_prepared_files, inspect_patch_files
+from wairu.plugins.patch_files import (
+    MAX_BYTES,
+    PreparedFile,
+    apply_prepared_files,
+    inspect_patch_files,
+)
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import (
     JournalWriter,
