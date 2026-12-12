@@ -1039,18 +1039,26 @@ def test_saved_batch_source_binding_checks_every_native_windows_path(monkeypatch
     from pathlib import PureWindowsPath
     from types import SimpleNamespace
 
+    from wairu.plugins import line_reader
     from wairu.sessions import saved_text_reads
 
     monkeypatch.setattr(saved_text_reads, "PurePath", PureWindowsPath)
+    monkeypatch.setattr(line_reader, "Path", PureWindowsPath)
     root = PureWindowsPath(r"C:\Work\Sandbox")
-    turn = SimpleNamespace(workspace=str(root))
-    first = {"path": str(root / "src" / "one.py"), "revision": "sha256:" + "a" * 64, "lines": ["1|one"]}
+    turn = SimpleNamespace(workspace=str(root), coding_rolling_policy={
+        "rolling_read_evidence": saved_text_reads.PARTIAL_SAVED_BATCH_POLICY,
+    })
+    first = {"path": str(root / "src" / "one.py"), "revision": "sha256:" + "a" * 64, "lines": ["1|one"],
+             "offset": 1, "total_lines": 1, "truncated": False}
     second = {**first, "path": str(root / "two.py"), "lines": ["1|two"]}
     saved = {"tool_name": "read_file_ranges", "result": {"results": [first, second]}}
     assert saved_text_reads._source_paths(turn, saved) == ("src/one.py", "two.py")
     for path in (r"D:\Work\Sandbox\two.py", r"C:\Work\Sandbox\..\two.py", r"C:\Work\Other\two.py"):
         second["path"] = path
         assert saved_text_reads._source_paths(turn, saved) == ()
+        assert saved_text_reads._read_source_paths(turn, saved, 1) == ("src/one.py",)
+        with pytest.raises(ValueError, match="no verified saved page"):
+            saved_text_reads._read_source_paths(turn, saved, 2)
 
 
 @pytest.mark.parametrize("mode", ["matched-anchor", "unmatched-anchor", "ambiguous-anchor", "explicit-inline"])
@@ -1772,8 +1780,10 @@ async def test_invalid_rolling_cut_is_rejected_before_journaling(tmp_path, kind)
 
 @pytest.mark.parametrize(("reopen", "reader", "indexed"), [
     (False, "read_file", False), (True, "read_file", False), (True, "read_file_lines", False),
-    (True, "read_file_ranges", False), (True, "read_file_ranges", True),
-], ids=["live-only", "whole-file", "numbered-page", "batch-pages", "indexed-batch-page"])
+    (True, "read_file_ranges", False), (True, "read_file_ranges", True), (True, "read_file_ranges", "mixed"),
+    (True, "read_file_ranges", "legacy"),
+], ids=["live-only", "whole-file", "numbered-page", "batch-pages", "indexed-batch-page", "mixed-batch-page",
+        "legacy-indexed-batch-page"])
 def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, reopen, reader, indexed):
     from benchmarks import replacement as fixture
     from benchmarks.chess_observations import report_trial
@@ -1791,6 +1801,8 @@ def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, re
     middle = "ORIGINAL-MIDDLE"
     original = "archived page " * 340 + middle + "-κ" + " archived page" * 330
     batched = reader == "read_file_ranges"
+    mixed = indexed == "mixed"
+    notes_index = 3 if mixed else 2
     archived_row = "3|Original second α field."
     notes_range = {"path": "notes.txt", "limit": 1}
     if batched:
@@ -1839,8 +1851,8 @@ main()
                 if indexed:
                     assert page["lines"] == [archived_row] and page["next_line"] == 4
                     assert page["path"] == str(workspace / "notes.txt")
-                    assert page["batch_index"] == 2 and page["scope"] == "historical numbered lines"
-                    assert page["revision"] == json.loads(self.archived)["results"][1]["revision"]
+                    assert page["batch_index"] == notes_index and page["scope"] == "historical numbered lines"
+                    assert page["revision"] == json.loads(self.archived)["results"][notes_index - 1]["revision"]
                 else:
                     expected = self.archived.encode()[self.offset:self.offset + 160]
                     assert page["data"].encode() == expected and middle in page["data"]
@@ -1853,7 +1865,7 @@ main()
                 return "Compared the recorded and current evidence."
             if invalid := fixture.native_feedback(messages, "foreign-ref"):
                 assert invalid[-1][1].startswith("Error:") and middle not in invalid[-1][1]
-                selection = {"batch_index": 2, "match": "SECOND Α"} if indexed else {"offset": self.offset}
+                selection = {"batch_index": notes_index, "match": "SECOND Α"} if indexed else {"offset": self.offset}
                 return "historical-range", "read_saved_text", {"ref": self.selector, **selection, "limit": 160}
             if fixture.native_feedback(messages, "latest-read"):
                 assert not fixture.native_feedback(messages, "original-read")
@@ -1881,18 +1893,26 @@ main()
             if old := fixture.native_feedback(messages, "original-read"):
                 self.archived = old[-1][1]
                 self.offset = self.archived.encode().index(middle.encode()) - 15
+                if mixed:
+                    first, missing, notes = json.loads(self.archived)["results"]
+                    assert "error" in missing and first["lines"] and notes["lines"][0] == archived_row
                 return "latest-read", "read_file_lines", {"path": "task-state.txt", "limit": 1}
             arguments = {"ranges": [{"path": "evidence.txt", "limit": 1}, notes_range]} if batched else {
                 "path": "evidence.txt",
             }
+            if mixed:
+                arguments["ranges"].insert(1, {"path": "missing.txt", "limit": 1})
             return "original-read", reader, arguments
 
     script = Script()
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
         profile = Path(flags[1])
         profile.write_text(profile.read_text() + '\n[wairu.compaction]\nheadless_threshold_bytes=6500\nkeep_recent=2\n'
                            f'headless_reopen_text_reads={str(reopen).lower()}\n'
+                           + ('headless_reopen_partial_batches=false\n' if indexed == "legacy" else '')
                            + ('\n[wairu.plugins.files]\nbatch_reads=true\n' if batched else ''))
         common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--max-tool-rounds", "7"]
 
@@ -1914,6 +1934,8 @@ main()
         (workspace / "evidence.txt").write_text("CHANGED-WORKING-COPY\n")
         if batched:
             (workspace / "notes.txt").write_text("The second file also changed.\n")
+        if mixed:
+            (workspace / "missing.txt").write_text("This file appeared after the original read.\n")
         if indexed:
             profile.write_text(profile.read_text().replace("headless_reopen_text_reads=true\n",
                                                            "headless_reopen_text_reads=true\nheadless_reopen_batch_pages=false\n"))
@@ -1939,11 +1961,11 @@ main()
         assert len(reads) == 1 and reads[0]["executed"]
         [page] = turn.saved_text_pages.values()
         if indexed:
-            saved_page = json.loads(script.archived)["results"][1]
+            saved_page = json.loads(script.archived)["results"][notes_index - 1]
             recovered_size = len(archived_row.encode()) + 1
             offset, size = 0, recovered_size
             available = sum(len(row.encode()) + 1 for row in saved_page["lines"])
-            numbered = {"first_line": 3, "last_line": 3, "batch_index": 2}
+            numbered = {"first_line": 3, "last_line": 3, "batch_index": notes_index}
         else:
             offset, size, available = script.offset, 160, len(script.archived.encode())
             numbered = {}
@@ -1968,6 +1990,8 @@ main()
         assert middle.encode() not in stdout and script.selector.encode() not in stdout
         calls = []
         sources = ["evidence.txt", "notes.txt"] if batched else ["evidence.txt"]
+        if indexed and indexed != "legacy":
+            sources = ["notes.txt"]
         expected_calls = [(reader, source) for source in [None, *sources, *sources]]
 
         def revoke_before_delivery(name, source):
@@ -1975,9 +1999,21 @@ main()
             return len(calls) < len(expected_calls)
 
         with pytest.raises(ValueError, match="access was withdrawn"):
-            kwargs = {"batch_index": 2, "line": 3} if indexed else {}
+            kwargs = {"batch_index": notes_index, "line": 3} if indexed else {}
             asyncio.run(SavedTextReader(turn, revoke_before_delivery).read(script.selector, offset, 160, **kwargs))
         assert calls == expected_calls
+        if mixed:
+            saved_reader = SavedTextReader(turn, lambda name, path: path in (None, "notes.txt"))
+            reopened = asyncio.run(saved_reader.read(script.selector, batch_index=notes_index, line=3, limit=160))
+            assert reopened["lines"] == [archived_row]
+            for index, error in ((None, "Select a verified batch range"), (2, "no verified saved page"),
+                                 (1, "access was withdrawn")):
+                with pytest.raises(ValueError, match=error):
+                    asyncio.run(saved_reader.read(script.selector, batch_index=index))
+        elif batched:
+            saved_reader = SavedTextReader(turn, lambda name, path: path in (None, "notes.txt"))
+            with pytest.raises(ValueError, match="access was withdrawn"):
+                asyncio.run(saved_reader.read(script.selector))
         if reader == "read_file":
             unicode_tail = script.archived.encode().index("κ".encode()) + 1
             byte_page = asyncio.run(SavedTextReader(turn, lambda *_: True).read(script.selector, unicode_tail, 1))

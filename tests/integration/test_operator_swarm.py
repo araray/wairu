@@ -2935,9 +2935,9 @@ main()
     (False, False, False, False, None), (True, False, False, False, None), (False, True, False, False, None),
     (False, False, True, False, None), (False, False, False, True, None), (True, False, False, True, None),
     (False, False, False, True, "current"), (False, False, False, True, "legacy"),
-    (False, False, False, "indexed", None),
+    (False, False, False, "indexed", None), (False, False, False, "mixed", None),
 ], ids=["reviewer", "worktree", "guarded", "required-excerpt", "reviewer-batch", "worktree-batch", "successive-batches",
-        "legacy-successive-batches", "indexed-batch"])
+        "legacy-successive-batches", "indexed-batch", "mixed-batch"])
 def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path, managed, guarded, protected, batch_read, successive):
     from benchmarks import replacement
 
@@ -2950,7 +2950,9 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
     revision = file_revision(old)
     (workspace / "current.txt").write_text("current evidence\n")
     extra = workspace / "extra.txt"
-    indexed = batch_read == "indexed"
+    mixed = batch_read == "mixed"
+    indexed = batch_read in ("indexed", "mixed")
+    companion_index = 3 if mixed else 2
     if batch_read:
         extra.write_text("companion answer 17\n")
     later = workspace / "later.txt"
@@ -3012,10 +3014,11 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
                     assert page["revision"] == revision and "changed answer" not in feedback[-1][1]
                     if companion := replacement.native_feedback(messages, "opened-companion"):
                         companion_page = json.loads(companion[-1][1])
-                        assert companion_page["lines"] == ["1|companion answer 17"] and companion_page["batch_index"] == 2
+                        assert companion_page["lines"] == ["1|companion answer 17"]
+                        assert companion_page["batch_index"] == companion_index
                         assert companion_page["ref"] == page["ref"]
                         return "Reopened both archived ranges. GOAL_COMPLETE"
-                    return "opened-companion", "read_saved_text", {"ref": page["ref"], "batch_index": 2, "line": 1}
+                    return "opened-companion", "read_saved_text", {"ref": page["ref"], "batch_index": companion_index, "line": 1}
                 if batch_read:
                     assert page["data"].startswith("original answer 42") and "changed answer" not in feedback[-1][1]
                     assert page["data"].encode() == self.archive_bytes[page["start"]:page["end"]]
@@ -3052,12 +3055,19 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
             if feedback := replacement.native_feedback(messages, "archive"):
                 if batch_read:
                     self.archive_bytes = feedback[-1][1].encode()
+                if mixed:
+                    first, missing, companion = json.loads(self.archive_bytes)["results"]
+                    assert first["lines"][70] == "71|original answer 42" and "error" in missing
+                    assert companion["lines"] == ["1|companion answer 17"]
                 return "current", "read_file_lines", {"path": "current.txt", "limit": 1}
             if batch_read:
                 assert "read_file_ranges" in tools
-                return "archive", "read_file_ranges", {"ranges": [
+                ranges = [
                     {"path": "archive.txt", "limit": 141}, {"path": "extra.txt", "limit": 1},
-                ]}
+                ]
+                if mixed:
+                    ranges.insert(1, {"path": "missing.txt", "limit": 1})
+                return "archive", "read_file_ranges", {"ranges": ranges}
             return "archive", "read_file_lines", {"path": "archive.txt", "limit": 141}
 
     crash = """
@@ -3218,7 +3228,7 @@ main()
             assert len(links) == 2
             if indexed:
                 assert [(link["batch_index"], link["first_line"], link["last_line"]) for link in links] == [
-                    (1, 71, 71), (2, 1, 1),
+                    (1, 71, 71), (companion_index, 1, 1),
                 ]
             else:
                 assert links[0]["start"] < links[1]["start"]

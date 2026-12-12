@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import PurePath, PurePosixPath
 
 from wairu.plugins.base import ToolDefinition
-from wairu.plugins.line_reader import READ_FILE_RANGES_LIMIT
+from wairu.plugins.line_reader import READ_FILE_RANGES_LIMIT, numbered_page_handoff
 from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK
 from wairu.sessions.journal import contract_bytes, contract_digest
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
@@ -23,6 +23,7 @@ SAVED_NUMBERED_READ_POLICY = 4
 SAVED_BATCH_READ_POLICY = 5
 RETAIN_SAVED_TEXT_PAGES_POLICY = 6
 SAVED_BATCH_PAGE_POLICY = 7
+PARTIAL_SAVED_BATCH_POLICY = 8
 SEARCHABLE_FILE_FEEDBACK_POLICY = 2
 COMPACT_FILE_FEEDBACK_POLICY = 3
 ANCHORED_FILE_FEEDBACK_POLICY = 4
@@ -79,9 +80,17 @@ def worker_saved_batch_reads_enabled(turn):
 
 
 def saved_batch_pages_enabled(turn):
-    return ((turn.coding_rolling_policy or {}).get("rolling_read_evidence") == SAVED_BATCH_PAGE_POLICY
+    return ((turn.coding_rolling_policy or {}).get("rolling_read_evidence") in (
+                SAVED_BATCH_PAGE_POLICY, PARTIAL_SAVED_BATCH_POLICY,
+            )
             or (worker_saved_batch_reads_enabled(turn)
                 and turn.opened["compaction"].get("rolling_reopen_batch_pages") is True))
+
+
+def partial_saved_batches_enabled(turn):
+    return ((turn.coding_rolling_policy or {}).get("rolling_read_evidence") == PARTIAL_SAVED_BATCH_POLICY
+            or (worker_saved_batch_reads_enabled(turn)
+                and turn.opened["compaction"].get("rolling_reopen_partial_batches") is True))
 
 
 def saved_text_root(turn):
@@ -93,7 +102,7 @@ def saved_text_reads_enabled(policy):
     policy = policy or {}
     return policy.get("reopen_worker_reads") is True or policy.get("rolling_read_evidence") in (
         SAVED_TEXT_READ_POLICY, SAVED_NUMBERED_READ_POLICY, SAVED_BATCH_READ_POLICY, RETAIN_SAVED_TEXT_PAGES_POLICY,
-        SAVED_BATCH_PAGE_POLICY,
+        SAVED_BATCH_PAGE_POLICY, PARTIAL_SAVED_BATCH_POLICY,
     )
 
 
@@ -103,7 +112,7 @@ def saved_numbered_reads_enabled(policy):
 
 def saved_batch_reads_enabled(policy):
     return (policy or {}).get("rolling_read_evidence") in (
-        SAVED_BATCH_READ_POLICY, RETAIN_SAVED_TEXT_PAGES_POLICY, SAVED_BATCH_PAGE_POLICY,
+        SAVED_BATCH_READ_POLICY, RETAIN_SAVED_TEXT_PAGES_POLICY, SAVED_BATCH_PAGE_POLICY, PARTIAL_SAVED_BATCH_POLICY,
     )
 
 
@@ -128,7 +137,11 @@ def _verified_result(turn, step, call_id):
                 and (worker_saved_text_enabled(turn) or saved_numbered_reads_enabled(turn.coding_rolling_policy)))
     batch = (name == "read_file_ranges" and execution.get("compact_range_feedback") is True
              and (worker_saved_batch_reads_enabled(turn) or saved_batch_reads_enabled(turn.coding_rolling_policy)))
-    if saved.get("executed") is True and (whole or numbered or batch) and _source_paths(turn, execution):
+    if saved.get("executed") is not True or not (whole or numbered or batch):
+        return None
+    if _source_paths(turn, execution):
+        return execution
+    if batch and partial_saved_batches_enabled(turn) and _verified_batch_pages(turn, execution):
         return execution
     return None
 
@@ -138,25 +151,57 @@ def _source_paths(turn, execution):
         source = execution.get("local_text_source")
         return (source,) if valid_saved_text_source(source) else ()
 
-    # A selector returns the exact native batch. Every page in it must have a
-    # proven workspace source so no bytes can bypass the current path checks.
+    sources = _batch_sources(turn, execution)
+    return tuple(dict.fromkeys(sources)) if all(sources) else ()
+
+
+def _batch_sources(turn, execution):
+    """Keep original positions, including holes for unproven sources."""
     root = PurePath(saved_text_root(turn))
-    if not root.is_absolute():
+    result = execution.get("result")
+    pages = result.get("results") if isinstance(result, dict) else None
+    if not root.is_absolute() or not isinstance(pages, list) or not 1 <= len(pages) <= READ_FILE_RANGES_LIMIT:
         return ()
-    sources = {}
-    for page in execution["result"]["results"]:
-        path = page.get("path")
-        revision = page.get("revision")
-        if ("error" in page or not isinstance(path, str)
-                or not isinstance(revision, str) or not revision.startswith("sha256:")
-                or not _DIGEST.fullmatch(revision[7:]) or not isinstance(page.get("lines"), list)
-                or not (target := PurePath(path)).is_relative_to(root)):
-            return ()
-        source = target.relative_to(root).as_posix()
-        if not valid_saved_text_source(source) or path != str(root / source):
-            return ()
-        sources[source] = None
-    return tuple(sources)
+    return tuple(_batch_source_path(root, page) for page in pages)
+
+
+def _batch_source_path(root, page):
+    if not isinstance(page, dict) or "error" in page:
+        return None
+    path, revision = page.get("path"), page.get("revision")
+    if (not isinstance(path, str) or not isinstance(revision, str) or not revision.startswith("sha256:")
+            or not _DIGEST.fullmatch(revision[7:]) or not isinstance(page.get("lines"), list)
+            or not (target := PurePath(path)).is_relative_to(root)):
+        return None
+    source = target.relative_to(root).as_posix()
+    return source if valid_saved_text_source(source) and path == str(root / source) else None
+
+
+def _verified_batch_pages(turn, execution):
+    sources = _batch_sources(turn, execution)
+    if not sources:
+        return {}
+    pages = execution["result"]["results"]
+    return {index: source for index, (source, page) in enumerate(zip(sources, pages, strict=True), 1)
+            if source and numbered_page_handoff(page) is not None}
+
+
+def _read_source_paths(turn, execution, batch_index):
+    if execution["tool_name"] != "read_file_ranges" or not partial_saved_batches_enabled(turn):
+        return _source_paths(turn, execution)
+    if batch_index is not None:
+        size = len(execution["result"]["results"])
+        if type(batch_index) is not int or not 1 <= batch_index <= size:
+            raise ValueError(f"Pass a batch index from 1 to {size}")
+        pages = _verified_batch_pages(turn, execution)
+        if batch_index not in pages:
+            raise ValueError("This range has no verified saved page")
+        return (pages[batch_index],)
+    sources = _source_paths(turn, execution)
+    if not sources:
+        positions = ", ".join(map(str, _verified_batch_pages(turn, execution)))
+        raise ValueError(f"Select a verified batch range by its original batch_index ({positions})")
+    return sources
 
 
 def covered_tool_results(turn, covered, *tool_names):
@@ -225,7 +270,7 @@ def retained_saved_text_pages(turn, covered):
     """Carry a bounded set of exact, settled historical pages through later cuts."""
     if (not (worker_saved_text_enabled(turn)
              or (turn.coding_rolling_policy or {}).get("rolling_read_evidence") in (
-                 RETAIN_SAVED_TEXT_PAGES_POLICY, SAVED_BATCH_PAGE_POLICY,
+                 RETAIN_SAVED_TEXT_PAGES_POLICY, SAVED_BATCH_PAGE_POLICY, PARTIAL_SAVED_BATCH_POLICY,
              ))
             or not turn.saved_text_pages):
         return frozenset()
@@ -606,6 +651,8 @@ def observe_saved_text_page(turn, body, sequence):
     entry, source, origin = found
     worker = worker_saved_text_enabled(turn)
     try:
+        if partial_saved_batches_enabled(turn) and not _read_source_paths(turn, source, arguments.get("batch_index")):
+            return None
         page = _text_page(source, entry, arguments.get("offset", 0), arguments.get("limit", 1024),
                           match=arguments.get("match"), line=arguments.get("line"), worker=worker,
                           searchable=worker or searchable_file_feedback(file_feedback_policy(turn.opened)),
@@ -646,7 +693,7 @@ def saved_text_pages_in(db, journal, workspace, turn_id, *, through=None):
 
 
 def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_feedback=False, searchable=False,
-                               worker=False, batch_pages=False):
+                               worker=False, batch_pages=False, partial_batches=False):
     if worker:
         source = "read_file_lines or read_file_ranges" if batches else "read_file_lines"
     elif batches:
@@ -691,6 +738,8 @@ def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_f
             "pattern": "^[^\\u0000-\\u001f]*$",
             "description": "Case-insensitive literal to find in the selected batch range.",
         })
+    if partial_batches:
+        description += " Failed ranges keep their positions. Byte paging requires a fully verified batch."
     return ToolDefinition(
         name=SAVED_TEXT_READ_TOOL,
         description=description,
@@ -712,7 +761,7 @@ class SavedTextReader:
             batches=(worker_saved_batch_reads_enabled(self.turn) or saved_batch_reads_enabled(self.turn.coding_rolling_policy)),
             file_feedback=file_feedback_policy(self.turn.opened) is not None,
             searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)), worker=worker,
-            batch_pages=saved_batch_pages_enabled(self.turn),
+            batch_pages=saved_batch_pages_enabled(self.turn), partial_batches=partial_saved_batches_enabled(self.turn),
         )
 
     async def read(self, ref: str, offset: int = 0, limit: int = 1024, match: str | None = None,
@@ -724,7 +773,7 @@ class SavedTextReader:
         if not self.allowed(execution["tool_name"], None):
             raise ValueError("Saved text selector is unavailable")
         name = execution["tool_name"]
-        sources = _source_paths(self.turn, execution)
+        sources = _read_source_paths(self.turn, execution, batch_index)
 
         def allowed():
             return all(self.allowed(name, source) for source in sources)
