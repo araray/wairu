@@ -1907,7 +1907,7 @@ async def test_dead_host_slots_reclaimed_by_competing_batch(tmp_path, share_acco
         process.join(8)
 
 
-async def test_cancellation_and_deadline_retire_waiters(tmp_path):
+async def test_cancellation_and_deadline_retire_waiters(tmp_path, monkeypatch):
     journal = SessionJournal(tmp_path)
     scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
     batch = uuid.uuid4().hex
@@ -1916,9 +1916,15 @@ async def test_cancellation_and_deadline_retire_waiters(tmp_path):
     assert scheduler.poll("blocked", member, "p", "m") == 0
     scheduler.finish("blocked", "throttled", 500)
     short = scheduler.bind(batch, 1, 2, 1002)
+
+    def unexpected_expiry_write(*args, **kwargs):
+        pytest.fail("A cooldown expiry should already be committed by the admission writer")
+
+    monkeypatch.setattr(scheduler, "expire_before_dispatch", unexpected_expiry_write)
     with pytest.raises(ScheduleDeadline):
         async with short.slot("p", "m"):
             pytest.fail("Provider runs past the generation deadline")
+    assert short.ended_before_admission
 
     async def wait():
         async with member.slot("p", "m"):
@@ -1996,14 +2002,67 @@ async def test_deadline_before_route_enqueue_records_exact_unsent_request(tmp_pa
         assert not worker_request_waited_without_dispatch(db, "repo", batch, 1, 1, turn, 6)
 
 
-async def test_deferred_deadline_release_keeps_the_pre_dispatch_proof(tmp_path, monkeypatch):
+@pytest.mark.parametrize("batch_size", [1, 4], ids=["single", "grouped"])
+async def test_deadline_during_admission_does_not_reserve_the_next_members_slot(tmp_path, batch_size):
+    now = 1000
     journal = SessionJournal(tmp_path)
-    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: now, admission_batch_size=batch_size)
     batch, turn = uuid.uuid4().hex, uuid.uuid4().hex
     scheduler.start_generation(batch, 1)
-    member = scheduler.bind(batch, 1, 1, 1000).for_request(turn, 5)
+    scheduler.set_route_limit("p", "m", 1)
+    with journal.transaction(write=True) as db:
+        db.execute("CREATE TABLE fixture_grants(member INTEGER)")
+
+    def check_deadline(db):
+        nonlocal now
+        db.execute("INSERT INTO fixture_grants VALUES (1)")
+        now = 1001
+
+    first = scheduler.bind(batch, 1, 1, 1001, check_admission=check_deadline).for_request(turn, 5)
+    second = scheduler.bind(batch, 1, 2, 1010)
+    started, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def delay_writer():
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(15)
+
+    blocker = asyncio.create_task(journal.run_write(delay_writer))
+    await asyncio.wait_for(started.wait(), 15)
+    pending = [asyncio.create_task(scheduler.admit(token, owner, "p", "m"))
+               for token, owner in (("expired", first), ("next", second))]
+    try:
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    await blocker
+    expired, admitted = await asyncio.gather(*pending, return_exceptions=True)
+    assert isinstance(expired, ScheduleDeadline) and admitted == 0
+    with journal.transaction() as db:
+        assert [tuple(row) for row in db.execute("SELECT id,state,started_at FROM swarm_slots ORDER BY seq")] == [
+            ("expired", "expired", None), ("next", "active", 1001),
+        ]
+        assert worker_request_waited_without_dispatch(db, "repo", batch, 1, 1, turn, 5)
+        assert db.execute("SELECT count(*) FROM fixture_grants").fetchone()[0] == 0
+
+
+async def test_deferred_deadline_release_keeps_the_pre_dispatch_proof(tmp_path, monkeypatch):
+    now = 1000
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: now)
+    batch, turn = uuid.uuid4().hex, uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    member = scheduler.bind(batch, 1, 1, 1001).for_request(turn, 5)
+    admit = scheduler.admit
     expire = scheduler.expire_before_dispatch
     busy = True
+
+    async def commit_at_deadline(*args):
+        nonlocal now
+        result = await admit(*args)
+        assert result == 0
+        now = member.deadline
+        return result
 
     def release(*args, **kwargs):
         if busy:
@@ -2012,6 +2071,7 @@ async def test_deferred_deadline_release_keeps_the_pre_dispatch_proof(tmp_path, 
             raise error
         return expire(*args, **kwargs)
 
+    monkeypatch.setattr(scheduler, "admit", commit_at_deadline)
     monkeypatch.setattr(scheduler, "expire_before_dispatch", release)
     with pytest.raises(ScheduleDeadline):
         async with member.slot("p", "m"):

@@ -73,6 +73,10 @@ class ScheduleDeadline(ValueError):
     """A provider attempt cannot start within this generation's wall deadline."""
 
 
+class _ExpiredTicket(ScheduleDeadline):
+    """The admission transaction already recorded this exact unsent expiry."""
+
+
 class SchedulePaused(ValueError):
     """The coordinator fenced this request before dispatch."""
 
@@ -391,7 +395,7 @@ class RouteScheduler:
     def _poll_group(self, requests: list[_Admission]) -> list[float | None | Exception]:
         self.reconcile_releases()
         outcomes: list[float | None | Exception] = [None] * len(requests)
-        with self.journal.transaction(write=True) as db:
+        with self._capacity_wakes.publish_after_commit() as wake, self.journal.transaction(write=True) as db:
             ordered = list(enumerate(requests))
             if len(ordered) > 1:
                 queued = dict(db.execute("""
@@ -401,19 +405,28 @@ class RouteScheduler:
                 # A previously enrolled ticket keeps its SQLite queue position.
                 ordered.sort(key=lambda item: queued.get(item[1].token, float("inf")))
             for index, request in ordered:
-                db.execute("SAVEPOINT route_admission")
-                try:
-                    outcome = request.context.run(
-                        self._poll_in, db, request.token, request.owner, request.provider, request.model,
-                    )
-                except SQLiteError:
-                    raise  # The group must settle as one transaction before any dispatch.
-                except Exception as exc:
-                    db.execute("ROLLBACK TO route_admission")
-                    outcome = exc
-                db.execute("RELEASE route_admission")
-                outcomes[index] = outcome
+                outcomes[index] = self._poll_with_expiry(db, wake, request)
         return outcomes
+
+    def _poll_with_expiry(self, db, wake, request: _Admission) -> float | None | Exception:
+        db.execute("SAVEPOINT route_admission")
+        try:
+            outcome = request.context.run(self._poll_in, db, request.token, request.owner, request.provider, request.model)
+        except SQLiteError:
+            raise  # The complete transaction must settle before any grant is usable.
+        except Exception as exc:
+            outcome = exc
+        if outcome is None or isinstance(outcome, Exception):
+            # Discard any writes made while checking whether to grant this slot.
+            db.execute("ROLLBACK TO route_admission")
+        if outcome is None or isinstance(outcome, ScheduleDeadline):
+            recorded = self._expire_ticket_in(db, wake, request.token, request.owner, request.provider, request.model)
+            if recorded and isinstance(outcome, ScheduleDeadline):
+                outcome = _ExpiredTicket(str(outcome))
+            elif not recorded and outcome is None:
+                outcome = ScheduleDeadline("Route cannot admit another call before the swarm deadline")
+        db.execute("RELEASE route_admission")
+        return outcome
 
     def defer_release(self, token: str, release: Callable[[], bool]) -> None:
         """Keep the active ticket counted until its terminal state is written."""
@@ -803,16 +816,23 @@ class RouteScheduler:
         return self.clock() < check.owner.deadline
 
     def poll(self, token, owner, provider, model) -> float | None:
-        """Return the wait in seconds or zero after atomically claiming a slot."""
+        """Return a wait, a committed grant, or None for a cooldown that expired the ticket."""
         self.reconcile_releases()
-        with self.journal.transaction(write=True) as db:
-            return self._poll_in(db, token, owner, provider, model)
+        with self._capacity_wakes.publish_after_commit() as wake, self.journal.transaction(write=True) as db:
+            outcome = self._poll_with_expiry(db, wake, _Admission(token, owner, provider, model, copy_context()))
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
-    def _poll_in(self, db, token, owner, provider, model) -> float | None:
-        key = (self.workspace, provider, model)
+    def _admission_time(self, owner: MemberSchedule) -> float:
         now = self.clock()
         if now >= owner.deadline:
             raise ScheduleDeadline("Request reached its scheduling deadline")
+        return now
+
+    def _poll_in(self, db, token, owner, provider, model) -> float | None:
+        key = (self.workspace, provider, model)
+        self._admission_time(owner)
         if owner.check_admission is not None:
             # Check the owner's fence in the same transaction as the grant.
             owner.check_admission(db)
@@ -830,6 +850,7 @@ class RouteScheduler:
         held = dispatch_hold_in(db, owner.batch) is not None
         limits = capacity_limits(db, self.workspace, provider)
         ceiling = _configured_route_ceiling(db, key)
+        now = self._admission_time(owner)
         if owner.shared_only and not limits and ceiling is None and not held:
             # A route without configured limits can skip capacity after the dispatch fences pass.
             if owner.track_dispatch:
@@ -863,7 +884,7 @@ class RouteScheduler:
         )
         ticket = db.execute("SELECT seq,state FROM swarm_slots WHERE id=?", (token,)).fetchone()
         if held and ticket["state"] == "held":
-            return min(1.0, owner.deadline - now)
+            return min(1.0, owner.deadline - self._admission_time(owner))
         if ticket["state"] != "queued":
             raise ValueError("Swarm request is no longer queued")
         route = db.execute(
@@ -874,18 +895,18 @@ class RouteScheduler:
         ).fetchone()
         capacity, blocked_until = overload_gate(route)
         blocked_until = max(blocked_until, account_cooldown(db, provider))
+        now = self._admission_time(owner)
         if blocked_until > now:
             if blocked_until >= owner.deadline:
-                # Commit the queued record so the caller can record its expiry.
                 return None
             return min(blocked_until - now, POLL_SECONDS)
         if blockers := self._capacity_blockers(db, key, ticket["seq"], capacity, limits, now):
             self._reap_dead(db, blockers - {(self.workspace, owner.batch)}, now)
-            return min(POLL_SECONDS, owner.deadline - now)
+            return min(POLL_SECONDS, owner.deadline - self._admission_time(owner))
         # Compare the stop with the grant in the same write transaction.
         # A busy coordinator's polling interval cannot let a stopped waiter send.
         db.execute(
-            "UPDATE swarm_slots SET state='active', started_at=? WHERE id=?", (now, token)
+            "UPDATE swarm_slots SET state='active', started_at=? WHERE id=?", (self._admission_time(owner), token)
         )
         return 0.0
 
@@ -897,23 +918,32 @@ class RouteScheduler:
             self._capacity_wakes.publish_after_commit() as wake,
             self.journal.transaction(write=True, timeout=timeout) as db,
         ):
-            now = self.clock()
-            row = db.execute(
-                """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,
-                state,queued_at,ended_at,request_start_seq,request_stream)
-                VALUES(?,?,?,?,?,?,?,'expired',?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET
-                state=CASE WHEN swarm_slots.started_at IS NULL THEN 'expired' ELSE 'expired_before_dispatch' END,
-                ended_at=excluded.ended_at
-                WHERE swarm_slots.state IN ('queued','held','active','released')
-                RETURNING id""",
-                (token, self.workspace, provider, model, owner.batch, owner.generation, owner.member,
-                 now, now, owner.request_start_seq, owner.request_stream),
-            ).fetchone()
-            if row is None:
-                return False
-            wake.update(self._capacity_wakes.release_keys(db, self.workspace, provider, model))
-            return True
+            return self._expire_ticket_in(db, wake, token, owner, provider, model, allow_granted=True)
+
+    def _expire_ticket_in(self, db, wake, token, owner, provider, model, *, allow_granted=False) -> bool:
+        now = self.clock()
+        row = db.execute(
+            """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,
+            state,queued_at,ended_at,request_start_seq,request_stream)
+            VALUES(?,?,?,?,?,?,?,'expired',?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET
+            state=CASE WHEN swarm_slots.started_at IS NULL THEN 'expired' ELSE 'expired_before_dispatch' END,
+            ended_at=excluded.ended_at
+            WHERE swarm_slots.workspace=excluded.workspace AND swarm_slots.provider=excluded.provider
+            AND swarm_slots.model=excluded.model AND swarm_slots.batch=excluded.batch
+            AND swarm_slots.generation=excluded.generation AND swarm_slots.member=excluded.member
+            AND swarm_slots.request_start_seq IS excluded.request_start_seq
+            AND swarm_slots.request_stream IS excluded.request_stream
+            AND ((swarm_slots.state IN ('queued','held') AND swarm_slots.started_at IS NULL)
+                 OR (? AND swarm_slots.state IN ('active','released')))
+            RETURNING id""",
+            (token, self.workspace, provider, model, owner.batch, owner.generation, owner.member,
+             now, now, owner.request_start_seq, owner.request_stream, allow_granted),
+        ).fetchone()
+        if row is None:
+            return False
+        wake.update(self._capacity_wakes.release_keys(db, self.workspace, provider, model))
+        return True
 
     async def settle(self, token: str, state: str, hint: float | None, *, share_cooldown: bool) -> bool:
         """Wait for the ticket's terminal update to commit."""
@@ -1179,7 +1209,7 @@ class MemberSchedule:
                     change.clear()
                     delay = await self.scheduler.admit(token, self, provider, model)
                     if delay is None:
-                        raise ScheduleDeadline("Route cannot admit another call before the swarm deadline")
+                        raise _ExpiredTicket("Route cannot admit another call before the swarm deadline")
                     if delay == 0:
                         break
                     if observer is not None and not waiting:
@@ -1209,8 +1239,11 @@ class MemberSchedule:
         except (asyncio.CancelledError, GeneratorExit, SchedulePaused):
             state = "cancelled"
             raise
-        except ScheduleDeadline:
+        except ScheduleDeadline as exc:
             state = "expired"
+            if isinstance(exc, _ExpiredTicket):
+                self.ended_before_admission = True
+                raise ScheduleDeadline(str(exc)) from None
             raise
         except Exception as exc:
             provider_error = getattr(exc, "provider_error", None) or exc

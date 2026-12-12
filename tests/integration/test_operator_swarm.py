@@ -225,7 +225,7 @@ main()
                 if row["kind"] == "attempt.started" and "http_read_timeout" in row] == [8]
 
 
-@pytest.mark.parametrize("cut", ["queued", "deadline", "grant-deadline", "sent"])
+@pytest.mark.parametrize("cut", ["queued", "deadline", "admission-deadline", "grant-deadline", "sent"])
 def test_operator_swarm_recovers_tool_feedback_only_when_proved_unsent(tmp_path, cut):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import JournalWriter
@@ -237,6 +237,7 @@ def test_operator_swarm_recovers_tool_feedback_only_when_proved_unsent(tmp_path,
     feedback_seen, release_feedback = threading.Event(), threading.Event()
     queued = cut in ("queued", "deadline")
     expires = cut == "deadline"
+    expires_during_admission = cut == "admission-deadline"
     expires_after_grant = cut == "grant-deadline"
 
     class Reviewer:
@@ -268,17 +269,42 @@ import asyncio
 import os
 from pathlib import Path
 from wairu.cli.main import main
-from wairu.sessions.swarm_scheduling import RouteScheduler
+from wairu.sessions.swarm_scheduling import RouteScheduler, ScheduleDeadline
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 admit = RouteScheduler.admit
+poll = RouteScheduler._poll_in
+
+def expire_during_feedback_admission(self, db, token, owner, provider, model):
+    if not (owner.request_stream and Path('expire-admission').exists()):
+        return poll(self, db, token, owner, provider, model)
+    authorize = owner.check_admission
+
+    def expire(db):
+        if authorize is not None:
+            authorize(db)
+        owner.deadline = self.clock()
+
+    owner.check_admission = expire
+    try:
+        return poll(self, db, token, owner, provider, model)
+    finally:
+        owner.check_admission = authorize
+
+
 async def expire_feedback_grant(self, token, owner, provider, model):
-    delay = await admit(self, token, owner, provider, model)
+    try:
+        delay = await admit(self, token, owner, provider, model)
+    except ScheduleDeadline:
+        if owner.request_stream and Path('expire-admission').exists():
+            os._exit(75)
+        raise
     if delay == 0 and owner.request_stream and Path('expire-feedback').exists():
         owner.deadline = self.clock()
     return delay
 
 RouteScheduler.admit = expire_feedback_grant
+RouteScheduler._poll_in = expire_during_feedback_admission
 
 original = RecordedWorkerTurn.add
 async def pause_after_read(self, kind, *args, **body):
@@ -317,6 +343,8 @@ main()
                     assert scheduler.poll("occupier", member, "deepseek", fixture.MODEL) == 0
                 if expires_after_grant:
                     (workspace / "expire-feedback").touch()
+                if expires_during_admission:
+                    (workspace / "expire-admission").touch()
                 (workspace / "allow-feedback").touch()
                 if queued:
                     with journal.transaction() as db:
@@ -329,6 +357,9 @@ main()
                         failed = json.loads(out)["members"][0]
                         assert failed["state"] == "failed" and failed["result"]["timed_out"] is True
                         assert failed["dispatch_state"] == "saved_capacity_request"
+                elif expires_during_admission:
+                    out, err = child.communicate(timeout=25)
+                    assert child.returncode == 75, (out.decode(), err.decode())
                 elif expires_after_grant:
                     out, err = child.communicate(timeout=25)
                     assert child.returncode == 0, (out.decode(), err.decode())
@@ -363,6 +394,12 @@ main()
             pending = run("usage", batch, "--attempts")["attempts"][-1]
             assert pending["state"] == "not_sent" and pending["deadline_scope"] == "route_queue"
             assert pending["usage"] is None and pending["batch_deadline_sequence"] > pending["batch_start_sequence"]
+            completed = run(*retry_args)
+        elif expires_during_admission:
+            assert "never sent" in worker["reason"]
+            with journal.transaction() as db:
+                [slot] = db.execute("SELECT state,started_at FROM swarm_slots WHERE state='expired'")
+                assert tuple(slot) == ("expired", None)
             completed = run(*retry_args)
         elif expires_after_grant:
             assert "never sent" in worker["reason"]
