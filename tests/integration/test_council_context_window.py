@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import threading
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -30,6 +31,7 @@ import pytest
         ("catalog_shrinks_below_input", "provider_catalog", "advertised", 4096),
         ("rejects_after_dispatch", "provider_catalog", "advertised", 8192),
         ("tokenizer_available", "provider_tokenizer", "advertised", 16384),
+        ("tokenizer_stalled", "provider_catalog", "advertised", 16384),
         ("tokenizer_overflow", "provider_tokenizer", "advertised", 8192),
         ("wide", "configured_fallback", "unavailable", 16384),
         ("shared_catalog", "provider_cache", "advertised", 32768),
@@ -56,8 +58,10 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
     shared = mode == "shared_catalog"
     shrinks = mode.startswith("catalog_shrinks")
     remote_rejection = mode == "rejects_after_dispatch"
+    stalled_tokenizer = mode == "tokenizer_stalled"
     question = "Review the evidence." + " independent evidence item" * (700 if shrinks or remote_rejection else 2100)
     requests = []
+    release_tokenizer = threading.Event()
     response_text = json.dumps({
         "choice": "A", "rationale": "Evidence supports A.",
         "strongest_objection": "Check the other option.", "verification": "Inspect the supplied evidence.",
@@ -92,7 +96,11 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, body))
             if self.path == "/tokenize":
-                if mode == "tokenizer_unavailable":
+                if stalled_tokenizer:
+                    release_tokenizer.wait(15)
+                    with suppress(BrokenPipeError, ConnectionResetError):
+                        self.respond(200, json.dumps({"count": 6300, "max_model_len": window}))
+                elif mode == "tokenizer_unavailable":
                     self.respond(503, "{}")
                 else:
                     count = 9000 if mode == "tokenizer_overflow" else 6300
@@ -121,6 +129,9 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
         settings = f"fallback_context_length={window}\n" if mode in {"configured", "wide"} else ""
         catalog_ttl_ms = 60000 if shared else 0
         tokenizer = json.dumps("auto" if mode.startswith("tokenizer_") else mode == "tokenizer")
+        if stalled_tokenizer:
+            tokenizer = "true"
+            settings += "rendered_chat_tokenizer_timeout_ms=150\n"
         overrides = '\n[wairu.council]\nrefit_output_on_context_refusal=false\n' if mode == "catalog_shrinks_opt_out" else ""
         profile.write_text(
             '[llmcore]\ndefault_provider="serving"\n[providers.serving]\ntype="vllm"\n'
@@ -154,10 +165,13 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
                 seat_options.extend(("--max-rounds", "2", "--max-parallel", "12"))
             elif shrinks:
                 seat_options.extend(("--max-parallel", "1", "--structured-ballots"))
+            elif stalled_tokenizer:
+                seat_options.extend(("--seat-timeout", "5", "--structured-ballots"))
             run = json.loads(cli(
                 "run", "--question", question, "--option", "A", "--option", "B", *seat_options,
                 "--context-preflight", "--max-output-tokens", str(answer), "--record", *rescue_options,
-                status=0 if mode in {"wide", "catalog_shrinks", "catalog_shrinks_opt_out"} or exact_success or shared else 1,
+                status=0 if mode in {"wide", "catalog_shrinks", "catalog_shrinks_opt_out"}
+                or exact_success or shared or stalled_tokenizer else 1,
             ))
             if mode == "tokenizer_proportional":
                 assert run["status"] == "awaiting_owner"
@@ -166,12 +180,20 @@ def test_council_records_the_window_used_for_each_seat(tmp_path, monkeypatch, mo
                                      str(run["boundary"]["seal_seq"]), "--revision", "1"))
                 assert run["generation_policy"]["output_budget_fit"] == "proportional"
         finally:
+            release_tokenizer.set()
             server.shutdown()
             thread.join()
 
     observed = [path for path, _ in requests]
     assert "/v1/models" in observed
     expected = {"tokens": window, "source": source, "discovery": discovery}
+    if stalled_tokenizer:
+        assert observed.count("/tokenize") == observed.count("/v1/chat/completions") == 2
+        assert all(row["status"] == "voted" and row["request_context"]["basis"] == "local_estimate"
+                   for row in run["seats"])
+        assert all(question in body["messages"][-1]["content"] and "response_format" in body
+                   for path, body in requests if path == "/v1/chat/completions")
+        return
     if mode == "catalog_shrinks":
         dispatched = [body for path, body in requests if path == "/v1/chat/completions"]
         assert len(dispatched) == 2 and all(question in body["messages"][-1]["content"] for body in dispatched)

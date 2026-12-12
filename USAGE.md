@@ -6141,6 +6141,9 @@ context window reduces the separate reasoning allowance first. Set
 ratio. The default `answer_first` is also available as a per-run override.
 When the configured vLLM endpoint exposes its tokenizer, Wairu fits the limit
 against the seat's measured prompt and sends the fitted thinking budget.
+If measurement exceeds the provider instance's
+`rendered_chat_tokenizer_timeout_ms` deadline, Wairu uses local estimates
+when the full brief and instructions fit. The default is 5,000 ms.
 For direct seats without a spending guard, Wairu uses the fitted total as
 llmcore's context reserve and keeps the complete persona instructions and
 brief together. Set `reserve_output_context = false` under `[wairu.council]`
