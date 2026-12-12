@@ -14850,11 +14850,17 @@ For a conversation that switched between recorded Lite and Darwin, add
 `--include-darwin` to `wairu turn attach ANCHOR_ID --conversation --socket PATH`
 and to `wairu turn text ANCHOR_ID POSITION --conversation`. Either engine's
 interactive turn can anchor this view. Use `/history` to browse both engines
-and `/text POSITION` to see the full text and its source turn ID. The mixed
-view is read-only. Attach to an exact source turn to review its approvals.
+and `/text POSITION` to see the full text and its source turn ID. On a writable
+host, answer a shared question with the displayed `/choose` or `/answer`
+command. For forms, move with `/next` and `/back`, then use `/submit`.
+`/questions` lists background questions. If an answer acknowledgement is
+lost, repeat the same answer after reconnecting to check the original receipt.
+Attach to the exact source turn to review its approvals.
 In Python, pass `include_darwin=True` to `conversation_pages` and to text
-or structured-response reads that use these positions. Store the mode with
-the cursor. Lite-only positions and mixed positions use separate numbering.
+or structured-response reads that use these positions. For question
+discovery, use `pending_question(ANCHOR_ID, conversation=True, include_darwin=True)`.
+Store the mode with the transcript cursor. Lite-only positions and mixed
+positions use separate numbering.
 Pass `include_tool_text=True` to either paging method to include settled
 `assistant.tool_text` rows on a host that advertises `transcript_tool_text`
 in its hello response. Each row carries its producing `attempt_seq`. Pass

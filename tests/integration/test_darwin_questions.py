@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,7 +18,7 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.host.protocol import HostError
 
 
-@pytest.mark.parametrize("mode", ["choice", "form", "expiry"])
+@pytest.mark.parametrize("mode", ["choice", "form", "expiry", "mixed-choice", "mixed-form"])
 def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monkeypatch, mode):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -26,7 +27,8 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     launcher = str(Path(sys.executable).with_name("wairu"))
-    form, expiry = mode == "form", mode == "expiry"
+    form, expiry = mode.endswith("form"), mode == "expiry"
+    mixed = mode.startswith("mixed-")
     tool = "ask_user_questions" if form else "ask_user_question"
     question = "Which delivery road should be used?"
     item = {"question": question, "choices": [{"id": "north", "label": "North route"}, {"id": "south", "label": "South route"}]}
@@ -59,13 +61,22 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
     sock = tmp_path / "host.sock"
     kind = "question.form" if form else "question"
 
-    async def settle(host, turn_id, submit_form):
-        async with ready_socket(host, sock, workspace) as client:
+    async def settle(hosts, turn_id, submit):
+        async with ready_socket(hosts[-1], sock, workspace) as client:
             assert client.hello["darwin_questions"] == 1
             request = await client.pending_question(turn_id, form=form)
             assert request["call_id"] == tool
             address = (turn_id, request["question_id"])
             command = uuid4().hex
+            if mixed:
+                assert client.hello["question_conversation_mixed"] == 1
+                for source in (anchor, turn_id):
+                    assert await client.pending_question(source, conversation=True, include_darwin=True,
+                                                         form=form) == request
+                assert await client.pending_question(anchor, conversation=True, form=form) is None
+                with pytest.raises(HostError) as foreign:
+                    await client.pending_question(outside, conversation=True, include_darwin=True, form=form)
+                assert foreign.value.error["code"] == "not_found"
             if expiry:
                 await asyncio.sleep(max(0, request["deadline_ms"] / 1000 - time.time()) + 0.02)
                 assert (await client.read_question(*address))["state"] == "expiring"
@@ -78,13 +89,18 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
                 await client.answer_question(*address, command, at=request["at"] - 1, answer=answer, form=form)
             assert stale.value.error["code"] == "conflict"
             with pytest.raises(HostError):
-                await client.answer_question(*address, command, at=request["at"], answer={"choice_id": "invalid"}, form=form)
-            method = f"{kind}.answer"
-            if form:
-                await asyncio.to_thread(submit_form, request["question_id"][:12])
-                receipt = await client.read_question(*address, form=True)
+                await client.answer_question(*address, command, at=request["at"],
+                                             answer={"choice_id": "invalid"}, form=form)
+
+        if form or mixed:
+            await asyncio.to_thread(submit, request["question_id"][:12])
+
+        async with ready_socket(hosts[-1], sock, workspace) as client:
+            if form or mixed:
+                receipt = await client.read_question(*address, form=form)
                 command = receipt["command_id"]
             args = dict(turn_id=turn_id, question_id=request["question_id"], at=request["at"], command_id=command, answer=answer)
+            method = f"{kind}.answer"
             receipt = await client.call(method, **args)
             assert receipt["state"] == "answered"
             assert await client.call(method, **args) == receipt
@@ -92,7 +108,17 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
             with pytest.raises(HostError) as duplicate:
                 await client.call(method, **{**args, "command_id": uuid4().hex})
             assert duplicate.value.error["code"] == "conflict"
+            if mixed:
+                assert await client.pending_question(anchor, conversation=True, include_darwin=True, form=form) is None
             return address
+
+    async def read_only_scope(host, turn_id):
+        async with ready_socket(host, sock, workspace) as client:
+            request = await client.pending_question(anchor, conversation=True, include_darwin=True, form=form)
+            assert request["turn_id"] == turn_id and question in request["question"]
+            with pytest.raises(HostError, match="read-only"):
+                await client.answer_question(turn_id, request["question_id"], uuid4().hex,
+                                             at=request["at"], answer=answer, form=form)
 
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
@@ -100,30 +126,80 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
         if "PYTHONPATH" in os.environ:
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_questions = true\nrepl_share_questions = true\n")
+        if mixed:
+            from tests.unit.test_session_history import add_turn
+            from wairu.sessions.journal import SessionJournal
+
+            viewer_home = tmp_path / "viewer-home"
+            viewer_home.mkdir()
+            viewer_env = {**env, "HOME": str(viewer_home), **{
+                f"XDG_{name}_HOME": str(viewer_home / name.casefold())
+                for name in ("CONFIG", "DATA", "CACHE", "STATE")
+            }}
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            anchor = add_turn(journal, "question-owner", "Prior Lite request.", "Prior Lite response.",
+                              workspace=str(workspace))
+            outside = add_turn(journal, "question-owner", "Foreign prior request.", "Foreign prior response.",
+                               workspace=str(tmp_path))
         options = [launcher, "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "question-owner"]
         with Peer(options, env, workspace, 120, tmp_path / "original.log") as owner:
             owner.terminal(b"Enter sends")
             owner.send(b"Ask me about the delivery before reporting.\r")
             owner.terminal(question.encode())
-            [turn] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+            [turn] = [row for row in json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+                      if row.get("engine") == "darwin"]
             assert len(provider.requests) == 2 and not provider.failures
             owner.kill()
-        with local_host(workspace, env["HOME"], sock, command=(launcher, "host"), env=env) as host:
-            def submit_form(token):
-                attach = [launcher, "turn", "attach", turn["id"], "--socket", str(sock)]
-                with Peer(attach, env, workspace, 80, tmp_path / "viewer.log") as viewer:
-                    viewer.terminal(question.encode())
-                    viewer.send(f"/choose {token} route north\r".encode())
-                    viewer.terminal(b"Draft answer saved")
-                    viewer.send(f"/next {token}\r".encode())
-                    viewer.terminal(b"label belongs on the parcel?")
-                    viewer.send(f"/answer {token} label PARCEL-FIXTURE\r".encode())
-                    viewer.terminal(b'Draft text: "PARCEL-FIXTURE"')
-                    viewer.send(f"/submit {token}\r".encode())
-                    viewer.terminal(b"Answer recorded")
+        if mode == "mixed-choice":
+            with local_host(workspace, env["HOME"], sock, "--read-only", command=(launcher, "host"), env=env) as host:
+                asyncio.run(read_only_scope(host, turn["id"]))
+        with ExitStack() as stack:
+            command = (launcher, "host")
+            if mode == "mixed-form":
+                from tests.integration.test_interactive_coding import _DROP_SUBMISSION_REPLY
 
-            address = asyncio.run(settle(host, turn["id"], submit_form))
+                drop = _DROP_SUBMISSION_REPLY.replace('"turn.submit"', '"question.form.answer"')
+                first_command = (sys.executable, "-c", drop, "host")
+            else:
+                first_command = command
+            hosts = [stack.enter_context(local_host(workspace, env["HOME"], sock, command=first_command, env=env))]
+
+            def submit(token):
+                attach = [launcher, "turn", "attach", anchor if mixed else turn["id"], "--socket", str(sock)]
+                if mixed:
+                    attach += ["--conversation", "--include-darwin"]
+                if mode == "mixed-choice":
+                    attach = [launcher, "session", "browse", "--socket", str(sock), "--pending"]
+                with Peer(attach, viewer_env if mixed else env, workspace, 80, tmp_path / "viewer.log") as viewer:
+                    if mode == "mixed-choice":
+                        viewer.terminal(b"Pending conversations")
+                        viewer.terminal(b"Enter attaches")
+                        viewer.send(b"\r")
+                    viewer.terminal(question.encode())
+                    if form:
+                        viewer.send(f"/choose {token} route north\r".encode())
+                        viewer.terminal(b"Draft answer saved")
+                        viewer.send(f"/next {token}\r".encode())
+                        viewer.terminal(b"label belongs on the parcel?")
+                        viewer.send(f"/answer {token} label PARCEL-FIXTURE\r".encode())
+                        viewer.terminal(b'Draft text: "PARCEL-FIXTURE"')
+                        viewer.send(f"/submit {token}\r".encode())
+                    else:
+                        viewer.send(f"/choose {token} north\r".encode())
+                    if mode == "mixed-form":
+                        viewer.terminal(b"Answer reply unavailable")
+                        assert hosts[-1].wait(timeout=5) == 97
+                        hosts.append(stack.enter_context(
+                            local_host(workspace, env["HOME"], sock, command=command, env=env),
+                        ))
+                        viewer.terminal(b"Mixed transcript connected")
+                        viewer.send(b"\r")
+                    viewer.terminal(b"Answer recorded")
+                if mixed:
+                    assert not (Path(viewer_env["XDG_DATA_HOME"]) / "wairu/journal").exists()
+
+            address = asyncio.run(settle(hosts, turn["id"], submit))
             assert len(provider.requests) == 2
             with Peer(options, env, workspace, 120, tmp_path / "resumed.log") as owner:
                 owner.terminal(b"Enter sends")
@@ -131,7 +207,7 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
                 assert owner.terminal(b"The recorded answer was used.", question.encode()) == b"The recorded answer was used."
             if expiry:
                 async def check_expiry():
-                    async with ready_socket(host, sock, workspace) as client:
+                    async with ready_socket(hosts[-1], sock, workspace) as client:
                         assert (await client.read_question(*address))["state"] == "expired"
 
                 asyncio.run(check_expiry())
@@ -195,6 +271,7 @@ async def test_acp_darwin_answers_one_private_question(tmp_path, native_form):
                 turn = recovery["turn_id"]
                 async with connect_host(workspace, command=(launcher, "host"), env=env, read_only=False) as companion:
                     assert await companion.pending_question(turn) is None
+                    assert await companion.pending_question(turn, conversation=True, include_darwin=True) is None
                     with pytest.raises(HostError) as private:
                         await companion.read_question(turn, pending["question_id"])
                     assert private.value.error["code"] == "not_found"

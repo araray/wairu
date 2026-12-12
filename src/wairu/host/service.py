@@ -565,7 +565,35 @@ class HostService:
                 if result is None:
                     raise HostError("not_found", "Unknown submission in this conversation")
                 return result
-            case "turn.cancel.target" | "question.pending" | "question.form.pending":
+            case "question.pending" | "question.form.pending":
+                require_fields(params, optional=("turn_id", "anchor_turn_id", "include_darwin"))
+                fields = [field for field in ("turn_id", "anchor_turn_id") if field in params]
+                if len(fields) != 1:
+                    raise HostError("invalid_params", "Supply a turn ID or a conversation anchor")
+                field, = fields
+                selected = _stream_id(params[field], field)
+                include_darwin = _boolean(params.get("include_darwin", False), "include_darwin")
+                if include_darwin and field != "anchor_turn_id":
+                    raise HostError("invalid_params", "Mixed question discovery requires a conversation anchor")
+                with self.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    if field == "anchor_turn_id":
+                        parent = conversation_parent(db, self.workspace, selected, include_darwin=include_darwin)
+                        if parent is None:
+                            raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
+                        active = active_question_turn if include_darwin else pending_interactive_in
+                        turn = active(db, self.workspace, parent)
+                    else:
+                        turn = selected
+                    darwin = darwin_question_scope(db, self.workspace, turn) if turn else None
+                    if field == "turn_id" and darwin is None:
+                        self._scope_in(db, "coding", turn)
+                    question = None
+                    if darwin is None or darwin["shared"]:
+                        question = question_status(db, self.workspace, turn, darwin=darwin is not None,
+                                                   form=method == "question.form.pending")
+                    return {"question": question if question and question["state"] in ("pending", "expiring") else None}
+            case "turn.cancel.target":
                 require_fields(params, optional=("turn_id", "anchor_turn_id"))
                 if len(params) != 1:
                     raise HostError("invalid_params", "Supply a turn ID or a conversation anchor")
@@ -573,23 +601,13 @@ class HostService:
                 selected = _stream_id(value, field)
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    if field == "turn_id" and method.startswith("question."):
-                        darwin = darwin_question_scope(db, self.workspace, selected)
-                        if darwin is not None:
-                            question = question_status(db, self.workspace, selected, darwin=True,
-                                                       form=method == "question.form.pending") if darwin["shared"] else None
-                            return {"question": question if question and question["state"] in ("pending", "expiring") else None}
                     parent = conversation_parent(db, self.workspace, selected)
                     if parent is None:
                         if field != "turn_id":
                             raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
                         self._scope_in(db, "coding", selected)
-                        if method == "turn.cancel.target":
-                            return headless_cancel_target(db, self.workspace, selected)
+                        return headless_cancel_target(db, self.workspace, selected)
                     turn = pending_interactive_in(db, self.workspace, parent) if field == "anchor_turn_id" else selected
-                    if method != "turn.cancel.target":
-                        question = question_status(db, self.workspace, turn, form=method == "question.form.pending")
-                        return {"question": question if question and question["state"] in ("pending", "expiring") else None}
                     return cancel_target(db, self.workspace, turn)
             case "turn.cancel" | "turn.cancel.status":
                 is_write = method == "turn.cancel"

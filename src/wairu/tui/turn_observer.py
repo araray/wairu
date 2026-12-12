@@ -62,6 +62,7 @@ _BACKGROUND_PAGE_SIZE = 8
 _PAUSE_REPLY_UNAVAILABLE = "Pause reply unavailable. Retry /pause after reconnecting"
 _STEER_REPLY_UNAVAILABLE = "Steering reply unavailable. Retry the unchanged correction after reconnecting"
 _RESEND_REPLY_UNAVAILABLE = "Reply unavailable. Repeat the same /retry-provider command after reconnecting"
+_ANSWER_REPLY_UNAVAILABLE = "Answer reply unavailable. Repeat the unchanged answer after reconnecting"
 
 
 def _question_method(question, action):
@@ -453,6 +454,8 @@ class TurnObserver:
                     self.status.set_text(_STEER_REPLY_UNAVAILABLE)
                 elif self.provider_retry_unconfirmed:
                     self.status.set_text(_RESEND_REPLY_UNAVAILABLE)
+                elif self.unconfirmed_answer is not None:
+                    self.status.set_text(_ANSWER_REPLY_UNAVAILABLE)
                 else:
                     self.status.set_text(f"Shared host unavailable · {exc}")
                 await asyncio.sleep(0.5)
@@ -464,6 +467,12 @@ class TurnObserver:
         if client.hello.get("transcript_mixed") != 1:
             raise HostError("unavailable", "Shared host does not offer mixed conversation transcripts")
         await self._open_transcript(client)
+        questions = client.hello.get("question_conversation_mixed") == 1
+        methods = client.hello["capabilities"]
+        hint = self.approval_hint
+        if questions and "question.background.list" in methods:
+            hint = f"/questions · {hint}"
+        self.help.set_text(hint)
         async for page in self._pages(client, self.cursor, self.opening_through, follow=True):
             for row in page["records"]:
                 self._append_record(self.model, row, historical=True)
@@ -471,9 +480,16 @@ class TurnObserver:
             if not page["has_more"]:
                 self.opening_through = None
                 self.ready_position = self.cursor
-                if self.client is None:
-                    self.status.set_text("Mixed transcript connected · read-only")
+                connected = self.client is None
+                if connected:
+                    writable = questions and "question.answer" in methods
+                    label = "shared questions enabled" if writable else "read-only"
+                    if self.unconfirmed_answer is not None:
+                        label = "repeat the unchanged answer to check its receipt"
+                    self.status.set_text(f"Mixed transcript connected · {label}")
                     self.client = client
+                if questions and "question.pending" in methods and not self.action:
+                    await self._refresh_question(client, reconnect=connected)
 
     async def _follow_darwin(self, client):
         try:
@@ -594,8 +610,12 @@ class TurnObserver:
             if not words:
                 raise ValueError("Enter /review, /allow, or /deny")
             command, *rest = words
-            if self.include_darwin and (steer or command not in {"/history", "/text", "/theme", "/notices", "/quit"}):
-                raise ValueError("Mixed transcript is read-only. Use /history, /text POSITION, or attach to the source turn.")
+            if self.include_darwin:
+                allowed = {"/history", "/text", "/theme", "/notices", "/quit"}
+                if self.client is not None and self.client.hello.get("question_conversation_mixed") == 1:
+                    allowed.update(FORM_COMMANDS, ("/questions", "/question", "/withdraw"))
+                if steer or command not in allowed:
+                    raise ValueError("Attach to the source turn for that action.")
             if steer:
                 await self._steer_turn(draft.strip())
             elif command == "/quit" and not rest:
@@ -1262,10 +1282,13 @@ class TurnObserver:
         methods = client.hello["capabilities"]
         current = (await self._read_active_background(client)
                    if (not self.darwin or self.darwin_background_questions) and "question.background.read" in methods else None)
+        scope = {"conversation": self.conversation}
+        if self.include_darwin:
+            scope["include_darwin"] = True
         if current is None and "question.form.pending" in methods:
-            current = await client.pending_question(self.turn_id, conversation=self.conversation, form=True)
+            current = await client.pending_question(self.turn_id, form=True, **scope)
         if current is None:
-            current = await client.pending_question(self.turn_id, conversation=self.conversation)
+            current = await client.pending_question(self.turn_id, **scope)
         previous = self.question
         if current == previous:
             if reconnect and self.question_form:
@@ -1456,7 +1479,7 @@ class TurnObserver:
                 receipt = await client.answer_question(*address, at=question["at"], answer=answer, form="questions" in question)
         except OSError as exc:
             self.unconfirmed_answer = (question, command, answer)
-            raise ValueError("Answer reply unavailable. Repeat the unchanged answer after reconnecting") from exc
+            raise ValueError(_ANSWER_REPLY_UNAVAILABLE) from exc
         except HostError:
             self.unconfirmed_answer = None
             raise

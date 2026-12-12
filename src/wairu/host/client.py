@@ -1179,12 +1179,19 @@ class HostClient:
         return (await self.call("turn.archive", turn_id=turn_id, at=at))["archive"]
 
     async def pending_question(
-        self, turn_id: str, *, conversation: bool = False, form: bool = False,
+        self, turn_id: str, *, conversation: bool = False, form: bool = False, include_darwin: bool = False,
     ) -> dict[str, Any] | None:
         """Read the pending question in a turn or the active turn of a conversation."""
         key = "anchor_turn_id" if conversation else "turn_id"
+        scope: dict[str, str | bool] = {key: turn_id}
+        if include_darwin:
+            if not conversation:
+                raise ValueError("Mixed question discovery requires a conversation anchor")
+            if self.hello.get("question_conversation_mixed") != 1:
+                raise HostConnectionError("Mixed conversation questions are unavailable on this host")
+            scope["include_darwin"] = True
         method = "question.form.pending" if form else "question.pending"
-        return (await self.call(method, **{key: turn_id}))["question"]
+        return (await self.call(method, **scope))["question"]
 
     async def read_question(self, turn_id: str, question_id: str, *, form: bool = False) -> dict[str, Any]:
         """Read the question or its redacted resolution receipt."""

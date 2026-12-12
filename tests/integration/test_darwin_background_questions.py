@@ -69,7 +69,8 @@ def _profile(tmp_path, endpoint, *, shared):
     return env, profile
 
 
-def test_avui_reopens_offline_background_answer_on_the_original_route(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mixed", [False, True], ids=["source", "conversation"])
+def test_avui_reopens_offline_background_answer_on_the_original_route(tmp_path, monkeypatch, mixed):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
@@ -82,6 +83,8 @@ def test_avui_reopens_offline_background_answer_on_the_original_route(tmp_path, 
 
     def submit_attached(env, origin, token):
         args = [launcher, "turn", "attach", origin, "--socket", str(sock)]
+        if mixed:
+            args += ["--conversation", "--include-darwin"]
         with Peer(args, env, workspace, 80, tmp_path / "attached.log") as viewer:
             viewer.terminal(b"/questions")
             viewer.send(b"/questions\r")
