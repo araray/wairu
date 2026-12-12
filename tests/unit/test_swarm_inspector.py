@@ -42,6 +42,21 @@ def test_progress_keeps_settled_siblings_and_counts_only_current_worker_activity
     assert format_swarm_progress(roster) == "Swarm g2 · 1/4 completed · 1 running · 1 queued · 1 unconfirmed"
 
 
+def test_progress_names_the_overload_cooldown_and_single_probe(monkeypatch):
+    from wairu.sessions import swarm_view
+
+    now = 1000.0
+    monkeypatch.setattr(swarm_view.time, "time", lambda: now)
+    route = {"provider": "primary", "model": "review", "blocked_until": 1005.0,
+             "overload": {"probe_after": 1005.0}, "queued_members": [2], "active_members": [1]}
+    roster = {"generation": 1, "routes": [route], "members": [
+        {"ordinal": 1, "state": "started"}, {"ordinal": 2, "state": "started"},
+    ]}
+    assert format_swarm_progress(roster) == "Swarm · 0/2 completed · 1 running · 1 in overload cooldown"
+    now = 1005.0
+    assert format_swarm_progress(roster) == "Swarm · 0/2 completed · 1 running · 1 waiting for overload probe"
+
+
 def test_watch_reads_again_when_recovery_advances_a_closed_roster(monkeypatch):
     from wairu.sessions import swarm_watch
 

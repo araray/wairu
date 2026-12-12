@@ -19,6 +19,7 @@ from wairu.sessions.swarm_control import (
     request_member_stop,
     set_dispatch_hold,
 )
+from wairu.sessions.swarm_overload import RouteOverload
 from wairu.sessions.swarm_scheduling import (
     POLL_SECONDS,
     RECOVERY_SECONDS,
@@ -1276,6 +1277,80 @@ def test_first_throttle_uses_the_explicit_delay_without_compounding_backoff(tmp_
     scheduler.finish("retry", "throttled", 2)
     assert scheduler.poll("sustained", member, "office", "model") == POLL_SECONDS
     assert scheduler.snapshot(batch, 1)[0]["blocked_until"] == 1008
+
+
+@pytest.mark.asyncio
+async def test_transport_burst_cools_route_across_restart_and_admits_one_probe(tmp_path):
+    from httpx import RemoteProtocolError
+
+    now = 1000.0
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: now)
+    route = ("primary", "chat")
+    scheduler.set_route_limit(*route, 12, overload=RouteOverload(2, window_seconds=7, cooldown_seconds=5))
+    scheduler.set_capacity("shared", 2, ["primary"], account=True)
+    first = JournalWriter(journal, "repo", "owner", "swarm")
+    second = JournalWriter(journal, "repo", "owner", "swarm")
+    with first.claim(), second.claim():
+        scheduler.start_generation(first.id, 1)
+        owner = scheduler.bind(first.id, 1, 1, 1200)
+        assert scheduler.poll("sibling", owner, *route) == 0
+        for _ in range(2):
+            with pytest.raises(RemoteProtocolError):
+                async with owner.slot(*route):
+                    raise RemoteProtocolError("scripted connection closed before response")
+        reopened = RouteScheduler(SessionJournal(tmp_path), "repo", clock=lambda: now)
+        reopened.start_generation(second.id, 1)
+        member = reopened.bind(second.id, 1, 1, 1200)
+        [limit] = reopened.route_limits()
+        assert limit["limit"] == 12 and limit["capacity"] == 1
+        assert limit["overload"]["state"] == "cooling" and limit["overload"]["probe_after"] == 1005
+        assert reopened.poll("probe", member, *route) == POLL_SECONDS
+        assert reopened.waits_on_capacity("probe", member, *route)
+        assert reopened.poll("other-model", member, "primary", "other") == 0
+        reopened.finish("other-model", "completed")
+
+        now = 1005
+        assert reopened.poll("probe", member, *route) == POLL_SECONDS
+        scheduler.finish("sibling", "completed")
+        assert reopened.poll("probe", member, *route) == 0
+        assert reopened.poll("next", member, *route) == POLL_SECONDS
+        with pytest.raises(sqlite3.IntegrityError, match="waiting for an overload probe"):
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE swarm_slots SET state='active',started_at=? WHERE id='next'", (now,))
+        reopened.finish("probe", "transport_failure")
+        assert reopened.route_limits()[0]["overload"]["probe_after"] == 1010
+        assert reopened.waits_on_capacity("next", member, *route)
+        now = 1010
+        assert reopened.poll("next", member, *route) == 0
+        reopened.finish("next", "completed")
+        [limit] = reopened.route_limits()
+        assert limit["capacity"] == 12 and limit["overload"]["state"] == "ready"
+        assert reopened.poll("recovered", member, *route) == 0
+
+
+def test_overload_window_and_route_policy_reset(tmp_path):
+    now = 1000.0
+    scheduler = RouteScheduler(SessionJournal(tmp_path), "repo", clock=lambda: now)
+    route = ("primary", "chat")
+    scheduler.set_route_limit(*route, 8, overload=RouteOverload(2, window_seconds=3, cooldown_seconds=5))
+    batch = uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    owner = scheduler.bind(batch, 1, 1, 1200)
+    assert scheduler.poll("first", owner, *route) == 0
+    scheduler.finish("first", "transport_failure")
+    now += 4
+    assert scheduler.poll("second", owner, *route) == 0
+    scheduler.finish("second", "transport_failure")
+    [limit] = scheduler.route_limits()
+    assert limit["overload"]["recent_failures"] == 1 and limit["overload"]["state"] == "ready"
+    assert scheduler.poll("third", owner, *route) == 0
+    scheduler.finish("third", "transport_failure")
+    scheduler.set_route_limit(*route, 10)
+    assert scheduler.route_limits()[0]["overload"]["state"] == "cooling"
+    scheduler.set_route_limit(*route, 10, overload=RouteOverload(0))
+    assert scheduler.route_limits() == [{"instance": "primary", "model": "chat", "limit": 10, "capacity": 10}]
+    assert scheduler.poll("now-ready", owner, *route) == 0
 
 
 @pytest.mark.asyncio

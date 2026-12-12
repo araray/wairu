@@ -151,12 +151,18 @@ def _provider_activity(roster: dict, now: float) -> dict[int, tuple[str, str]]:
     for route in roster.get("routes", ()):
         target = f"{route['provider']}/{route['model']}"
         account_until = route.get("account_capacity", {}).get("blocked_until", 0.0)
+        probe_after = route.get("overload", {}).get("probe_after", 0.0)
         wait = math.ceil(max(route["blocked_until"], account_until) - now)
         if wait > 0:
-            shared = account_until > route["blocked_until"]
-            label = "account cooldown" if shared else "provider cooldown"
-            detail = "account cooldown" if shared else "cooldown"
+            if account_until > route["blocked_until"]:
+                label = detail = "account cooldown"
+            elif probe_after == route["blocked_until"]:
+                label = detail = "overload cooldown"
+            else:
+                label, detail = "provider cooldown", "cooldown"
             waiting = (label, f"{target} · {detail} ends in {wait}s")
+        elif probe_after:
+            waiting = ("waiting for overload probe", target)
         else:
             waiting = ("waiting for provider", target)
         for field, status in (
@@ -200,6 +206,8 @@ def format_swarm_progress(roster: dict) -> str:
         (states["waiting for provider"], "waiting for provider"),
         (states["provider cooldown"], "in provider cooldown"),
         (states["account cooldown"], "in account cooldown"),
+        (states["overload cooldown"], "in overload cooldown"),
+        (states["waiting for overload probe"], "waiting for overload probe"),
         (states["dispatch held"], "held before dispatch"),
         (states["queued"] + sum(states[label] for label in _SAVED_BOUNDARIES.values()), "queued"),
         (states["stop_requested"], "stopping"),

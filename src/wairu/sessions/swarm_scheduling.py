@@ -20,7 +20,7 @@ from typing import Callable, Generic, TypeVar
 from weakref import WeakValueDictionary
 
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, _is_contention, drain_write
-from wairu.sessions.provider_failure import service_retry_after
+from wairu.sessions.provider_failure import provider_failure_metadata, service_retry_after
 from wairu.sessions.resilience import ErrorClass, classify, retry_after_hint
 from wairu.sessions.swarm_capacity import (
     ACCOUNT_SCOPE,
@@ -40,6 +40,14 @@ from wairu.sessions.swarm_control import (
     dispatch_hold_in,
     ensure_dispatch_control,
     ensure_stop_table,
+)
+from wairu.sessions.swarm_overload import (
+    RouteOverload,
+    configure_overload,
+    enable_overload,
+    observe_overload,
+    overload_gate,
+    overload_status,
 )
 
 MAX_ROUTE_CALLS = 3
@@ -98,6 +106,7 @@ def _ensure_scheduling(db: Connection) -> None:
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_worker_request
         ON swarm_slots(request_stream,request_start_seq) WHERE request_stream IS NOT NULL""")
     enable_capacity(db)
+    enable_overload(db)
 
 
 def _configured_route_ceiling(db: Connection, key: tuple[str, str, str]) -> int | None:
@@ -459,7 +468,7 @@ class RouteScheduler:
             _ensure_scheduling(db)
             return replace_capacity(db, ACCOUNT_SCOPE if account else self.workspace, name, limit, instances)
 
-    def set_route_limit(self, provider: str, model: str, limit: int | None) -> dict:
+    def set_route_limit(self, provider: str, model: str, limit: int | None, *, overload: RouteOverload | None = None) -> dict:
         """Set the workspace's route ceiling, preserving active calls and cooldowns."""
         from wairu.sessions.swarm_routes import split_route
 
@@ -479,24 +488,35 @@ class RouteScheduler:
                     ON CONFLICT(workspace,provider,model) DO UPDATE SET ceiling=excluded.ceiling""",
                     (*key, limit),
                 )
+            if limit is None or overload is not None:
+                configure_overload(db, key, overload)
             db.execute(
                 """UPDATE swarm_routes SET capacity=CASE WHEN strikes=0 THEN ? ELSE min(capacity,?) END
                 WHERE workspace=? AND provider=? AND model=?""",
                 (ceiling, ceiling, *key),
             )
-        return {"instance": provider, "model": model, "limit": ceiling, "explicit": limit is not None}
+            policy = overload_status(db, self.workspace, self.clock()).get((provider, model))
+        return {"instance": provider, "model": model, "limit": ceiling, "explicit": limit is not None,
+                **({"overload": policy} if policy is not None else {})}
 
     def route_limits(self) -> list[dict]:
         with self.journal.transaction() as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='swarm_route_limits'").fetchone():
                 return []
-            return [dict(row) for row in db.execute(
+            limits = [dict(row) for row in db.execute(
                 """SELECT l.provider AS instance,l.model,l.ceiling AS 'limit',
                 coalesce(r.capacity,l.ceiling) AS capacity
                 FROM swarm_route_limits l LEFT JOIN swarm_routes r USING(workspace,provider,model)
                 WHERE l.workspace=? ORDER BY l.provider,l.model""",
                 (self.workspace,),
             )]
+            active = overload_status(db, self.workspace, self.clock())
+            for route in limits:
+                if policy := active.get((route["instance"], route["model"])):
+                    route["overload"] = policy
+                    if policy["probe_after"]:
+                        route["capacity"] = 1
+            return limits
 
     def capacities(self, *, account_only: bool = False) -> list[dict]:
         try:
@@ -557,12 +577,16 @@ class RouteScheduler:
         ))
         now = self.clock()
         shared_until = account_cooldown(db, provider)
+        overload = overload_status(db, self.workspace, now).get((provider, model))
+        route_until = max(ticket["blocked_until"], overload["probe_after"] if overload else 0)
         return {
             "provider": provider, "model": model, "state": state,
             "seconds": max(0.0, now - ticket["started_at" if state == "active" else "queued_at"]),
-            "cooldown": max(0.0, max(ticket["blocked_until"], shared_until) - now) if state == "queued" else 0.0,
-            **({"cooldown_scope": "account"} if state == "queued" and shared_until > max(now, ticket["blocked_until"]) else {}),
-            "limit": ticket["capacity"], "active": counts.get("active", 0), "queued": counts.get("queued", 0),
+            "cooldown": max(0.0, max(route_until, shared_until) - now) if state == "queued" else 0.0,
+            **({"cooldown_scope": "account"} if state == "queued" and shared_until > max(now, route_until) else {}),
+            **({"overload": overload} if overload else {}),
+            "limit": 1 if overload and overload["probe_after"] else ticket["capacity"],
+            "active": counts.get("active", 0), "queued": counts.get("queued", 0),
             "groups": [
                 {key: value for key, value in group.items() if key != "instances"}
                 for scope in (self.workspace, ACCOUNT_SCOPE) for group in list_capacity(db, scope)
@@ -696,8 +720,9 @@ class RouteScheduler:
     def _wait_ticket(self, db: Connection, check: _WaitCheck) -> Row | None:
         key = (self.workspace, check.provider, check.model)
         return db.execute(
-            """SELECT t.seq,t.state,r.capacity,r.blocked_until
+            """SELECT t.seq,t.state,r.capacity,r.blocked_until,o.probe_after AS overload_probe_after
             FROM swarm_slots t JOIN swarm_routes r USING(workspace,provider,model)
+            LEFT JOIN swarm_route_overloads o USING(workspace,provider,model)
             WHERE t.id=? AND t.workspace=? AND t.provider=? AND t.model=?
             AND t.batch=? AND t.generation=? AND t.state IN ('queued','held')
             AND NOT EXISTS (SELECT 1 FROM swarm_member_stops
@@ -723,12 +748,13 @@ class RouteScheduler:
             limits = capacity_limits(db, self.workspace, check.provider)
             if owner.shared_only and not limits and _configured_route_ceiling(db, key) is None:
                 return None
-            blocked_until = max(ticket["blocked_until"], account_cooldown(db, check.provider))
+            capacity, blocked_until = overload_gate(ticket)
+            blocked_until = max(blocked_until, account_cooldown(db, check.provider))
             if blocked_until >= owner.deadline:
                 return None
             if blocked_until <= now:
                 blockers = self._capacity_blockers(
-                    db, key, ticket["seq"], ticket["capacity"], limits, now, planned=planned or frozenset(),
+                    db, key, ticket["seq"], capacity, limits, now, planned=planned or frozenset(),
                     route_prefixes=route_prefixes,
                 )
                 if not blockers:
@@ -824,17 +850,19 @@ class RouteScheduler:
         if ticket["state"] != "queued":
             raise ValueError("Swarm request is no longer queued")
         route = db.execute(
-            """SELECT * FROM swarm_routes
-            WHERE workspace=? AND provider=? AND model=?""",
+            """SELECT r.capacity,r.blocked_until,o.probe_after AS overload_probe_after
+            FROM swarm_routes r LEFT JOIN swarm_route_overloads o USING(workspace,provider,model)
+            WHERE r.workspace=? AND r.provider=? AND r.model=?""",
             key,
         ).fetchone()
-        blocked_until = max(route["blocked_until"], account_cooldown(db, provider))
+        capacity, blocked_until = overload_gate(route)
+        blocked_until = max(blocked_until, account_cooldown(db, provider))
         if blocked_until > now:
             if blocked_until >= owner.deadline:
                 # Commit the queued record so the caller can record its expiry.
                 return None
             return min(blocked_until - now, POLL_SECONDS)
-        if blockers := self._capacity_blockers(db, key, ticket["seq"], route["capacity"], limits, now):
+        if blockers := self._capacity_blockers(db, key, ticket["seq"], capacity, limits, now):
             self._reap_dead(db, blockers - {(self.workspace, owner.batch)}, now)
             return min(POLL_SECONDS, owner.deadline - now)
         # Compare the stop with the grant in the same write transaction.
@@ -912,7 +940,11 @@ class RouteScheduler:
         account = account_for_slot(db, token) if (
             share_cooldown and state == "throttled" and ticket["state"] == "active"
         ) else None
-        db.execute("UPDATE swarm_slots SET state=?,ended_at=? WHERE id=?", (state, now, token))
+        durable_state = "failed" if state == "transport_failure" else state
+        db.execute("UPDATE swarm_slots SET state=?,ended_at=? WHERE id=?", (durable_state, now, token))
+        key = (self.workspace, ticket["provider"], ticket["model"])
+        if ticket["state"] == "active" and state in {"completed", "transport_failure"}:
+            observe_overload(db, key, state=state, started=ticket["started_at"], now=now)
         if ticket["state"] == "active" and state == "unavailable" and hint is not None:
             db.execute("""UPDATE swarm_routes SET blocked_until=max(blocked_until,?)
                 WHERE workspace=? AND provider=? AND model=?""",
@@ -920,7 +952,6 @@ class RouteScheduler:
             )
         if ticket["state"] != "active" or state not in {"throttled", "completed"}:
             return ticket["started_at"] is None
-        key = (self.workspace, ticket["provider"], ticket["model"])
         route = db.execute(
             """SELECT * FROM swarm_routes
             WHERE workspace=? AND provider=? AND model=?""",
@@ -992,6 +1023,7 @@ class RouteScheduler:
                 (self.workspace, batch, generation),
             ).fetchall()
             result = [dict(row) for row in rows]
+            overload = overload_status(db, self.workspace, self.clock())
             for scope, field in ((self.workspace, "shared_capacity"), (ACCOUNT_SCOPE, "account_capacity")):
                 capacity_by_instance = {
                     instance: {key: value for key, value in group.items() if key not in ("instances", "scope")}
@@ -1001,6 +1033,11 @@ class RouteScheduler:
                     if capacity := capacity_by_instance.get(route["provider"]):
                         route[field] = capacity
             for route in result:
+                if policy := overload.get((route["provider"], route["model"])):
+                    route["overload"] = policy
+                    if policy["probe_after"]:
+                        route["capacity"] = 1
+                        route["blocked_until"] = max(route["blocked_until"], policy["probe_after"])
                 for field in ("active_members", "queued_members", "held_members"):
                     csv = route[field]
                     route[field] = sorted(map(int, csv.split(","))) if csv else []
@@ -1157,10 +1194,15 @@ class MemberSchedule:
                 if (hint := service_retry_after(provider_error)) is not None:
                     self._delay_managed_error = exc
                     state = "unavailable"
+                elif provider_entered:
+                    state = "transport_failure"
             elif classify(provider_error) == ErrorClass.RATE_LIMIT:
                 self._delay_managed_error = exc
                 state, hint = "throttled", retry_after_hint(provider_error)
                 share_cooldown = getattr(provider_error, "rate_limit_scope", None) != "route"
+            elif provider_entered and (failure := provider_failure_metadata(provider_error)):
+                if failure["kind"] == "transport_connection" or failure.get("status_code") in (502, 504):
+                    state = "transport_failure"
             raise
         finally:
             if waiting:

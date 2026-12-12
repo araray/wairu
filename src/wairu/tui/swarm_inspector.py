@@ -86,6 +86,8 @@ _STATES = {
     "waiting for provider": AgentTaskState.PENDING,
     "provider cooldown": AgentTaskState.PENDING,
     "account cooldown": AgentTaskState.PENDING,
+    "overload cooldown": AgentTaskState.PENDING,
+    "waiting for overload probe": AgentTaskState.PENDING,
     "dispatch held": AgentTaskState.PENDING,
     "stop_requested": AgentTaskState.RUNNING,
     "completed": AgentTaskState.SUCCEEDED,

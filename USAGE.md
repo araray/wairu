@@ -3162,6 +3162,21 @@ wairu swarm capacity list-routes
 wairu swarm capacity reset-route colab-model:qwen4-35b-a3b
 ```
 
+For a route that loses connections under load, enable overload
+backpressure on that exact workspace route.
+
+```sh
+wairu swarm capacity set-route colab-model:qwen4-35b-a3b --limit 12 \
+  --overload-failures 3 --overload-window 10 --overload-cooldown 5
+```
+
+After three qualifying failures within ten seconds, queued calls wait
+five seconds. Then one request tests recovery. A successful probe
+restores normal admission. Existing in-flight requests finish under
+their original rules. An uncertain provider reply keeps its original
+recovery requirements. `list-routes` reports the cooldown or probe state.
+Set `--overload-failures 0` to disable the policy.
+
 `set` replaces the complete group. An instance can belong to one group in
 this workspace. Wairu stores the public instance names, group name and limit
 in the local journal. Setting or inspecting a group works offline. Use instance

@@ -1064,6 +1064,58 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
             script.release.set()
 
 
+def test_swarm_route_backpressure_waits_for_single_probe_after_disconnect(tmp_path):
+    from benchmarks import replacement
+
+    class Reviews(DirectReviews):
+        def __init__(self):
+            super().__init__(False)
+            self.received = []
+
+        def answer(self, body):
+            self.received.append(time.monotonic())
+            if len(self.requests) == 1:
+                return None  # Without response headers, the original outcome stays uncertain.
+            return "The scheduled probe completed. GOAL_COMPLETE"
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    provider = Reviews()
+    entry = Path(sys.executable).with_name("wairu")
+    with replacement.serve(provider) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            '[providers.deepseek]\n', '[providers.deepseek]\ntype="vllm"\ntransport="httpx"\n',
+        ).replace('thinking="disabled"\n', '').replace(
+            "[wairu.protocol]\n", "[wairu.protocol]\nworker_retry_buffered_once=false\n",
+        ))
+
+        def invoke(*args):
+            code, expired, output, error = replacement.invoke(entry, [*flags[:2], "swarm", *args], env, workspace, 90)
+            assert code == 0 and not expired and not provider.failures, (output, error, provider.failures)
+            return json.loads(output)
+
+        route = f"deepseek:{replacement.MODEL}"
+        policy = invoke("capacity", "set-route", route, "--limit", "1", "--overload-failures", "1",
+                        "--overload-window", "10", "--overload-cooldown", "3")
+        assert policy["overload"]["state"] == "ready"
+        report = invoke("run", "--model", route, "--task", "Inspect the first item.", "--task", "Inspect the second item.")
+        assert [member["state"] for member in report["members"]] == ["completed", "completed"]
+        assert len(provider.requests) == 3 and provider.received[1] - provider.received[0] >= 2.9
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        with journal.transaction() as db:
+            tickets = db.execute("SELECT state,started_at,ended_at FROM swarm_slots WHERE batch=? ORDER BY seq",
+                                 (report["batch_id"],)).fetchall()
+        assert [ticket["state"] for ticket in tickets] == ["failed", "completed", "completed"]
+        assert tickets[1]["started_at"] >= tickets[0]["ended_at"] + 3
+        assert tickets[2]["started_at"] >= tickets[1]["ended_at"]
+        [limit] = invoke("capacity", "list-routes")
+        assert limit["capacity"] == 1 and limit["overload"]["state"] == "ready"
+
+
 @pytest.mark.parametrize(("failure", "automatic"), [
     ("timeout", False), ("disconnect", False), ("http_error", False), ("saved", False),
     ("timeout", True), ("disconnect", True), ("twice", True), ("restart", True), ("saved", True),

@@ -35,6 +35,7 @@ from wairu.sessions.swarm_follow_up import (
     follow_review_index,
 )
 from wairu.sessions.swarm_inbox import read_message, submit_message, withdraw_message
+from wairu.sessions.swarm_overload import RouteOverload
 from wairu.sessions.swarm_peer_groups import (
     create_peer_group,
     link_peer_workers,
@@ -138,11 +139,30 @@ def _capacity_route(reference: str) -> tuple[str, str]:
 def set_route_capacity(
     route: str = typer.Argument(..., metavar="INSTANCE:MODEL"),
     limit: int = typer.Option(..., "--limit", min=1),
+    overload_failures: Annotated[int | None, typer.Option(
+        "--overload-failures", min=0, help="Transport failures that trigger a cooldown. Zero disables it.",
+    )] = None,
+    overload_window: Annotated[float | None, typer.Option(
+        "--overload-window", help="Window in seconds for counting failures. Defaults to 10 when enabled.",
+    )] = None,
+    overload_cooldown: Annotated[float | None, typer.Option(
+        "--overload-cooldown", help="Seconds to wait before a single probe. Defaults to 5 when enabled.",
+    )] = None,
 ) -> None:
     """Set an exact route's concurrency ceiling in this workspace."""
     try:
         scheduler = RouteScheduler(default_journal(), str(Path.cwd().resolve()))
-        typer.echo(json.dumps(scheduler.set_route_limit(*_capacity_route(route), limit)))
+        overload = None
+        if overload_failures is not None:
+            fields = dict(failures=overload_failures)
+            if overload_window is not None:
+                fields["window_seconds"] = overload_window
+            if overload_cooldown is not None:
+                fields["cooldown_seconds"] = overload_cooldown
+            overload = RouteOverload(**fields)
+        elif overload_window is not None or overload_cooldown is not None:
+            raise ValueError("Set --overload-failures with the overload window or cooldown")
+        typer.echo(json.dumps(scheduler.set_route_limit(*_capacity_route(route), limit, overload=overload)))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

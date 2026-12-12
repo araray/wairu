@@ -197,9 +197,11 @@ def capacity_blockers(
         f"""SELECT s.workspace,s.batch,s.state,s.seq FROM swarm_capacity_instances m
         JOIN swarm_slots s ON s.provider=m.provider {workspace_join}
         JOIN swarm_routes r ON r.workspace=s.workspace AND r.provider=s.provider AND r.model=s.model
+        LEFT JOIN swarm_route_overloads o ON o.workspace=s.workspace AND o.provider=s.provider AND o.model=s.model
         WHERE m.workspace=? AND m.name=? AND (s.state='active' OR s.state='queued') AND (
             s.state='active' OR (
-                s.seq<? AND r.blocked_until<=? AND r.capacity > (
+                s.seq<? AND r.blocked_until<=? AND COALESCE(o.probe_after,0)<=?
+                AND (CASE WHEN o.probe_after>0 THEN 1 ELSE r.capacity END) > (
                     SELECT count(*) FROM swarm_slots a WHERE a.workspace=s.workspace
                       AND a.provider=s.provider AND a.model=s.model AND a.state='active'
                 )
@@ -222,7 +224,7 @@ def capacity_blockers(
                 )
             )
         )""",
-        (scope, group, seq, now, now),
+        (scope, group, seq, now, now, now),
     ).fetchall()
     if len(contenders) >= limit or any(row["state"] == "queued" and row["seq"] not in planned for row in contenders):
         return {(row["workspace"], row["batch"]) for row in contenders}
