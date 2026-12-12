@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from uuid import uuid4
 
-from wairu.sessions.conversation_index import INTERACTIVE_TURN
+from wairu.sessions.conversation_index import INTERACTIVE_TURN, MIXED_INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 from wairu.sessions.legacy_session import LEGACY_CATEGORY
 from wairu.sessions.required_check import RequiredCheckOverride
@@ -23,21 +23,36 @@ from wairu.sessions.transcript_tool_text import (
     settled_tool_texts,
     visible_tool_text,
 )
-from wairu.sessions.turn_steering import DELIVERED_STEERING_JOINS, delivered_steering, has_steering_inbox
+from wairu.sessions.turn_steering import (
+    DELIVERED_STEERING_JOINS,
+    delivered_steering,
+    has_steering_inbox,
+)
 
-_VISIBLE = "'turn.opened','turn.closed','turn.archived'"
+_SETTLED = "'turn.closed','darwin.completed'"
+_TERMINAL = f"{_SETTLED},'turn.archived','darwin.abandoned'"
+_VISIBLE = f"'turn.opened','darwin.opened',{_TERMINAL}"
 _TITLE_CATEGORY = "session-title"
 _CATALOG_EVENTS = f"""((s.category='{FORK_CATEGORY}' AND e.kind='fork.completed')
                   OR (s.category='{LEGACY_CATEGORY}' AND e.kind='legacy.imported')
                   OR (s.category='{_TITLE_CATEGORY}' AND e.kind='session.title'))"""
-_SCOPED = f"""
+_SCOPED = """
     FROM streams s
     JOIN events opening ON opening.stream=s.id AND opening.seq=1
-    WHERE s.workspace=:workspace AND {INTERACTIVE_TURN}
+    WHERE s.workspace=:workspace
 """
+_LITE_SCOPE = f"{_SCOPED} AND {INTERACTIVE_TURN}"
+_MIXED_SCOPE = f"{_SCOPED} AND {MIXED_INTERACTIVE_TURN}"
+
+
+def _display_prompt(source):
+    return f"""coalesce(json_extract({source}.body,'$.display_prompt'),
+                        CASE WHEN {source}.kind='darwin.opened' THEN json_extract({source}.body,'$.prompt') END)"""
+
+
 _SNAPSHOT = f"""
     SELECT * FROM (
-        SELECT e.rowid AS position,e.stream,e.seq,e.digest FROM (SELECT s.id {_SCOPED}) scoped
+        SELECT e.rowid AS position,e.stream,e.seq,e.digest FROM (SELECT s.id {_MIXED_SCOPE}) scoped
         JOIN events e ON e.stream=scoped.id AND e.kind IN ({_VISIBLE})
         UNION ALL
         SELECT e.rowid AS position,e.stream,e.seq,e.digest FROM streams s
@@ -48,17 +63,17 @@ _SNAPSHOT = f"""
 _TURNS = f"""
     WITH scope AS (
         SELECT s.id,s.parent,opening.rowid AS start,opening.at
-        {_SCOPED}
+        {_MIXED_SCOPE}
         AND opening.rowid<=:through AND (:parent IS NULL OR s.parent=:parent)
     ), turns AS MATERIALIZED (
         SELECT scope.id,scope.parent,scope.start,
                coalesce(terminal.rowid,scope.start) AS position,
                coalesce(terminal.at,scope.at) AS at,
-               CASE terminal.kind WHEN 'turn.closed' THEN 'settled' WHEN 'turn.archived' THEN 'archived'
-                    ELSE 'pending' END AS state
+               CASE WHEN terminal.kind IN ({_SETTLED}) THEN 'settled'
+                    WHEN terminal.kind IS NOT NULL THEN 'archived' ELSE 'pending' END AS state
         FROM scope LEFT JOIN events terminal ON terminal.rowid=(
             SELECT e.rowid FROM events e WHERE e.stream=scope.id AND e.rowid<=:through
-            AND e.kind IN ('turn.closed','turn.archived') ORDER BY e.seq DESC LIMIT 1
+            AND e.kind IN ({_TERMINAL}) ORDER BY e.seq DESC LIMIT 1
         )
     ), parents AS (
         SELECT parent,max(position) AS latest,min(CASE state WHEN 'settled' THEN start END) AS first_settled,
@@ -90,13 +105,14 @@ _TURNS = f"""
         SELECT parents.parent AS session_id,head.stream AS latest_turn_id,head.rowid AS position,head.at AS updated_at,
                coalesce(pending.stream,head.stream) AS resume_turn_id,
                CASE WHEN pending.stream IS NOT NULL THEN 'pending'
-                    WHEN head.kind='turn.closed' THEN 'settled' ELSE 'archived' END AS state,
+                    WHEN head.kind IN ({_SETTLED}) THEN 'settled' ELSE 'archived' END AS state,
+               CASE WHEN coalesce(pending.kind,head.kind) LIKE 'darwin.%' THEN 'darwin' ELSE 'lite' END AS resume_engine,
                parents.settled_turns,
                coalesce(titles.title,forks.name,legacy.title,
-                        substr(json_extract(first.body,'$.display_prompt'),1,500),
-                        substr(json_extract(pending.body,'$.display_prompt'),1,500)) AS title,
-               CASE WHEN pending.stream IS NOT NULL THEN substr(json_extract(pending.body,'$.display_prompt'),1,900)
-                    WHEN head.kind='turn.closed' THEN substr(json_extract(head.body,'$.response'),1,900) END AS preview,
+                        substr({_display_prompt("first")},1,500),
+                        substr({_display_prompt("pending")},1,500)) AS title,
+               CASE WHEN pending.stream IS NOT NULL THEN substr({_display_prompt("pending")},1,900)
+                    WHEN head.kind IN ({_SETTLED}) THEN substr(json_extract(head.body,'$.response'),1,900) END AS preview,
                forks.source_parent,forks.source_turn_id,legacy.position AS legacy_position,titles.title_source
         FROM parents JOIN events head ON head.rowid=parents.latest
         LEFT JOIN events pending ON pending.rowid=parents.pending
@@ -105,12 +121,12 @@ _TURNS = f"""
         LEFT JOIN titles ON titles.parent=parents.parent
         LEFT JOIN legacy ON legacy.parent=parents.parent
         UNION ALL
-        SELECT forks.parent,NULL,forks.position,forks.at,NULL,'forked',0,coalesce(titles.title,forks.name),
+        SELECT forks.parent,NULL,forks.position,forks.at,NULL,'forked',NULL,0,coalesce(titles.title,forks.name),
                NULL,forks.source_parent,forks.source_turn_id,NULL,titles.title_source
         FROM forks LEFT JOIN titles ON titles.parent=forks.parent
         WHERE NOT EXISTS (SELECT 1 FROM parents WHERE parents.parent=forks.parent)
         UNION ALL
-        SELECT legacy.parent,NULL,legacy.position,legacy.at,NULL,'migrated',0,
+        SELECT legacy.parent,NULL,legacy.position,legacy.at,NULL,'migrated',NULL,0,
                coalesce(titles.title,legacy.title),legacy.preview,NULL,NULL,legacy.position,titles.title_source
         FROM legacy LEFT JOIN titles ON titles.parent=legacy.parent
         WHERE NOT EXISTS (SELECT 1 FROM parents WHERE parents.parent=legacy.parent)
@@ -127,7 +143,7 @@ _STEERING_MATCHES = f"""
 _SEARCH = f"""
     , ordinary AS MATERIALIZED (
         SELECT turns.id,parent,position,turns.at,
-               CASE WHEN :role<>'assistant' THEN history_match(json_extract(question.body,'$.display_prompt'),:query)
+               CASE WHEN :role<>'assistant' THEN history_match({_display_prompt("question")},:query)
                     END AS user_match,
                CASE WHEN :role<>'user' THEN history_match(json_extract(reply.body,'$.response'),:query)
                     END AS assistant_match,NULL AS title_match
@@ -186,7 +202,7 @@ _LIST = """
 """
 _PARENT_SNAPSHOT = f"""
     SELECT * FROM (
-        SELECT e.rowid AS position,e.stream,e.seq,e.digest FROM (SELECT s.id {_SCOPED} AND s.parent=:parent) scoped
+        SELECT e.rowid AS position,e.stream,e.seq,e.digest FROM (SELECT s.id {_MIXED_SCOPE} AND s.parent=:parent) scoped
         JOIN events e ON e.stream=scoped.id AND e.kind IN ({_VISIBLE})
         UNION ALL
         SELECT e.rowid AS position,e.stream,e.seq,e.digest FROM streams s
@@ -205,6 +221,7 @@ class SessionSelection:
     turn_id: str | None
     draft: str = field(default="", repr=False)
     required_check_override: RequiredCheckOverride = field(default=None, repr=False, compare=False)
+    engine: str | None = None
 
 
 class UnknownRecordedSession(ValueError):
@@ -264,7 +281,7 @@ def claim_generated_title(journal, workspace: str, parent: str, turn_id: str) ->
             return None
         first = db.execute(f"""
             SELECT s.id,substr(json_extract(opening.body,'$.display_prompt'),1,2048) AS prompt
-            {_SCOPED} AND s.parent=:parent
+            {_LITE_SCOPE} AND s.parent=:parent
               AND EXISTS (
                   SELECT 1 FROM events e WHERE e.stream=s.id AND e.kind='turn.closed'
                     AND length(json_extract(e.body,'$.response')) > 0
@@ -377,6 +394,8 @@ def _summary(row) -> dict:
     value = dict(row)
     value.pop("position")
     value.pop("sort_position", None)
+    if value.get("resume_engine") is None:
+        value.pop("resume_engine", None)
     if value.get("title_source") is None:
         value.pop("title_source", None)
     if value.pop("legacy_position", None) is not None:
@@ -406,8 +425,8 @@ def session_search_args(arguments: str | None) -> tuple[str | None, bool, bool]:
 def has_pending_workspace_conversation(journal, workspace: str) -> bool:
     try:
         with journal.transaction() as db:
-            row = db.execute(f"""SELECT 1 {_SCOPED} AND NOT EXISTS (
-                SELECT 1 FROM events e WHERE e.stream=s.id AND e.kind IN ('turn.closed','turn.archived')
+            row = db.execute(f"""SELECT 1 {_MIXED_SCOPE} AND NOT EXISTS (
+                SELECT 1 FROM events e WHERE e.stream=s.id AND e.kind IN ({_TERMINAL})
             ) LIMIT 1""", {"workspace": workspace}).fetchone()
             return row is not None
     except (FileNotFoundError, UninitializedJournal):
@@ -558,7 +577,7 @@ def browse_sessions(journal, workspace: str, *, query: str | None = None, role: 
             "since": _day(since, ""), "before": _day(before, "~")}
     if args["since"] >= args["before"]:
         raise ValueError("History start date must precede the end date")
-    scope = contract_digest({**args, **({"by_turn": True} if by_turn else {}),
+    scope = contract_digest({**args, "view": "mixed-conversation", **({"by_turn": True} if by_turn else {}),
                              **({"pending_only": True} if pending_only else {})})
     pinned = _cursor_data(cursor, scope) if cursor is not None else None
     try:
@@ -604,7 +623,7 @@ def show_session(journal, workspace: str, parent: str, *, limit: int = 8, cursor
     if at_turn is not None and (cursor is not None or not limit):
         raise ValueError("An anchored transcript requires a positive page size and no cursor")
     args = {"workspace": workspace, "parent": parent}
-    scope = contract_digest({**args, "view": "settled-transcript"})
+    scope = contract_digest({**args, "view": "mixed-settled-transcript"})
     pinned = _cursor_data(cursor, scope) if cursor is not None else None
     try:
         with journal.transaction() as db:
@@ -629,10 +648,11 @@ def show_session(journal, workspace: str, parent: str, *, limit: int = 8, cursor
             if summary is not None:
                 rows = db.execute(_TURNS + f"""
                     SELECT turns.id AS turn_id,turns.at AS settled_at,turns.position AS position,
-                           substr(json_extract(question.body,'$.display_prompt'),1,4000) AS prompt,
+                           substr({_display_prompt("question")},1,4000) AS prompt,
                            substr(json_extract(reply.body,'$.response'),1,4000) AS response,
-                           length(json_extract(question.body,'$.display_prompt')) AS prompt_chars,
+                           length({_display_prompt("question")}) AS prompt_chars,
                            length(json_extract(reply.body,'$.response')) AS response_chars,
+                           CASE WHEN question.kind='darwin.opened' THEN 'darwin' ELSE 'lite' END AS engine,
                            {_reply_outcome_columns("reply")}
                     FROM turns JOIN events question ON question.rowid=turns.start
                     JOIN events reply ON reply.rowid=turns.position
@@ -710,7 +730,7 @@ def _reply_row(row):
 
 def select_session(journal, workspace: str, parent: str) -> SessionSelection:
     row = show_session(journal, workspace, parent, limit=0)
-    return SessionSelection(row["session_id"], row["resume_turn_id"])
+    return SessionSelection(row["session_id"], row["resume_turn_id"], engine=row.get("resume_engine"))
 
 
 def latest_settled_history(journal, workspace: str, parent: str, session_id: str) -> dict | None:
@@ -747,8 +767,9 @@ def recorded_display_turns(journal, workspace: str, parent: str, session_id: str
             before = None
             if before_turn is not None:
                 anchor = db.execute(f"""
-                    SELECT opening.rowid {_SCOPED} AND s.parent=:parent AND s.id=:anchor
-                      AND (:session IS NULL OR json_extract(opening.body,'$.llmcore_session_id')=:session)
+                    SELECT opening.rowid {_MIXED_SCOPE} AND s.parent=:parent AND s.id=:anchor
+                      AND (opening.kind='darwin.opened' OR :session IS NULL
+                           OR json_extract(opening.body,'$.llmcore_session_id')=:session)
                 """, {**scope, "anchor": before_turn}).fetchone()
                 if anchor is None:
                     return []

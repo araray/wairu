@@ -121,6 +121,7 @@ if TYPE_CHECKING:
     from wairu.config.resolver import EffectiveConfig
     from wairu.repl.route_picker import RouteChoice
     from wairu.repl.startup_route import StartupRoute
+    from wairu.sessions.darwin_recording import DarwinRecording
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.mutation_preview import MutationPreview
     from wairu.sessions.session_history import SessionSelection
@@ -271,6 +272,7 @@ class REPLSession:
         engine: Optional[str] = None,
         record_turns: bool = False,
         resume_turn: CodingReceipts | None = None,
+        resume_darwin_turn: "DarwinRecording | None" = None,
         budget: str | None = None,
         pool: str | None = None,
         trace_dir: Path | None = None,
@@ -365,6 +367,7 @@ class REPLSession:
         self._workspace_edit_scope: tuple[str, str] | None = None
         self._reference_dirs: tuple[str, ...] = ()
         self._resume_coding_turn = resume_turn
+        self._resume_darwin_turn = resume_darwin_turn
         self._recorded_budget = resume_turn.budget_id if resume_turn is not None else budget
         self.recorded_pool_name = resume_turn.pool_name if resume_turn is not None else pool
         self._recorded_pool = resume_turn.pool if resume_turn is not None else None
@@ -538,7 +541,7 @@ class REPLSession:
 
         # A recorded parent already owns its original start hook.
         if (
-            self._resume_coding_turn
+            self.has_turn_to_resume
             or await self._pending_recorded_turn()
             or await self._find_archive_binding(fallback=True)
             or plan_pin(await self._session_plan())
@@ -555,7 +558,7 @@ class REPLSession:
         has_saved_session = await self._session_exists(self.session_id)
         if has_saved_session:
             await self._restore_session()
-        elif self._requested_session and not self._resume_coding_turn:
+        elif self._requested_session and not self.has_turn_to_resume:
             await self._rebuild_transcript_from_llmcore()
         if self._legacy_import:
             counts = self._legacy_import["legacy_counters"]
@@ -574,19 +577,15 @@ class REPLSession:
             self._resume_coding_turn = await pending_terminal_answer(self)
         if self._resume_coding_turn and not self._resume_coding_turn.archive_request:
             opening = self._resume_coding_turn.opened
-            await self._rebuild_transcript_from_llmcore(
-                limit=opening["history"]["count"], before_turn=self._resume_coding_turn.id,
+            await self._restore_turn_prompt(
+                opening, self._resume_coding_turn.id, limit=opening["history"]["count"],
             )
-            prompt = opening["display_prompt"]
-            background = "background_reply" in opening
-            if background:
-                from wairu.sessions.background_questions import background_answer_text
-
-                prompt = background_answer_text(prompt)
-            self._record_turn("user", prompt, kind="background_answer" if background else None)
-            from wairu.repl.transcript import count_prompts
-
-            self._turn_count = count_prompts(self._transcript)
+        elif self._resume_darwin_turn is not None:
+            recording = self._resume_darwin_turn
+            if recording.abandoned:
+                await self._rebuild_transcript_from_llmcore()
+            else:
+                await self._restore_turn_prompt(recording.opening, recording.writer.id)
 
         # Initialize plugins + tool dispatcher (enables tool calling in REPL)
         await self._init_plugins_and_dispatcher()
@@ -645,7 +644,7 @@ class REPLSession:
                 f"[dim]Engine: {self.active_engine} — /engine to switch[/dim]"
             )
         console.print()
-        if self._resume_coding_turn:
+        if self.has_turn_to_resume:
             await self.resume_recorded_turn()
         if draft:
             console.print("[dim]Draft restored.[/dim]")
@@ -2887,13 +2886,45 @@ class REPLSession:
         return response
 
     @property
+    def browses_recorded_conversations(self) -> bool:
+        return (self._record_coding_turns or self.guarded_darwin
+                or self._wairu_config_section("darwin").get("repl_record_turns") is True)
+
+    @property
     def has_turn_to_resume(self) -> bool:
-        return self._resume_coding_turn is not None
+        return self._resume_coding_turn is not None or self._resume_darwin_turn is not None
 
     async def resume_recorded_turn(self) -> bool:
         receipts, self._resume_coding_turn = self._resume_coding_turn, None
         if receipts is not None:
             return await self._resume_recorded_turn(receipts)
+        recording, self._resume_darwin_turn = self._resume_darwin_turn, None
+        if recording is None:
+            return False
+
+        from wairu.repl.darwin_recovery import resume_recorded_darwin
+
+        previous_attempt = self._provider_attempts.latest
+        try:
+            response = await resume_recorded_darwin(self, recording)
+        except UnsettledTurn as exc:
+            self._recorded_error(exc, attempt=self._provider_attempts.since(previous_attempt))
+        except ValueError as exc:
+            self._recorded_notice(str(exc))
+        except Exception as exc:
+            detail = provider_failure(exc, self._provider_attempts.since(previous_attempt), self.provider)
+            if detail is None:
+                raise
+            await self._report_provider_failure(detail)
+        else:
+            if response:
+                self._record_turn("assistant", response)
+                if self._ui is not None:
+                    self._ui.assistant_message(response)
+                else:
+                    display_assistant_message(response, literal=recording.response_contract is not None)
+            self._show_usage_footer()
+            return not isinstance(response, _UnavailableReply)
         return False
 
     async def accept_swarm_retry(self, request_id: str) -> dict:
@@ -5547,6 +5578,19 @@ class REPLSession:
         if self._tool_dispatcher is not None:
             self._tool_dispatcher.attach_session(llmcore_session_id)
         await self._save_session()
+
+    async def _restore_turn_prompt(self, opening, turn, *, limit=None) -> None:
+        await self._rebuild_transcript_from_llmcore(limit=limit, before_turn=turn)
+        prompt = opening.get("display_prompt", opening.get("prompt", ""))
+        background = "background_reply" in opening
+        if background:
+            from wairu.sessions.background_questions import background_answer_text
+
+            prompt = background_answer_text(prompt)
+        self._record_turn("user", prompt, kind="background_answer" if background else None)
+        from wairu.repl.transcript import count_prompts
+
+        self._turn_count = count_prompts(self._transcript)
 
     async def _rebuild_transcript_from_llmcore(self, *, limit: int | None = None, before_turn: str | None = None) -> None:
         """Reopen the display transcript without changing the model history."""

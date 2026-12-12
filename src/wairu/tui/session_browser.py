@@ -234,6 +234,8 @@ class SessionBrowser(Stack):
             meta = f"{row['session_id']} · {row['updated_at'][:10]} · {row['settled_turns']} settled turns"
             if self.by_turn:
                 meta = f"{row['session_id']} · turn {row['match_turn_id']} · {row['role']} · {row['matched_at'][:10]}"
+            if engine := row.get("resume_engine"):
+                meta += f" · {engine.title()}"
             if row.get("source_parent"):
                 meta += f"\nForked from {row['source_parent']} · {row['source_turn_id'][:8]}"
             if row.get("title_source") == "generated":
@@ -300,7 +302,7 @@ class SessionBrowser(Stack):
 
     async def _select(self, session_id):
         row = await self.history.show(session_id, limit=0)
-        self.reopen(SessionSelection(row["session_id"], row["resume_turn_id"]))
+        self.reopen(SessionSelection(row["session_id"], row["resume_turn_id"], engine=row.get("resume_engine")))
 
     async def _read_transcript(self, session_id, index, match=None):
         if self.transcript is not None and index == 0:
@@ -394,7 +396,7 @@ async def browse_companion_sessions(history, *, query=None, by_turn=False, pendi
         nonlocal selected
         if selection.turn_id is None:
             raise ValueError("This conversation has no recorded turn to attach. Its settled history is available here.")
-        selected = selection.turn_id
+        selected = selection
         app.stop(reason="attach to recorded conversation")
 
     app.set_root(SessionBrowser(
@@ -403,4 +405,7 @@ async def browse_companion_sessions(history, *, query=None, by_turn=False, pendi
     ))
     await app.run_until_stopped()
     if selected is not None:
-        await TurnObserver(history.socket_path, history.workspace, selected, conversation=True).run()
+        await TurnObserver(
+            history.socket_path, history.workspace, selected.turn_id, conversation=True,
+            include_darwin=selected.engine == "darwin",
+        ).run()

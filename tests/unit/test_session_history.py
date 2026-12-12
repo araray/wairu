@@ -375,3 +375,49 @@ def test_transcript_includes_only_steering_bound_to_a_settled_attempt(tmp_path):
     [record] = show_session(journal, "/repo", "parent", at_turn=hit["match_turn_id"])["turns"]
     [delivery] = record["steering"]
     assert delivery == steer | {"timestamp": journal.events("/repo", "coding", turn_id, after=4, limit=1)[0]["at"]}
+
+
+def test_mixed_history_search_and_snapshot_keep_the_original_turns(tmp_path):
+    from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING
+    from wairu.sessions.session_history import select_session
+
+    journal = SessionJournal(tmp_path / "journal")
+
+    def darwin(parent, prompt, response=None, *, workspace="/repo", display=None, abandoned=False):
+        turn = uuid4().hex
+        source = {"stream": turn, "workspace": workspace, "parent": parent, "category": INTERACTIVE_DARWIN_RECORDING}
+        journal.append(**source, expected_tail=0, command="open", kind="darwin.opened", body={
+            "prompt": prompt, "context": "private Darwin context",
+            **({"display_prompt": display} if display is not None else {}),
+        })
+        if response is not None or abandoned:
+            journal.append(**source, expected_tail=1, command="end",
+                           kind="darwin.abandoned" if abandoned else "darwin.completed",
+                           body={} if abandoned else {"response": response})
+        return turn
+
+    old = add_turn(journal, "mixed", "Lite needle", "Lite answer")
+    done = darwin("mixed", "private Darwin assembly", "Darwin answer", display="Darwin needle")
+    darwin("outside", "Foreign needle", "Foreign answer", workspace="/other")
+    abandoned = darwin("discarded", "Discarded prompt", abandoned=True)
+    pending = darwin("mixed", "Pending request")
+    results = browse_sessions(journal, "/repo")
+    assert [row["session_id"] for row in results["sessions"]] == ["mixed", "discarded"]
+    selected, archived = results["sessions"]
+    assert (selected["title"], selected["preview"]) == ("Lite needle", "Pending request")
+    assert (selected["state"], selected["settled_turns"], selected["resume_turn_id"]) == ("pending", 2, pending)
+    assert (archived["state"], archived["resume_turn_id"]) == ("archived", abandoned)
+    assert select_session(journal, "/repo", "mixed").engine == "darwin"
+    assert has_pending_workspace_conversation(journal, "/repo")
+    assert workspace_conversation_status(journal, "/repo")["latest_pending"]["resume_turn_id"] == pending
+
+    matches = browse_sessions(journal, "/repo", query="needle", by_turn=True)
+    assert [row["match_turn_id"] for row in matches["sessions"]] == [done, old]
+    assert not browse_sessions(journal, "/repo", query="private")["sessions"]
+    latest = show_session(journal, "/repo", "mixed", limit=1)
+    assert [(row["turn_id"], row["engine"]) for row in latest["turns"]] == [(done, "darwin")]
+    assert latest["turns"][0]["response"] == "Darwin answer"
+    add_turn(journal, "other", "Later unrelated request", "Later reply")
+    previous = show_session(journal, "/repo", "mixed", limit=1, cursor=latest["next_cursor"])
+    assert [(row["turn_id"], row["engine"]) for row in previous["turns"]] == [(old, "lite")]
+    assert show_session(journal, "/repo", "mixed", at_turn=done)["turns"][-1]["prompt"] == "Darwin needle"

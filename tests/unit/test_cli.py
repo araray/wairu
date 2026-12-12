@@ -297,14 +297,13 @@ class TestRunCommand:
     @pytest.mark.parametrize(("flags", "message"), [
         (["--continue", "-p", "new task"], "Use wairu --continue on its own"),
         (["run", "--continue", "--session", "named"], "--continue conflicts with --session"),
-        (["run", "--continue", "--no-record-turns"], "--continue requires recorded Lite"),
-        (["run", "--continue", "--engine", "darwin"], "--continue requires recorded Lite"),
+        (["run", "--continue", "--no-record-turns"], "--continue requires recorded turns"),
         (["run", "--continue", "--model", "auto"], "Choose a direct model with --continue"),
         (["run", "--continue", "--persona", "deep"], "Omit persona and budget options"),
         (["--resume", "saved", "--continue"], "Use either --continue or --resume."),
         (["--resume", "saved", "-p", "new task"], "Use wairu --resume SESSION_ID on its own"),
         (["run", "--resume", "saved", "--session", "other"], "--resume conflicts with --session"),
-        (["run", "--resume", "saved", "--no-record-turns"], "--resume requires recorded Lite"),
+        (["run", "--resume", "saved", "--no-record-turns"], "--resume requires recorded turns"),
     ])
     def test_resume_selectors_reject_overrides_incompatible_with_the_saved_turn(self, flags, message):
         result = runner.invoke(app, flags)

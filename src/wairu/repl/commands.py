@@ -2002,7 +2002,10 @@ class REPLCommandHandler:
             return await self._resume_legacy(parts[1])
         if parts[:1] == ["--pending"]:
             return await self._cmd_sessions(args)
-        recorded = getattr(self.session, "_record_coding_turns", False) is True
+        recorded = (
+            getattr(self.session, "browses_recorded_conversations", False) is True
+            or getattr(self.session, "_record_coding_turns", False) is True
+        )
         if not args and recorded:
             return await self._cmd_sessions("")
         if args and (recorded or not args.isdigit()):

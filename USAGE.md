@@ -346,7 +346,7 @@ wairu session list --limit 20
 wairu session search 'parser update' --role assistant --since 2026-01-01
 wairu session search 'parser update' --turns --role assistant
 wairu session show "$session_id"
-wairu run --engine lite --tui-backend avui --resume-turn "$resume_turn_id"
+wairu run --tui-backend avui --resume-turn "$resume_turn_id"
 ```
 
 From a separate terminal connected to the workspace's shared host, use
@@ -357,9 +357,10 @@ Ctrl+Q closes the attachment. `wairu session list`, `session search`, and
 `session show` also accept `--socket PATH` and return the host's JSON pages.
 
 `--continue` opens the newest recorded conversation in the current workspace.
-It restores the original pending turn and any saved approval, or shows the
-settled reply from the journal. It uses the saved Lite conversation's route
-and spending settings. Use `wairu run --continue` to pass options such as
+A conversation can contain Lite and Darwin turns. Wairu selects the pending
+turn when one exists and restores its saved engine, route, spending settings,
+and recovery point. Settled replies are available from the journal. Search
+results include settled turns from both engines. Use `wairu run --continue` to pass options such as
 `--tui-backend avui` or `--trace-dir`. If this workspace has no recorded
 conversations, start one with `wairu run --record-turns`.
 
@@ -368,7 +369,12 @@ in the current workspace, even when another conversation is newer. Use
 `wairu run --resume SESSION_ID` to pass terminal or trace options. The top-level
 `wairu --session SESSION_ID` is an alias.
 
-To reopen a settled conversation on another route for the current launch, use
+Use `wairu run --resume-turn TURN_ID` to reopen the current interactive turn
+by its exact ID. Read earlier settled Darwin turns with
+`wairu session show SESSION_ID --at-turn TURN_ID`. Resume a pending
+editor-bound Darwin turn in its original editor session.
+
+To reopen a settled, unbudgeted Lite conversation on another route for the current launch, use
 `wairu-next --resume SESSION_ID --model INSTANCE:MODEL --effort LEVEL` or
 `wairu-next --continue --route NAME`. A pending turn or a budget-bound
 conversation reopens under its recorded route.

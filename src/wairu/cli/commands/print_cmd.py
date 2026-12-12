@@ -320,14 +320,17 @@ def print_command(
         print("Error: --trace-draft requires a new Lite --print prompt and --trace-file", file=sys.stderr)
         return EXIT_FATAL
     early_config = early_config or {}
-    from wairu.sessions.darwin_recording import find_darwin_recording
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, find_darwin_recording
 
     try:
-        darwin_recording = find_darwin_recording(resume_turn)
+        darwin_recording = find_darwin_recording(resume_turn, include_interactive=True)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
     if darwin_recording is not None:
+        if darwin_recording.writer.category == INTERACTIVE_DARWIN_RECORDING:
+            print("Error: Reopen this interactive turn with wairu run --resume-turn ID.", file=sys.stderr)
+            return EXIT_FATAL
         if engine not in (None, "darwin", "auto"):
             print("Error: Resume this recorded turn with the Darwin engine.", file=sys.stderr)
             return EXIT_FATAL

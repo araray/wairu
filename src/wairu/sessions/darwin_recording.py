@@ -298,6 +298,10 @@ class DarwinRecording:
     def _apply(self, sequence: int, kind: str, body: dict):
         if kind == "darwin.opened" and not self.opening:
             interactive = self.writer.category == INTERACTIVE_DARWIN_RECORDING
+            if "persona_name" in body and (
+                not interactive or not isinstance(body["persona_name"], str) or not body["persona_name"].strip()
+            ):
+                raise ValueError("Invalid persona name in the recorded Darwin opening.")
             schema_version = INTERACTIVE_DARWIN_RESPONSE_VERSION if interactive else DARWIN_RESPONSE_VERSION
             supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION, DARWIN_COORDINATION_OBSERVATION_VERSION,
                           DARWIN_COORDINATION_HOOK_VERSION, schema_version, *_EDITOR_VERSIONS, *_GUARDED_TERMINAL_VERSIONS)

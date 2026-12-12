@@ -97,14 +97,18 @@ strategy = "priority"
 affinity = "session"
 max_attempts = 2
 targets = ["deepseek:{replacement.MODEL}", "standby:moonshot-v1-8k"]
+[wairu.personas.receipt-writer]
+system_prompt = "Work only on the required artifact."
+tool_allow = ["write_file"]
 """)
         ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
         budget = ledger.create(1_000_000_000, 256)
         direct = ["--model", f"deepseek:{replacement.MODEL}"]
         choice = direct if kind == "direct" else ["--pool", "parent"]
-        entry = [str(Path(sys.executable).with_name("wairu-next" if kind == "pool" else "wairu"))]
+        entry = [str(Path(sys.executable).with_name("wairu-next" if kind != "ambiguous" else "wairu"))]
         options = ["--config", str(profile), "run", "--tui-backend", "avui", "--session", "guard-test"]
-        with Peer([*launcher, *options, "--engine", "darwin", "--budget", budget, *choice],
+        persona = ["--persona", "receipt-writer"] if kind == "direct" else []
+        with Peer([*launcher, *options, "--engine", "darwin", "--budget", budget, *choice, *persona],
                   env, workspace, 85, tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Write the artifact once.\r")
@@ -122,11 +126,18 @@ targets = ["deepseek:{replacement.MODEL}", "standby:moonshot-v1-8k"]
         assert saved["parent_budget_id"] == budget
         if kind != "direct":
             assert saved["parent_pool"] == "parent"
-        with Peer([*entry, *options], env, workspace, 85, tmp_path / "resumed.log") as peer:
+        listing = json.loads(invoke(workspace, env, profile, "session", "list").stdout)
+        [conversation] = listing["sessions"]
+        assert (conversation["resume_engine"], conversation["resume_turn_id"], conversation["state"]) == (
+            "darwin", turn, "pending",
+        )
+        reopen = {
+            "direct": ["--resume-turn", turn],
+            "pool": ["--continue"],
+            "ambiguous": ["--resume", "guard-test"],
+        }[kind]
+        with Peer([*entry, *options[:-2], *reopen], env, workspace, 85, tmp_path / "resumed.log") as peer:
             peer.terminal(b"Enter sends")
-            peer.send(b"/recovery\r")
-            peer.terminal(b"has a charge record and no saved reply" if kind == "ambiguous" else b"has a saved reply")
-            peer.send(b"/resume-turn\r")
             if kind == "ambiguous":
                 peer.terminal(b"no confirmed reply")
                 assert not target.exists()
@@ -150,6 +161,29 @@ targets = ["deepseek:{replacement.MODEL}", "standby:moonshot-v1-8k"]
             assert after[-1]["state"] == "settled"
             closed = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
             assert closed["state"] == "completed" and closed["native_effects_count"] == 1
+            matches = json.loads(invoke(workspace, env, profile, "session", "search", "guarded terminal").stdout)
+            assert matches["sessions"][0]["match_turn_id"] == turn
+            detail = json.loads(invoke(workspace, env, profile, "session", "show", "guard-test").stdout)
+            assert detail["turns"][0]["response"] == "The guarded terminal finished."
+        if kind == "direct":
+            before_replay = len(primary.requests)
+            headless = invoke(workspace, env, profile, "--resume-turn", turn)
+            assert headless.returncode and "wairu run --resume-turn" in headless.stderr
+            override = invoke(workspace, env, profile, "run", "--resume", "guard-test",
+                              "--model", f"deepseek:{replacement.MODEL}")
+            assert override.returncode and "with its saved engine, persona, budget and route" in override.stdout
+            with Peer([*entry, *options[:-2]], env, workspace, 85, tmp_path / "browser.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume\r")
+                peer.terminal(b"Workspace sessions")
+                peer.terminal(b"guard-test")
+                peer.terminal(b"The guarded terminal finished")
+                peer.send(b"\r")
+                peer.terminal(b"The guarded terminal finished")
+                peer.terminal(b"Enter sends")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=20) == 0
+            assert len(primary.requests) == before_replay
 
 
 @pytest.mark.parametrize("boundary", ["direct", "fallback-reply", "pool-rejection"])

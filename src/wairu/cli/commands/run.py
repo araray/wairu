@@ -18,6 +18,7 @@ Features:
 import asyncio
 import importlib.util
 import logging
+import shlex
 import sqlite3
 import sys
 from dataclasses import dataclass
@@ -244,10 +245,8 @@ def run_command(
         selector = "--continue" if continue_session else "--resume"
         if session is not None or resume_turn is not None:
             raise ConfigurationError(f"{selector} conflicts with --session and --resume-turn.")
-        if record_turns is False or (engine is not None and normalize_engine(engine) != "lite"):
-            raise ConfigurationError(
-                f"{selector} requires recorded Lite. Omit --no-record-turns and choose the Lite engine."
-            )
+        if record_turns is False:
+            raise ConfigurationError(f"{selector} requires recorded turns. Omit --no-record-turns.")
         if any(value is not None for value in (persona, budget, pool)):
             raise ConfigurationError(f"{selector} loads the saved conversation. Omit persona and budget options.")
         resume_route_override = any(value is not None for value in (provider, model, effort, route))
@@ -266,9 +265,15 @@ def run_command(
                     "No recorded conversations in this workspace. Start with wairu run --record-turns."
                 )
             [latest] = recent
-            selection = SessionSelection(latest["session_id"], latest["resume_turn_id"])
+            selection = SessionSelection(latest["session_id"], latest["resume_turn_id"],
+                                         engine=latest.get("resume_engine"))
+        selected_engine = selection.engine or "lite"
+        if engine is not None and normalize_engine(engine) not in ("auto", selected_engine):
+            raise ConfigurationError(f"{selector} uses the saved {selected_engine.title()} engine.")
         session, resume_turn = selection.session_id, selection.turn_id
-        engine, record_turns = "lite", True
+        engine = selected_engine
+        if engine == "lite":
+            record_turns = True
 
     use_saved_key_route = (key_from_dotenv is not None and not resume_route_override
                            and (resume_turn is not None or conversation_selector))
@@ -378,7 +383,8 @@ def run_command(
                 early_config=early_config,
                 persona=persona,
                 engine=engine,
-                **({"engine_is_default": True} if engine_is_default and session is not None else {}),
+                **({"engine_is_default": True}
+                   if engine_is_default and (session is not None or resume_turn is not None) else {}),
                 launch_textual=launch_textual,
                 **({"launch_effort": effort or "default"}
                    if direct_launch and (effort is not None or model is not None or provider is None) else {}),
@@ -463,7 +469,8 @@ async def _run_conversations(**options) -> None:
                 return
             options.pop("fresh", None)
             options.update(session_id=selection.session_id, resume_turn=selection.turn_id, record_turns=True,
-                           engine="lite", provider=None, model=None, persona=None, budget=None, pool=None,
+                           engine=selection.engine or ("lite" if selection.turn_id is None else None),
+                           engine_is_default=False, provider=None, model=None, persona=None, budget=None, pool=None,
                            launch_effort=None, conversation_resume=True,
                            required_check=selection.required_check_override)
             options.pop("named_launch_route", None)
@@ -545,24 +552,46 @@ async def _prepare_interactive(
                 launch_effort = fresh.effort or "default"
             else:
                 provider = model = None
-    saved_darwin_route = None
+    saved_darwin_route = darwin = None
+    if resume_turn is not None:
+        from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, find_darwin_recording
+
+        try:
+            darwin = await asyncio.to_thread(find_darwin_recording, resume_turn, include_interactive=True)
+        except ValueError as exc:
+            raise ConfigurationError(str(exc)) from None
+        if darwin is not None:
+            if darwin.writer.category != INTERACTIVE_DARWIN_RECORDING:
+                raise ConfigurationError("Resume a headless turn with wairu --resume-turn ID.")
+            if session_id is not None and darwin.writer.parent != session_id:
+                raise ConfigurationError("The recorded turn belongs to a different session.")
+            session_id = darwin.writer.parent
+            if (resume_route_override or key_from_dotenv is not None
+                    or any(value is not None for value in (budget, pool, provider, model, launch_effort, named_launch_route, persona))
+                    or (engine is not None and not engine_is_default and normalize_engine(engine) not in ("darwin", "auto"))):
+                raise ConfigurationError("Reopen this Darwin turn with its saved engine, persona, budget and route.")
+            from wairu.sessions.session_history import select_session
+
+            selected = await asyncio.to_thread(select_session, darwin.writer.journal, darwin.writer.workspace, session_id)
+            if selected.turn_id != darwin.writer.id:
+                raise ConfigurationError(
+                    f"Current recorded turn is {selected.turn_id}. Use wairu --resume {shlex.quote(session_id)} "
+                    f"to reopen or wairu session show {shlex.quote(session_id)} --at-turn {darwin.writer.id} "
+                    "to read an earlier settled turn."
+                )
+            await asyncio.to_thread(darwin.load)
     if fresh is None and session_id is not None and resume_turn is None:
         from wairu.sessions.darwin_parent_spending import PARENT_SPEND
         from wairu.sessions.darwin_recording import latest_interactive_darwin
-        from wairu.sessions.fly_checkpoint import FlyDarwinRoute
         from wairu.sessions.journal import default_journal
         from wairu.sessions.session_forks import read_rewind_guard
 
-        darwin = await asyncio.to_thread(latest_interactive_darwin, session_id, prefer_pending=True)
-        if darwin is not None and (spend := darwin.opening.get(PARENT_SPEND)) is not None:
+        guarded = await asyncio.to_thread(latest_interactive_darwin, session_id, prefer_pending=True)
+        if guarded is not None and guarded.opening.get(PARENT_SPEND) is not None:
             if ((engine is not None and not engine_is_default and normalize_engine(engine) != "darwin")
                     or any(value is not None for value in (budget, pool, provider, model, launch_effort, named_launch_route))):
                 raise ConfigurationError("Reopen this guarded Darwin conversation with its saved engine, budget and route.")
-            engine, record_turns = "darwin", False
-            budget, pool = spend["budget"], spend.get("pool", {}).get("name")
-            saved_darwin_route = FlyDarwinRoute.from_extra(darwin.opening)
-            provider, model = saved_darwin_route.provider, saved_darwin_route.model
-            launch_effort = darwin.opening.get("effort")
+            darwin = guarded
         guard = await asyncio.to_thread(read_rewind_guard, default_journal(), str(Path.cwd().resolve()), session_id)
         if guard is not None:
             if resume_route_override:
@@ -578,6 +607,18 @@ async def _prepare_interactive(
                 raise ConfigurationError("Open this guarded branch without route overrides.")
             engine, record_turns = "lite", True
 
+    if darwin is not None:
+        from wairu.sessions.darwin_parent_spending import PARENT_SPEND
+        from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+
+        engine, record_turns = "darwin", False
+        if spend := darwin.opening.get(PARENT_SPEND):
+            budget, pool = spend["budget"], spend.get("pool", {}).get("name")
+        saved_darwin_route = FlyDarwinRoute.from_extra(darwin.opening)
+        provider, model = saved_darwin_route.provider, saved_darwin_route.model
+        launch_effort = darwin.opening.get("effort")
+        persona = darwin.opening.get("persona_name", persona)
+
     darwin_pool = pool is not None and normalize_engine(engine) == "darwin"
     if darwin_pool and saved_darwin_route is None:
         from llmcore.api import LLMCore
@@ -592,7 +633,7 @@ async def _prepare_interactive(
     route_source = "recorded turn" if saved_darwin_route else "previous chat" if fresh is not None else "launch option"
     provider_source = model_source = route_source
     receipts = None
-    if resume_turn:
+    if resume_turn and darwin is None:
         from wairu.sessions.coding_receipts import CodingReceipts
         from wairu.sessions.journal import default_journal
 
@@ -601,6 +642,9 @@ async def _prepare_interactive(
         await asyncio.to_thread(receipts.load)
         if not receipts.interactive:
             raise ConfigurationError("Resume a headless turn with wairu --resume-turn ID.")
+        if engine is not None and not engine_is_default and normalize_engine(engine) not in ("lite", "auto"):
+            raise ConfigurationError("Reopen this turn with its saved Lite engine.")
+        engine = "lite"
         parent = receipts.opened["parent_session"]
         if session_id is not None and session_id != parent:
             raise ConfigurationError("The recorded turn belongs to a different session.")
@@ -618,6 +662,11 @@ async def _prepare_interactive(
             if model is None:
                 model, model_source = receipts.opened["model"], "recorded turn"
         persona = persona if persona is not None else receipts.opened["persona"]
+
+    resume_darwin = (
+        darwin if darwin is not None and resume_turn is not None and (darwin.pending or not conversation_resume)
+        else None
+    )
 
     if resume_route_override and provider is None and named_launch_route is None:
         from types import SimpleNamespace
@@ -805,6 +854,7 @@ async def _prepare_interactive(
         **({"tool_round_limit": tool_round_limit} if tool_round_limit is not None else {}),
         **({"tool_schema_budget_override": tool_schema_budget_override} if tool_schema_budget_override is not None else {}),
         **({"resume_turn": receipts} if receipts else {}),
+        **({"resume_darwin_turn": resume_darwin} if resume_darwin is not None else {}),
         **({"budget": budget} if budget is not None else {}),
         **({"pool": pool} if pool and receipts is None else {}),
         **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),

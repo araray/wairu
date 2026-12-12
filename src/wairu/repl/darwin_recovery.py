@@ -412,6 +412,7 @@ async def start_recorded_darwin(
             raise ValueError("[wairu.darwin].repl_pause_poll_seconds must be positive and finite.")
         opening = {
             "prompt": prompt, "context": context, "authority": authority,
+            **({"persona_name": session.active_persona.name} if session.active_persona is not None else {}),
             "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
             "options": options, "verifier_arguments": verifier.arguments if verifier else None,
             "max_model_attempts": limits.max_model_attempts if limits else None,

@@ -7,7 +7,7 @@ INTERACTIVE_TURN = """
     s.category='coding' AND s.parent<>'' AND opening.kind='turn.opened'
     AND json_extract(opening.body,'$.parent_session')=s.parent
 """
-_MIXED_TURN = f"""(({INTERACTIVE_TURN}) OR (
+MIXED_INTERACTIVE_TURN = f"""(({INTERACTIVE_TURN}) OR (
     s.category='{INTERACTIVE_DARWIN_RECORDING}' AND s.parent<>'' AND opening.kind='darwin.opened'
 ))"""
 
@@ -40,7 +40,7 @@ def install_conversation_index(db):
 def _install_index(db, *, include_darwin):
     if has_conversation_index(db, include_darwin=include_darwin):
         return
-    table, predicate = (_MIXED_INDEX, _MIXED_TURN) if include_darwin else (_INDEX, INTERACTIVE_TURN)
+    table, predicate = (_MIXED_INDEX, MIXED_INTERACTIVE_TURN) if include_darwin else (_INDEX, INTERACTIVE_TURN)
     trigger = "index_mixed_conversation_event" if include_darwin else "index_coding_conversation_event"
     db.execute(f"""
         CREATE TABLE {table} (
@@ -75,7 +75,7 @@ def _install_index(db, *, include_darwin):
 
 
 def conversation_parent(db, workspace, anchor, *, include_darwin=False):
-    predicate = _MIXED_TURN if include_darwin else INTERACTIVE_TURN
+    predicate = MIXED_INTERACTIVE_TURN if include_darwin else INTERACTIVE_TURN
     row = db.execute(
         f"""SELECT s.parent FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
             WHERE s.workspace=? AND s.id=? AND {predicate}""",
@@ -120,7 +120,7 @@ def coding_turn_choices(db, workspace, parent, prefix, *, limit):
 
 def conversation_positions(db, workspace, parent, *, include_darwin=False):
     """Return the scoped query and bindings for the conversation's stable append order."""
-    table, predicate = (_MIXED_INDEX, _MIXED_TURN) if include_darwin else (_INDEX, INTERACTIVE_TURN)
+    table, predicate = (_MIXED_INDEX, MIXED_INTERACTIVE_TURN) if include_darwin else (_INDEX, INTERACTIVE_TURN)
     if has_conversation_index(db, include_darwin=include_darwin):
         return f"SELECT position,stream,seq FROM {table} WHERE workspace=? AND parent=?", (workspace, parent)
     # A reader of an unmodified legacy file can derive the same positions the
