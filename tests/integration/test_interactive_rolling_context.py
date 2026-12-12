@@ -545,9 +545,10 @@ next_main()
         assert counter.read_text() == "verified\n" and turn.closed["required_check"]["status"] == "passed"
 
 
-@pytest.mark.parametrize("reader", ["read_file", "read_file_lines", "read_file_ranges"],
-                         ids=["whole-file", "numbered-page", "batch-pages"])
-def test_installed_avui_reuses_a_cut_before_reserved_verification(tmp_path, monkeypatch, reader):
+@pytest.mark.parametrize(("reader", "mixed"), [
+    ("read_file", False), ("read_file_lines", False), ("read_file_ranges", False), ("read_file_ranges", True),
+], ids=["whole-file", "numbered-page", "batch-pages", "mixed-batch"])
+def test_installed_avui_reuses_a_cut_before_reserved_verification(tmp_path, monkeypatch, reader, mixed):
     from benchmarks.chess_observations import report_trial
 
     from llmcore.api import LLMCore
@@ -622,7 +623,10 @@ next_main()
                 self.admitted.set()
                 assert self.release.wait(15)
                 if batched:
-                    return "old-read", reader, {"ranges": [{"path": "history.txt"}, {"path": "other.txt"}]}
+                    ranges = [{"path": "history.txt"}, {"path": "other.txt"}]
+                    if mixed:
+                        ranges.insert(0, {"path": "missing.txt"})
+                    return "old-read", reader, {"ranges": ranges}
                 return "old-read", reader, {"path": "history.txt"}
             assert correction in messages[-1]["content"]
             if step == 1:
@@ -636,12 +640,22 @@ next_main()
                 [reference] = self.cut["saved_text_reads"]
                 assert fixture.native_feedback(messages, "current-edit")[0] == ("call", self.steps[1][0])
                 assert fixture.NEW in workspace.joinpath("quote.py").read_text()
+                if mixed:
+                    failed, saved, companion = json.loads(self.archived)["results"]
+                    assert "error" in failed and secret_middle in saved["lines"][0] and companion["lines"]
+                    return "saved-history", "read_saved_text", {
+                        "ref": reference["ref"], "batch_index": 2, "match": secret_middle, "limit": 4096,
+                    }
                 offset = self.archived.encode().index(secret_middle.encode())
                 return "saved-history", "read_saved_text", {"ref": reference["ref"], "offset": offset, "limit": 120}
             if step == 3:
                 result = json.loads(fixture.native_feedback(messages, "saved-history")[-1][1])
-                assert result["data"].startswith(secret_middle)
-                assert result["scope"] == f"historical {reader} feedback"
+                if mixed:
+                    assert result["scope"] == "historical numbered lines" and result["batch_index"] == 2
+                    assert result["lines"] == [f"1|{historical}"]
+                else:
+                    assert result["data"].startswith(secret_middle)
+                    assert result["scope"] == f"historical {reader} feedback"
                 assert (workspace / "history.txt").read_text() == "Current working copy.\n"
                 [tool] = body["tools"]
                 assert tool["function"]["name"] == "run_command"
