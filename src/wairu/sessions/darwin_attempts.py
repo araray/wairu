@@ -144,7 +144,7 @@ class FlyDarwinAttempts:
                              extra=extra, before_insert=before_insert)
             return number
 
-    async def finish(self, number, record, *, extra=None):
+    async def finish(self, number, record, *, extra=None, before_insert=None):
         from wairu.sessions.darwin_stream import DarwinStop
 
         async with self._lock:
@@ -157,7 +157,7 @@ class FlyDarwinAttempts:
             row = {**recent[-1], "outcome": "unconfirmed", **fields}
             unmetered = self.unmetered - (tokens > 0 or cost is not None)
             snapshot = {**self._snapshot, "unmetered": unmetered, "recent": [*recent[:-1], row]}
-            await self._save(snapshot, tokens=tokens, cost=cost or 0.0, extra=extra)
+            await self._save(snapshot, tokens=tokens, cost=cost or 0.0, extra=extra, before_insert=before_insert)
 
     async def _save(self, snapshot, *, tokens=0, cost=0.0, extra=None, before_insert=None):
         from wairu.sessions.darwin_stream import DarwinStop

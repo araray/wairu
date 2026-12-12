@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
@@ -13,7 +14,14 @@ from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, pend
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
 from wairu.sessions.darwin_attempts import read_fly_attempts
-from wairu.sessions.darwin_retry import REQUEST_PIN, RESEND_OF, RETRY_AUTHORIZATION, SHARED_PROVIDER_RETRY
+from wairu.sessions.darwin_retry import (
+    REQUEST_PIN,
+    RESEND_OF,
+    RETRY_AUTHORIZATION,
+    SHARED_PROVIDER_RETRY,
+    discard_headless_stream_request,
+    headless_stream_retry_limit,
+)
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED
 from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
 from wairu.sessions.fly_checkpoint import FLY_DARWIN_ROUTE, FlyDarwinRoute
@@ -30,6 +38,8 @@ DARWIN_EDITOR_PATCH_VERSION = 8
 DARWIN_EDITOR_HANDOFF_VERSION = 9
 DARWIN_EDITOR_IMAGES_VERSION = 10
 DARWIN_HEADLESS_STREAM_VERSION = 11
+DARWIN_HEADLESS_STREAM_RESEND_VERSION = 12
+_HEADLESS_STREAM_VERSIONS = (DARWIN_HEADLESS_STREAM_VERSION, DARWIN_HEADLESS_STREAM_RESEND_VERSION)
 _DARWIN_TEST_OUTPUT_OFFSET = 16
 _DARWIN_VITEST_OUTPUT_OFFSET = 32
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
@@ -171,6 +181,10 @@ class DarwinRecording:
         return _base_recording_version(self.opening.get("version"))
 
     @property
+    def pins_headless_stream_requests(self) -> bool:
+        return self.base_version == DARWIN_HEADLESS_STREAM_RESEND_VERSION
+
+    @property
     def verifier_test_policy(self):
         from wairu.sessions.required_check import ShellTestPolicy
 
@@ -231,14 +245,16 @@ class DarwinRecording:
             schema_version = INTERACTIVE_DARWIN_RESPONSE_VERSION if interactive else DARWIN_RESPONSE_VERSION
             supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION, DARWIN_COORDINATION_OBSERVATION_VERSION,
                           DARWIN_COORDINATION_HOOK_VERSION, schema_version, *_EDITOR_VERSIONS)
-                         if interactive else (1, schema_version, DARWIN_HEADLESS_STREAM_VERSION))
+                         if interactive else (1, schema_version, *_HEADLESS_STREAM_VERSIONS))
             version = _base_recording_version(body.get("version"))
             if type(version) is not int or version not in supported:
                 raise ValueError("This Darwin turn uses an unsupported recording version.")
             if not interactive and bool(headless_stream_decision_limit(body.get("darwin_config", {}))) != (
-                version == DARWIN_HEADLESS_STREAM_VERSION
+                version in _HEADLESS_STREAM_VERSIONS
             ):
                 raise ValueError("Invalid recorded headless Darwin stream limit.")
+            if version == DARWIN_HEADLESS_STREAM_RESEND_VERSION:
+                headless_stream_retry_limit(body["darwin_config"])
             if version != body["version"]:
                 from wairu.sessions.required_check import valid_check_command
 
@@ -305,7 +321,7 @@ class DarwinRecording:
             elif "editor_images" in body:
                 raise ValueError("Unexpected editor images in a Darwin recording.")
             if version == schema_version or (
-                (editor or version == DARWIN_HEADLESS_STREAM_VERSION) and "response_contract" in body
+                (editor or version in _HEADLESS_STREAM_VERSIONS) and "response_contract" in body
             ):
                 self.response_contract = DarwinResponse.from_record(body.get("response_contract"))
             elif "response_contract" in body:
@@ -359,7 +375,10 @@ class DarwinRecording:
                 if REQUEST_PIN in body:
                     pin = body[REQUEST_PIN]
                     recent = saved["recent"][-1] if saved and saved["recent"] else {}
-                    if (not self.opening.get(SHARED_PROVIDER_RETRY) or recent.get("outcome") != "started"
+                    allowed = self.opening.get(SHARED_PROVIDER_RETRY) or (
+                        self.pins_headless_stream_requests and recent.get("phase") == "think"
+                    )
+                    if (not allowed or recent.get("outcome") != "started"
                             or not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin)
                             or recent["number"] in self.attempts):
                         raise ValueError("Invalid recorded Darwin provider input fingerprint.")
@@ -549,7 +568,8 @@ class DarwinRecording:
             raise ValueError("Settle the recorded question before closing Darwin.")
         if self.opening.get("darwin_steering") == 1:
             result = {**result, "darwin_steering": 1}
-        await self._append("darwin.completed", result)
+        discard = partial(discard_headless_stream_request, turn=self.writer.id) if self.pins_headless_stream_requests else None
+        await self._append("darwin.completed", result, before_insert=discard)
 
     async def record_operator_interrupt(self):
         # Reload after draining cancelled writes. A companion may have settled
@@ -716,7 +736,9 @@ class DarwinRecording:
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
             "pending_provider_at": self.unconfirmed_provider_attempt,
             **({"native_decision_stream_bytes": self.opening["darwin_config"]["headless_stream_decision_bytes"]}
-               if self.base_version == DARWIN_HEADLESS_STREAM_VERSION else {}),
+               if self.base_version in _HEADLESS_STREAM_VERSIONS else {}),
+            **({"exact_provider_retry": True}
+               if self.unconfirmed_provider_attempt in self.provider_request_pins else {}),
             **({"shared_provider_retry": receipt} if (receipt := self.pending_shared_provider_retry) else {}),
             "pending_verifier": self.extra.get("pending_verifier", False),
             **({"editor_images": {"count": len(images), "bytes": sum(item["bytes"] for item in images)}}

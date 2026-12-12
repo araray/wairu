@@ -1291,6 +1291,90 @@ def test_headless_darwin_stops_before_dispatch_when_a_native_stream_exceeds_its_
         assert len(provider.requests) == 1 and target.read_text() == "BEFORE\n"
 
 
+@pytest.mark.parametrize("prior_read,retain_request", [(False, True), (True, True), (True, False)],
+                         ids=["after-plan", "after-read", "fingerprint-only"])
+def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, monkeypatch, prior_read, retain_request):
+    import sqlite3
+    from contextlib import closing
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "candidate.txt"
+    target.write_text("BEFORE\n")
+    provider = Script()
+    completion = replacement.completion
+    failed_body = None
+    planning_calls = 0
+
+    def answer(body):
+        nonlocal planning_calls
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            planning_calls += 1
+            return "1. Read and correct the candidate.\n2. Report the edit." if planning_calls == 1 else (
+                "1. Reconsider the earlier plan.\n2. Make a different decision."
+            )
+        if target.read_text() == "AFTER\n":
+            return "Final Answer: The recovered edit is complete."
+        if prior_read and "BEFORE" not in messages:
+            return "saved-read", "read_file_lines", {"path": target.name, "offset": 1, "limit": 1}
+        return "retried-edit", "patch_file", {
+            "path": target.name, "old_string": "BEFORE", "new_string": "AFTER",
+        }
+
+    def cut_stream(body, selected):
+        nonlocal failed_body
+        mime, payload = completion(body, selected)
+        if failed_body is None and body.get("stream") and isinstance(selected, tuple) and selected[1] == "patch_file":
+            failed_body = body
+            return mime, payload.split("\n\n", 1)[0] + "\n\n"
+        return mime, payload
+
+    monkeypatch.setattr(replacement, "completion", cut_stream)
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile.write_text(profile.read_text() + "headless_stream_decision_bytes = 4096\n"
+                           + ("" if retain_request else "headless_stream_retry_bytes = 0\n"))
+        allowed = "read_file_lines,patch_file" if prior_read else "patch_file"
+        run = invoke(workspace, env, profile, "--engine", "darwin", "--record-turn", "--allowed-tools", allowed,
+                     "--output-format", "jsonl", "-p", "Edit the candidate and report the result.", timeout=100)
+        rows = [json.loads(line) for line in run.stdout.splitlines()]
+        turn = next(row["turn_id"] for row in rows if row["type"] == "turn.opened")
+        attempt = len(provider.requests)
+        assert run.returncode != 0 and failed_body is not None and not provider.failures
+        assert target.read_text() == "BEFORE\n" and provider.requests[-1]["body"] == failed_body
+
+        journal = Path(env["XDG_DATA_HOME"]) / "wairu/journal/sessions.sqlite3"
+        with closing(sqlite3.connect(f"{journal.as_uri()}?mode=ro", uri=True)) as database:
+            if retain_request:
+                assert database.execute("SELECT attempt FROM darwin_headless_stream_requests WHERE turn=?",
+                                        (turn,)).fetchall() == [(attempt,)]
+            else:
+                assert not database.execute("SELECT 1 FROM sqlite_schema WHERE name='darwin_headless_stream_requests'").fetchone()
+
+        resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--retry-provider-at", str(attempt),
+                         "--output-format", "json", timeout=100)
+        if not retain_request:
+            assert resumed.returncode != 0 and target.read_text() == "BEFORE\n"
+            assert json.loads(resumed.stdout)["termination_reason"] == "provider_resend_changed"
+            assert len(provider.requests) == attempt
+            return
+        assert resumed.returncode == 0 and not provider.failures, resumed.stdout + resumed.stderr
+        assert provider.requests[attempt]["body"] == failed_body
+        assert planning_calls == 1 and target.read_text() == "AFTER\n"
+        outcome = json.loads(resumed.stdout)
+        assert [effect["tool"] for effect in outcome["native_effects"]] == ["patch_file"]
+        with closing(sqlite3.connect(f"{journal.as_uri()}?mode=ro", uri=True)) as database:
+            assert database.execute("SELECT COUNT(*) FROM darwin_headless_stream_requests").fetchone() == (0,)
+            assert database.execute("""
+                SELECT json_extract(body, '$.darwin_provider_resend_of') FROM events
+                WHERE stream=? AND json_type(body, '$.darwin_provider_resend_of') IS NOT NULL
+            """, (turn,)).fetchall() == [(attempt,)]
+
+
 @pytest.mark.parametrize("case", ["lines", "ranges", "stale-edit", "over-limit", "private", "interrupted-hook"])
 def test_headless_darwin_recovers_an_original_source_read(tmp_path, case):
     import sqlite3

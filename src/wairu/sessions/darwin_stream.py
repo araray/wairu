@@ -292,9 +292,12 @@ class _MeteredDarwinProvider:
             trace = self._usage.trace
             link = trace.darwin_request_link(self._request) if trace is not None and self._request is not None else None
             if steering is not None:
+                state = _workspace_state.get()
+                current = state.current_iteration if state is not None else None
                 number, wire_kwargs = await steering.begin(
                     checkpoint, self._provider.get_name(), model, instance=self._instance,
                     phase=self._phase, trace=link, wire=wire_kwargs,
+                    iteration=current.iteration_number if current is not None else None,
                 )
             else:
                 number = await checkpoint.begin(self._provider.get_name(), model, instance=self._instance,
@@ -340,7 +343,9 @@ class _MeteredDarwinProvider:
                             extra = self._usage.approvals.stage_response(_workspace_state.get(), response, number)
                         elif steering is not None and self._phase == "plan":
                             extra = steering.record_plan(number, self._provider, model, kwargs, response, _workspace_state.get())
-                    await checkpoint.finish(number, record, extra=extra)
+                    guard = (steering.finish_stream(number, record["outcome"])
+                             if steering is not None and native_budget is not None else None)
+                    await checkpoint.finish(number, record, extra=extra, **({"before_insert": guard} if guard else {}))
                     self._usage.checkpointed = len(self._usage.records)
                 await self._usage.save_attempts()
             except Exception as exc:

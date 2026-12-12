@@ -1,5 +1,7 @@
 """Review and authorize an interrupted Darwin request from a companion."""
 
+import json
+
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from wairu.sessions.darwin_shared_review import load_review_turn
@@ -11,6 +13,70 @@ REQUEST_PIN = "darwin_provider_request"
 RETRY_AUTHORIZATION = "darwin_provider_retry_authorization"
 RETRY_AUTHORIZED_EVENT = "darwin.provider_retry_authorized"
 RESEND_OF = "darwin_provider_resend_of"
+
+
+def headless_stream_retry_limit(config):
+    limit = config.get("headless_stream_retry_bytes", 2097152)
+    if type(limit) is not int or limit < 0:
+        raise ValueError("[wairu.darwin].headless_stream_retry_bytes must be a non-negative integer.")
+    return limit
+
+
+def encode_headless_stream_request(wire, *, limit, allowed):
+    if not limit:
+        return None
+    try:
+        payload = {**to_jsonable_python({key: value for key, value in wire.items() if key != "context"}),
+                   "context": [message.model_dump(mode="json") for message in wire["context"]]}
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    except (PydanticSerializationError, AttributeError, KeyError, TypeError, ValueError):
+        return None
+    return encoded if len(encoded) <= limit and allowed(payload) else None
+
+
+def save_headless_stream_request(db, turn, attempt, iteration, payload):
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS darwin_headless_stream_requests (
+            turn TEXT PRIMARY KEY REFERENCES streams(id) ON DELETE CASCADE,
+            attempt INTEGER NOT NULL, iteration INTEGER NOT NULL, payload BLOB NOT NULL
+        )
+    """)
+    db.execute("""
+        INSERT INTO darwin_headless_stream_requests (turn, attempt, iteration, payload)
+        VALUES (?, ?, ?, ?) ON CONFLICT(turn) DO UPDATE SET
+        attempt=excluded.attempt, iteration=excluded.iteration, payload=excluded.payload
+    """, (turn, attempt, iteration, payload))
+
+
+def _has_headless_stream_requests(db):
+    return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='darwin_headless_stream_requests'").fetchone()
+
+
+def load_headless_stream_request(writer, attempt, iteration, limit):
+    from llmcore.models import Message, Tool
+
+    with writer.journal.transaction() as db:
+        if not _has_headless_stream_requests(db):
+            return None
+        row = db.execute("""
+            SELECT payload FROM darwin_headless_stream_requests
+            WHERE turn=? AND attempt=? AND iteration=? AND length(payload)<=?
+        """, (writer.id, attempt, iteration, limit)).fetchone()
+    if row is None:
+        return None
+    try:
+        payload = json.loads(row[0])
+        payload["context"] = [Message.model_validate(message) for message in payload["context"]]
+        payload["tools"] = [Tool.model_validate(tool) for tool in payload["tools"]]
+        return payload
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def discard_headless_stream_request(db, turn, attempt=None):
+    if _has_headless_stream_requests(db):
+        db.execute("DELETE FROM darwin_headless_stream_requests WHERE turn=? AND (? IS NULL OR attempt<=?)",
+                   (turn, attempt, attempt))
 
 
 def provider_request_digest(provider, instance, model, phase, wire):

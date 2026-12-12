@@ -230,6 +230,9 @@ repl_stream_decision_bytes = 2097152
 # For headless --record-turn, set the native decision stream byte limit.
 # Zero leaves model decisions buffered.
 headless_stream_decision_bytes = 0
+# Retain a bounded, private copy of the pending request for an exact retry.
+# Zero retains only its fingerprint.
+headless_stream_retry_bytes = 2097152
 
 # A progress-only circuit break can use the remaining cycle time for
 # terminal synthesis. The required verifier runs before answer publication.

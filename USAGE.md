@@ -13644,6 +13644,14 @@ turn's original limit and route on `--resume-turn`. `wairu turn show`
 reports the limit and any unconfirmed attempt. To authorize a new
 request for that attempt, use `wairu --resume-turn TURN --retry-provider-at N`.
 
+New streamed turns bind that authorization to the original provider
+request. Wairu keeps one pending request in the private journal when it
+fits `headless_stream_retry_bytes` and passes the credential check. The
+default is 2 MiB. Set it to zero to use fingerprint verification with
+rebuilt input only. If Wairu cannot match the original request, it stops
+before calling the provider. A settled request is removed from the pending
+store.
+
 An ordinary local `run_command` can also resume at review. The
 approval shows the exact command, working directory, shell and
 effective options. A saved denial stays denied. A changed working

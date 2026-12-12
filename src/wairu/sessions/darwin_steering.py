@@ -4,7 +4,17 @@ import asyncio
 import json
 from functools import partial
 
-from wairu.sessions.darwin_retry import REQUEST_PIN, RESEND_OF, SHARED_PROVIDER_RETRY, provider_request_digest
+from wairu.sessions.darwin_retry import (
+    REQUEST_PIN,
+    RESEND_OF,
+    SHARED_PROVIDER_RETRY,
+    discard_headless_stream_request,
+    encode_headless_stream_request,
+    headless_stream_retry_limit,
+    load_headless_stream_request,
+    provider_request_digest,
+    save_headless_stream_request,
+)
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.turn_steering import (
     MAX_GUIDANCE_BYTES,
@@ -77,13 +87,18 @@ def delivered_darwin_steering(db, workspace, turn, *, before_seq=None):
 
 
 class DarwinSteering:
-    def __init__(self, recording):
+    def __init__(self, recording, *, allow_headless_evidence=None):
         self.writer = recording.writer
         self.retry_at = recording.retry_provider_at
         self.retry_phase = recording.attempts.get(self.retry_at, {}).get("phase")
         self.plan = recording.extra.get(STEERING_PLAN)
         self._steering_enabled = recording.opening.get("darwin_steering") == 1
         self._pins_requests = recording.opening.get(SHARED_PROVIDER_RETRY) is True
+        self._pins_headless_streams = recording.pins_headless_stream_requests
+        self._headless_retry_bytes = (
+            headless_stream_retry_limit(recording.opening["darwin_config"]) if self._pins_headless_streams else 0
+        )
+        self._allow_headless_evidence = allow_headless_evidence
         self._retry_pin = recording.provider_request_pins.get(self.retry_at)
 
     @property
@@ -122,7 +137,9 @@ class DarwinSteering:
             return None
         parsed = _parse_plan_response(content, PlanInput(goal=state.goal))
         plan = "PLAN:\n" + "\n".join(f"{index}. {step}" for index, step in enumerate(parsed.step_descriptions, 1))
-        if len(plan.encode()) > MAX_GUIDANCE_BYTES:
+        if len(plan.encode()) > MAX_GUIDANCE_BYTES or (
+            self._allow_headless_evidence is not None and not self._allow_headless_evidence(plan)
+        ):
             return None
         return {STEERING_PLAN: {"attempt": number, "input": self._plan_input(provider, model, wire, state),
                                 "text": plan, "sha256": contract_digest(plan)}}
@@ -156,7 +173,7 @@ class DarwinSteering:
         selected = [{"command_id": item["command_id"], "text": item["text"]} for item in all_rows]
         return selected, queued
 
-    async def begin(self, checkpoint, provider, model, *, instance, phase, trace, wire):
+    async def begin(self, checkpoint, provider, model, *, instance, phase, trace, wire, iteration=None):
         from wairu.sessions.darwin_stream import DarwinStop
 
         replacement = self.retry_at is not None and phase == self.retry_phase
@@ -178,14 +195,30 @@ class DarwinSteering:
                                             "sha256": contract_digest(selected)}}
                 if queued is not None:
                     guard = partial(bind_steering, receipts=self.writer, step=attempt, selected=queued)
-            if self._pins_requests:
+            must_pin = (
+                self._pins_headless_streams and phase == "think" and wire.get("stream") is True and bool(wire.get("tools"))
+            )
+            if self._pins_requests or must_pin or self.matching_resend_pending:
+                if self.matching_resend_pending and replacement and must_pin:
+                    original = await asyncio.to_thread(load_headless_stream_request, self.writer, self.retry_at,
+                                                       iteration, self._headless_retry_bytes)
+                    if original is not None:
+                        guided = original
                 pin = provider_request_digest(provider, instance, model, phase, guided)
                 if self.matching_resend_pending and (not replacement or pin != self._retry_pin):
                     raise DarwinStop("provider_resend_changed", "Restore the original request inputs and resume again.")
+                if must_pin and pin is None:
+                    raise DarwinStop("provider_request_unrecordable", "The headless native request cannot be verified for retry.")
                 if pin is not None:
                     extra[REQUEST_PIN] = pin
                 if self.matching_resend_pending:
                     extra[RESEND_OF] = self.retry_at
+                if must_pin and iteration is not None and self._allow_headless_evidence is not None:
+                    payload = encode_headless_stream_request(guided, limit=self._headless_retry_bytes,
+                                                             allowed=self._allow_headless_evidence)
+                    if payload is not None:
+                        guard = partial(save_headless_stream_request, turn=self.writer.id, attempt=checkpoint.started + 1,
+                                        iteration=iteration, payload=payload)
             try:
                 number = await checkpoint.begin(provider, model, instance=instance, phase=phase, trace=trace,
                                                 extra=extra, before_insert=guard)
@@ -195,6 +228,11 @@ class DarwinSteering:
             if replacement or self.retry_phase is None:
                 self.retry_at = None
             return number, guided
+
+    def finish_stream(self, number, outcome):
+        if self._pins_headless_streams and outcome in {"completed", "failed"}:
+            return partial(discard_headless_stream_request, turn=self.writer.id, attempt=number)
+        return None
 
     @staticmethod
     def _guided(wire, selected):

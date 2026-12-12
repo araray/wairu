@@ -1590,7 +1590,8 @@ async def _run_headless(
                 from llmcore.agents.cognitive.phases.cycle import CognitiveCycle
 
                 from wairu.sessions.darwin_read_observation import read_observation_limit
-                from wairu.sessions.darwin_recording import DARWIN_HEADLESS_STREAM_VERSION, headless_stream_decision_limit
+                from wairu.sessions.darwin_recording import DARWIN_HEADLESS_STREAM_RESEND_VERSION, headless_stream_decision_limit
+                from wairu.sessions.darwin_retry import headless_stream_retry_limit
                 from wairu.sessions.darwin_stream import reflection_context_enabled, supports_native_decision_stream
 
                 recorded_config = dict(darwin_config or {})
@@ -1613,7 +1614,8 @@ async def _run_headless(
                 if headless_stream_decision_limit(recorded_config):
                     if not supports_native_decision_stream(llmcore, llmcore.get_provider(provider), model):
                         raise ValueError("Select a Darwin route with verifiable native streams or disable headless_stream_decision_bytes.")
-                    version = DARWIN_HEADLESS_STREAM_VERSION
+                    recorded_config["headless_stream_retry_bytes"] = headless_stream_retry_limit(recorded_config)
+                    version = DARWIN_HEADLESS_STREAM_RESEND_VERSION
                 recover_hooks = (
                     any(recorded_config[name] for name in ("headless_observe_shell_results", "headless_observe_file_edits"))
                     and (getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False))
