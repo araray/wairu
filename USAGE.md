@@ -4724,6 +4724,13 @@ retain their original and staged bytes and modes before publication, within
 the 4 MiB image limit. The workspace keeps the most recent 20 retained
 operations across these single-file edits and grouped patches.
 
+Recorded Darwin can restore these three tools' reviewed local file effects
+after restart. The effect must have a confirmed post-image. Set
+`[wairu.darwin].reviewed_file_undo_bytes` to reduce the original-plus-staged
+byte limit, or set it to zero to disable single-file undo capture on new
+Darwin turns. Captures are skipped for editor handoffs, tool hooks, and
+images that contain recognized credentials.
+
 ### Navigate code with a language server
 
 Add a profile to your Wairu config for a local language server you already use.

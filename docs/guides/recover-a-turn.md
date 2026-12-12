@@ -201,7 +201,7 @@ with a fresh approval. When a review became stale before dispatch, the
 original call has zero writes and the replacement gets its own diff.
 
 Run `/diff TURN` for the saved reviews and outcomes. To undo a settled
-grouped operation, select it in the diff view, press **u** to preview
+local file edit with retained images, select it in the diff view, press **u** to preview
 the reversal, then **a** to apply. `/undo TURN --operation N` shows the
 same preview as a terminal command. A stopped group can restore its
 confirmed writes while preserving changes from later operations.
