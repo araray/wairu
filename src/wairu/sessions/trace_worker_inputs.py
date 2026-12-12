@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
+from pathlib import Path
+
+from wairu.plugins.line_reader import numbered_page_handoff
+from wairu.sessions.journal import contract_bytes
 
 MAX_FEEDBACK = 16
 MAX_HISTORY = 32
@@ -21,6 +26,37 @@ class WorkerInputProbe:
     feedback: tuple = field(repr=False)
 
 
+def _source_pages(execution):
+    result = execution.get("result") or {}
+    if not isinstance(result, dict):
+        return ()
+    payload = result.get("result")
+    if execution.get("executed") is not True or result.get("success") is not True or not isinstance(payload, dict):
+        return ()
+    if result.get("tool_name") == "read_file_lines" and result.get("file_page") is True:
+        return (payload,)
+    if result.get("tool_name") == "read_file_ranges" and result.get("classify_source_ranges") is True:
+        from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT
+
+        pages = payload.get("results")
+        if isinstance(pages, list) and 1 <= len(pages) <= READ_FILE_RANGES_LIMIT:
+            return pages
+    return ()
+
+
+def _exact_source_feedback(execution, content, *, step_scoped):
+    if not _source_pages(execution):
+        return False
+    from wairu.sessions.tool_dispatch import format_tool_result_content
+
+    result = execution["result"]
+    if step_scoped:
+        # Native feedback uses journal key order, including on the first
+        # dispatch when the in-memory receipt still has the tool's key order.
+        result = json.loads(contract_bytes(result))
+    return content == format_tool_result_content(result)
+
+
 def worker_input_probe(receipts, step, system, query, options):
     if guidance := options.get("request_guidance"):
         try:
@@ -33,7 +69,7 @@ def worker_input_probe(receipts, step, system, query, options):
     feedback = messages[1:]
     proposal = receipts.steps.get(step - 1, {})
     request = proposal.get("request_id")
-    sequences, probes = [], []
+    sequences, probes, source_reads = [], [], []
     for message in feedback[:MAX_FEEDBACK]:
         wire = message.tool_call_id
         if (
@@ -42,11 +78,15 @@ def worker_input_probe(receipts, step, system, query, options):
             and (sequence := receipts.result_sequences.get(receipts.call_key(step - 1, wire))) is not None
             and sequence not in sequences
         ):
+            key = receipts.call_key(step - 1, wire)
             sequences.append(sequence)
             probes.append((message.id, request, wire, message.content))
+            if _exact_source_feedback(receipts.results[key], message.content, step_scoped=receipts.step_scoped):
+                source_reads.append(sequence)
     return WorkerInputProbe({
         "query": bool(query), "feedback_count": len(feedback), "feedback_sequences": sequences,
         "projection_sequence": receipts.compact_sequences.get(step),
+        **({"source_read_sequences": source_reads} if source_reads else {}),
     }, system, query, tuple(probes))
 
 
@@ -54,7 +94,7 @@ def validate_worker_input_basis(basis):
     required = {
         "query", "feedback_count", "feedback_sequences", "projection_sequence",
     }
-    if not isinstance(basis, dict) or set(basis) - {"history_positions"} != required:
+    if not isinstance(basis, dict) or set(basis) - {"history_positions", "source_read_sequences"} != required:
         raise ValueError("Invalid worker input basis")
     sequences = basis["feedback_sequences"]
     projection = basis["projection_sequence"]
@@ -66,6 +106,14 @@ def validate_worker_input_basis(basis):
         or (projection is not None and not _number(projection))
     ):
         raise ValueError("Invalid worker input selection")
+    if "source_read_sequences" in basis:
+        sources = basis["source_read_sequences"]
+        if (
+            not isinstance(sources, list) or not 1 <= len(sources) <= len(sequences)
+            or any(not _number(sequence) for sequence in sources)
+            or sources != [sequence for sequence in sequences if sequence in sources]
+        ):
+            raise ValueError("Invalid prepared source read selection")
     if "history_positions" in basis:
         positions = basis["history_positions"]
         if (
@@ -213,7 +261,49 @@ def verify_worker_input_basis(basis, entry, entries, start, origin, iteration):
     }
 
 
-def worker_route_inputs(route, basis):
+def worker_source_ranges(basis, receipts, root: Path) -> dict[int, list[dict]]:
+    """Project complete lines from the exact feedback selected by the worker."""
+    ranges = {}
+    for sequence in basis.get("source_read_sequences", ()):
+        kind, body = receipts.get(sequence, (None, {}))
+        if kind != "tool.result":
+            continue
+        lines = []
+        for page in _source_pages(body):
+            if (checked := numbered_page_handoff(page)) is None:
+                continue
+            read = checked["read_again"]
+            path = Path(read["path"])
+            if not path.is_relative_to(root):
+                continue
+            relative = path.relative_to(root)
+            if not relative.parts or any(part.lower() in {"..", ".git"} or "\x00" in part for part in relative.parts):
+                continue
+            first = read["offset"]
+            last = first + read["limit"] - 1
+            cursor = checked.get("next_read")
+            if cursor:
+                tail_count = page.get("tail_lines")
+                tail_prefix = (
+                    type(tail_count) is int and tail_count > read["limit"] and last == page["total_lines"]
+                    and cursor["offset"] == max(1, last - tail_count + 1)
+                    and cursor["offset"] + cursor["limit"] == first and cursor["column_offset"] == 0
+                )
+                if cursor["offset"] == last and cursor["column_offset"] > 0:
+                    last -= 1
+                elif (cursor["offset"], cursor["column_offset"]) != (last + 1, 0) and not tail_prefix:
+                    continue
+            if read["column_offset"]:
+                first += 1
+            if first <= last:
+                lines.append({"path": relative.as_posix(), "revision": read["expected_revision"],
+                              "lines": [first, last]})
+        if lines:
+            ranges[sequence] = lines
+    return ranges
+
+
+def worker_route_inputs(route, basis, *, source_ranges=None):
     matches = route.get("worker_input_matches")
     if matches is None:
         status = ("refused_before_adapter" if "required_input_tokens" in route
@@ -224,7 +314,12 @@ def worker_route_inputs(route, basis):
     feedback = matches["feedback"]
     results = None
     if feedback is not None and len(feedback) == len(expected):
-        results = [{"result_sequence": sequence, **match} for sequence, match in zip(expected, feedback, strict=True)]
+        results = []
+        for sequence, match in zip(expected, feedback, strict=True):
+            row = {"result_sequence": sequence, **match}
+            if source_ranges and match["status"] == "matched" and sequence in source_ranges:
+                row["source_ranges"] = source_ranges[sequence]
+            results.append(row)
     result = {"status": "observed", "system": matches["system"], "query": matches["query"], "feedback": results}
     if prefix := basis.get("prefix"):
         positions = basis.get("history_positions", [])
@@ -303,6 +398,9 @@ def format_worker_route_inputs(inputs):
             pair = (f" · assistant {row['request_position']} · result {row['position']}"
                     if row["position"] is not None else "")
             lines.append(f"      Feedback journal #{row['result_sequence']} · {row['status']}{pair}")
+            for span in row.get("source_ranges", ()):
+                first, last = span["lines"]
+                lines.append(f"        Source {span['path']!r} · lines {first}–{last} · {span['revision']}")
     if "history" in inputs:
         if inputs["history"] is None:
             lines.append("      Prepared prefix observations unavailable")

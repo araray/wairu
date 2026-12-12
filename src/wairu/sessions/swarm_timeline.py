@@ -223,6 +223,7 @@ def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures,
 
 def _worker_events(journal, db, receipt, manifest, starts, member, captures):
     events, summaries = [], []
+    worktrees = member_worktrees(manifest) or [None] * len(manifest["items"])
     for ordinal, origin, iteration, stream, trace_inputs, worker in swarm_worker_turns(
         journal, db, receipt, manifest, starts, member, captures,
     ):
@@ -251,6 +252,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
                 raise ValueError("Worker capture differs from the admitted turn or generation")
             summary = project_timeline_capture(
                 number, report, marks, entries, receipts, input_origin=trace_inputs,
+                source_root=Path(worktrees[ordinal - 1]["path"] if worktrees[ordinal - 1] else receipt.workspace),
             )
             summaries.append({**summary, "worker": scope, "batch_start_sequence": start["sequence"]})
         events.extend({**entry, "member": ordinal, "origin": origin, "iteration": iteration, "turn_id": stream}

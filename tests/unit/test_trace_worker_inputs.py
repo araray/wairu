@@ -1,5 +1,7 @@
 """Scope checks for the private worker preparation evidence."""
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +12,7 @@ from wairu.sessions.trace_worker_inputs import (
     verify_worker_input_basis,
     worker_input_probe,
     worker_route_inputs,
+    worker_source_ranges,
 )
 
 
@@ -65,6 +68,70 @@ def test_feedback_projection_distinguishes_missing_producer_evidence():
         validate_worker_input_matches({**captured, "feedback": [
             {"status": "matched", "position": 4, "request_position": 4},
         ]}, 5)
+
+
+def test_source_ranges_require_exact_prepared_feedback_and_skip_partial_lines():
+    revision = "sha256:" + "a" * 64
+    path = "/work/test.py"
+    page = {
+        "path": path, "revision": revision, "offset": 3, "column_offset": 2, "total_lines": 10,
+        "lines": ["3|private remainder", "4|private complete", "5|private start"], "truncated": True,
+        "next_read": {"path": path, "expected_revision": revision, "offset": 5, "limit": 3, "column_offset": 13},
+    }
+    execution = {"executed": True, "result": {
+        "tool_name": "read_file_lines", "success": True, "file_page": True, "result": page,
+    }}
+    receipts = SimpleNamespace(
+        steps={0: {"request_id": "assistant"}}, compact_sequences={}, call_key=lambda step, call: (step, call),
+        result_sequences={(0, "read"): 5}, results={(0, "read"): execution}, step_scoped=True,
+    )
+    result_message = SimpleNamespace(role="tool", tool_call_id="read", id="feedback",
+                                     content=json.dumps(page, indent=2, sort_keys=True))
+    options = {"extra_messages": [SimpleNamespace(role="assistant"), result_message]}
+    basis = validate_worker_input_basis(worker_input_probe(receipts, 1, "", "", options).basis)
+    assert basis["source_read_sequences"] == [5]
+    assert "private" not in repr(basis)
+    with pytest.raises(ValueError, match="prepared source read selection"):
+        validate_worker_input_basis({**basis, "source_read_sequences": [6]})
+
+    saved = {5: ("tool.result", execution)}
+    expected = [{"path": "test.py", "revision": revision, "lines": [4, 4]}]
+    assert worker_source_ranges(basis, saved, Path("/outside")) == {}
+    ranges = worker_source_ranges(basis, saved, Path("/work"))
+    assert ranges == {5: expected}
+    matched = {"status": "matched", "position": 4, "request_position": 3}
+    route = {"worker_input_matches": {
+        "system": {"status": "matched", "position": 1}, "query": {"status": "matched", "position": 5},
+        "feedback": [matched],
+    }}
+    assert worker_route_inputs(route, basis, source_ranges=ranges)["feedback"] == [
+        {"result_sequence": 5, **matched, "source_ranges": expected},
+    ]
+    route["worker_input_matches"]["feedback"] = [{**matched, "status": "changed"}]
+    assert "source_ranges" not in worker_route_inputs(route, basis, source_ranges=ranges)["feedback"][0]
+
+    result_message.content = '{"projection": "partial page"}'
+    projected = worker_input_probe(receipts, 1, "", "", options).basis
+    assert projected["feedback_sequences"] == [5] and "source_read_sequences" not in projected
+    assert worker_source_ranges({key: value for key, value in basis.items() if key != "source_read_sequences"},
+                                saved, Path("/work")) == {}
+
+
+def test_source_ranges_keep_complete_tail_and_individual_batched_pages(tmp_path):
+    revision = "sha256:" + "b" * 64
+    path = str(tmp_path / "tail.txt")
+    tail = {
+        "path": path, "offset": 6, "limit": 5, "total_lines": 7, "tail_lines": 5,
+        "revision": revision, "lines": ["6|six", "7|seven"], "truncated": True,
+        "next_read": {"path": path, "offset": 3, "limit": 3, "column_offset": 0, "expected_revision": revision},
+    }
+    body = {"executed": True, "result": {
+        "tool_name": "read_file_ranges", "classify_source_ranges": True, "success": True,
+        "result": {"results": [tail, {"error": "stale revision"}]},
+    }}
+    assert worker_source_ranges({"source_read_sequences": [5]}, {5: ("tool.result", body)}, tmp_path) == {
+        5: [{"path": "tail.txt", "revision": revision, "lines": [6, 7]}],
+    }
 
 
 def test_prefix_selection_is_bound_to_admission_and_replacement_to_the_observed_handoff():

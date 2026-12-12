@@ -4740,7 +4740,9 @@ async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapt
     from wairu.sessions import usage as usage_pricing
     from wairu.sessions.swarm_reads import read_receipts
     from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_timeline import inspect_swarm_timeline
     from wairu.sessions.swarm_usage import read_swarm_usage
+    from wairu.sessions.trace_capture import WorkerCapture
 
     if not getattr(LLMCore, "supports_saved_stream_tool_results", False):
         pytest.skip("requires saved guarded tool-result observations")
@@ -4782,6 +4784,9 @@ async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapt
     client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
     try:
         swarm = await make_guarded_swarm(config, client, journal, budget, "native-stream-reader", "deepseek", 2)
+        capture_dir = config.parent / "numbered-source-captures"
+        capture_dir.mkdir()
+        swarm.worker_capture = WorkerCapture(capture_dir, context=True)
         swarm.set_enabled(True, budget_id=budget, guarded_streams=True, routes=[kimi_route, DEEP])
         result = await swarm.run("Inspect", "Review {{item}}", ["one", "two"], member_models=[kimi_route, DEEP])
         assert result["ok"], result.get("error") or [m.get("error") for m in result.get("members", [])]
@@ -4793,6 +4798,19 @@ async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapt
         assert len({record["request"] for record in reads}) == 4
         assert {record["call"] for record in reads} == {"same-read"}
         assert {record["confirmation"]["provider"] for record in reads} == {"kimi", "deepseek"}
+        timeline = inspect_swarm_timeline(journal, str(config.parent), result["batch_id"], recorded_captures=True)
+        for member in (1, 2):
+            source_ranges = [
+                span for row in timeline["worker_events"] if row["kind"] == "attempt.started" and row["member"] == member
+                for observation in row.get("observed_in", ())
+                for route in observation["routes"] if route.get("prepared_inputs", {}).get("status") == "observed"
+                for feedback in (route["prepared_inputs"]["feedback"] or ())
+                for span in feedback.get("source_ranges", ())
+            ]
+            expected = [{"path": item["source"], "revision": item["revision"], "lines": [item["first"], item["last"]]}
+                        for item in reads if item["member"] == member]
+            assert source_ranges == expected
+        assert "first café" not in json.dumps(timeline, ensure_ascii=False)
         assert len(calls) == 6
         usage = read_swarm_usage(journal, str(config.parent), result["batch_id"], details=True)
         assert usage["settled"] == 66 and usage["held"] == 0

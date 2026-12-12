@@ -98,6 +98,7 @@ from wairu.sessions.trace_worker_inputs import (
     format_worker_route_inputs,
     verify_worker_input_basis,
     worker_route_inputs,
+    worker_source_ranges,
 )
 from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
@@ -244,6 +245,8 @@ def timeline_sequences(marks):
                             "headless_prompt_sequence") if field in mark}
     needed.update(row[field] for mark in marks for row in mark.get("feedback_basis", {}).get("selection", ())
                   for field in ("result_sequence", "projection_sequence") if row[field] is not None)
+    needed.update(sequence for mark in marks
+                  for sequence in mark.get("worker_input_basis", {}).get("source_read_sequences", ()))
     return needed
 
 
@@ -648,7 +651,7 @@ def _project_tool_hook(entry, body, entries):
     return True
 
 
-def project_timeline_capture(number, report, marks, entries, receipts, *, input_origin=None):
+def project_timeline_capture(number, report, marks, entries, receipts, *, input_origin=None, source_root=None):
     def event(sequence):
         if sequence not in receipts:
             raise ValueError("Receipt outside the captured journal snapshot")
@@ -734,8 +737,11 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
                         if basis["inbox_sequences"]:
                             basis["inbox_delivery"] = entries[sequence].get("inbox_delivery", {"status": "unavailable"})
                         observation["input_basis"] = basis
+                        sources = worker_source_ranges(basis, receipts, source_root) if source_root is not None else None
                         for route in observation["routes"]:
-                            route["prepared_inputs"] = worker_route_inputs(attempts[route["number"] - 1], basis)
+                            route["prepared_inputs"] = worker_route_inputs(
+                                attempts[route["number"] - 1], basis, source_ranges=sources,
+                            )
             elif kind == ACCOUNTING_LOOKUP:
                 if (not _same_model_start(entries, sequence, mark["step"])
                         or (event(sequence)[1].get("completion") or {}).get("spend") is not True):

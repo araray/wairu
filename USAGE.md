@@ -4111,6 +4111,12 @@ receipts, and the previous step's saved tool results. Each provider route
 shows which checks matched at adapter entry and their message positions.
 Older producers can report the admission and leave feedback checks unavailable.
 
+For an unchanged native numbered file read, the private timeline also shows
+the workspace-relative path, file revision, and inclusive range of complete
+lines that reached the adapter. Find them under `source_ranges` in the matched
+feedback entry in JSON. Older captures may only have the feedback match.
+Use the original result receipt to inspect the saved content.
+
 ### Follow one worker across batches
 
 Copy the worker's stable `agent_id` from `wairu swarm status BATCH_ID`. This

@@ -324,7 +324,7 @@ def numbered_page_handoff(page: object) -> dict | None:
     path, revision, rows = (page.get(key) for key in ("path", "revision", "lines"))
     first, column, total = page.get("offset"), page.get("column_offset", 0), page.get("total_lines")
     if (
-        not isinstance(path, str) or not path.startswith("/")
+        not isinstance(path, str) or not (path.startswith("/") or Path(path).is_absolute())
         or not isinstance(revision, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", revision)
         or not isinstance(rows, list) or not rows
         or not all(type(value) is int and 0 <= value < 2**53 for value in (first, column, total))
