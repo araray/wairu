@@ -431,6 +431,117 @@ def test_installed_council_checks_a_valid_reply_against_the_wire_output_cap(tmp_
                 assert ("previous_output_feedback" in payload) is expected
 
 
+@pytest.mark.parametrize(("streamed", "cut", "enforce"), [
+    (False, False, True), (True, False, True), (False, True, True), (True, True, True), (False, False, False),
+], ids=["buffered", "streamed", "recover-buffered", "recover-streamed", "opt-out"])
+def test_guarded_council_enforces_separate_reasoning_after_settlement(tmp_path, monkeypatch, streamed, cut, enforce):
+    import os
+    from types import SimpleNamespace
+
+    from wairu.sessions.spending import BudgetLedger
+
+    over, within = "fixture/over", "fixture/within"
+    ballot = json.dumps({"choice": "A", "rationale": "Evidence supports A.",
+                         "strongest_objection": "The change has a cost.", "verification": "Run checks."})
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[], answer=lambda _body: ballot)
+    original = replacement.completion
+
+    def complete(body, answer):
+        media, data = original(body, answer)
+        reasoning = 65 if body["model"] == over else 25
+        usage = {"prompt_tokens": 20, "completion_tokens": 125, "total_tokens": 145,
+                 "completion_tokens_details": {"reasoning_tokens": reasoning}}
+        if body.get("stream"):
+            return media, data.replace('"usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}',
+                                       '"usage": ' + json.dumps(usage))
+        return media, json.dumps({**json.loads(data), "usage": usage})
+
+    monkeypatch.setattr(replacement, "completion", complete)
+    stop_after_stage = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.spending import BudgetLedger
+
+finish = BudgetLedger.finish
+def stop(self, budget, owner, *args, **kwargs):
+    if owner.endswith('/seat/over'):
+        os._exit(73)
+    return finish(self, budget, owner, *args, **kwargs)
+
+BudgetLedger.finish = stop
+main()
+"""
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        cards = tmp_path / "cards"
+        cards.mkdir()
+        for name in (over, within):
+            (cards / (name.split("/")[1] + ".json")).write_text(json.dumps({
+                "provider": "vllm", "model_type": "chat", "model_id": name,
+                "context": {"max_input_tokens": 8192, "max_output_tokens": 150},
+                "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+            }))
+        profile = tmp_path / "vllm.toml"
+        profile.write_text(
+            '[llmcore]\ndefault_provider="vllm"\n[providers.vllm]\ntype="vllm"\ntransport="httpx"\n'
+            f'base_url="{endpoint}/v1"\ndefault_model="{over}"\nfallback_context_length=8192\n'
+            f'[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
+            '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+            f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
+        )
+        entry = Path(sys.executable).with_name("wairu")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(tmp_path))
+        budget = ledger.create(1_000_000, 150)
+
+        def invoke(*args, cut_here=False):
+            command = [sys.executable, "-B", "-c", stop_after_stage] if cut_here else [str(entry)]
+            return subprocess.run([*command, "--config", str(profile), "council", *args], cwd=tmp_path, env=env,
+                                  capture_output=True, text=True, timeout=45)
+
+        arguments = (
+            "run", "--question", "Which change?", "--option", "A", "--option", "B", "--min-votes", "2",
+            "--seat", f"over=vllm:{over}", "--seat", f"within=vllm:{within}", "--record", "--prompt-ballots",
+            "--max-output-tokens", "100", "--reasoning-tokens", "50", "--budget", budget, "--order", "fixed",
+            *(("--guarded-stream",) if streamed else ()), *(("--no-enforce-output-budget",) if not enforce else ()),
+        )
+        if cut:
+            preview = invoke(*arguments, "--preview-roster")
+            assert preview.returncode == 0, (preview.stdout, preview.stderr)
+            roster = json.loads(preview.stdout)["roster_preview"]
+            assert all(seat.get("destination_revision") for seat in roster["seats"])
+            arguments += ("--expect-roster", roster["sha256"])
+        finished = invoke(*arguments, cut_here=cut)
+        if cut:
+            assert finished.returncode == 73 and len(script.requests) == 1, (finished.stdout, finished.stderr)
+            [held] = ledger.status(budget, attempts=True)["attempts"]
+            assert held["state"] == "started" and held["completion_saved"] is True
+            [council] = journal.streams(str(tmp_path), "council")
+            finished = invoke("resume", council["id"])
+        assert finished.stdout.startswith("{"), (finished.stdout, finished.stderr, script.failures)
+        memo = json.loads(finished.stdout)
+        assert len(script.requests) == 2 and not script.failures
+        assert all(row["body"]["max_tokens"] == 150 and row["body"]["thinking_token_budget"] == 50
+                   for row in script.requests)
+        first, second = memo["seats"]
+        assert first.get("completion_recovered", False) is cut
+        assert second["status"] == "voted" and second["usage"]["reasoning_tokens"] == 25
+        assert first["usage"]["reasoning_tokens"] == 65
+        assert first["status"] == ("invalid_ballot" if enforce else "voted")
+        if enforce:
+            assert first["completion_issue"] == "output_budget_exceeded"
+            assert first["output_budget_overrun"] == {"component": "reasoning", "reported_tokens": 65, "limit": 50}
+            assert memo["recommendation"] is None
+        else:
+            assert memo["recommendation"] == "A"
+        balance = ledger.status(budget, attempts=True)
+        assert [attempt["state"] for attempt in balance["attempts"]] == ["settled", "settled"]
+        assert sum(attempt["receipt"]["usage"]["completion_tokens"] for attempt in balance["attempts"]) == 250
+        assert balance["held"] == 0
+
+
 @pytest.mark.parametrize(("admit_common", "prepared_only"), [
     (True, False), (False, False), (True, True),
 ], ids=["wire-substitution", "empty-grant", "prepared-substitution"])

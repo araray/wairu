@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 
+from wairu.sessions.council_usage import OUTPUT_BUDGET_EXCEEDED, measured_output_overrun
 from wairu.sessions.journal import contract_digest, drain_write
 from wairu.sessions.openrouter_recovery import RecoveredCouncilReply
 from wairu.sessions.private_council import CouncilDeliveryRevoked
@@ -23,6 +24,25 @@ def _check_reply(reply, quote, seat):
             or type(reply["prompt_tokens"]) is not int or not 0 <= reply["prompt_tokens"] <= quote["input_limit"]
             or type(reply["completion_tokens"]) is not int or not 0 <= reply["completion_tokens"] <= quote["output_limit"]):
         raise ValueError("The saved Council text does not match the admitted destination and tariff")
+    output, thinking, reasoning = (reply.get(key) for key in ("output_limit", "reasoning_limit", "reasoning_tokens"))
+    if (output is not None and (type(output) is not int or not 0 < output <= quote["output_limit"])
+            or thinking is not None and (type(thinking) is not int or output is None or not 0 <= thinking <= output)
+            or reasoning is not None and (type(reasoning) is not int or not 0 <= reasoning <= reply["completion_tokens"])):
+        raise ValueError("The saved Council text has invalid output allowance evidence")
+
+
+def _output_evidence(reply, usage, policy):
+    if (reasoning := reply.get("reasoning_tokens")) is not None:
+        usage["reasoning_tokens"] = reasoning
+    limit = reply.get("output_limit")
+    if limit is None:
+        return {}
+    generation = {"max_output_tokens": limit, "reasoning": "shared"}
+    if (thinking := reply.get("reasoning_limit")) is not None:
+        generation.update(reasoning="separate", reasoning_tokens=thinking, answer_token_allowance=limit - thinking)
+    overrun = measured_output_overrun(usage, generation) if policy.get("enforce_output_budget") else None
+    return {"generation": generation, **({"completion_issue": OUTPUT_BUDGET_EXCEEDED,
+                                         "output_budget_overrun": overrun} if overrun else {})}
 
 
 def _fingerprint(budget, owner, attempt, start_seq, quote, reply):
@@ -132,10 +152,12 @@ def recover_seat_replies(review, *, check=None):
             guard = ledger.bind(budget, owner)
             ledger.finish(budget, owner, attempt, usage, model, write_timeout=guard.settlement_wait_seconds)
         ledger.require_settled(budget, owner, attempt, model, usage)
+        measured_usage = {**usage, "total_tokens": sum(usage.values()), "token_source": "provider"}
+        output_evidence = _output_evidence(reply, measured_usage, review.opened.get("generation_policy") or {})
         review.recovered[("seat", name)] = RecoveredCouncilReply(start, {
             "requested": body["requested"], "resolved": f"{seat['adapter']}:{model}",
             "configured_instance": seat["instance"], "reported_model": model, "budget_owner": owner,
             "destination_revision": reply["destination_revision"], "status": "returned",
-            "usage": {**usage, "total_tokens": sum(usage.values()), "token_source": "provider"},
+            "usage": measured_usage, **output_evidence,
             "response": reply["text"], "finish_reason": reply["finish_reason"], "completion_recovered": True,
         })

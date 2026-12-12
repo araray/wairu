@@ -103,6 +103,7 @@ from wairu.sessions.council_usage import (
     CouncilUsageObservation,
     council_budget_snapshot,
     council_owner_prefix,
+    measured_output_overrun,
 )
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
 from wairu.sessions.participant_engine import participant_engine
@@ -1525,8 +1526,11 @@ async def _ask(
         )
     if not matches:
         return {**record, "status": "route_mismatch"}
-    if guard is None and (generation_policy or {}).get("enforce_output_budget"):
-        if overrun := observed_usage.output_overrun(usage, provider, record.get("generation")):
+    if (generation_policy or {}).get("enforce_output_budget"):
+        generation = record.get("generation")
+        overrun = (observed_usage.output_overrun(usage, provider, generation) if guard is None
+                   else measured_output_overrun(record["usage"], generation))
+        if overrun:
             record.update(completion_issue=OUTPUT_BUDGET_EXCEEDED, output_budget_overrun=overrun)
     return {**record, "status": "returned"}
 
