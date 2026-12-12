@@ -636,7 +636,7 @@ def test_failed_operator_writer_can_recover_the_checked_snapshot_as_an_alternati
         "batch_id": batch, "session_id": "owner", "generation": 1, "through_seq": 8,
         "state": "partial", "submission": "operator", "members": [member],
     }
-    monkeypatch.setattr(swarm_recovery_view, "read_swarm", lambda *_: roster)
+    monkeypatch.setattr(swarm_recovery_view, "read_swarm", lambda *_, **kwargs: roster)
     monkeypatch.setattr(swarm_recovery_view, "batch_retries", lambda *_: [])
 
     def retained(journal_seen, path, batch_seen, ordinal, *, require_recoverable):

@@ -976,17 +976,21 @@ def _mark_saved_draft_checks(journal, workspace, batch, opened, members, source_
                 member["dispatch_state"] = SAVED_DRAFT_CHECK
 
 
-def _mark_pending_guarded_replies(journal, workspace, batch, opened, members, routes, source_count):
-    candidates = [member for member in members if member["state"] == "failed" and not member.get("stop_requested_at")]
+def _mark_pending_guarded_replies(
+    journal, workspace, batch, opened, members, routes, source_count, *, inspect_interrupted=False,
+):
+    states = {"failed", "started"} if inspect_interrupted else {"failed"}
+    candidates = [member for member in members if member["state"] in states and not member.get("stop_requested_at")]
     if not candidates:
         return
     with journal.transaction() as db:
         db.execute("BEGIN")
         for member in candidates:
-            result = member["result"]
+            interrupted = member["state"] == "started"
+            result = member.get("result") or {}
             iterations = result.get("iterations")
             origin = member.get("stream_origin")
-            if origin is None or type(iterations) is not int or iterations < 1:
+            if origin is None or (not interrupted and (type(iterations) is not int or iterations < 1)):
                 continue
             ordinal = member["ordinal"]
             route = routes[ordinal - 1] if routes else None
@@ -994,25 +998,29 @@ def _mark_pending_guarded_replies(journal, workspace, batch, opened, members, ro
                 journal, workspace, opened["session_id"], batch, ordinal, member.get("generation", 1), origin,
                 opened["budget_id"], route, forked=bool(opened.get("fork")) or ordinal <= source_count,
             )
-            if result.get("session_id") != worker.session:
+            if not interrupted and result.get("session_id") != worker.session:
                 continue
-            attempt = db.execute(
-                """SELECT started.seq, started.body FROM streams s
-                   JOIN events tail ON tail.stream=s.id AND tail.seq=s.tail
-                   JOIN events started ON started.stream=s.id AND started.seq=(
-                       SELECT max(seq) FROM events WHERE stream=s.id AND kind='attempt.started'
-                   )
-                   WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'
-                     AND tail.kind='recovery.blocked'
-                     AND json_extract(tail.body,'$.state') IN ('budget_unconfirmed','provider_outcome_unknown')
-                     AND NOT EXISTS (
-                         SELECT 1 FROM events WHERE stream=s.id AND seq>started.seq
-                           AND kind IN ('attempt.settled','attempt.reconciled','attempt.owner_retry',
-                                        'attempt.undispatched_retry','attempt.context_rejected','attempt.not_sent')
-                     )""",
-                (worker.turn_id(iterations - 1), workspace, worker.parent),
-            ).fetchone()
-            if attempt is None:
+            for iteration in count() if interrupted else (iterations - 1,):
+                attempt = db.execute(
+                    """SELECT tail.kind, json_extract(tail.body,'$.state') AS state, started.seq, started.body
+                       FROM streams s JOIN events tail ON tail.stream=s.id AND tail.seq=s.tail
+                       LEFT JOIN events started ON started.stream=s.id AND started.seq=(
+                           SELECT max(seq) FROM events WHERE stream=s.id AND kind='attempt.started'
+                       ) AND NOT EXISTS (
+                           SELECT 1 FROM events WHERE stream=s.id AND seq>started.seq
+                             AND kind IN ('attempt.settled','attempt.reconciled','attempt.owner_retry',
+                                          'attempt.undispatched_retry','attempt.context_rejected','attempt.not_sent')
+                       )
+                       WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'""",
+                    (worker.turn_id(iteration), workspace, worker.parent),
+                ).fetchone()
+                if attempt is None or attempt["kind"] != "turn.closed":
+                    break
+            if attempt is None or attempt["seq"] is None or not (
+                (interrupted and attempt["kind"] == "attempt.started")
+                or (attempt["kind"] == "recovery.blocked"
+                    and attempt["state"] in ("budget_unconfirmed", "provider_outcome_unknown"))
+            ):
                 continue
             body = json.loads(attempt["body"])
             key = (body.get("completion") or {}).get("key")
@@ -1096,7 +1104,7 @@ def _pool_attempts(journal, budget, batch, members, routes):
 
 def read_swarm(
     journal: SessionJournal, workspace: str, batch: str, *, reconcile_stops: bool = False,
-    include_result_sequences: bool = False,
+    include_result_sequences: bool = False, inspect_interrupted: bool = False,
 ) -> dict[str, Any]:
     """Project persisted evidence. A started member can still have an unknown outcome."""
     events = list(journal.replay(workspace, "swarm", batch))
@@ -1390,7 +1398,9 @@ def read_swarm(
         if operator and full_worker_projection:
             _mark_saved_draft_checks(journal, workspace, batch, opened, members, len(sources))
     if transport and opened.get("budget_id"):
-        _mark_pending_guarded_replies(journal, workspace, batch, opened, members, routes, len(sources))
+        _mark_pending_guarded_replies(
+            journal, workspace, batch, opened, members, routes, len(sources), inspect_interrupted=inspect_interrupted,
+        )
     if opened.get("steering") == 1:
         messages = message_receipts(journal, workspace, batch)
         accepts_messages = state == "open"

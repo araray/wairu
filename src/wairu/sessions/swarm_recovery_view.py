@@ -160,7 +160,7 @@ def _worker_action(roster, member, *, findings_required=False):
         reason = "The retry is authorized. Resume to continue from the saved request."
     elif pending:
         action = "resume"
-        reason = "The guarded attempt has a spending record and no verified reply."
+        reason = "Check the guarded attempt for a saved reply before authorizing another send."
     elif buffered_attempt or result.get("recovery_state") == "provider_outcome_unknown":
         action = "resume"
         pending_buffered = bool(roster.get("worker_checkpoint"))
@@ -290,7 +290,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
         batch = UUID(batch).hex
     except ValueError:
         raise ValueError("Use a complete swarm batch ID.") from None
-    roster = read_swarm(journal, workspace, batch)
+    roster = read_swarm(journal, workspace, batch, inspect_interrupted=True)
     generation, cursor, owner = roster["generation"], roster["through_seq"], roster["session_id"]
     selected = set(members)
     if len(selected) != len(members) or selected - {worker["ordinal"] for worker in roster["members"]}:
@@ -403,7 +403,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
         for action, unknown in (("resume", False), ("resume", True), ("restart", False), ("restart", True)):
             matches = [worker for worker in workers if worker["action"] == action and (
                 worker["retry_unknown"] == unknown or (action == "resume" and (
-                    worker.get("buffered_attempt") or (unknown and _can_check_saved_reply(worker))
+                    worker.get("buffered_attempt") or _can_check_saved_reply(worker)
                 ))
             )]
             groups = [[worker["ordinal"] for worker in matches]]
