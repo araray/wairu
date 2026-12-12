@@ -910,7 +910,9 @@ class DarwinEffectCheckpoint:
         return receipt
 
     async def commit_grouped_patch(self, receipt: dict, plan):
-        return await self.grouped_patch.commit(plan, receipt["patch_files"]["token"], self._manager.writer.journal)
+        return await self.grouped_patch.commit(
+            plan, receipt["patch_files"]["token"], self._manager.writer.journal, darwin_turn=self.turn_id,
+        )
 
     def file_undo_capture(self, receipt, preview):
         from wairu.sessions.patch_undo import record_single_edit, reviewed_file_undo_bytes

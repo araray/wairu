@@ -199,13 +199,14 @@ class PatchUndo:
         with self.journal.transaction(write=True) as db:
             db.execute("DELETE FROM patch_undo_groups WHERE token=? AND workspace=?", (token, self.workspace))
 
-    def apply(self, plan: tuple[PreparedFile, ...], token: str, resolve, stop: Event, *, before_install=None) -> dict:
+    def apply(self, plan: tuple[PreparedFile, ...], token: str, resolve, stop: Event, *, before_install=None,
+              darwin_turn=None) -> dict:
         with self.claim():
             recorded = False
 
             def record(staged):
                 nonlocal recorded
-                self.record(token, staged)
+                self.record(token, staged, darwin_turn=darwin_turn)
                 recorded = True
 
             payload = apply_prepared_files(plan, token, resolve, stop, on_staged=record, before_install=before_install)

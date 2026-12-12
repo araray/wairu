@@ -68,7 +68,7 @@ def test_patch_without_durable_images_changes_no_files(history, monkeypatch):
     path.write_text("old")
     plan = prepare_files([replacement(path, "old", "patched")], resolve)
 
-    def unavailable(*args):
+    def unavailable(*args, **kwargs):
         raise OSError("undo storage unavailable")
 
     monkeypatch.setattr(store, "record", unavailable)

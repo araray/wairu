@@ -95,12 +95,14 @@ class BatchPatch:
         return plan, MutationPreview(path=f"{len(plan)} workspace files", diff=diff,
                                      files=[edit.receipt() for edit in plan])
 
-    async def commit(self, plan, token, journal, *, before_install=None):
+    async def commit(self, plan, token, journal, *, before_install=None, darwin_turn=None):
         stop = Event()
         deadline = None
         try:
             while True:
-                result = await run_file_worker(self._commit, stop, plan, token, journal, stop, before_install)
+                result = await run_file_worker(
+                    self._commit, stop, plan, token, journal, stop, before_install, darwin_turn,
+                )
                 if result.get("error_code") != DIRECTORY_BUSY:
                     return result
                 if any(row["state"] != "before" for row in result["files"]):
@@ -113,9 +115,11 @@ class BatchPatch:
         finally:
             stop.set()
 
-    def _commit(self, plan, token, journal, stop, before_install):
+    def _commit(self, plan, token, journal, stop, before_install, darwin_turn):
         try:
-            return PatchUndo(journal, self.workspace).apply(plan, token, self.resolve, stop, before_install=before_install)
+            return PatchUndo(journal, self.workspace).apply(
+                plan, token, self.resolve, stop, before_install=before_install, darwin_turn=darwin_turn,
+            )
         except (CoordinatorBusy, OSError, sqlite3.Error) as exc:
             files = inspect_patch_files([edit.receipt() for edit in plan], token, self.resolve)
             return {"status": "stopped", "files": files, "error": str(exc)}

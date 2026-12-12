@@ -290,7 +290,7 @@ class UndoManager:
             with self._patches.claim():
                 if self._patches.latest() != group:
                     return UndoResult(ok=False, message="Undo history changed. Use /undo again to inspect the latest patch.")
-                inverse = recorded_darwin_inverse(self._patches, self.workspace, group[0], resolve) if tool else None
+                inverse = recorded_darwin_inverse(self._patches, self.workspace, group[0], resolve, grouped=tool is None)
                 plan, payload = self._patches.reverse(group[0], resolve, plan=inverse)
         except CoordinatorBusy:
             return UndoResult(ok=False, message="A patch operation is still running in this workspace.")
@@ -301,7 +301,9 @@ class UndoManager:
                 action = "deleted" if plan[0].after is None else "restored"
                 return UndoResult(ok=True, tool=tool, path=str(plan[0].path), action=action,
                                   message=f"Reverted {tool} on {plan[0].path}.")
-            return UndoResult(ok=True, tool="patch_files", action="restored", message=f"Reverted patch across {len(plan)} files.")
+            paths = sum(edit.before != edit.after or edit.mode != edit.post_mode for edit in plan)
+            files = "file" if paths == 1 else "files"
+            return UndoResult(ok=True, tool="patch_files", action="restored", message=f"Reverted patch across {paths} {files}.")
 
         labels = {"before": "still patched", "after": "restored or untouched", "diverged": "changed since patch"}
         observed = [f"  {labels[row['state']]}: {row['path']}" for row in payload["files"]]

@@ -93,10 +93,21 @@ def _bound_patch(journal, workspace, turn_id, operation, *, darwin_token=None):
                    "result": turn.result_sequences[key], "tool": call["name"]}
 
 
-def recorded_darwin_inverse(store, workspace, token, resolve):
+def recorded_darwin_inverse(store, workspace, token, resolve, *, grouped=False):
     """A staged snapshot alone cannot authorize undo of a Darwin effect."""
     with store.journal.transaction() as db:
         turn = store.darwin_sources(db, store.workspace).get(token)
+        if turn is None and grouped:
+            # Older grouped snapshots kept the effect token only in the dispatch receipt.
+            candidates = db.execute("""SELECT s.id FROM streams AS s JOIN events AS e ON e.stream=s.id
+                WHERE s.workspace=? AND s.category IN (?, ?) AND e.kind='darwin.checkpoint'
+                AND json_extract(e.body, '$.darwin_effect.state')='started'
+                AND json_extract(e.body, '$.darwin_effect.patch_files.token')=? LIMIT 2""",
+                (store.workspace, INTERACTIVE_DARWIN_RECORDING, "darwin-headless", token)).fetchall()
+            if len(candidates) > 1:
+                raise ValueError("Several recorded Darwin dispatches claim the same undo images")
+            if candidates:
+                turn = candidates[0]["id"]
     if turn is None:
         return None
     proof, source = _bound_patch(store.journal, workspace, turn, None, darwin_token=token)

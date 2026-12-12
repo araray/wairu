@@ -1497,9 +1497,12 @@ main()
         assert len(provider.requests) == requests and verifier_calls.read_text() == "verified\n"
 
 
-@pytest.mark.parametrize("boundary", ["partial", "all", "stale-review", "post-hook", "skip-hook"])
+@pytest.mark.parametrize("boundary", ["partial", "external-write", "legacy-external", "all", "stale-review", "post-hook", "skip-hook"])
 def test_headless_darwin_recovers_a_grouped_patch(tmp_path, boundary):
     from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.patch_undo import PatchUndo
+    from wairu.sessions.undo import UndoManager
 
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -1508,7 +1511,9 @@ def test_headless_darwin_recovers_a_grouped_patch(tmp_path, boundary):
     for source in (first, second):
         source.write_text(initial)
     marker = tmp_path / "cut"
-    stopped_at = first.name if boundary == "partial" else second.name if boundary in {"all", "skip-hook"} else None
+    independent_write = boundary in {"external-write", "legacy-external"}
+    partial = boundary == "partial" or independent_write
+    stopped_at = first.name if partial else second.name if boundary in {"all", "skip-hook"} else None
     launcher = [sys.executable, "-c", f"""
 import asyncio
 import time
@@ -1517,11 +1522,19 @@ from wairu.cli.main import main
 from wairu.plugins.patch_files import _Target
 from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
 from wairu.sessions.darwin_recording import DarwinRecording
+from wairu.sessions.patch_undo import PatchUndo
 
 install = _Target.install
 checkpoint = DarwinRecording.checkpoint
 settle = DarwinEffectCheckpoint.settle
+retain = PatchUndo.record
 marker = Path({str(marker)!r})
+
+def retain_legacy(self, token, plan, *, tool=None, darwin_turn=None):
+    return retain(self, token, plan, tool=tool)
+
+if {boundary == 'legacy-external'!r}:
+    PatchUndo.record = retain_legacy
 
 def install_file(self, *args, **kwargs):
     install(self, *args, **kwargs)
@@ -1576,6 +1589,11 @@ main()
         resumed_messages.append(messages)
         if "You are a reflective AI agent" in messages:
             return "STEP_COMPLETED: no\nPROGRESS: 0.33"
+        if independent_write and actions == ["original-group"]:
+            assert "saved_patch_files" in messages and "stopped" in messages and second.read_text() == initial
+            second.write_text(expected)
+            actions.append("independent-write")
+            return "Final Answer: Ready to verify both modules."
         if boundary == "partial" and actions[-1] == "original-group":
             assert "saved_patch_files" in messages and "stopped" in messages
             actions.append("refresh-second")
@@ -1592,6 +1610,13 @@ main()
     provider.answer = answer
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        undo = UndoManager(workspace, journal=journal)
+
+        def resolve(path, *, write):
+            assert write and Path(path) in {first, second}
+            return Path(path)
+
         if boundary in {"post-hook", "skip-hook"}:
             hook = tmp_path / "post.py"
             hook.write_text("import json, sys\nfrom pathlib import Path\nsummary = json.load(sys.stdin)\n"
@@ -1609,7 +1634,7 @@ main()
             second.write_text(initial + external_line)
         else:
             assert first.read_text() == expected
-            assert second.read_text() == (initial if boundary == "partial" else expected)
+            assert second.read_text() == (initial if partial else expected)
         first_mtime = first.stat().st_mtime_ns
         recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
         assert recovery.returncode == 0, recovery.stderr
@@ -1622,6 +1647,13 @@ main()
         elif boundary != "skip-hook":
             assert status["pending_file_observation"]["tool"] == "patch_files"
             assert "approved patch image" in status["recovery"]["detail"]
+        if independent_write:
+            with journal.transaction() as db:
+                indexed = PatchUndo.darwin_sources(db, str(workspace))
+            assert indexed == ({} if boundary == "legacy-external" else {status["effect"]["id"]: turn})
+            pending = undo.undo_last(resolve_patch=resolve)
+            assert not pending.ok and "Settle the recorded Darwin edit" in pending.message
+            assert first.read_text() == expected and second.read_text() == initial
         resume = ("--resume-turn", turn, "--output-format", "json")
         if boundary == "all":
             profile.write_text(profile.read_text() + "headless_grouped_patches = false\n")
@@ -1645,7 +1677,7 @@ main()
             assert replacement_effect["state"] == "succeeded"
         else:
             [effect] = effects
-            assert effect["state"] == "succeeded"
+            assert effect["state"] == ("failed" if independent_write else "succeeded")
         if boundary != "stale-review":
             assert first.stat().st_mtime_ns == first_mtime
             assert any("saved_patch_files" in messages for messages in resumed_messages)
@@ -1657,6 +1689,13 @@ main()
         attempts = len(provider.requests)
         assert json.loads(invoke(workspace, env, profile, *resume).stdout) == outcome
         assert len(provider.requests) == attempts and verdicts.read_text() == "verified\n"
+        if independent_write:
+            second_mtime = second.stat().st_mtime_ns
+            restored = undo.undo_last(resolve_patch=resolve)
+            assert restored.ok, restored.message
+            assert first.read_text() == initial and second.read_text() == expected
+            assert second.stat().st_mtime_ns == second_mtime
+            assert restored.message == "Reverted patch across 1 file."
 
 
 @pytest.mark.parametrize("permission", ["no-grant", "deny-all", "disabled"])
