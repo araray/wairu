@@ -3633,13 +3633,14 @@ After it reconnects, the next page still uses the receipt you opened.
 
 Pass the generation from the roster to reject a stale selection. Omitting it
 targets the current generation. The command returns a durable stop request.
-Read the roster again for the outcome. A queued member can be stopped before
-its first model call. A request already on the wire may still be billed. A
-completed result that races a stop is retained. An interrupted member with an
-acknowledged stop is `cancelled`. If the coordinator dies before acknowledging
-a started member's stop, a successor reports `stop_unconfirmed`. Ordinary
-resume and `--retry-unknown` both respect the operator's stop. To run that
-item again, submit it as part of a new batch.
+The commit immediately retires that member's queued or held route tickets.
+Read the roster again for the worker's outcome. A request already on the
+wire may still be billed. A completed result that races a stop is retained.
+An interrupted member with an acknowledged stop is `cancelled`. If the
+coordinator dies before acknowledging a started member's stop, a successor
+reports `stop_unconfirmed`. Ordinary resume and `--retry-unknown` both
+respect the operator's stop. To run that item again, submit it as part of a
+new batch.
 
 `wairu swarm timeline BATCH_ID --member 2 --tree` shows the original stop
 request and links it to the member start, result and generation boundaries
