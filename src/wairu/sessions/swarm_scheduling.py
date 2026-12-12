@@ -77,6 +77,10 @@ class SchedulePaused(ValueError):
     """The coordinator fenced this request before dispatch."""
 
 
+class _StoppedTicket(StopBeforeDispatch):
+    """The operator's stop already retired the exact unsent ticket."""
+
+
 def _ensure_scheduling(db: Connection) -> None:
     ensure_dispatch_control(db)
     db.execute("""CREATE TABLE IF NOT EXISTS swarm_routes (
@@ -270,7 +274,7 @@ class _RouteWrites(Generic[_Request, _Result]):
             self.writer = None
 
 
-_CapacityKey = tuple[str, str | None, str | None]
+_CapacityKey = tuple[str, str | None, str | int | None]
 _CapacityListener = tuple[int, asyncio.AbstractEventLoop, asyncio.Event]
 _capacity_wakes = WeakValueDictionary()
 _capacity_wakes_lock = Lock()
@@ -285,7 +289,7 @@ class _CapacityWakes:
         self._listeners: dict[_CapacityKey, set[_CapacityListener]] = {}
 
     @contextmanager
-    def listen(self, workspace: str, provider: str, model: str, *, batch: str | None = None):
+    def listen(self, workspace: str, provider: str, model: str, *, batch: str | None = None, member: int | None = None):
         event = asyncio.Event()
         loop = asyncio.get_running_loop()
         keys: set[_CapacityKey] = {
@@ -293,6 +297,8 @@ class _CapacityWakes:
         }
         if batch is not None:
             keys.add((workspace, None, batch))
+            if member is not None:
+                keys.add((workspace, batch, member))
         with self._lock:
             listener = (next(self._order), loop, event)
             for key in keys:
@@ -720,14 +726,14 @@ class RouteScheduler:
     def _wait_ticket(self, db: Connection, check: _WaitCheck) -> Row | None:
         key = (self.workspace, check.provider, check.model)
         return db.execute(
-            """SELECT t.seq,t.state,r.capacity,r.blocked_until,o.probe_after AS overload_probe_after
+            """SELECT t.seq,t.state,t.started_at,r.capacity,r.blocked_until,o.probe_after AS overload_probe_after,
+            EXISTS(SELECT 1 FROM swarm_member_stops
+                WHERE batch=t.batch AND member=t.member AND generation<=t.generation) AS stopped
             FROM swarm_slots t JOIN swarm_routes r USING(workspace,provider,model)
             LEFT JOIN swarm_route_overloads o USING(workspace,provider,model)
             WHERE t.id=? AND t.workspace=? AND t.provider=? AND t.model=?
-            AND t.batch=? AND t.generation=? AND t.state IN ('queued','held')
-            AND NOT EXISTS (SELECT 1 FROM swarm_member_stops
-            WHERE batch=t.batch AND member=t.member AND generation<=t.generation)""",
-            (check.token, *key, check.owner.batch, check.owner.generation),
+            AND t.batch=? AND t.generation=? AND t.member=? AND t.state IN ('queued','held','cancelled')""",
+            (check.token, *key, check.owner.batch, check.owner.generation, check.owner.member),
         ).fetchone()
 
     def _wait_blockers_in(
@@ -738,6 +744,12 @@ class RouteScheduler:
         owner = check.owner
         now = self.clock()
         if ticket is None or now >= owner.deadline:
+            return None
+        if ticket["stopped"]:
+            if ticket["state"] == "cancelled" and ticket["started_at"] is None:
+                return _StoppedTicket()
+            return StopBeforeDispatch()
+        if ticket["state"] == "cancelled":
             return None
         held = dispatch_hold_in(db, owner.batch) is not None
         if held != (ticket["state"] == "held"):
@@ -804,11 +816,16 @@ class RouteScheduler:
         if owner.check_admission is not None:
             # Check the owner's fence in the same transaction as the grant.
             owner.check_admission(db)
-        if db.execute(
-            """SELECT 1 FROM swarm_member_stops WHERE batch=? AND member=?
-            AND generation<=? LIMIT 1""",
-            (owner.batch, owner.member, owner.generation),
-        ).fetchone():
+        stopped = db.execute(
+            """SELECT t.state,t.started_at FROM swarm_member_stops stop
+            LEFT JOIN swarm_slots t ON t.id=? AND t.workspace=? AND t.batch=stop.batch
+                AND t.member=stop.member AND t.generation=?
+            WHERE stop.batch=? AND stop.member=? AND stop.generation<=? LIMIT 1""",
+            (token, self.workspace, owner.generation, owner.batch, owner.member, owner.generation),
+        ).fetchone()
+        if stopped is not None:
+            if stopped["state"] == "cancelled" and stopped["started_at"] is None:
+                raise _StoppedTicket
             raise StopBeforeDispatch
         held = dispatch_hold_in(db, owner.batch) is not None
         limits = capacity_limits(db, self.workspace, provider)
@@ -933,7 +950,11 @@ class RouteScheduler:
         ticket = db.execute(
             "SELECT * FROM swarm_slots WHERE id=? AND workspace=?", (token, self.workspace)
         ).fetchone()
-        if not ticket or ticket["state"] not in {"active", "queued", "held"}:
+        if not ticket:
+            return False
+        if ticket["state"] == state == "cancelled":
+            return ticket["started_at"] is None
+        if ticket["state"] not in {"active", "queued", "held"}:
             return False
         if ticket["state"] != "held":
             wake.update(self._capacity_wakes.release_keys(db, self.workspace, ticket["provider"], ticket["model"]))
@@ -1151,7 +1172,9 @@ class MemberSchedule:
         provider_entered = False
         self.ended_before_admission = False
         try:
-            with self.scheduler._capacity_wakes.listen(self.scheduler.workspace, provider, model, batch=self.batch) as change:
+            with self.scheduler._capacity_wakes.listen(
+                self.scheduler.workspace, provider, model, batch=self.batch, member=self.member,
+            ) as change:
                 while True:
                     change.clear()
                     delay = await self.scheduler.admit(token, self, provider, model)
@@ -1179,8 +1202,9 @@ class MemberSchedule:
             provider_entered = True
             yield
             state = "completed"
-        except StopBeforeDispatch:
+        except StopBeforeDispatch as exc:
             state = "cancelled"
+            self.ended_before_admission = isinstance(exc, _StoppedTicket)
             raise asyncio.CancelledError(MEMBER_STOP) from None
         except (asyncio.CancelledError, GeneratorExit, SchedulePaused):
             state = "cancelled"
@@ -1214,11 +1238,11 @@ class MemberSchedule:
                 release = partial(self.scheduler.finish, token, state, hint, share_cooldown=share_cooldown)
                 settle = partial(self.scheduler.settle, token, state, hint, share_cooldown=share_cooldown)
             try:
-                cancelled_with_turn = (
+                already_retired = self.ended_before_admission or (
                     state == "cancelled" and self.cancel_retires_ticket is not None
                     and await asyncio.to_thread(self.cancel_retires_ticket)
                 )
-                if not cancelled_with_turn:
+                if not already_retired:
                     self.ended_before_admission = await settle()
             except OperationalError as exc:
                 if not _is_contention(exc):

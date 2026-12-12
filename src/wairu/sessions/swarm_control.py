@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import contextmanager
 from uuid import UUID
 
 from wairu.sessions.journal import JournalConflict, SessionJournal
@@ -65,7 +66,8 @@ def set_dispatch_hold(journal, workspace, batch, generation, *, pause: bool) -> 
     if type(generation) is not int or generation < 1:
         raise ValueError("Use the generation displayed in the swarm roster")
     batch = UUID(batch).hex
-    with _local_capacity_wakes(journal).publish_after_commit() as wake, journal.transaction(write=True) as db:
+    wakes = _local_capacity_wakes(journal)
+    with wakes.publish_after_commit() as wake, journal.transaction(write=True) as db:
         _, body = _current_admission(db, workspace, batch, generation)
         row = db.execute(
             "SELECT generation,paused_at FROM swarm_dispatch_control WHERE batch=?", (batch,),
@@ -79,6 +81,12 @@ def set_dispatch_hold(journal, workspace, batch, generation, *, pause: bool) -> 
         paused_at = row["paused_at"]
         if pause != (paused_at is not None):
             paused_at = time.time() if pause else None
+            if not pause:
+                # An older coordinator may have recorded the stop without retiring its ticket.
+                stopped = [row["member"] for row in db.execute(
+                    "SELECT DISTINCT member FROM swarm_member_stops WHERE batch=? AND generation<=?", (batch, generation),
+                )]
+                _retire_stopped_waiters(db, workspace, batch, generation, stopped, wakes, wake)
             db.execute("UPDATE swarm_dispatch_control SET paused_at=? WHERE batch=?", (paused_at, batch))
             source, target = ("queued", "held") if pause else ("held", "queued")
             db.execute(
@@ -93,8 +101,10 @@ def request_member_stop(
     journal: SessionJournal, workspace: str, batch: str, member: int, generation: int | None = None
 ) -> dict:
     """Fence a stop against the latest admission and committed member outcome."""
-    with journal.transaction(write=True) as db:
-        return _stop_one(db, workspace, batch, member, generation)
+    with _stop_transaction(journal) as (db, wakes, wake):
+        receipt = _stop_one(db, workspace, batch, member, generation)
+        _retire_stopped_waiters(db, workspace, batch, receipt["generation"], [member], wakes, wake)
+        return receipt
 
 
 def request_members_stop(
@@ -108,7 +118,7 @@ def request_members_stop(
         or len(set(members)) != len(members)
     ):
         raise ValueError("Choose unique positive member ordinals")
-    with journal.transaction(write=True) as db:
+    with _stop_transaction(journal) as (db, wakes, wake):
         current, admitted, steering = _stop_admission(db, workspace, batch, generation)
         selected = admitted if members is None else sorted(members)
         if any(member not in admitted for member in selected):
@@ -121,6 +131,7 @@ def request_members_stop(
                 finished.append(member)
             else:
                 requested.append(receipt)
+        _retire_stopped_waiters(db, workspace, batch, current, [row["member"] for row in requested], wakes, wake)
         return {"batch_id": batch, "generation": current, "requested": requested, "finished": finished}
 
 
@@ -149,12 +160,44 @@ def request_worker_stop(journal: SessionJournal, workspace: str, parent: str, ta
     batch, member = member_ref(target.position)
     if type(target.generation) is not int or target.generation < 1:
         raise ValueError("Use the positive generation displayed in the worker address")
-    with journal.transaction(write=True) as db:
+    with _stop_transaction(journal) as (db, wakes, wake):
         head = stable_worker_head(db, workspace, parent, target.worker_id)
         if head != target.position:
             raise JournalConflict(f"Worker moved to {head}. Inspect the current address before requesting a stop.")
         receipt = _stop_one(db, workspace, batch, member, target.generation)
+        _retire_stopped_waiters(db, workspace, batch, receipt["generation"], [member], wakes, wake)
     return {**receipt, "worker_id": target.worker_id, "target": target.position}
+
+
+@contextmanager
+def _stop_transaction(journal):
+    from wairu.sessions.swarm_scheduling import _local_capacity_wakes
+
+    wakes = _local_capacity_wakes(journal)
+    with wakes.publish_after_commit() as wake, journal.transaction(write=True) as db:
+        yield db, wakes, wake
+
+
+def _retire_stopped_waiters(db, workspace, batch, generation, members, wakes, wake):
+    """Close only pre-dispatch tickets, in the same transaction as their stops."""
+    if not members:
+        return
+    wake.update((workspace, batch, member) for member in members)
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='swarm_slots' AND type='table'").fetchone():
+        return
+    selection = "workspace=? AND batch=? AND generation=? AND member IN (SELECT value FROM json_each(?))"
+    key = (workspace, batch, generation, json.dumps(members))
+    routes = db.execute(
+        f"SELECT DISTINCT provider,model FROM swarm_slots WHERE {selection} AND state='queued' AND started_at IS NULL",
+        key,
+    ).fetchall()
+    db.execute(
+        f"""UPDATE swarm_slots SET state='cancelled',ended_at=? WHERE {selection}
+        AND state IN ('queued','held') AND started_at IS NULL""",
+        (time.time(), *key),
+    )
+    for route in routes:
+        wake.update(wakes.release_keys(db, workspace, route["provider"], route["model"]))
 
 
 def _current_admission(db, workspace, batch, generation):
