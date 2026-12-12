@@ -3111,6 +3111,10 @@ blocking coordinator lease. If a read hits temporary SQLite contention,
 an enrolled ticket retries the read within its existing deadline. Grants
 still use the scheduler's write transaction.
 
+When both batch sizes exceed `1`, a read group can pass an eligible FIFO
+prefix to the writer to fill several open slots in one commit. The writer
+checks each ticket against the current queue, limits, and permissions.
+
 Within one process, a committed release wakes waiters on the same route
 or shared capacity group. Waiters also keep checking the journal on their
 timer for changes from other processes.
