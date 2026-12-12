@@ -1,6 +1,7 @@
 """Exercise the installed headless Darwin recorder across process loss."""
 
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -1229,6 +1230,160 @@ main()
             replay = run(*resume)
             assert replay.returncode == 0 and json.loads(replay.stdout) == outcome
             assert len(provider.requests) == calls and verifier_ledger.read_text() == "verified\n"
+
+
+@pytest.mark.parametrize("case", ["lines", "ranges", "stale-edit", "over-limit", "private", "interrupted-hook"])
+def test_headless_darwin_recovers_an_original_source_read(tmp_path, case):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "candidate.txt"
+    original = "private-value-only-for-the-read-fixture-782371" if case == "private" else "LINE_FROM_ORIGINAL_READ"
+    changed = "LINE_CHANGED_WHILE_DARWIN_WAS_STOPPED"
+    source.write_text(original + "\n", encoding="utf-8")
+    original_revision = "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
+    barrier, ledger, release = (tmp_path / name for name in ("read-returned", "hooks", "release-hook"))
+    read = {"path": source.name, "offset": 1, "limit": 1}
+    tool = "read_file_ranges" if case == "ranges" else "read_file_lines"
+    args = read
+    if case == "ranges":
+        other = workspace / "auxiliary.txt"
+        other.write_text("ORIGINAL_AUXILIARY_RANGE\n", encoding="utf-8")
+        args = {"ranges": [read, {**read, "path": other.name}]}
+    before_observe = [sys.executable, "-B", "-c", f"""
+import asyncio
+from pathlib import Path
+from llmcore.agents.cognitive.phases import cycle
+from wairu.cli.main import main
+act = cycle.act_phase
+async def stop(*args, **kwargs):
+    output = await act(*args, **kwargs)
+    if kwargs['act_input'].tool_call.name == {tool!r} and output.success:
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(60)
+    return output
+cycle.act_phase = stop
+main()
+"""]
+    hook = tmp_path / "post.py"
+    hook.write_text(
+        "import os, time\nfrom pathlib import Path\n"
+        f"with Path({str(ledger)!r}).open('a') as log: print(os.environ['WAIRU_TOOL_NAME'], file=log)\n"
+        + (f"Path({str(barrier)!r}).touch()\ndeadline = time.monotonic() + 18\n"
+           f"while not Path({str(release)!r}).exists() and time.monotonic() < deadline: time.sleep(0.05)\n"
+           if case == "interrupted-hook" else "")
+    )
+    provider = Script()
+
+    def propose(body):
+        if "strategic planning agent" in json.dumps(body["messages"]):
+            return "1. Inspect the selected file.\n2. Report the observed source."
+        return "original-read", tool, args
+
+    provider.answer = propose
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        if case == "private":
+            env["WAIRU_READ_FIXTURE_TOKEN"] = original
+        budget = 32 if case == "over-limit" else 4096
+        profile.write_text(profile.read_text() + f"headless_read_observation_bytes = {budget}\n"
+                           + "headless_observe_shell_results = false\n"
+                           + f"headless_observe_file_edits = {'true' if case == 'stale-edit' else 'false'}\n"
+                           + ("\n[wairu.plugins.files]\nbatch_reads = true\n" if case == "ranges" else "")
+                           + f"\n[wairu.hooks]\npost_tool = {json.dumps([sys.executable, '-B', str(hook)])}\n")
+        allowed_tools = f"{tool},patch_file" if case == "stale-edit" else tool
+        try:
+            turn = cut(workspace, env, profile, [
+                "--engine", "darwin", "--record-turn", "--allowed-tools", allowed_tools, "--output-format", "jsonl",
+                "-p", "Read the candidate and act only on verified source.",
+            ], barrier.is_file, cli=CLI if case == "interrupted-hook" else before_observe, timeout=120)
+        finally:
+            release.touch()
+
+        def run(*args):
+            return invoke(workspace, env, profile, *args, timeout=90)
+
+        shown = run("turn", "show", turn)
+        assert shown.returncode == 0, shown.stderr
+        status = json.loads(shown.stdout)
+        assert status["state"] == "open" and status["iterations"] == 0 and original not in shown.stdout
+        assert len(provider.requests) == 2 and ledger.read_text().splitlines() == [tool]
+        resume = ("--resume-turn", turn, "--output-format", "json")
+        if case in {"over-limit", "private", "interrupted-hook"}:
+            assert "pending_read_observation" not in status
+            if case in {"over-limit", "private"}:
+                import sqlite3
+
+                journal = Path(env["XDG_DATA_HOME"]) / "wairu" / "journal" / "sessions.sqlite3"
+                with sqlite3.connect(f"{journal.as_uri()}?mode=ro", uri=True) as database:
+                    assert not any(original in body for (body,) in database.execute("SELECT body FROM events"))
+            if case == "interrupted-hook":
+                assert status["pending_tool_hook"] == {"tool": tool, "phase": "post_tool"}
+                refused = run(*resume)
+                assert refused.returncode != 0 and "has an unknown outcome" in refused.stderr
+                assert len(provider.requests) == 2 and ledger.read_text().splitlines() == [tool]
+            return
+        pending = status["pending_read_observation"]
+        assert pending["tool"] == tool and pending["iteration"] == 1 and len(original) < pending["bytes"] <= budget
+        source.write_text(changed + "\n", encoding="utf-8")
+        if case == "ranges":
+            other.write_text("CHANGED_AUXILIARY_RANGE\n", encoding="utf-8")
+        changed_revision = "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
+        profile.write_text(profile.read_text().replace(f"headless_read_observation_bytes = {budget}",
+                                                       "headless_read_observation_bytes = 0"))
+        decisions = []
+
+        def finish(body):
+            messages = json.dumps(body["messages"])
+            assert "strategic planning agent" not in messages
+            if "You are a reflective AI agent" in messages:
+                return "STEP_COMPLETED: no\nPROGRESS: 0.5"
+            if not decisions:
+                assert original in messages and original_revision in messages and changed not in messages
+                if case == "ranges":
+                    assert "ORIGINAL_AUXILIARY_RANGE" in messages and "CHANGED_AUXILIARY_RANGE" not in messages
+            if case == "stale-edit":
+                if not decisions:
+                    decisions.append("stale")
+                    return "stale-edit", "patch_file", {"path": source.name, "old_string": changed, "new_string": "REPAIRED",
+                                                        "expected_revision": original_revision}
+                if decisions == ["stale"]:
+                    assert "Stale file revision" in messages and source.read_text() == changed + "\n"
+                    decisions.append("fresh-read")
+                    return "fresh-read", tool, read
+                if decisions == ["stale", "fresh-read"]:
+                    assert changed in messages and changed_revision in messages
+                    decisions.append("current-edit")
+                    return "current-edit", "patch_file", {"path": source.name, "old_string": changed, "new_string": "REPAIRED",
+                                                          "expected_revision": changed_revision}
+            decisions.append("answer")
+            return "Final Answer: The original source observation was recovered."
+
+        provider.answer = finish
+        resumed = run(*resume)
+        assert resumed.returncode == 0 and not provider.failures, resumed.stdout + resumed.stderr
+        result = json.loads(resumed.stdout)
+        assert result["response"] == "The original source observation was recovered."
+        recovered = [item for item in result["tool_calls"] if item.get("recovered")]
+        assert len(recovered) == 1 and recovered[0]["name"] == tool and recovered[0]["ok"]
+        closed = json.loads(run("turn", "show", turn).stdout)
+        assert closed["state"] == "completed" and "pending_read_observation" not in closed
+        if case == "stale-edit":
+            assert decisions == ["stale", "fresh-read", "current-edit", "answer"]
+            assert source.read_text() == "REPAIRED\n" and ledger.read_text().splitlines() == [tool, tool, "patch_file"]
+        else:
+            assert len(provider.requests) == 3 and source.read_text() == changed + "\n"
+            assert ledger.read_text().splitlines() == [tool]
+            assert decisions == ["answer"] and closed["iterations"] == 2
+            calls = len(provider.requests)
+            assert json.loads(run(*resume).stdout) == result and len(provider.requests) == calls
+            if case == "ranges":
+                watch = run("turn", "watch", turn, "--once", "--json")
+                assert watch.returncode == 0 and original not in watch.stdout
+                [observed] = [event for line in watch.stdout.splitlines() for event in json.loads(line).get("events", ())
+                              if event["type"] == "darwin.read_observation_committed"]
+                assert observed["tool"] == tool and observed["iteration"] == 1 and observed["bytes"] == pending["bytes"]
 
 
 @pytest.mark.parametrize("masked_runner", [None, "go_test", "vitest"], ids=["nonzero", "masked-go", "masked-vitest"])

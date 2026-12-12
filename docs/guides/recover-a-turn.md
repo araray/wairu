@@ -167,6 +167,16 @@ for inspection. A verified post-image can recover the edit after a cut
 before tool settlement. In that case a configured post-tool hook needs
 a reviewed skip because its original input was never saved.
 
+### Recover a source page from a headless Darwin turn
+
+Set `[wairu.darwin].headless_read_observation_bytes = 4096` in the
+profile used to open the recorded turn. The limit is pinned at opening.
+After a successful local `read_file_lines` or `read_file_ranges`, the
+turn can resume from the saved page even if the live file changed. Use
+`wairu turn show TURN_ID` to inspect the saved reader, iteration and size.
+A new read checks the current revision before editing it. The default
+limit is zero, so retaining these pages is opt-in.
+
 ### Give up on the turn but keep the conversation
 
 ```sh

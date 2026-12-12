@@ -326,7 +326,7 @@ async def run_headless_darwin_turn(
         policy_effect_review = policy_shell_review or policy_file_review
         correct_edit_prefixes = interactive is not None and darwin_config.get("repl_correct_edit_prefixes") is True
         observe_file_edits = policy_file_review or (interactive is not None and darwin_config.get("repl_observe_file_edits") is True)
-        read_observation_bytes = read_observation_limit(darwin_config) if interactive is not None else 0
+        read_observation_bytes = read_observation_limit(darwin_config, headless=interactive is None)
         shared_review_bytes = darwin_config.get("repl_shared_approval_bytes") if interactive is not None else None
         record_due_local_hooks = (interactive is not None or policy_effect_review) and (
             recording.opening.get("local_hook_recovery") is True
@@ -346,7 +346,7 @@ async def run_headless_darwin_turn(
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
         checkpoint_limits = snapshot_limits(darwin_config)
         cycle = cognitive_cycle_of(manager)
-        supports_observe_resume = (interactive is not None or policy_effect_review) and getattr(
+        supports_observe_resume = (interactive is not None or policy_effect_review or read_observation_bytes > 0) and getattr(
             cycle, "supports_observe_resume", False,
         ) is True
         if read_observation_bytes or earlier.get(READ_OBSERVATION) is not None:
@@ -402,7 +402,8 @@ async def run_headless_darwin_turn(
                 raise DarwinUnavailable("The recorded Darwin grouped patch requires its original editor tool.")
         effects = DarwinEffectCheckpoint(
             recording, Path(recording.writer.workspace), session_id,
-            turn_id=recording.writer.id, record_tool_hooks=interactive is not None or record_due_local_hooks,
+            turn_id=recording.writer.id,
+            record_tool_hooks=interactive is not None or record_due_local_hooks or read_observation_bytes > 0,
             record_due_local_hooks=record_due_local_hooks,
             safe_shell_text=safe_shell_text, safe_hook_evidence=safe_hook_evidence,
             shell_feedback_chars=checkpoint_limits["max_observation_chars"],
@@ -481,12 +482,15 @@ async def run_headless_darwin_turn(
         if guidance := recording.skipped_hook_guidance():
             initial_context = "\n\n".join(filter(None, (initial_context, guidance)))
         observe_resume = effects.saved_file_observation(earlier) or effects.saved_shell_observation(earlier)
-        if earlier.get(READ_OBSERVATION) is not None:
+        if (saved_read := earlier.get(READ_OBSERVATION)) is not None:
             eligible_readers = {
                 tool.name for tool in tools if is_observation_reader(tool)
                 and (persona_tool_allow is None or tool.name in persona_tool_allow)
             }
-            observe_resume = read_observation.load(earlier[READ_OBSERVATION], eligible_readers)
+            observe_resume = read_observation.load(saved_read, eligible_readers)
+            if interactive is None and not any(call.get("observation") == saved_read["digest"] for call in executed):
+                executed.append({"name": observe_resume.action.name, "approved": True, "ok": True,
+                                 "observation": saved_read["digest"], "recovered": True})
         if observe_resume is not None and (act_resume is not None or decision_resume is not None):
             raise ValueError("Conflicting saved Darwin continuation boundaries.")
         attempts = recording.model_attempts()
@@ -551,6 +555,7 @@ async def run_headless_darwin_turn(
             approval=_policy_approval_strategy,
             policy_shell_review=policy_shell_review,
             policy_file_review=policy_file_review,
+            policy_read_observation=read_observation is not None,
             on_outcome=publish,
             tool_argument_feedback=tool_argument_feedback,
         )

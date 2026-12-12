@@ -1255,6 +1255,7 @@ def build_darwin_tool_handler(
     coordination_replay=None,
     policy_shell_review: bool = False,
     policy_file_review: bool = False,
+    policy_read_observation: bool = False,
     recorder: Optional[Callable[[str, Any], None]] = None,
     on_outcome: Optional[Callable[[dict[str, Any]], None]] = None,
     tool_argument_feedback: bool = True,
@@ -1333,8 +1334,9 @@ def build_darwin_tool_handler(
     metadata = darwin_tool_metadata(tool_def)
     native_edit = local_edit(tool_def)
     records_headless_edit = policy_file_review and native_edit and metadata["requires_approval"] and not idempotent
-    records_headless_hooks = records_headless_edit or (policy_shell_review and recorded_local_shell(tool_def))
     source_read = is_observation_reader(tool_def)
+    records_headless_hooks = (records_headless_edit or (policy_shell_review and recorded_local_shell(tool_def))
+                              or (policy_read_observation and source_read))
     batch = bound_patch(tool_def) if name == PATCH_FILES and tool_def.execution_target != "remote" else None
     resolve_edit_path = None
     if native_edit and name in ("patch_file", "edit_file"):
@@ -1435,7 +1437,7 @@ def build_darwin_tool_handler(
             coordination_review, swarm_routes = await swarm.review(arguments)
         hook_checkpoint = checkpoint if (
             checkpoint is not None and checkpoint.record_tool_hooks
-            and (not (policy_shell_review or policy_file_review) or records_headless_hooks)
+            and (not (policy_shell_review or policy_file_review or policy_read_observation) or records_headless_hooks)
         ) else None
         if effects is not None:
             effects.check(name, arguments)

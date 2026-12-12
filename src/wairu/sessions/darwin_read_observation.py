@@ -16,10 +16,11 @@ def is_observation_reader(tool) -> bool:
     return tool.name in SOURCE_READERS and workspace_read_resolver(tool) is not None
 
 
-def read_observation_limit(config: dict) -> int:
-    limit = config.get("repl_read_observation_bytes", 0)
+def read_observation_limit(config: dict, *, headless: bool = False) -> int:
+    setting = "headless_read_observation_bytes" if headless else "repl_read_observation_bytes"
+    limit = config.get(setting, 0)
     if type(limit) is not int or not 0 <= limit <= 65536:
-        raise ValueError("[wairu.darwin].repl_read_observation_bytes must be an integer from 0 to 65536.")
+        raise ValueError(f"[wairu.darwin].{setting} must be an integer from 0 to 65536.")
     return limit
 
 

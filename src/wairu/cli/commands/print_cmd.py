@@ -1589,6 +1589,7 @@ async def _run_headless(
             if not darwin_recording.opening:
                 from llmcore.agents.cognitive.phases.cycle import CognitiveCycle
 
+                from wairu.sessions.darwin_read_observation import read_observation_limit
                 from wairu.sessions.darwin_stream import reflection_context_enabled
 
                 recorded_config = dict(darwin_config or {})
@@ -1603,6 +1604,10 @@ async def _run_headless(
                     enabled = recorded_config.setdefault(setting, effect_recovery)
                     if type(enabled) is not bool or (enabled and not effect_recovery):
                         raise ValueError(f"{setting} requires a boolean and a supporting Darwin runtime.")
+                read_bytes = read_observation_limit(recorded_config, headless=True)
+                if read_bytes and getattr(CognitiveCycle, "supports_observe_resume", False) is not True:
+                    raise ValueError("headless_read_observation_bytes requires Darwin observation recovery support.")
+                recorded_config["headless_read_observation_bytes"] = read_bytes
                 recover_hooks = (
                     any(recorded_config[name] for name in ("headless_observe_shell_results", "headless_observe_file_edits"))
                     and (getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False))
