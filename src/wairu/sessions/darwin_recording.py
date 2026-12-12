@@ -290,12 +290,10 @@ class DarwinRecording:
                 if version in _HEADLESS_SWARM_VERSIONS:
                     from wairu.sessions.swarm_parent import validate_headless_swarm_scope
 
-                    if (not isinstance(body.get("swarm_scope"), dict) or body.get("swarm_session_id") != self.session_id
-                            or not isinstance(reader_policy := body.get("swarm_reader_policy"), str)
-                            or not re.fullmatch(r"[0-9a-f]{64}", reader_policy)):
+                    if not isinstance(body.get("swarm_scope"), dict) or body.get("swarm_session_id") != self.session_id:
                         raise ValueError("Invalid recorded headless Darwin Swarm authority.")
                     validate_headless_swarm_scope(body["swarm_scope"], None, None)
-                elif {"swarm_scope", "swarm_session_id", "swarm_reader_policy"} & body.keys():
+                elif {"swarm_scope", "swarm_session_id"} & body.keys():
                     raise ValueError("Unexpected Swarm authority in this headless Darwin recording.")
             config = body.get("darwin_config", {})
             if "reviewed_edit_preview_bytes" in config:

@@ -51,8 +51,6 @@ def run_recorded_darwin(
                 recording.assert_can_resume(retry_provider_at)
                 if opening["authority"] != authority:
                     raise ValueError("The recorded Darwin tool authority changed. Restore the original profile to resume.")
-                if opening.get("swarm_scope") and opening["swarm_reader_policy"] != options["darwin_swarm_reader_policy"]:
-                    raise ValueError("The recorded Darwin Swarm reader policy changed. Restore the original profile to resume.")
                 mode, tools = policy
                 if ((mode != "default" and mode != opening["policy"][0])
                         or (tools is not None and tools != opening["policy"][1])):

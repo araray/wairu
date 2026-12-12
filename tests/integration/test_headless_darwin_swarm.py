@@ -135,7 +135,7 @@ main()
             try:
                 profile.write_bytes(original_profile.replace(b'max_parallel=1', b'max_parallel=2'))
                 refused = run(*resume, "--swarm-retry", batch)
-                assert "Swarm reader policy changed" in refused.stderr and len(provider.requests) == calls
+                assert "Darwin tool authority changed" in refused.stderr and len(provider.requests) == calls
             finally:
                 profile.write_bytes(original_profile)
             resume.extend(("--swarm-retry", batch))

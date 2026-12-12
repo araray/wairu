@@ -782,7 +782,6 @@ def print_command(
                 "request_guidance": (workspace_instructions or {}).get("text"), "key_from_dotenv": key_from_dotenv,
                 "response_schema": response_schema, "native_response_repair": native_response_repair,
                 "darwin_swarm_scope": swarm_scope, "swarm_retry": swarm_recovery,
-                "darwin_swarm_reader_policy": contract_digest(wairu_config.get("subagents", {})),
             },
             worker_trace=(trace_context, trace_http, trace_worker_http_bodies) if capture_workers else None,
         )
@@ -1418,7 +1417,6 @@ async def _run_headless(
     darwin_recording: Any = None,
     darwin_opening: dict | None = None,
     darwin_swarm_scope: dict | None = None,
-    darwin_swarm_reader_policy: str | None = None,
     validate_config: Callable[[Any], None] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
@@ -1671,8 +1669,7 @@ async def _run_headless(
                     "listed_effort": route_options.get("listed_effort", False), "isolated_key": key_from_dotenv is not None,
                     **({"local_hook_recovery": True} if recover_hooks else {}),
                     **({"response_contract": answer_contract.record} if answer_contract else {}),
-                    **({"swarm_scope": darwin_swarm_scope, "swarm_session_id": session_id,
-                        "swarm_reader_policy": darwin_swarm_reader_policy}
+                    **({"swarm_scope": darwin_swarm_scope, "swarm_session_id": session_id}
                        if darwin_swarm_scope is not None else {}),
                 }, route, darwin_limits.timeout_seconds if darwin_limits is not None else None,
                     version=version)
