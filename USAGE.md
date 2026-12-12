@@ -3118,9 +3118,12 @@ When both batch sizes exceed `1`, a read group can pass an eligible FIFO
 prefix to the writer to fill several open slots in one commit. The writer
 checks each ticket against the current queue, limits, and permissions.
 
-Within one process, a committed release wakes waiters on the same route
-or shared capacity group. Waiters also keep checking the journal on their
-timer for changes from other processes.
+Set `route_release_batch_size` under `[wairu.subagents]` to control how
+many ready slot releases share a write. It defaults to
+`route_admission_batch_size`. Use `1` for individual release writes.
+The scheduler saves each terminal state and any cooldown before waking
+local waiters on the affected route or shared capacity group. Waiters
+also check the journal on their timer for changes from other processes.
 
 Set `journal_append_batch_size` under `[wairu.subagents]` to commit
 several ready Swarm journal events together. The default is `1`.
