@@ -333,7 +333,8 @@ def run_command(
             if (engine is not None and normalize_engine(engine) != "lite") or not record_turns:
                 raise ConfigurationError("Interactive response schemas require recorded Lite or Darwin turns.")
             engine = "lite"
-    if next_profile and engine is None:
+    engine_is_default = next_profile and engine is None
+    if engine_is_default:
         engine = "lite"
     if budget is not None and (not (record_turns or guarded_darwin) or resume_turn is not None):
         raise ConfigurationError("--budget requires a new recorded Lite or Darwin conversation.")
@@ -377,6 +378,7 @@ def run_command(
                 early_config=early_config,
                 persona=persona,
                 engine=engine,
+                **({"engine_is_default": True} if engine_is_default and session is not None else {}),
                 launch_textual=launch_textual,
                 **({"launch_effort": effort or "default"}
                    if direct_launch and (effort is not None or model is not None or provider is None) else {}),
@@ -486,6 +488,7 @@ async def _prepare_interactive(
     early_config: dict[str, Any],
     persona: Optional[str] = None,
     engine: Optional[str] = None,
+    engine_is_default: bool = False,
     launch_textual: bool = False,
     launch_avui: bool = False,
     record_turns: bool = False,
@@ -552,7 +555,7 @@ async def _prepare_interactive(
 
         darwin = await asyncio.to_thread(latest_interactive_darwin, session_id, prefer_pending=True)
         if darwin is not None and (spend := darwin.opening.get(PARENT_SPEND)) is not None:
-            if ((engine is not None and normalize_engine(engine) != "darwin")
+            if ((engine is not None and not engine_is_default and normalize_engine(engine) != "darwin")
                     or any(value is not None for value in (budget, pool, provider, model, launch_effort, named_launch_route))):
                 raise ConfigurationError("Reopen this guarded Darwin conversation with its saved engine, budget and route.")
             engine, record_turns = "darwin", False

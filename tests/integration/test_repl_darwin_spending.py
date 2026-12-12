@@ -90,7 +90,7 @@ targets = ["deepseek:{replacement.MODEL}", "standby:moonshot-v1-8k"]
         budget = ledger.create(1_000_000_000, 256)
         direct = ["--model", f"deepseek:{replacement.MODEL}"]
         choice = direct if kind == "direct" else ["--pool", "parent"]
-        entry = [str(Path(sys.executable).with_name("wairu"))]
+        entry = [str(Path(sys.executable).with_name("wairu-next" if kind == "pool" else "wairu"))]
         options = ["--config", str(profile), "run", "--tui-backend", "avui", "--session", "guard-test"]
         with Peer([*launcher, *options, "--engine", "darwin", "--budget", budget, *choice],
                   env, workspace, 85, tmp_path / "original.log") as peer:
