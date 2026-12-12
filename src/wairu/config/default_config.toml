@@ -672,6 +672,10 @@ require_quote_citation_array = true
 correct_citation_entries = true
 # UTF-8 bytes per explanation in a prior ballot delivered to a voter. Zero keeps full text.
 prior_ballot_field_bytes = 0
+# Bound narrative text shared with later voters in the same round and with the facilitator.
+# Zero keeps full text for that audience.
+peer_ballot_field_bytes = 512
+facilitator_ballot_field_bytes = 512
 # Give voters the verified tally for the previous ballots they may see.
 include_prior_ballot_tally = true
 # Explain a rejected citation privately in that seat's next admitted round.

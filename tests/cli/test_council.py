@@ -64,7 +64,7 @@ class Provider:
         self.closed = True
 
 
-def run_council(tmp_path, monkeypatch, specs, outcomes, *flags):
+def run_council(tmp_path, monkeypatch, specs, outcomes, *flags, config=None):
     brief = tmp_path / "question.md"
     brief.write_text("Which migration?")
     provider = Provider(outcomes)
@@ -73,7 +73,8 @@ def run_council(tmp_path, monkeypatch, specs, outcomes, *flags):
         return provider
 
     monkeypatch.setattr(print_cmd, "_create_llmcore", create)
-    args = ["council", "run", "--question-file", str(brief), "--option", "A", "--option", "B"]
+    args = [*(["--config", str(config)] if config else []),
+            "council", "run", "--question-file", str(brief), "--option", "A", "--option", "B"]
     for spec in specs:
         args += ["--seat", spec]
     result = CliRunner().invoke(app, args + list(flags))
@@ -1504,11 +1505,13 @@ def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch, fie
         {"p:a#p": echo, "q:b#q": echo, "t:c#t": ("B", "c")},
         "--source-workspace", "--cite", "one=private.txt:1-1", "--cite", "two=private.txt:1-1",
         "--order", "fixed", "--knowledge", "latest", "--max-rounds", "2", "--trace-file", str(capture),
-        "--prior-ballot-field-bytes", str(field_bytes),
+        "--prior-ballot-field-bytes", str(field_bytes), "--peer-ballot-field-bytes", str(field_bytes),
     )
     assert run.exit_code == 0, (run.output, run.exception)
     memo = json.loads(run.stdout)
-    assert memo["rounds"][0]["seats"][1]["ballot"]["rationale"] == secret
+    first, second, *_ = memo["rounds"][0]["seats"]
+    assert first["ballot"]["rationale"] == secret
+    assert second["ballot"]["rationale"] == (secret[:field_bytes] if field_bytes else secret)
     assert len(provider.calls) == 6
     for wire, target, _ in provider.calls:
         brief = json.loads(wire)
@@ -1516,9 +1519,11 @@ def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch, fie
             prior, *_ = brief["previous_round"]
             assert prior["ballot"]["rationale"] == secret[:field_bytes]
             assert prior["omitted_narrative_bytes"]["rationale"] == len(secret) - field_bytes
+            assert brief["earlier_ballots"][0]["ballot"]["rationale"] == secret[:field_bytes]
+        if target == "q:b#q" and not field_bytes:
             assert brief["earlier_ballots"][0]["ballot"]["rationale"] == secret
         if target == "t:c#t":
-            assert secret not in wire
+            assert "PRIVATE_" not in wire
             withheld = [{"seat": name, "status": "withheld", "ballot": None} for name in ("one", "two")]
             assert brief["earlier_ballots"] == withheld and brief["source_passages"] == []
             if "previous_round" in brief:
@@ -1581,7 +1586,8 @@ def test_previous_ballot_excerpts_keep_the_admitted_limit_after_owner_review(tmp
 
 
 @pytest.mark.parametrize("feedback", [True, False])
-def test_previous_output_feedback_is_seat_private_and_pinned(tmp_path, monkeypatch, feedback):
+@pytest.mark.parametrize("tally", [True, False])
+def test_previous_output_feedback_is_seat_private_and_pinned(tmp_path, monkeypatch, feedback, tally):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     truncated_text = '{"choice":"A","rationale":"PRIVATE UNFINISHED DRAFT'
@@ -1599,16 +1605,17 @@ def test_previous_output_feedback_is_seat_private_and_pinned(tmp_path, monkeypat
 
     outcomes = {"p:a": limited_ballot, "p:a#p": limited_ballot, "q:b": ("B", "b"), "q:b#q": ("B", "b")}
     setting = "--prior-output-feedback" if feedback else "--no-prior-output-feedback"
+    profile = tmp_path / "changed.toml"
+    profile.write_text(f"[wairu.council]\ninclude_prior_ballot_tally = {str(tally).lower()}\n")
     initial, provider = run_council(
         tmp_path, monkeypatch, SEATS, outcomes, "--review-between-rounds", "--record",
-        "--max-rounds", "2", "--max-output-tokens", "100", setting,
+        "--max-rounds", "2", "--max-output-tokens", "100", setting, config=profile,
     )
     assert initial.exit_code == 0, (initial.output, initial.exception)
     memo = json.loads(initial.stdout)
     assert [row["status"] for row in memo["rounds"][0]["seats"]] == ["invalid_ballot", "voted"]
     assert len(provider.calls) == 2
 
-    profile = tmp_path / "changed.toml"
     profile.write_text("[wairu.council]\ninclude_prior_output_feedback = " + str(not feedback).lower() + "\n")
     result = CliRunner().invoke(app, [
         "--config", str(profile), "council", "review", memo["council_id"], "pass",
@@ -1622,6 +1629,7 @@ def test_previous_output_feedback_is_seat_private_and_pinned(tmp_path, monkeypat
     assert {kwargs["max_tokens"] for _, _, kwargs in provider.calls} == {100}
     for wire, target, _ in provider.calls[2:]:
         brief = json.loads(wire)
+        assert ("visible_prior_round_tally" in brief) == tally
         assert "PRIVATE UNFINISHED DRAFT" not in wire
         if target.startswith("p:") and feedback:
             notice = brief["previous_output_feedback"]

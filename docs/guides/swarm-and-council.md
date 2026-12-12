@@ -278,6 +278,13 @@ limits. Use
 `--no-prior-output-feedback` to turn off the guidance for a run, or set
 `include_prior_output_feedback = false` under `[wairu.council]`.
 
+New Councils share up to 512 UTF-8 bytes of each eligible explanation
+with later voters in the same round and with the facilitator. Set
+`--peer-ballot-field-bytes` and `--facilitator-ballot-field-bytes`
+separately. Zero keeps the explanation complete for that audience.
+The memo keeps complete ballots and source citations, and the brief
+reports how many bytes were omitted.
+
 For an unguarded Council, Wairu excludes a reply when the provider
 reports more tokens than the effective generation limit. It retains
 the reply's usage and records the reason in the Council timeline.

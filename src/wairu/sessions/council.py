@@ -379,7 +379,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                               constrain_line_citations=None, strict_numbered_ballots=None,
                               reserve_output_context=None, refit_output_on_context_refusal=None,
                               tokenizer_seat_time_fraction=None,
-                              prior_ballot_field_bytes=None,
+                              prior_ballot_field_bytes=None, peer_ballot_field_bytes=None, facilitator_ballot_field_bytes=None,
                               include_prior_ballot_tally=None, deduplicate_citations=None, fit_model_output=None,
                               require_citations=False, require_quote_citation_array=None, correct_citation_entries=None,
                               include_prior_citation_feedback=None, citation_feedback_version=None,
@@ -505,6 +505,15 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
         raise ValueError("Council generation policy switches must be boolean")
     if type(prior_bytes) is not int or prior_bytes < 0:
         raise ValueError("Council prior_ballot_field_bytes must be a non-negative integer")
+    sharing = {}
+    for name, cap in (("peer_ballot_field_bytes", peer_ballot_field_bytes),
+                      ("facilitator_ballot_field_bytes", facilitator_ballot_field_bytes)):
+        if cap is None and settings is not None:
+            cap = configured[name]
+        if cap is not None:
+            if type(cap) is not int or cap < 0:
+                raise ValueError(f"Council {name} must be a non-negative integer")
+            sharing[name] = cap
     if type(ballot_field_chars) is not int or not 0 <= ballot_field_chars < 2**31:
         raise ValueError("Council ballot_field_chars must be a non-negative 32-bit integer")
     if type(ballot_max_citations) is not int or not 0 <= ballot_max_citations <= MAX_BALLOT_CITATIONS:
@@ -530,6 +539,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                if preflight and tokenizer_seat_time_fraction is not None else {}),
             **({"refit_output_on_context_refusal": True} if preflight and reserve and refit else {}),
             **({"prior_ballot_field_bytes": prior_bytes} if prior_bytes else {}),
+            **sharing,
             **({"include_prior_ballot_tally": True} if tally else {}),
             **({"include_prior_citation_feedback": True} if feedback else {}),
             **({"citation_feedback_version": citation_feedback_version} if citation_feedback_version else {}),
@@ -1699,7 +1709,7 @@ def _record_findings(record: dict, consultation: dict, question: str, entries=No
     return {**record, "status": "consulted", "findings": sanitized, **correction}
 
 
-def _challenges(items: list, prior: list[dict], round_number: int) -> list[dict]:
+def _challenges(items: list, prior: list[dict], round_number: int, *, field_bytes=0) -> list[dict]:
     if not isinstance(items, list) or len(items) > len(prior):
         raise ValueError("Expected at most one challenge per council seat")
     roster = {record["seat"]: record for record in prior}
@@ -1719,11 +1729,14 @@ def _challenges(items: list, prior: list[dict], round_number: int) -> list[dict]
             raise ValueError("Challenge must refer to a ballot explanation")
         if not question.strip() or len(question.encode()) > 2048:
             raise ValueError("A challenge needs a question within 2048 UTF-8 bytes")
+        full_text = source["ballot"][field]
+        source_text, omitted = _ballot_prefix(full_text, field_bytes) if field_bytes else (full_text, 0)
         challenges[target] = {
             **item,
             "source_round": round_number,
-            "source_text": source["ballot"][field],
+            "source_text": source_text,
             "source_sha256": contract_digest({"round": round_number, **source}),
+            **({"source_omitted_bytes": omitted} if omitted else {}),
         }
     return list(challenges.values())
 
@@ -1732,7 +1745,7 @@ def _voting_order(seats, reason):
     return {"seats": list(seats), "source": "roster", "reason": reason}
 
 
-def _facilitator_plan(text, prior, number, *, choose_order):
+def _facilitator_plan(text, prior, number, *, choose_order, field_bytes=0):
     result = {"status": "invalid_challenges", "challenges": []}
     seats = [row["seat"] for row in prior]
     if choose_order:
@@ -1752,14 +1765,18 @@ def _facilitator_plan(text, prior, number, *, choose_order):
                 result["voting_order"] = {"seats": order, "source": "facilitator", "reason": reason}
             else:
                 result["voting_order"] = _voting_order(seats, "invalid_order")
-        result.update(status="published", challenges=_challenges(obj.get("challenges"), prior, number - 1))
+        result.update(status="published", challenges=_challenges(obj.get("challenges"), prior, number - 1,
+                                                                 field_bytes=field_bytes))
     except (ValueError, TypeError, RecursionError) as exc:
         result.update(error=str(exc))
     return result
 
 
-def _facilitator_brief(material, source_round, sort_brief_keys):
-    return json.dumps({**material, "source_round": source_round}, ensure_ascii=False, sort_keys=sort_brief_keys)
+def _facilitator_material(material, source_round, field_bytes):
+    brief = {**material, "source_round": source_round}
+    if field_bytes:
+        brief["previous_round"] = _excerpt_ballots(material["previous_round"], field_bytes)
+    return brief
 
 
 async def _facilitate(
@@ -1769,7 +1786,9 @@ async def _facilitate(
     verified_reply_limit=0, check_reply_authority=None,
 ) -> dict:
     prior = material["previous_round"]
-    brief = _facilitator_brief(material, number - 1, sort_brief_keys)
+    field_bytes = (generation_policy or {}).get("facilitator_ballot_field_bytes", 0)
+    projected = _facilitator_material(material, number - 1, field_bytes)
+    brief = json.dumps(projected, ensure_ascii=False, sort_keys=sort_brief_keys)
     receipt = {
         "source_round": number - 1,
         "for_round": number,
@@ -1806,7 +1825,7 @@ async def _facilitate(
 
             try:
                 trace_inputs = facilitator_input_basis(
-                    started, source_seal_sequence, number - 1, material, ordinals, blind_swarm=blind_swarm,
+                    started, source_seal_sequence, number - 1, projected, ordinals, blind_swarm=blind_swarm,
                 )
             except (AttributeError, KeyError, TypeError, ValueError):
                 pass  # Optional provenance leaves the admitted request unchanged.
@@ -1829,7 +1848,8 @@ async def _facilitate(
             if choose_order:
                 receipt["voting_order"] = _voting_order(ordinals, "invalid_reply")
             return receipt
-        receipt.update(_facilitator_plan(reply["response"], prior, number, choose_order=choose_order))
+        receipt.update(_facilitator_plan(reply["response"], prior, number, choose_order=choose_order,
+                                        field_bytes=field_bytes))
         if receipt["status"] == "invalid_challenges":
             receipt.update(_completion_issue(reply))
     elif choose_order:
@@ -1893,6 +1913,8 @@ async def deliberate(
     refit_output_on_context_refusal: bool | None = None,
     tokenizer_seat_time_fraction: float | None = None,
     prior_ballot_field_bytes: int | None = None,
+    peer_ballot_field_bytes: int | None = None,
+    facilitator_ballot_field_bytes: int | None = None,
     include_prior_ballot_tally: bool | None = None,
     include_prior_citation_feedback: bool | None = None,
     citation_feedback_version: int | None = None,
@@ -2075,7 +2097,7 @@ async def deliberate(
         constrain_line_citations, strict_numbered_ballots, constrain_finding_lines, constrain_question_quotes,
         reserve_output_context, refit_output_on_context_refusal, tokenizer_seat_time_fraction,
         verified_reply_max_bytes,
-        prior_ballot_field_bytes, include_prior_ballot_tally,
+        prior_ballot_field_bytes, peer_ballot_field_bytes, facilitator_ballot_field_bytes, include_prior_ballot_tally,
         include_prior_citation_feedback, citation_feedback_version, include_prior_output_feedback, output_feedback_version,
         ballot_field_chars, ballot_max_citations,
         deduplicate_citations, fit_model_output, require_quote_citation_array, correct_citation_entries,
@@ -2085,10 +2107,16 @@ async def deliberate(
         raise ValueError("A continued council uses its saved generation policy")
     if enforce_output_budget is None and expected_roster is None:
         enforce_output_budget = True
-    if not (previous or ballot_retry) and expected_roster is None and output_budget_fit is None:
+    if not (previous or ballot_retry) and expected_roster is None:
         from wairu.config import load_default_config
 
-        output_budget_fit = load_default_config()["wairu"]["council"]["output_budget_fit"]
+        defaults = load_default_config()["wairu"]["council"]
+        if output_budget_fit is None:
+            output_budget_fit = defaults["output_budget_fit"]
+        if peer_ballot_field_bytes is None:
+            peer_ballot_field_bytes = defaults["peer_ballot_field_bytes"]
+        if facilitator_ballot_field_bytes is None:
+            facilitator_ballot_field_bytes = defaults["facilitator_ballot_field_bytes"]
     generation_policy = (previous.opened.get("generation_policy") if previous else
                          council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
                                                    context_preflight, structured_ballots, line_citations,
@@ -2102,6 +2130,8 @@ async def deliberate(
                                                    refit_output_on_context_refusal=refit_output_on_context_refusal,
                                                    tokenizer_seat_time_fraction=tokenizer_seat_time_fraction,
                                                    prior_ballot_field_bytes=prior_ballot_field_bytes,
+                                                   peer_ballot_field_bytes=peer_ballot_field_bytes,
+                                                   facilitator_ballot_field_bytes=facilitator_ballot_field_bytes,
                                                    include_prior_ballot_tally=include_prior_ballot_tally,
                                                    include_prior_citation_feedback=include_prior_citation_feedback,
                                                    citation_feedback_version=citation_feedback_version,
@@ -3219,6 +3249,12 @@ async def deliberate(
 
     seats_by_name = {seat.name: seat for seat in seats}
     prior_ballot_bytes = (generation_policy or {}).get("prior_ballot_field_bytes", 0)
+    peer_ballot_bytes = (generation_policy or {}).get("peer_ballot_field_bytes", 0)
+    facilitator_ballot_bytes = (generation_policy or {}).get("facilitator_ballot_field_bytes", 0)
+    # A new admission records audience limits even when both are disabled.
+    seat_brief_projection = bool(
+        {"peer_ballot_field_bytes", "facilitator_ballot_field_bytes"} & (generation_policy or {}).keys()
+    )
     include_prior_tally = (generation_policy or {}).get("include_prior_ballot_tally", False)
     include_citation_feedback = (generation_policy or {}).get("include_prior_citation_feedback", False)
     include_output_feedback = (generation_policy or {}).get("include_prior_output_feedback", False)
@@ -3326,7 +3362,7 @@ async def deliberate(
                 value["removed_source_outcomes"] = source_refresh["removed"][name]
         briefs = {
             name: json.dumps(value, ensure_ascii=False, sort_keys=sort_brief_keys)
-            if source_packet or blind_swarm is not None or prior_ballot_bytes or include_prior_tally
+            if seat_brief_projection or source_packet or blind_swarm is not None or prior_ballot_bytes or include_prior_tally
             else brief
             for name, value in seat_material.items()
         }
@@ -3356,9 +3392,10 @@ async def deliberate(
                     moderator_material["previous_round"] = scoped_linked_ballots(
                         previous_records, blind_origins, common, moderator_material, legacy_refresh=legacy_refresh,
                     )
-            if linked_ballots and (prior_agenda or prior_facilitator_start):
+            if (linked_ballots or facilitator_ballot_bytes) and (prior_agenda or prior_facilitator_start):
                 recorded = prior_agenda or prior_facilitator_start
-                moderator_brief = _facilitator_brief(moderator_material, number - 1, sort_brief_keys)
+                projected = _facilitator_material(moderator_material, number - 1, facilitator_ballot_bytes)
+                moderator_brief = json.dumps(projected, ensure_ascii=False, sort_keys=sort_brief_keys)
                 if recorded["brief_sha256"] != hashlib.sha256(moderator_brief.encode()).hexdigest():
                     raise ValueError("The recorded facilitator brief no longer matches the council's evidence grants")
             agenda = prior_agenda or await _facilitate(
@@ -3395,12 +3432,13 @@ async def deliberate(
                 if agenda["status"] == "published":
                     agenda["challenges"] = _facilitator_plan(
                         agenda["response"], moderator_material["previous_round"], number, choose_order=choose_order,
+                        field_bytes=facilitator_ballot_bytes,
                     )["challenges"]
             if choose_order:
                 if prior_agenda is not None:
                     checked_order = (
                         _facilitator_plan(agenda["response"], moderator_material["previous_round"], number,
-                                          choose_order=True)["voting_order"]
+                                          choose_order=True, field_bytes=facilitator_ballot_bytes)["voting_order"]
                         if agenda["status"] in ("published", "invalid_challenges")
                         else _voting_order(ordinals, agenda["status"])
                     )
@@ -3440,6 +3478,8 @@ async def deliberate(
                         )
                     elif source_packet:
                         visible = scoped_ballots(visible, source_packet, source_packet["seats"][name])
+                    if peer_ballot_bytes:
+                        visible = _excerpt_ballots(visible, peer_ballot_bytes)
                     briefs[name] = json.dumps(
                         {**seat_material[name], "earlier_ballots": visible},
                         ensure_ascii=False, sort_keys=sort_brief_keys,
@@ -3607,6 +3647,14 @@ def _visible_ballot_tally(ballots: list[dict]) -> dict:
     return {"votes": dict(votes), "non_votes": dict(non_votes)}
 
 
+def _ballot_prefix(text: str, field_bytes: int) -> tuple[str, int]:
+    raw = text.encode("utf-8")
+    if len(raw) <= field_bytes:
+        return text, 0
+    prefix = raw[:field_bytes].decode("utf-8", errors="ignore")
+    return prefix, len(raw) - len(prefix.encode("utf-8"))
+
+
 def _excerpt_ballots(ballots: list[dict], field_bytes: int) -> list[dict]:
     """Limit visible narrative fields while preserving seat, choice and scope."""
     projected = []
@@ -3617,11 +3665,10 @@ def _excerpt_ballots(ballots: list[dict], field_bytes: int) -> list[dict]:
         excerpts = {}
         omitted = {}
         for field in _BALLOT_EXPLANATIONS:
-            raw = ballot[field].encode("utf-8")
-            if len(raw) > field_bytes:
-                text = raw[:field_bytes].decode("utf-8", errors="ignore")
+            text, remaining = _ballot_prefix(ballot[field], field_bytes)
+            if remaining:
                 excerpts[field] = text
-                omitted[field] = len(raw) - len(text.encode("utf-8"))
+                omitted[field] = remaining
         if omitted:
             row = {**row, "ballot": {**ballot, **excerpts}, "omitted_narrative_bytes": omitted}
         projected.append(row)

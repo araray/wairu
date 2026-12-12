@@ -245,7 +245,7 @@ class CouncilReview:
                     "context_preflight", "structured_ballots",
                     "line_citations", "constrain_line_citations", "strict_numbered_ballots", "reserve_output_context",
                     "refit_output_on_context_refusal", "tokenizer_seat_time_fraction",
-                    "prior_ballot_field_bytes",
+                    "prior_ballot_field_bytes", "peer_ballot_field_bytes", "facilitator_ballot_field_bytes",
                     "include_prior_ballot_tally", "deduplicate_citations", "fit_model_output", "require_quote_citation_array",
                     "correct_citation_entries", "include_prior_citation_feedback", "citation_feedback_version",
                     "include_prior_output_feedback", "output_feedback_version",

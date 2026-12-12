@@ -1,5 +1,6 @@
 """Exercise recorded Council context refusals through a loopback vLLM route."""
 
+import hashlib
 import inspect
 import json
 import os
@@ -10,6 +11,105 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+
+
+def test_ordered_council_shares_bounded_ballots_with_sixteen_seats(tmp_path):
+    pytest.importorskip("openai")
+    from benchmarks import replacement as fixture
+
+    model, window = "ordered-window", 16384
+    seats = [f"reviewer-{index:02d}" for index in range(1, 17)]
+    explanation = ("α A documented observation and its complete supporting reasoning. " * 42).strip()
+    vote = dict(choice="A", rationale=explanation, strongest_objection=explanation, verification=explanation)
+    observations = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def respond(self, data):
+            encoded = data.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_GET(self):
+            self.respond(json.dumps({"object": "list", "data": [{"id": model, "max_model_len": window}]}))
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            rendered = json.dumps(body["messages"], ensure_ascii=False, sort_keys=True).encode()
+            brief = json.loads(next(row["content"] for row in body["messages"] if row["role"] == "user"))
+            tokens = (len(rendered) + 3) // 4
+            observations.append((self.path, tokens, hashlib.sha256(rendered).hexdigest(), brief))
+            if self.path == "/tokenize":
+                self.respond(json.dumps({"count": tokens, "max_model_len": window}))
+                return
+            assert self.path == "/v1/chat/completions"
+            answer = vote if "source_round" not in brief else {
+                "order": list(reversed(seats)), "reason": "Start with the last reviewer.", "challenges": [],
+            }
+            self.respond(fixture.completion(body, json.dumps(answer))[1])
+
+    command = Path(sys.executable).with_name("wairu")
+    grades = {}
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            for cap in (0, 512):
+                root = tmp_path / str(cap)
+                root.mkdir()
+                env = fixture.isolated_environment(root)
+                profile = root / "wairu.toml"
+                profile.write_text(
+                    '[llmcore]\ndefault_provider="serving"\n[providers.serving]\ntype="vllm"\n'
+                    f'base_url="http://127.0.0.1:{server.server_port}/v1"\n'
+                    f'default_model="{model}"\ntransport="httpx"\nrendered_chat_tokenizer=true\n'
+                    '[storage.vector]\ntype=""\n[embedding]\nenabled=false\n'
+                )
+                args = [
+                    "--config", str(profile), "council", "run", "--question", "Which design handles the fixture?",
+                    "--option", "A", "--option", "B", "--record", "--max-rounds", "2",
+                    "--order", "facilitator", "--knowledge", "latest", "--facilitator", f"serving:{model}",
+                    "--prior-ballot-field-bytes", "192", "--peer-ballot-field-bytes", str(cap),
+                    "--facilitator-ballot-field-bytes", str(cap), "--prompt-ballots", "--max-output-tokens", "2500",
+                    *(token for seat in seats for token in ("--seat", f"{seat}=serving:{model}")),
+                ]
+                observations.clear()
+                code, expired, output, error = fixture.invoke(command, args, env, root, 90)
+                assert code in (0, 1) and not expired, (output, error)
+                result = json.loads(output)
+                sent = [entry for entry in observations if entry[0] == "/v1/chat/completions"]
+                measured = {entry[2] for entry in observations if entry[0] == "/tokenize"}
+                assert all(entry[2] in measured for entry in sent)
+                counts = [sum(row["status"] == "voted" for row in record["seats"]) for record in result["rounds"]]
+                grades[cap] = {
+                    "votes_by_round": counts, "requests": len(sent),
+                    "maximum_measured_input": max(entry[1] for entry in observations),
+                    "facilitator_status": result["rounds"][1]["facilitation"]["status"],
+                }
+                if cap == 0:
+                    assert min(counts) < 16 and grades[cap]["facilitator_status"] == "failed"
+                    continue
+                assert counts == [16, 16] and len(sent) == 33
+                [facilitator] = [brief for _, _, _, brief in sent if "source_round" in brief]
+                assert [row["seat"] for row in facilitator["previous_round"]] == seats
+                assert result["rounds"][1]["voting_order"]["seats"] == list(reversed(seats))
+                assert result["rounds"][0]["seats"][0]["ballot"]["rationale"] == explanation
+                for _, _, _, brief in sent:
+                    sharing = brief["previous_round"] if "source_round" in brief else brief["earlier_ballots"]
+                    for row in sharing:
+                        assert row["ballot"]["choice"] == "A"
+                        text = row["ballot"]["rationale"]
+                        assert explanation.startswith(text) and 0 < len(text.encode()) <= cap
+                        assert row["omitted_narrative_bytes"]["rationale"] == len(explanation.encode()) - len(text.encode())
+        finally:
+            server.shutdown()
+            thread.join()
+    (tmp_path / "comparison.json").write_text(json.dumps(grades, indent=2))
 
 
 @pytest.mark.parametrize(

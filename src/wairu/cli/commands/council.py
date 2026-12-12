@@ -1298,6 +1298,8 @@ async def consult_options(
     structured_ballots: bool | None = None,
     line_citations: bool | None = None,
     prior_ballot_field_bytes: int | None = None,
+    peer_ballot_field_bytes: int | None = None,
+    facilitator_ballot_field_bytes: int | None = None,
     ballot_field_chars: int | None = None,
     ballot_max_citations: int | None = None,
     include_prior_citation_feedback: bool | None = None,
@@ -1597,6 +1599,7 @@ async def consult_options(
             max_output_tokens, count_reasoning_tokens, reasoning_tokens, context_preflight, structured_ballots,
             line_citations, settings=council_config, output_budget_fit=output_budget_fit,
             require_citations=require_citations, prior_ballot_field_bytes=prior_ballot_field_bytes,
+            peer_ballot_field_bytes=peer_ballot_field_bytes, facilitator_ballot_field_bytes=facilitator_ballot_field_bytes,
             ballot_field_chars=ballot_field_chars, ballot_max_citations=ballot_max_citations,
             include_prior_citation_feedback=include_prior_citation_feedback,
             include_prior_output_feedback=include_prior_output_feedback, enforce_output_budget=enforce_output_budget,
@@ -1610,7 +1613,8 @@ async def consult_options(
     elif any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, output_budget_fit, context_preflight,
         structured_ballots, line_citations,
-        max_parallel, prior_ballot_field_bytes, ballot_field_chars, ballot_max_citations,
+        max_parallel, prior_ballot_field_bytes, peer_ballot_field_bytes, facilitator_ballot_field_bytes,
+        ballot_field_chars, ballot_max_citations,
         include_prior_citation_feedback, include_prior_output_feedback, stop_on_transport_failure, enforce_output_budget,
     )):
         raise ValueError("The pinned worktree reviewer roster supplies its request limits")
@@ -2750,6 +2754,14 @@ def run(
     prior_ballot_field_bytes: int | None = typer.Option(
         None, "--prior-ballot-field-bytes", min=0,
         help="UTF-8 bytes per explanation from a prior ballot delivered to a voter. Zero keeps full text.",
+    ),
+    peer_ballot_field_bytes: int | None = typer.Option(
+        None, "--peer-ballot-field-bytes", min=0,
+        help="UTF-8 bytes per explanation shared with a later voter in the same round. Zero keeps full text.",
+    ),
+    facilitator_ballot_field_bytes: int | None = typer.Option(
+        None, "--facilitator-ballot-field-bytes", min=0,
+        help="UTF-8 bytes per explanation delivered to the facilitator. Zero keeps full text.",
     ),
     ballot_field_chars: int | None = typer.Option(
         None, "--ballot-field-chars", min=0, max=2**31 - 1,

@@ -382,8 +382,11 @@ def test_selective_retry_does_not_start_the_next_ordered_seat(workspace):
 
 @pytest.mark.parametrize("cut", ["facilitator.returned", "one"])
 def test_facilitator_order_recovery_reuses_the_saved_sequence(workspace, cut):
+    from wairu.sessions.journal import contract_digest
+
     opening = workspace / "order-opening.jsonl"
     args = [*open_args()[:-1], "--order", "facilitator", "--knowledge", "latest", "--record",
+            "--peer-ballot-field-bytes", "2", "--facilitator-ballot-field-bytes", "2",
             "--trace-file", str(opening)]
     with stopped_command(workspace, args, cut):
         assert sent(workspace) == (["one", "two", "moderator"] if cut == "facilitator.returned"
@@ -391,7 +394,9 @@ def test_facilitator_order_recovery_reuses_the_saved_sequence(workspace, cut):
     [row] = invoke(["council", "list"])
     saved = invoke(["council", "show", row["id"]])
     assert [slot["seat"] for slot in saved["unconfirmed"]] == (["lead"] if cut == "one" else [])
-    resume = ["council", "resume", row["id"]]
+    profile = workspace / "override.toml"
+    profile.write_text("[wairu.council]\npeer_ballot_field_bytes = 0\nfacilitator_ballot_field_bytes = 0\n")
+    resume = ["--config", str(profile), "council", "resume", row["id"]]
     if cut == "one":
         invoke(resume, error="unconfirmed")
         resume.extend(["--retry-unknown-at", str(saved["through_seq"])])
@@ -401,8 +406,20 @@ def test_facilitator_order_recovery_reuses_the_saved_sequence(workspace, cut):
     assert memo["voting_order"] == {"seats": ["reviewer", "lead"], "source": "facilitator", "reason": "Lead with dissent."}
     assert [seat["seat"] for seat in memo["seats"]] == ["lead", "reviewer"]
     briefs = [json.loads(line)[-1] for line in (workspace / "calls").read_text().splitlines()]
+    moderator_ballots = json.loads(briefs[2])["previous_round"]
+    assert [ballot["ballot"]["strongest_objection"] for ballot in moderator_ballots] == ["Ri", "Ri"]
+    assert moderator_ballots[1]["omitted_narrative_bytes"]["strongest_objection"] == 3
     assert json.loads(briefs[3])["earlier_ballots"] == []
     assert [row["seat"] for row in json.loads(briefs[-1])["earlier_ballots"]] == ["reviewer"]
+    lead = json.loads(briefs[-1])
+    assert lead["earlier_ballots"][0]["ballot"]["rationale"] == "Go"
+    challenge = lead["facilitator_question"]
+    assert challenge["source_text"] == "Ri" and challenge["source_omitted_bytes"] == 3
+    original = memo["rounds"][0]["seats"][1]
+    assert original["ballot"]["strongest_objection"] == "Risk."
+    assert challenge["source_sha256"] == contract_digest({"round": 1, **{
+        key: original[key] for key in ("seat", "status", "ballot")
+    }})
     if cut == "one":
         assert briefs[-1] == briefs[-2]
     timeline = invoke(["trace", "timeline", str(opening), str(continuation)])

@@ -106,6 +106,10 @@ def council_generation_lines(generation: dict | None) -> list[str]:
     lines.append("Context preflight enabled" if generation["context_preflight"] else "Context preflight disabled")
     if field_bytes := generation.get("prior_ballot_field_bytes"):
         lines.append(f"Prior ballot excerpts · up to {field_bytes:,} bytes per explanation")
+    if field_bytes := generation.get("peer_ballot_field_bytes"):
+        lines.append(f"Same-round ballot excerpts · up to {field_bytes:,} bytes per explanation")
+    if field_bytes := generation.get("facilitator_ballot_field_bytes"):
+        lines.append(f"Facilitator ballot excerpts · up to {field_bytes:,} bytes per explanation")
     if field_chars := generation.get("ballot_field_chars"):
         lines.append(f"Ballot text · up to {field_chars:,} characters per explanation")
     if max_citations := generation.get("ballot_max_citations"):
