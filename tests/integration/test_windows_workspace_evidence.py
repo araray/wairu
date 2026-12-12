@@ -12,6 +12,11 @@ from types import SimpleNamespace
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.council_sources import freeze_sources
 from wairu.sessions.workflow_maps import freeze_items, require_item_revision
+from wairu.sessions.worktree_verifiers import (
+    COUNTER_REPORT,
+    collect_verifier_counters,
+    verifier_environment,
+)
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires Windows filesystem semantics")
@@ -26,6 +31,14 @@ class TestWindowsWorkspaceEvidence(unittest.TestCase):
         self.source = self.sources / "note.txt"
         self.content = "prefix\r\ncité 😀\r\n".encode()
         self.source.write_bytes(self.content)
+
+    def junction(self, link: Path, destination: Path) -> None:
+        result = subprocess.run(
+            [os.environ["COMSPEC"], "/d", "/c", "mklink", "/J", str(link), str(destination)],
+            capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.addCleanup(link.rmdir)
 
     def test_mapped_discovery_freezes_the_exact_revision_and_rejects_a_later_edit(self):
         host = SimpleNamespace(root=self.workspace, target=lambda name: str(Path(name).resolve()))
@@ -49,13 +62,7 @@ class TestWindowsWorkspaceEvidence(unittest.TestCase):
         outside.mkdir()
         private = outside / self.source.name
         private.write_bytes(b"private\r\nprivate\r\n")
-        junction = self.workspace / "junction"
-        result = subprocess.run(
-            [os.environ["COMSPEC"], "/d", "/c", "mklink", "/J", str(junction), str(outside)],
-            capture_output=True, timeout=10,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.addCleanup(junction.rmdir)
+        self.junction(self.workspace / "junction", outside)
 
         with chdir(self.workspace):
             packet = cite("docs/note.txt")
@@ -70,3 +77,23 @@ class TestWindowsWorkspaceEvidence(unittest.TestCase):
             for source in ("junction/note.txt", "docs/note.txt.", "docs/.. /outside/note.txt"):
                 with self.subTest(source=source), self.assertRaisesRegex(ValueError, "Cannot verify workspace text file"):
                     cite(source)
+
+    def test_verifier_report_preserves_counters_and_rejects_a_redirected_path(self):
+        scratch = self.root / "verifier"
+        scratch.mkdir()
+        _, report = verifier_environment(scratch, COUNTER_REPORT)
+        missing = {"state": "passed"}
+        collect_verifier_counters(missing, report)
+        self.assertEqual(missing, {"state": "unavailable", "report_error": "missing"})
+
+        report.write_bytes(b'{"version":1,"counters":{"tests_passed":2}}')
+        passed = {"state": "passed"}
+        collect_verifier_counters(passed, report)
+        self.assertEqual(passed, {"state": "passed", "counters": {"tests_passed": 2}})
+
+        replacement = scratch.with_name("replacement")
+        scratch.rename(replacement)
+        self.junction(scratch, replacement)
+        redirected = {"state": "passed"}
+        collect_verifier_counters(redirected, report)
+        self.assertEqual(redirected, {"state": "unavailable", "report_error": "invalid"})

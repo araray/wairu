@@ -8,6 +8,7 @@ import tomllib
 from pathlib import Path
 
 from wairu.git_environment import repository_environment
+from wairu.plugins.workspace import open_canonical_file, supports_nofollow_reads
 from wairu.sessions.journal import contract_digest
 
 PROFILED_WORKTREE_CATEGORY = "worktree-profiled"
@@ -61,8 +62,9 @@ def valid_verifier_counters(counters):
 def read_verifier_counters(path: Path) -> dict:
     from wairu.sessions.response_schema import _unique_fields
 
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
+    if not supports_nofollow_reads():
+        raise ValueError("Verifier reports require filesystem support for no-follow opens")
+    with open_canonical_file(path) as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError("The verifier report must be a regular file")
         payload = stream.read(_REPORT_BYTES + 1)
@@ -79,7 +81,7 @@ def read_verifier_counters(path: Path) -> dict:
 def verifier_environment(directory: Path, report=None):
     env = repository_environment()
     env.pop(COUNTER_REPORT_ENV, None)
-    path = directory / "report.json" if report == COUNTER_REPORT else None
+    path = directory.resolve(strict=True) / "report.json" if report == COUNTER_REPORT else None
     if path is not None:
         env[COUNTER_REPORT_ENV] = str(path)
     return env, path
