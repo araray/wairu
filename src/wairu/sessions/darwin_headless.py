@@ -323,6 +323,7 @@ async def run_headless_darwin_turn(
         observe_file_edits = interactive is not None and darwin_config.get("repl_observe_file_edits") is True
         read_observation_bytes = read_observation_limit(darwin_config) if interactive is not None else 0
         shared_review_bytes = darwin_config.get("repl_shared_approval_bytes") if interactive is not None else None
+        record_due_local_hooks = interactive is not None and recording.opening.get("local_hook_recovery") is True
         runtime = contract_digest({"agents": llmcore.config.get("agents", {}), "tools": [
             {"name": tool.name, "schema": tool_argument_schema(tool), "authority": darwin_tool_metadata(tool),
              "idempotent": tool.idempotent}
@@ -331,6 +332,7 @@ async def run_headless_darwin_turn(
            **({"edit_observation": 1} if observe_file_edits else {}),
            **({"read_observation_bytes": read_observation_bytes} if read_observation_bytes else {}),
            **({"reflect_initial_context": True} if reflect_context else {}),
+           **({"local_hook_recovery": 1} if record_due_local_hooks else {}),
            **({"shared_darwin_reviews": 1} if shared_review_bytes is not None else {})})
         if earlier.get("runtime", runtime) != runtime:
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
@@ -385,6 +387,7 @@ async def run_headless_darwin_turn(
         effects = DarwinEffectCheckpoint(
             recording, Path(recording.writer.workspace), session_id,
             turn_id=recording.writer.id, record_tool_hooks=interactive is not None,
+            record_due_local_hooks=record_due_local_hooks,
             safe_shell_text=safe_shell_text, safe_hook_evidence=safe_hook_evidence,
             shell_feedback_chars=checkpoint_limits["max_observation_chars"],
             observe_shell_results=supports_observe_resume,

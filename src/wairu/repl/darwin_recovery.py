@@ -387,6 +387,7 @@ async def start_recorded_darwin(
             "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
             "options": options, "verifier_arguments": verifier.arguments if verifier else None,
             "max_model_attempts": limits.max_model_attempts if limits else None,
+            **({"local_hook_recovery": True} if getattr(session._hook_runner, "has_post_tool", False) else {}),
             **({"display_prompt": display_prompt} if display_prompt is not None else {}),
             **({"background_reply": background_reply.provenance} if background_reply else {}),
             **({"verify_after_edits": paths} if paths else {}),

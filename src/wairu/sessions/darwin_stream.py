@@ -1536,8 +1536,10 @@ def build_darwin_tool_handler(
             _emit_outcome(on_outcome, name, False, False, denied=True)
             raise PermissionError("The coordination grant closed or changed before dispatch.")
         has_post_hook = getattr(runner, "has_post_tool", False)
-        local_post_hook = ((risk, runner.post_tool_scope())
-                           if has_post_hook and hook_checkpoint is not None and isinstance(runner, HookRunner) else None)
+        local_post_hook = None
+        if (effects is not None and effects.record_due_local_hooks
+                and has_post_hook and hook_checkpoint is not None and isinstance(runner, HookRunner)):
+            local_post_hook = (risk, runner.post_tool_scope())
         if effects is not None:
             tool_hooks = getattr(runner, "has_pre_tool", False) or has_post_hook
             # Recorded hooks establish the order: the pre-hook settled before

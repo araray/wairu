@@ -240,6 +240,8 @@ class DarwinRecording:
                 raise ValueError("Invalid recorded Darwin editor authority.")
             if SHARED_PROVIDER_RETRY in body and (not interactive or body[SHARED_PROVIDER_RETRY] is not True):
                 raise ValueError("Invalid recorded Darwin provider recovery authority.")
+            if "local_hook_recovery" in body and (not interactive or body["local_hook_recovery"] is not True):
+                raise ValueError("Invalid recorded Darwin local hook policy.")
             if SHARED_DARWIN_PAUSE in body and (not interactive or body[SHARED_DARWIN_PAUSE] is not True):
                 raise ValueError("Invalid recorded Darwin pause authority.")
             if "darwin_questions" in body:

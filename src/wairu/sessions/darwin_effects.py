@@ -110,7 +110,7 @@ class DarwinEffectCheckpoint:
 
     def __init__(
         self, manager: Any, workspace: Path, session_id: str, *,
-        turn_id: str | None = None, record_tool_hooks: bool = False,
+        turn_id: str | None = None, record_tool_hooks: bool = False, record_due_local_hooks: bool = False,
         safe_shell_text=None, safe_hook_evidence=None, shell_feedback_chars: int = 0,
         observe_shell_results: bool = False,
         observe_file_edits: bool = False,
@@ -124,6 +124,7 @@ class DarwinEffectCheckpoint:
         self.session_id = session_id
         self.turn_id = turn_id
         self.record_tool_hooks = record_tool_hooks
+        self.record_due_local_hooks = record_due_local_hooks
         self._safe_shell_text = safe_shell_text
         self._safe_hook_evidence = safe_hook_evidence
         self._shell_feedback_chars = shell_feedback_chars
