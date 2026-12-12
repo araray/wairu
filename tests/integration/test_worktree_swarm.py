@@ -39,6 +39,12 @@ async def add(self, kind, key, **body):
                 os.killpg(os.getpid(), signal.SIGKILL)
             await asyncio.sleep(0.02)
     await original(self, kind, key, **body)
+    if os.getenv("DRIFT_REVIEWED_FILES") and kind == "approval.decided" and body.get("approved"):
+        if body.get("call_id") == "stale":
+            for relative in os.environ["DRIFT_REVIEWED_FILES"].split(","):
+                file = self.worker.checkout.root / relative
+                with file.open("a") as stream:
+                    stream.write("Preserve the operator's new line.\\n")
     if (os.getenv("CUT_REQUIRED_EDIT_RETRY") and kind == "turn.opened"
         and body["prompt"].startswith(("Wairu has recorded no successful edit",
                                        "The worktree matches its admitted checkout after the earlier edits."))):
@@ -1159,6 +1165,7 @@ def test_fresh_required_writer_can_start_focused(tmp_path, opening_reads):
     "zero-multi-revision-applied-restart", "zero-multi-revision-applied-drift-restart",
     "zero-multi-revision-installed-restart", "zero-multi-revision-partial-restart",
     "zero-multi-revision-duplicate", "zero-multi-revision-different-path",
+    "reviewed-single", "reviewed-batch-restart", "reviewed-disabled",
 ])
 def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
     from benchmarks import replacement as fixture
@@ -1173,9 +1180,11 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
     (origin / "assigned.txt").write_text(assigned_text)
     other_text = "Another file in the ordinary workspace.\n"
     (origin / "other.txt").write_text(other_text)
-    zero_opening = case.startswith("zero-")
+    reviewed = case.startswith("reviewed-")
+    drift = "Preserve the operator's new line.\n" if reviewed else ""
+    zero_opening = case.startswith("zero-") or reviewed
     phase_offset = 2 if zero_opening else 0
-    multi_revision = case.startswith("zero-multi-revision-")
+    multi_revision = case.startswith("zero-multi-revision-") or case == "reviewed-batch-restart"
     read_restart = case in {"zero-multi-revision-read-restart", "zero-multi-revision-inline-read-restart"}
     projected_guidance = case == "zero-multi-revision-read-restart"
     operator_notice = "Keep both current revisions tied to the approved edit."
@@ -1188,7 +1197,7 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
     missing = case.startswith("zero-missing-")
     blob_revision = case == "zero-blob-revision"
     unowned = case == "zero-missing-unowned"
-    stale = missing or multi_revision or blob_revision or case.startswith("stale-") or case == "zero-stale-restart"
+    stale = missing or multi_revision or blob_revision or reviewed or case.startswith("stale-") or case == "zero-stale-restart"
     batch_anchor = case.startswith("batch-anchor")
     batch_edit = missing or multi_revision or blob_revision or batch_anchor or case in {"stale-batch", "stale-restart", "stale-disabled"}
     disabled = case.endswith("disabled")
@@ -1230,6 +1239,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                 assert "read_file_lines" not in catalog
                 if zero_opening:
                     assert set(catalog) == {"edit_file", "patch_file", "patch_files"}
+                if reviewed:
+                    return revision_edit("stale", byte_revision(assigned_text.encode()))
                 if multi_revision:
                     first = {**other_edit, "expected_revision": "sha256:" + "f" * 64}
                     second = assigned_edit(None)
@@ -1258,7 +1269,7 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                                               "edits": [{"old": "Retired anchor.", "new": "Updated anchor."}]}
             if step == 4:
                 pair = fixture.native_feedback(messages, "stale")
-                assert (checkout / "other.txt").read_text() == other_text
+                assert (checkout / "other.txt").read_text() == other_text + (drift if multi_revision else "")
                 assert (checkout / "assigned.txt").read_text().splitlines()[1] == "Exact existing anchor."
                 if multi_revision:
                     assert "One read_file_lines call" not in pair[-1][1] and "read_file_lines" not in catalog
@@ -1353,6 +1364,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                            + "[wairu.subagents]\nrequired_edit_retry_turns=1\nmax_tool_rounds_per_iteration=5\n"
                            + ("[wairu.plugins.files]\nbatch_reads=true\n" if multi_revision else ""))
         checkout = tmp_path / "writer"
+        if reviewed:
+            env["DRIFT_REVIEWED_FILES"] = "assigned.txt,other.txt" if multi_revision else "assigned.txt"
 
         def cli(*args, cut=False):
             cut_env = {"CUT_FOCUSED_READ": cut} if cut else {}
@@ -1402,6 +1415,13 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
                 assert code == 0, error
             if applied_drift:
                 (checkout / "other.txt").write_text("Changed by the operator after the patch.\n")
+            if reviewed:
+                unrelated = checkout / "unrelated.txt"
+                unrelated.write_text("Unadmitted content.\n")
+                code, _, error = cli("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+                assert code == 2 and "checkout changed after admission" in error
+                assert len(script.requests) == cut_step - phase_offset
+                unrelated.unlink()
             code, result, error = cli("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         assert code == (1 if applied_drift or partial_restart else 0), error
         [member] = result["members"]
@@ -1428,12 +1448,30 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
         assert (checkout / "assigned.txt").read_text().splitlines()[1] == (
             "Updated anchor." if complete else "Exact existing anchor."
         )
+        if reviewed:
+            from wairu.sessions.journal import SessionJournal
+
+            assert (checkout / "assigned.txt").read_text().endswith(drift)
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            [turn] = journal.streams(str(origin), "swarm-turn")
+            events = list(journal.replay(str(origin), "swarm-turn", turn["id"]))
+            [old_edit] = [row for row in events if row["kind"] == "tool.result" and row["body"]["result"]["call_id"] == "stale"]
+            assert old_edit["body"]["executed"] is False
+            assert all(row["body"].get("call_id") != "stale" for row in events if row["kind"] == "effect.started")
+            assert [row["body"]["call_id"] for row in events if row["kind"] == "approval.decided"] == (
+                ["stale", "fixed"] if complete else ["stale"]
+            )
+            failure = old_edit["body"]["result"]
+            if complete:
+                assert failure["focused_after_review"] and failure["focused_review_checkpoint"]["head"]
+            else:
+                assert failure["error_code"] == "stale_target" and "focused_after_review" not in failure
         assert (origin / "assigned.txt").read_text().splitlines()[1] == "Exact existing anchor."
         if ambiguous:
             assert (checkout / "assigned.txt").read_text().splitlines()[3] == "Exact existing anchor."
         assert (checkout / "other.txt").read_text() == (
             other_text.replace("Another file", "Updated file") if complete and batch_edit else other_text
-        )
+        ) + (drift if multi_revision else "")
         assert (origin / "other.txt").read_text() == other_text
         if read_restart:
             session = tmp_path / "sessions" / f"{member['result']['session_id']}.json"

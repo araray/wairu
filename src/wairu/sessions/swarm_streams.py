@@ -58,7 +58,7 @@ from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, re
 from wairu.sessions.swarm_retry import WORKER_FEEDBACK_PENDING, parent_retry_admission
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute
 from wairu.sessions.swarm_submissions import admitted_draft_check
-from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WorkerCheckout, required_edit_members
+from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WorkerCheckout, _valid_checkpoint, required_edit_members
 from wairu.sessions.tool_outcomes import (
     BATCH_PATCH_REVISION_POLICY,
     FOCUSED_ANCHOR_READ,
@@ -437,6 +437,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 validate_batch_event(self, kind, body)
             elif "darwin_blocked_by" in body:
                 raise ValueError("Darwin skips require a recorded native batch")
+        if kind == "tool.result" and {"focused_after_review", "focused_review_checkpoint"} & body["result"].keys():
+            self._validate_review_reread(body)
         if kind == "attempt.buffered_retry" and not self.buffered_retry_scope(body.get("failure")):
             raise ValueError("Invalid buffered worker retry authorization")
         if kind == "turn.opened":
@@ -516,6 +518,11 @@ class RecordedWorkerTurn(CodingReceipts):
                 or self.worker.checkout is None
             ):
                 raise ValueError("Patch revision recovery requires an admitted focused Lite writer")
+            if "focused_review_read_retry" in body and (
+                body["focused_review_read_retry"] is not True
+                or body.get("host_tool_validation") not in FOCUSED_PATCH_REVISION_POLICIES
+            ):
+                raise ValueError("Reviewed revision recovery requires an admitted focused Lite writer")
             if "focus_failed_draft" in body and (
                 body["focus_failed_draft"] is not True or self.worker.engine is not None
                 or self.worker.checkout is None or self.worker.draft_check is None
@@ -852,7 +859,8 @@ class RecordedWorkerTurn(CodingReceipts):
             )
         )
 
-    def focused_edit_read_candidate(self, step: int, call: dict, path: str | None, *, reason: str) -> bool:
+    def focused_edit_read_candidate(self, step: int, call: dict, path: str | None, *, reason: str,
+                                    after_review: bool = False) -> bool:
         if not isinstance(path, str) or not path:
             return False
         if not self.may_offer_focused_edit_read(step, reason=reason):
@@ -860,7 +868,20 @@ class RecordedWorkerTurn(CodingReceipts):
         if len(self.steps.get(step, {}).get("calls", ())) != 1:
             return False
         key = self.call_key(step, call["id"])
-        if key in self.requests or key in self.approvals or key in self.effects:
+        if key in self.effects:
+            return False
+        if after_review:
+            approval = self.approvals.get(key, {})
+            if (reason != FOCUSED_REVISION_READ or not self.opened.get("focused_review_read_retry")
+                    or approval.get("approved") is not True):
+                return False
+            images = approval.get("files") or [approval.get("file") or {}]
+            target = self.worker.checkout.root / path
+            if not self.worker.checkout.owns(target) or not any(
+                image.get("before") not in (None, "absent") and Path(image["path"]) == target for image in images
+            ):
+                return False
+        elif key in self.requests or key in self.approvals:
             return False
         arguments = call["arguments"]
         if call["name"] in {"patch_file", "edit_file"}:
@@ -871,6 +892,24 @@ class RecordedWorkerTurn(CodingReceipts):
             return False
         return any(isinstance(row, dict) and row.get("path") == path for row in arguments["files"])
 
+    def _validate_review_reread(self, body: dict) -> None:
+        result, step = body["result"], body.get("step")
+        calls = self.steps.get(step, {}).get("calls", ())
+        paths = result.get("focused_read_paths", [result.get("focused_read_path")])
+        if (result.get("focused_after_review") is not True or result.get("error_code") != FOCUSED_REVISION_READ
+                or result.get("success") is not False or body.get("executed") is not False or body.get("pending") is not None
+                or len(calls) != 1 or calls[0]["id"] != result.get("call_id")
+                or not isinstance(paths, list) or not paths or not all(
+                    self.focused_edit_read_candidate(step, calls[0], path, reason=FOCUSED_REVISION_READ, after_review=True)
+                    for path in paths)):
+            raise ValueError("The worker's focused reread does not match an invalidated file approval")
+        if "focused_review_checkpoint" in result:
+            checkpoint = result["focused_review_checkpoint"]
+            checkout = self.worker.checkout
+            if (not _valid_checkpoint(checkpoint)
+                    or checkpoint["head"] != checkout.binding.get("checkpoint", {}).get("head", checkout.binding["base"])):
+                raise ValueError("The reviewed source refresh does not match the registered checkout")
+
     def focused_edit_read_paths(self, step: int) -> tuple[str, ...]:
         if step <= 0:
             return ()
@@ -879,10 +918,13 @@ class RecordedWorkerTurn(CodingReceipts):
             return ()
         call = calls[0]
         key = self.call_key(step - 1, call["id"])
-        result = self.results.get(key, {}).get("result", {})
+        saved = self.results.get(key, {})
+        result = saved.get("result", {})
         code = result.get("error_code")
-        if result.get("success") is not False or code not in {FOCUSED_ANCHOR_READ, FOCUSED_REVISION_READ}:
+        if (saved.get("executed") is not False or result.get("success") is not False
+                or code not in {FOCUSED_ANCHOR_READ, FOCUSED_REVISION_READ}):
             return ()
+        after_review = result.get("focused_after_review") is True
         if "focused_read_paths" in result:
             from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT
 
@@ -890,14 +932,16 @@ class RecordedWorkerTurn(CodingReceipts):
             if (self.opened.get("host_tool_validation") != BATCH_PATCH_REVISION_POLICY
                     or call["name"] != PATCH_FILES or code != FOCUSED_REVISION_READ or not isinstance(paths, list)
                     or not 2 <= len(paths) <= READ_FILE_RANGES_LIMIT
-                    or not all(self.focused_edit_read_candidate(step - 1, call, path, reason=code) for path in paths)
+                    or not all(self.focused_edit_read_candidate(step - 1, call, path, reason=code,
+                                                                after_review=after_review) for path in paths)
                     or len(set(paths)) != len(paths)):
                 raise ValueError("Invalid recorded scope for batched patch revision recovery")
             return tuple(paths)
         path = result.get("focused_read_path")
         if code == FOCUSED_ANCHOR_READ and call["name"] in {"patch_file", "edit_file"}:
             path = call["arguments"].get("path")
-        return (path,) if self.focused_edit_read_candidate(step - 1, call, path, reason=code) else ()
+        return (path,) if self.focused_edit_read_candidate(step - 1, call, path, reason=code,
+                                                         after_review=after_review) else ()
 
     def settled_focused_patch_read(self, step: int) -> tuple[str, ...]:
         """Return the saved scope of a completed batched revision read."""
@@ -1121,6 +1165,7 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"focused_revision_read_retry": True} if (
                 focused_revision_read_retry and focused_edits
             ) else {}),
+            **({"focused_review_read_retry": True} if validation_policy in FOCUSED_PATCH_REVISION_POLICIES else {}),
             **({"focus_failed_draft": True} if (
                 self.worker.engine is None and self.worker.checkout is not None and self.worker.draft_check is not None
                 and self.worker.required_edit_focus_read_rounds is not None

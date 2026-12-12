@@ -515,8 +515,30 @@ class WorkerCheckout:
             manifest = self.worktrees._events(self.binding["assignment"])[0]["body"]
             if self.worktrees._ref(manifest["target"]) != checkpoint["head"]:
                 raise ValueError("The goal target changed after its baseline check")
-        if self.worktrees.worker_checkpoint(self.binding) != checkpoint:
+        current = self.worktrees.worker_checkpoint(self.binding)
+        if current == checkpoint:
+            return
+        with self.worktrees.journal.transaction() as db:
+            review = db.execute("""SELECT json_extract(e.body,'$.result.focused_review_checkpoint') AS pin
+                FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+                JOIN events e ON e.stream=s.id AND e.kind='tool.result'
+                WHERE s.workspace=? AND s.parent=? AND s.category='swarm-turn'
+                AND json_extract(opening.body,'$.worker.batch')=? AND json_extract(opening.body,'$.worker.member')=?
+                AND json_extract(opening.body,'$.worker.origin')=?
+                AND json_extract(opening.body,'$.focused_review_read_retry')=1
+                AND json_extract(e.body,'$.executed')=0
+                AND json_extract(e.body,'$.result.focused_after_review')=1
+                AND json_type(e.body,'$.result.focused_review_checkpoint')='object'
+                ORDER BY opening.rowid DESC, e.seq DESC LIMIT 1
+            """, (workspace, parent, batch, member, origin)).fetchone()
+        if review is None or current != json.loads(review["pin"]):
             raise ValueError("The worker's checkout changed after admission")
+
+    def verify_review_drift(self, sources: dict[str, str]) -> dict | None:
+        checkpoint = self.baseline or self.edit_baseline or self.binding.get("checkpoint")
+        if checkpoint is not None:
+            return self.worktrees.verify_review_drift(self.binding, checkpoint, sources)
+        return None
 
     def owns(self, path: Path) -> bool:
         if not path.is_relative_to(self.root):

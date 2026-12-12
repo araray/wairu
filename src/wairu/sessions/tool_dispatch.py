@@ -1312,6 +1312,44 @@ def _stale_edit_targets(definition, call, request) -> tuple[str, ...] | None:
     return None
 
 
+def _reviewed_stale_sources(definition, call, review, stale_targets, checkout) -> dict[str, str]:
+    """Match changed pre-images to existing source operands in the approved checkout."""
+    batch = bound_patch(definition)
+    if batch is not None:
+        if batch.worker_checkout is not checkout:
+            return {}
+        resolve = batch.resolve
+        wanted = {checkout.root / path for path in stale_targets}
+        images = {Path(image["path"]): image for image in review["files"]}
+        proposed = [row["path"] for row in call["arguments"]["files"]]
+    else:
+        owner = definition.handler.__self__
+        if getattr(owner, "worker_checkout", None) is not checkout:
+            return {}
+        resolve = owner._resolve
+        image = review["file"]
+        target = Path(image["path"])
+        wanted = {target}
+        images = {target: image}
+        proposed = [call["arguments"]["path"]]
+    sources = {}
+    for path in proposed:
+        target = checkout.root / path
+        if target not in wanted:
+            continue
+        before = (images.get(target) or {}).get("before")
+        if before in (None, "absent"):
+            return {}
+        try:
+            if resolve(path, write=True) != target or not target.is_file():
+                return {}
+        except (OSError, ValueError):
+            return {}
+        sources[path] = before
+    # A changed destination or new-file operand needs a different proposal.
+    return sources if len(sources) == len(wanted) else {}
+
+
 def _with_literal_edit_feedback(receipts, step, call, result):
     if call["name"] not in {"edit_file", "patch_file"} or result.get("success") is not True:
         return result
@@ -6933,7 +6971,7 @@ class ToolDispatcher:
             message += f" Candidate lines at the rejected edit's revision include {lines}."
         return message
 
-    def _focused_edit_feedback(self, entries, receipts, step, call, error):
+    def _focused_edit_feedback(self, entries, receipts, step, call, error, *, after_review=False):
         if not isinstance(receipts, RecordedWorkerTurn):
             return None
         if (isinstance(error, PatchRevisionRequired)
@@ -6941,7 +6979,8 @@ class ToolDispatcher:
             return None
         if isinstance(error, PatchSourceRevisions):
             if (not self._focused_patch_range_reader(entries, receipts) or not all(
-                receipts.focused_edit_read_candidate(step, call, path, reason=FOCUSED_REVISION_READ) for path in error.paths
+                receipts.focused_edit_read_candidate(step, call, path, reason=FOCUSED_REVISION_READ,
+                                                     after_review=after_review) for path in error.paths
             )):
                 return None
             message = (
@@ -6957,22 +6996,51 @@ class ToolDispatcher:
         else:
             return None
         if (
-            not receipts.focused_edit_read_candidate(step, call, error.read_path, reason=reason)
+            not receipts.focused_edit_read_candidate(step, call, error.read_path, reason=reason,
+                                                     after_review=after_review)
             or not self._focused_edit_reader(entries, receipts)
         ):
             return None
         if reason == FOCUSED_ANCHOR_READ:
             message = self._focused_anchor_message(f"No edits were applied. {error}", error.locations)
         else:
-            cause = (
-                "The existing patch source requires expected_revision."
-                if isinstance(error, PatchRevisionRequired) else "The file revision differs from the proposal."
-            )
+            if after_review:
+                cause = "The reviewed file revision changed before dispatch."
+            elif isinstance(error, PatchRevisionRequired):
+                cause = "The existing patch source requires expected_revision."
+            else:
+                cause = "The file revision differs from the proposal."
             message = (
                 f"{cause} No edit was applied. One read_file_lines call is available next for the rejected source. "
                 "Read a small window at the intended edit, then use that file's current revision in a fresh proposal."
             )
         return {**tool_failure(reason, message), "focused_read_path": error.read_path}
+
+    async def _focused_review_feedback(self, entries, receipts, step, call, definition, review, stale_targets):
+        if (not isinstance(receipts, RecordedWorkerTurn) or not receipts.opened.get("focused_review_read_retry")
+                or not receipts.may_offer_focused_edit_read(step, reason=FOCUSED_REVISION_READ)):
+            return None
+        from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT
+
+        checkout = receipts.worker.checkout
+        sources = await asyncio.to_thread(_reviewed_stale_sources, definition, call, review, stale_targets, checkout)
+        paths = tuple(sources)
+        if not 1 <= len(paths) <= READ_FILE_RANGES_LIMIT:
+            return None
+        if len(paths) > 1 and receipts.opened.get("host_tool_validation") != BATCH_PATCH_REVISION_POLICY:
+            return None
+        error = StaleProposalRevision("Reviewed file changed", paths[0]) if len(paths) == 1 else PatchSourceRevisions(paths)
+        feedback = self._focused_edit_feedback(entries, receipts, step, call, error, after_review=True)
+        if feedback is None:
+            return None
+        revisions = {(checkout.root / path).relative_to(checkout.root).as_posix(): revision
+                     for path, revision in sources.items()}
+        try:
+            checkpoint = await asyncio.to_thread(checkout.verify_review_drift, revisions)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            checkpoint = None
+        return {**feedback, "focused_after_review": True,
+                **({"focused_review_checkpoint": checkpoint} if checkpoint is not None else {})}
 
     def _advise_native_reads(self, call, definition, source, entries, receipts, step, advertised, version):
         if (version is None or not self.coding_loop or receipts is None or not receipts.step_scoped
@@ -7190,6 +7258,9 @@ class ToolDispatcher:
             stale_targets = await asyncio.to_thread(_stale_edit_targets, definition, call, edit_review)
         invalidated = stale_targets is not None
         if invalidated:
+            feedback = await self._focused_review_feedback(
+                tool_entries, receipts, step, call, definition, edit_review, stale_targets,
+            )
             if stale_targets:
                 from wairu.sessions.session_redaction import redact_known_secrets
 
@@ -7201,7 +7272,7 @@ class ToolDispatcher:
                 message = "The reviewed file changed. Re-read the affected files and propose a new edit."
             result = {
                 "tool_name": call["name"], "call_id": call_id,
-                **tool_failure("stale_target", message),
+                **(feedback or tool_failure("stale_target", message)),
             }
         elif program and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ()):
             if moderation_reason is not None:
@@ -8546,16 +8617,30 @@ class ToolDispatcher:
             ):
                 await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
 
-            if ((receipts or approved_arguments_sha256) and tool_source is None and expected_post and local_edit(tool_def)
-                    and not await asyncio.to_thread(
-                        mutation_preview_is_current, call["name"], call["arguments"], tool_def, preview,
-                    )):
+            stale_review = None
+            stale_targets = None
+            if (batch is not None and isinstance(receipts, RecordedWorkerTurn)
+                    and receipts.opened.get("focused_review_read_retry")):
+                stale_review = {"files": preview.files}
+                stale_targets = await asyncio.to_thread(_stale_edit_targets, tool_def, call, stale_review)
+            elif ((receipts or approved_arguments_sha256) and tool_source is None and expected_post and local_edit(tool_def)
+                  and not await asyncio.to_thread(
+                      mutation_preview_is_current, call["name"], call["arguments"], tool_def, preview,
+                  )):
+                stale_review = {"file": {"path": preview.path, "before": preview.revision}}
+                stale_targets = ()
+            if stale_targets is not None:
+                feedback = await self._focused_review_feedback(
+                    tool_entries, receipts, step, call, tool_def, stale_review, stale_targets,
+                )
                 if recorder:
                     recorder.tool_event("call.blocked", ref)
-                await self._emit_tool_activity(call["name"], call["arguments"], "error")
+                await self._emit_tool_activity(
+                    call["name"], {"error_code": "stale_target", "stale_targets": stale_targets}, "error",
+                )
                 round_results.append({
                     "tool_name": call["name"], "call_id": call["id"],
-                    **tool_failure("stale_target", "Stale file revision: re-read the file and propose a new edit for review"),
+                    **(feedback or tool_failure("stale_target", "Stale file revision: re-read the file and propose a new edit for review")),
                 })
                 continue
 

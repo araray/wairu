@@ -210,12 +210,28 @@ def _checkout_line(name, entry):
     return json.dumps([name, *entry], separators=(",", ":")).encode("ascii") + b"\n"
 
 
-def _checkout_content(path: Path) -> str:
+def _checkout_digests(path: Path, source_revisions: dict[str, str]) -> tuple[str, str]:
     """Hash the physical checkout without reading through a symbolic link."""
-    digest = hashlib.sha256()
+    digest, restored = hashlib.sha256(), hashlib.sha256()
+    remaining = dict(source_revisions)
     for file, before in _physical_entries(path, skip_nested_git=True):
-        digest.update(_checkout_line(file.relative_to(path).as_posix(), _checkout_entry(file, before)))
-    return digest.hexdigest()
+        name = file.relative_to(path).as_posix()
+        mode, content = _checkout_entry(file, before)
+        actual = _checkout_line(name, (mode, content))
+        digest.update(actual)
+        if revision := remaining.pop(name, None):
+            if not stat.S_ISREG(mode) or before.st_nlink != 1 or not revision.startswith("sha256:"):
+                raise ValueError("The reviewed source is no longer a regular worktree file")
+            restored.update(_checkout_line(name, (mode, revision.removeprefix("sha256:"))))
+        elif source_revisions:
+            restored.update(actual)
+    if remaining:
+        raise ValueError("The reviewed source is missing from the worktree")
+    return digest.hexdigest(), (restored if source_revisions else digest).hexdigest()
+
+
+def _checkout_content(path: Path) -> str:
+    return _checkout_digests(path, {})[0]
 
 
 def _check_checkout_pointer(path: Path) -> None:
@@ -858,6 +874,15 @@ class Worktrees:
             raise ValueError("The worker's registered checkout or base changed")
 
     def worker_checkpoint(self, binding: dict, *, advance: bool = False) -> dict:
+        return self._worker_checkpoint(binding, advance=advance)[0]
+
+    def verify_review_drift(self, binding: dict, original: dict, sources: dict[str, str]) -> dict:
+        checkpoint, original_content = self._worker_checkpoint(binding, sources=sources)
+        if {**checkpoint, "content_sha256": original_content} != original:
+            raise ValueError("The checkout changed outside the reviewed sources")
+        return checkpoint
+
+    def _worker_checkpoint(self, binding, *, advance=False, sources=None):
         with self.journal.transaction() as db:
             require_active_assignment(db, binding["assignment"])
         state, head, _ = self._live_tree(binding, status=False)
@@ -871,10 +896,10 @@ class Worktrees:
         index_check = ("diff", "--cached", *_PATH_DIFF, head, "--")
         if _git(path, *index_check).stdout:
             raise ValueError("A writable continuation requires an unstaged or committed checkout")
-        content = _checkout_content(path)
+        content, restored = _checkout_digests(path, sources or {})
         if self._live_tree(binding, status=False)[:2] != (state, head) or _git(path, *index_check).stdout:
             raise ValueError("The worktree changed during inspection")
-        return {"version": 1, "head": head, "content_sha256": content}
+        return {"version": 1, "head": head, "content_sha256": content}, restored
 
     def _writer_rebase_checkpoint(self, assignment, source, previous, head):
         if source is None or head is None or head == previous["head"]:
