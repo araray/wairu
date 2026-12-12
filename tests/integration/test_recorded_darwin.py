@@ -915,6 +915,16 @@ def test_headless_darwin_observes_the_original_ordinary_shell_exit_on_resume(tmp
             replay = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
             assert replay.returncode == 0 and json.loads(replay.stdout) == payload
             assert len(provider.requests) == request_count and ledger.read_text() == "ran\n"
+            from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+            from wairu.sessions.darwin_recording import DARWIN_RECORDING, DarwinRecording
+            from wairu.sessions.journal import JournalWriter, SessionJournal
+
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            recording = DarwinRecording(JournalWriter(journal, str(workspace), "", DARWIN_RECORDING, turn))
+            recording.load()
+            effects = DarwinEffectCheckpoint(recording, workspace, recording.session_id, observe_shell_results=True)
+            guidance = asyncio.run(effects.restore(recording.extra))
+            assert (f"operator observed exit {exit_code}" if observed else "outcome unknown, marked by operator") in guidance
             return
         assert status["last_shell_exit"]["exit_code"] == exit_code
         assert status["pending_shell_observation"] == status["last_shell_exit"]["effect"]

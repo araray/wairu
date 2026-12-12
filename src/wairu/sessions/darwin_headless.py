@@ -747,7 +747,7 @@ async def run_headless_darwin_turn(
                     if saved := recording.shell_owner_observations.get(effect):
                         receipt, observation = saved
                         evidence = {"source": "operator_observation", "outcome": receipt["outcome"],
-                                    **({"exit_code": observation["returncode"], "timed_out": observation["timed_out"]}
+                                    **({"exit_code": observation["returncode"], "timed_out": observation.get("timed_out", False)}
                                        if "returncode" in observation else {})}
                     else:
                         shell_exit = recording.shell_exits[effect]

@@ -222,6 +222,7 @@ class DarwinEffectCheckpoint:
         omitted = len(receipts) - _RECOVERY_CONTEXT_LIMIT
         if omitted > 0:
             lines.append(f"{omitted} older invocations are protected from replay. The latest receipts follow.")
+        owner_observations = getattr(self._manager, "shell_owner_observations", {})
         for receipt in receipts[-_RECOVERY_CONTEXT_LIMIT:]:
             fields = receipt.get("evidence", {})
             evidence = [f"{name}={value}" for name, value in fields.items()
@@ -233,6 +234,11 @@ class DarwinEffectCheckpoint:
                 evidence.append("approved post-image observed")
                 evidence.append("file=" + json.dumps(receipt["file_edit"]["path"]))
             state = "outcome unknown, skipped during recovery" if receipt["state"] == "skipped" else receipt["state"]
+            if saved := owner_observations.get(receipt["id"]):
+                _, observation = saved
+                state = "outcome unknown, marked by operator"
+                if "returncode" in observation:
+                    state = "operator observed a timeout" if observation.get("timed_out") else f"operator observed exit {observation['returncode']}"
             lines.append(f"- {receipt['tool']} [{receipt['id']}] {state}" + (
                 f" ({', '.join(evidence)})" if evidence else ""
             ))
