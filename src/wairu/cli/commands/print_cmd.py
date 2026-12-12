@@ -1709,11 +1709,13 @@ async def _run_headless(
             from wairu.sessions.darwin_swarm import DarwinSwarm
 
             dispatcher = ToolDispatcher(llmcore, session_id, provider=provider, model=model, tools=tools,
-                                        tool_allow=persona_tool_allow)
+                                        tool_allow=persona_tool_allow, coding_loop=True)
             source = await _bind_headless_swarm(
                 registry, dispatcher, provider, model, scope, darwin_recording.writer.journal,
                 runtime, worker_capture, stream,
             )
+            if worker_capture is not None and source.plugin.buffered_worker_store() is None:
+                raise ValueError("Worker tracing requires a persistent session store with native feedback recording.")
             darwin_swarm = DarwinSwarm(source, FlyDarwinRoute.from_extra(darwin_recording.opening))
             [definition] = source.get_tool_definitions()
             tools = [*tools, definition]
