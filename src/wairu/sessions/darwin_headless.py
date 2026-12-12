@@ -167,6 +167,8 @@ async def run_headless_darwin_turn(
     response_contract: DarwinResponse | None = None,
     response_snapshot_limits: dict | None = None,
     on_response_repair: Callable[..., None] | None = None,
+    swarm=None,
+    swarm_retry: tuple[str, dict] | None = None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -329,7 +331,7 @@ async def run_headless_darwin_turn(
             native_decision_stream_bytes = limit
         policy_shell_review = interactive is None and darwin_config.get("headless_observe_shell_results") is True
         policy_file_review = interactive is None and darwin_config.get("headless_observe_file_edits") is True
-        policy_effect_review = policy_shell_review or policy_file_review
+        policy_effect_review = policy_shell_review or policy_file_review or swarm is not None
         correct_edit_prefixes = interactive is not None and darwin_config.get("repl_correct_edit_prefixes") is True
         observe_file_edits = policy_file_review or (interactive is not None and darwin_config.get("repl_observe_file_edits") is True)
         read_observation_bytes = read_observation_limit(darwin_config, headless=interactive is None)
@@ -346,6 +348,7 @@ async def run_headless_darwin_turn(
            **({"read_observation_bytes": read_observation_bytes} if read_observation_bytes else {}),
            **({"reflect_initial_context": True} if reflect_context else {}),
            **({"policy_shell_observation": 1} if policy_shell_review else {}),
+           **({"swarm_scope": recording.opening["swarm_scope"]} if swarm is not None else {}),
            **({"local_hook_recovery": 1} if record_due_local_hooks else {}),
            **({"shared_darwin_reviews": 1} if shared_review_bytes is not None else {})})
         if earlier.get("runtime", runtime) != runtime:
@@ -482,11 +485,27 @@ async def run_headless_darwin_turn(
                 recording, checkpoint_limits, shell=shell, safe_shell_command=safe_shell_command,
                 native_tools=native_edits if policy_file_review else (),
                 native_tool_evidence=safe_hook_evidence if policy_file_review else None,
+                coordination_tools=("agent_swarm",) if swarm is not None else (),
+                safe_approval_evidence=safe_hook_evidence,
             )
             act_resume = approvals.saved_action()
             decision_resume = approvals.saved_decision()
         if "runtime" not in earlier:
             await recording.checkpoint(session_id=session_id, extra={"runtime": runtime})
+        if swarm_retry is not None:
+            from wairu.sessions.darwin_swarm import recover_darwin_swarm
+
+            saved_deadline = recording.opening.get("deadline")
+            remaining = max(0, saved_deadline - time.time()) if saved_deadline is not None else None
+            if remaining == 0:
+                raise ValueError("The recorded Darwin turn reached its deadline.")
+            try:
+                async with asyncio.timeout(remaining):
+                    result = await recover_darwin_swarm(swarm.source, recording, *swarm_retry)
+            except TimeoutError as exc:
+                raise ValueError("The recorded Darwin turn reached its deadline during Swarm recovery.") from exc
+            if "batch_id" not in result:
+                raise ValueError(result.get("error", "The recorded Darwin Swarm could not recover."))
         if "darwin_effect" in earlier:
             recovered = await effects.restore(earlier)
             initial_context = "\n\n".join(filter(None, (initial_context, recovered)))
@@ -538,9 +557,23 @@ async def run_headless_darwin_turn(
         if on_tool_outcome is not None:
             on_tool_outcome(outcome)
 
-    async def _policy_approval_strategy(tool_def: Any, arguments: dict[str, Any]) -> MutationPreview | None:
+    async def _policy_approval_strategy(
+        tool_def: Any, arguments: dict[str, Any], *, coordination_review=None, coordination_decision=None,
+    ) -> MutationPreview | None:
         """Headless ApprovalStrategy: the declarative policy decides."""
-        approved = await _invoke_policy_approval(approval_callback, tool_def, arguments)
+        async def decide():
+            return await _invoke_policy_approval(approval_callback, tool_def, arguments)
+
+        if coordination_review is not None:
+            from wairu.sessions.darwin_stream import decide_darwin_tool_approval, deny_darwin_tool_approval
+
+            if coordination_decision == "denied":
+                raise PermissionError(f"Tool '{tool_def.name}' was denied at the saved approval")
+            approved = coordination_decision == "approved" or await decide_darwin_tool_approval(decide, recorded=True)
+            if not approved:
+                await deny_darwin_tool_approval(tool_def.name, arguments)
+        else:
+            approved = await decide()
         if not approved:
             raise PermissionError(f"Tool '{tool_def.name}' denied by approval policy")
         if recording is not None:
@@ -585,6 +618,7 @@ async def run_headless_darwin_turn(
             policy_shell_review=policy_shell_review,
             policy_file_review=policy_file_review,
             policy_read_observation=read_observation is not None,
+            swarm=swarm if tool_def.name == "agent_swarm" else None,
             on_outcome=publish,
             tool_argument_feedback=tool_argument_feedback,
         )
@@ -782,6 +816,12 @@ async def run_headless_darwin_turn(
                     executed.append({"name": observe_resume.action.name, "approved": True,
                                      "ok": not observe_resume.result.is_error,
                                      "effect": pending_edit["effect"], "recovered": True})
+            if (swarm is not None and observe_resume is not None and observe_resume.action.name == "agent_swarm"
+                    and (pending_swarm := recording.extra.get("pending_coordination_observation"))
+                    and not any(call.get("effect") == pending_swarm["effect"] for call in executed)):
+                _, recovered_swarm = effects.observation_action(pending_swarm)
+                executed.append({"name": "agent_swarm", "approved": True, "ok": recovered_swarm["state"] == "succeeded",
+                                 "effect": pending_swarm["effect"], "recovered": True})
             updates = await scope.enter_async_context(aclosing(stream_cognitive_updates(
                 manager,
                 agent_state=state,

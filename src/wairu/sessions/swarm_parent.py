@@ -355,16 +355,16 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
 
 
 def darwin_parent_start(db, receipt, effect, *, opened=None, current=False):
-    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
+    from wairu.sessions.darwin_recording import DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING
     from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 
     rows = db.execute(
         """SELECT e.seq, e.kind, e.body FROM streams AS s JOIN events AS e ON e.stream=s.id
-           WHERE s.id=? AND s.workspace=? AND s.category=? AND (
+           WHERE s.id=? AND s.workspace=? AND s.category IN (?, ?) AND (
                e.seq=1 OR (e.kind='darwin.checkpoint' AND json_extract(e.body, '$.darwin_effect.id')=?
                    AND json_extract(e.body, '$.darwin_effect.state')='started'))
            ORDER BY e.seq LIMIT 2""",
-        (effect["turn"], receipt.workspace, INTERACTIVE_DARWIN_RECORDING, effect["darwin_invocation"]),
+        (effect["turn"], receipt.workspace, INTERACTIVE_DARWIN_RECORDING, DARWIN_RECORDING, effect["darwin_invocation"]),
     ).fetchall()
     if len(rows) != 2 or rows[0]["kind"] != "darwin.opened" or effect["batch"] != receipt.id:
         raise ValueError("Swarm batch has no matching recorded Darwin parent")

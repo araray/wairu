@@ -12,9 +12,9 @@ from wairu.sessions.trace import TraceRecorder
 
 def run_recorded_darwin(
     recording, *, output_format, stream, trace_file, trace_context, trace_http, trace_http_bodies,
-    policy, authority, route_hint, retry_provider_at, options,
+    policy, authority, route_hint, retry_provider_at, options, worker_trace=None,
 ):
-    from wairu.cli.commands.print_cmd import _emit_headless, _run_headless
+    from wairu.cli.commands.print_cmd import _emit_headless, _run_headless, headless_worker_capture
     from wairu.repl.route_picker import RouteChoice
     from wairu.repl.startup_route import StartupRoute
     from wairu.sessions.approval_policy import build_approval_callback
@@ -29,6 +29,11 @@ def run_recorded_darwin(
         with recording.writer.claim():
             if resume:
                 recording.load()
+                if options.get("swarm_retry") is not None:
+                    effect = recording.extra.get("darwin_effect") or {}
+                    if (not recording.pending or effect.get("state") not in {"started", "unknown"}
+                            or (effect.get("swarm") or {}).get("batch") != options["swarm_retry"][0]):
+                        raise ValueError("Choose a batch pending in this recorded Darwin turn.")
                 supplied_schema = options.pop("response_schema", None)
                 if supplied_schema is not None and (recording.response_contract is None
                         or supplied_schema.digest != recording.response_contract.schema.digest):
@@ -46,6 +51,8 @@ def run_recorded_darwin(
                 recording.assert_can_resume(retry_provider_at)
                 if opening["authority"] != authority:
                     raise ValueError("The recorded Darwin tool authority changed. Restore the original profile to resume.")
+                if opening.get("swarm_scope") and opening["swarm_reader_policy"] != options["darwin_swarm_reader_policy"]:
+                    raise ValueError("The recorded Darwin Swarm reader policy changed. Restore the original profile to resume.")
                 mode, tools = policy
                 if ((mode != "default" and mode != opening["policy"][0])
                         or (tools is not None and tools != opening["policy"][1])):
@@ -77,6 +84,11 @@ def run_recorded_darwin(
                     trace_file, provider_attempts=True, trace_context=trace_context, trace_http=trace_http,
                     trace_http_bodies=trace_http_bodies, agent_turn=True, darwin_timeline=True, turn_id=recording.writer.id,
                 )
+            if worker_trace is not None:
+                grant = recording.opening.get("swarm_scope") if resume else options.get("darwin_swarm_scope")
+                if grant is None:
+                    raise ValueError("Worker tracing requires a recorded headless Darwin Swarm grant.")
+                options["worker_capture"] = headless_worker_capture(trace_file, *worker_trace)
             exit_code = asyncio.run(_run_headless(
                 **options, output_format=output_format, stream=stream, engine="darwin", recorder=recorder,
                 darwin_recording=recording, darwin_opening={"policy": list(policy), "authority": authority},

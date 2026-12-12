@@ -173,8 +173,16 @@ class DarwinEffectCheckpoint:
                     raise ValueError(self.review_message(recorded, turn_id=self.turn_id))
                 recorded = {**recorded, "state": "succeeded" if state == "delivered" else "failed", "evidence": {}}
             elif skip is None and recorded.get("swarm"):
-                _, result = await self.swarm_result(recorded)
+                opened, result = await self.swarm_result(recorded)
                 if result is None:
+                    from wairu.sessions.darwin_recording import DARWIN_RECORDING
+
+                    if self._manager.writer.category == DARWIN_RECORDING:
+                        selection = recorded["swarm"]["batch"]
+                        if opened:
+                            selection = f"'{selection} --generation G'"
+                        raise ValueError(f"Recover the original Swarm with --resume-turn {self.turn_id} "
+                                         f"--swarm-retry {selection}. Inspect it with wairu turn recovery.")
                     raise ValueError(self.review_message(recorded, turn_id=self.turn_id))
                 recorded = {**recorded, "state": "succeeded" if result["ok"] else "failed", "evidence": {}}
             elif skip is None and recorded.get("editor_handoff"):
@@ -317,7 +325,7 @@ class DarwinEffectCheckpoint:
         from llmcore.agents.cognitive.models import ObserveResumeCheckpoint
         from llmcore.models import ToolResult
 
-        action, effect = self._observation_action(binding)
+        action, effect = self.observation_action(binding)
         owner_observations = getattr(self._manager, "shell_owner_observations", {})
         if self.observe_shell_results and action.action.name == "run_command" and effect["state"] == "skipped":
             if saved := owner_observations.get(effect["id"]):
@@ -355,7 +363,7 @@ class DarwinEffectCheckpoint:
         from llmcore.agents.cognitive.models import ObserveResumeCheckpoint
         from llmcore.models import ToolResult
 
-        action, effect = self._observation_action(binding)
+        action, effect = self.observation_action(binding)
         if offer := effect.get("editor_handoff"):
             if effect["state"] not in {"succeeded", "failed"}:
                 raise ValueError("The saved Darwin editor handoff is still awaiting acknowledgment.")
@@ -504,7 +512,7 @@ class DarwinEffectCheckpoint:
             raise ValueError("Invalid Darwin observation binding.")
         return binding
 
-    def _observation_action(self, binding: dict):
+    def observation_action(self, binding: dict):
         from llmcore.agents.cognitive.models import ActResumeCheckpoint
 
         action = ActResumeCheckpoint.model_validate(binding["act"])
@@ -526,7 +534,7 @@ class DarwinEffectCheckpoint:
         from llmcore.agents.cognitive.models import ObserveResumeCheckpoint
         from llmcore.models import ToolResult
 
-        action, effect = self._observation_action(binding)
+        action, effect = self.observation_action(binding)
         payload = error = None
         execution = None
         expected = "succeeded"

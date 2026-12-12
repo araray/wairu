@@ -39,7 +39,11 @@ DARWIN_EDITOR_HANDOFF_VERSION = 9
 DARWIN_EDITOR_IMAGES_VERSION = 10
 DARWIN_HEADLESS_STREAM_VERSION = 11
 DARWIN_HEADLESS_STREAM_RESEND_VERSION = 12
-_HEADLESS_STREAM_VERSIONS = (DARWIN_HEADLESS_STREAM_VERSION, DARWIN_HEADLESS_STREAM_RESEND_VERSION)
+DARWIN_HEADLESS_SWARM_VERSION = 13
+DARWIN_HEADLESS_SWARM_STREAM_VERSION = 14
+_HEADLESS_SWARM_VERSIONS = (DARWIN_HEADLESS_SWARM_VERSION, DARWIN_HEADLESS_SWARM_STREAM_VERSION)
+_HEADLESS_STREAM_VERSIONS = (DARWIN_HEADLESS_STREAM_VERSION, DARWIN_HEADLESS_STREAM_RESEND_VERSION,
+                             DARWIN_HEADLESS_SWARM_STREAM_VERSION)
 _DARWIN_TEST_OUTPUT_OFFSET = 16
 _DARWIN_VITEST_OUTPUT_OFFSET = 32
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
@@ -207,7 +211,7 @@ class DarwinRecording:
 
     @property
     def pins_headless_stream_requests(self) -> bool:
-        return self.base_version == DARWIN_HEADLESS_STREAM_RESEND_VERSION
+        return self.base_version in (DARWIN_HEADLESS_STREAM_RESEND_VERSION, DARWIN_HEADLESS_SWARM_STREAM_VERSION)
 
     @property
     def verifier_test_policy(self):
@@ -223,7 +227,7 @@ class DarwinRecording:
     @property
     def binds_coordination_at_dispatch(self) -> bool:
         version = self.base_version
-        return version == DARWIN_COORDINATION_HOOK_VERSION or (
+        return version in (DARWIN_COORDINATION_HOOK_VERSION, *_HEADLESS_SWARM_VERSIONS) or (
             version in (INTERACTIVE_DARWIN_RESPONSE_VERSION, *_EDITOR_VERSIONS)
             and bool(self.opening.get("private_council_scope") or self.opening.get("swarm_scope"))
         )
@@ -272,7 +276,7 @@ class DarwinRecording:
             schema_version = INTERACTIVE_DARWIN_RESPONSE_VERSION if interactive else DARWIN_RESPONSE_VERSION
             supported = ((1, DARWIN_COORDINATION_RECORDING_VERSION, DARWIN_COORDINATION_OBSERVATION_VERSION,
                           DARWIN_COORDINATION_HOOK_VERSION, schema_version, *_EDITOR_VERSIONS)
-                         if interactive else (1, schema_version, *_HEADLESS_STREAM_VERSIONS))
+                         if interactive else (1, schema_version, *_HEADLESS_STREAM_VERSIONS, *_HEADLESS_SWARM_VERSIONS))
             version = _base_recording_version(body.get("version"))
             if type(version) is not int or version not in supported:
                 raise ValueError("This Darwin turn uses an unsupported recording version.")
@@ -280,8 +284,19 @@ class DarwinRecording:
                 version in _HEADLESS_STREAM_VERSIONS
             ):
                 raise ValueError("Invalid recorded headless Darwin stream limit.")
-            if version == DARWIN_HEADLESS_STREAM_RESEND_VERSION:
+            if version in (DARWIN_HEADLESS_STREAM_RESEND_VERSION, DARWIN_HEADLESS_SWARM_STREAM_VERSION):
                 headless_stream_retry_limit(body["darwin_config"])
+            if not interactive:
+                if version in _HEADLESS_SWARM_VERSIONS:
+                    from wairu.sessions.swarm_parent import validate_headless_swarm_scope
+
+                    if (not isinstance(body.get("swarm_scope"), dict) or body.get("swarm_session_id") != self.session_id
+                            or not isinstance(reader_policy := body.get("swarm_reader_policy"), str)
+                            or not re.fullmatch(r"[0-9a-f]{64}", reader_policy)):
+                        raise ValueError("Invalid recorded headless Darwin Swarm authority.")
+                    validate_headless_swarm_scope(body["swarm_scope"], None, None)
+                elif {"swarm_scope", "swarm_session_id", "swarm_reader_policy"} & body.keys():
+                    raise ValueError("Unexpected Swarm authority in this headless Darwin recording.")
             config = body.get("darwin_config", {})
             if "reviewed_edit_preview_bytes" in config:
                 from wairu.sessions.darwin_approval import edit_preview_bytes
@@ -318,7 +333,7 @@ class DarwinRecording:
                 headless_effect = isinstance(config, dict) and any(
                     config.get(name) is True for name in ("headless_observe_shell_results", "headless_observe_file_edits")
                 )
-                if body["local_hook_recovery"] is not True or not (interactive or headless_effect):
+                if body["local_hook_recovery"] is not True or not (interactive or headless_effect or version in _HEADLESS_SWARM_VERSIONS):
                     raise ValueError("Invalid recorded Darwin local hook policy.")
             if SHARED_DARWIN_PAUSE in body and (not interactive or body[SHARED_DARWIN_PAUSE] is not True):
                 raise ValueError("Invalid recorded Darwin pause authority.")
@@ -366,7 +381,7 @@ class DarwinRecording:
             elif "editor_images" in body:
                 raise ValueError("Unexpected editor images in a Darwin recording.")
             if version == schema_version or (
-                (editor or version in _HEADLESS_STREAM_VERSIONS) and "response_contract" in body
+                (editor or version in (*_HEADLESS_STREAM_VERSIONS, *_HEADLESS_SWARM_VERSIONS)) and "response_contract" in body
             ):
                 self.response_contract = DarwinResponse.from_record(body.get("response_contract"))
             elif "response_contract" in body:

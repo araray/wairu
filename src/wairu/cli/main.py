@@ -311,7 +311,7 @@ def main_callback(
         ),
     ),
     allow_questions: bool = typer.Option(False, "--allow-questions", help="Let a recorded headless turn ask blocking questions."),
-    swarm: bool = typer.Option(False, "--swarm", help="Expose a recorded read-only reviewer swarm to a new Lite prompt."),
+    swarm: bool = typer.Option(False, "--swarm", help="Expose an independent reviewer Swarm to a new recorded prompt."),
     council_preset: str | None = typer.Option(
         None, "--council-preset", metavar="PRESET", help="Expose a private Council preset to a recorded Lite prompt.",
     ),
@@ -319,7 +319,8 @@ def main_callback(
         None, "--council-budget", metavar="ID", help="Use a separate workspace budget for the headless private Council.",
     ),
     swarm_retry: str | None = typer.Option(
-        None, "--swarm-retry", metavar="SELECTION", help="Recover a recorded headless swarm with BATCH --generation G and optional member flags.",
+        None, "--swarm-retry", metavar="SELECTION",
+        help="Recover a recorded headless Swarm with BATCH --generation G and optional member flags. Use BATCH for an unopened Darwin batch.",
     ),
     budget: str | None = typer.Option(
         None, "--budget", help="Workspace spending limit for a new recorded headless coding turn.",

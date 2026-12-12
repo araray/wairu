@@ -2450,7 +2450,7 @@ class LocalSwarm:
         finally:
             self._running = False
 
-    async def reconcile_recorded_parent(self, effect, *, generation=None):
+    async def reconcile_recorded_parent(self, effect, *, generation=None, reviewed_at=None):
         """Seal settled or owner-stopped members without opening a worker generation."""
         receipt = SwarmReceipts(
             self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, effect["batch"],
@@ -2468,6 +2468,8 @@ class LocalSwarm:
                 )
                 if generation is not None and roster["generation"] != generation:
                     return None
+                if reviewed_at is not None and roster["through_seq"] != reviewed_at:
+                    raise ValueError("The reviewed Swarm roster changed.")
                 result = self._parent_report(roster, {"description": roster["description"], "batch_id": receipt.id,
                                                      "generation": roster["generation"]})
                 if result is None:

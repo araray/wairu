@@ -1348,7 +1348,7 @@ def build_darwin_tool_handler(
     records_headless_edit = (policy_file_review and metadata["requires_approval"] and not idempotent
                              and (native_edit or (batch is not None and batch.workspace_only)))
     source_read = is_observation_reader(tool_def)
-    records_headless_hooks = (records_headless_edit or (policy_shell_review and recorded_local_shell(tool_def))
+    records_headless_hooks = (records_headless_edit or swarm is not None or (policy_shell_review and recorded_local_shell(tool_def))
                               or (policy_read_observation and source_read))
     resolve_edit_path = None
     if native_edit and name in ("patch_file", "edit_file"):
@@ -1619,6 +1619,8 @@ def build_darwin_tool_handler(
                         coordination_post_hook = risk
             if shell_cwd is not None and effects.observe_shell_results:
                 shell_approval = approvals.saved_action()
+            if swarm is not None and effects.bind_coordination_at_dispatch and coordination_action is None:
+                raise PermissionError("A recorded Darwin Swarm requires its own approved native proposal.")
             closes_approval = approvals is not None and approvals.pending is not None
             link = current_darwin_tool_link(effects.turn_id) if closes_approval and effects.turn_id else None
             file_post_hook = local_post_hook if file_approval is not None and (records_headless_edit or grouped_patch) else None

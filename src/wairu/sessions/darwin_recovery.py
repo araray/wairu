@@ -15,7 +15,7 @@ def inspect_headless_darwin_recovery(recording, *, config_path=None):
     kind, detail, command = _next_boundary(recording, snapshot)
     if config_path is not None:
         command = [command[0], "--config", str(config_path), *command[1:]]
-    if kind in {"resume", "retry_provider"} and recording.opening.get("isolated_key"):
+    if kind in {"resume", "retry_provider", "recover_swarm"} and recording.opening.get("isolated_key"):
         command = [*command, "--key-from-dotenv", "KEY_FILE", "KEY_VARIABLE"]
         snapshot["requires_dotenv_key"] = True
     snapshot["recovery"] = {"kind": kind, "detail": detail, "command": command}
@@ -56,6 +56,19 @@ def _next_boundary(recording, snapshot):
 
     effect = recording.extra.get("darwin_effect") or {}
     if effect.get("state") in {"started", "unknown"}:
+        if swarm := effect.get("swarm"):
+            from wairu.sessions.swarm_parent import darwin_swarm_result
+
+            opened, result = darwin_swarm_result(recording, effect)
+            batch = swarm["batch"]
+            snapshot["swarm_batch"] = batch
+            if result is not None:
+                return "resume", f"Resume observes the sealed Swarm {batch} in its original iteration.", resume
+            if opened:
+                return ("review_swarm", f"Inspect Swarm {batch} before selecting its generation for --swarm-retry.",
+                        ["wairu", "swarm", "recovery", batch, "--text"])
+            return ("recover_swarm", f"Open the approved Swarm {batch} under its recorded scope.",
+                    [*resume, "--swarm-retry", batch])
         if effect.get("patch_files"):
             return "resume", "Resume checks each approved patch image and reports which updates reached disk.", resume
         if effect.get("file_edit"):

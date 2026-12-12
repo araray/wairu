@@ -475,7 +475,8 @@ def print_command(
     provider_default_model = provider is not None and model is None
     effective_model = None if provider_default_model else model or configured_model
     try:
-        swarm_recovery = _headless_swarm_retry(swarm_retry, resume_turn) if swarm_retry is not None else None
+        swarm_recovery = (_headless_swarm_retry(swarm_retry, resume_turn, allow_unopened=darwin_recording is not None)
+                          if swarm_retry is not None else None)
         swarm_scope = None
         if swarm:
             from wairu.sessions.swarm_compaction import worker_compaction_policy
@@ -753,8 +754,8 @@ def print_command(
     if recorded_darwin:
         from wairu.cli.commands.print_darwin_recorded import run_recorded_darwin
 
-        if any((budget, pool, route, swarm, swarm_retry, council_preset, preview_context, spec_workflow_scope,
-                trace_workers, trace_council, pin_task, allow_steering, allow_questions, review_tools, require_edit,
+        if any((budget, pool, route, council_preset, preview_context, spec_workflow_scope,
+                trace_council, pin_task, allow_steering, allow_questions, review_tools, require_edit,
                 retry_read_timeout, reserve_check_round)):
             print("Error: These Lite turn options are unavailable for recorded Darwin turns.", file=sys.stderr)
             return EXIT_FATAL
@@ -780,7 +781,10 @@ def print_command(
                 "darwin_config": darwin_section, "darwin_limits": darwin_limits, "darwin_verifier": darwin_verifier,
                 "request_guidance": (workspace_instructions or {}).get("text"), "key_from_dotenv": key_from_dotenv,
                 "response_schema": response_schema, "native_response_repair": native_response_repair,
+                "darwin_swarm_scope": swarm_scope, "swarm_retry": swarm_recovery,
+                "darwin_swarm_reader_policy": contract_digest(wairu_config.get("subagents", {})),
             },
+            worker_trace=(trace_context, trace_http, trace_worker_http_bodies) if capture_workers else None,
         )
     direct_route |= response_schema is not None and effective_engine == "darwin"
     recorder = None
@@ -1103,16 +1107,8 @@ def print_command(
                         council_opening = opening
                     else:
                         asyncio.run(_open_headless_turn(receipts, opening))
-            worker_capture = None
-            if capture_workers:
-                from wairu.sessions.tool_artifacts import _private_directory
-                from wairu.sessions.trace_capture import WorkerCapture
-
-                directory = trace_file.with_name(trace_file.name + ".workers")
-                _private_directory(directory, create=True)
-                worker_capture = WorkerCapture(
-                    directory, context=trace_context, http=trace_http, http_bodies=trace_worker_http_bodies,
-                )
+            worker_capture = (headless_worker_capture(trace_file, trace_context, trace_http, trace_worker_http_bodies)
+                              if capture_workers else None)
             council_capture = None
             if trace_council:
                 from wairu.sessions.tool_artifacts import _private_directory
@@ -1240,15 +1236,41 @@ def print_command(
             recorder.close(exit_code)
 
 
-def _headless_swarm_retry(selection, turn_id):
+def _headless_swarm_retry(selection, turn_id, *, allow_unopened=False):
     parts = shlex.split(selection)
     if not turn_id or not parts:
         raise ValueError("Use --swarm-retry 'BATCH --generation G' with --resume-turn.")
     batch = uuid.UUID(parts[0]).hex
     options = parse_retry_options(parts[1:], allow_cursor=True, allow_restart_members=True)
-    if "generation" not in options:
+    if "generation" not in options and (options or not allow_unopened):
         raise ValueError("Include the reviewed --generation in --swarm-retry.")
     return batch, options
+
+
+def headless_worker_capture(trace_file, context, http, http_bodies):
+    from wairu.sessions.tool_artifacts import _private_directory
+    from wairu.sessions.trace_capture import WorkerCapture
+
+    directory = trace_file.with_name(trace_file.name + ".workers")
+    _private_directory(directory, create=True)
+    return WorkerCapture(directory, context=context, http=http, http_bodies=http_bodies)
+
+
+async def _bind_headless_swarm(registry, dispatcher, provider, model, scope, journal, runtime, worker_capture, stream):
+    from wairu.plugins.builtin.subagents import SubagentsPlugin
+    from wairu.plugins.swarm import LocalSwarm
+
+    plugin = registry.get("subagents") if registry is not None else None
+    if not isinstance(plugin, SubagentsPlugin):
+        raise UnsettledTurn("contract_changed", "The headless swarm reviewer plugin is unavailable")
+    plugin.configure_parent(dispatcher=dispatcher, provider=provider, model=model)
+    source = LocalSwarm(
+        dispatcher, plugin, journal=journal, runtime=runtime, worker_capture=worker_capture,
+        on_batch_receipt=stream.swarm_receipt if stream else None,
+        on_worker_receipt=stream.worker_receipt if stream else None,
+    )
+    await asyncio.to_thread(source.restore_recorded_scope, scope)
+    return source
 
 
 async def _finish_headless_cancel(receipts, request, recorder, stream, output_format):
@@ -1395,6 +1417,8 @@ async def _run_headless(
     keep_coding_journal_open: bool = True,
     darwin_recording: Any = None,
     darwin_opening: dict | None = None,
+    darwin_swarm_scope: dict | None = None,
+    darwin_swarm_reader_policy: str | None = None,
     validate_config: Callable[[Any], None] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
@@ -1591,7 +1615,10 @@ async def _run_headless(
 
                 from wairu.sessions.darwin_approval import edit_preview_bytes
                 from wairu.sessions.darwin_read_observation import read_observation_limit
-                from wairu.sessions.darwin_recording import DARWIN_HEADLESS_STREAM_RESEND_VERSION, headless_stream_decision_limit
+                from wairu.sessions.darwin_recording import (
+                    DARWIN_HEADLESS_STREAM_RESEND_VERSION, DARWIN_HEADLESS_SWARM_STREAM_VERSION,
+                    DARWIN_HEADLESS_SWARM_VERSION, headless_stream_decision_limit,
+                )
                 from wairu.sessions.darwin_retry import headless_stream_retry_limit
                 from wairu.sessions.darwin_stream import reflection_context_enabled, supports_native_decision_stream
                 from wairu.sessions.patch_undo import reviewed_file_undo_bytes
@@ -1617,14 +1644,23 @@ async def _run_headless(
                 if read_bytes and getattr(CognitiveCycle, "supports_observe_resume", False) is not True:
                     raise ValueError("headless_read_observation_bytes requires Darwin observation recovery support.")
                 recorded_config["headless_read_observation_bytes"] = read_bytes
+                if darwin_swarm_scope is not None and (
+                    not effect_recovery or getattr(CognitiveCycle, "supports_unregistered_observe_resume", False) is not True
+                ):
+                    raise ValueError("Headless Darwin Swarm requires native proposal and observation recovery.")
                 version = DARWIN_RESPONSE_VERSION if answer_contract else 1
+                if darwin_swarm_scope is not None:
+                    version = DARWIN_HEADLESS_SWARM_VERSION
                 if headless_stream_decision_limit(recorded_config):
                     if not supports_native_decision_stream(llmcore, llmcore.get_provider(provider), model):
                         raise ValueError("Select a Darwin route with verifiable native streams or disable headless_stream_decision_bytes.")
                     recorded_config["headless_stream_retry_bytes"] = headless_stream_retry_limit(recorded_config)
-                    version = DARWIN_HEADLESS_STREAM_RESEND_VERSION
+                    version = (DARWIN_HEADLESS_SWARM_STREAM_VERSION if darwin_swarm_scope is not None
+                               else DARWIN_HEADLESS_STREAM_RESEND_VERSION)
                 recover_hooks = (
-                    any(recorded_config[name] for name in ("headless_observe_shell_results", "headless_observe_file_edits"))
+                    (darwin_swarm_scope is not None or any(
+                        recorded_config[name] for name in ("headless_observe_shell_results", "headless_observe_file_edits")
+                    ))
                     and (getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False))
                 )
                 route = FlyDarwinRoute.from_client(llmcore, provider, model)
@@ -1635,6 +1671,9 @@ async def _run_headless(
                     "listed_effort": route_options.get("listed_effort", False), "isolated_key": key_from_dotenv is not None,
                     **({"local_hook_recovery": True} if recover_hooks else {}),
                     **({"response_contract": answer_contract.record} if answer_contract else {}),
+                    **({"swarm_scope": darwin_swarm_scope, "swarm_session_id": session_id,
+                        "swarm_reader_policy": darwin_swarm_reader_policy}
+                       if darwin_swarm_scope is not None else {}),
                 }, route, darwin_limits.timeout_seconds if darwin_limits is not None else None,
                     version=version)
                 print(f"Recorded Darwin turn {darwin_recording.writer.id}", file=sys.stderr, flush=True)
@@ -1664,6 +1703,20 @@ async def _run_headless(
                 tools = [*tools, patch_tool]
         if darwin_recording is not None and darwin_session_start:
             await darwin_recording.checkpoint(session_id=session_id, extra={"session_start": "settled"})
+
+        darwin_swarm = None
+        if darwin_recording is not None and (scope := darwin_recording.opening.get("swarm_scope")) is not None:
+            from wairu.sessions.darwin_swarm import DarwinSwarm
+
+            dispatcher = ToolDispatcher(llmcore, session_id, provider=provider, model=model, tools=tools,
+                                        tool_allow=persona_tool_allow)
+            source = await _bind_headless_swarm(
+                registry, dispatcher, provider, model, scope, darwin_recording.writer.journal,
+                runtime, worker_capture, stream,
+            )
+            darwin_swarm = DarwinSwarm(source, FlyDarwinRoute.from_extra(darwin_recording.opening))
+            [definition] = source.get_tool_definitions()
+            tools = [*tools, definition]
 
         # W3: catalog the loaded tools ([wairu.grimoire.tool_policy] applied
         # before rune creation) so both engines enforce the same policy.
@@ -1699,6 +1752,7 @@ async def _run_headless(
                 **({"verifier_arguments": darwin_verifier} if darwin_verifier is not None else {}),
                 **({"recording": darwin_recording} if darwin_recording is not None else {}),
                 **({"response_contract": answer_contract} if answer_contract is not None else {}),
+                **({"swarm": darwin_swarm, "swarm_retry": swarm_retry} if darwin_swarm is not None else {}),
             )
             if handled:
                 return exit_code
@@ -1793,20 +1847,10 @@ async def _run_headless(
                 dispatcher.add_source(council_source)
             swarm_scope = receipts.opened.get("swarm_scope") if receipts else (opening_preview or {}).get("swarm_scope")
             if swarm_scope:
-                from wairu.plugins.builtin.subagents import SubagentsPlugin
-                from wairu.plugins.swarm import LocalSwarm
-
-                plugin = registry.get("subagents") if registry is not None else None
-                if not isinstance(plugin, SubagentsPlugin):
-                    raise UnsettledTurn("contract_changed", "The headless swarm reviewer plugin is unavailable")
-                plugin.configure_parent(dispatcher=dispatcher, provider=provider, model=model)
-                swarm_source = LocalSwarm(
-                    dispatcher, plugin, journal=receipts.journal if receipts else default_journal(), runtime=runtime,
-                    worker_capture=worker_capture,
-                    on_batch_receipt=stream.swarm_receipt if stream else None,
-                    on_worker_receipt=stream.worker_receipt if stream else None,
+                swarm_source = await _bind_headless_swarm(
+                    registry, dispatcher, provider, model, swarm_scope,
+                    receipts.journal if receipts else default_journal(), runtime, worker_capture, stream,
                 )
-                await asyncio.to_thread(swarm_source.restore_recorded_scope, swarm_scope)
                 dispatcher.add_source(swarm_source)
             admit_tasks = receipts is not None and receipts.headless_task_profile and receipts.headless_prompt is None
             task_policy = (dispatcher.recorded_task_policy()
@@ -2297,6 +2341,8 @@ async def _run_headless_darwin(
     verifier_arguments: dict[str, Any] | None = None,
     recording: Any = None,
     response_contract: Any = None,
+    swarm=None,
+    swarm_retry=None,
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
 
@@ -2385,6 +2431,7 @@ async def _run_headless_darwin(
                 **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
                 **({"trace": recorder} if recorder is not None else {}),
                 **({"recording": recording} if recording is not None else {}),
+                **({"swarm": swarm, "swarm_retry": swarm_retry} if swarm is not None else {}),
                 **({"response_contract": response_contract, "response_snapshot_limits": snapshot_limits(darwin_config),
                     "on_response_repair": partial(stream.emit, "response.repair_requested", engine="darwin") if stream else None}
                    if response_contract is not None else {}),

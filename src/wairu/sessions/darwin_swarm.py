@@ -51,7 +51,9 @@ async def recover_darwin_swarm(source, recording, batch, options):
         if "generation" not in options:
             raise ValueError("Inspect the batch and supply its current --generation.")
         if not (options.get("members") or options.get("restart") or options.get("restart_members")):
-            result = await recovery.reconcile_recorded_parent(effect, generation=options["generation"])
+            result = await recovery.reconcile_recorded_parent(
+                effect, generation=options["generation"], reviewed_at=options.get("reviewed_at"),
+            )
             if result is not None:
                 return result
         return await recovery.resume(batch, owner_recovery_effect=effect, **options)
