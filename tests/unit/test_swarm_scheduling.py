@@ -6,7 +6,7 @@ import signal
 import sqlite3
 import threading
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 
@@ -24,6 +24,7 @@ from wairu.sessions.swarm_scheduling import (
     RECOVERY_SECONDS,
     RouteScheduler,
     ScheduleDeadline,
+    observe_schedule_wait,
     queued_before_dispatch,
     queued_requests_before_dispatch_in,
     worker_request_waited_without_dispatch,
@@ -551,6 +552,84 @@ async def test_same_generation_waiter_practices_read_only_wait_before_repoll(tmp
         assert len(writes) == 1 and not waiting.done()
     assert await asyncio.wait_for(waiting, timeout=5)
     assert len(writes) == 2 and writes[0] == writes[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["route", "workspace", "account"])
+async def test_local_slot_release_wakes_waiters_before_next_poll(tmp_path, monkeypatch, scope):
+    # Make the timer incapable of helping. This measures notification rather than host speed.
+    monkeypatch.setattr("wairu.sessions.swarm_scheduling.POLL_SECONDS", 60)
+    journal = SessionJournal(tmp_path)
+    holder = RouteScheduler(journal, "first")
+    scheduler = RouteScheduler(SessionJournal(tmp_path), "second" if scope == "account" else "first")
+    route = ("primary", "text")
+    alternate = route if scope == "route" else ("alternate", "other-model")
+    if scope == "route":
+        holder.set_route_limit(*route, 1)
+    else:
+        holder.set_capacity("shared", 1, [route[0], alternate[0]], account=scope == "account")
+    first = JournalWriter(journal, holder.workspace, "parent", "swarm")
+    second = JournalWriter(scheduler.journal, scheduler.workspace, "parent", "swarm")
+    queued = asyncio.Event()
+
+    def observe(provider, model, state):
+        if state == "queued":
+            queued.set()
+
+    async def wait_for_slot(owner):
+        with observe_schedule_wait(observe):
+            async with owner.slot(*alternate):
+                return True
+
+    with first.claim(), second.claim():
+        holder.start_generation(first.id, 1)
+        scheduler.start_generation(second.id, 1)
+        deadline = holder.clock() + 90
+        assert holder.poll("held", holder.bind(first.id, 1, 1, deadline), *route) == 0
+        task = asyncio.create_task(wait_for_slot(scheduler.bind(second.id, 1, 1, deadline)))
+        try:
+            await asyncio.wait_for(queued.wait(), 10)
+            assert not task.done()
+            await asyncio.to_thread(holder.finish, "held", "completed")
+            assert await asyncio.wait_for(task, 5)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_local_release_signals_matching_waiters_only_after_commit(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    holder = RouteScheduler(journal, "first")
+    scheduler = RouteScheduler(SessionJournal(tmp_path), "second")
+    holder.set_capacity("account", 1, ["primary", "alternate"], account=True)
+    batch = uuid.uuid4().hex
+    holder.start_generation(batch, 1)
+    owner = holder.bind(batch, 1, 1, holder.clock() + 60)
+    assert holder.poll("held", owner, "primary", "text") == 0
+    transaction = journal.transaction
+
+    @contextmanager
+    def fail_commit(**kwargs):
+        with transaction(**kwargs) as db:
+            yield db
+            raise RuntimeError("release transaction rolled back")
+
+    wakes = scheduler._capacity_wakes
+    with wakes.listen("second", "alternate", "other-model") as matching, wakes.listen(
+        "second", "unrelated", "other-model",
+    ) as unrelated:
+        with monkeypatch.context() as patch:
+            patch.setattr(journal, "transaction", fail_commit)
+            with pytest.raises(RuntimeError, match="release transaction rolled back"):
+                await asyncio.to_thread(holder.finish, "held", "completed")
+        assert not matching.is_set()
+        assert holder.snapshot(batch, 1)[0]["active"] == 1
+        await asyncio.to_thread(holder.finish, "held", "completed")
+        await asyncio.wait_for(matching.wait(), 5)
+        assert not unrelated.is_set()
+        assert holder.snapshot(batch, 1)[0]["active"] == 0
 
 
 @pytest.mark.asyncio

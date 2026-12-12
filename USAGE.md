@@ -3111,6 +3111,10 @@ blocking coordinator lease. If a read hits temporary SQLite contention,
 an enrolled ticket retries the read within its existing deadline. Grants
 still use the scheduler's write transaction.
 
+Within one process, a committed release wakes waiters on the same route
+or shared capacity group. Waiters also keep checking the journal on their
+timer for changes from other processes.
+
 Set `journal_append_batch_size` under `[wairu.subagents]` to commit
 several ready Swarm journal events together. The default is `1`.
 Each event still checks its stream revision and any dispatch or effect

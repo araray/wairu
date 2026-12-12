@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from sqlite3 import Connection, Error as SQLiteError, OperationalError
 from threading import Lock
 from typing import Callable
+from weakref import WeakValueDictionary
 
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, _is_contention, drain_write
 from wairu.sessions.provider_failure import service_retry_after
@@ -187,12 +188,86 @@ class _WaitCheck:
     context: Context
 
 
+_CapacityKey = tuple[str, str, str | None]
+_capacity_wakes = WeakValueDictionary()
+_capacity_wakes_lock = Lock()
+
+
+class _CapacityWakes:
+    """Wake interested local waiters after a capacity change commits."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._listeners: dict[_CapacityKey, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
+
+    @contextmanager
+    def listen(self, workspace: str, provider: str, model: str):
+        event = asyncio.Event()
+        listener = (asyncio.get_running_loop(), event)
+        keys = {(workspace, provider, model), (workspace, provider, None), (ACCOUNT_SCOPE, provider, None)}
+        with self._lock:
+            for key in keys:
+                self._listeners.setdefault(key, set()).add(listener)
+        try:
+            yield event
+        finally:
+            with self._lock:
+                for key in keys:
+                    self._listeners[key].remove(listener)
+                    if not self._listeners[key]:
+                        del self._listeners[key]
+
+    def release_keys(self, db: Connection, workspace: str, provider: str, model: str) -> set[_CapacityKey]:
+        with self._lock:
+            if not self._listeners:
+                return set()
+        peers = db.execute("""
+            SELECT peer.workspace, peer.provider FROM swarm_capacity_instances group_member
+            JOIN swarm_capacity_instances peer USING(workspace,name)
+            WHERE group_member.workspace IN (?,?) AND group_member.provider=?
+        """, (workspace, ACCOUNT_SCOPE, provider))
+        keys: set[_CapacityKey] = {(workspace, provider, model)}
+        keys.update((peer["workspace"], peer["provider"], None) for peer in peers)
+        return keys
+
+    @contextmanager
+    def publish_after_commit(self):
+        keys: set[_CapacityKey] = set()
+        yield keys
+        with self._lock:
+            listeners = {listener for key in keys for listener in self._listeners.get(key, ())}
+        for loop, event in listeners:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                # The owning loop can close before a committed release is published.
+                continue
+
+
+def _local_capacity_wakes(journal: SessionJournal) -> _CapacityWakes:
+    path = journal.path.parent.resolve() / journal.path.name
+    with _capacity_wakes_lock:
+        wakes = _capacity_wakes.get(path)
+        if wakes is None:
+            wakes = _capacity_wakes[path] = _CapacityWakes()
+        return wakes
+
+
+async def _wait_for_capacity(change: asyncio.Event, delay: float) -> None:
+    try:
+        async with asyncio.timeout(delay):
+            await change.wait()
+    except TimeoutError:
+        return
+
+
 class RouteScheduler:
     def __init__(self, journal: SessionJournal, workspace: str, *, clock: Callable = time.time,
                  admission_batch_size: int = 1, wait_batch_size: int = 1):
         self.journal = journal
         self.workspace = workspace
         self.clock = clock
+        self._capacity_wakes = _local_capacity_wakes(journal)
         self._release_lock = Lock()
         self._pending_releases: dict[str, tuple[str, float | None, bool]] = {}
         self.admission_batch_size = admission_batch_size
@@ -672,13 +747,15 @@ class RouteScheduler:
 
     def finish(self, token: str, state: str, hint: float | None = None, *, share_cooldown: bool = True) -> bool:
         """Retire a slot and report whether its ticket ended before admission."""
-        with self.journal.transaction(write=True) as db:
+        with self._capacity_wakes.publish_after_commit() as wake, self.journal.transaction(write=True) as db:
             now = self.clock()
             ticket = db.execute(
                 "SELECT * FROM swarm_slots WHERE id=? AND workspace=?", (token, self.workspace)
             ).fetchone()
             if not ticket or ticket["state"] not in {"active", "queued", "held"}:
                 return False
+            if ticket["state"] != "held":
+                wake.update(self._capacity_wakes.release_keys(db, self.workspace, ticket["provider"], ticket["model"]))
             account = account_for_slot(db, token) if (
                 share_cooldown and state == "throttled" and ticket["state"] == "active"
             ) else None
@@ -882,26 +959,30 @@ class MemberSchedule:
         waiting = False
         self.ended_before_admission = False
         try:
-            while True:
-                delay = await self.scheduler.admit(token, self, provider, model)
-                if delay is None:
-                    raise ScheduleDeadline(
-                        "Route cannot admit another call before the swarm deadline"
-                    )
-                if delay == 0:
-                    if self.scheduler.admission_batch_size > 1 and self.scheduler.clock() >= self.deadline:
-                        raise ScheduleDeadline("Swarm deadline passed before provider dispatch")
-                    if waiting:
-                        waiting = False
-                        observer(provider, model, "admitted")
-                    break
-                if observer is not None and not waiting:
-                    observer(provider, model, "queued")
-                    waiting = True
-                await asyncio.sleep(delay)
-                if delay <= POLL_SECONDS:
-                    while await self.scheduler.check_capacity_wait(token, self, provider, model):
-                        await asyncio.sleep(min(POLL_SECONDS, max(0.0, self.deadline - self.scheduler.clock())))
+            with self.scheduler._capacity_wakes.listen(self.scheduler.workspace, provider, model) as change:
+                while True:
+                    change.clear()
+                    delay = await self.scheduler.admit(token, self, provider, model)
+                    if delay is None:
+                        raise ScheduleDeadline("Route cannot admit another call before the swarm deadline")
+                    if delay == 0:
+                        if self.scheduler.admission_batch_size > 1 and self.scheduler.clock() >= self.deadline:
+                            raise ScheduleDeadline("Swarm deadline passed before provider dispatch")
+                        if waiting:
+                            waiting = False
+                            observer(provider, model, "admitted")
+                        break
+                    if observer is not None and not waiting:
+                        observer(provider, model, "queued")
+                        waiting = True
+                    await _wait_for_capacity(change, delay)
+                    if delay <= POLL_SECONDS:
+                        while True:
+                            change.clear()
+                            if not await self.scheduler.check_capacity_wait(token, self, provider, model):
+                                break
+                            remaining = max(0.0, self.deadline - self.scheduler.clock())
+                            await _wait_for_capacity(change, min(POLL_SECONDS, remaining))
             self._delay_managed_error = None
             yield
             state = "completed"
