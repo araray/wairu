@@ -1606,6 +1606,9 @@ async def _run_headless(
                     enabled = recorded_config.setdefault(setting, effect_recovery)
                     if type(enabled) is not bool or (enabled and not effect_recovery):
                         raise ValueError(f"{setting} requires a boolean and a supporting Darwin runtime.")
+                grouped = recorded_config.setdefault("headless_grouped_patches", recorded_config["headless_observe_file_edits"])
+                if type(grouped) is not bool or (grouped and not recorded_config["headless_observe_file_edits"]):
+                    raise ValueError("headless_grouped_patches requires a boolean and headless_observe_file_edits.")
                 read_bytes = read_observation_limit(recorded_config, headless=True)
                 if read_bytes and getattr(CognitiveCycle, "supports_observe_resume", False) is not True:
                     raise ValueError("headless_read_observation_bytes requires Darwin observation recovery support.")
@@ -1649,6 +1652,12 @@ async def _run_headless(
                 await receipts.add("session_hook.settled", "")
         registry, tools = await _load_tools(llmcore, session_id, plugin_config=plugin_config,
                                             **({"start_session": False} if opening_preview or not darwin_session_start else {}))
+        if darwin_recording is not None and darwin_recording.headless_grouped_patches:
+            from wairu.sessions.batch_patch import headless_patch_tool
+
+            if patch_tool := headless_patch_tool(tools, Path(darwin_recording.writer.workspace),
+                                                approval_callback, persona_tool_allow):
+                tools = [*tools, patch_tool]
         if darwin_recording is not None and darwin_session_start:
             await darwin_recording.checkpoint(session_id=session_id, extra={"session_start": "settled"})
 

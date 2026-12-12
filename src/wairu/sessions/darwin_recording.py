@@ -192,6 +192,11 @@ class DarwinRecording:
                 and config.get("headless_observe_file_edits") is True)
 
     @property
+    def headless_grouped_patches(self) -> bool:
+        return (self.writer.category == DARWIN_RECORDING
+                and self.opening.get("darwin_config", {}).get("headless_grouped_patches") is True)
+
+    @property
     def pins_headless_stream_requests(self) -> bool:
         return self.base_version == DARWIN_HEADLESS_STREAM_RESEND_VERSION
 
@@ -266,6 +271,11 @@ class DarwinRecording:
                 raise ValueError("Invalid recorded headless Darwin stream limit.")
             if version == DARWIN_HEADLESS_STREAM_RESEND_VERSION:
                 headless_stream_retry_limit(body["darwin_config"])
+            config = body.get("darwin_config", {})
+            if "headless_grouped_patches" in config:
+                grouped = config["headless_grouped_patches"]
+                if interactive or type(grouped) is not bool or (grouped and config.get("headless_observe_file_edits") is not True):
+                    raise ValueError("Invalid recorded headless Darwin grouped patch policy.")
             if version != body["version"]:
                 from wairu.sessions.required_check import valid_check_command
 
@@ -494,6 +504,8 @@ class DarwinRecording:
             self.pause_events[sequence] = DARWIN_RESUMED_EVENT
 
     def _project_effect(self, effect: dict, *, recovered: bool) -> None:
+        if effect.get("patch_files") and self.writer.category == DARWIN_RECORDING and not self.headless_grouped_patches:
+            raise ValueError("The grouped patch does not have recorded headless authority.")
         if effect.get("reviewed_shell") and effect["state"] == "started" and "shell_command" not in effect:
             approval = self.extra.get("pending_approval") or {}
             action = approval.get("act", {}).get("action", {})
@@ -692,11 +704,15 @@ class DarwinRecording:
         else:
             return None
         if not interactive:
+            from wairu.sessions.batch_patch import PATCH_FILES
             from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
 
             config = self.opening["darwin_config"]
             if name == "run_command":
                 if config.get("headless_observe_shell_results") is not True:
+                    return None
+            elif name == PATCH_FILES:
+                if not self.headless_grouped_patches:
                     return None
             elif name not in MUTATING_FILE_TOOLS or config.get("headless_observe_file_edits") is not True:
                 return None
@@ -725,7 +741,7 @@ class DarwinRecording:
         return None
 
     def _local_post_tool_hook_recovery(self, name: str) -> tuple[dict, dict] | None:
-        from wairu.sessions.darwin_effects import FILE_OBSERVATION, LOCAL_POST_HOOK, DarwinEffectCheckpoint
+        from wairu.sessions.darwin_effects import FILE_OBSERVATION, LOCAL_POST_HOOK, DarwinEffectCheckpoint, confirmed_grouped_patch
 
         draft = self.extra.get(LOCAL_POST_HOOK)
         key = "pending_shell_observation" if name == "run_command" else FILE_OBSERVATION
@@ -739,7 +755,9 @@ class DarwinRecording:
         if receipt is None or receipt["tool"] != name:
             return None
         confirmed = self.shell_exits if name == "run_command" else self.file_edit_receipts
-        if receipt["id"] not in confirmed or receipt["state"] not in {"succeeded", "failed"}:
+        if receipt["id"] not in confirmed and not (self.headless_grouped_patches and confirmed_grouped_patch(receipt)):
+            return None
+        if receipt["state"] not in {"succeeded", "failed"}:
             return None
         act = binding["act"]
         action = act["action"]

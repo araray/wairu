@@ -212,6 +212,9 @@ repl_history_bytes = 8192
 # repl_correct_edit_prefixes = true
 # Resume an approved native file edit in its original iteration on compatible llmcore.
 # repl_observe_file_edits = true
+# Advertise revision-pinned patch_files in recorded headless Darwin when its tool policy approves it.
+# Defaults to headless_observe_file_edits. Set false to disable grouped edits on new turns.
+# headless_grouped_patches = true
 # Journal a bounded local source read before its Darwin iteration settles.
 # Zero disables this. Each surface pins its byte limit when a recorded turn opens.
 repl_read_observation_bytes = 0

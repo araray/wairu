@@ -403,10 +403,13 @@ async def run_headless_darwin_turn(
                 if reader is not None:
                     compiler_resolver = workspace_read_resolver(reader)
         editor_patch = None
-        if recording.opening.get("editor_patch"):
+        editor_group = recording.opening.get("editor_patch")
+        if editor_group or recording.headless_grouped_patches:
             editor_patch = next((bound_patch(tool) for tool in tools if tool.name == PATCH_FILES), None)
-            if (editor_patch is None or not editor_patch.workspace_only or not supports_observe_resume
+            if editor_patch is not None and (not editor_patch.workspace_only or not supports_observe_resume
                     or (persona_tool_allow is not None and PATCH_FILES not in persona_tool_allow)):
+                raise DarwinUnavailable("The recorded Darwin grouped patch requires its original workspace tool.")
+            if editor_group and editor_patch is None:
                 raise DarwinUnavailable("The recorded Darwin grouped patch requires its original editor tool.")
         effects = DarwinEffectCheckpoint(
             recording, Path(recording.writer.workspace), session_id,
@@ -472,7 +475,9 @@ async def run_headless_darwin_turn(
             if not record_due_local_hooks and (getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False)):
                 raise DarwinUnavailable("The saved headless tool recovery policy requires a hook-free profile.")
             shell = next((tool for tool in tools if recorded_local_shell(tool)), None) if policy_shell_review else None
-            native_edits = tuple(tool.name for tool in tools if local_edit(tool) and tool.requires_approval and not tool.idempotent)
+            native_edits = tuple(tool.name for tool in tools if tool.requires_approval and not tool.idempotent and (
+                local_edit(tool) or (editor_patch is not None and tool.name == PATCH_FILES and bound_patch(tool) is editor_patch)
+            ))
             approvals = DarwinApprovalRecorder(
                 recording, checkpoint_limits, shell=shell, safe_shell_command=safe_shell_command,
                 native_tools=native_edits if policy_file_review else (),
@@ -540,14 +545,21 @@ async def run_headless_darwin_turn(
             raise PermissionError(f"Tool '{tool_def.name}' denied by approval policy")
         if recording is not None:
             from wairu.sessions.coding_receipts import local_edit
+            from wairu.sessions.darwin_approval import StaleDarwinFileReview
             from wairu.sessions.mutation_preview import compute_mutation_preview
 
+            if editor_patch is not None and bound_patch(tool_def) is editor_patch:
+                try:
+                    _, preview = await asyncio.to_thread(editor_patch.prepare, arguments)
+                except (OSError, ValueError) as exc:
+                    if approvals is not None and approvals.recoverable_file_review:
+                        raise StaleDarwinFileReview("The reviewed grouped patch targets changed.") from exc
+                    raise PermissionError(str(exc)) from exc
+                return preview
             if local_edit(tool_def):
                 preview = await asyncio.to_thread(compute_mutation_preview, tool_def.name, arguments, definition=tool_def)
                 if preview is None:
                     if approvals is not None and approvals.recoverable_file_review:
-                        from wairu.sessions.darwin_approval import StaleDarwinFileReview
-
                         raise StaleDarwinFileReview("The saved patch target can no longer be resolved.")
                     raise PermissionError(f"Tool '{tool_def.name}' has no verifiable edit preview.")
                 return preview

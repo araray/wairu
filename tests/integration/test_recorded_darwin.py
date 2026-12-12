@@ -1464,6 +1464,156 @@ main()
         assert len(provider.requests) == requests and verifier_calls.read_text() == "verified\n"
 
 
+@pytest.mark.parametrize("boundary", ["partial", "all", "stale-review", "post-hook"])
+def test_headless_darwin_recovers_a_grouped_patch(tmp_path, boundary):
+    from wairu.plugins.text_edits import byte_revision
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    first, second = (workspace / name for name in ("first.py", "second.py"))
+    initial = "API = 1\n"
+    for source in (first, second):
+        source.write_text(initial)
+    marker = tmp_path / "cut"
+    stopped_at = first.name if boundary == "partial" else second.name if boundary == "all" else None
+    launcher = [sys.executable, "-c", f"""
+import asyncio
+import time
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.plugins.patch_files import _Target
+from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+from wairu.sessions.darwin_recording import DarwinRecording
+
+install = _Target.install
+checkpoint = DarwinRecording.checkpoint
+settle = DarwinEffectCheckpoint.settle
+marker = Path({str(marker)!r})
+
+def install_file(self, *args, **kwargs):
+    install(self, *args, **kwargs)
+    if self.path.name == {stopped_at!r}:
+        marker.touch()
+        time.sleep(120)
+
+async def save_review(self, *, extra, **options):
+    await checkpoint(self, extra=extra, **options)
+    if {boundary == 'stale-review'!r} and extra.get('pending_approval'):
+        marker.touch()
+        await asyncio.sleep(120)
+
+async def save_result(self, receipt, result, **options):
+    await settle(self, receipt, result, **options)
+    if {boundary == 'post-hook'!r} and receipt['tool'] == 'patch_files':
+        marker.touch()
+        await asyncio.sleep(120)
+
+_Target.install = install_file
+DarwinRecording.checkpoint = save_review
+DarwinEffectCheckpoint.settle = save_result
+main()
+"""]
+    external_line = "# preserved operator note\n" if boundary == "stale-review" else ""
+    expected = "API = 2\n"
+    verifier, verdicts, post_calls = (tmp_path / name for name in ("verify.py", "verdicts", "post-calls"))
+    verifier.write_text("from pathlib import Path\n"
+                        f"assert Path('first.py').read_text() == {expected!r}\n"
+                        f"assert Path('second.py').read_text() == {expected + external_line!r}\n"
+                        f"with Path({str(verdicts)!r}).open('a') as log: print('verified', file=log)\n")
+    provider = Script()
+    actions = []
+    resumed_messages = []
+
+    def propose_patch(call, paths):
+        actions.append(call)
+        return call, "patch_files", {"files": [
+            {"path": path.name, "expected_revision": byte_revision(path.read_bytes()),
+             "edits": [{"old": "API = 1", "new": "API = 2"}]}
+            for path in paths
+        ]}
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            assert not actions
+            return "1. Update both modules consistently.\n2. Verify them."
+        if not actions:
+            assert "patch_files" in {item["function"]["name"] for item in body["tools"]}
+            return propose_patch("original-group", (first, second))
+        resumed_messages.append(messages)
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.33"
+        if boundary == "partial" and actions[-1] == "original-group":
+            assert "saved_patch_files" in messages and "stopped" in messages
+            actions.append("refresh-second")
+            return "refresh-second", "read_file_lines", {"path": second.name, "offset": 1, "limit": 2}
+        if boundary == "stale-review" and actions[-1] == "original-group":
+            assert "stale_target" in messages
+            actions.append("refresh-second")
+            return "refresh-second", "read_file_lines", {"path": second.name, "offset": 1, "limit": 2}
+        if actions[-1] == "refresh-second":
+            assert byte_revision(second.read_bytes()) in messages
+            return propose_patch("replacement-group", (second,) if boundary == "partial" else (first, second))
+        return "Final Answer: Verified both modules."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if boundary == "post-hook":
+            hook = tmp_path / "post.py"
+            hook.write_text("import json, sys\nfrom pathlib import Path\nsummary = json.load(sys.stdin)\n"
+                            "assert summary['success']\n"
+                            f"with Path({str(post_calls)!r}).open('a') as log: print(summary['tool'], file=log)\n")
+            profile.write_text(profile.read_text() + "\n[wairu.hooks]\npost_tool = "
+                               + json.dumps([sys.executable, "-B", str(hook)]) + "\n")
+        options = ["--engine", "darwin", "--record-turn", "--output-format", "jsonl",
+                   "--allowed-tools", "patch_files,run_command", "--require-check", f"{sys.executable} -B ../verify.py"]
+        turn = cut(workspace, env, profile, [*options, "-p", "Keep both modules consistent and verify them."],
+                   marker.is_file, cli=launcher, timeout=120)
+        assert len(provider.requests) == 2 and not verdicts.exists() and not post_calls.exists()
+        if boundary == "stale-review":
+            assert first.read_text() == second.read_text() == initial
+            second.write_text(initial + external_line)
+        else:
+            assert first.read_text() == expected
+            assert second.read_text() == (initial if boundary == "partial" else expected)
+        first_mtime = first.stat().st_mtime_ns
+        recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
+        assert recovery.returncode == 0, recovery.stderr
+        status = json.loads(recovery.stdout)
+        assert status["recovery"]["kind"] == "resume"
+        if boundary == "stale-review":
+            assert status["effect"] is None and status["pending_approval"]["tool"] == "patch_files"
+        elif boundary == "post-hook":
+            assert status["due_local_post_tool_hook"]["tool"] == "patch_files"
+        else:
+            assert status["pending_file_observation"]["tool"] == "patch_files"
+            assert "approved patch image" in status["recovery"]["detail"]
+        resume = ("--resume-turn", turn, "--output-format", "json")
+        result = invoke(workspace, env, profile, *resume, timeout=100)
+        assert result.returncode == 0 and not provider.failures, (result.stdout, result.stderr, provider.failures)
+        outcome = json.loads(result.stdout)
+        assert first.read_text() == expected and second.read_text() == expected + external_line
+        assert outcome["required_check"]["status"] == "passed" and verdicts.read_text() == "verified\n"
+        effects = [effect for effect in outcome["native_effects"] if effect["tool"] == "patch_files"]
+        if boundary == "partial":
+            recovered, replacement_effect = effects
+            assert recovered == {"id": status["effect"]["id"], "tool": "patch_files", "state": "failed", "recovered": True}
+            assert replacement_effect["state"] == "succeeded"
+        else:
+            [effect] = effects
+            assert effect["state"] == "succeeded"
+        if boundary != "stale-review":
+            assert first.stat().st_mtime_ns == first_mtime
+            assert any("saved_patch_files" in messages for messages in resumed_messages)
+        if boundary == "post-hook":
+            assert post_calls.read_text().splitlines() == ["patch_files", "run_command"]
+        assert not list(workspace.glob(".wairu-patch-*"))
+        attempts = len(provider.requests)
+        assert json.loads(invoke(workspace, env, profile, *resume).stdout) == outcome
+        assert len(provider.requests) == attempts and verdicts.read_text() == "verified\n"
+
+
 def test_headless_darwin_stops_before_dispatch_when_a_native_stream_exceeds_its_limit(tmp_path):
     workspace = tmp_path / "checkout"
     workspace.mkdir()

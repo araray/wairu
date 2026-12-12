@@ -151,6 +151,24 @@ def bound_patch(definition) -> BatchPatch | None:
     return owner if type(owner) is BatchPatch else None
 
 
+def headless_patch_tool(tools, workspace: Path, policy, persona_allow) -> ToolDefinition | None:
+    """Admit an exact local grouped writer through the saved headless policy."""
+    from wairu.sessions.approval_policy import HeadlessApprovalPolicy
+    from wairu.sessions.coding_receipts import local_edit
+
+    if (not isinstance(policy, HeadlessApprovalPolicy) or (persona_allow is not None and PATCH_FILES not in persona_allow)
+            or any(tool.name == PATCH_FILES for tool in tools)):
+        return None
+    editors = [tool for tool in tools if tool.name == "edit_file"]
+    if len(editors) != 1 or not local_edit(editors[0]):
+        return None
+    files = editors[0].handler.__self__
+    if getattr(files, "worker_checkout", None) is not None:
+        return None
+    tool = BatchPatch(files, workspace, workspace_only=True).definition()
+    return tool if policy.approves(tool) else None
+
+
 def _image_revision(value) -> bool:
     return isinstance(value, str) and (value == "absent" or bool(re.fullmatch(r"sha256:[a-f0-9]{64}", value)))
 

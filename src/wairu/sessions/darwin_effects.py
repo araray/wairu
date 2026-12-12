@@ -62,6 +62,17 @@ def _patch_states(proof, payload):
     return states
 
 
+def confirmed_grouped_patch(effect: dict) -> bool:
+    """A grouped patch can publish a confirmed partial result."""
+    patch = effect.get("patch_files")
+    states = effect.get("evidence", {}).get("patch_states")
+    return (effect.get("tool") == PATCH_FILES and valid_patch_proof(patch)
+            and effect.get("state") in {"succeeded", "failed"}
+            and isinstance(states, list) and len(states) == len(patch["files"])
+            and all(state in _PATCH_STATES for state in states)
+            and (effect["state"] == "succeeded") == all(state == "after" for state in states))
+
+
 def claim_fly_checkpoint(state_manager):
     """Serialize writers of the same Fly state file across processes."""
     path = getattr(state_manager, "path", None)
@@ -603,7 +614,7 @@ class DarwinEffectCheckpoint:
     def observed_file_fields(self, receipt: dict, approval: dict) -> dict:
         effect = self._effect
         if (effect is not None and effect["id"] == receipt["id"]
-                and (proof := effect.get("file_edit")) and _confirmed_edit(effect, proof)):
+                and (confirmed_grouped_patch(effect) or ((proof := effect.get("file_edit")) and _confirmed_edit(effect, proof)))):
             return self._file_observation_fields(effect, approval)
         return {}
 
@@ -711,10 +722,7 @@ class DarwinEffectCheckpoint:
                            for row in patch["files"])):
                 raise ValueError("Invalid Darwin grouped patch proof.")
             if receipt["state"] in {"succeeded", "failed"}:
-                states = evidence.get("patch_states")
-                if (not isinstance(states, list) or len(states) != len(patch["files"])
-                        or any(state not in _PATCH_STATES for state in states)
-                        or (receipt["state"] == "succeeded") != all(state == "after" for state in states)):
+                if not confirmed_grouped_patch(receipt):
                     raise ValueError("Invalid Darwin grouped patch observations.")
             elif "patch_states" in evidence:
                 raise ValueError("Unexpected unsettled Darwin grouped patch observations.")
@@ -1011,7 +1019,8 @@ class DarwinEffectCheckpoint:
                 observation = {}
                 if shell_observation is not None:
                     observation["pending_shell_observation"] = shell_observation
-                elif file_approval is not None and (image := settled.get("file_edit")) and _confirmed_edit(settled, image):
+                elif file_approval is not None and (confirmed_grouped_patch(settled)
+                        or ((image := settled.get("file_edit")) and _confirmed_edit(settled, image))):
                     observation = self._file_observation_fields(settled, file_approval)
                 if observation:
                     fields.update(self._due_local_hook(settled, execution, observation, post_hook))

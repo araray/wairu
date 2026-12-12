@@ -56,6 +56,8 @@ def _next_boundary(recording, snapshot):
 
     effect = recording.extra.get("darwin_effect") or {}
     if effect.get("state") in {"started", "unknown"}:
+        if effect.get("patch_files"):
+            return "resume", "Resume checks each approved patch image and reports which updates reached disk.", resume
         if effect.get("file_edit"):
             return "resume", "Resume checks the approved file image before continuing.", resume
         return "inspect", f"The outcome of {effect['tool']} is unknown. Inspect the saved invocation.", inspect

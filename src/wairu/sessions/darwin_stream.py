@@ -1344,11 +1344,12 @@ def build_darwin_tool_handler(
     schema = deepcopy(tool_argument_schema(tool_def))
     metadata = darwin_tool_metadata(tool_def)
     native_edit = local_edit(tool_def)
-    records_headless_edit = policy_file_review and native_edit and metadata["requires_approval"] and not idempotent
+    batch = bound_patch(tool_def) if name == PATCH_FILES and tool_def.execution_target != "remote" else None
+    records_headless_edit = (policy_file_review and metadata["requires_approval"] and not idempotent
+                             and (native_edit or (batch is not None and batch.workspace_only)))
     source_read = is_observation_reader(tool_def)
     records_headless_hooks = (records_headless_edit or (policy_shell_review and recorded_local_shell(tool_def))
                               or (policy_read_observation and source_read))
-    batch = bound_patch(tool_def) if name == PATCH_FILES and tool_def.execution_target != "remote" else None
     resolve_edit_path = None
     if native_edit and name in ("patch_file", "edit_file"):
         resolve_edit_path = partial(implementation.__self__._resolve, write=True)
@@ -1532,12 +1533,15 @@ def build_darwin_tool_handler(
                 if policy_shell_review and effects is not None and approvals is not None and name == "run_command":
                     await approvals.prepare_shell(state, tool_def, arguments)
                 if (records_headless_edit and effects is not None and approvals is not None and preview is not None
-                        and (restored_review or (pending_decision and approved_file_image(effects.workspace, preview)))):
+                        and (restored_review or (pending_decision and (
+                            (batch is not None and effects.editor_patch is batch)
+                            or approved_file_image(effects.workspace, preview))))):
                     await approvals.prepare(state, name, arguments, preview)
                 if preview is not None:
                     if batch is not None and effects is not None and effects.editor_patch is batch:
-                        if not approvals or (approvals.pending or {}).get("decision") != "approved":
-                            raise PermissionError("The grouped patch requires an exact recorded editor approval.")
+                        accepted = ("waiting", "approved") if records_headless_edit else ("approved",)
+                        if not approvals or (approvals.pending or {}).get("decision") not in accepted:
+                            raise PermissionError("The grouped patch requires an exact recorded approval.")
                         try:
                             patch_plan, current = await asyncio.to_thread(batch.prepare, arguments)
                         except (OSError, ValueError) as exc:
