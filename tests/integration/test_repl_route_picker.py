@@ -67,6 +67,102 @@ def setup_workspace(tmp_path, monkeypatch, base, *, startup, name, adapter, mode
     return config
 
 
+@pytest.mark.parametrize("operation", ["select", "cancel", "probe", "bootstrap"])
+async def test_stored_key_lookup_leaves_the_route_picker_responsive(tmp_path, monkeypatch, operation):
+    from wairu import credentials
+
+    entered = asyncio.Event()
+    finished = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    lookup_threads = []
+
+    class Keyring:
+        ready = False
+
+        def persistent_collection(self):
+            return "/fixture/vault"
+
+        def status(self, binding):
+            return "saved" if self.ready else "missing"
+
+        def lookup(self, binding):
+            if not self.ready or binding.instance != "stored":
+                return None
+            lookup_threads.append(threading.get_ident())
+            loop.call_soon_threadsafe(entered.set)
+            try:
+                if lookup_threads[-1] != loop_thread:
+                    assert release.wait(5)
+                return "test-stored-key-loopback-only"
+            finally:
+                loop.call_soon_threadsafe(finished.set)
+
+    vault = Keyring()
+    monkeypatch.setattr(credentials, "_system_keyring", lambda: vault)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    fake = Script()
+    with replacement.serve(fake) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="startup", name="startup",
+                                 adapter="openai", model="gpt-4.1-mini")
+        config.write_text(config.read_text() + (
+            f'\n[providers.stored]\ntype="deepseek"\nbase_url="{base}/v1"\n'
+            'default_model="deepseek-chat"\napi_key_env_var="WAIRU_TEST_MISSING_KEY"\n'
+        ))
+        monkeypatch.delenv("WAIRU_TEST_MISSING_KEY", raising=False)
+        startup = "unavailable-startup" if operation == "bootstrap" else "startup"
+        session = REPLSession(config_path=config, provider=startup, enable_tui=False)
+        await session.initialize()
+        client = session._llmcore
+        assert (client is None) == (operation == "bootstrap")
+        if client is not None:
+            assert "stored" not in client.get_available_providers()
+        previous = current_route(session)
+        vault.ready = True
+
+        async def probe():
+            settings = client.config.get("providers.stored")
+            async with credentials.open_provider_instance("stored", settings) as provider:
+                assert provider._client.api_key == "test-stored-key-loopback-only"
+
+        pending = asyncio.create_task(probe() if operation == "probe" else
+                                      session.process_input("/model stored:deepseek-chat"))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            assert len(lookup_threads) == 1 and lookup_threads[0] != loop_thread
+            assert not pending.done()
+            assert session._llmcore is client
+            if client is not None:
+                assert "stored" not in client.get_available_providers()
+            assert current_route(session) == previous
+            if operation == "cancel":
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+                release.set()
+                await asyncio.wait_for(finished.wait(), 5)
+            else:
+                release.set()
+                await pending
+            if operation in {"select", "bootstrap"}:
+                assert current_route(session).provider == "stored"
+                if client is not None:
+                    assert session._llmcore is client
+                assert await session._run_cognitive_cycle("Reply with the fixture answer.") == "Wairu route verified."
+                [request] = fake.requests
+                assert request["body"]["model"] == "deepseek-chat"
+            else:
+                assert current_route(session) == previous
+                assert "stored" not in client.get_available_providers()
+                assert not fake.requests
+        finally:
+            release.set()
+            await asyncio.gather(pending, return_exceptions=True)
+            if session._llmcore is not None:
+                await session._llmcore.close()
+
+
 async def test_selecting_explicit_openai_model_recovers_from_unavailable_startup(tmp_path, monkeypatch):
     fake = Script()
     with replacement.serve(fake) as base:

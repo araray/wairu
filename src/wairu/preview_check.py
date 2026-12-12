@@ -7,7 +7,7 @@ import asyncio
 import json
 from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, version
-from inspect import signature
+from inspect import iscoroutinefunction, signature
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -63,6 +63,17 @@ def _native_sdk() -> bool:
     from openai import AsyncOpenAI
 
     return callable(AsyncOpenAI)
+
+
+def _private_provider_loading() -> bool:
+    from llmcore.api import LLMCore
+    from llmcore.providers.manager import ProviderManager
+
+    return (
+        iscoroutinefunction(LLMCore.ensure_configured_provider_async)
+        and iscoroutinefunction(ProviderManager.create)
+        and "provider_api_key_resolver" in signature(LLMCore.create).parameters
+    )
 
 
 def _tool_proposal_validation() -> bool:
@@ -303,6 +314,7 @@ def preview_report(*, editable: bool = False) -> dict:
         "published_personas": _published_personas,
         "atomic_runtime_runes": _runtime_runes,
         "guarded_chat": _guarded_chat,
+        "private_provider_loading": _private_provider_loading,
         "native_tool_proposal_validation": _tool_proposal_validation,
         "recorded_openrouter_trailer": _recorded_openrouter_trailer,
         "recorded_tool_cutoff": _recorded_tool_cutoff,

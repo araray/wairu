@@ -5365,22 +5365,29 @@ class REPLSession:
             mark_private_provider_credentials,
         )
 
-        ensure = getattr(self._llmcore, "ensure_configured_provider", None)
-        if not callable(ensure):
+        client = self._llmcore
+        if client is None:
             return False
         bindings = {}
         resolver = llmcore_credential_options(
             LLMCore.create, session_keys=self._session_provider_keys, resolved_bindings=bindings,
         ).get("provider_api_key_resolver")
-        if (provider in self._llmcore.get_available_providers()
-                and compatible_provider_needs_key(self._llmcore.get_provider(provider))):
-            loaded = await load_compatible_provider_key(self._llmcore, provider, resolver)
-        else:
+        if provider in client.get_available_providers() and compatible_provider_needs_key(client.get_provider(provider)):
+            loaded = await load_compatible_provider_key(client, provider, resolver)
+        elif callable(ensure_async := getattr(client, "ensure_configured_provider_async", None)):
+            loaded = await ensure_async(provider, api_key_resolver=resolver)
+        elif callable(ensure := getattr(client, "ensure_configured_provider", None)):
             loaded = ensure(provider, api_key_resolver=resolver)
+        else:
+            return False
+        if client is not self._llmcore:
+            return False
         if loaded:
-            mark_private_provider_credentials(self._llmcore, bindings)
-            return not compatible_provider_needs_key(self._llmcore.get_provider(provider))
-        return False
+            mark_private_provider_credentials(client, bindings)
+        return (
+            provider in client.get_available_providers()
+            and not compatible_provider_needs_key(client.get_provider(provider))
+        )
 
     def _read_effective_config(self) -> "EffectiveConfig":
         from wairu.config.resolver import resolve_config

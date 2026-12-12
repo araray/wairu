@@ -403,10 +403,11 @@ async def open_provider_instance(name: str, settings: dict, *, session_keys: Ses
     from llmcore.providers.manager import ProviderManager
 
     resolver = llmcore_credential_options(LLMCore.create, session_keys=session_keys).get("provider_api_key_resolver")
-    manager = ProviderManager(
-        {"providers": {name: settings}, "llmcore.default_provider": name},
-        **({"api_key_resolver": resolver} if resolver else {}),
-    )
+    config = {"providers": {name: settings}, "llmcore.default_provider": name}
+    if resolver and callable(create := getattr(ProviderManager, "create", None)):
+        manager = await create(config, api_key_resolver=resolver)
+    else:
+        manager = ProviderManager(config, **({"api_key_resolver": resolver} if resolver else {}))
     try:
         yield manager.get_provider(name)
     finally:

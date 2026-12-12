@@ -444,6 +444,8 @@ async def prepare_provider_selection(session, provider: str, *, detached=False):
         return await _new_client(session, provider, None)
     if provider not in llm.get_available_providers() or compatible_provider_needs_key(llm.get_provider(provider)):
         await session._ensure_provider_ready(provider)
+        if llm is not session._llmcore:
+            raise ValueError("The active profile changed while loading the provider. Select the route again.")
     _, instance = _provider(llm, provider)
     require_compatible_provider_key(instance)
     return None
