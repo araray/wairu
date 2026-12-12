@@ -116,6 +116,52 @@ def test_budget_scope_separates_liability_and_keeps_the_close_snapshot(tmp_path)
         read_council_usage(journal, str(tmp_path / "other"), council, details=True)
 
 
+def test_metered_details_follow_an_exact_charge_or_one_unambiguous_legacy_seat(tmp_path):
+    workspace, council = str(tmp_path), uuid4().hex
+    journal = SessionJournal(tmp_path / "journal")
+    ledger = BudgetLedger(journal, workspace)
+    budget = ledger.create(10_000, 20)
+    tail = append(journal, workspace, council, 0, "council.opened", {"budget_id": budget})
+    quote = SpendQuote("relay", "text", "price", 20, 20, 2, 3, "relay")
+    totals = {"prompt_tokens": 10, "completion_tokens": 8}
+
+    for seat, charge_ids, reference, instance, reasoning in (
+        ("legacy", ("legacy",), None, "relay", 0),
+        ("exact", ("first", "winner"), "winner", "relay", 5),
+        ("ambiguous", ("earlier", "later"), None, "relay", 6),
+        ("wrong-seat", ("own",), "winner", "relay", 4),
+        ("wrong-route", ("wrong-route",), "wrong-route", "another", 3),
+        ("wrong-total", ("wrong-total",), "wrong-total", "relay", 2),
+    ):
+        owner = f"council/{council}/revision/2/round/2/seat/{seat}/attempt/2"
+        for charge in charge_ids:
+            ledger.reserve(budget, owner, charge, quote, dispatch=True)
+            ledger.finish(budget, owner, charge, totals, "text")
+        scope = {"round": 2, "brief_revision": 2, "attempt": 2}
+        tail = append(journal, workspace, council, tail, "seat.started", {**scope, "seat": seat})
+        record = {"seat": seat, "status": "voted", "resolved": "vllm:text", "configured_instance": instance,
+                  "usage": {**totals, "token_source": "provider", "reasoning_tokens": reasoning,
+                            "cached_tokens": 3 if seat == "exact" else 0}}
+        if seat == "wrong-total":
+            record["usage"]["completion_tokens"] = 7
+        if reference:
+            record["spend_attempt"] = reference
+        tail = append(journal, workspace, council, tail, "seat.returned", {**scope, "record": record})
+
+    report = read_council_usage(journal, workspace, council, number=2, details=True)
+    assert report["usage_samples"] == 8 and report["token_sources"] == {"ledger": 8}
+    assert (report["input_tokens"], report["output_tokens"], report["settled"]) == (80, 64, 352)
+    assert (report["reasoning_tokens"], report["reasoning_samples"]) == (5, 2)
+    assert (report["cached_input_tokens"], report["cached_input_samples"]) == (3, 2)
+    assert {row["id"]: row["usage"]["reasoning_tokens"] for row in report["attempts"]
+            if "reasoning_tokens" in row["usage"]} == {"legacy": 0, "winner": 5}
+    [route] = report["routes"]
+    assert route["reasoning_tokens"] == 5 and route["reasoning_samples"] == 2
+    assert "Provider reasoning · 5 output tokens · 2 records" in format_council_usage(report)
+    snapshot = council_budget_snapshot(ledger, budget, council)["spend"]
+    assert snapshot["reasoning_tokens"] == 5 and snapshot["token_sources"] == {"ledger": 8}
+
+
 def test_unmetered_history_counts_returned_usage_without_pricing_or_carries(tmp_path):
     workspace, council = str(tmp_path), uuid4().hex
     journal = SessionJournal(tmp_path / "journal")

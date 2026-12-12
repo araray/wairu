@@ -22,6 +22,7 @@ _OWNER = re.compile(
 )
 _HELD = frozenset({"reserved", "started", "unknown"})
 _UNCONFIRMED = frozenset({"started", "unknown"})
+_POSITION = ("round", "brief_revision", "role", "seat", "request_attempt")
 OUTPUT_BUDGET_EXCEEDED = "output_budget_exceeded"
 
 
@@ -90,6 +91,9 @@ class CouncilUsageObservation:
             return None
         return measured_output_overrun({**fields, "token_source": "provider"}, generation)
 
+    def spend_attempt(self, usage, provider):
+        return (self._serving_fields(usage, provider) or {}).get("reservation_id")
+
     def counts(self, usage, provider, *, guarded):
         fields = self._serving_fields(usage, provider)
         if fields is None:
@@ -136,7 +140,7 @@ def _activity(row: dict, owner_prefix: str) -> dict:
     }
 
 
-def _observations(db, council_id, *, through=None):
+def _observations(db, council_id, *, through=None, metered=False):
     events = db.execute(
         "SELECT seq, kind, body FROM events WHERE stream=? AND (? IS NULL OR seq<=?) "
         "AND kind IN ('seat.started', 'seat.returned', 'facilitator.started', 'facilitator.returned') ORDER BY seq",
@@ -170,6 +174,15 @@ def _observations(db, council_id, *, through=None):
             provider, _, model = resolved.partition(":")
             if provider and model:
                 entry.update(provider=provider, model=model, instance=record.get("configured_instance"))
+        if metered:
+            if "started_sequence" not in entry:
+                continue
+            if "spend_attempt" in record:
+                entry["spend_attempt"] = record["spend_attempt"]
+            else:
+                charge = record.get("pool_spend") or record.get("openrouter_spend")
+                if isinstance(charge, dict) and "attempt" in charge:
+                    entry["spend_attempt"] = charge["attempt"]
         observations.append({**entry, "state": record["status"], "usage": record.get("usage")})
     # A retry or redirect doesn't settle the preceding provider request. Its
     # original start remains visible until a return for that exact attempt.
@@ -189,7 +202,7 @@ def _total(rows: list[dict], metered: bool) -> dict:
                 samples += 1
                 source = "ledger" if "id" in row else "provider" if usage.get("token_source") == "provider" else "recorded"
                 sources[source] += 1
-                if source == "provider":
+                if usage.get("token_source") == "provider":
                     details.merge(TokenDetails.observed(usage))
     return {
         "states": dict(Counter(row["state"] for row in rows)),
@@ -252,21 +265,63 @@ def _summarize(rows, budget, *, number=None, details=False) -> dict:
     }
 
 
-def _metered(rows, budget: str, council_id: str, *, number=None, details=False) -> dict:
+def _metered_activity(db, rows, council_id):
+    """Attach provider subsets only when a returned request matches one ledger charge."""
     prefix = council_owner_prefix(council_id)
-    return _summarize((_activity(row, prefix) for row in rows), budget, number=number, details=details)
+    attempts = [_activity(row, prefix) for row in rows]
+    if not any(row["state"] in {"settled", "overrun"} for row in attempts):
+        return attempts
+    by_id = {row["id"]: row for row in attempts}
+    by_position = defaultdict(list)
+    for row in attempts:
+        by_position[tuple(row.get(key) for key in _POSITION)].append(row)
+    details_by_attempt = defaultdict(list)
+    for observation in _observations(db, council_id, metered=True):
+        usage = observation["usage"]
+        if not isinstance(usage, dict) or usage.get("token_source") != "provider":
+            continue
+        details = TokenDetails.observed(usage).tokens
+        if not details:
+            continue
+        position = tuple(observation.get(key) for key in _POSITION)
+        has_reference = "spend_attempt" in observation
+        if has_reference:
+            reference = observation["spend_attempt"]
+            row = by_id.get(reference) if isinstance(reference, str) else None
+        else:
+            candidates = by_position.get(position, ())
+            row = candidates[0] if len(candidates) == 1 else None
+        if row is None or "model_call" in row or row["state"] not in {"settled", "overrun"}:
+            continue
+        provider, instance, model = (observation.get(key) for key in ("provider", "instance", "model"))
+        if (not provider or not instance or row["provider"] not in (provider, instance) or row["model"] != model
+                or (row.get("instance") is not None and row["instance"] != instance)
+                or (not has_reference and row.get("instance") is None and row["provider"] != instance)
+                or tuple(row.get(key) for key in _POSITION) != position):
+            continue
+        settled = row["usage"]
+        if settled and all(type(usage.get(key)) is int and usage[key] == settled.get(key)
+                           for key in ("prompt_tokens", "completion_tokens")):
+            details_by_attempt[row["id"]].append(details)
+    for attempt, claims in details_by_attempt.items():
+        if len(claims) == 1:
+            row = by_id[attempt]
+            row["usage"] = {**row["usage"], **claims[0], "token_source": "provider"}
+    return attempts
 
 
 def _ledger_activity(db, journal, workspace, budget, council_id):
     prefix = council_owner_prefix(council_id)
     attempts = BudgetLedger(journal, workspace).status_in(db, budget, attempts=True, owner_prefix=prefix)["attempts"]
-    return (_activity(row, prefix) for row in attempts)
+    return _metered_activity(db, attempts, council_id)
 
 
 def council_budget_snapshot(ledger: BudgetLedger, budget: str, council_id: str) -> dict:
-    shared = ledger.status(budget, attempts=True, owner_prefix=council_owner_prefix(council_id))
-    rows = shared.pop("attempts")
-    return {"budget": shared, "spend": _metered(rows, budget, council_id)}
+    with ledger.journal.transaction() as db:
+        db.execute("BEGIN")
+        shared = ledger.status_in(db, budget, attempts=True, owner_prefix=council_owner_prefix(council_id))
+        rows = _metered_activity(db, shared.pop("attempts"), council_id)
+        return {"budget": shared, "spend": _summarize(rows, budget)}
 
 
 def _council_timing_in(db, council_id, number):
@@ -334,7 +389,7 @@ def read_conversation_council_usage(journal, workspace: str, parent: str) -> dic
 
 def council_attempts_in(db, journal, workspace, council_id, budget):
     if budget:
-        return list(_ledger_activity(db, journal, workspace, budget, council_id))
+        return _ledger_activity(db, journal, workspace, budget, council_id)
     return _observations(db, council_id)
 
 

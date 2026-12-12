@@ -450,7 +450,7 @@ def test_guarded_council_enforces_separate_reasoning_after_settlement(tmp_path, 
         media, data = original(body, answer)
         reasoning = 65 if body["model"] == over else 25
         usage = {"prompt_tokens": 20, "completion_tokens": 125, "total_tokens": 145,
-                 "completion_tokens_details": {"reasoning_tokens": reasoning}}
+                 "completion_tokens_details": {"reasoning_tokens": reasoning}, "prompt_tokens_details": {"cached_tokens": 4}}
         if body.get("stream"):
             return media, data.replace('"usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}',
                                        '"usage": ' + json.dumps(usage))
@@ -540,6 +540,18 @@ main()
         assert [attempt["state"] for attempt in balance["attempts"]] == ["settled", "settled"]
         assert sum(attempt["receipt"]["usage"]["completion_tokens"] for attempt in balance["attempts"]) == 250
         assert balance["held"] == 0
+        spend = memo["spend"]
+        assert spend["reasoning_tokens"] == 90 and spend["reasoning_samples"] == 2
+        usage = invoke("usage", memo["council_id"], "--attempts")
+        assert usage.returncode == 0, (usage.stdout, usage.stderr)
+        report = json.loads(usage.stdout)
+        assert (report["reasoning_tokens"], report["reasoning_samples"]) == (90, 2)
+        assert (report["cached_input_tokens"], report["cached_input_samples"]) == ((4, 1) if cut else (8, 2))
+        assert (report["input_tokens"], report["output_tokens"], report["settled"]) == (40, 250, 290)
+        assert report["token_sources"] == {"ledger": 2}
+        assert {row["id"]: row["usage"]["reasoning_tokens"] for row in report["attempts"]} == {
+            first["spend_attempt"]: 65, second["spend_attempt"]: 25,
+        }
 
 
 @pytest.mark.parametrize(("admit_common", "prepared_only"), [

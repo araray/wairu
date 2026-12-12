@@ -1468,6 +1468,9 @@ async def _ask(
         "total_tokens": usage.total_tokens,
         **observed_usage.counts(usage, provider, guarded=guard is not None),
     }
+    if guard and record["usage"].get("token_source") == "provider":
+        if attempt := observed_usage.spend_attempt(usage, provider):
+            record["spend_attempt"] = attempt
     if (finish := getattr(usage, "finish_reason", None)) in ("stop", "length"):
         record["finish_reason"] = finish
     if record["resolved"] is None:

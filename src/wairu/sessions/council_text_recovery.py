@@ -157,6 +157,7 @@ def recover_seat_replies(review, *, check=None):
         review.recovered[("seat", name)] = RecoveredCouncilReply(start, {
             "requested": body["requested"], "resolved": f"{seat['adapter']}:{model}",
             "configured_instance": seat["instance"], "reported_model": model, "budget_owner": owner,
+            "spend_attempt": attempt,
             "destination_revision": reply["destination_revision"], "status": "returned",
             "usage": measured_usage, **output_evidence,
             "response": reply["text"], "finish_reason": reply["finish_reason"], "completion_recovered": True,
