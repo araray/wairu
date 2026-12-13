@@ -773,10 +773,10 @@ async def test_grouped_slot_releases_retry_the_same_tickets_and_publish_after_co
         transaction = journal.transaction
 
         @contextmanager
-        def control_commit(*, write=False, timeout=None):
-            with transaction(write=write, timeout=timeout) as db:
+        def control_commit(**options):
+            with transaction(**options) as db:
                 yield db
-                if write:
+                if options.get("write"):
                     attempts.append(dict(db.execute("SELECT id,state FROM swarm_slots")))
                     if len(attempts) == 1:
                         busy = sqlite3.OperationalError("fixture journal busy at commit")
