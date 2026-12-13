@@ -1594,6 +1594,10 @@ def test_capped_foreground_pool_resumes_the_saved_edit_feedback(tmp_path, surfac
             with Peer([*harness.exe, *terminal, "--resume-turn", turn], harness.env, tmp_path, 45,
                       tmp_path / "after-pool-refusal.log") as peer:
                 peer.terminal(b"Updated the fixture.")
+                deadline = time.monotonic() + 25
+                while not any(event["kind"] == "turn.closed" for event in journal.events(workspace, "coding", turn)):
+                    assert peer.process.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.02)
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
         assert harness.source.read_text() == harness.updated
@@ -1602,6 +1606,7 @@ def test_capped_foreground_pool_resumes_the_saved_edit_feedback(tmp_path, surfac
         [assistant, result] = native_feedback(harness.calls[1]["messages"], "edit")
         assert assistant == ("call", "edit_file") and result[0] == "reply" and result[2] is False
         events = journal.events(workspace, "coding", turn)
+        assert events[-1]["kind"] == "turn.closed"
         assert sum(event["kind"] == "effect.started" for event in events) == (2 if verifier else 1)
         [refusal] = [event for event in events if event["kind"] == "attempt.pool_input_refused"]
         assert refusal["seq"] == proof["at"]
@@ -1966,7 +1971,7 @@ def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_a
             assert turn.status()["pending_spend_attempt"] == attempt
         assert attempt is not None and not turn.requests
         resume = ["run", "--engine", "lite", "--tui-backend", "avui", "--resume-turn", turn.id]
-        cli(*resume, "--budget", budget, expected=2, error="--budget requires --record-turns")
+        cli(*resume, "--budget", budget, expected=2, error="--budget requires a new recorded Lite or Darwin conversation")
 
         def set_fixture_state(state):
             with journal.transaction(write=True) as db:
