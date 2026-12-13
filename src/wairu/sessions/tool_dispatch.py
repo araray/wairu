@@ -5739,7 +5739,7 @@ class ToolDispatcher:
             else:
                 require_reactive_context(
                     self._llmcore, targeted="context_retry_target" in receipts.opened, guarded=bool(receipts.budget_id),
-                    pooled=bool(receipts.pool),
+                    pooled=bool(receipts.pool), input_window=receipts.direct_input_window,
                 )
         while True:
             retry_at_ms = (receipts.pending_provider_retry or {}).get("retry_at_ms")
@@ -6319,9 +6319,11 @@ class ToolDispatcher:
                     )
                     raise UnsettledTurn("context_request_overflow", str(exc)) from exc
                 if reactive and isinstance(exc, ContextRequestRejected):
+                    rejection = record_context_rejection(exc.receipt)
                     await receipts.add(
                         "attempt.context_rejected", attempt, step=step, request=request,
-                        rejection=record_context_rejection(exc.receipt),
+                        rejection=rejection,
+                        **({"attempt_sequence": receipts.provider_attempt["sequence"]} if "input_limit" in rejection else {}),
                         **({"request_not_sent": True} if getattr(exc, "request_not_sent", False) else {}),
                     )
                     continue

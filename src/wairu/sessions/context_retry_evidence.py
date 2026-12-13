@@ -1,4 +1,4 @@
-"""Public labels for recorded context retry stops."""
+"""Configuration and public evidence for recorded context retries."""
 
 from dataclasses import asdict
 
@@ -22,6 +22,15 @@ _LABELS = {
     "mandatory_input_overflow": "Mandatory input still exceeds the window",
     "retry_refused": "Retry refused before dispatch",
 }
+
+
+def direct_input_window_from_config(protocol, *, reactive):
+    enabled = protocol.get("direct_input_window_preflight", False)
+    if type(enabled) is not bool:
+        raise ValueError("wairu.protocol.direct_input_window_preflight must be a boolean")
+    if enabled and not reactive:
+        raise ValueError("direct_input_window_preflight requires reactive compaction")
+    return enabled
 
 
 def record_context_rejection(receipt):

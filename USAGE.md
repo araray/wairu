@@ -1147,6 +1147,14 @@ preserves the active tool exchange and uses the rejected route. The provider
 adapter sends the retry only when the prepared native input is smaller.
 `turn show` lists the rejection, the saved comparison, and any stop reason.
 
+For a recorded direct Lite route, set `direct_input_window_preflight = true`
+under `[wairu.protocol]` while reactive compaction is enabled. llmcore checks
+the serialized input against the resolved model window after reserving room
+for the response. Wairu can use its one saved context retry after this local
+refusal. The retry keeps the original route, tool call and result receipt.
+`/context --recovery` and headless JSONL show the estimated input and available
+tokens for the unsent request.
+
 Unbudgeted direct `openai` SDK routes also support reactive recovery.
 Profiles using the Responses API keep that API on retry. Profiles with
 explicit `responses_api = "never"` use Chat Completions. The native

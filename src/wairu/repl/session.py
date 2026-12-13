@@ -1718,7 +1718,7 @@ class REPLSession:
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
             frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback", "stream_text",
-                           "coding_pool_input_limit",
+                           "coding_pool_input_limit", "direct_input_window_preflight",
                            "compact_tool_annotations", "interactive_native_response_repair", *RESERVED_CHECK_FIELDS}
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
@@ -2288,6 +2288,13 @@ class REPLSession:
             private_council_scope = council.recorded_scope() if council is not None and not planning and not restricted else None
             frozen_swarm_preset = bool(swarm_scope and swarm_scope.get("worker_preset"))
             context_options = {}
+            from wairu.sessions.context_retry_evidence import direct_input_window_from_config
+
+            direct_input_window = not self.recorded_pool_name and direct_input_window_from_config(
+                protocol, reactive=bool(compaction and compaction.get("reactive")),
+            )
+            if direct_input_window:
+                context_options["direct_input_window"] = True
             if not planning and not compact_tool_annotations_from_config(protocol):
                 context_options["compact_tool_annotations"] = False
             offload = not planning and offload_shell_feedback_from_config(protocol)
@@ -2301,7 +2308,7 @@ class REPLSession:
 
                 require_reactive_context(self._llmcore, image_limits=bool(
                     compaction.get("max_request_images") or compaction.get("max_encoded_image_bytes"),
-                ))
+                ), input_window=direct_input_window)
                 if route := compaction.get("retry_target"):
                     context_options["context_retry_target"] = pin_retry_target(self._llmcore, route)
             instruction_options = {}

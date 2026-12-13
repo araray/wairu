@@ -207,7 +207,14 @@ from wairu.sessions.tool_outcomes import (
 )
 from wairu.sessions.tool_routes import ToolRoute
 from wairu.sessions.turn_pausing import PAUSE_FENCED, require_no_pause
-from wairu.sessions.pool_input import CAPPED_CODING_POOL_TURN_VERSION, coding_opening_version, valid_pool_input_limit
+from wairu.sessions.pool_input import (
+    CAPPED_CODING_POOL_TURN_VERSION,
+    DIRECT_INPUT_WINDOW_TURN_VERSION,
+    MODEL_WINDOW_INPUT_LIMIT,
+    coding_opening_version,
+    local_input_proof,
+    valid_pool_input_limit,
+)
 from wairu.sessions.turn_usage import valid_model_usage
 
 CODING_RECEIPT_VERSION = 2
@@ -755,8 +762,6 @@ class CodingReceipts(JournalWriter):
         self.restored_saved_text_reads: dict[int, int] = {}
 
     def _lite_pool_refusal(self, body):
-        from wairu.sessions.pool_input import local_input_proof
-
         current = self.provider_attempt or {}
         if (body.keys() != {"step", "attempt_sequence", "rejection"} or self.pool is None
                 or self.inflight is None or self.inflight != body["step"]
@@ -778,6 +783,17 @@ class CodingReceipts(JournalWriter):
                 or body["required_input_tokens"] != refusal["rejection"]["input_tokens"]
                 or body["available_input_tokens"] != refusal["rejection"]["input_limit"]):
             raise ValueError("The Lite pool stop differs from the last retained input refusal")
+
+    def _validate_direct_input_refusal(self, body):
+        step = body.get("step")
+        rejection = body["rejection"]
+        if (not self.direct_input_window or not self.reactive_context or type(step) is not int or step != self.inflight
+                or type(body.get("attempt_sequence")) is not int
+                or body["attempt_sequence"] != (self.provider_attempt or {}).get("sequence")
+                or not _valid_digest(body.get("request"))
+                or body.get("request_not_sent") is not True or "limits" in rejection or "preparation_source" in rejection):
+            raise ValueError("Invalid recorded native input window refusal")
+        local_input_proof(rejection, MODEL_WINDOW_INPUT_LIMIT)
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
         reviewed_decision = kind == "approval.decided" and self.opened.get("headless_review") and "request_id" in body
@@ -853,6 +869,13 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = coding_opening_version(body)
+            if body.get("version") == DIRECT_INPUT_WINDOW_TURN_VERSION:
+                if (self.category != "coding" or body.get("direct_input_window") is not True or "pool_name" in body
+                        or ("headless_context_profile_version" not in body
+                            and body.get("compaction", {}).get("reactive") is not True)):
+                    raise ValueError("Invalid recorded native input window policy")
+            elif {"direct_input_window", "direct_input_window_profile_version"} & body.keys():
+                raise ValueError("Unsupported recorded native input window policy")
             if body.get("version") == CAPPED_CODING_POOL_TURN_VERSION:
                 if (self.category != "coding" or not _valid_digest(body.get("pool_input_policy"))
                         or not valid_pool_input_limit(body.get("pool_input_limit"))
@@ -1912,7 +1935,9 @@ class CodingReceipts(JournalWriter):
                     route.provider, route.instance, route.model,
                 ):
                     raise ValueError("The context rejection differs from the recorded budgeted route")
-            if "limits" in rejection or "request_not_sent" in body:
+            if "input_limit" in rejection:
+                self._validate_direct_input_refusal(body)
+            elif "limits" in rejection or "request_not_sent" in body:
                 if (body.get("request_not_sent") is not True or not self.image_limits
                         or rejection.get("limits") != self.image_limits):
                     raise ValueError("The image rejection changed the recorded request limits")
@@ -1930,7 +1955,7 @@ class CodingReceipts(JournalWriter):
             elif "feedback" in body:
                 valid = (
                     self.feedback_context_retry and not {"target", "handoff"} & body.keys()
-                    and not (rejected or {}).get("request_not_sent")
+                    and "limits" not in (rejected or {}).get("rejection", {})
                     and self._has_compact_feedback_sources(body.get("step"), body["feedback"])
                 )
             else:
@@ -3520,7 +3545,7 @@ class CodingReceipts(JournalWriter):
         rejected = self.last_context_rejection or {}
         prior = self.steps.get(step - 1) if type(step) is int else None
         return (
-            bool(policy and prior and rejected.get("step") == step and not rejected.get("request_not_sent"))
+            bool(policy and prior and rejected.get("step") == step and "limits" not in rejected.get("rejection", {}))
             and body.keys() == {"step", "rejection_sequence", "active_handoff"}
             and body["rejection_sequence"] == rejected["sequence"]
             and isinstance(decision, dict) and decision.get("step") == step
@@ -3540,8 +3565,22 @@ class CodingReceipts(JournalWriter):
                     and body["version"] != CAPPED_CODING_POOL_TURN_VERSION):
                 body["coding_pool_profile_version"] = body["version"]
                 body["version"] = CAPPED_CODING_POOL_TURN_VERSION
+            elif (kind == "turn.opened" and body.get("direct_input_window")
+                    and body["version"] != DIRECT_INPUT_WINDOW_TURN_VERSION):
+                body["direct_input_window_profile_version"] = body["version"]
+                body["version"] = DIRECT_INPUT_WINDOW_TURN_VERSION
             elif kind == "attempt.pool_input_refused":
                 self._lite_pool_refusal(body)
+        if kind == "attempt.context_rejected" and "input_limit" in body.get("rejection", {}):
+            self._validate_direct_input_refusal(body)
+            if self.budget_id:
+                prior_refusal_check = before_insert
+
+                def before_insert(db):
+                    if prior_refusal_check is not None:
+                        prior_refusal_check(db)
+                    if self.provider_no_send_source(db) != "spend_ledger":
+                        raise UnsettledTurn("provider_outcome_unknown", "The native input refusal lacks a no-send ledger check")
         if kind == "attempt.not_sent" and "pool_refusal_sequence" in body:
             self._validate_lite_pool_stop(body)
             prior_stop_check = before_insert
@@ -4278,6 +4317,10 @@ class CodingReceipts(JournalWriter):
     def reactive_context(self) -> bool:
         return (self.headless_context or self.opened.get("profile_version", self.version) in _REACTIVE_VERSIONS
                 or (self.stream_category == "swarm-turn" and self.opened.get("compaction", {}).get("reactive") is True))
+
+    @property
+    def direct_input_window(self) -> bool:
+        return self.opened.get("direct_input_window") is True
 
     @property
     def feedback_context_retry(self) -> bool:
@@ -5157,6 +5200,7 @@ class CodingReceipts(JournalWriter):
             **({"tool_schema_recovery": self.tool_schema_recovery} if self.tool_schema_recovery else {}),
             **({"history_handoff": self.active_handoff} if self.active_handoff else {}),
             **({"context_pressure": self.context_pressure} if self.context_pressure else {}),
+            **({"direct_input_window": True} if self.direct_input_window else {}),
             **({"context_retry_target": self.opened["context_retry_target"]}
                if "context_retry_target" in self.opened else {}),
             **({"last_context_rejection": {

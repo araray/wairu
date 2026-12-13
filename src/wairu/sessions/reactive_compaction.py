@@ -28,7 +28,7 @@ from wairu.sessions.saved_text_reads import saved_text_prefix, saved_text_reads_
 from wairu.sessions.swarm_history_inputs import steered_opening_message
 
 
-def require_reactive_context(client, *, targeted=False, image_limits=False, guarded=False, pooled=False):
+def require_reactive_context(client, *, targeted=False, image_limits=False, input_window=False, guarded=False, pooled=False):
     try:
         from llmcore.context import ContextRecovery
 
@@ -36,6 +36,7 @@ def require_reactive_context(client, *, targeted=False, image_limits=False, guar
             all("context_recovery" in inspect.signature(getattr(client, name)).parameters
                 for name in ("chat", "chat_with_usage"))
             and (not image_limits or hasattr(ContextRecovery, "image_limits"))
+            and (not input_window or hasattr(ContextRecovery, "enforce_input_window"))
             and (not guarded or getattr(client, "supports_guarded_context_recovery", False) is True)
             and (not pooled or getattr(client, "supports_guarded_pool_context_recovery", False) is True)
             and (not targeted or (hasattr(ContextRecovery, "target")
@@ -81,7 +82,8 @@ def pin_retry_target(client, target):
 
 
 async def bind_headless_context(client, receipts, budget_route):
-    require_reactive_context(client, guarded=bool(receipts.budget_id), pooled=bool(receipts.pool_name))
+    require_reactive_context(client, guarded=bool(receipts.budget_id), pooled=bool(receipts.pool_name),
+                             input_window=receipts.direct_input_window)
     if not supports_handoff(client):
         raise UnsettledTurn("context_recovery_unavailable", "Headless recovery requires llmcore verified handoffs")
     binding = {
@@ -255,8 +257,11 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
 
     authorized = receipts.opened.get("context_retry_target")
     limits = receipts.image_limits
-    policy = require_reactive_context(client, targeted=bool(authorized), image_limits=limits is not None)
+    policy = require_reactive_context(client, targeted=bool(authorized), image_limits=limits is not None,
+                                      input_window=receipts.direct_input_window)
     policy_options = {}
+    if receipts.direct_input_window:
+        policy_options["enforce_input_window"] = True
     if limits is not None:
         from llmcore.context import ImageRequestLimits
 
@@ -271,7 +276,7 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
         if request != rejected["request"]:
             await stop_context_retry(receipts, step, REQUEST_CHANGED, code="request_changed")
         if not retry:
-            if authorized and not image_rejection:
+            if authorized and not rejected.get("request_not_sent"):
                 projection = {"target": authorized}
             else:
                 headless = receipts.opened.get("headless_compaction") if receipts.headless_context else None
@@ -312,6 +317,10 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
                 **fields, "limits": ImageRequestLimits(**fields["limits"]),
                 "image_source_ids": tuple(fields["image_source_ids"]),
             })
+        elif "input_limit" in rejected["rejection"]:
+            from llmcore.context.recovery import LocalInputLimitRejection
+
+            proof = LocalInputLimitRejection(**rejected["rejection"])
         else:
             proof = ChatInputRejection(**rejected["rejection"])
     if retry and (handoff := retry.get("handoff")):

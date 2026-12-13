@@ -745,6 +745,7 @@ def print_command(
                 raise ValueError("The task and opening project guidance exceed the native request guidance limit")
         headless_context = None
         headless_compaction = None
+        direct_input_window = False
         compact_tool_annotations = (
             record_turn and direct_route and effective_engine == "lite" and budget is None and pool is None
             and compact_tool_annotations_from_config(protocol_section)
@@ -758,6 +759,10 @@ def print_command(
             from wairu.sessions.automatic_compaction import compaction_policy
 
             headless_context = compaction_policy(settings)
+        if record_turn and effective_engine == "lite" and pool is None:
+            from wairu.sessions.context_retry_evidence import direct_input_window_from_config
+
+            direct_input_window = direct_input_window_from_config(protocol_section or {}, reactive=bool(headless_context))
     except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
@@ -1065,6 +1070,7 @@ def print_command(
                         context_fields = {
                             "headless_context_profile_version": version,
                             "headless_context_keep_recent": headless_context["keep_recent"],
+                            **({"direct_input_window": True} if direct_input_window else {}),
                         }
                         version = HEADLESS_TASK_CONTEXT_TURN_VERSION
                     if budget is not None:

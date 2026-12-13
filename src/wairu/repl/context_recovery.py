@@ -187,12 +187,17 @@ def _turn_rows(turn):
             yield f"Shortened tool feedback recorded · receipt {sequence}"
     if rejected := turn.last_context_rejection:
         proof = rejected["rejection"]
-        label = "Local image limit · request not sent" if rejected.get("request_not_sent") else "Provider rejected context"
+        if rejected.get("request_not_sent"):
+            limit = "input window" if "input_limit" in proof else "image limit"
+            label = f"Local {limit} · request not sent"
+        else:
+            label = "Provider rejected context"
         route = f"{_text(proof.get('instance'))}:{_text(proof.get('model'))}"
         api_label = native_context_api_label(native_context_api(proof))
         api = f" · {api_label}" if api_label else ""
         yield f"{label} · {route}{api} · step {rejected['step'] + 1} · receipt {rejected['sequence']}"
         counts = _counts(proof, ("input_tokens", "estimated input tokens"), ("context_window", "window"),
+                         ("input_limit", "available input tokens"),
                          ("input_bytes", "input bytes"), ("image_count", "images"), ("image_encoded_bytes", "image bytes"))
         if counts:
             yield "Prepared input · " + counts

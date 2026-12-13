@@ -3067,6 +3067,7 @@ def test_guarded_headless_stall_closes_without_a_third_request_or_charge(routes,
 @pytest.mark.parametrize(("routes", "mode", "budgeted"), [
     ("budgeted", "history", True), ("budgeted", "history_exhausted", True),
     ("budgeted", "feedback", True), ("unbudgeted", "feedback", False),
+    ("budgeted", "local_window", True), ("unbudgeted", "local_window", False),
 ], indirect=["routes"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
 def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, monkeypatch, mode, budgeted):
@@ -3077,6 +3078,9 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
 
     config, calls = routes
     workspace = config.parent
+    local_window = mode == "local_window"
+    if local_window:
+        mode = "feedback"
     history = mode != "feedback"
     exhausted = mode == "history_exhausted"
     scoped = not budgeted
@@ -3090,12 +3094,14 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         )
         if history:
             settings.write('[wairu.protocol]\nprogram_tools=true\n')
+        if local_window:
+            settings.write('[wairu.protocol]\ndirect_input_window_preflight=true\n')
         if scoped:
             settings.write('[wairu.project]\nscoped_instructions=true\n')
             rules.write_text(rule)
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=24000))
+    calls.stream_workers = True
     if budgeted:
-        calls.stream_workers = True
         calls.usage_override = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
     budget = create("0.001") if budgeted else None
     verifier = workspace / "verifier.py"
@@ -3155,10 +3161,31 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     if history:
         flags += ["--pool", "review"]
     rejected_path = workspace / "rejected.json"
+    preflight_path = workspace / "native-preflight.json"
     record = JournalWriter.record
     context = multiprocessing.get_context("fork")
     reached = context.Event()
     build_context = context_builder.build_context_payload
+
+    if local_window:
+        from dataclasses import replace
+
+        from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch
+
+        check = ContextRecoveryDispatch.check
+
+        def use_serving_window(self, body, **kwargs):
+            if any(row.get("tool_call_id") == rejected_id for row in body["messages"]):
+                if not preflight_path.exists():
+                    original = check(replace(self, policy=ContextRecovery()), body, **kwargs)
+                    window = original.input_tokens + original.reserved_tokens - 1
+                    preflight_path.write_text(json.dumps({"window": window, "wire": body}))
+                else:
+                    window = json.loads(preflight_path.read_text())["window"]
+                self = replace(self, context_window=window)
+            return check(self, body, **kwargs)
+
+        monkeypatch.setattr(ContextRecoveryDispatch, "check", use_serving_window)
 
     async def exclude_old_exchange(**kwargs):
         # Give the rejected request a deliberately stricter history policy.
@@ -3193,7 +3220,11 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     assert host.exitcode == -9
     original_wires = json.loads(rejected_path.read_text())
     assert all(contains_task(wire) for wire in original_wires)
-    before = original_wires[-1]
+    if local_window:
+        assert len(original_wires) == 1
+        before = json.loads(preflight_path.read_text())["wire"]
+    else:
+        before = original_wires[-1]
     if exhausted:
         assert any(row.get("tool_call_id") == "verifier" for row in original_wires[-2]["messages"])
         assert not any(row.get("tool_call_id") == "verifier" for row in before["messages"])
@@ -3207,7 +3238,8 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         config.write_text(saved_config + '\n[context_management]\nreserved_response_tokens=700\n')
         refused = _invoke(config, resume, expected=1)
         assert refused[-1]["state"] == "contract_changed" and not calls
-    config.write_text(saved_config.replace("reactive=true", "reactive=false"))
+    setting = "direct_input_window_preflight" if local_window else "reactive"
+    config.write_text(saved_config.replace(f"{setting}=true", f"{setting}=false"))
     if scoped:
         rules.write_text("Review every source file.")
     frames = _invoke(config, resume, expected=1 if exhausted else 0)
@@ -3218,6 +3250,10 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     assert rejected["input_bytes"] == len(json.dumps(measured_input, ensure_ascii=False, sort_keys=True,
                                                     separators=(",", ":")).encode("utf-8"))
     assert 0 < rejected["input_tokens"] and 0 <= rejected["reserved_tokens"] < rejected["context_window"]
+    if local_window:
+        assert rejected["request_not_sent"] is True
+        assert rejected["input_limit"] == rejected["context_window"] - rejected["reserved_tokens"]
+        assert rejected["input_tokens"] == rejected["input_limit"] + 1
     requests = {request["start"]["at"]: request for request in report_activity(frames)["model_requests"]}
     assert requests[rejected["attempt_at"]]["context_outcomes"] == [rejected]
     if exhausted:
@@ -3273,7 +3309,7 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         assert status["context_retry"]["feedback_calls"] == 1
     if budget:
         spending = _command(["budget", "show", budget, "--attempts"])
-        assert [attempt["state"] for attempt in spending["attempts"]].count("unknown") == 1
+        assert [attempt["state"] for attempt in spending["attempts"]].count("unknown") == int(not local_window)
         assert len(spending["attempts"]) == len(json.loads(rejected_path.read_text())) + 2
     again = _invoke(config, resume)
     assert again[-1]["result"] == frames[-1]["result"] and len(calls) == 2

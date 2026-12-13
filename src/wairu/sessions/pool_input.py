@@ -3,6 +3,7 @@
 from wairu.sessions.journal import contract_digest
 
 CAPPED_CODING_POOL_TURN_VERSION = 53
+DIRECT_INPUT_WINDOW_TURN_VERSION = 54
 MODEL_WINDOW_INPUT_LIMIT = "model-window"
 
 
@@ -10,6 +11,8 @@ def coding_opening_version(opening):
     version = opening.get("version")
     if version == CAPPED_CODING_POOL_TURN_VERSION:
         return opening.get("coding_pool_profile_version")
+    if version == DIRECT_INPUT_WINDOW_TURN_VERSION:
+        return opening.get("direct_input_window_profile_version")
     return version
 
 

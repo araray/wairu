@@ -523,7 +523,7 @@ class CodingFrames:
                       previous_attempt=body["attempt_sequence"], possible_additional_charge=True, **origin)
         elif kind == "attempt.context_rejected":
             proof = body["rejection"]
-            measures = ("input_tokens", "input_bytes", "context_window", "reserved_tokens", "api",
+            measures = ("input_tokens", "input_bytes", "context_window", "reserved_tokens", "input_limit", "api",
                         "image_count", "image_encoded_bytes", "offload_count")
             self.emit("model.context_rejected", step=body["step"], **origin, **self._request_link(body),
                       **{key: proof[key] for key in measures if key in proof},

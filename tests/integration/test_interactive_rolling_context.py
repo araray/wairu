@@ -21,8 +21,10 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.turn_steering import queue_steering
 
 
-@pytest.mark.parametrize("rolling", [False, True], ids=["first-cut", "after-rolling-cut"])
-def test_avui_reopens_active_sources_after_a_definitive_context_retry(tmp_path, monkeypatch, rolling):
+@pytest.mark.parametrize(("rolling", "local_window"), [
+    (False, False), (True, False), (False, True),
+], ids=["first-cut", "after-rolling-cut", "local-window"])
+def test_avui_reopens_active_sources_after_a_definitive_context_retry(tmp_path, monkeypatch, rolling, local_window):
     from benchmarks import replacement as fixture
     from wairu.sessions.coding_handoff import CATEGORY
     from wairu.sessions.trace import inspect_trace
@@ -73,7 +75,7 @@ def test_avui_reopens_active_sources_after_a_definitive_context_retry(tmp_path, 
                 self.archive = fixture.native_feedback(messages, "archive")[-1][1].encode()
                 self.offset = self.archive.index(marker.encode())
                 return "current", "read_file_lines", {"path": "current.txt", "limit": 1}
-            if step == 2:
+            if step == 2 and not local_window:
                 self.active = fixture.native_feedback(messages, "current")
                 self.before = len(json.dumps(messages).encode())
                 if rolling:
@@ -84,7 +86,7 @@ def test_avui_reopens_active_sources_after_a_definitive_context_retry(tmp_path, 
                     "message": "This model's maximum context length is 6144 tokens. However, your prompt contains "
                                "6145 input tokens, which exceeds this limit even without any output tokens.",
                 })
-            if step == 3:
+            if step == (2 if local_window else 3):
                 self.after = len(json.dumps(messages).encode())
                 assert self.after < self.before and fixture.native_feedback(messages, "current") == self.active
                 assert sum(m["role"] == "user" and m["content"] == prompt for m in messages) == 1
@@ -92,24 +94,46 @@ def test_avui_reopens_active_sources_after_a_definitive_context_retry(tmp_path, 
                 assert not rolling or quote["saved_text"] == self.ref
                 self.ref = quote["saved_text"]
                 return "saved", "read_saved_text", {"ref": self.ref, "offset": self.offset, "limit": 128}
-            assert step == 4
+            assert step == (3 if local_window else 4)
             assert self.ref in {quote["saved_text"] for quote in quotes(messages)}
             page = json.loads(fixture.native_feedback(messages, "saved")[-1][1])
             assert page["data"].startswith(marker) and page["data"].encode() == self.archive[page["start"]:page["end"]]
             return final
 
     crash = """
+import json
 import os
+import sys
+from dataclasses import replace
+from pathlib import Path
 from wairu.cli.main import next_main
 from wairu.sessions.coding_receipts import CodingReceipts
 
 record = CodingReceipts.add
 async def stop(self, kind, *args, **kwargs):
     await record(self, kind, *args, **kwargs)
-    if kind == 'context.retry.prepared':
+    if kind == 'context.retry.prepared' and '--resume-turn' not in sys.argv:
         os._exit(74)
 
 CodingReceipts.add = stop
+if os.environ.get('WAIRU_TEST_NATIVE_INPUT_WINDOW'):
+    from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch
+
+    preflight = Path('native-preflight.json')
+    native_check = ContextRecoveryDispatch.check
+
+    def use_serving_window(self, body, **kwargs):
+        if any(row.get('tool_call_id') == 'current' for row in body['messages']):
+            if not preflight.exists():
+                original = native_check(replace(self, policy=ContextRecovery()), body, **kwargs)
+                window = original.input_tokens + original.reserved_tokens - 1
+                preflight.write_text(json.dumps({'window': window, 'messages': body['messages']}))
+            else:
+                window = json.loads(preflight.read_text())['window']
+            self = replace(self, context_window=window)
+        return native_check(self, body, **kwargs)
+
+    ContextRecoveryDispatch.check = use_serving_window
 next_main()
 """
     script = Script("wairu", workspace)
@@ -121,6 +145,9 @@ next_main()
         profile = Path(flags[1])
         watermark = 6000 if rolling else 64000
         with profile.open("a") as settings:
+            if local_window:
+                settings.write('direct_input_window_preflight=true\n')
+                env["WAIRU_TEST_NATIVE_INPUT_WINDOW"] = "1"
             settings.write('\n[providers.retry-vllm]\ntype="vllm"\ntransport="httpx"\n'
                            f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\nfallback_context_length=32768\n'
                            '\n[wairu.plugins.files]\nbatch_reads=true\n'
@@ -167,12 +194,23 @@ next_main()
         [item] = [row for row in journal.streams(scope, "coding") if row["id"] != existing]
         archived.write_text("Changed after the interrupted retry.\n")
         (workspace / "companion.txt").write_text("Changed companion source.\n")
-        profile.write_text(profile.read_text().replace(f"interactive_threshold_bytes={watermark}", "interactive_threshold_bytes=128000"))
-        with Peer([str(entry), *command, "--resume-turn", item["id"]], env, workspace, 55,
+        updated_profile = profile.read_text().replace(
+            f"interactive_threshold_bytes={watermark}", "interactive_threshold_bytes=128000",
+        )
+        if local_window:
+            before = json.loads((workspace / "native-preflight.json").read_text())["messages"]
+            script.before = len(json.dumps(before).encode())
+            script.active = fixture.native_feedback(before, "current")
+            updated_profile = updated_profile.replace("direct_input_window_preflight=true", "direct_input_window_preflight=false")
+        profile.write_text(updated_profile)
+        resume_entry = [sys.executable, "-B", "-c", crash] if local_window else [str(entry)]
+        with Peer([*resume_entry, *command, "--resume-turn", item["id"]], env, workspace, 55,
                   tmp_path / "resumed.log") as peer:
             peer.terminal(final.encode())
             peer.send(b"/context --recovery\r")
             peer.terminal(b"shorter active history")
+            if local_window:
+                peer.terminal(b"Local input window")
             [resumed_capture] = set(captures.glob("*.jsonl")) - {before_capture}
             peer.send(f'/trace ancestry "{resumed_capture.relative_to(workspace)}" 1\r'.encode())
             peer.terminal(b"Active-turn history")
@@ -183,9 +221,16 @@ next_main()
                                                        env, workspace, 25)
         assert code == 0 and not expired, error.decode(errors="replace")
         ancestry = json.loads(output)
-    assert script.checks == [0, 1, 2, 3, 4] and not script.failures
+    assert script.checks == list(range(4 if local_window else 5)) and not script.failures
     rows = list(journal.replay(scope, "coding", item["id"]))
     [retry] = [row for row in rows if row["kind"] == "context.retry.prepared"]
+    if local_window:
+        [rejected] = [row["body"] for row in rows if row["kind"] == "attempt.context_rejected"]
+        assert rejected["request_not_sent"] is True
+        proof = rejected["rejection"]
+        assert proof["input_limit"] == proof["context_window"] - proof["reserved_tokens"]
+        assert proof["input_tokens"] == proof["input_limit"] + 1
+        assert rows[-1]["kind"] == "turn.closed"
     decision = retry["body"]["active_handoff"]
     [entry] = decision["saved_text_reads"]
     earlier = [row for row in rows if row["kind"] == INTERACTIVE_COMPACTION_EVENT and row["seq"] < retry["seq"]]
