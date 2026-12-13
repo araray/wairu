@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import WORKER_REPEATABLE_READS
+from wairu.sessions.context_retry_evidence import saved_context_stop
 from wairu.sessions.journal import JournalConflict, JournalWriter, SessionJournal, contract_digest, drain_write
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, member_ref, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops, read_dispatch_control
@@ -47,6 +48,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
     SAVED_CONTEXT_PREFLIGHT,
+    SAVED_CONTEXT_STOP,
     SAVED_DARWIN_PHASE,
     SAVED_DARWIN_TURN,
     SAVED_PROVIDER_RETRY,
@@ -561,7 +563,10 @@ def operator_settlement_state(roster: dict) -> str | None:
     members = roster["members"]
     if any(
         member["state"] not in {"completed", "failed", "cancelled"} or not (result := member.get("result"))
-        or result.get("recovery_state") or result.get("timed_out")
+        or ((recovery := result.get("recovery_state")) and (
+            recovery != "context_recovery_stopped" or not (member.get("context_stop") or {}).get("request_not_sent")
+        ))
+        or result.get("timed_out")
         for member in members
     ):
         return None
@@ -754,7 +759,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                         )):
                     pending = SAVED_DARWIN_PHASE
             continue
-        if preflight_only:
+        if preflight_only and (worker.engine is not None or last["kind"] != "context.retry.stopped"):
             # Check the request boundary before replaying a guarded worker's journal.
             latest = db.execute(
                 """SELECT kind, EXISTS(SELECT 1 FROM events refusal
@@ -768,6 +773,10 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             turn.load_in(db)
         except (KeyError, TypeError, ValueError):
             return None
+        if (worker.engine is None and turn.inflight is None and not (turn.cancelled or turn.closed or turn.archive_request)
+                and not (turn.effects.keys() - turn.results.keys())
+                and (stop := saved_context_stop(turn))):
+            return {"dispatch_state": SAVED_CONTEXT_STOP, "context_stop": {**stop, "turn_id": turn.id}}
         attempt = turn.provider_attempt
         preflight = turn.last_preflight
         if (worker.engine is None and attempt and preflight and turn.inflight is None
@@ -879,6 +888,8 @@ def _mark_saved_worker_requests(
                               buffered or member["result"].get("timed_out") is True
                               or (opened.get("budget_id") and member["result"].get("recovery_state") in accounting_states)
                               or member["result"].get("recovery_state") in context_states
+                              or member["result"].get("recovery_state") == "context_recovery_stopped"
+                              or (member["result"].get("error") or "").startswith("context_recovery_stopped:")
                           ))
                   )]
     if not candidates:
@@ -927,7 +938,7 @@ def _mark_saved_worker_requests(
                 boundary = projection.get("dispatch_state")
                 if guarded_lite and boundary not in {
                     SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_WORKER_TURN,
-                    SAVED_CONTEXT_PREFLIGHT,
+                    SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP,
                 } and "pool_input_preflight" not in projection:
                     continue
                 settled_at_cutoff = result.get("timed_out") is True and boundary in {
@@ -935,7 +946,7 @@ def _mark_saved_worker_requests(
                 }
                 if "pending_buffered_reply" in projection or member["state"] == "started" or boundary in {
                     SAVED_ACCOUNTING_REPLY, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,
-                    SAVED_CONTEXT_PREFLIGHT,
+                    SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP,
                 } or settled_at_cutoff:
                     member.update(projection)
 

@@ -21,6 +21,7 @@ from wairu.sessions.tool_outcomes import TOOL_REJECTED
 SAVED_TOOL_REQUEST = "saved_tool_request"
 SAVED_CAPACITY_REQUEST = "saved_capacity_request"
 SAVED_CONTEXT_PREFLIGHT = "saved_context_preflight"
+SAVED_CONTEXT_STOP = "saved_context_stop"
 SAVED_ACCOUNTING_REPLY = "saved_accounting_reply"
 SAVED_PROVIDER_RETRY = "saved_provider_retry"
 SAVED_SYNTHESIS = "saved_synthesis"
@@ -135,7 +136,8 @@ def needs_replay_authority(member):
     if member.get("pending_buffered_reply"):
         return True
     boundary = member.get("dispatch_state")
-    if boundary in {SAVED_ACCOUNTING_REPLY, SAVED_CONTEXT_PREFLIGHT, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR}:
+    if boundary in {SAVED_ACCOUNTING_REPLY, SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP,
+                    SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR}:
         return False
     if (member.get("result") or {}).get("timed_out") is True and boundary not in {
         SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DARWIN_TURN, SAVED_WORKER_TURN,
@@ -174,6 +176,10 @@ def settled_tool_rejection(member: dict) -> bool:
     )
 
 
+def settled_context_stop(member: dict) -> bool:
+    return member["state"] == "failed" and bool(member.get("context_stop"))
+
+
 def retry_candidate(member: dict, *, fresh_reader=False) -> bool:
     recovery = (member.get("result") or {}).get("recovery_state")
     return (
@@ -182,6 +188,7 @@ def retry_candidate(member: dict, *, fresh_reader=False) -> bool:
         and "stop_requested_at" not in member
         and recovery != WORKER_OPENING_OVER_BUDGET
         and not (member.get("engine") == "darwin" and recovery == "context_recovery_stopped")
+        and not settled_context_stop(member)
         and not settled_missing_edit(member)
         and (fresh_reader or not settled_tool_rejection(member))
     )
@@ -228,6 +235,8 @@ def select_retry_members(roster, members, retry_unknown, *, fresh_members=()):
             raise ValueError("A required edit settled without changes. Use swarm recovery to find its follow-up command.")
         ineligible = requested.difference(m["ordinal"] for m in selected)
         if ineligible:
+            if any(member["ordinal"] in ineligible and settled_context_stop(member) for member in roster["members"]):
+                raise ValueError("A selected worker reached a terminal context stop. Use swarm recovery to inspect its saved work.")
             if any(member["ordinal"] in ineligible and settled_tool_rejection(member) for member in roster["members"]):
                 raise ValueError("A selected worker settled after a rejected tool proposal. Use swarm recovery to continue.")
             raise ValueError(

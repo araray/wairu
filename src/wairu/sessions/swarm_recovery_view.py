@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 from uuid import UUID
 
+from wairu.sessions.context_retry_evidence import format_context_retry_stop
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_findings import member_finding_policy
 from wairu.sessions.swarm_receipts import operator_settlement_offer, read_swarm
@@ -15,6 +16,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
     SAVED_CONTEXT_PREFLIGHT,
+    SAVED_CONTEXT_STOP,
     SAVED_DARWIN_PHASE,
     SAVED_DARWIN_TURN,
     SAVED_DRAFT_CHECK,
@@ -95,9 +97,18 @@ def _worker_action(roster, member, *, findings_required=False):
     if result.get("recovery_state") == WORKER_OPENING_OVER_BUDGET:
         return {**row, "action": None,
                 "reason": "The saved opening exceeds the pinned model window. A fresh assignment can use a larger window."}
-    if member.get("engine") == "darwin" and result.get("recovery_state") == "context_recovery_stopped":
+    stop = member.get("context_stop")
+    if stop and member["state"] == "started" and member.get("dispatch_state") == SAVED_CONTEXT_STOP:
+        return {**row, "action": "resume", "retry_unknown": False, "context_stop": stop, "reason": (
+            f"{format_context_retry_stop(stop)}. Resume to record the terminal outcome from the saved stop."
+        )}
+    if ((stop and member["state"] == "failed")
+            or (member.get("engine") == "darwin" and result.get("recovery_state") == "context_recovery_stopped")):
+        batch = shlex.quote(roster["batch_id"])
         policy = member.get("engine_policy") or {}
-        if policy.get("max_phase_input_tokens") and policy.get("retry_history_iterations"):
+        if stop:
+            reason = f"{format_context_retry_stop(stop)}. A fresh assignment can use smaller input or a larger model window."
+        elif policy.get("max_phase_input_tokens") and policy.get("retry_history_iterations"):
             reason = "Review the pinned input cap and retry excerpts before starting a fresh assignment."
         elif policy.get("max_phase_input_tokens"):
             reason = "Review the pinned input cap before starting a fresh assignment."
@@ -105,12 +116,13 @@ def _worker_action(roster, member, *, findings_required=False):
             reason = "A fresh assignment can use shorter retry excerpts or a model with a larger window."
         return {
             **row, "action": None,
-            "reason": "The saved phase reached its context limit. " + reason,
-            "inspect_context": f"wairu swarm timeline {shlex.quote(roster['batch_id'])} --member {row['ordinal']} --tree",
+            "reason": reason if stop else "The saved phase reached its context limit. " + reason,
+            "inspect_context": f"wairu swarm timeline {batch} --member {row['ordinal']} --tree",
+            **({"context_stop": stop} if stop else {}),
             **({
                 "worktree_writes": result["worktree_writes"],
                 "export_patch": (
-                    f"wairu swarm diff {shlex.quote(roster['batch_id'])} {row['ordinal']} "
+                    f"wairu swarm diff {batch} {row['ordinal']} "
                     f"--generation {row['generation']} --patch"
                 ),
             } if result.get("worktree_writes") else {}),
@@ -474,6 +486,10 @@ def format_swarm_recovery(report: dict) -> str:
         unknown = " · another provider charge is possible" if worker.get("retry_unknown") else ""
         lines.append(f"Member {worker['ordinal']} · g{worker['generation']} · {worker['state']}{action}{pending}{unknown}")
         lines.append(f"  {worker['reason']}")
+        if stop := worker.get("context_stop"):
+            limit = stop["retry_budget"]
+            lines.append(f"  Model step {stop['step'] + 1} · receipt #{stop['sequence']}"
+                         f" · retries {limit['used']} of {limit['limit']}")
         if sequences := worker.get("parked_instructions"):
             receipts = ", ".join(f"#{sequence}" for sequence in sequences)
             lines.append(f"  Parked instructions {receipts} block follow-up with the saved writer.")

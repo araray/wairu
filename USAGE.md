@@ -2213,6 +2213,8 @@ If the coordinator stopped after saving every member result, run
 command. It closes the original generation from the journal and works
 with the provider offline or its key removed. To continue work that
 still needs a worker, use the separate selective resume command.
+An interrupted batch can also settle this way when a published Lite
+failure has a verified local context stop before the request was sent.
 
 Add `--stream` to a fresh standalone read-only batch to receive live output
 while keeping saved replies and file-read evidence. A JSON manifest can set
@@ -4153,10 +4155,13 @@ Keep the edited files in their recorded state until export completes.
 Use the ordinary `swarm diff` report to inspect receipts when the
 live files have moved on.
 
-After a Darwin context stop or an operator Swarm writer failure, run
-`wairu swarm recovery BATCH_ID --text`. When Wairu verifies a retained
-check for the latest edit, the report can offer its verdict and the exact
-`recover-draft` command alongside the original resume. Supply a new
+After a context stop or an operator Swarm writer failure, run
+`wairu swarm recovery BATCH_ID --text`. A recorded Lite stop shows the
+step, receipt and used retry allowance. Resume can publish a stop whose
+member result is still pending. After that result is saved, inspect the
+recorded work and start a new assignment when more work is needed.
+When Wairu verifies a retained check for the latest edit, the report
+offers its verdict and the exact `recover-draft` command. Supply a new
 worktree path to recover the checked revision. This reuses the recorded
 check and leaves the original checkout available.
 

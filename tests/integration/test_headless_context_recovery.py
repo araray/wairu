@@ -3165,6 +3165,12 @@ def test_headless_retry_keeps_its_budget_and_history_after_two_refusals(routes, 
         assert not later and frames[-1]["state"] == "context_recovery_stopped"
         [stop] = [frame for frame in frames if frame["type"] == "model.context_retry_stopped"]
         assert stop["code"] == "retry_exhausted" and stop["request_not_sent"]
+        recovery = _command(["turn", "recovery", ident, "--json"])
+        assert recovery["phase"] == "context_stopped"
+        assert recovery["context"] == {
+            "state": "stopped", "step": 3, "sequence": stop["at"], "code": "retry_exhausted",
+            "request_not_sent": True, "retry_budget": {"limit": 1, "used": 1},
+        }
     assert all((workspace / f"{name}-runs").read_text() == "once\n" for name in ("earlier", "later"))
     attempts = _command(["budget", "show", budget, "--attempts"])["attempts"]
     assert [row["state"] for row in attempts] == ["settled"] * (limit + 2)

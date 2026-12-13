@@ -9,6 +9,7 @@ from pathlib import Path
 
 from wairu.sessions.coding_archive import archive_provider_lines, read_bound_saved_completion
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
+from wairu.sessions.context_retry_evidence import format_context_retry_stop, saved_context_stop
 from wairu.sessions.journal import JournalConflict, UninitializedJournal
 from wairu.sessions.mcp_recovery import resolvable_mcp_effect
 from wairu.sessions.provider_replay import replay_change_labels
@@ -116,11 +117,11 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         for proof in (turn.effects[key].get("proof") or {},)
     ] if unresolved else []
     context = None
-    if stop := turn.context_retry_stop:
-        context = {"state": "stopped", "step": stop["step"], "sequence": stop["sequence"]}
+    if stop := saved_context_stop(turn):
+        context = {"state": "stopped", **stop}
     elif rejected := turn.last_context_rejection:
         if rejected["step"] not in turn.steps:
-            retry = turn.context_retry
+            retry = turn.context_retry if (turn.context_retry or {}).get("step") == rejected["step"] else None
             context = {
                 "state": "prepared" if retry else "rejected",
                 "step": rejected["step"], "sequence": retry["sequence"] if retry else rejected["sequence"],
@@ -572,6 +573,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         lines.extend(_recorded_work_lines(work, ident, surface))
     if context := snapshot.get("context"):
         lines.append(f"Context {context['state']} · step {context['step'] + 1} · receipt #{context['sequence']}")
+        if context["state"] == "stopped" and (limit := context.get("retry_budget")):
+            lines.append(f"{format_context_retry_stop(context)} · retries {limit['used']} of {limit['limit']}")
     if blocked := snapshot.get("blocked"):
         lines.append(f"Last recovery stop · {blocked.replace('_', ' ')}")
         if labels := replay_change_labels(snapshot.get("replay_changes")):

@@ -66,3 +66,14 @@ def format_context_retry_stop(stop):
     if stop["request_not_sent"] and code != "retry_refused":
         label += " · retry request not sent"
     return label
+
+
+def saved_context_stop(turn):
+    """Project the terminal decision without copying request or provider text."""
+    if not (stop := turn.context_retry_stop):
+        return None
+    return {
+        "step": stop["step"], "sequence": stop["sequence"],
+        **project_context_retry_stop(stop.get("code"), stop.get("reason"), not_sent=stop.get("not_sent")),
+        "retry_budget": {"limit": turn.max_context_retries, "used": turn.context_retry_count},
+    }
