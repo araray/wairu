@@ -310,7 +310,10 @@ next_main()
 def test_swarm_opening_compacts_tool_annotations_before_its_first_send(tmp_path, mode):
     from benchmarks import replacement as fixture
     from tests.integration.test_repl_route_picker import Script
-    from wairu.sessions.coding_receipts import GUARDED_WORKER_FEEDBACK_TURN_VERSION
+    from wairu.sessions.coding_receipts import (
+        GUARDED_WORKER_FEEDBACK_TURN_VERSION,
+        GUARDED_WORKER_STEERING_TURN_VERSION,
+    )
     from wairu.sessions.spending import BudgetLedger
     from wairu.sessions.trace_timeline import format_timeline_entry, project_coding_timeline
 
@@ -414,7 +417,11 @@ next_main()
         events = list(journal.replay(str(workspace), "swarm-turn", worker["id"]))
         refusals = [event for event in events if event["kind"] == "attempt.not_sent"]
         compacted = [event for event in events if event["kind"] == "request.tool_schemas_compacted"]
-        assert (events[0]["body"]["version"] == GUARDED_WORKER_FEEDBACK_TURN_VERSION) is guarded
+        opening = events[0]["body"]
+        guarded_profiles = (GUARDED_WORKER_FEEDBACK_TURN_VERSION, GUARDED_WORKER_STEERING_TURN_VERSION)
+        assert (opening["version"] in guarded_profiles) is guarded
+        if guarded:
+            assert opening["guarded_feedback_assignment"] == question
         if mode == "fallback":
             assert len(script.requests) == 1 and not script.failures and not refusals and not compacted
             balance = BudgetLedger(journal, str(workspace)).status(budget_id, attempts=True)
