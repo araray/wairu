@@ -835,6 +835,18 @@ class RecordedWorkerTurn(CodingReceipts):
             self.load()
         return bool(exists)
 
+    def executed_tool_results(self) -> list[dict]:
+        return [entry["result"] for entry in self.results.values() if entry["executed"]]
+
+    def read_executed_tools(self) -> list[dict]:
+        """Read confirmed executions even after this worker's dispatch was stopped."""
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            if not self._exists(db):
+                return []
+            self.load_in(db)
+            return self.executed_tool_results()
+
     def boundary_argument_issue(self) -> dict | None:
         """Return a settled diagnostic eligible for a correction in the next iteration."""
         if not self.opened.get("retry_argument_at_boundary") or (self.closed or {}).get("tool_stop") != TOOL_REJECTED:

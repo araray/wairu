@@ -43,13 +43,11 @@ def _stopped_member_result(db, receipt, manifest, starts, member):
             raise ValueError("The stopped worker still has an unresolved request or tool result")
         if iteration < len(turns) - 1 and (not turn.closed or turn.context_retry_stop):
             raise ValueError("An earlier worker turn is still open")
-        for entry in turn.results.values():
-            if entry["executed"]:
-                result = entry["result"]
-                name = result["tool_name"]
-                tools_used.append(name)
-                if name in WORKTREE_EDITS | {PATCH_FILES} and result.get("success") is True:
-                    writes += 1
+        for result in turn.executed_tool_results():
+            name = result["tool_name"]
+            tools_used.append(name)
+            if name in WORKTREE_EDITS | {PATCH_FILES} and result.get("success") is True:
+                writes += 1
         for step, observed, _ in model_step_receipts_in(db, turn, turn.steps):
             fields = observed.get("fields") or turn.steps[step].get("worker_usage", {})
             prompt, completion = fields.get("prompt_tokens"), fields.get("completion_tokens")

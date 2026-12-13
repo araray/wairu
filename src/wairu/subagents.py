@@ -804,6 +804,8 @@ class SubagentRunner:
                     )
                 checkpoint = None
             except asyncio.CancelledError:
+                if self._recorded_worker:
+                    await self._retain_interrupted_tools(result, turns)
                 result.iterations = turns
                 self._fold_usage(dispatcher, result)
                 raise
@@ -817,6 +819,7 @@ class SubagentRunner:
                 pending_error = str(e)
                 result.error = str(e)
                 if self._recorded_worker:
+                    await self._retain_interrupted_tools(result, turns - 1)
                     if status := getattr(e, "state", None):
                         result.error = f"{status}: {e}"
                         if status == "provider_retry_changed":
@@ -1196,7 +1199,7 @@ class SubagentRunner:
                     issue = final_step.get("tool_rejection", {}).get("issue") or {}
                     return (ToolTurnResult(
                         response_text=receipts.closed["response"],
-                        tools_executed=[entry["result"] for entry in receipts.results.values() if entry["executed"]],
+                        tools_executed=receipts.executed_tool_results(),
                         tool_stop=receipts.closed.get("tool_stop"),
                         tool_rejection_code=issue.get("code"),
                         boundary_argument_issue=receipts.boundary_argument_issue(),
@@ -1391,6 +1394,15 @@ class SubagentRunner:
         if self._fork_history is not None:
             return f"The preceding conversation is reference material from your parent. Work independently on this assignment.\n\n{task}"
         return task
+
+    async def _retain_interrupted_tools(self, result: SubagentResult, iteration: int) -> None:
+        turn = self._recorded_worker.turn(iteration)
+        try:
+            executed = await asyncio.to_thread(turn.read_executed_tools)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            logger.debug("Interrupted worker tool receipts unavailable (%s)", type(exc).__name__)
+            return
+        result.tools_used.extend(tool["tool_name"] for tool in executed)
 
     def _fold_usage(self, dispatcher: ToolDispatcher, result: SubagentResult) -> None:
         """Record the worker's usage on the result and into the parent tally."""

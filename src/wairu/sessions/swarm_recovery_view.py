@@ -65,6 +65,9 @@ def _worker_action(roster, member, *, findings_required=False):
 
     row = {"ordinal": member["ordinal"], "generation": member.get("generation", 1), "state": member["state"]}
     result = member.get("result") or {}
+    tools = result.get("tools_used")
+    if row["state"] in {"failed", "cancelled", "stop_unconfirmed"} and tools and isinstance(tools, list):
+        row["tools_used"] = [name for name in tools if isinstance(name, str) and name]
     seal = result.get("failed_draft")
     incomplete = result.get("incomplete_draft")
     missing = settled_missing_edit(member)
@@ -492,6 +495,8 @@ def format_swarm_recovery(report: dict) -> str:
         unknown = " · another provider charge is possible" if worker.get("retry_unknown") else ""
         lines.append(f"Member {worker['ordinal']} · g{worker['generation']} · {worker['state']}{action}{pending}{unknown}")
         lines.append(f"  {worker['reason']}")
+        if tools := worker.get("tools_used"):
+            lines.append(f"  Tools executed · {clip_swarm_text(', '.join(tools), 512)}")
         if stop := worker.get("context_stop"):
             limit = stop["retry_budget"]
             lines.append(f"  Model step {stop['step'] + 1} · receipt #{stop['sequence']}"

@@ -1026,16 +1026,21 @@ main()
     assert cli("usage", batch_id, "--attempts")["attempts"] == attempts
 
 
-def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
+@pytest.mark.parametrize("after_read", [False, True], ids=["first-request", "after-read"])
+def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path, after_read):
     pytest.importorskip("openai")
     from benchmarks import replacement
 
     class Reviews(DirectReviews):
         def answer(self, body):
-            review = next(row["content"] for row in body["messages"] if row["role"] == "user")
+            messages = body["messages"]
+            review = next(row["content"] for row in messages if row["role"] == "user")
             if "slow reviewer" not in review:
                 return "Fast reviewer finished. GOAL_COMPLETE"
             if not self.held.is_set():
+                if after_read and not any(row.get("tool_call_id") == "read-before-timeout" for row in messages):
+                    return "read-before-timeout", "read_file_lines", {"path": "source.txt", "limit": 1}
+
                 def hold():
                     self.held.set()
                     self.release.wait(30)
@@ -1045,6 +1050,7 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
 
     workspace = tmp_path / "work"
     workspace.mkdir()
+    (workspace / "source.txt").write_text("Evidence read before the deadline.\n")
     manifest = workspace / "reviews.json"
     manifest.write_text(json.dumps({
         "description": "Separate reviewer deadlines", "prompt_template": "Review {{item}}",
@@ -1053,6 +1059,7 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
     script = Reviews(False)
     with replacement.serve(script) as endpoint:
         env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         entry = Path(sys.executable).with_name("wairu")
 
         def invoke(*args):
@@ -1066,7 +1073,7 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
         try:
             # Leave room for CLI and journal startup on slow workspace storage.
             # The held request still exceeds the member deadline.
-            member_timeout = 6
+            member_timeout = 12 if after_read else 6
             code, output, stderr = invoke("run", "--manifest", str(manifest), "--member-timeout", str(member_timeout))
             assert code == 0, stderr
             report = json.loads(output)
@@ -1075,17 +1082,24 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
             slow, fast = report["members"]
             assert slow["state"] == "failed" and slow["result"]["timed_out"] is True
             assert slow["result"]["usage"]["partial"] is True
+            assert slow["result"]["tools_used"] == (["read_file_lines"] if after_read else [])
             assert fast["state"] == "completed"
             assert all(member["deadline"] <= report["generation_deadline"] for member in (slow, fast))
             assert "dispatch_state" not in slow
+            code, recovery, stderr = invoke("recovery", report["batch_id"], "--member", "1")
+            assert code == 0, stderr
+            [worker] = json.loads(recovery)["workers"]
+            assert worker.get("tools_used", []) == slow["result"]["tools_used"]
             code, usage, stderr = invoke("usage", report["batch_id"], "--member", "1", "--attempts")
             assert code == 0, stderr
-            [attempt] = json.loads(usage)["attempts"]
+            attempts = json.loads(usage)["attempts"]
+            assert len(attempts) == 1 + after_read
+            attempt = attempts[-1]
             assert attempt["state"] == "unconfirmed" and "deadline_scope" not in attempt
             resume = ("resume", report["batch_id"], "--generation", "1", "--member", "1")
             code, _, stderr = invoke(*resume)
             assert code != 0 and b"Ineligible swarm members" in stderr
-            assert len(script.requests) == 2
+            assert len(script.requests) == 2 + after_read
             code, output, stderr = invoke(*resume, "--retry-unknown", "--restart")
             assert code == 0, stderr
             resumed = json.loads(output)
@@ -1096,7 +1110,7 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
             assert retried["history"][0]["result"]["timed_out"] is True
             assert retried["history"][0]["deadline"] == slow["deadline"]
             assert preserved == fast
-            assert len(script.requests) == 3 and not script.failures
+            assert len(script.requests) == 3 + after_read and not script.failures
         finally:
             script.release.set()
 

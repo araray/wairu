@@ -610,6 +610,7 @@ next_main()
         assert finished["state"] == "partial" and finished["members"][0]["state"] == "failed"
         result = finished["members"][0]["result"]
         assert result["recovery_state"] == "context_recovery_stopped" and result["worktree_writes"] == 1
+        assert result["tools_used"] == ["read_file_lines", "patch_file"]
         assert json.loads(invoke(*command)[0])["through_seq"] == finished["through_seq"]
         timeline = json.loads(invoke("swarm", "timeline", batch, "--member", "1")[0])
         [outcome] = [row for row in timeline["batch_events"] if row["kind"] == "member.result"]
@@ -617,10 +618,10 @@ next_main()
             assert outcome["recovered_context_stop"] == {
                 "turn_id": writer["context_stop"]["turn_id"], "sequence": writer["context_stop"]["sequence"],
             }
-            assert result["tools_used"] == ["read_file_lines", "patch_file"]
         else:
             assert "recovered_context_stop" not in outcome
         recovery_text = invoke("swarm", "recovery", batch, "--text")[0].decode()
+        assert "Tools executed · read_file_lines, patch_file" in recovery_text
         assert "Worktree edits recorded before the stop · 1" in recovery_text
         assert "Model step 3" in recovery_text
         assert f"wairu swarm diff {batch} 1 --generation 1 --patch" in recovery_text
