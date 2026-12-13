@@ -537,10 +537,21 @@ if os.environ.get('WAIRU_TEST_NO_PROVIDER'):
 if os.environ.get('WAIRU_TEST_FAIL_OFFLINE_CLOSE'):
     append = SessionJournal.append_in_transaction
     def fail_close(self, db, **event):
-        if event['kind'] == 'batch.closed' and 'settled_from' in event['body']:
+        if event['kind'] == 'batch.closed':
             os._exit(73)
         return append(self, db, **event)
     SessionJournal.append_in_transaction = fail_close
+if os.environ.get('WAIRU_TEST_PAUSE_DURING_SETTLEMENT'):
+    from wairu.sessions import swarm_receipts
+    from wairu.sessions.swarm_control import set_dispatch_hold
+
+    read_swarm = swarm_receipts.read_swarm
+    def pause_after_read(journal, workspace, batch, **kwargs):
+        roster = read_swarm(journal, workspace, batch, **kwargs)
+        if roster['state'] == 'open' and 'dispatch_paused_at' not in roster:
+            set_dispatch_hold(journal, workspace, batch, roster['generation'], pause=True)
+        return roster
+    swarm_receipts.read_swarm = pause_after_read
 ContextRecoveryDispatch.check = check
 SwarmReceipts.record = stop
 RecordedWorkerTurn.add = stop_before_result
@@ -584,10 +595,17 @@ next_main()
         command = ("swarm", "resume", batch, "--generation", "1", "--settle", "--at", str(report["through_seq"]))
         if needs_result:
             assert report["choices"][0]["members"] == [1]
-            env["WAIRU_TEST_FAIL_OFFLINE_CLOSE"] = "1"
-            invoke(*command, expected=73)
-            del env["WAIRU_TEST_FAIL_OFFLINE_CLOSE"]
-            assert json.loads(invoke("swarm", "recovery", batch)[0]) == report
+        env["WAIRU_TEST_PAUSE_DURING_SETTLEMENT"] = "1"
+        _, pause_error = invoke(*command, expected=2)
+        del env["WAIRU_TEST_PAUSE_DURING_SETTLEMENT"]
+        assert b"dispatch hold changed" in pause_error
+        paused = json.loads(invoke("swarm", "recovery", batch)[0])
+        assert paused["through_seq"] == report["through_seq"] and "dispatch_paused" in paused["blockers"]
+        assert json.loads(invoke("swarm", "continue", batch, "--generation", "1")[0])["paused_at"] is None
+        env["WAIRU_TEST_FAIL_OFFLINE_CLOSE"] = "1"
+        invoke(*command, expected=73)
+        del env["WAIRU_TEST_FAIL_OFFLINE_CLOSE"]
+        assert json.loads(invoke("swarm", "recovery", batch)[0]) == report
         finished = json.loads(invoke(*command)[0])
         assert finished["state"] == "partial" and finished["members"][0]["state"] == "failed"
         result = finished["members"][0]["result"]

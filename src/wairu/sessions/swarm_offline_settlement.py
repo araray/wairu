@@ -1,4 +1,4 @@
-"""Publish the results of proved local stops without reopening a model session."""
+"""Close a proved terminal batch without reopening a model session."""
 
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.context_retry_evidence import format_context_retry_stop, saved_context_stop
@@ -76,8 +76,8 @@ def _stopped_member_result(db, receipt, manifest, starts, member):
             "recovered_context_stop": {"turn_id": turn.id, "sequence": stop["sequence"]}}
 
 
-def commit_offline_swarm_results(receipt, members):
-    """Append each recovered result and close the generation in one transaction."""
+def commit_offline_swarm_settlement(receipt, state, members):
+    """Check the dispatch hold, publish recovered results and close atomically."""
     journal, batch, generation = receipt.journal, receipt.id, receipt.generation
     with journal.write_receipts() as db:
         _, manifest, roster, starts = swarm_batch_events(db, receipt, None)
@@ -103,5 +103,8 @@ def commit_offline_swarm_results(receipt, members):
         if manifest.get("route_schedule") == 1:
             RouteScheduler(journal, receipt.workspace).start_generation_in(db, batch, generation, recover_existing=True)
         supersede_queued_retries(db, batch)
+        body = {"generation": generation, "state": state}
+        if results:
+            body["settled_from"] = receipt.tail
         journal.append_in_transaction(db, **scope, expected_tail=cursor, command=f"{generation}:close", kind="batch.closed",
-                                      body={"generation": generation, "state": "partial", "settled_from": receipt.tail})
+                                      body=body)

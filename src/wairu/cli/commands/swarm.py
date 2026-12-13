@@ -610,7 +610,7 @@ def resume_swarm(
     generation: int = typer.Option(..., "--generation", min=1, help="Generation inspected in swarm status."),
     member: list[int] | None = typer.Option(None, "--member", help="Repeat to select unfinished members."),
     failed: bool = typer.Option(False, "--failed", help="Select only failed members."),
-    settle: bool = typer.Option(False, "--settle", help="Close a batch from its saved member results without starting workers."),
+    settle: bool = typer.Option(False, "--settle", help="Close a batch from saved results and stops without starting workers."),
     retry_unknown: bool = typer.Option(False, "--retry-unknown", help="Authorize retry when an earlier request might have run."),
     retry_read_timeout: int | None = typer.Option(
         None, "--retry-read-timeout", min=1, max=2**31 - 1, metavar="SECONDS",

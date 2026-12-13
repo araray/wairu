@@ -588,7 +588,8 @@ def operator_settlement_offer(roster: dict) -> dict | None:
 
 
 async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_at):
-    """Close an interrupted standalone batch without constructing any worker clients."""
+    """Close an interrupted standalone batch without constructing worker clients."""
+    from wairu.sessions.swarm_offline_settlement import commit_offline_swarm_settlement
     from wairu.sessions.swarm_submissions import operator_manifest
 
     opening = await asyncio.to_thread(operator_manifest, journal, workspace, batch)
@@ -612,15 +613,8 @@ async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_
         if state is None or roster["state"] != "open":
             raise ValueError("Swarm has unfinished results or cannot settle in its current state. Inspect swarm recovery.")
         receipt.generation, receipt.tail = generation, cursor
-        if saved_stops := [member for member in roster["members"] if _can_settle_saved_stop(member, generation)]:
-            from wairu.sessions.swarm_offline_settlement import commit_offline_swarm_results
-
-            await journal.run_write(commit_offline_swarm_results, receipt, saved_stops)
-            return await asyncio.to_thread(read_swarm, journal, workspace, batch)
-        if opening.get("route_schedule") == 1:
-            scheduler = RouteScheduler(journal, workspace)
-            await journal.run_write(scheduler.start_generation, batch, generation, recover_existing=True)
-        await receipt.record("close", "batch.closed", {"state": state})
+        saved_stops = [member for member in roster["members"] if _can_settle_saved_stop(member, generation)]
+        await journal.run_write(commit_offline_swarm_settlement, receipt, state, saved_stops)
         return await asyncio.to_thread(read_swarm, journal, workspace, batch)
 
 

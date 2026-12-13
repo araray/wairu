@@ -2211,8 +2211,10 @@ native recovery.
 If the coordinator stopped after saving every member result, run
 `wairu swarm recovery BATCH_ID --text` and use its `resume --settle`
 command. It closes the original generation from the journal and works
-with the provider offline or its key removed. To continue work that
-still needs a worker, use the separate selective resume command.
+with the provider offline or its key removed. If dispatch is paused,
+run `wairu swarm continue BATCH_ID --generation N` and inspect recovery
+again before settling. To continue work that still needs a worker, use
+the separate selective resume command.
 An interrupted batch can also settle this way from a Lite worker's saved
 local context stop, including when the host exited before writing the
 member result. Every worker in the batch needs a terminal result or a saved
