@@ -235,6 +235,16 @@ to three ranked candidates per writer, with a range of 1 to 20.
 `opening_query_lines` defaults to 24 lines per selected window, with
 a range of 1 to 160. The opening source byte limits also apply.
 
+In `[wairu.compaction]`, set `reactive = true` and `max_context_retries`
+to a positive integer to give a recorded foreground Lite turn a retry
+budget. The default is one. Each later retry requires a new model step,
+a settled previous retry and proof of a local input refusal before
+dispatch. To detect these refusals on a direct route, set
+`[wairu.protocol] direct_input_window_preflight = true`. Capped guarded
+pools use their admitted pool input limit. An already-open turn retains
+its budget. Inspect usage with `/context --recovery` or
+`wairu turn show TURN_ID`.
+
 Recorded Lite Swarm workers add nested JSON shapes to schema
 rejection feedback. Set
 `wairu.protocol.native_argument_nested_repair_hint = false`

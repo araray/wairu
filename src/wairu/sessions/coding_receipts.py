@@ -242,6 +242,7 @@ HEADLESS_CONTEXT_TURN_VERSION = 24
 HEADLESS_ROUTE_TURN_VERSION = 25
 STRUCTURED_INTERACTIVE_TURN_VERSION = 26
 HEADLESS_TASK_CONTEXT_TURN_VERSION = 33
+HEADLESS_BOUNDED_CONTEXT_TURN_VERSION = 55
 GUARDED_WORKER_CONTEXT_TURN_VERSION = 48
 GUARDED_WORKER_FEEDBACK_TURN_VERSION = 49
 GUARDED_WORKER_STEERING_TURN_VERSION = 50
@@ -262,7 +263,9 @@ def guarded_worker_context_version(opening):
     return version
 
 
-_HEADLESS_CONTEXT_VERSIONS = (HEADLESS_CONTEXT_TURN_VERSION, HEADLESS_TASK_CONTEXT_TURN_VERSION)
+_HEADLESS_CONTEXT_VERSIONS = (
+    HEADLESS_CONTEXT_TURN_VERSION, HEADLESS_TASK_CONTEXT_TURN_VERSION, HEADLESS_BOUNDED_CONTEXT_TURN_VERSION,
+)
 # Older readers must refuse these profiles before resuming a turn with an output contract.
 STRUCTURED_CODING_VERSIONS = {
     CODING_RECEIPT_VERSION: 15,
@@ -753,6 +756,7 @@ class CodingReceipts(JournalWriter):
         self.last_context_rejection: dict[str, Any] | None = None
         self.context_retry: dict[str, Any] | None = None
         self.context_retry_handoff: dict[str, Any] | None = None
+        self.context_retry_active_handoff: dict[str, Any] | None = None
         self.context_retry_count = 0
         self.context_retry_stop: dict[str, Any] | None = None
         self.headless_context_binding: dict[str, Any] | None = None
@@ -1025,6 +1029,12 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("A budgeted direct route must pin its selected effort")
             elif {"headless_route", "headless_route_profile_version"} & body.keys():
                 raise ValueError("Unsupported headless direct route profile")
+            if version == HEADLESS_BOUNDED_CONTEXT_TURN_VERSION:
+                retry_limit = body.get("max_context_retries")
+                if type(retry_limit) is not int or retry_limit < 2:
+                    raise ValueError("Invalid recorded headless context retry limit")
+            elif "max_context_retries" in body:
+                raise ValueError("Unsupported recorded headless context retry limit")
             if version in _HEADLESS_CONTEXT_VERSIONS:
                 version = body.get("headless_context_profile_version")
                 keep = body.get("headless_context_keep_recent")
@@ -1966,6 +1976,8 @@ class CodingReceipts(JournalWriter):
             self.context_retry_count += 1
             if "handoff" in body:
                 self.context_retry_handoff = self.context_retry
+            if "active_handoff" in body:
+                self.context_retry_active_handoff = self.context_retry
             archive = body.get("active_handoff", body)
             self.saved_command_refs.update({entry["ref"]: entry["receipt"] for entry in archive.get("saved_commands", ())})
         elif kind == "context.retry.stopped" and self.reactive_context:
@@ -3555,7 +3567,7 @@ class CodingReceipts(JournalWriter):
         if not isinstance(proposal, dict) or proposal.get("source_session") != self.opened["llmcore_session_id"]:
             return False
         worker = self.stream_category == "swarm-turn"
-        if not (worker or {"saved_text_reads", "saved_commands"} & body.keys()):
+        if not (worker or self.max_context_retries > 1 or {"saved_text_reads", "saved_commands"} & body.keys()):
             return True
         active = self.active_handoff or {}
         prior = (self.context_retry_handoff or {}).get("handoff")
@@ -3582,7 +3594,7 @@ class CodingReceipts(JournalWriter):
             and isinstance(decision, dict) and decision.get("step") == step
             and decision.get("store") == (self.provider_attempt or {}).get("completion", {}).get("store")
             and decision.get("history") == prior.get("history")
-            and valid_rolling_cut(decision, policy, self.rolling_cut, interactive=True, reactive=True)
+            and valid_rolling_cut(decision, policy, self.interactive_cut(step), interactive=True, reactive=True)
             and decision["task_id"] not in decision["source_ids"]
             and (not saved_text_reads_enabled(policy) or valid_saved_text_roster(self, decision))
             and (not saved_commands_enabled(policy) or valid_saved_command_roster(self, decision))
@@ -3955,7 +3967,7 @@ class CodingReceipts(JournalWriter):
     def interactive_cut(self, step, *, apply_retry=False):
         """Bind a retry cut only after checking the original attempt's request."""
         current = self.rolling_cut
-        retry = self.context_retry or {}
+        retry = self.context_retry_active_handoff or {}
         if ((decision := retry.get("active_handoff")) and (step > retry["step"] or (apply_retry and step == retry["step"]))
                 and (not current or current["sequence"] < retry["sequence"])):
             return {**decision, "sequence": retry["sequence"]}
@@ -3978,7 +3990,9 @@ class CodingReceipts(JournalWriter):
 
     @property
     def headless_task_context(self) -> bool:
-        return self.opened.get("pin_task") is True or self._headless_profile == HEADLESS_TASK_CONTEXT_TURN_VERSION
+        return self.opened.get("pin_task") is True or self._headless_profile in (
+            HEADLESS_TASK_CONTEXT_TURN_VERSION, HEADLESS_BOUNDED_CONTEXT_TURN_VERSION,
+        )
 
     @property
     def local_stall_at(self) -> int | None:
@@ -4361,6 +4375,10 @@ class CodingReceipts(JournalWriter):
 
     @property
     def max_context_retries(self) -> int:
+        if self.stream_category == "coding":
+            if self.headless_context:
+                return self.opened.get("max_context_retries", 1)
+            return self.opened.get("compaction", {}).get("max_context_retries", 1)
         if self.stream_category == "swarm-turn" and self.worker.engine is None:
             return self.opened.get("compaction", {}).get("max_context_retries", 1)
         return 1
@@ -4377,7 +4395,7 @@ class CodingReceipts(JournalWriter):
         if previous is None:
             return True
         refusal = self.last_context_rejection or {}
-        return (self.context_retry_count < self.max_context_retries and previous["step"] < step
+        return (self.context_retry_count < self.max_context_retries and not previous.get("target") and previous["step"] < step
                 and previous["step"] in self.steps and refusal.get("request_not_sent") is True
                 and "input_limit" in refusal.get("rejection", {}))
 
@@ -5284,6 +5302,8 @@ class CodingReceipts(JournalWriter):
                    {"estimate": self.context_retry["handoff"]["estimate"]} if "handoff" in self.context_retry else {}),
             }} if self.context_retry else {}),
             **({"context_retry_stop": self.context_retry_stop} if self.context_retry_stop else {}),
+            **({"context_retry_budget": {"limit": self.max_context_retries, "used": self.context_retry_count}}
+               if self.max_context_retries > 1 else {}),
             **({"workspace_instructions": {key: instructions[key] for key in ("scope", "sources")}}
                if instructions else {}),
             **({"file_instruction_scopes": scoped, "instruction_sequence": self.instruction_sequence}

@@ -1,4 +1,4 @@
-"""Prepare one recorded history retry from a definitive provider rejection."""
+"""Prepare a recorded context retry from a definitive input refusal."""
 
 from __future__ import annotations
 
@@ -212,8 +212,10 @@ async def _settled_candidate(client, receipts, step, request_text, options, *, w
         opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages, required=True)
         task, task_id = opening.content, opening.id
     current = receipts.rolling_cut
-    if worker and (prior_retry := receipts.context_retry_handoff):
-        current = {**prior_retry["handoff"], "saved_text_reads": prior_retry.get("saved_text_reads", ())}
+    if prior_retry := receipts.context_retry_handoff:
+        current = {**prior_retry["handoff"], **{
+            key: prior_retry[key] for key in ("saved_text_reads", "saved_commands") if key in prior_retry
+        }}
         if policy.get("preserve_worktree_reads"):
             from wairu.sessions.worktree_read_context import quoted_worktree_reads
 
@@ -252,7 +254,7 @@ async def _interactive_candidate(client, receipts, step, request_text, options):
     session = await client.get_session(receipts.opened["llmcore_session_id"])
     _require_rejected_history(client, receipts, session)
     decision = await _prepare_cut(
-        session, receipts.opened["interactive_compaction"], receipts.rolling_cut, receipts.opened["prompt"],
+        session, receipts.opened["interactive_compaction"], receipts.interactive_cut(step), receipts.opened["prompt"],
         request_text, options, interactive=True, receipts=receipts, reactive_step=step,
     )
     if decision is None:
@@ -366,7 +368,9 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
                         if step and receipts.opened.get("interactive_compaction") and not image_rejection:
                             projection = await _interactive_candidate(client, receipts, step, request_text, options)
                         if projection is None:
-                            handoff = await _candidate(client, receipts, rejected, options.get("history_handoff"))
+                            prior = receipts.context_retry_handoff
+                            active = _handoff(prior["handoff"]) if prior else options.get("history_handoff")
+                            handoff = await _candidate(client, receipts, rejected, active)
                             projection = {"handoff": handoff}
                             estimate = handoff["estimate"]
                             history_savings = estimate["source_tokens"] - estimate["handoff_tokens"]

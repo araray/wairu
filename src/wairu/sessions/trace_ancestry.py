@@ -147,7 +147,7 @@ def record_ancestry(receipts, key: bytes) -> dict:
     try:
         with receipts.journal.transaction() as db:
             db.execute("BEGIN")
-            retry = receipts.context_retry or {}
+            retry = receipts.context_retry_handoff or {}
             if body := retry.get("handoff"):
                 scope, sequence, pin = "turn", retry["sequence"], None
             else:

@@ -436,6 +436,7 @@ def _observations(body, context_field):
 
 def _context_links(body):
     return {field: body[field] for field in ("pressure_sequence", "rolling_cut_sequence", "instruction_sequence", "context_retry_sequence",
+                                            "context_handoff_sequence",
                                             "headless_prompt_sequence", "worker_synthesis")
             if body.get(field) is not None}
 

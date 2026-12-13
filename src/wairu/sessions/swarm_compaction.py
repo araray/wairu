@@ -26,18 +26,12 @@ _ROLLING_WATERMARKS = {"rolling_threshold_tokens", "rolling_threshold_bytes"}
 
 
 def _base_policy(settings):
-    policy = compaction_policy(settings)
+    policy = compaction_policy(settings, section="swarm_compaction")
     direct_window = settings.get("direct_input_window_preflight", False)
     if type(direct_window) is not bool or (direct_window and not (policy and policy.get("reactive"))):
         raise ValueError("wairu.swarm_compaction.direct_input_window_preflight requires a boolean and reactive compaction")
     if direct_window:
         policy["direct_input_window_preflight"] = True
-    if "max_context_retries" in settings:
-        limit = settings["max_context_retries"]
-        if type(limit) is not int or limit < 1 or not (policy and policy.get("reactive")):
-            raise ValueError("wairu.swarm_compaction.max_context_retries requires a positive integer and reactive compaction")
-        if limit > 1:
-            policy["max_context_retries"] = limit
     for setting, unit in (("rolling_threshold_tokens", "token"), ("rolling_threshold_bytes", "byte"),
                           ("continuation_threshold_tokens", "token")):
         if setting in settings:

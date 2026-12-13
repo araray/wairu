@@ -45,13 +45,14 @@ from wairu.sessions.worktree_read_context import (
 )
 
 
-def compaction_policy(settings, *, admit_feedback_retry=False, interactive=False):
+def compaction_policy(settings, *, admit_feedback_retry=False, interactive=False, section="compaction"):
     mode = settings.get("auto")
     reactive = settings.get("reactive", False)
     offload = settings.get("offload_images", False)
     image_bounds = {key: settings[key] for key in ("max_request_images", "max_encoded_image_bytes") if key in settings}
     retry_target = settings.get("retry_target")
     feedback_retry = settings.get("feedback_retry")
+    retry_limit = settings.get("max_context_retries", 1)
     if type(reactive) is not bool:
         raise ValueError("wairu.compaction.reactive must be a boolean")
     if type(offload) is not bool:
@@ -64,6 +65,8 @@ def compaction_policy(settings, *, admit_feedback_retry=False, interactive=False
         raise ValueError("wairu.compaction.retry_target needs reactive compaction and an exact configured target")
     if "feedback_retry" in settings and (not reactive or type(feedback_retry) is not int or feedback_retry != 1):
         raise ValueError("Invalid recorded tool feedback retry policy")
+    if "max_context_retries" in settings and (not reactive or type(retry_limit) is not int or retry_limit < 1):
+        raise ValueError(f"wairu.{section}.max_context_retries requires a positive integer and reactive compaction")
     if mode is None or mode is False:
         if reactive:
             raise ValueError("Reactive history compaction requires an automatic compaction mode")
@@ -88,6 +91,8 @@ def compaction_policy(settings, *, admit_feedback_retry=False, interactive=False
         policy["reactive"] = True
         if admit_feedback_retry or feedback_retry == 1:
             policy["feedback_retry"] = 1
+        if retry_limit > 1:
+            policy["max_context_retries"] = retry_limit
     if offload:
         policy["offload_images"] = True
     if retry_target is not None:

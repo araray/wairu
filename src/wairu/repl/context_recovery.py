@@ -203,6 +203,8 @@ def _turn_rows(turn):
                          ("input_bytes", "input bytes"), ("image_count", "images"), ("image_encoded_bytes", "image bytes"))
         if counts:
             yield "Prepared input · " + counts
+    if turn.max_context_retries > 1:
+        yield f"Context retry allowance · {turn.context_retry_count} of {turn.max_context_retries} used"
     if retry := turn.context_retry:
         settled = "settled" if retry["step"] in turn.steps else "prepared"
         changes = []
@@ -243,7 +245,7 @@ def _format_recovery(turn, sequence, handoff):
         if estimate := _estimate(handoff.get("estimate", {})):
             parts.append("local estimate · " + estimate)
         pin = turn.active_handoff if turn else None
-        if turn and (turn.context_retry or {}).get("handoff") == handoff:
+        if turn and (turn.context_retry_handoff or {}).get("handoff") == handoff:
             parts.append("published from this retry")
         elif pin and pin["proposal"] == contract_digest(handoff):
             parts.append("bound to this turn")

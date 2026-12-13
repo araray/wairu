@@ -583,11 +583,12 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
             if type(active_cut) is int and "step" in entry:
                 projection = entries.get(active_cut, {})
                 recovered = (projection.get("context_retry", {}).get("projection") == "active_history"
-                             and context_retry == active_cut and projection["step"] <= step)
+                             and type(context_retry) is int and active_cut <= context_retry and projection["step"] <= step)
                 if recovered or projection.get("kind") == INTERACTIVE_COMPACTION_EVENT:
                     entry["rolling_cut_sequence"] = active_cut
                 if recovered:
-                    entry["context_retry_sequence"] = context_retry
+                    if context_retry == active_cut:
+                        entry["context_retry_sequence"] = context_retry
                     if pressure == active_cut:
                         entry["pressure_sequence"] = pressure
             retry_sequence = body.get("owner_retry_sequence")

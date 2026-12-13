@@ -538,7 +538,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     base = options.get("history_handoff") if worker else None
     prior = None
     if interactive:
-        if recovered := (receipts.context_retry or {}).get("handoff"):
+        if recovered := (receipts.context_retry_handoff or {}).get("handoff"):
             prior = _handoff(recovered)
         else:
             prior = options.get("history_handoff")

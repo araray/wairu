@@ -3035,6 +3035,142 @@ def _call(ident, name, arguments):
 
 
 @pytest.mark.parametrize("routes", ["budgeted"], indirect=True)
+@pytest.mark.parametrize("limit", [1, 2])
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
+def test_headless_retry_keeps_its_budget_and_history_after_two_refusals(routes, monkeypatch, limit):
+    from dataclasses import replace
+
+    from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch
+    from llmcore.memory import context_builder
+    from llmcore.memory.manager import MemoryManager
+
+    from wairu.sessions.journal import default_journal
+
+    config, calls = routes
+    workspace = config.parent
+    with config.open("a") as profile:
+        profile.write(
+            '\n[wairu.protocol]\ndirect_input_window_preflight=true\n'
+            '\n[wairu.compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n'
+            f'max_context_retries={limit}\n'
+        )
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=32000))
+    for name in ("earlier", "later"):
+        (workspace / f"{name}.py").write_text(
+            'from pathlib import Path\n'
+            f'with Path("{name}-runs").open("a") as f: f.write("once\\n")\n'
+            f'print("{name.upper()}-FACT", "noise " * 1170, "{name.upper()}-END")\n'
+        )
+    (workspace / "current.txt").write_text("Current local evidence.\n")
+    prompt = "Verify the local observations and keep the earlier fact."
+
+    async def reply(wire, _message):
+        messages = wire["messages"]
+        assert any(row["role"] == "user" and row["content"] == prompt for row in messages)
+        feedback = [row for row in messages if row["role"] == "tool"]
+        active = feedback[-1]["tool_call_id"] if feedback else None
+        if active is None:
+            return _call("earlier", "run_command", {"command": shlex.join([sys.executable, "earlier.py"])})
+        if active == "earlier":
+            return _call("current", "read_file_lines", {"path": "current.txt"})
+        assert not any(row["tool_call_id"] == "earlier" for row in feedback)
+        assert "EARLIER-FACT" in json.dumps(messages)
+        if active == "current":
+            return _call("later", "run_command", {"command": shlex.join([sys.executable, "later.py"])})
+        assert active == "later" and "Use read_tool_output with artifact" in feedback[-1]["content"]
+        return {"role": "assistant", "content": "Verified both observations."}
+
+    calls.scripted_reply = reply
+    calls.stream_workers = True
+    check = ContextRecoveryDispatch.check
+    window = workspace / "native-window"
+
+    def check_window(self, body, **kwargs):
+        pending = next((row.get("tool_call_id") for row in reversed(body["messages"]) if row["role"] == "tool"), None)
+        if pending == "current":
+            if not window.exists():
+                original = check(replace(self, policy=ContextRecovery()), body, **kwargs)
+                window.write_text(str(original.input_tokens + original.reserved_tokens - 1))
+            self = replace(self, context_window=int(window.read_text()))
+        return check(self, body, **kwargs)
+
+    prepare = context_builder.build_context_payload
+    preparation_window = workspace / "preparation-window"
+
+    async def prepare_window(**kwargs):
+        required = set(kwargs["required_tool_result_ids"])
+        if any(row.id in required and row.tool_call_id == "later" for row in kwargs["session"].messages):
+            if not preparation_window.exists():
+                full = await prepare(**kwargs)
+                reserve = full.max_tokens_for_model - full.available_context_tokens
+                preparation_window.write_text(str(full.mandatory_input_tokens + reserve - 1))
+            kwargs["max_model_tokens"] = int(preparation_window.read_text())
+        return await prepare(**kwargs)
+
+    monkeypatch.setattr(ContextRecoveryDispatch, "check", check_window)
+    monkeypatch.setattr(context_builder, "build_context_payload", prepare_window)
+    record = JournalWriter.record
+    ctx = multiprocessing.get_context("fork")
+    reached = ctx.Event()
+    stop_at = 2
+
+    async def stop_after_retry(self, command, kind, body, **kwargs):
+        sequence = await record(self, command, kind, body, **kwargs)
+        if kind == "context.retry.prepared" and body["step"] == stop_at:
+            reached.set()
+            await asyncio.Event().wait()
+        return sequence
+
+    def interrupt_after_retry(args):
+        reached.clear()
+        with monkeypatch.context() as cut:
+            cut.setattr(JournalWriter, "record", stop_after_retry)
+            host = ctx.Process(target=_invoke, args=(config, args))
+            host.start()
+            try:
+                assert reached.wait(45), f"Retry at step {stop_at} was not saved (host exit {host.exitcode})"
+            finally:
+                if host.is_alive():
+                    host.kill()
+                host.join(10)
+        assert host.exitcode == -9
+
+    budget = create("0.001")
+    tools = ["--allowed-tools", "run_command,read_file_lines,read_tool_output"]
+    interrupt_after_retry(["--record-turn", "-p", prompt, "--budget", budget, *tools])
+    [turn] = _command(["turn", "list"])
+    ident = turn["id"]
+    resume = ["--resume-turn", ident, *tools]
+    config.write_text(config.read_text().replace("max_context_retries=2", "max_context_retries=1"))
+    if limit == 2:
+        stop_at = 3
+        interrupt_after_retry(resume)
+    frames = _invoke(config, resume, expected=0 if limit == 2 else 1)
+    rows = default_journal().events(str(workspace), "coding", ident)
+    first, *later = [row for row in rows if row["kind"] == "context.retry.prepared"]
+    assert first["body"]["step"] == 2 and "handoff" in first["body"]
+    rejections = [row["body"] for row in rows if row["kind"] == "attempt.context_rejected"]
+    assert [row["step"] for row in rejections] == [2, 3] and all(row["request_not_sent"] for row in rejections)
+    assert rejections[-1]["rejection"]["preparation_source"] == "tool_feedback"
+    if limit == 2:
+        [second] = later
+        assert second["body"]["step"] == 3 and set(second["body"]["feedback"]) == {"later"}
+        assert "handoff" not in second["body"]
+        [attempt] = [row for row in rows if row["kind"] == "attempt.started"
+                     and row["body"].get("context_retry_sequence") == second["seq"]]
+        assert attempt["body"]["context_handoff_sequence"] == first["seq"]
+        assert frames[-1]["result"]["response"] == "Verified both observations."
+        assert _command(["turn", "show", ident])["context_retry_budget"] == {"limit": 2, "used": 2}
+    else:
+        assert not later and frames[-1]["state"] == "context_recovery_stopped"
+        [stop] = [frame for frame in frames if frame["type"] == "model.context_retry_stopped"]
+        assert stop["code"] == "retry_exhausted" and stop["request_not_sent"]
+    assert all((workspace / f"{name}-runs").read_text() == "once\n" for name in ("earlier", "later"))
+    attempts = _command(["budget", "show", budget, "--attempts"])["attempts"]
+    assert [row["state"] for row in attempts] == ["settled"] * (limit + 2)
+
+
+@pytest.mark.parametrize("routes", ["budgeted"], indirect=True)
 @pytest.mark.parametrize("reader", ["read_file_lines", "read_file_ranges"])
 def test_guarded_headless_stall_closes_without_a_third_request_or_charge(routes, reader):
     config, calls = routes

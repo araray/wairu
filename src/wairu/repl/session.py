@@ -1694,6 +1694,7 @@ class REPLSession:
     def _recorded_binding(
         self, policy: str | None = None, *, managed_source: bool = False, frozen_swarm_preset: bool = False,
         frozen_interactive_compaction: bool = False,
+        frozen_context_retry_limit: bool = False,
         frozen_dialogue_policy: bool = False,
         frozen_dialogue_lookup: bool = False,
         config: dict[str, Any] | None = None,
@@ -1735,12 +1736,14 @@ class REPLSession:
                     config["wairu"] = wairu
                 else:
                     config.pop("wairu")
-        if (frozen_interactive_compaction and isinstance(config, dict)
+        if ((frozen_interactive_compaction or frozen_context_retry_limit) and isinstance(config, dict)
                 and isinstance(settings := config.get("wairu"), dict)
                 and isinstance(compaction := settings.get("compaction"), dict)):
             wairu = dict(settings)
-            admitted = {"interactive_threshold_tokens", "interactive_threshold_bytes",
-                        "interactive_reopen_text_reads", "interactive_reopen_shell_commands", "keep_recent"}
+            admitted = {"interactive_threshold_tokens", "interactive_threshold_bytes", "interactive_reopen_text_reads",
+                        "interactive_reopen_shell_commands", "keep_recent"} if frozen_interactive_compaction else set()
+            if frozen_context_retry_limit:
+                admitted.add("max_context_retries")
             other = {key: value for key, value in compaction.items() if key not in admitted}
             if other:
                 wairu["compaction"] = other
@@ -1807,6 +1810,10 @@ class REPLSession:
         config = self._config
         wairu = config.get("wairu") if isinstance(config, dict) else None
         protocol = wairu.get("protocol") if isinstance(wairu, dict) else None
+        compaction = wairu.get("compaction") if isinstance(wairu, dict) else None
+        if (options.get("frozen_context_retry_limit") and isinstance(compaction, dict) and "max_context_retries" in compaction
+                and self._recorded_binding(policy, **{**options, "frozen_context_retry_limit": False}) == expected):
+            return True
         if not expected or not isinstance(protocol, dict):
             return False
         # Earlier interactive hosts hashed this setting before their turns could use it.
@@ -2387,6 +2394,7 @@ class REPLSession:
                 **tool_limits,
                 binding=self._recorded_binding(
                     RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset,
+                    frozen_context_retry_limit=bool(compaction and compaction.get("reactive")),
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
                     offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
                     frozen_dialogue_lookup="dialogue_lookup" in instruction_options,
@@ -2750,6 +2758,7 @@ class REPLSession:
         await self._refresh_reference_dirs()
         frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
         binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
+                           "frozen_context_retry_limit": receipts.reactive_context,
                            "frozen_interactive_compaction": bool(opened.get("interactive_compaction")),
                            "frozen_dialogue_policy": "prior_dialogue" in opened,
                            "frozen_dialogue_lookup": "dialogue_lookup" in opened,

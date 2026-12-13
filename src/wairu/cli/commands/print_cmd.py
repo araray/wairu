@@ -86,6 +86,7 @@ from wairu.sessions.coding_receipts import (
     FLAT_SEARCH_OUTPUT_READER_VERSION,
     GRIMOIRE_SKILLDOC_PROFILE,
     HEADLESS_ROUTE_TURN_VERSION,
+    HEADLESS_BOUNDED_CONTEXT_TURN_VERSION,
     HEADLESS_TASK_CONTEXT_TURN_VERSION,
     POOLED_CODING_RECEIPT_VERSION,
     SHELL_OUTPUT_EXCERPT_VERSION,
@@ -755,7 +756,8 @@ def print_command(
             from wairu.sessions.headless_compaction import headless_compaction_policy
 
             headless_compaction = headless_compaction_policy(settings)
-        if record_turn and isinstance(settings, dict) and settings.get("reactive"):
+        if (record_turn and isinstance(settings, dict)
+                and (settings.get("reactive") or "max_context_retries" in settings)):
             from wairu.sessions.automatic_compaction import compaction_policy
 
             headless_context = compaction_policy(settings)
@@ -1073,6 +1075,9 @@ def print_command(
                             **({"direct_input_window": True} if direct_input_window else {}),
                         }
                         version = HEADLESS_TASK_CONTEXT_TURN_VERSION
+                        if retry_limit := headless_context.get("max_context_retries"):
+                            context_fields["max_context_retries"] = retry_limit
+                            version = HEADLESS_BOUNDED_CONTEXT_TURN_VERSION
                     if budget is not None:
                         BudgetLedger(receipts.journal, receipts.workspace).status(budget)
                     opening = dict(
