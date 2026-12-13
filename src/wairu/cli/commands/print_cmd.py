@@ -784,7 +784,7 @@ def print_command(
             darwin_recording, output_format=output_format, stream=stream, trace_file=trace_file,
             trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
             policy=(permission_mode, policy_tools), authority=authority, route_hint=(provider, model),
-            retry_provider_at=retry_provider_at,
+            retry_provider_at=retry_provider_at, keep_journal_open=keep_coding_journal_open,
             options={
                 "prompt": resolved_prompt, "provider": effective_provider, "model": effective_model, "config": config,
                 "approval_callback": approval_callback, "hooks": hook_runner, "moderation": moderation_guard,

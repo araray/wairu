@@ -3,6 +3,7 @@
 import asyncio
 import math
 import sqlite3
+from contextlib import AsyncExitStack
 from copy import copy
 from pathlib import Path
 
@@ -63,6 +64,7 @@ from wairu.sessions.journal import JournalWriter, contract_digest
 from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED, required_check_failed, required_check_summary
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema, response_failure_text
 from wairu.sessions.trace_darwin import BREAKER_LABELS, HOST_STOP_MESSAGES
+from wairu.sessions.tool_dispatch import keep_coding_journal_open_from_config
 from wairu.sessions.turn_pausing import DARWIN_PAUSE_FENCE, SHARED_DARWIN_PAUSE, pending_pause
 from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
 
@@ -360,7 +362,10 @@ async def start_recorded_darwin(
         else:
             parent_scope = await asyncio.to_thread(prepare_parent_spend, session._llmcore, recording, route,
                                                    budget, darwin_config, stream=stream)
-    with DarwinVerifierReceipts(session.session_id).writer.claim():
+    keep_wal = keep_coding_journal_open_from_config(session._wairu_config_section("protocol"))
+    async with AsyncExitStack() as turn_scope:
+        turn_scope.enter_context(DarwinVerifierReceipts(session.session_id).writer.claim())
+        await turn_scope.enter_async_context(writer.journal.retain_wal(enabled=keep_wal))
         if await session._pending_recorded_turn():
             raise ValueError("A recorded turn is pending. Use /recovery before sending another prompt.")
         dialogue_scope = None
@@ -493,7 +498,9 @@ def _steering_admission(cfg, ui, *, editor):
 async def resume_recorded_darwin(
     session, recording, *, retry_provider_at: int | None = None, reviewed_at: int | None = None,
 ) -> str:
-    with DarwinVerifierReceipts(session.session_id).writer.claim():
+    keep_wal = keep_coding_journal_open_from_config(session._wairu_config_section("protocol"))
+    async with AsyncExitStack() as turn_scope:
+        turn_scope.enter_context(DarwinVerifierReceipts(session.session_id).writer.claim())
         latest = await asyncio.to_thread(latest_interactive_darwin, session.session_id, prefer_pending=True)
         if (latest is None or latest.writer.id != recording.writer.id
                 or (reviewed_at is not None and latest.writer.tail != reviewed_at)):
@@ -504,6 +511,7 @@ async def resume_recorded_darwin(
             editor = getattr(session._ui, "requires_recorded_darwin", False) is True
             if latest.opening.get("editor_buffer_guard", False) is not editor:
                 raise ValueError("Resume this recorded Darwin turn from its original editor or terminal surface.")
+            await turn_scope.enter_async_context(latest.writer.journal.retain_wal(enabled=keep_wal))
         if latest.pending and latest.opening.get(SHARED_DARWIN_PAUSE) and not latest.paused:
             if receipt := await move_darwin_pause(latest):
                 if receipt["state"] == "paused":

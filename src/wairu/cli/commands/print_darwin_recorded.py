@@ -12,7 +12,7 @@ from wairu.sessions.trace import TraceRecorder
 
 def run_recorded_darwin(
     recording, *, output_format, stream, trace_file, trace_context, trace_http, trace_http_bodies,
-    policy, authority, route_hint, retry_provider_at, options, worker_trace=None, council_trace=None,
+    policy, authority, route_hint, retry_provider_at, keep_journal_open, options, worker_trace=None, council_trace=None,
 ):
     from wairu.cli.commands.print_cmd import _emit_headless, _run_headless, headless_council_capture, headless_worker_capture
     from wairu.repl.route_picker import RouteChoice
@@ -26,7 +26,7 @@ def run_recorded_darwin(
     if stream is not None and resume:
         stream.turn_id = recording.writer.id
     try:
-        with recording.writer.claim():
+        with recording.writer.claim(), recording.writer.journal.retain_wal_sync(enabled=keep_journal_open):
             if resume:
                 recording.load()
                 if options.get("swarm_retry") is not None:
