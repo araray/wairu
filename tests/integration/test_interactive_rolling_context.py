@@ -12,6 +12,7 @@ from uuid import uuid4
 import pytest
 
 from tests.integration import test_interactive_handoff as conversation_fixture
+from tests.integration.test_process_jobs import until
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.headless_compaction import (
     INTERACTIVE_COMPACTION_EVENT,
@@ -251,6 +252,8 @@ next_main()
         with Peer(resume, env, workspace, 55,
                   tmp_path / "resumed.log") as peer:
             peer.terminal(final.encode())
+            until(lambda: any(row["kind"] == "turn.closed"
+                              for row in journal.replay(scope, "coding", item["id"])))
             peer.send(b"/context --recovery\r")
             if successive:
                 peer.terminal(b"Local mandatory input")
