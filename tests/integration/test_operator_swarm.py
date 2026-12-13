@@ -2071,6 +2071,150 @@ main()
         assert len(script.requests) == 6 and not script.failures
 
 
+@pytest.mark.parametrize(("history", "changed_source"), [
+    pytest.param(False, False, id="active-only"),
+    pytest.param(True, False, id="after-history-cut"),
+    pytest.param(False, True, id="changed-source"),
+])
+def test_swarm_serving_tokenizer_keeps_oversized_active_read_after_restart(tmp_path, history, changed_source):
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    marker = "ORIGINAL-COMPILER-142"
+    current = workspace / "current.txt"
+    current.write_text("lead detail " * 220 + marker + " tail noise" * 245 + "\n")
+    (workspace / "old.txt").write_text("old evidence " * 520 + "\n")
+    script = DirectReviews(False)
+    probes = []
+    rejected = []
+
+    def count(body):
+        messages = body["messages"]
+        rows = fixture.native_feedback(messages, "current-read")
+        if not rows or fixture.native_feedback(messages, "page"):
+            return 1500
+        if "saved_text" in json.loads(rows[-1][1]):
+            return 5100
+        if history and not fixture.native_feedback(messages, "old-read"):
+            return 8300
+        return 9300
+
+    def tokenize(body):
+        probes.append(body)
+        return {"count": count(body), "max_model_len": 8192}
+
+    def answer(body):
+        messages = body["messages"]
+        if page := fixture.native_feedback(messages, "page"):
+            assert json.loads(page[-1][1])["data"] == marker
+            return "Reopened the original compiler marker. GOAL_COMPLETE"
+        if rows := fixture.native_feedback(messages, "current-read"):
+            if count(body) > 8192:
+                rejected.append(count(body))
+                return fixture.HttpFailure(400, {"error": {"type": "BadRequestError", "param": "input_tokens",
+                    "code": 400, "message": f"Maximum context 8192 tokens. Your prompt contains {count(body)} tokens."}})
+            assert marker not in rows[-1][1]
+            earlier_bodies = [probe for probe in probes if count(probe) == 5100]
+            assert any(probe["messages"] == messages and probe["tools"] == body["tools"] for probe in earlier_bodies)
+            return "page", "read_saved_text", {
+                "ref": json.loads(rows[-1][1])["saved_text"], "offset": original_offset[0], "limit": len(marker),
+            }
+        if history and not fixture.native_feedback(messages, "old-read"):
+            return "old-read", "read_file_lines", {"path": "old.txt", "offset": 1, "limit": 1}
+        return "current-read", "read_file_lines", {"path": "current.txt", "offset": 1, "limit": 1}
+
+    original_offset = []
+    script.answer = answer
+    stop = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def record_then_kill(self, kind, *args, **body):
+    await record(self, kind, *args, **body)
+    if kind == BARRIER:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+RecordedWorkerTurn.add = record_then_kill
+main()
+"""
+    with fixture.serve(script, tokenize=tokenize) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace("providers.deepseek", "providers.vllm").replace(
+            'default_provider="deepseek"', 'default_provider="vllm"',
+        ).replace('thinking="disabled"', 'transport="httpx"\nfallback_context_length=32768\n'
+                                          'rendered_chat_tokenizer="auto"')
+            + '\n[context_management]\nreserved_response_tokens=1024\nsafety_margin_tokens=512\n'
+              '[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\nrolling_threshold_tokens=16000\n'
+              'rolling_tokenizer="provider"\nrolling_reopen_text_reads=true\n')
+        common = [*flags[:2], "swarm"]
+        barrier = "context.worker_compacted" if history else "feedback.offloaded"
+        args = [*common, "run", "--task", "Inspect the compiler evidence.", "--model", f"vllm:{fixture.MODEL}"]
+        code, expired, out, err = fixture.invoke(
+            sys.executable, ["-B", "-c", f"BARRIER = {barrier!r}\n{stop}", *args], env, workspace, 45,
+        )
+        assert not expired and code == -signal.SIGKILL and not rejected, (out, err, script.failures, rejected)
+        assert len(script.requests) == (2 if history else 1)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        [turn] = journal.streams(str(workspace), "swarm-turn")
+        rows = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))
+        [active] = [row["body"]["result"] for row in rows if row["kind"] == "tool.result"
+                    and row["body"]["result"]["call_id"] == "current-read"]
+        native = next(row[1] for probe in probes for row in fixture.native_feedback(probe["messages"], "current-read")
+                      if row[0] == "reply" and marker in row[1])
+        assert marker in json.dumps(active)
+        original_offset.append(native.encode().index(marker.encode()))
+        profile.write_text(profile.read_text() + "rolling_tokenizer_offload_feedback=false\n")
+        probes_at_cut = len(probes)
+        entry = Path(sys.executable).with_name("wairu")
+        if not history:
+            code, expired, out, err = fixture.invoke(entry, [*common, "recovery", batch["id"]], env, workspace, 45)
+            assert code == 0 and not expired, err
+            [member] = json.loads(out)["workers"]
+            assert member["action"] == "resume" and "saved its compacted context" in member["reason"]
+        if changed_source:
+            current.write_text("different compiler output\n")
+        code, expired, out, err = fixture.invoke(
+            entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1"], env, workspace, 45,
+        )
+        if changed_source:
+            assert code == 1 and not expired
+            assert json.loads(out)["members"][0]["result"]["recovery_state"] == "worker_source_changed"
+            assert len(script.requests) == 1 and len(probes) == probes_at_cut and not script.failures
+            return
+        assert code == 0 and not expired and not rejected and not script.failures, (out, err, script.failures, rejected)
+        assert json.loads(out)["state"] == "completed"
+        rows = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))
+        [offload] = [row for row in rows if row["kind"] == "feedback.offloaded"]
+        evidence = offload["body"]["serving"]
+        assert evidence["before_tokens"] == (8300 if history else 9300)
+        assert evidence["after_tokens"] == 5100 and evidence["reserved_tokens"] == 1536
+        assert sum(count(probe) == 5100 for probe in probes[:probes_at_cut]) == int(not history)
+        [pressure] = [row for row in rows if row["seq"] == evidence["pressure_sequence"]]
+        assert pressure["kind"] == ("context.worker_compacted" if history else "context.worker_compaction_skipped")
+        assert not any(row["kind"] == "attempt.context_rejected" for row in rows)
+        assert len([row for row in rows if row["kind"] == "tool.result"
+                    and row["body"]["result"]["call_id"] == "current-read"]) == 1
+        current.write_text("different compiler output\n")
+    code, expired, out, err = fixture.invoke(entry, [*common, "timeline", batch["id"]], env, workspace, 45)
+    assert code == 0 and not expired, err
+    timeline = json.loads(out)["worker_events"]
+    [reported] = [row for row in timeline if row["kind"] == "feedback.offloaded"]
+    assert reported["feedback_offload"]["serving"] == evidence and marker not in out.decode()
+    [page] = [row["seq"] for row in rows if row["kind"] == "tool.result" and row["body"]["result"]["call_id"] == "page"]
+    code, expired, out, err = fixture.invoke(
+        entry, [*common, "receipt", batch["id"], turn["id"], str(page), "--output", "--json"], env, workspace, 45,
+    )
+    assert code == 0 and not expired and marker in out.decode(), (out, err)
+
+
 @pytest.mark.parametrize("mode", [
     "reject-inaccurate", "recover-correction", "budget-exhausted", "prose-envelope",
     "reject-expected-value", "recover-expected-value", "resume-settled-expected-value",

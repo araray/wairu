@@ -43,6 +43,7 @@ from wairu.sessions.headless_compaction import (
     ROLLING_TOKENIZER_FALLBACK_EVENTS,
     ROLLING_TOKENIZER_FALLBACK_REASONS,
     WORKER_COMPACTION_EVENT,
+    WORKER_COMPACTION_SKIPPED,
     WORKER_TOKENIZER_FALLBACK_EVENT,
     prior_worker_prompt_tokens,
     valid_headless_compaction_policy,
@@ -3456,7 +3457,7 @@ class CodingReceipts(JournalWriter):
     def _rolling_event_error(self, kind: str, body: dict[str, Any]) -> str | None:
         """Pure structural validation shared by append-time checks and replay."""
         fallback = kind in ROLLING_TOKENIZER_FALLBACK_EVENTS
-        worker = kind in (WORKER_COMPACTION_EVENT, WORKER_TOKENIZER_FALLBACK_EVENT)
+        worker = kind in (WORKER_COMPACTION_EVENT, WORKER_COMPACTION_SKIPPED, WORKER_TOKENIZER_FALLBACK_EVENT)
         interactive = kind in (INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED, INTERACTIVE_TOKENIZER_FALLBACK_EVENT)
         skipped = kind in ROLLING_SKIP_EVENTS
         policy = (worker_rolling_policy(self.opened) if worker else
@@ -3477,7 +3478,7 @@ class CodingReceipts(JournalWriter):
         tokenizer_fallback = self.rolling_tokenizer_fallback or {}
         measured_after_fallback = "tokenizer_window" in body and tokenizer_fallback.get("step") == step
         if skipped:
-            if measured_after_fallback or not valid_rolling_skip(body, policy, interactive=interactive):
+            if measured_after_fallback or not valid_rolling_skip(body, policy, interactive=interactive, worker=worker):
                 return "Invalid rolling context skip receipt"
             return None
         if fallback:
@@ -3941,7 +3942,7 @@ class CodingReceipts(JournalWriter):
 
     def pressure_sequence(self, step):
         skipped = self.rolling_skip or {}
-        if self.opened.get("interactive_compaction") and skipped.get("step") == step:
+        if (self.opened.get("interactive_compaction") or self.stream_category == "swarm-turn") and skipped.get("step") == step:
             return skipped["sequence"]
         return (self.interactive_cut(step, apply_retry=True) or self.context_pressure or {}).get("sequence")
 
@@ -4417,7 +4418,9 @@ class CodingReceipts(JournalWriter):
         ):
             raise ValueError("Invalid recorded feedback offload")
         if "saved_text_calls" in body and (
-            not (self.opened.get("offload_file_feedback") or (measured and saved_text_reads_enabled(self.coding_rolling_policy)))
+            not (self.opened.get("offload_file_feedback") or (measured and (
+                saved_text_reads_enabled(self.coding_rolling_policy) or worker_saved_text_enabled(self)
+            )))
             or owner or not isinstance(files, list)
             or not 1 <= len(files) <= MAX_SAVED_TEXT_READS
             or any(not isinstance(call_id, str) for call_id in files) or len(set(files)) != len(files)

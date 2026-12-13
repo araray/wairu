@@ -836,6 +836,10 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
         ):
             if pending == SAVED_ARGUMENT_REPAIR or worker.checkout:
                 return {"dispatch_state": SAVED_WORKER_OPENING}
+        if (last["kind"] == "feedback.offloaded" and turn.inflight is None
+                and not (turn.closed or turn.cancelled or turn.pending_provider_retry)
+                and any(row["sequence"] == turn.tail and row.get("serving") for row in turn.offloaded_feedback.values())):
+            return {"dispatch_state": SAVED_WORKER_COMPACTION}
         if worker.checkout:
             step = max(turn.steps, default=-1)
             if (worker.engine and last["kind"] == "attempt.settled" and turn.inflight is None

@@ -601,6 +601,7 @@ warn_usd = 0.0
 # opening_tokenizer_timeout_ms = 5000  # time allowed for each opening measurement
 # rolling_tokenizer = "provider"  # measure on a pinned route that supports native chat tokenization
 # rolling_tokenizer_timeout_ms = 5000  # total time for one provider comparison and its candidates
+# rolling_tokenizer_offload_feedback = true  # shorten retained tool feedback when the measured prompt still exceeds the window
 # summary_route = "review-deepseek:deepseek-chat"
 # summary_budget = "<workspace-budget-id>"
 

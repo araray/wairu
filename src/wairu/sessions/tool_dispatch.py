@@ -5699,10 +5699,6 @@ class ToolDispatcher:
         interactive_compaction = receipts.opened.get("interactive_compaction")
         if interactive_compaction and not self.supports_interactive_compaction():
             raise UnsettledTurn("context_recovery_unavailable", "Interactive compaction requires llmcore active history handoffs")
-        adaptive_feedback = {}
-        if (headless_rolling or interactive_compaction or {}).get("tokenizer_offload_feedback"):
-            adaptive_feedback = dict(prepare_feedback=partial(self._pressure_feedback_packet, receipts, step,
-                                     output_reader=output_reader, text_reader=text_reader), project_feedback=self._project_feedback)
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
         # [wairu.protocol] tools_disabled_stream_rejection: a recorded,
         # direct, unguarded native worker turn shares the foreground
@@ -5716,6 +5712,10 @@ class ToolDispatcher:
             and self._member_route == worker_turn.worker.route
         )
         worker_compaction = worker_rolling_policy(receipts.opened) if worker_turn else None
+        adaptive_feedback = {}
+        if (headless_rolling or interactive_compaction or worker_compaction or {}).get("tokenizer_offload_feedback"):
+            adaptive_feedback = dict(prepare_feedback=partial(self._pressure_feedback_packet, receipts, step,
+                                     output_reader=output_reader, text_reader=text_reader), project_feedback=self._project_feedback)
         refusal = None
         reactive = receipts.reactive_context
         pool_input_limit = receipts.opened.get("pool_input_limit")
@@ -5900,6 +5900,7 @@ class ToolDispatcher:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, worker_compaction, worker=True,
                     assignment_pinned=pinned_assignment is not None,
+                    **adaptive_feedback,
                 )
             if interactive_compaction:
                 prepared_options = await rolling_compaction_options(
@@ -5945,6 +5946,7 @@ class ToolDispatcher:
             original_handoff = prepared_options.get("history_handoff")
             feedback_reuse = None
             if (worker_turn and step and worker_turn.worker.checkout and original_handoff
+                    and not receipts.offloaded_feedback.get(step, {}).get("serving")
                     and (receipts.opened.get("compaction") or {}).get("reuse_required_source_feedback")
                     and prepared_options.get("required_tool_result_ids")
                     and any(call["name"] in {"read_file_lines", "read_file_ranges"}
@@ -5959,7 +5961,7 @@ class ToolDispatcher:
             retry_sequence = retry["sequence"] if retry else None
             attempt = receipts.attempt_key(step)
             interactive_cut = receipts.interactive_cut(step, apply_retry=True) if interactive_compaction else None
-            pressure_sequence = (receipts.pressure_sequence(step) if interactive_compaction else
+            pressure_sequence = (receipts.pressure_sequence(step) if interactive_compaction or worker_turn else
                                  (receipts.rolling_cut or receipts.context_pressure or {}).get("sequence"))
             initial = await self._initial_provider_input(receipts) if step == 0 else None
             retired = (receipts.provider_attempt or {}).get("completion") if owner_retry else None
@@ -6800,7 +6802,7 @@ class ToolDispatcher:
         for message in options["extra_messages"][1:]:
             call_id = message.tool_call_id
             saved = receipts.results[receipts.call_key(step - 1, call_id)]["result"]
-            if (path := saved.get("local_text_source")) and reader.allowed("read_file", path):
+            if (path := saved.get("local_text_source")) and reader.allowed(saved["tool_name"], path):
                 candidate = offloaded_file_feedback(receipts, step, call_id)
                 if candidate is not None and candidate[0] == message.content:
                     projections[call_id] = candidate[1]

@@ -41,6 +41,7 @@ from wairu.sessions.headless_compaction import (
     ROLLING_TOKENIZER_FALLBACK_EVENTS,
     ROLLING_TOKENIZER_FALLBACK_REASONS,
     WORKER_COMPACTION_EVENT,
+    WORKER_COMPACTION_SKIPPED,
     WORKER_TOKENIZER_FALLBACK_EVENT,
 )
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
@@ -146,6 +147,7 @@ _CODING_LABELS = {
     INTERACTIVE_COMPACTION_EVENT: "Active turn history compacted",
     INTERACTIVE_COMPACTION_SKIPPED: "Active turn history compaction skipped",
     WORKER_COMPACTION_EVENT: "Worker history compacted",
+    WORKER_COMPACTION_SKIPPED: "Worker history compaction skipped",
     WORKER_TOKENIZER_FALLBACK_EVENT: "Worker tokenizer fell back to local estimates",
     HEADLESS_TOKENIZER_FALLBACK_EVENT: "Headless turn used local token estimates",
     INTERACTIVE_TOKENIZER_FALLBACK_EVENT: "Interactive turn used local token estimates",
@@ -584,7 +586,7 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                 entry["worker_synthesis"] = body["worker_synthesis"]
             pressure = body.get("pressure_sequence")
             if type(pressure) is int and entries.get(pressure, {}).get("kind") in (
-                "context.pressure", *ROLLING_COMPACTION_EVENTS, INTERACTIVE_COMPACTION_SKIPPED,
+                "context.pressure", *ROLLING_COMPACTION_EVENTS, INTERACTIVE_COMPACTION_SKIPPED, WORKER_COMPACTION_SKIPPED,
             ):
                 entry["pressure_sequence"] = pressure
             active_cut = body.get("rolling_cut_sequence")

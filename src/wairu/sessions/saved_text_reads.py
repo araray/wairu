@@ -76,6 +76,12 @@ def worker_saved_text_enabled(turn):
     return "worker" in opened and (opened.get("compaction") or {}).get("rolling_reopen_text_reads") is True
 
 
+def serving_file_feedback_enabled(turn):
+    if worker_saved_text_enabled(turn):
+        return turn.opened["compaction"].get("rolling_tokenizer_offload_feedback") is True
+    return (turn.coding_rolling_policy or {}).get("tokenizer_offload_feedback") is True
+
+
 def worker_saved_batch_reads_enabled(turn):
     return worker_saved_text_enabled(turn) and turn.opened["compaction"].get("rolling_reopen_batch_reads") is True
 
@@ -327,7 +333,11 @@ def _source_excerpt(prompt, content):
 def offloaded_file_feedback(turn, step, call_id):
     """Project a large local read with a selector tied to its receipt."""
     execution = _verified_result(turn, step - 1, call_id)
-    if not execution or execution["tool_name"] != "read_file":
+    if not execution:
+        return None
+    name = execution["tool_name"]
+    numbered = name == "read_file_lines" and worker_saved_text_enabled(turn) and serving_file_feedback_enabled(turn)
+    if name != "read_file" and not numbered:
         return None
     path = execution["local_text_source"]
     policy = file_feedback_policy(turn.opened)
@@ -366,7 +376,7 @@ def offloaded_file_feedback(turn, step, call_id):
         instruction = (
             "Use read_saved_text with the saved_text selector: pass match for a name or fragment, "
             "or use offset for exact ranges."
-            if searchable_file_feedback(policy) else
+            if numbered or searchable_file_feedback(policy) else
             "Use read_saved_text with the saved_text selector to read the original feedback."
         )
         fields.update(head=feedback[:FILE_FEEDBACK_EXCERPT_CHARS], tail=feedback[-FILE_FEEDBACK_EXCERPT_CHARS:],
@@ -795,7 +805,7 @@ class SavedTextReader:
             self.read, numbered=saved_numbered_reads_enabled(self.turn.coding_rolling_policy),
             batches=(worker_saved_batch_reads_enabled(self.turn) or saved_batch_reads_enabled(self.turn.coding_rolling_policy)),
             file_feedback=(file_feedback_policy(self.turn.opened) is not None
-                           or (self.turn.coding_rolling_policy or {}).get("tokenizer_offload_feedback") is True),
+                           or serving_file_feedback_enabled(self.turn)),
             searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)), worker=worker,
             batch_pages=saved_batch_pages_enabled(self.turn), partial_batches=partial_saved_batches_enabled(self.turn),
             batch_bytes=saved_batch_bytes_enabled(self.turn),

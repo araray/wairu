@@ -110,6 +110,11 @@ def _base_policy(settings):
                     or type(timeout) is not int or not 0 < timeout <= 2**31 - 1):
                 raise ValueError(f"{timeout_key} needs a provider tokenizer and a positive millisecond limit")
             policy[timeout_key] = timeout
+    if "rolling_tokenizer_offload_feedback" in settings:
+        offload = settings["rolling_tokenizer_offload_feedback"]
+        if type(offload) is not bool or policy is None or policy.get("rolling_tokenizer") != "provider":
+            raise ValueError("rolling_tokenizer_offload_feedback needs a boolean and a provider rolling tokenizer")
+        policy["rolling_tokenizer_offload_feedback"] = offload
     if "rolling_on_reported_pressure" in settings:
         reported = settings["rolling_on_reported_pressure"]
         if type(reported) is not bool or policy is None or "rolling_threshold_tokens" not in policy:
@@ -176,6 +181,7 @@ def worker_compaction_policy(settings):
         return None
     if policy.get("rolling_tokenizer") == "provider":
         policy.setdefault("rolling_tokenizer_timeout_ms", DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS)
+        policy.setdefault("rolling_tokenizer_offload_feedback", True)
     if policy.get("opening_tokenizer") == "provider":
         policy.setdefault("opening_tokenizer_timeout_ms", DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS)
     if _ROLLING_WATERMARKS & policy.keys() or policy.get("reactive"):

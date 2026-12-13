@@ -4000,6 +4000,14 @@ Set `rolling_tokenizer_timeout_ms` to change the 5,000 ms default for the
 whole comparison, including any extra candidates. Swarm records a fallback
 in the worker timeline. A resumed step uses local estimates if its fallback
 was already recorded, even if the tokenizer deadline changed.
+If measured input still exceeds the serving allowance, a worker can send
+an excerpt for a large result with an active saved reader. Enable
+`rolling_reopen_text_reads = true` to make archived numbered pages
+available through `read_saved_text`. Wairu measures the excerpt before
+saving it and keeps the original page available after restart. Set
+`rolling_tokenizer_offload_feedback = false` to disable this for new
+batches. `wairu swarm timeline BATCH` links the before and after counts
+to the worker's saved history decision.
 Mid-turn cuts use local extracts in both modes. In `wairu swarm timeline BATCH`, find **Worker
 history compacted** and follow its cursor from each affected model request.
 Use `wairu swarm receipt BATCH TURN RECEIPT --output` to page the saved result.
