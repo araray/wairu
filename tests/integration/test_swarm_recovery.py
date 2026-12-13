@@ -23,6 +23,119 @@ from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
+@pytest.mark.parametrize("boundary", ["live", "restart", "exhausted"])
+def test_guarded_lite_pool_retains_a_native_feedback_input_refusal(tmp_path, boundary):
+    from benchmarks import replacement as fixture
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.spending import BudgetLedger
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "report.txt").write_text("Verified observation.\n")
+
+    class Review(Script):
+        def answer(self, body):
+            if len(self.requests) == 1:
+                assert self.requests[-1]["path"] == "/v1/chat/completions"
+                return "read", "read_file_lines", {"path": "report.txt", "limit": 1}
+            assert self.requests[-1]["path"] == "/peer/v1/chat/completions"
+            [call, result] = fixture.native_feedback(body["messages"], "read")
+            assert call == ("call", "read_file_lines") and "Verified observation." in result[1]
+            return "Reviewed the saved observation. GOAL_COMPLETE"
+
+    host = """
+import os
+from dataclasses import replace
+from pathlib import Path
+from llmcore.context.recovery import ContextRecoveryDispatch
+from wairu.cli.main import next_main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+native_check = ContextRecoveryDispatch.check
+def check(self, body, **kwargs):
+    if self.instance == 'deepseek' and any(row['role'] == 'tool' for row in body['messages']):
+        self = replace(self, context_window=900)
+    return native_check(self, body, **kwargs)
+
+add = RecordedWorkerTurn.add
+async def record(self, kind, key, **body):
+    await add(self, kind, key, **body)
+    if kind == 'attempt.pool_input_refused' and Path('cut').is_file():
+        os._exit(74)
+
+ContextRecoveryDispatch.check = check
+RecordedWorkerTurn.add = record
+next_main()
+"""
+    with fixture.serve(script := Review()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        profile = Path(flags[1])
+        config = profile.read_text() + (
+            'worker_pool_input_limit=8000\n'
+            '\n[routing]\nreroute_on_context_overflow=true\n'
+            '\n[providers.peer]\ntype="deepseek"\napi_key="fixture"\n'
+            f'default_model="{fixture.MODEL}"\nbase_url="{endpoint}/peer/v1"\n'
+            '\n[routing.pools.review]\nstrategy="priority"\n'
+            f'targets=["deepseek:{fixture.MODEL}", "deepseek:{fixture.MODEL}#peer"]\n'
+        )
+        if boundary == "exhausted":
+            config += "max_attempts=1\n"
+        profile.write_text(config)
+        cutoff = workspace / "cut"
+        if boundary != "live":
+            cutoff.touch()
+
+        def invoke(*args):
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-c", host, *flags[:2], *args], env, workspace, 65,
+            )
+            assert not expired, (output, error)
+            return code, output, error
+
+        code, output, error = invoke("budget", "create", "--usd", "1", "--max-output-tokens", "256")
+        assert code == 0, error
+        budget = json.loads(output)["budget_id"]
+        code, output, error = invoke(
+            "swarm", "run", "--task", "Read report.txt and review the observation.",
+            "--model", "pool:review", "--budget", budget,
+        )
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        if boundary != "live":
+            assert code == 74 and len(script.requests) == 1, (output, error, script.failures)
+            code, output, error = invoke("swarm", "recovery", batch["id"])
+            assert code == 0, error
+            [offer] = json.loads(output)["workers"]
+            assert offer["action"] == "resume" and offer["retry_unknown"] is False
+            assert offer["pool_input_preflight"]["instance"] == "deepseek"
+            cutoff.unlink()
+            profile.write_text(config.replace("worker_pool_input_limit=8000", "worker_pool_input_limit=0"))
+            code, output, error = invoke("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        [stream] = journal.streams(str(workspace), "swarm-turn")
+        events = list(journal.replay(str(workspace), "swarm-turn", stream["id"]))
+        [refusal] = [event for event in events if event["kind"] == "attempt.pool_input_refused"]
+        assert refusal["body"]["step"] == 1 and refusal["body"]["rejection"]["context_window"] == 900
+        assert sum(event["kind"] == "tool.result" for event in events) == 1
+        [member] = read_swarm(journal, str(workspace), batch["id"])["members"]
+        if boundary == "exhausted":
+            assert len(script.requests) == 1 and member["state"] == "failed", (code, output, error)
+            assert member["result"]["error"].startswith("context_request_overflow:")
+            [stop] = [event for event in events if event["kind"] == "attempt.not_sent"]
+            assert stop["body"]["pool_refusal_sequence"] == refusal["seq"]
+        else:
+            assert code == 0 and len(script.requests) == 2 and not script.failures, (output, error, script.failures)
+            assert member["result"]["summary"] == "Reviewed the saved observation."
+        balance = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)
+        assert balance["held"] == 0
+        assert [row["state"] for row in balance["attempts"]] == ["settled"] * len(script.requests)
+        code, output, error = invoke("swarm", "usage", batch["id"], "--attempts", "--member", "1")
+        assert code == 0, error
+        [unsent] = [row for row in json.loads(output)["attempts"] if row.get("reason") == "phase_input_limit"]
+        assert unsent["state"] == "not_sent" and unsent["configured_instance"] == "deepseek"
+
+
 @pytest.mark.parametrize("mode", ["direct", "pool", "opt-out", "guarded-window", "guarded-no-fit"])
 def test_native_swarm_recovers_a_worker_when_tool_annotations_fill_context(tmp_path, mode):
     from benchmarks import replacement as fixture
