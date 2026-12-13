@@ -339,6 +339,147 @@ next_main()
         assert len(unsent) == len(refused) and all(row["state"] == "not_sent" for row in unsent)
 
 
+@pytest.mark.parametrize("transport", ["buffered", "stream", "guarded", "preparation", "vllm"])
+def test_direct_lite_worker_recovers_from_a_local_input_refusal(tmp_path, transport):
+    from benchmarks import replacement as fixture
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.spending import BudgetLedger
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "report.txt").write_text("Start " + "word " * 119 + "OMITTED-VERIFY-42 " + "word " * 300 + "\n")
+    task = "Inspect report.txt and quote the marker from its saved page."
+
+    class Reviewer(Script):
+        def answer(self, body):
+            messages = body["messages"]
+            assert task in json.dumps(messages)
+            if len(self.requests) == 1:
+                return "first", "read_file_lines", {"path": "report.txt", "limit": 1}
+            if len(self.requests) == 2:
+                [call, result] = fixture.native_feedback(messages, "first")
+                page = json.loads(result[1])
+                assert call == ("call", "read_file_lines") and page["compacted"]
+                assert "OMITTED-VERIFY-42" not in result[1]
+                assert page["next_read"]["expected_revision"] == page["revision"]
+                return "page", "read_file_lines", page["next_read"]
+            assert len(self.requests) == 3
+            [call, result] = fixture.native_feedback(messages, "page")
+            assert call == ("call", "read_file_lines") and "OMITTED-VERIFY-42" in result[1]
+            return "Verified OMITTED-VERIFY-42. GOAL_COMPLETE"
+
+    host = """
+import os
+from dataclasses import replace
+from pathlib import Path
+from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch
+from llmcore.memory import context_builder
+from wairu.cli.main import next_main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = ContextRecoveryDispatch.check
+def check(self, body, **kwargs):
+    if len(body['messages']) > 1 and body['messages'][-2].get('tool_call_id') == 'first':
+        path = Path('serving-window')
+        if not path.exists():
+            measured = original(replace(self, policy=ContextRecovery()), body, **kwargs)
+            path.write_text(str(measured.input_tokens + measured.reserved_tokens - 1))
+        self = replace(self, context_window=int(path.read_text()))
+    return original(self, body, **kwargs)
+
+prepare = context_builder.build_context_payload
+async def use_preparation_window(**kwargs):
+    required = kwargs['required_tool_result_ids']
+    if not any(msg.id in required and msg.tool_call_id == 'first' for msg in kwargs['session'].messages):
+        return await prepare(**kwargs)
+    window = Path('serving-window')
+    if not window.exists():
+        full = await prepare(**kwargs)
+        reserves = full.max_tokens_for_model - full.available_context_tokens
+        window.write_text(str(full.mandatory_input_tokens + reserves - 1))
+    return await prepare(**{**kwargs, 'max_model_tokens': int(window.read_text())})
+
+add = RecordedWorkerTurn.add
+async def record(self, kind, *args, **fields):
+    await add(self, kind, *args, **fields)
+    if kind == 'context.retry.prepared' and Path('interrupt').exists():
+        os._exit(74)
+
+if Path('preparation').exists():
+    context_builder.build_context_payload = use_preparation_window
+else:
+    ContextRecoveryDispatch.check = check
+RecordedWorkerTurn.add = record
+next_main()
+"""
+    with fixture.serve(script := Reviewer()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        profile = Path(flags[1])
+        setting = "direct_input_window_preflight=true"
+        config = profile.read_text() + f'\n[wairu.swarm_compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n{setting}\n'
+        instance = "vllm" if transport == "vllm" else "deepseek"
+        if transport == "vllm":
+            adapter = '[providers.vllm]\ntype="vllm"\ntransport="httpx"\nresponses_api="never"\nfallback_context_length=65536'
+            config = config.replace('default_provider="deepseek"', 'default_provider="vllm"')
+            config = config.replace("[providers.deepseek]", adapter)
+            config = config.replace('thinking="disabled"\n', "")
+        profile.write_text(config)
+        (workspace / "interrupt").touch()
+        if transport == "preparation":
+            (workspace / "preparation").touch()
+
+        def invoke(*args):
+            code, expired, out, err = fixture.invoke(sys.executable, ["-B", "-c", host, *flags[:2], *args], env, workspace, 75)
+            assert not expired, (out, err)
+            return code, out, err
+
+        budget = None
+        if transport == "guarded":
+            code, out, err = invoke("budget", "create", "--usd", "1", "--max-output-tokens", "256")
+            assert code == 0, err
+            budget = json.loads(out)["budget_id"]
+        extra = ["--budget", budget] if budget else ["--stream"] if transport == "stream" else []
+        code, out, err = invoke("swarm", "run", "--task", task, "--model", f"{instance}:{fixture.MODEL}", *extra)
+        assert code == 74 and len(script.requests) == 1, (out, err, script.failures)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        (workspace / "interrupt").unlink()
+        resume = ("swarm", "resume", batch["id"], "--member", "1", "--generation", "1")
+        resumed_config = config.replace(setting, "direct_input_window_preflight=false")
+        if transport == "stream":
+            profile.write_text(resumed_config.replace(f"{endpoint}/v1", f"{endpoint}/changed/v1"))
+            code, out, err = invoke(*resume)
+            assert code != 0 and b"destination changed" in err and len(script.requests) == 1, (out, err)
+        if not budget:
+            resumed_config += "\n[context_management]\nreserved_response_tokens=700\n"
+        profile.write_text(resumed_config)
+        code, out, err = invoke(*resume)
+        assert code == 0 and json.loads(out)["state"] == "completed", (out, err, script.failures)
+        assert len(script.requests) == 3 and not script.failures
+
+        [worker] = journal.streams(str(workspace), "swarm-turn")
+        events = list(journal.replay(str(workspace), "swarm-turn", worker["id"]))
+        [refusal] = [event for event in events if event["kind"] == "attempt.context_rejected"]
+        [retry] = [event for event in events if event["kind"] == "context.retry.prepared"]
+        assert refusal["body"]["request_not_sent"] is True
+        assert refusal["body"]["rejection"]["instance"] == instance
+        assert retry["body"]["rejection_sequence"] == refusal["seq"]
+        assert set(retry["body"]["feedback"]) == {"first"}
+        assert [event["body"]["result"]["call_id"] for event in events if event["kind"] == "tool.result"] == ["first", "page"]
+        if transport == "preparation":
+            assert refusal["body"]["rejection"]["preparation_source"] == "tool_feedback"
+        if budget:
+            ledger = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)
+            assert [row["state"] for row in ledger["attempts"]] == ["settled"] * 3
+        code, out, err = invoke("swarm", "usage", batch["id"], "--attempts", "--member", "1")
+        assert code == 0, err
+        reason = "phase_preparation_limit" if transport == "preparation" else "phase_input_limit"
+        [unsent] = [row for row in json.loads(out)["attempts"] if row.get("reason") == reason]
+        assert unsent["state"] == "not_sent" and unsent["configured_instance"] == instance
+
+
 @pytest.mark.parametrize("mode", ["direct", "pool", "opt-out", "guarded-window", "guarded-no-fit"])
 def test_native_swarm_recovers_a_worker_when_tool_annotations_fill_context(tmp_path, mode):
     from benchmarks import replacement as fixture

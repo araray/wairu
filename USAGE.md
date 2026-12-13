@@ -767,6 +767,13 @@ rejection or an unavailable cut stops the worker. `goal status` and
 `swarm timeline` links the rejected request and the retry. Goal history shows
 how many requests were rejected, prepared for retry, and stopped.
 
+With reactive compaction enabled, set `direct_input_window_preflight = true`
+in `[wairu.swarm_compaction]` to check each recorded direct Lite worker request
+against the serving model window before sending. The batch pins the route and
+policy. A retry can shorten saved history or page the current tool output. Use
+`swarm usage BATCH --attempts` to see local preparation and native input
+refusals in the worker's attempt history.
+
 Fresh verified goal workers can use `glob` and `grep` in their assigned
 checkout when the workspace and persona permit them. A grep hit carries
 the file revision for a targeted read or guarded patch. Search paths use

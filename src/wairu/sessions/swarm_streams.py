@@ -410,6 +410,11 @@ class RecordedWorkerTurn(CodingReceipts):
     def pool_input_refusals(self):
         return self.darwin_pool_input_refusals if self.worker.engine is not None else self.lite_pool_input_refusals
 
+    @property
+    def direct_input_window(self) -> bool:
+        return (isinstance(self.worker.route, MemberRoute) and self.worker.engine is None
+                and self.opened.get("compaction", {}).get("direct_input_window_preflight") is True)
+
     def _receipt_version(self):
         if isinstance(self.worker.route, CodingPool):
             return POOLED_CODING_RECEIPT_VERSION

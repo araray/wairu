@@ -5618,9 +5618,10 @@ class ToolDispatcher:
         )
         from wairu.sessions.participant_inbox import ParticipantInputAdvanced, bind_participant_input, pending_participant_attempt
 
-        guarded_assignment = None
-        if step and receipts.guarded_feedback_context:
-            task = receipts.opened["guarded_feedback_assignment"]
+        pinned_assignment = None
+        if step and (receipts.guarded_feedback_context
+                     or (isinstance(receipts, RecordedWorkerTurn) and receipts.direct_input_window)):
+            task = receipts.opened.get("guarded_feedback_assignment", receipts.opened["prompt"])
             steered = not task
             if steered:
                 from wairu.sessions.swarm_history_inputs import steered_opening_message
@@ -5628,9 +5629,9 @@ class ToolDispatcher:
                 session = await self._llmcore.get_session(receipts.opened["llmcore_session_id"])
                 opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages, required=True)
                 task = opening.content
-            guarded_assignment = worker_assignment_guidance(None, task, steered=steered)
+            pinned_assignment = worker_assignment_guidance(None, task, steered=steered)
         if isinstance(receipts, RecordedWorkerTurn) and (
-            guarded_assignment is not None or receipts.opened.get("inherited_operator_instructions")
+            pinned_assignment is not None or receipts.opened.get("inherited_operator_instructions")
         ):
             prior_instructions = await asyncio.to_thread(receipts.prior_operator_instructions, step)
             if prior_instructions:
@@ -5644,7 +5645,7 @@ class ToolDispatcher:
                     "Previously delivered operator instructions for this assignment, in delivery order. "
                     + precedence + json.dumps(prior_instructions, ensure_ascii=False)
                 )
-                guarded_assignment = f"{guarded_assignment}\n\n{guidance}" if guarded_assignment else guidance
+                pinned_assignment = f"{pinned_assignment}\n\n{guidance}" if pinned_assignment else guidance
 
         if receipts.headless_task_context:
             if not supports_request_guidance(self._llmcore):
@@ -5826,7 +5827,7 @@ class ToolDispatcher:
                     if len(combined.encode()) > MAX_GUIDANCE_BYTES:
                         raise UnsettledTurn("context_instructions_overflow", "Swarm memory exceeds the request guidance limit.")
                     prepared_options = {**prepared_options, "request_guidance": combined}
-            if worker_turn and guarded_assignment is None and prepared_options.get("required_tool_result_ids"):
+            if worker_turn and pinned_assignment is None and prepared_options.get("required_tool_result_ids"):
                 task = receipts.opened["prompt"]
                 allowance = receipts.opened.get("feedback_assignment_bytes", 0)
                 if allowance and len(task.encode("utf-8")) <= allowance:
@@ -5885,18 +5886,18 @@ class ToolDispatcher:
                         attempt_text = self._continuation + attempt_text[len(request_text):]
                         prepared_options = {**prepared_options, "request_guidance": guidance}
                         feedback_guidance_bytes = len(suffix.encode())
-            if guarded_assignment is not None:
+            if pinned_assignment is not None:
                 prior = prepared_options.get("request_guidance")
-                guidance = f"{prior}\n\n{guarded_assignment}" if prior else guarded_assignment
+                guidance = f"{prior}\n\n{pinned_assignment}" if prior else pinned_assignment
                 if len(guidance.encode()) <= MAX_GUIDANCE_BYTES and supports_request_guidance(self._llmcore):
                     prepared_options = {**prepared_options, "request_guidance": guidance}
                 else:
-                    attempt_text = f"{guarded_assignment}\n\n{attempt_text}"
+                    attempt_text = f"{pinned_assignment}\n\n{attempt_text}"
             worker_options = prepared_options if worker_turn and reactive else None
             if worker_compaction:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, worker_compaction, worker=True,
-                    assignment_pinned=guarded_assignment is not None,
+                    assignment_pinned=pinned_assignment is not None,
                 )
             if interactive_compaction:
                 prepared_options = await rolling_compaction_options(
@@ -5906,13 +5907,13 @@ class ToolDispatcher:
                 input_options = (prepared_options if receipts.steering_enabled or reviews is not None or selection
                                  or interactive_compaction or worker_turn else options)
                 request = request_fingerprint(
-                    attempt_text if guarded_assignment is not None else request_text, runtime_digest, input_options,
+                    attempt_text if pinned_assignment is not None else request_text, runtime_digest, input_options,
                 )
                 if worker_turn and (handoff := input_options.get("history_handoff")):
                     request = contract_digest({"request": request, "source_digest": handoff.source_digest,
                                                "text": handoff.text})
                 compact_feedback = None
-                worker_feedback = receipts.worker_preparation_feedback_retry
+                worker_feedback = receipts.worker_local_feedback_retry
                 if (receipts.feedback_context_retry or worker_feedback) and input_options.get("required_tool_result_ids"):
                     compact_feedback = partial(
                         self._compact_recorded_feedback, receipts, step, input_options,
@@ -5922,7 +5923,7 @@ class ToolDispatcher:
                 prepared_options = await recovery_options(
                     self._llmcore, receipts, step, request, input_options, compact_feedback=compact_feedback,
                     worker_options=worker_options, request_text=attempt_text,
-                    assignment_pinned=guarded_assignment is not None,
+                    assignment_pinned=pinned_assignment is not None,
                 )
             pool_walk = False
             if pool_input_limit:

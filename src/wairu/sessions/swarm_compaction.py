@@ -27,6 +27,11 @@ _ROLLING_WATERMARKS = {"rolling_threshold_tokens", "rolling_threshold_bytes"}
 
 def _base_policy(settings):
     policy = compaction_policy(settings)
+    direct_window = settings.get("direct_input_window_preflight", False)
+    if type(direct_window) is not bool or (direct_window and not (policy and policy.get("reactive"))):
+        raise ValueError("wairu.swarm_compaction.direct_input_window_preflight requires a boolean and reactive compaction")
+    if direct_window:
+        policy["direct_input_window_preflight"] = True
     for setting, unit in (("rolling_threshold_tokens", "token"), ("rolling_threshold_bytes", "byte"),
                           ("continuation_threshold_tokens", "token")):
         if setting in settings:
@@ -233,7 +238,7 @@ def validate_worker_compaction_policy(policy):
             raise ValueError("Invalid recorded source feedback reuse version")
     if "context_reserves" in base:
         reserves = base.pop("context_reserves")
-        if (not _uses_provider_measurement(base) or not isinstance(reserves, dict)
+        if (not _pins_context_reserves(base) or not isinstance(reserves, dict)
                 or reserves.keys() != {"reserved_response_tokens", "safety_margin_tokens"}
                 or any(type(value) is not int or not 0 <= value < 2**53 for value in reserves.values())):
             raise ValueError("Invalid recorded worker context reserves")
@@ -256,8 +261,10 @@ def validate_worker_compaction_policy(policy):
     return policy
 
 
-def _uses_provider_measurement(policy):
-    return "provider" in (policy.get("opening_tokenizer"), policy.get("rolling_tokenizer"))
+def _pins_context_reserves(policy):
+    return policy.get("direct_input_window_preflight") is True or "provider" in (
+        policy.get("opening_tokenizer"), policy.get("rolling_tokenizer"),
+    )
 
 
 def admit_worker_compaction(client, receipt, policy):
@@ -268,7 +275,7 @@ def admit_worker_compaction(client, receipt, policy):
 
     if not supports_handoff(client):
         raise ValueError("Swarm compaction requires native llmcore history preparation")
-    if _uses_provider_measurement(policy) and "context_reserves" not in policy:
+    if _pins_context_reserves(policy) and "context_reserves" not in policy:
         defaults = getattr(client, "default_context_reserves", None)
         if defaults is not None:
             policy = {**policy, "context_reserves": defaults.to_record()}

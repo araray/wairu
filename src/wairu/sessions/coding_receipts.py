@@ -1966,7 +1966,7 @@ class CodingReceipts(JournalWriter):
                 valid = self._valid_active_context_retry(body)
             elif "feedback" in body:
                 valid = (
-                    (self.feedback_context_retry or self.worker_preparation_feedback_retry)
+                    (self.feedback_context_retry or self.worker_local_feedback_retry)
                     and not {"target", "handoff"} & body.keys()
                     and "limits" not in (rejected or {}).get("rejection", {})
                     and self._has_compact_feedback_sources(body.get("step"), body["feedback"])
@@ -2038,7 +2038,7 @@ class CodingReceipts(JournalWriter):
                 ))
                 or (source == "request_guidance" and (
                     self.opened.get("workspace_instructions")
-                    or (self.guarded_feedback_context and type(step) is int and step > 0)
+                    or ((self.guarded_feedback_context or self.direct_input_window) and type(step) is int and step > 0)
                     or (attempt.get("review_notices") or {}).get("records")
                     or (self.opened.get("interactive_compaction") and type(step) is int and (
                         attempt.get("steering") or any(self.steering_steps.get(i) for i in self.steps if i < step)
@@ -4349,9 +4349,12 @@ class CodingReceipts(JournalWriter):
         return self.headless_context or self.opened.get("compaction", {}).get("feedback_retry") == 1
 
     @property
-    def worker_preparation_feedback_retry(self) -> bool:
+    def worker_local_feedback_retry(self) -> bool:
+        refusal = self.last_context_rejection or {}
+        proof = refusal.get("rejection", {})
         return (self.stream_category == "swarm-turn" and self.worker.engine is None
-                and (self.last_context_rejection or {}).get("rejection", {}).get("preparation_source") == "tool_feedback")
+                and refusal.get("request_not_sent") is True and "input_limit" in proof
+                and (self.direct_input_window or proof.get("preparation_source") == "tool_feedback"))
 
     def _has_compact_feedback_sources(self, step, projection, *, file_offload=False):
         if type(step) is not int or step < 1 or not isinstance(projection, dict) or not projection:

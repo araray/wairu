@@ -350,7 +350,9 @@ def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_d
                 state = _BUFFERED_END[kind]
                 if kind in {"attempt.context_rejected", "context.retry.stopped"} and body.get("request_not_sent", body.get("not_sent")) is True:
                     state = "not_sent"
-                    if worker.engine is not None and kind == "attempt.context_rejected":
+                    if kind == "attempt.context_rejected" and (
+                        worker.engine is not None or "input_limit" in body.get("rejection", {})
+                    ):
                         pending.update(_pool_input_refusal(body))
                 pending.update(state=state, end_sequence=seq)
                 if kind == "attempt.capacity_retry" and deadline:

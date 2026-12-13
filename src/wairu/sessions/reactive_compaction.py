@@ -51,10 +51,13 @@ def require_reactive_context(client, *, targeted=False, image_limits=False, inpu
 
 
 def require_worker_context_recovery(client, turn, *, stream=None):
-    require_reactive_context(client, guarded=turn.worker.guarded, pooled=bool(turn.pool))
+    require_reactive_context(client, guarded=turn.worker.guarded, pooled=bool(turn.pool),
+                             input_window=turn.direct_input_window)
     route = turn.worker.route
     if route is None:
         raise UnsettledTurn("context_recovery_unavailable", "Worker context recovery needs an exact admitted route")
+    if turn.direct_input_window and not route.destination_revision:
+        raise UnsettledTurn("context_recovery_unavailable", "Worker input-window recovery requires a pinned native destination")
     stream = turn.worker.native_stream if stream is None else stream
     if turn.worker.guarded:
         instances = {offer["instance"] for offer in turn.pool.offers} if turn.pool else {route.instance}

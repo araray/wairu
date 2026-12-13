@@ -2170,7 +2170,8 @@ class LocalSwarm:
                     )
                 if guarded and (not routes or not all(pinned_route(route) for route in routes)):
                     raise ValueError("Guarded workers require a configured route or pool for every member")
-                if nested_limit or "darwin" in engine_names:
+                direct_window = (compaction or {}).get("policy", {}).get("direct_input_window_preflight") is True
+                if direct_window or nested_limit or "darwin" in engine_names:
                     def pin_destination(route):
                         if not isinstance(route, MemberRoute) or route.destination_revision:
                             return route
@@ -2182,7 +2183,7 @@ class LocalSwarm:
                         return replace(route, destination_revision=preview.revision)
 
                     routes = await asyncio.to_thread(lambda: [
-                        pin_destination(route) if nested_limit or engine_names[index] == "darwin" else route
+                        pin_destination(route) if direct_window or nested_limit or engine_names[index] == "darwin" else route
                         for index, route in enumerate(routes)
                     ])
                 engines = None
