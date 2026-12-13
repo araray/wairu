@@ -2491,7 +2491,14 @@ main()
         assert record["reason"] == "unavailable" and len(tokenizer_calls) == prior_counts and len(script.requests) == 3
 
 
-def test_vllm_serving_count_drives_combined_retry_after_restart(tmp_path):
+@pytest.mark.parametrize(("barrier", "file_read", "guarded"), [
+    pytest.param("context.retry.prepared", False, False, id="reactive"),
+    pytest.param("context.headless_compacted", False, False, id="combined-before-offload"),
+    pytest.param("feedback.offloaded", False, False, id="active-shell"),
+    pytest.param("feedback.offloaded", True, False, id="active-file"),
+    pytest.param("feedback.offloaded", False, True, id="guarded-active-shell"),
+])
+def test_vllm_serving_count_preserves_active_evidence_after_restart(tmp_path, barrier, file_read, guarded):
     from llmcore.context.native_input import measure_native_input
 
     from benchmarks import replacement as fixture
@@ -2501,54 +2508,92 @@ def test_vllm_serving_count_drives_combined_retry_after_restart(tmp_path):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     marker = "COMPILER-FAILURE-873"
-    for name, output in (("history", "earlier " * 1450), ("check", "detail " * 780 + marker + " tail" * 980)):
+    previous = barrier != "feedback.offloaded"
+    reactive = barrier == "context.retry.prepared"
+    report_text = "detail " * 780 + marker + " tail" * 980
+    commands = ({"history": "earlier " * 1450} if previous else {}) | ({"check": report_text} if not file_read else {})
+    for name, output in commands.items():
         (workspace / f"{name}.py").write_text(
             'from pathlib import Path\n'
             f'with Path("{name}.runs").open("a") as count: count.write("once\\n")\n'
             f'print({output!r})\n'
         )
+    source = workspace / "report.txt"
+    if file_read:
+        source.write_text(report_text)
     window = 32768
-    task = "Run the two local checks and report the exact compiler failure."
+    reserve = 500
+    task = ("Read the local report and retrieve its exact compiler failure." if file_read
+            else "Run the local checks and report the exact compiler failure.")
 
     class Script:
         lock = Lock()
 
         def __init__(self):
             self.requests, self.failures = [], []
+            self.probes = []
             self.allowance = None
+
+        @staticmethod
+        def check():
+            if file_read:
+                return "check", "read_file", {"path": "report.txt"}
+            return "check", "run_command", {"command": shlex.join([sys.executable, "check.py"])}
+
+        def measure(self, body):
+            messages = body["messages"]
+            estimated, _ = measure_native_input(body)
+            last = next((row for row in reversed(messages) if row["role"] == "tool"), {})
+            if last.get("tool_call_id") != "check":
+                return estimated
+            if self.allowance is None:
+                without_feedback = [{**row, "content": ""} if row is last else row for row in messages]
+                allowance = measure_native_input({**body, "messages": without_feedback})[0]
+                if previous:
+                    without_history = [row for row in messages if row.get("tool_call_id") != "history"
+                                       and not any(tool.get("id") == "history" for tool in row.get("tool_calls") or [])]
+                    allowance = min(allowance, measure_native_input({**body, "messages": without_history})[0]) - 1
+                else:
+                    allowance += 1024  # Leave room for the indexed preview of the active result.
+                self.allowance = allowance
+                self.original_estimate = estimated
+                self.serving_input = estimated + window - allowance - (0 if reactive else reserve)
+                self.match_offset = last["content"].encode().index(marker.encode())
+            return estimated + window - self.allowance - (0 if reactive else reserve)
+
+        def tokenize(self, body):
+            self.probes.append(body)
+            return {"count": self.measure(body), "max_model_len": window}
 
         def answer(self, body):
             messages = body["messages"]
             feedback = [row for row in messages if row.get("role") == "tool"]
             if not feedback:
-                return "history", "run_command", {"command": shlex.join([sys.executable, "history.py"])}
+                if previous:
+                    return "history", "run_command", {"command": shlex.join([sys.executable, "history.py"])}
+                return self.check()
             latest = feedback[-1]
             if latest["tool_call_id"] == "history":
-                return "check", "run_command", {"command": shlex.join([sys.executable, "check.py"])}
+                return self.check()
             if latest["tool_call_id"] == "page":
                 assert json.loads(latest["content"])["data"] == marker
                 return "Recovered the exact compiler failure."
             assert latest["tool_call_id"] == "check"
-            estimated, _ = measure_native_input(body)
-            if self.allowance is None:
-                history_removed = [row for row in messages if row.get("tool_call_id") != "history"
-                                   and not any(tool.get("id") == "history" for tool in row.get("tool_calls") or [])]
-                feedback_removed = [{**row, "content": ""} if row is latest else row for row in messages]
-                self.allowance = min(measure_native_input({**body, "messages": projected})[0]
-                                     for projected in (history_removed, feedback_removed)) - 1
-                self.original_estimate = estimated
-                self.serving_input = estimated + window - self.allowance
-            if estimated > self.allowance:
+            measured = self.measure(body)
+            if measured > window - (0 if reactive else reserve):
                 return fixture.HttpFailure(400, {
                     "type": "BadRequestError", "param": "input_tokens", "code": 400,
                     "message": f"This model's maximum context length is {window} tokens. However, your prompt contains "
-                               f"{estimated + window - self.allowance} input tokens, which exceeds this limit even without any output tokens.",
+                               f"{measured} input tokens, which exceeds this limit even without any output tokens.",
                 })
             assert marker not in latest["content"]
+            if file_read:
+                return "page", "read_saved_text", {"ref": json.loads(latest["content"])["saved_text"],
+                                                   "offset": self.match_offset, "limit": len(marker)}
             artifact = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", latest["content"])[1]
             return "page", "read_tool_output", {"artifact_id": artifact, "find": marker, "limit": len(marker)}
 
-    cut = """
+    cut = f"""
 import os
 import signal
 from wairu.cli.main import main
@@ -2557,7 +2602,7 @@ from wairu.sessions.coding_receipts import CodingReceipts
 record = CodingReceipts.add
 async def stop(self, kind, *args, **kwargs):
     await record(self, kind, *args, **kwargs)
-    if kind == 'context.retry.prepared':
+    if kind == {barrier!r} and kwargs.get('step') == {2 if previous else 1}:
         os.kill(os.getpid(), signal.SIGKILL)
 
 CodingReceipts.add = stop
@@ -2566,7 +2611,7 @@ main()
     script = Script()
     entry = Path(sys.executable).with_name("wairu-next")
     assert entry.is_file()
-    with fixture.serve(script) as endpoint:
+    with fixture.serve(script, tokenize=script.tokenize) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
@@ -2574,29 +2619,80 @@ main()
         with profile.open("a") as settings:
             settings.write('\n[providers.serving]\ntype="vllm"\ntransport="httpx"\n'
                            f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\n'
-                           f'fallback_context_length={window}\n'
-                           '[wairu.compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n')
+                           f'fallback_context_length={window}\nrendered_chat_tokenizer="auto"\n'
+                           f'[context_management]\nreserved_response_tokens={reserve}\n'
+                           '[wairu.compaction]\nauto="literal"\nkeep_recent=1\n')
+            if reactive or guarded:
+                settings.write('reactive=true\n')
+            if not reactive:
+                settings.write('headless_threshold_tokens=16000\nheadless_tokenizer="provider"\n')
+            if file_read:
+                settings.write('headless_reopen_text_reads=true\n')
+        admission = []
+        if guarded:
+            cards = tmp_path / "cards"
+            cards.mkdir()
+            (cards / "serving.json").write_text(json.dumps({
+                "provider": "serving", "model_id": fixture.MODEL, "model_type": "chat",
+                "context": {"max_input_tokens": window, "max_output_tokens": 2048},
+                "pricing": {"per_million_tokens": {"input": 1, "output": 2}},
+            }))
+            with profile.open("a") as settings:
+                settings.write(f'[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n')
+            code, expired, output, error = fixture.invoke(
+                entry, [*flags[:2], "budget", "create", "--usd", "1", "--max-output-tokens", "100"], env, workspace, 30,
+            )
+            assert code == 0 and not expired, error
+            budget = json.loads(output)["budget_id"]
+            admission = ["--budget", budget]
+        tools = "read_file,read_saved_text" if file_read else "run_command,read_tool_output"
         common = [*flags[:2], "--engine", "lite", "--provider", "serving", "--model", fixture.MODEL,
-                  "--allowed-tools", "run_command,read_tool_output", "--output-format", "jsonl"]
-        stopped = fixture.invoke(sys.executable, ["-B", "-c", cut, *common, "--record-turn", "-p", task], env, workspace, 40)
-        assert stopped[:2] == (-signal.SIGKILL, False) and len(script.requests) == 3, (stopped[2:], script.failures)
+                  "--allowed-tools", tools, "--output-format", "jsonl"]
+        stopped = fixture.invoke(
+            sys.executable, ["-B", "-c", cut, *common, *admission, "--record-turn", "-p", task], env, workspace, 40,
+        )
+        assert stopped[:2] == (-signal.SIGKILL, False) and len(script.requests) == 1 + previous + reactive, (stopped[2:], script.failures)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         [turn] = journal.streams(str(workspace), "coding")
+        if file_read:
+            source.write_text("Different working copy after restart.\n")
+        if not reactive:
+            with profile.open("a") as settings:
+                settings.write('headless_tokenizer_offload_feedback=false\n')
         trace = tmp_path / "resume.jsonl"
         code, expired, output, error = fixture.invoke(
             entry, [*common, "--resume-turn", turn["id"], "--trace-file", str(trace)], env, workspace, 40,
         )
+        if guarded and code == 0:
+            budget_code, budget_timeout, budget_output, budget_error = fixture.invoke(
+                entry, [*flags[:2], "budget", "show", budget, "--attempts"], env, workspace, 30,
+            )
+            assert budget_code == 0 and not budget_timeout, budget_error
+            attempts = json.loads(budget_output)["attempts"]
+            assert len(attempts) == len(script.requests) == 3 and {attempt["state"] for attempt in attempts} == {"settled"}
     assert code == 0 and not expired and not script.failures, (output, error, script.failures)
-    assert len(script.requests) == 5
-    assert (workspace / "history.runs").read_text() == (workspace / "check.runs").read_text() == "once\n"
+    assert len(script.requests) == 3 + previous + reactive
+    assert all((workspace / f"{name}.runs").read_text() == "once\n" for name in commands)
     assert json.loads(output.splitlines()[-1])["result"]["response"] == "Recovered the exact compiler failure."
     report = inspect_timeline([trace], journal=journal, workspace=str(workspace))
-    [rejection] = [row["context_rejection"] for row in report["events"] if row["kind"] == "attempt.context_rejected"]
-    assert rejection["input_tokens"] == script.original_estimate < window - rejection["reserved_tokens"]
-    assert rejection["serving_input_tokens"] == script.serving_input > rejection["serving_context_window"] == window
-    [retry] = [row["body"] for row in journal.replay(str(workspace), "coding", turn["id"])
-               if row["kind"] == "context.retry.prepared"]
-    assert retry["feedback"].keys() == {"check"} and retry["handoff"]["source_ids"]
+    if reactive:
+        [rejection] = [row["context_rejection"] for row in report["events"] if row["kind"] == "attempt.context_rejected"]
+        assert rejection["input_tokens"] == script.original_estimate < window - rejection["reserved_tokens"]
+        assert rejection["serving_input_tokens"] == script.serving_input > rejection["serving_context_window"] == window
+        [retry] = [row["body"] for row in journal.replay(str(workspace), "coding", turn["id"])
+                   if row["kind"] == "context.retry.prepared"]
+        assert retry["feedback"].keys() == {"check"} and retry["handoff"]["source_ids"]
+    else:
+        assert not any(row["kind"] == "attempt.context_rejected" for row in report["events"])
+        [offload] = [row for row in report["events"] if row["kind"] == "feedback.offloaded"]
+        serving = offload["feedback_offload"]["serving"]
+        [pressure] = [row for row in report["events"] if row["sequence"] == serving["pressure_sequence"]]
+        assert pressure["kind"] == ("context.headless_compacted" if previous else "context.headless_compaction_skipped")
+        assert serving["before_tokens"] > window - reserve >= serving["after_tokens"]
+        [accepted_probe] = [body for body in script.probes if any(row.get("tool_call_id") == "check"
+                            and ("saved_text" if file_read else "Use read_tool_output") in row.get("content", "")
+                            for row in body["messages"]) and script.measure(body) == serving["after_tokens"]]
+        assert script.requests[1 + previous]["body"]["messages"] == accepted_probe["messages"]
 
 
 @pytest.mark.parametrize("watermark", ["tokens", "bytes", "both", "keep-recent"])

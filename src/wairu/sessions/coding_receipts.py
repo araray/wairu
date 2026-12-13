@@ -48,6 +48,7 @@ from wairu.sessions.headless_compaction import (
     valid_headless_compaction_policy,
     valid_rolling_cut,
     valid_rolling_skip,
+    valid_serving_feedback,
     worker_rolling_policy,
 )
 from wairu.sessions.saved_text_reads import (
@@ -2131,50 +2132,8 @@ class CodingReceipts(JournalWriter):
                     self.saved_command_refs.update({entry["ref"]: entry["receipt"]
                                                     for entry in body["saved_commands"]})
         elif kind == "feedback.offloaded":
-            step, projected = body.get("step"), body.get("feedback")
-            original_bytes, projected_bytes = body.get("original_bytes"), body.get("projected_bytes")
-            owner = body.get("reader") == "owner"
-            files = body.get("saved_text_calls", [])
-            if (
-                self.inflight is not None or self.closed
-                or self.cancelled or self.archived or self.archive_request
-                or not self._has_compact_feedback_sources(step, projected, file_offload=bool(files))
-                or step in self.offloaded_feedback
-                or (self.provider_attempt or {}).get("step") == step
-                or type(original_bytes) is not int or type(projected_bytes) is not int
-                or not 0 < projected_bytes < original_bytes
-                or "file_original_bytes" in body
-                or sum(len(content.encode()) for content in projected.values()) != projected_bytes
-                or ("reader" in body and (
-                    not owner or not self.final_shell_offload_allowed(step)
-                    or not all(successful_shell_feedback(self.results[self.call_key(step - 1, call_id)]["result"])
-                               for call_id in projected)
-                ))
-            ):
-                raise ValueError("Invalid recorded feedback offload")
-            if "saved_text_calls" in body and (
-                not self.opened.get("offload_file_feedback") or owner or not isinstance(files, list)
-                or not 1 <= len(files) <= MAX_SAVED_TEXT_READS
-                or any(not isinstance(call_id, str) for call_id in files) or len(set(files)) != len(files)
-                or not set(files) <= projected.keys()
-            ):
-                raise ValueError("Invalid recorded file feedback offload")
-            file_original_bytes = 0
-            for call_id in files:
-                candidate = offloaded_file_feedback(self, step, call_id)
-                if candidate is None or candidate[1] != projected[call_id]:
-                    raise ValueError("Invalid recorded file feedback offload")
-                file_original_bytes += len(candidate[0].encode())
-            shell_calls = projected.keys() - set(files)
-            if shell_calls and (not self.opened.get("offload_shell_feedback") or not all(
-                self._has_complete_shell_output(step - 1, call_id, all_streams=owner) for call_id in shell_calls
-            )):
-                raise ValueError("Invalid recorded shell feedback offload")
-            shell_original_bytes = original_bytes - file_original_bytes
-            if files and (shell_original_bytes < 0 or bool(shell_original_bytes) != bool(shell_calls)):
-                raise ValueError("Invalid original file feedback byte count")
-            self.offloaded_feedback[step] = {**body, "sequence": sequence,
-                                            **({"file_original_bytes": file_original_bytes} if files else {})}
+            record = self._feedback_offload_record(body)
+            self.offloaded_feedback[record["step"]] = {**record, "sequence": sequence}
         elif kind == "feedback.compacted":
             step = body.get("step")
             projected = body.get("feedback")
@@ -3656,6 +3615,8 @@ class CodingReceipts(JournalWriter):
             raise UnsettledTurn("context_recovery_stopped", "The prepared retry has invalid saved-evidence bindings")
         if kind in ROLLING_TOKENIZER_FALLBACK_EVENTS and (error := self._rolling_event_error(kind, body)):
             raise ValueError(error)
+        if kind == "feedback.offloaded" and "serving" in body:
+            self._feedback_offload_record(body)
 
         if kind == "turn.closed" and self.response_schema is not None:
             self._check_structured_result(body)
@@ -4430,6 +4391,54 @@ class CodingReceipts(JournalWriter):
             ):
                 return False
         return True
+
+    def _feedback_offload_record(self, body):
+        step, projected = body.get("step"), body.get("feedback")
+        original_bytes, projected_bytes = body.get("original_bytes"), body.get("projected_bytes")
+        owner = body.get("reader") == "owner"
+        files = body.get("saved_text_calls", [])
+        measured = "serving" in body
+        if (
+            self.inflight is not None or self.closed
+            or self.cancelled or self.archived or self.archive_request
+            or not self._has_compact_feedback_sources(step, projected, file_offload=bool(files))
+            or step in self.offloaded_feedback
+            or (self.provider_attempt or {}).get("step") == step
+            or (measured and ("reader" in body or not valid_serving_feedback(self, step, body["serving"])))
+            or type(original_bytes) is not int or type(projected_bytes) is not int
+            or not 0 < projected_bytes < original_bytes
+            or "file_original_bytes" in body
+            or sum(len(content.encode()) for content in projected.values()) != projected_bytes
+            or ("reader" in body and (
+                not owner or not self.final_shell_offload_allowed(step)
+                or not all(successful_shell_feedback(self.results[self.call_key(step - 1, call_id)]["result"])
+                           for call_id in projected)
+            ))
+        ):
+            raise ValueError("Invalid recorded feedback offload")
+        if "saved_text_calls" in body and (
+            not (self.opened.get("offload_file_feedback") or (measured and saved_text_reads_enabled(self.coding_rolling_policy)))
+            or owner or not isinstance(files, list)
+            or not 1 <= len(files) <= MAX_SAVED_TEXT_READS
+            or any(not isinstance(call_id, str) for call_id in files) or len(set(files)) != len(files)
+            or not set(files) <= projected.keys()
+        ):
+            raise ValueError("Invalid recorded file feedback offload")
+        file_original_bytes = 0
+        for call_id in files:
+            candidate = offloaded_file_feedback(self, step, call_id)
+            if candidate is None or candidate[1] != projected[call_id]:
+                raise ValueError("Invalid recorded file feedback offload")
+            file_original_bytes += len(candidate[0].encode())
+        shell_calls = projected.keys() - set(files)
+        if shell_calls and (not (self.opened.get("offload_shell_feedback") or measured) or not all(
+            self._has_complete_shell_output(step - 1, call_id, all_streams=owner) for call_id in shell_calls
+        )):
+            raise ValueError("Invalid recorded shell feedback offload")
+        shell_original_bytes = original_bytes - file_original_bytes
+        if files and (shell_original_bytes < 0 or bool(shell_original_bytes) != bool(shell_calls)):
+            raise ValueError("Invalid original file feedback byte count")
+        return {**body, **({"file_original_bytes": file_original_bytes} if files else {})}
 
     def can_compact_tool_annotations(self, step: int, kind: str) -> bool:
         preflight = self.last_preflight or {}

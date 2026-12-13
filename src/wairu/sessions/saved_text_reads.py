@@ -411,11 +411,10 @@ def _saved_text_source(turn, ref):
     for entry in cut.get("saved_text_reads", ()):
         if entry["ref"] == ref and (source := _verified_result(turn, entry["step"], entry["call_id"])):
             return entry, source, {origin: cut["sequence"]}
-    if not turn.opened.get("offload_file_feedback"):
-        return None
     attempt = turn.provider_attempt or {}
     for step, projection in turn.offloaded_feedback.items():
-        if step > attempt.get("step", -1):
+        if (step > attempt.get("step", -1)
+                or not (turn.opened.get("offload_file_feedback") or projection.get("serving"))):
             continue
         for call_id in projection.get("saved_text_calls", ()):
             receipt = turn.result_sequences[turn.call_key(step - 1, call_id)]
@@ -795,7 +794,8 @@ class SavedTextReader:
         return saved_text_tool_definition(
             self.read, numbered=saved_numbered_reads_enabled(self.turn.coding_rolling_policy),
             batches=(worker_saved_batch_reads_enabled(self.turn) or saved_batch_reads_enabled(self.turn.coding_rolling_policy)),
-            file_feedback=file_feedback_policy(self.turn.opened) is not None,
+            file_feedback=(file_feedback_policy(self.turn.opened) is not None
+                           or (self.turn.coding_rolling_policy or {}).get("tokenizer_offload_feedback") is True),
             searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)), worker=worker,
             batch_pages=saved_batch_pages_enabled(self.turn), partial_batches=partial_saved_batches_enabled(self.turn),
             batch_bytes=saved_batch_bytes_enabled(self.turn),

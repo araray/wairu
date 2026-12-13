@@ -1147,6 +1147,11 @@ or launch with `--model INSTANCE:MODEL`. For vLLM, set
 also works. Set `interactive_tokenizer_timeout_ms` to change the 5,000 ms
 comparison deadline. The active turn keeps the measured cut or a recorded
 fallback to local estimates through restart.
+When a measured projection still exceeds the serving limit, Wairu can use an
+excerpt of current shell output or a saved local file read and measure again.
+The matching `read_tool_output` or `read_saved_text` grant keeps the original
+bytes available. Set `interactive_tokenizer_offload_feedback = false` to keep
+full current feedback in this comparison.
 With `auto = "literal"` or `auto = "model"`, the byte watermark also applies
 to the opening request. Wairu measures replay of completed-turn history
 before sending the new prompt. A cut can trigger on bytes while the
@@ -13093,6 +13098,12 @@ window minus the response reserve is smaller. Set
 The JSONL stream and private timeline show provider counts and any fallback
 to local estimates. A saved cut or fallback applies to the same step after
 restart. Set `headless_tokenizer = "local"` for local estimates.
+
+If the measured prompt still exceeds the serving limit, Wairu can shorten
+current shell output or a saved local file read when its historical reader
+is available. It saves the excerpt only when the serving tokenizer confirms
+the smaller input fits. Set `headless_tokenizer_offload_feedback = false` to
+keep full current feedback in this comparison.
 
 When the byte policy reaches a watermark and cannot use a cut, the same
 watch shows `context.headless_compaction_skipped` with its reason and size

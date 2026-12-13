@@ -72,6 +72,7 @@ def _foreground_compaction_policy(settings, scope):
         return policy
     key = f"{scope}_tokenizer"
     timeout_key = f"{key}_timeout_ms"
+    offload_key = f"{key}_offload_feedback"
     tokenizer = settings.get(key, "local")
     if tokenizer not in ("local", "provider"):
         raise ValueError(f"{key} must be 'local' or 'provider'")
@@ -81,9 +82,13 @@ def _foreground_compaction_policy(settings, scope):
         timeout = settings.get(timeout_key, DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS)
         if type(timeout) is not int or not 0 < timeout <= 2**31 - 1:
             raise ValueError(f"{timeout_key} must be a positive millisecond limit")
-        return {**policy, "native_tokenizer": True, "tokenizer_timeout_ms": timeout}
-    if timeout_key in settings:
-        raise ValueError(f"{timeout_key} requires the provider tokenizer")
+        offload = settings.get(offload_key, True)
+        if type(offload) is not bool:
+            raise ValueError(f"{offload_key} must be a boolean")
+        return {**policy, "native_tokenizer": True, "tokenizer_timeout_ms": timeout, "tokenizer_offload_feedback": offload}
+    for setting in (timeout_key, offload_key):
+        if setting in settings:
+            raise ValueError(f"{setting} requires the provider tokenizer")
     return policy
 
 
@@ -139,6 +144,8 @@ def valid_headless_compaction_policy(policy, *, provider_tokenizer=False, intera
         timeout = base.pop("tokenizer_timeout_ms", None)
         if (not provider_tokenizer or base.pop("native_tokenizer", None) is not True
                 or "threshold_tokens" not in base or type(timeout) is not int or not 0 < timeout <= 2**31 - 1):
+            return False
+        if type(base.pop("tokenizer_offload_feedback", False)) is not bool:
             return False
         if "tokenizer_destination" in base:
             destination = base.pop("tokenizer_destination")
@@ -383,7 +390,8 @@ def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False
 
 
 async def rolling_compaction_options(client, receipts, step, request, options, policy, *, worker=False, interactive=False,
-                                     assignment_pinned=False, reserved_output_tokens=0):
+                                     assignment_pinned=False, reserved_output_tokens=0, prepare_feedback=None,
+                                     project_feedback=None):
     """Bind a compacted prefix to this and later requests without rewriting saved history."""
     from llmcore.exceptions import LLMCoreError
 
@@ -393,6 +401,8 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
 
     if not step:
         return options
+    adaptive = prepare_feedback is not None and policy.get("tokenizer_offload_feedback")
+    feedback_deadline = asyncio.get_running_loop().time() + policy["tokenizer_timeout_ms"] / 1000 if adaptive else None
     current = receipts.interactive_cut(step) if interactive else receipts.rolling_cut
     store = storage_binding(client)
     if current and current["store"] != store:
@@ -451,7 +461,8 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         decision = None
         if native is not None:
             timeout_ms = policy.get("tokenizer_timeout_ms")
-            deadline = asyncio.timeout(timeout_ms / 1000 if timeout_ms is not None else None)
+            deadline = (asyncio.timeout_at(feedback_deadline) if adaptive else
+                        asyncio.timeout(timeout_ms / 1000 if timeout_ms is not None else None))
             reserve = None if worker else foreground_tokenizer_reserve(client, receipts, options, reserved_output_tokens)
             try:
                 async with deadline:
@@ -487,10 +498,13 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         elif decision:
             origin = INTERACTIVE_COMPACTION_SKIPPED if interactive else HEADLESS_COMPACTION_SKIPPED
             await receipts.add(origin, str(step), step=step, **decision)
-    if current is None:
-        return options
     key = "active_history_handoff" if interactive else "history_handoff"
-    prepared = {**options, key: _handoff(current)}
+    prepared = {**options, key: _handoff(current)} if current is not None else options
+    if adaptive:
+        prepared = await _fit_serving_feedback(client, receipts, step, request, prepared, prepare_feedback,
+                                               project_feedback, deadline=feedback_deadline)
+    if current is None:
+        return prepared
     if current.get("retain_assignment") and not assignment_pinned:
         from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
@@ -498,6 +512,70 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         if len(guidance.encode()) > MAX_GUIDANCE_BYTES:
             raise UnsettledTurn("context_instructions_overflow", "The pinned worker assignment and guidance exceed the native limit")
         prepared["request_guidance"] = guidance
+    return prepared
+
+
+def serving_feedback_pressure(turn, step):
+    """Find the same-step history decision that still exceeds the measured window."""
+    if not (turn.coding_rolling_policy or {}).get("tokenizer_offload_feedback"):
+        return None
+    for decision in (turn.rolling_cut, turn.rolling_skip):
+        if decision and decision["step"] == step and "tokenizer_reserve" in decision:
+            window, reserve = decision["tokenizer_window"], decision["tokenizer_reserve"]
+            tokens = decision.get("after_tokens", decision["before_tokens"])
+            if tokens > max(0, window - reserve):
+                return {"pressure_sequence": decision["sequence"], "before_tokens": tokens,
+                        "context_window": window, "reserved_tokens": reserve}
+    return None
+
+
+def valid_serving_feedback(turn, step, evidence):
+    if not isinstance(evidence, dict) or not (pressure := serving_feedback_pressure(turn, step)):
+        return False
+    count = evidence.get("after_tokens")
+    return (type(count) is int and 0 < count <= pressure["context_window"] - pressure["reserved_tokens"]
+            and all(type(value) is int for value in evidence.values())
+            and evidence == {**pressure, "after_tokens": count})
+
+
+async def _fit_serving_feedback(client, receipts, step, request, options, prepare_feedback, project_feedback, *, deadline):
+    from llmcore.context.history_handoff import resolve_history_handoffs
+    from llmcore.exceptions import ContextError
+
+    from wairu.sessions.coding_receipts import UnsettledTurn, history_receipt
+
+    if saved := receipts.offloaded_feedback.get(step):
+        return project_feedback(options, saved["feedback"])
+    if ((receipts.provider_attempt or {}).get("step", -1) >= step or not options.get("required_tool_result_ids")
+            or not (pressure := serving_feedback_pressure(receipts, step))
+            or not (tokenizer := foreground_history_tokenizer(client, receipts, options))):
+        return options
+    timer = asyncio.timeout_at(deadline)
+    try:
+        async with timer:
+            candidate = await asyncio.to_thread(prepare_feedback, options)
+            if not candidate:
+                return options
+            prepared = project_feedback(options, candidate["feedback"])
+            session = await client.get_session(receipts.opened["llmcore_session_id"])
+            if history_receipt(session.messages)["digest"] != receipts.steps[step - 1]["history"]:
+                raise UnsettledTurn("history_changed", "The settled history changed before serving feedback measurement")
+            prior, active = resolve_history_handoffs(session, options.get("history_handoff"), options.get("active_history_handoff"))
+            inputs = _rolling_request_messages(_project_replay(session.messages, prior, active),
+                                               prepared["extra_messages"][1:], request, options.get("request_guidance"))
+            count = await count_worker_projection(tokenizer, inputs)
+    except NativeRollingMeasurementUnavailable:
+        return options
+    except ContextError as exc:
+        raise UnsettledTurn("handoff_changed", "The measured history projection no longer matches the session") from exc
+    except TimeoutError:
+        if not timer.expired():
+            raise
+        return options
+    evidence = {**pressure, "after_tokens": count.input_tokens}
+    if count.context_window != pressure["context_window"] or not valid_serving_feedback(receipts, step, evidence):
+        return options
+    await receipts.add("feedback.offloaded", str(step), step=step, serving=evidence, **candidate)
     return prepared
 
 
@@ -652,7 +730,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         resolve_history_handoff,
     )
     from llmcore.exceptions import ContextError
-    from llmcore.models import Message, Role
+    from llmcore.models import Role
     from llmcore.tokens import LocalMessageCounter
 
     from wairu.sessions.coding_handoff import (
@@ -738,8 +816,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
 
     async def measures(history, request_guidance):
         nonlocal tokenizer_window
-        query = f"{request_guidance}\n\n{request}" if request_guidance else request
-        inputs = [*history, *feedback, Message(role=Role.USER, content=query)]
+        inputs = _rolling_request_messages(history, feedback, request, request_guidance)
         if native_tokenizer is not None:
             native = await count_worker_projection(native_tokenizer, inputs)
             if tokenizer_window is not None and tokenizer_window != native.context_window:
@@ -989,6 +1066,13 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     if decision is not None:
         return decision
     return {"outcome": declined, **observation} if diagnose_skip else None
+
+
+def _rolling_request_messages(history, feedback, request, guidance):
+    from llmcore.models import Message, Role
+
+    query = f"{guidance}\n\n{request}" if guidance else request
+    return [*history, *feedback, Message(role=Role.USER, content=query)]
 
 
 def _project_replay(messages, prior, active):

@@ -5677,22 +5677,11 @@ class ToolDispatcher:
             not offloaded and (shell_offload or file_offload)
             and options.get("required_tool_result_ids") and (receipts.provider_attempt or {}).get("step") != step
         ):
-            feedback = (await asyncio.to_thread(
-                self._compact_recorded_feedback, receipts, step, options,
-                output_reader=model_reader, file_reader=False, complete_shell_only=True, shell_success_only=owner_excerpt,
-            )) if shell_offload else {}
-            files = {}
-            if file_offload:
-                files = await asyncio.to_thread(self._offload_file_results, receipts, step, options, text_reader)
-                feedback.update(files)
-            if feedback:
-                original_bytes = sum(len(message.content.encode()) for message in options["extra_messages"][1:]
-                                     if message.tool_call_id in feedback)
-                await receipts.add("feedback.offloaded", str(step), step=step, feedback=feedback,
-                                   original_bytes=original_bytes,
-                                   projected_bytes=sum(len(content.encode()) for content in feedback.values()),
-                                   **({"saved_text_calls": list(files)} if files else {}),
-                                   **({"reader": "owner"} if owner_excerpt else {}))
+            if packet := await asyncio.to_thread(
+                self._feedback_offload_packet, receipts, step, options, shell=shell_offload,
+                model_reader=model_reader, text_reader=text_reader if file_offload else None, owner=owner_excerpt,
+            ):
+                await receipts.add("feedback.offloaded", str(step), step=step, **packet)
                 offloaded = receipts.offloaded_feedback[step]
         if offloaded:
             options = self._project_feedback(options, offloaded["feedback"])
@@ -5710,6 +5699,10 @@ class ToolDispatcher:
         interactive_compaction = receipts.opened.get("interactive_compaction")
         if interactive_compaction and not self.supports_interactive_compaction():
             raise UnsettledTurn("context_recovery_unavailable", "Interactive compaction requires llmcore active history handoffs")
+        adaptive_feedback = {}
+        if (headless_rolling or interactive_compaction or {}).get("tokenizer_offload_feedback"):
+            adaptive_feedback = dict(prepare_feedback=partial(self._pressure_feedback_packet, receipts, step,
+                                     output_reader=output_reader, text_reader=text_reader), project_feedback=self._project_feedback)
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
         # [wairu.protocol] tools_disabled_stream_rejection: a recorded,
         # direct, unguarded native worker turn shares the foreground
@@ -5901,6 +5894,7 @@ class ToolDispatcher:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, headless_rolling,
                     reserved_output_tokens=self._spend_guard.output_limit if self._spend_guard else 0,
+                    **adaptive_feedback,
                 )
             if worker_compaction:
                 prepared_options = await rolling_compaction_options(
@@ -5911,7 +5905,11 @@ class ToolDispatcher:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, interactive_compaction, interactive=True,
                     reserved_output_tokens=self._spend_guard.output_limit if self._spend_guard else 0,
+                    **adaptive_feedback,
                 )
+            if self._recorder and not offloaded and (measured_offload := receipts.offloaded_feedback.get(step)):
+                self._recorder.receipt("feedback.offloaded", measured_offload["sequence"])
+                offloaded = measured_offload
             if reactive:
                 input_options = (prepared_options if receipts.steering_enabled or reviews is not None or selection
                                  or headless_rolling or interactive_compaction or worker_turn else options)
@@ -6809,6 +6807,32 @@ class ToolDispatcher:
                     if len(projections) == MAX_SAVED_TEXT_READS:
                         break
         return projections
+
+    def _feedback_offload_packet(self, receipts, step, options, *, shell, model_reader, text_reader, owner=False):
+        feedback = self._compact_recorded_feedback(
+            receipts, step, options, output_reader=model_reader, file_reader=False,
+            complete_shell_only=True, shell_success_only=owner,
+        ) if shell else {}
+        files = self._offload_file_results(receipts, step, options, text_reader) if text_reader else {}
+        feedback.update(files)
+        if not feedback:
+            return None
+        return {
+            "feedback": feedback,
+            "original_bytes": sum(len(message.content.encode()) for message in options["extra_messages"][1:]
+                                  if message.tool_call_id in feedback),
+            "projected_bytes": sum(len(content.encode()) for content in feedback.values()),
+            **({"saved_text_calls": list(files)} if files else {}),
+            **({"reader": "owner"} if owner else {}),
+        }
+
+    def _pressure_feedback_packet(self, receipts, step, options, *, output_reader, text_reader):
+        names = {tool.name for tool in options.get("tools") or ()}
+        shell = output_reader and OUTPUT_READER_TOOL in names
+        return self._feedback_offload_packet(
+            receipts, step, options, shell=shell, model_reader=shell,
+            text_reader=text_reader if SAVED_TEXT_READ_TOOL in names else None,
+        )
 
     def _compact_recorded_feedback(
         self, receipts: CodingReceipts, step: int, options: dict[str, Any],

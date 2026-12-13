@@ -179,6 +179,11 @@ def _turn_rows(turn):
                     for decision in (turn.rolling_cut, turn.rolling_skip) if decision)
         if fallback := turn.rolling_tokenizer_fallback:
             yield f"Serving tokenizer fallback · {describe_tokenizer_fallback(fallback)}"
+        if offload := next((item for item in reversed(turn.offloaded_feedback.values()) if item.get("serving")), None):
+            from wairu.sessions.tool_outcomes import feedback_offload_metadata, format_feedback_offload
+
+            if metadata := feedback_offload_metadata(offload):
+                yield f"Serving feedback · step {offload['step'] + 1} · {format_feedback_offload(metadata)} · receipt {offload['sequence']}"
     if preflight := turn.last_preflight:
         source = _SOURCES.get(preflight.get("context_source"), "required native tool feedback")
         yield (f"Local preflight · step {preflight['step'] + 1} · {source} · request not sent"

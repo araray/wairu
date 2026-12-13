@@ -23,12 +23,13 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.turn_steering import queue_steering
 
 
-@pytest.mark.parametrize(("available", "guarded"), [
-    pytest.param(True, False, id="serving-cut"),
-    pytest.param(False, False, id="local-fallback"),
-    pytest.param(True, True, id="guarded-serving-cut"),
+@pytest.mark.parametrize(("available", "guarded", "active_offload"), [
+    pytest.param(True, False, False, id="serving-cut"),
+    pytest.param(False, False, False, id="local-fallback"),
+    pytest.param(True, True, False, id="guarded-serving-cut"),
+    pytest.param(True, False, True, id="serving-active-feedback"),
 ])
-def test_avui_serving_tokenizer_recovers_the_saved_decision(tmp_path, monkeypatch, available, guarded):
+def test_avui_serving_tokenizer_recovers_the_saved_decision(tmp_path, monkeypatch, available, guarded, active_offload):
     from llmcore.context.native_input import measure_native_input
 
     from benchmarks import replacement as fixture
@@ -45,9 +46,12 @@ def test_avui_serving_tokenizer_recovers_the_saved_decision(tmp_path, monkeypatc
     source = workspace / "archived.txt"
     marker, active_marker = "ARCHIVED-SOURCE-147", "CURRENT-SOURCE-27"
     source.write_text("Earlier settled evidence.\n" * 72 + marker + "\n" + "Later settled evidence.\n" * 60)
-    (workspace / "current.txt").write_text(active_marker + "\n" + "More current evidence.\n" * 62)
-    prompt = "Read both files and recover the exact archived source marker."
-    final = "Recovered the exact archived source marker."
+    current_file = workspace / "current.txt"
+    current_file.write_text(("Earlier current text. " * 530 + active_marker + " Later current text." * 240) if active_offload
+                            else active_marker + "\n" + "More current evidence.\n" * 62)
+    wanted = "current" if active_offload else "archived"
+    prompt = f"Read both files and recover the exact {wanted} source marker."
+    final = f"Recovered the exact {wanted} source marker."
     reserve = 500
     probes = []
 
@@ -75,9 +79,11 @@ def test_avui_serving_tokenizer_recovers_the_saved_decision(tmp_path, monkeypatc
                 self.original = fixture.native_feedback(messages, "archive")[-1][1].encode()
                 self.offset = self.original.index(marker.encode())
                 assert count(body) < self.observe_window(body) - reserve
+                if active_offload:
+                    return "current", "read_file", {"path": "current.txt"}
                 return "current", "read_file_ranges", {"ranges": [{"path": "current.txt", "limit": 63}]}
             if step == 2:
-                assert active_marker in fixture.native_feedback(messages, "current")[-1][1]
+                current = fixture.native_feedback(messages, "current")[-1][1]
                 assert sum(row["role"] == "user" and row.get("content") == prompt for row in messages) == 1
                 if not available:
                     assert fixture.native_feedback(messages, "archive")[-1][1].encode() == self.original
@@ -86,23 +92,35 @@ def test_avui_serving_tokenizer_recovers_the_saved_decision(tmp_path, monkeypatc
                     self.refused = True
                     return fixture.HttpFailure(400, {"code": "context_length_exceeded"})
                 assert not fixture.native_feedback(messages, "archive")
+                if active_offload:
+                    assert active_marker not in current
+                    return "saved", "read_saved_text", {"ref": json.loads(current)["saved_text"],
+                                                       "offset": self.active_offset, "limit": len(active_marker)}
+                assert active_marker in current
                 [quote] = [row for message in messages for line in (message.get("content") or "").splitlines()
                            if line.startswith("{") and "saved_text" in (row := json.loads(line))]
                 return "saved", "read_saved_text", {"ref": quote["saved_text"], "offset": self.offset, "limit": len(marker)}
             assert step == 3
             page = json.loads(fixture.native_feedback(messages, "saved")[-1][1])
-            assert page["data"] == marker and page["data"].encode() == self.original[page["start"]:page["end"]]
+            original = self.active_original if active_offload else self.original
+            assert page["data"] == (active_marker if active_offload else marker)
+            assert page["data"].encode() == original[page["start"]:page["end"]]
             return final
 
     script = Script("wairu", workspace)
 
     def tokenize(body):
         probes.append(body)
-        if not available and fixture.native_feedback(body["messages"], "current"):
+        current = fixture.native_feedback(body["messages"], "current")
+        if not available and current:
             return fixture.HttpFailure(501, {"message": "Tokenization is unavailable"})
+        if active_offload and current and active_marker in current[-1][1]:
+            script.active_original = current[-1][1].encode()
+            script.active_offset = script.active_original.index(active_marker.encode())
         return {"count": count(body), "max_model_len": script.observe_window(body)}
 
-    decision_kind = "context.interactive_compacted" if available else "context.interactive_tokenizer_fallback"
+    decision_kind = ("feedback.offloaded" if active_offload else
+                     "context.interactive_compacted" if available else "context.interactive_tokenizer_fallback")
     crash = f"""
 import os
 import signal
@@ -170,7 +188,9 @@ next_main()
         source.write_text("The current working copy has different evidence.\n")
         updated = profile.read_text().replace('interactive_tokenizer="provider"', 'interactive_tokenizer="local"')
         resume = [str(entry), *command, "--resume-turn", turn_id]
-        if available and not guarded:
+        if active_offload:
+            current_file.write_text("The current file was also replaced before resume.\n")
+        if available and not guarded and not active_offload:
             redirected = fixture.CodingScript("wairu", workspace)
             redirected_probes = []
 
@@ -190,7 +210,9 @@ next_main()
             peer.terminal(final.encode())
             until(lambda: any(row["kind"] == "turn.closed" for row in journal.replay(str(workspace), "coding", turn_id)))
             peer.send(b"/context --recovery\r")
-            peer.terminal(b"provider-rendered tokens" if available else b"Serving tokenizer fallback")
+            evidence = (b"Serving feedback" if active_offload else
+                        b"provider-rendered tokens" if available else b"Serving tokenizer fallback")
+            peer.terminal(evidence)
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         if guarded:
@@ -207,10 +229,16 @@ next_main()
     measured = decision["body"]
     if available:
         [start] = [row for row in receipts if row["kind"] == "attempt.started" and row["body"]["step"] == 2]
-        assert start["body"]["rolling_cut_sequence"] == decision["seq"]
-        assert measured["before_tokens"] > measured["watermark_tokens"] >= measured["after_tokens"]
+        if active_offload:
+            measurement = measured["serving"]
+            assert start["body"]["rolling_cut_sequence"] == measurement["pressure_sequence"]
+            assert measurement["before_tokens"] > measurement["context_window"] - reserve >= measurement["after_tokens"]
+        else:
+            measurement = measured
+            assert start["body"]["rolling_cut_sequence"] == decision["seq"]
+            assert measured["before_tokens"] > measured["watermark_tokens"] >= measured["after_tokens"]
         [measured_cut] = [probe for probe in probes[:before_probes]
-                          if fixture.native_feedback(probe["messages"], "current")
+                          if fixture.native_feedback(probe["messages"], "current") and count(probe) == measurement["after_tokens"]
                           and not fixture.native_feedback(probe["messages"], "archive")]
         [dispatched] = [item["body"] for item in script.requests if fixture.native_feedback(item["body"]["messages"], "current")
                         and not fixture.native_feedback(item["body"]["messages"], "saved")]

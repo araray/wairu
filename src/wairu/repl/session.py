@@ -1742,6 +1742,7 @@ class REPLSession:
             wairu = dict(settings)
             admitted = {"interactive_threshold_tokens", "interactive_threshold_bytes", "interactive_reopen_text_reads",
                         "interactive_reopen_shell_commands", "interactive_tokenizer", "interactive_tokenizer_timeout_ms",
+                        "interactive_tokenizer_offload_feedback",
                         "keep_recent"} if frozen_interactive_compaction else set()
             if frozen_context_retry_limit:
                 admitted.add("max_context_retries")
