@@ -171,11 +171,13 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
         observations = provider_outcomes_for_turn_in(db, stream) if compare_input or provider_requests is not None else {}
         start = None
         phase_charges = {}
+        pool_refused = False
         candidates = []
         for event in journal.replay_in(db, workspace, "swarm-turn", stream):
             kind, body = event["kind"], event["body"]
             if kind == "attempt.started":
                 start = event
+                pool_refused = False
                 observation = observations.get(event["seq"])
                 generation = body.get("worker_generation")
                 admission = starts.get((ordinal, generation)) if type(generation) is int else None
@@ -198,7 +200,7 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                         provider_requests.append(_worker_request(observation, ordinal, admission, stream, event))
             elif worker.engine is not None and kind in {
                 "attempt.capacity_retry", "attempt.undispatched_retry", "attempt.owner_retry", "attempt.context_rejected",
-                "context.retry.stopped",
+                "attempt.pool_input_refused", "context.retry.stopped",
             }:
                 opening = start["body"] if start else {}
                 generation = opening.get("worker_generation")
@@ -206,12 +208,15 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                 if (not start or body["attempt_sequence"] != start["seq"] or body["step"] != opening.get("step")
                         or admission is None or admission.get("origin") != origin):
                     raise ValueError("Darwin retry has no matching worker phase")
-                state = "not_sent" if kind == "context.retry.stopped" else _BUFFERED_END[kind]
-                if phase_charges:
+                member_refusal = kind == "attempt.pool_input_refused"
+                state = "not_sent" if member_refusal or kind == "context.retry.stopped" else _BUFFERED_END[kind]
+                if phase_charges and not member_refusal:
                     for charge in phase_charges.values():
                         charge.update(phase_state=state, end_sequence=event["seq"])
-                local_context = kind == "attempt.context_rejected" and body.get("request_not_sent") is True
-                if local_context or (state == "not_sent" and not phase_charges):
+                local_context = member_refusal or (kind == "attempt.context_rejected" and body.get("request_not_sent") is True
+                                                   and "pool_refusal_sequence" not in body)
+                pool_refused = pool_refused or member_refusal
+                if local_context or (state == "not_sent" and not phase_charges and not pool_refused):
                     row = {
                         "member": ordinal, "generation": generation, "source": "stream_step", "turn_id": stream,
                         "step": body["step"], "start_sequence": start["seq"], "end_sequence": event["seq"],
@@ -235,6 +240,8 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                 opening = start["body"] if start else {}
                 generation = charge.get("generation")
                 key = opening.get("completion", {}).get("key")
+                offer = pool.offer(spend) if pool and worker.engine is not None else None
+                serving_provider = offer["provider"] if offer else charge.get("provider")
                 if (not start or body.get("attempt_sequence", start["seq"]) != start["seq"]
                         or body["step"] != opening.get("step") or generation != opening.get("worker_generation")
                         or starts.get((ordinal, generation), {}).get("origin") != origin
@@ -244,7 +251,8 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                         or _token_pair(spend, "prompt_tokens", "completion_tokens") != charge["usage"]
                         or (usage is not None and (
                             _token_pair(usage, "prompt_tokens", "completion_tokens") != charge["usage"]
-                            or any(usage.get(key) != charge[key] for key in ("provider", "configured_instance", "model")
+                            or (serving_provider is not None and usage.get("provider") != serving_provider)
+                            or any(usage.get(key) != charge[key] for key in ("configured_instance", "model")
                                    if key in charge)
                         )) or (("start_sequence" in charge) if worker.engine is None else (
                             phase_charges.get(spend["attempt"]) is not charge or "end_sequence" in charge
@@ -258,12 +266,14 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                     )
                     if usage.get("reported_cost_usd") != float(spend["reported_fee_usd"]):
                         raise ValueError("Worker reported fee differs from its managed OpenRouter settlement")
-                if pool and worker.engine is not None:
+                if offer:
                     pool.require_spend(spend, key)
                     spending.check_settled(
                         db, manifest["budget_id"], worker.owner(generation), spend["attempt"], spend["model"],
-                        {key: spend[key] for key in ("prompt_tokens", "completion_tokens")}, quote=pool.quote(spend),
+                        {key: spend[key] for key in ("prompt_tokens", "completion_tokens")}, quote=offer["quote"],
                     )
+                    if charge.get("provider") != serving_provider:
+                        charge.update(provider=serving_provider, tariff_provider=offer["quote"]["provider"])
                 charge.update(turn_id=stream, start_sequence=start["seq"], step=body["step"])
                 if worker.engine is not None:
                     charge.update(phase_state=_BUFFERED_END[kind], end_sequence=event["seq"])

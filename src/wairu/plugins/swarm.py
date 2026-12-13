@@ -2195,8 +2195,11 @@ class LocalSwarm:
                     if not (guarded or worker_checkpoint):
                         raise ValueError("Darwin workers require recorded model phases")
                     client = self.dispatcher._llmcore
+                    fresh_pooled_darwin = any(isinstance(route, CodingPool) and engine_names[index] == "darwin"
+                                              for index, route in enumerate(routes) if index >= len(sources))
                     fresh_binding = (
-                        admit_darwin_binding(client, self._worker_darwin_config, self.runtime, guarded=guarded)
+                        admit_darwin_binding(client, self._worker_darwin_config, self.runtime,
+                                             guarded=guarded, pooled=fresh_pooled_darwin)
                         if "darwin" in engine_names[len(sources):] else None
                     )
                     engines = [None] * len(items)
@@ -2219,6 +2222,8 @@ class LocalSwarm:
                                 ),
                             }
                         engine = dict(engine)
+                        if "pool_input_fallback" in engine and not isinstance(routes[ordinal - 1], CodingPool):
+                            engine.pop("pool_input_fallback")
                         engine.pop("apply_edit_tool_reserve", None)
                         repair_turns = min(engine.pop("max_draft_repair_turns", 0), policy["iterations"] - 1)
                         position = str(ordinal)

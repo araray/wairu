@@ -137,7 +137,7 @@ def read_darwin_binding(binding):
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
         "edit_correction_evidence", "scope_reserved_edit_decisions", "max_draft_repair_turns", "show_spend_availability",
-        "max_phase_input_tokens", "turn_history", "continue_after_limit", "scope_limit_continuation",
+        "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -169,6 +169,8 @@ def read_darwin_binding(binding):
         or ("max_phase_input_tokens" in binding and (
             type(binding["max_phase_input_tokens"]) is not int or binding["max_phase_input_tokens"] < 1
         ))
+        or ("pool_input_fallback" in binding and ("max_phase_input_tokens" not in binding
+            or not isinstance(binding["pool_input_fallback"], str) or not re.fullmatch("[a-f0-9]{64}", binding["pool_input_fallback"])))
         or binding["planning_mode"] not in ("always", "first", "complex_only", "on_failure")
         or any(type(binding[key]) is not int or binding[key] < 1 for key in _LIMITS)
         or ("max_draft_repair_turns" in binding and (
@@ -247,7 +249,7 @@ def _supports_darwin_workers(client):
     )
 
 
-def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
+def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=False):
     if not _supports_darwin_workers(client):
         raise ValueError("Darwin workers require llmcore with hosted tool replay and saved native responses")
 
@@ -343,6 +345,16 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
 
         if not hasattr(ContextRecovery, "max_input_tokens"):
             raise ValueError("Darwin input limits require native llmcore input limits")
+    pool_input_fallback = config.get("pool_input_fallback", False)
+    if type(pool_input_fallback) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.pool_input_fallback to a boolean")
+    pool_input_policy = None
+    if pool_input_fallback and pooled:
+        settings = client.routing.settings()
+        if (not guarded or not input_limit or not settings.get("reroute_on_context_overflow")
+                or not getattr(client, "supports_guarded_pool_input_recovery", False)):
+            raise ValueError("Darwin pool input fallback requires a guarded cap, context rerouting and supporting llmcore")
+        pool_input_policy = contract_digest(settings)
     turn_history_bytes = config.get("turn_history_bytes", 0)
     if not _valid_turn_history_bytes(turn_history_bytes):
         raise ValueError("Set wairu.swarm_darwin.turn_history_bytes within the llmcore handoff byte limit")
@@ -425,6 +437,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
         **({"max_phase_input_tokens": input_limit} if input_limit else {}),
+        **({"pool_input_fallback": pool_input_policy} if pool_input_policy else {}),
         **({"continue_after_limit": True} if continue_after_limit else {}),
         **({"scope_limit_continuation": True} if scope_limit_continuation else {}),
         **({"phase_steering": True} if phase_steering else {}),
@@ -705,6 +718,15 @@ def combine_range_calls(calls):
     return {"id": calls[0]["id"], "name": READ_FILE_RANGES, "arguments": {"ranges": ranges}}
 
 
+def _local_darwin_refusal(body, cap):
+    from llmcore.context.recovery import LocalInputLimitRejection
+
+    proof = LocalInputLimitRejection(**body["rejection"])
+    if not cap or proof.input_limit != min(cap, max(0, proof.context_window - proof.reserved_tokens)):
+        raise ValueError("Darwin input rejection differs from its admitted limit")
+    return proof
+
+
 def project_phase(receipts, kind, body, sequence=None):
     """Validate both the append candidate and the reconstructed journal row."""
     from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt
@@ -717,6 +739,20 @@ def project_phase(receipts, kind, body, sequence=None):
     pool = route if isinstance(route, CodingPool) else None
     if pool and receipts.pool != pool:
         raise ValueError("Darwin phase requires its admitted pool")
+    if kind == "attempt.pool_input_refused":
+        engine = receipts.worker.engine
+        if (body.keys() != {"step", "attempt_sequence", "rejection"} or pool is None or not engine.get("pool_input_fallback")
+                or prior is None or receipts.inflight != step or body["attempt_sequence"] != prior["sequence"]
+                or prior.get("darwin_context_retry")):
+            raise ValueError("A Darwin pool input refusal requires its original capped phase")
+        proof = _local_darwin_refusal(body, engine.get("max_phase_input_tokens"))
+        pool.offer({"provider": proof.provider, "instance": proof.instance, "model": proof.model})
+        member = (proof.instance, proof.model)
+        if member in receipts.darwin_pool_input_refusals:
+            raise ValueError("A Darwin pool member already refused this phase")
+        if sequence is not None:
+            receipts.darwin_pool_input_refusals[member] = {**body, "sequence": sequence}
+        return
     if kind == "context.retry.stopped":
         rejection = receipts.darwin_context_rejection
         if (not prior or not rejection or not rejection["retry_history"] or receipts.inflight != step
@@ -737,12 +773,14 @@ def project_phase(receipts, kind, body, sequence=None):
         retry_enabled = engine["descriptor"].get("retry_history_iterations")
         fields = {"step", "attempt_sequence", "rejection", "retry_history"}
         if body.get("request_not_sent") is True:
-            from llmcore.context.recovery import LocalInputLimitRejection
-
             fields.add("request_not_sent")
-            rejected = LocalInputLimitRejection(**body["rejection"])
-            if not cap or rejected.input_limit != min(cap, max(0, rejected.context_window - rejected.reserved_tokens)):
-                raise ValueError("Darwin input rejection differs from its admitted limit")
+            rejected = _local_darwin_refusal(body, cap)
+            if "pool_refusal_sequence" in body:
+                fields.add("pool_refusal_sequence")
+                refusal = receipts.darwin_pool_input_refusals.get((rejected.instance, rejected.model), {})
+                if (type(body["pool_refusal_sequence"]) is not int or body["pool_refusal_sequence"] != refusal.get("sequence")
+                        or body["rejection"] != refusal.get("rejection")):
+                    raise ValueError("Darwin pool stop refers to a different input refusal")
         else:
             rejected = ChatInputRejection(**body["rejection"])
         if pool:
@@ -902,6 +940,8 @@ def project_phase(receipts, kind, body, sequence=None):
             raise ValueError("Darwin phase context or evidence is invalid")
         if sequence is not None:
             receipts.inflight = step
+            if retry is None or retry.get("source") != "spend_ledger":
+                receipts.darwin_pool_input_refusals.clear()
             receipts.provider_attempt = {**body, "sequence": sequence}
             receipts.pending_provider_retry = None
             if steering:
@@ -997,6 +1037,7 @@ def project_phase(receipts, kind, body, sequence=None):
         receipts.inflight = None
         receipts.blocked = None
         receipts.darwin_context_rejection = None
+        receipts.darwin_pool_input_refusals.clear()
 
 
 def validate_darwin_close(receipts, body):
@@ -1106,6 +1147,30 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
             options["context_recovery"] = ContextRecovery(
                 retry_after=receipt_type(**rejection["rejection"]) if rejection else None,
                 **({"max_input_tokens": input_limit} if input_limit else {}),
+            )
+        if pool is not None and receipts.worker.engine.get("pool_input_fallback") and not attempt.get("darwin_context_retry"):
+            from llmcore.context.recovery import GuardedPoolInputRecovery
+            from llmcore.sessions.completion import pooled_spend_attempt
+
+            from wairu.sessions.spending import BudgetLedger
+
+            ledger = BudgetLedger(receipts.journal, receipts.workspace)
+
+            async def retain_refusal(proof):
+                charge = pooled_spend_attempt(completion["key"], pool.name, proof.instance, proof.model)
+
+                def verify_no_admission(db):
+                    if ledger.has_admission(db, receipts.budget_id, [charge]):
+                        raise ValueError("A refused Darwin pool member cannot have a ledger admission")
+
+                await receipts.add(
+                    "attempt.pool_input_refused", f"{attempt['sequence']}-{len(receipts.darwin_pool_input_refusals) + 1}",
+                    step=attempt["step"], attempt_sequence=attempt["sequence"], rejection=record_context_rejection(proof),
+                    before_insert=verify_no_admission,
+                )
+
+            options["guarded_pool_input_recovery"] = GuardedPoolInputRecovery(
+                retain_refusal, tuple(_local_darwin_refusal(row, input_limit) for row in receipts.darwin_pool_input_refusals.values()),
             )
         with ExitStack() as trace:
             if recorder := dispatcher._recorder:
@@ -1302,6 +1367,11 @@ async def run_darwin_worker(dispatcher, receipts):
     descriptor = binding["descriptor"]
     input_limit = binding.get("max_phase_input_tokens")
     retry_enabled = descriptor.get("retry_history_iterations")
+    if binding.get("pool_input_fallback"):
+        client = dispatcher._llmcore
+        if (receipts.pool is None or not getattr(client, "supports_guarded_pool_input_recovery", False)
+                or binding["pool_input_fallback"] != contract_digest(client.routing.settings())):
+            raise UnsettledTurn("contract_changed", "The admitted Darwin pool input fallback is unavailable or changed")
     if retry_enabled or input_limit:
         from wairu.sessions.reactive_compaction import require_worker_context_recovery
 
@@ -1507,10 +1577,14 @@ async def run_darwin_worker(dispatcher, receipts):
             if not (retry_enabled or input_limit):
                 raise AdviceModelRefused("context_recovery_stopped") from None
             can_retry = bool(retry_enabled and request.reduced_history_prompt) and rejection is None
+            saved_refusal = receipts.darwin_pool_input_refusals.get((exc.receipt.instance, exc.receipt.model))
+            recorded = record_context_rejection(exc.receipt)
             await receipts.add(
                 "attempt.context_rejected", str(attempt["sequence"]), step=step, attempt_sequence=attempt["sequence"],
-                rejection=record_context_rejection(exc.receipt), retry_history=can_retry,
+                rejection=recorded, retry_history=can_retry,
                 **({"request_not_sent": True} if exc.request_not_sent else {}),
+                **({"pool_refusal_sequence": saved_refusal["sequence"]}
+                   if exc.request_not_sent and saved_refusal and saved_refusal["rejection"] == recorded else {}),
             )
             if not can_retry:
                 raise AdviceModelRefused("context_recovery_stopped") from None

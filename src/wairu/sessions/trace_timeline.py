@@ -121,6 +121,7 @@ _CODING_LABELS = {
     "attempt.started": "Model request started",
     "attempt.not_sent": "Model request refused before send",
     "attempt.context_rejected": "Provider rejected context",
+    "attempt.pool_input_refused": "Pool member input limit",
     "attempt.owner_retry": "Owner authorized provider retry",
     "attempt.throttled_retry": "Confirmed HTTP 429 · provider retry scheduled",
     "attempt.capacity_retry": "Recovered request that never left the quota queue",
@@ -419,12 +420,19 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                 entry["context_preflight"] = {"required_input_tokens": required, "available_input_tokens": available}
                 if (source := body.get("context_source")) in ("chat_request", "history_handoff", "request_guidance", "inline_images"):
                     entry["context_preflight"]["source"] = source
-        elif kind == "attempt.context_rejected":
-            if "step" in entry and _same_model_start(entries, source := model_starts.pop(step, None), step):
+        elif kind in {"attempt.context_rejected", "attempt.pool_input_refused"}:
+            member_refusal = kind == "attempt.pool_input_refused"
+            source = model_starts.get(step) if member_refusal else model_starts.pop(step, None)
+            if "step" in entry and _same_model_start(entries, source, step):
                 entry["original_attempt_sequence"] = source
-            if body.get("request_not_sent") is True:
+            if member_refusal or body.get("request_not_sent") is True:
                 entry["request_not_sent"] = True
             if isinstance(rejection := body.get("rejection"), dict):
+                if member_refusal:
+                    entry["context_refused_route"] = {
+                        key: value for key, field in (("provider", "provider"), ("configured_instance", "instance"), ("model", "model"))
+                        if isinstance(value := rejection.get(field), str) and 0 < len(value) <= 240 and value.isprintable()
+                    }
                 if api := native_context_api(rejection):
                     entry["context_api"] = api
                 measured = {key: rejection[key] for key in (
@@ -1124,6 +1132,9 @@ def format_timeline_entry(entry):
             "Estimated native input limit before send" if "input_limit" in entry.get("context_rejection", {})
             else "Native image limit before send"
         )
+    if route := entry.get("context_refused_route"):
+        instance = route.get("configured_instance") or route.get("provider")
+        label += " · " + ":".join(part for part in (instance, route.get("model")) if part)
     if api_label := native_context_api_label(entry.get("context_api")):
         label += f" · {api_label}"
     if phase := entry.get("worker_synthesis"):

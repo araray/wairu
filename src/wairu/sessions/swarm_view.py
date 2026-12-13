@@ -187,7 +187,8 @@ def format_swarm_progress(roster: dict) -> str:
         if pending and member.get("generation", 1) != generation:
             state = "unconfirmed"
         elif state == "started" and roster.get("state", "open") != "open":
-            state = _SAVED_BOUNDARIES.get(member.get("dispatch_state"), "unconfirmed")
+            state = ("pool input refusal saved" if member.get("pool_input_preflight")
+                     else _SAVED_BOUNDARIES.get(member.get("dispatch_state"), "unconfirmed"))
         elif state == "started" and member.get("ordinal") in activity:
             phase, _ = activity[member["ordinal"]]
             if phase != "request active":
@@ -966,7 +967,8 @@ def project_swarm_view(batch, roster):
         if member.get("result_settlement_pending"):
             display = "result settlement pending"
         elif state == "started" and (attempt != generation or roster["state"] != "open" or roster.get("retry_available")):
-            display = _SAVED_BOUNDARIES.get(member.get("dispatch_state"), "outcome unknown")
+            display = ("pool input refusal saved" if member.get("pool_input_preflight")
+                       else _SAVED_BOUNDARIES.get(member.get("dispatch_state"), "outcome unknown"))
         elif state == "started":
             if ordinal in activity:
                 phase, route_detail = activity[ordinal]

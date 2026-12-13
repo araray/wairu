@@ -780,9 +780,17 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             return None
         if turn.pending_openrouter_reply_in(db):
             return {"dispatch_state": SAVED_ACCOUNTING_REPLY}
+        no_send = (turn.provider_no_send_source(db)
+                   if turn.provider_retry_eligible or (worker.engine and turn.inflight is not None) else None)
+        if no_send == "pool_input_refusal":
+            refusal = next(reversed(turn.darwin_pool_input_refusals.values()))
+            proof = refusal["rejection"]
+            return {"dispatch_state": SAVED_PROVIDER_RETRY, "pool_input_preflight": {
+                "step": refusal["step"], "at": refusal["sequence"],
+                **{key: proof[key] for key in ("instance", "model", "input_tokens", "input_limit")},
+            }}
         if (
-            ((turn.provider_retry_eligible or (worker.engine and turn.inflight is not None))
-             and turn.provider_no_send_source(db) == "capacity_queue")
+            no_send == "capacity_queue"
             or (turn.pending_provider_retry or {}).get("source") == "capacity_queue"
         ):
             return {"dispatch_state": SAVED_CAPACITY_REQUEST}
@@ -1017,7 +1025,7 @@ def _mark_pending_guarded_replies(
                 if attempt is None or attempt["kind"] != "turn.closed":
                     break
             if attempt is None or attempt["seq"] is None or not (
-                (interrupted and attempt["kind"] == "attempt.started")
+                (interrupted and attempt["kind"] in {"attempt.started", "attempt.pool_input_refused"})
                 or (attempt["kind"] == "recovery.blocked"
                     and attempt["state"] in ("budget_unconfirmed", "provider_outcome_unknown"))
             ):

@@ -402,6 +402,7 @@ class RecordedWorkerTurn(CodingReceipts):
         self._peer_inputs: dict[int, dict] = {}
         self.checked_summary: tuple[int, dict] | None = None
         self.darwin_context_rejection: dict | None = None
+        self.darwin_pool_input_refusals: dict[tuple[str, str], dict] = {}
 
     def _receipt_version(self):
         if isinstance(self.worker.route, CodingPool):
@@ -413,7 +414,7 @@ class RecordedWorkerTurn(CodingReceipts):
         pool = route if isinstance(route, CodingPool) else None
         if kind in {
             "attempt.capacity_retry", "attempt.owner_retry", "attempt.undispatched_retry", "attempt.context_rejected",
-            "context.retry.stopped",
+            "attempt.pool_input_refused", "context.retry.stopped",
         } and self.worker.engine is not None:
             project_phase(self, kind, body, sequence)
             return
@@ -1199,7 +1200,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 body["worker_synthesis"] = phase
         if self.worker.engine is not None:
             if kind in {"attempt.started", "attempt.settled", "attempt.capacity_retry", "attempt.owner_retry",
-                        "attempt.undispatched_retry", "attempt.context_rejected", "context.retry.stopped"}:
+                        "attempt.undispatched_retry", "attempt.context_rejected", "attempt.pool_input_refused",
+                        "context.retry.stopped"}:
                 project_phase(self, kind, body)
             elif kind == "turn.closed":
                 validate_darwin_close(self, body)
@@ -1480,17 +1482,18 @@ class RecordedWorkerTurn(CodingReceipts):
         worker = self.worker
 
         def check(reader):
-            return worker_request_waited_without_dispatch(
+            if self.darwin_pool_input_refusals and worker.guarded and not self._has_charge(reader, attempt):
+                return "pool_input_refusal"
+            waited = worker_request_waited_without_dispatch(
                 reader, self.workspace, worker.batch, attempt["worker_generation"], worker.member,
                 self.id, attempt["sequence"],
             )
+            return "capacity_queue" if waited else None
 
         if db is None:
             with self.journal.transaction() as reader:
-                proved = check(reader)
-        else:
-            proved = check(db)
-        return "capacity_queue" if proved else None
+                return check(reader)
+        return check(db)
 
     def _has_charge(self, db, attempt):
         charges = self._candidate_charges(attempt["completion"]["key"])
@@ -1549,7 +1552,10 @@ class RecordedWorkerTurn(CodingReceipts):
         def authority(db):
             if self.pending_openrouter_reply_in(db):
                 return None
-            if self.provider_no_send_source(db) == "capacity_queue":
+            source = self.provider_no_send_source(db)
+            if source == "pool_input_refusal":
+                return "attempt.undispatched_retry"
+            if source == "capacity_queue":
                 return "attempt.capacity_retry"
             worker = self.worker
             if worker.guarded and not self._has_charge(db, attempt):
