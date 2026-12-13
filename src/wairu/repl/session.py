@@ -1455,7 +1455,8 @@ class REPLSession:
 
     @property
     def accepts_queued_goal_start(self):
-        return self.accepts_attached_prompts and self.response_schema is None and not self.needs_model_selection
+        return (self.active_engine == "lite" and self.accepts_attached_prompts
+                and self.response_schema is None and not self.needs_model_selection)
 
     async def next_queued_goal_round(self):
         return await asyncio.to_thread(self._conversation_goal().next_queued_round)
@@ -1487,7 +1488,7 @@ class REPLSession:
         from wairu.sessions.goal_run_requests import next_goal_run
         from wairu.sessions.verified_goals import GoalRevisionChanged
 
-        if not self._goal_idle() or (self._goal_driver is not None and self._goal_driver.running):
+        if self.active_engine != "lite" or not self._goal_idle() or (self._goal_driver is not None and self._goal_driver.running):
             return
         request = await asyncio.to_thread(next_goal_run, default_journal(), str(Path.cwd().resolve()), self.session_id)
         if request is not None and self._goal_idle() and self.accepts_attached_prompts:
@@ -1512,10 +1513,12 @@ class REPLSession:
 
     @property
     def accepts_attached_prompts(self):
-        return (
-            self._record_coding_turns and self.active_engine == "lite" and self._tool_dispatcher is not None
-            and self._wairu_config_section("protocol").get("accept_attached_prompts") is True
-        )
+        if self._wairu_config_section("protocol").get("accept_attached_prompts") is not True:
+            return False
+        if self.active_engine == "darwin":
+            return (self.can_admit_response_schema("darwin") and self._llmcore is not None
+                    and not self._darwin_unavailable and not self.needs_model_selection)
+        return self.active_engine == "lite" and self._record_coding_turns and self._tool_dispatcher is not None
 
     def recorded_followup_queue(self):
         from wairu.sessions.followups import ConversationFollowups
@@ -1602,6 +1605,7 @@ class REPLSession:
         if self.accepts_attached_prompts:
             request = await asyncio.to_thread(
                 next_submission, default_journal(), str(Path.cwd().resolve()), self.session_id,
+                engine=self.active_engine,
             )
             if request is not None:
                 return request
@@ -1611,6 +1615,8 @@ class REPLSession:
         from wairu.sessions.background_questions import BackgroundFollowup
 
         enabled = self.accepts_background_replies if isinstance(submission, BackgroundFollowup) else self.accepts_attached_prompts
+        if self.active_engine == "darwin" and not isinstance(submission, BackgroundFollowup):
+            enabled = enabled and getattr(submission, "include_darwin", False)
         if enabled:
             return await self._chat(submission.text, submission=submission)
         return False
@@ -2290,7 +2296,7 @@ class REPLSession:
                 instruction_options["workspace_instructions"] = await asyncio.to_thread(
                     capture_workspace_instructions, Path.cwd(),
                 )
-            if submission is None and not restricted:
+            if (submission is None or getattr(submission, "include_darwin", False)) and not restricted:
                 text, dialogue = await self._lite_prior_dialogue(
                     Path(receipts.workspace), instruction_options.get("workspace_instructions", {}).get("text"), display_prompt,
                 )
@@ -2303,7 +2309,7 @@ class REPLSession:
                         raise ValueError("[wairu.darwin].repl_history_fork_swarm must be a boolean.")
                     if share_dialogue:
                         instruction_options["swarm_fork_dialogue"] = True
-                if not planning and (lookup := await self._dialogue_lookup_admission(
+                if submission is None and not planning and (lookup := await self._dialogue_lookup_admission(
                     receipts.journal, receipts.workspace, receipts.parent,
                 )) is not None:
                     instruction_options["dialogue_lookup"] = lookup
@@ -3061,8 +3067,10 @@ class REPLSession:
                 history retains ``user_message``.
         """
         from wairu.credentials import released_provider_needs_key
+        from wairu.sessions.turn_submissions import TurnSubmission
 
         darwin_reply = submission if getattr(submission, "engine", None) == "darwin" else None
+        darwin_submission = submission if isinstance(submission, TurnSubmission) and self.active_engine == "darwin" else None
         if darwin_reply is None and not self.recorded_pool_name and (released := released_provider_needs_key(
             self._llmcore, route.provider if route is not None else self.provider,
         )):
@@ -3085,7 +3093,9 @@ class REPLSession:
         if classic_images:
             draft_images = self.staged_images
         editor_darwin = getattr(self._ui, "requires_recorded_darwin", False) is True and self.active_engine == "darwin"
-        structured_darwin = self.response_schema is not None and self.active_engine == "darwin"
+        structured_darwin = self.active_engine == "darwin" and (
+            self.response_schema is not None or getattr(darwin_submission, "response_schema", None) is not None
+        )
         if structured_darwin and (not self.can_admit_response_schema("darwin") or (draft_images and not editor_darwin)
                                   or spec_workflow_scope is not None):
             return _UnavailableReply("A Darwin response schema requires a recorded text turn.")
@@ -3112,6 +3122,7 @@ class REPLSession:
                     **({"display_prompt": user_message} if task != user_message else {}),
                     **({"inline_images": draft_images} if draft_images else {}),
                     **({"background_reply": darwin_reply} if darwin_reply else {}),
+                    **({"attached_submission": darwin_submission} if darwin_submission else {}),
                 )
         if darwin_response is not None:
             if structured_darwin or isinstance(darwin_response, _UnavailableReply):
@@ -3119,6 +3130,8 @@ class REPLSession:
             return clean_assistant_text(darwin_response)
         if darwin_reply:
             return _UnavailableReply("Restore the recorded Darwin profile to admit the queued answer.")
+        if darwin_submission:
+            return _UnavailableReply("Restore a recorded Darwin route to admit the queued prompt.")
         if structured_darwin:
             return _UnavailableReply("Could not prepare the recorded Darwin turn with its response schema.")
         if self.guarded_darwin:
@@ -3153,7 +3166,8 @@ class REPLSession:
                 history = None
                 observed_dialogue = None
                 if self._record_coding_turns:
-                    if submission is None and spec_workflow_scope is None and participant_guidance is None:
+                    if ((submission is None or getattr(submission, "include_darwin", False))
+                            and spec_workflow_scope is None and participant_guidance is None):
                         from wairu.sessions.darwin_dialogue import dialogue_cursor, dialogue_limits
 
                         if all(dialogue_limits(self._wairu_config_section("darwin"))):
@@ -3989,7 +4003,7 @@ class REPLSession:
 
     async def _maybe_run_darwin_turn(
         self, message: str, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
-        display_prompt: str | None = None, inline_images=(), background_reply=None,
+        display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
     ) -> Optional[str]:
         """Route a turn through the streaming Darwin engine per the active engine.
 
@@ -4047,6 +4061,7 @@ class REPLSession:
             **({"display_prompt": display_prompt} if display_prompt is not None else {}),
             **({"inline_images": inline_images} if inline_images else {}),
             **({"background_reply": background_reply} if background_reply else {}),
+            **({"attached_submission": attached_submission} if attached_submission else {}),
         )
 
     async def _moderate_darwin_input(self, message: str) -> Optional[str]:
@@ -4174,7 +4189,7 @@ class REPLSession:
 
     async def _run_darwin_turn(
         self, message: str, manager: Any, *, route=None, listed_effort: bool = False, request_guidance: str | None = None,
-        display_prompt: str | None = None, inline_images=(), background_reply=None,
+        display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
     ) -> Optional[str]:
         """Drive one COMPLEX turn through Darwin with live phase updates.
 
@@ -4223,6 +4238,8 @@ class REPLSession:
         record_turn = record_turn or self.guarded_darwin or getattr(self._ui, "requires_recorded_darwin", False) is True
         if background_reply is not None and not record_turn:
             return _UnavailableReply("Enable recorded Darwin turns to admit the queued answer.")
+        if attached_submission is not None and not record_turn:
+            return _UnavailableReply("Enable recorded Darwin turns to admit the queued prompt.")
         stream_decisions = section.get("repl_stream_native_decisions", False)
         if type(stream_decisions) is not bool:
             return _UnavailableReply("[wairu.darwin].repl_stream_native_decisions must be a boolean.")
@@ -4277,6 +4294,7 @@ class REPLSession:
                     display_prompt=display_prompt,
                     **({"inline_images": inline_images} if inline_images else {}),
                     **({"background_reply": background_reply} if background_reply else {}),
+                    **({"attached_submission": attached_submission} if attached_submission else {}),
                 )
             except UnsettledTurn:
                 raise

@@ -61,7 +61,7 @@ from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import JournalWriter, contract_digest
 from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED, required_check_failed, required_check_summary
-from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, response_failure_text
+from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema, response_failure_text
 from wairu.sessions.trace_darwin import BREAKER_LABELS, HOST_STOP_MESSAGES
 from wairu.sessions.turn_pausing import DARWIN_PAUSE_FENCE, SHARED_DARWIN_PAUSE, pending_pause
 from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
@@ -196,15 +196,22 @@ def _register_coordination(session, manager, source, scope, **handler_options) -
 async def start_recorded_darwin(
     session, manager, *, prompt: str, context: str, provider: str | None, model: str | None,
     effort: str | None, listed_effort: bool, verifier: DarwinCompletionCheck | None, options: dict,
-    display_prompt: str | None = None, inline_images=(), background_reply=None,
+    display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
 ) -> str:
     cfg = session._wairu_config_section("darwin")
+    if attached_submission is not None:
+        if (background_reply is not None or not attached_submission.include_darwin
+                or prompt != attached_submission.text or display_prompt not in (None, prompt)):
+            raise ValueError("The Darwin prompt differs from its queued companion submission.")
+        display_prompt = prompt
+    requested = attached_submission.response_schema if attached_submission is not None else None
+    schema = ResponseSchema.from_record(requested) if requested is not None else session.response_schema
     response_contract = None
-    if session.response_schema is not None:
+    if schema is not None:
         native = session._wairu_config_section("protocol").get("interactive_native_response_repair", False)
         if type(native) is not bool:
             raise ValueError("[wairu.protocol].interactive_native_response_repair must be a boolean.")
-        response_contract = DarwinResponse.render(session.response_schema, session._require_grimoire_runtime(), native=native)
+        response_contract = DarwinResponse.render(schema, session._require_grimoire_runtime(), native=native)
     history_turns, history_bytes = dialogue_limits(cfg)
     history_recall = DialogueRecall.from_config(cfg)
     limits = DarwinHeadlessLimits.from_config(cfg, surface="repl")
@@ -311,8 +318,8 @@ async def start_recorded_darwin(
         if not editor:
             raise ValueError("Use a recorded Darwin ACP session for inline images.")
         model = require_vision_model(session._llmcore, provider, model)
-    recording = DarwinRecording.create(interactive_parent=session.session_id,
-                                       turn_id=background_reply.turn_id if background_reply else None)
+    reserved = attached_submission or background_reply
+    recording = DarwinRecording.create(interactive_parent=session.session_id, turn_id=reserved.turn_id if reserved else None)
     writer = recording.writer
     authority = _authority(session)
     if background_reply:
@@ -419,6 +426,7 @@ async def start_recorded_darwin(
             **({"local_hook_recovery": True} if getattr(session._hook_runner, "has_post_tool", False) else {}),
             **({"display_prompt": display_prompt} if display_prompt is not None else {}),
             **({"background_reply": background_reply.provenance} if background_reply else {}),
+            **({"submission_id": attached_submission.command_id} if attached_submission else {}),
             **({"verify_after_edits": paths} if paths else {}),
             **({"prior_dialogue": dialogue} if dialogue is not None else {}),
             **({"dialogue_lookup": lookup} if lookup is not None else {}),
@@ -439,7 +447,8 @@ async def start_recorded_darwin(
             preparing(recording)
         try:
             await recording.open(opening, route, limits.timeout_seconds if limits else None, version=version,
-                                 dialogue_scope=dialogue_scope, inline_images=inline_images, background_reply=background_reply)
+                                 dialogue_scope=dialogue_scope, inline_images=inline_images, background_reply=background_reply,
+                                 attached_submission=attached_submission)
         except asyncio.CancelledError:
             if not _claim_operator_interrupt(session) or not writer.tail:
                 raise
@@ -452,6 +461,10 @@ async def start_recorded_darwin(
             session._record_turn("user", shown, kind="background_answer")
             if session._ui is not None and (notify := getattr(session._ui, "attached_prompt", None)) is not None:
                 notify(shown)
+        elif attached_submission:
+            session._record_turn("user", attached_submission.text)
+            if notify := getattr(session._ui, "attached_prompt", None):
+                notify(attached_submission.text)
         session._recorded_notice(f"Recorded Darwin turn {recording.writer.id}.")
         return await _drive(session, manager, recording, route, verifier)
 

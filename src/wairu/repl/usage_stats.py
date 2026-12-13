@@ -405,7 +405,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     logger.debug("Recorded provider state unavailable (%s)", type(exc).__name__)
         if getattr(session, "accepts_attached_prompts", False) is True:
-            rows.append(("Attached steering", "Enabled"))
+            rows.append(("Attached prompts", "Enabled"))
         if getattr(session, "accepts_background_replies", False) is True:
             rows.append(("Background replies", "Enabled"))
     provider_rows = _capacity_rows(capacity) if capacity else []

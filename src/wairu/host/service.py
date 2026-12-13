@@ -559,23 +559,28 @@ class HostService:
             case "turn.submit":
                 from wairu.sessions.response_schema import ResponseSchema
 
-                require_fields(params, ("anchor_turn_id", "command_id", "at", "text"), ("response_schema",))
+                require_fields(params, ("anchor_turn_id", "command_id", "at", "text"), ("response_schema", "include_darwin"))
                 anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
                 command = _stream_id(params["command_id"], "command_id")
                 at = _number(params["at"], "at", 1)
+                mixed = _boolean(params.get("include_darwin", False), "include_darwin")
                 text = params["text"]
                 try:
                     validate_prompt(text)
                     schema = ResponseSchema(params["response_schema"]) if "response_schema" in params else None
                 except ValueError as exc:
                     raise HostError("invalid_params", str(exc)) from exc
-                return queue_submission(self.journal, self.workspace, self._parent(anchor), command, at, text,
-                                        response_schema=schema)
+                parent = self._parent(anchor, include_darwin=mixed)
+                return queue_submission(self.journal, self.workspace, parent, command, at, text,
+                                        response_schema=schema, include_darwin=mixed)
             case "turn.submit.status":
-                require_fields(params, ("anchor_turn_id", "command_id"))
+                require_fields(params, ("anchor_turn_id", "command_id"), ("include_darwin", "digest"))
                 anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
                 command = _stream_id(params["command_id"], "command_id")
-                result = submission_status(self.journal, self.workspace, self._parent(anchor), command)
+                mixed = _boolean(params.get("include_darwin", False), "include_darwin")
+                digest = _digest(params["digest"], "digest") if "digest" in params else None
+                parent = self._parent(anchor, include_darwin=mixed)
+                result = submission_status(self.journal, self.workspace, parent, command, include_darwin=mixed, digest=digest)
                 if result is None:
                     raise HostError("not_found", "Unknown submission in this conversation")
                 return result
@@ -1269,9 +1274,9 @@ class HostService:
                                reason=params["reason"], evidence_sha256=evidence)
         return self._open_view("swarm board", result)
 
-    def _parent(self, anchor):
+    def _parent(self, anchor, *, include_darwin=False):
         with self.journal.transaction() as db:
-            parent = conversation_parent(db, self.workspace, anchor)
+            parent = conversation_parent(db, self.workspace, anchor, include_darwin=include_darwin)
         if parent is None:
             raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
         return parent

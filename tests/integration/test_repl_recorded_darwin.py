@@ -998,6 +998,129 @@ def test_avui_steers_a_recorded_darwin_turn_without_changing_its_approval(tmp_pa
         assert not (Path(viewer_env["XDG_DATA_HOME"]) / "wairu" / "journal").exists()
 
 
+@pytest.mark.parametrize("engine", ["darwin", "lite"])
+def test_mixed_companion_prompt_preserves_admission_and_prior_dialogue(tmp_path, monkeypatch, engine):
+    pytest.importorskip("avui")
+    from tests.integration.test_companion_socket import local_host, ready_socket
+    from wairu.host.protocol import HostError
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.turn_submissions import next_submission, submission_digest
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    endpoint = tmp_path / "host.sock"
+    prior, prompt = "Earlier answer used by the next engine.", "/literal attached companion task."
+    answer = "The owner completed the companion task."
+    provider = Script()
+
+    def reply(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Read the conversation.\n2. Give the answer."
+        if prompt in messages:
+            assert prior in messages
+            return f"Final Answer: {answer}" if engine == "darwin" else answer
+        assert "Establish the earlier result." in messages
+        return f"Final Answer: {prior}"
+
+    provider.answer = reply
+    entry = str(Path(sys.executable).with_name("wairu"))
+    cut = """\
+import os
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+record = JournalWriter.record
+async def stop(self, command, kind, body, **kwargs):
+    if kind == "darwin.opened" and body.get("submission_id"):
+        if os.environ["WAIRU_FIXTURE_ADMISSION_CUT"] == "before":
+            os._exit(73)
+        await record(self, command, kind, body, **kwargs)
+        os._exit(74)
+    return await record(self, command, kind, body, **kwargs)
+
+JournalWriter.record = stop
+main()
+"""
+    with replacement.serve(provider) as address, ExitStack() as stack:
+        env, profile = profile_for(tmp_path, address)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text().replace(
+            'tool_loop="coding"', 'tool_loop="coding"\naccept_attached_prompts=true',
+        ) + "repl_record_turns=true\n")
+        args = ["--config", str(profile), "run", "--session", "mixed-inbox", "--tui-backend", "avui"]
+        with Peer([entry, *args, "--engine", "darwin"], env, workspace, 85, tmp_path / "prior.log", screen=True) as owner:
+            owner.visible("Enter sends")
+            owner.send(b"Establish the earlier result.\r")
+            owner.visible(prior)
+            owner.send(b"/quit\r")
+            assert owner.process.wait(timeout=10) == 0
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [previous] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+        anchor = previous["id"]
+        host = stack.enter_context(local_host(
+            workspace, env["HOME"], endpoint, env=env,
+            command=(sys.executable, "-B", "-c", _CUT_CONTROL_REPLY, "turn.submit", "host"),
+        ))
+        viewer_env = {**env, "XDG_DATA_HOME": str(tmp_path / "viewer-data")}
+        attach = [entry, "turn", "attach", anchor, "--socket", str(endpoint), "--conversation", "--include-darwin"]
+
+        async def receipt(*, digest=None):
+            async with ready_socket(host, endpoint, workspace, request_timeout=5) as client:
+                return await client.turn_submission(anchor, submission.command_id, include_darwin=True, digest=digest)
+
+        with Peer(attach, viewer_env, workspace, 90, tmp_path / "attach.log", screen=True) as viewer:
+            viewer.visible("Enter sends", prior)
+            viewer.send(("/send " + prompt + "\r").encode())
+            assert host.wait(timeout=10) == 72
+            viewer.visible("Prompt reply unavailable")
+            submission = next_submission(journal, str(workspace), "mixed-inbox", engine=engine)
+            assert submission is not None and submission.include_darwin and submission.text == prompt
+            host = stack.enter_context(local_host(workspace, env["HOME"], endpoint, "--read-only", env=env))
+            digest = submission_digest(submission.at, prompt, include_darwin=True)
+            assert asyncio.run(receipt(digest=digest))["state"] == "queued"
+            with pytest.raises(HostError) as wrong:
+                asyncio.run(receipt(digest=submission_digest(submission.at, "Different prompt.", include_darwin=True)))
+            assert wrong.value.error["code"] == "conflict"
+            viewer.visible("Mixed transcript connected", "retry the unchanged prompt")
+            viewer.send(b"\r")
+            viewer.visible("Prompt queued")
+            viewer.send(b"\x11")
+            assert viewer.process.wait(timeout=10) == 0
+
+        if engine == "darwin":
+            for boundary, exit_code, state in (("before", 73, "queued"), ("after", 74, "admitted")):
+                with Peer(
+                    [sys.executable, "-B", "-c", cut, *args, "--engine", "darwin"],
+                    {**env, "WAIRU_FIXTURE_ADMISSION_CUT": boundary}, workspace, 90, tmp_path / f"{boundary}.log",
+                ) as owner:
+                    assert owner.process.wait(timeout=60) == exit_code
+                    assert asyncio.run(receipt())["state"] == state
+                    assert len(provider.requests) == 2
+        flags = ["--engine", engine, *(["--record-turns"] if engine == "lite" else [])]
+        with Peer([entry, *args, *flags], env, workspace, 90, tmp_path / "finishing.log", screen=True) as owner:
+            owner.visible("Enter sends")
+            if engine == "darwin":
+                owner.send(b"/resume-turn\r")
+            owner.visible(answer)
+            owner.send(b"/quit\r")
+            assert owner.process.wait(timeout=10) == 0
+        final = asyncio.run(receipt(digest=digest))
+        assert final["state"] == "admitted" and final["turn_id"] == submission.turn_id
+        with journal.transaction() as db:
+            opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (submission.turn_id,)).fetchone()[0]
+            assert json.loads(opening)["submission_id"] == submission.command_id
+            assert db.execute("SELECT text FROM coding_turn_submissions WHERE turn_id=?", (submission.turn_id,)).fetchone()[0] is None
+        assert len(provider.requests) == (4 if engine == "darwin" else 3) and not provider.failures
+        assert not (Path(viewer_env["XDG_DATA_HOME"]) / "wairu/journal").exists()
+
+
 @pytest.mark.parametrize("boundary", [
     "post-image", "observe-edit", "observe-settled-edit", "observe-after-post-hook", "observe-skip-post-hook",
     "observe-before-post-hook",

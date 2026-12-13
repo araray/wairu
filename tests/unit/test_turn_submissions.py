@@ -1,6 +1,7 @@
 """Submission receipts share the native interactive admission boundary."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from uuid import uuid4
 
 import pytest
@@ -157,6 +158,90 @@ async def test_native_prompt_supersedes_a_queued_draft_and_stale_positions_do_no
         service.call("turn.submit", fresh)
     assert stale.value.error["code"] == "conflict"
     assert service.call("turn.submit", {**fresh, "at": 4})["state"] == "queued"
+
+
+async def test_mixed_submission_binds_history_mode_and_rejects_old_cursors(tmp_path):
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    lite = _anchor(journal, workspace, "owner")
+    darwin = uuid4().hex
+    service = HostService(journal, workspace)
+    legacy = {"anchor_turn_id": lite, "command_id": uuid4().hex, "at": 2, "text": "Previous draft."}
+    first = service.call("turn.submit", legacy)
+    scope = {"workspace": workspace, "parent": "owner", "category": "darwin-interactive", "stream": darwin}
+    journal.append(**scope, expected_tail=0, command="open", kind="darwin.opened",
+                   body={"display_prompt": "A newer prompt."})
+    assert service.call("turn.submit", legacy) == {**first, "state": "superseded"}
+    assert next_submission(journal, workspace, "owner") is None
+    fresh = {"anchor_turn_id": darwin, "command_id": uuid4().hex, "at": 3, "text": "New draft.", "include_darwin": True}
+    with pytest.raises(HostError) as busy:
+        service.call("turn.submit", fresh)
+    assert busy.value.error["code"] == "busy"
+    journal.append(**scope, expected_tail=1, command="settle", kind="darwin.completed",
+                   body={"response": "The newer answer."})
+    for params in (fresh, {**legacy, "command_id": uuid4().hex}):
+        with pytest.raises(HostError) as stale:
+            service.call("turn.submit", params)
+        assert stale.value.error["code"] == "conflict"
+
+    payload = {**fresh, "at": 4}
+    queued = service.call("turn.submit", payload)
+    assert queued["include_darwin"] is True
+    assert service.call("turn.submit", {**payload, "anchor_turn_id": lite}) == queued
+    with pytest.raises(HostError) as mismatch:
+        service.call("turn.submit", {**payload, "anchor_turn_id": lite, "include_darwin": False})
+    assert mismatch.value.error["code"] == "conflict"
+    request = next_submission(journal, workspace, "owner")
+    assert request == next_submission(journal, workspace, "owner", engine="darwin")
+    native = CodingReceipts(journal, workspace, request.turn_id, parent="owner")
+    with pytest.raises(JournalConflict, match="superseded"):
+        await native.open_interactive(submission=replace(request, include_darwin=False),
+                                      display_prompt=request.text, llmcore_session_id="owner")
+    await native.open_interactive(submission=request, display_prompt=request.text, llmcore_session_id="owner")
+    assert service.call("turn.submit", payload) == {**queued, "state": "admitted"}
+
+
+async def test_darwin_submission_reopens_with_the_requested_response_schema(tmp_path):
+    from wairu.sessions.darwin_recording import (
+        INTERACTIVE_DARWIN_RECORDING,
+        INTERACTIVE_DARWIN_RESPONSE_VERSION,
+        DarwinRecording,
+    )
+    from wairu.sessions.darwin_response import DarwinResponse
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.response_schema import ResponseSchema
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    anchor = _anchor(journal, workspace, "owner")
+    prompt = "Return a typed finding."
+    schema = ResponseSchema({"type": "object", "required": ["finding"]})
+    service = HostService(journal, workspace)
+    command_id = uuid4().hex
+    payload = {
+        "anchor_turn_id": anchor, "command_id": command_id, "at": 2, "text": prompt,
+        "include_darwin": True, "response_schema": schema.document,
+    }
+    queued = service.call("turn.submit", payload)
+    request = next_submission(journal, workspace, "owner", engine="darwin")
+    writer = JournalWriter(journal, workspace, "owner", INTERACTIVE_DARWIN_RECORDING, request.turn_id)
+    recording = DarwinRecording(writer)
+    route = FlyDarwinRoute("deepseek", "deepseek-chat", "0" * 64)
+    opening = {"prompt": prompt, "display_prompt": prompt, "submission_id": command_id}
+    with pytest.raises(JournalConflict, match="response schema differs"):
+        await recording.open(opening, route, None, attached_submission=request)
+    assert service.call("turn.submit", payload) == queued
+    response = DarwinResponse(schema, "Use the requested schema.", "Repair the response.", False)
+    await recording.open(
+        {**opening, "response_contract": response.record}, route, None,
+        attached_submission=request, version=INTERACTIVE_DARWIN_RESPONSE_VERSION,
+    )
+    recording.load()
+    assert recording.opening["response_contract"]["schema"] == schema.record
+    assert service.call("turn.submit", payload) == {**queued, "state": "admitted"}
+    with journal.transaction(write=True) as db:
+        db.execute("UPDATE coding_turn_submissions SET digest=? WHERE command_id=?", ("0" * 64, command_id))
+    with pytest.raises(ValueError, match="differs from its companion submission"):
+        recording.load()
 
 
 async def test_response_schema_is_part_of_submission_identity_and_native_admission(tmp_path):

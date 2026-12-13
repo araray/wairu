@@ -4,7 +4,11 @@ import json
 from dataclasses import dataclass, field
 from uuid import uuid4
 
-from wairu.sessions.conversation_index import conversation_tail
+from wairu.sessions.conversation_index import (
+    INTERACTIVE_DARWIN_RECORDING,
+    conversation_tail,
+    pending_interactive_darwin_in,
+)
 from wairu.sessions.journal import (
     CoordinatorBusy,
     JournalConflict,
@@ -23,6 +27,7 @@ class TurnSubmission:
     turn_id: str
     text: str
     response_schema: dict | None = field(default=None, repr=False)
+    include_darwin: bool = False
 
 
 def _schema_exists(db):
@@ -55,6 +60,23 @@ def _find(db, workspace, parent, command_id):
     ).fetchone()
 
 
+def _mixed(db, turn_id):
+    if not db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='coding_turn_submission_mixed'",
+    ).fetchone():
+        return False
+    return db.execute("SELECT 1 FROM coding_turn_submission_mixed WHERE turn_id=?", (turn_id,)).fetchone() is not None
+
+
+def _tail(db, workspace, parent, *, include_darwin):
+    if not include_darwin and db.execute(
+        "SELECT 1 FROM streams WHERE workspace=? AND parent=? AND category=? LIMIT 1",
+        (workspace, parent, INTERACTIVE_DARWIN_RECORDING),
+    ).fetchone():
+        return None
+    return conversation_tail(db, workspace, parent, include_darwin=include_darwin)
+
+
 def _install_schemas(db):
     db.execute("""
         CREATE TABLE IF NOT EXISTS coding_turn_submission_schemas (
@@ -75,8 +97,12 @@ def _saved_schema(db, turn_id):
     return None
 
 
-def _submission_digest(at, text, schema_sha256):
-    return contract_digest({"at": at, "text": text, **({"response_schema_sha256": schema_sha256} if schema_sha256 else {})})
+def submission_digest(at, text, schema_sha256=None, *, include_darwin=False):
+    return contract_digest({
+        "at": at, "text": text,
+        **({"response_schema_sha256": schema_sha256} if schema_sha256 else {}),
+        **({"include_darwin": True} if include_darwin else {}),
+    })
 
 
 def _schema_record(schema):
@@ -88,16 +114,16 @@ def _schema_record(schema):
     return record
 
 
-def _receipt(db, workspace, parent, row, *, tail=None):
+def _receipt(db, workspace, parent, row):
     state = row["state"]
-    if state == "queued":
-        tail = conversation_tail(db, workspace, parent) if tail is None else tail
-        if row["at"] != tail:
-            state = "superseded"
+    mixed = _mixed(db, row["turn_id"])
+    if state == "queued" and row["at"] != _tail(db, workspace, parent, include_darwin=mixed):
+        state = "superseded"
     schema = _saved_schema(db, row["turn_id"])
     return {
         "command_id": row["command_id"], "at": row["at"],
         "turn_id": row["turn_id"], "state": state,
+        **({"include_darwin": True} if mixed else {}),
         **({"response_schema_sha256": schema["sha256"]} if schema is not None else {}),
     }
 
@@ -110,74 +136,94 @@ def validate_prompt(text):
         raise ValueError("Prompt must contain between 1 and 32768 UTF-8 bytes of text")
 
 
-def queue_submission(journal, workspace, parent, command_id, at, text, *, response_schema=None):
+def queue_submission(journal, workspace, parent, command_id, at, text, *, response_schema=None, include_darwin=False):
     # A retry can return the original receipt even after the conversation has
     # advanced, and the prompt can be erased once it has been admitted.
     from wairu.sessions.coding_receipts import pending_interactive_in
 
     validate_prompt(text)
-    digest = _submission_digest(at, text, response_schema.digest if response_schema else None)
+    digest = submission_digest(at, text, response_schema.digest if response_schema else None, include_darwin=include_darwin)
     with journal.transaction(write=True) as db:
         _install(db)
         if existing := _find(db, workspace, parent, command_id):
             if existing["digest"] != digest:
                 raise JournalConflict("Command ID already used for different prompt, position or response schema")
             return _receipt(db, workspace, parent, existing)
-        tail = conversation_tail(db, workspace, parent)
+        tail = _tail(db, workspace, parent, include_darwin=include_darwin)
+        if tail is None:
+            raise JournalConflict("Attach with mixed history before submitting to this conversation")
         if tail != at:
             raise JournalConflict("Conversation advanced. Refresh before submitting")
-        if pending_interactive_in(db, workspace, parent):
+        if pending_interactive_in(db, workspace, parent) or pending_interactive_darwin_in(db, workspace, parent):
             raise CoordinatorBusy("Wait for the recorded turn to settle")
-        db.execute(
-            "UPDATE coding_turn_submissions SET state='superseded',text=NULL "
-            "WHERE workspace=? AND parent=? AND state='queued' AND at<>?",
-            (workspace, parent, at),
-        )
-        if db.execute(
-            "SELECT 1 FROM coding_turn_submissions WHERE workspace=? AND parent=? AND state='queued'",
-            (workspace, parent),
-        ).fetchone():
-            raise CoordinatorBusy("A prompt is already queued for this conversation")
+        if row := _queued_row(db, workspace, parent):
+            if _receipt(db, workspace, parent, row)["state"] == "queued":
+                raise CoordinatorBusy("A prompt is already queued for this conversation")
+            _supersede(db, workspace, parent)
         turn_id = uuid4().hex
         db.execute(
             "INSERT INTO coding_turn_submissions VALUES (?,?,?,?,?,?,?,'queued')",
             (workspace, parent, command_id, at, turn_id, digest, text),
         )
+        if include_darwin:
+            db.execute("""CREATE TABLE IF NOT EXISTS coding_turn_submission_mixed (
+                turn_id TEXT PRIMARY KEY REFERENCES coding_turn_submissions(turn_id)
+            ) WITHOUT ROWID""")
+            db.execute("INSERT INTO coding_turn_submission_mixed VALUES (?)", (turn_id,))
         if response_schema is not None:
             _install_schemas(db)
             db.execute("INSERT INTO coding_turn_submission_schemas VALUES (?,?,?)",
                        (turn_id, response_schema.digest, contract_bytes(response_schema.record).decode()))
-        return _receipt(db, workspace, parent, _find(db, workspace, parent, command_id), tail=at)
+        return _receipt(db, workspace, parent, _find(db, workspace, parent, command_id))
 
 
-def submission_status(journal, workspace, parent, command_id):
+def submission_status(journal, workspace, parent, command_id, *, include_darwin=False, digest=None):
     with journal.transaction() as db:
         db.execute("BEGIN")
         if _schema_exists(db) and (row := _find(db, workspace, parent, command_id)):
+            if _mixed(db, row["turn_id"]) != include_darwin:
+                return None
+            if digest is not None and row["digest"] != digest:
+                raise JournalConflict("The recorded submission does not match the original draft")
             return _receipt(db, workspace, parent, row)
         return None
 
 
+def _queued_row(db, workspace, parent):
+    return db.execute(
+        "SELECT * FROM coding_turn_submissions WHERE workspace=? AND parent=? AND state='queued'",
+        (workspace, parent),
+    ).fetchone()
+
+
+def _supersede(db, workspace, parent):
+    db.execute(
+        "UPDATE coding_turn_submissions SET state='superseded',text=NULL WHERE workspace=? AND parent=? AND state='queued'",
+        (workspace, parent),
+    )
+
+
 def queued_submission_in(db, workspace, parent):
-    if _schema_exists(db):
-        row = db.execute(
-            "SELECT command_id,at,turn_id,text FROM coding_turn_submissions "
-            "WHERE workspace=? AND parent=? AND state='queued'",
-            (workspace, parent),
-        ).fetchone()
-        if row and row["at"] == conversation_tail(db, workspace, parent):
+    if _schema_exists(db) and (row := _queued_row(db, workspace, parent)):
+        mixed = _mixed(db, row["turn_id"])
+        if row["at"] == _tail(db, workspace, parent, include_darwin=mixed):
             return row
     return None
 
 
-def next_submission(journal, workspace, parent):
+def next_submission(journal, workspace, parent, *, engine="lite"):
     """Read the one ready prompt. Native admission performs the claim."""
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
             if row := queued_submission_in(db, workspace, parent):
+                mixed = _mixed(db, row["turn_id"])
+                if engine == "darwin" and not mixed:
+                    return None
                 schema = _saved_schema(db, row["turn_id"])
-                return TurnSubmission(**dict(row), response_schema=_schema_record(schema))
+                return TurnSubmission(
+                    row["command_id"], row["at"], row["turn_id"], row["text"], _schema_record(schema), include_darwin=mixed,
+                )
     except (FileNotFoundError, UninitializedJournal):
         pass
     return None
@@ -187,19 +233,17 @@ def bind_submission(db, workspace, parent, turn_id, display_prompt, submission, 
     """Run inside turn.opened admission so either both receipts commit or neither does."""
     if submission is None:
         if _schema_exists(db):
-            db.execute(
-                "UPDATE coding_turn_submissions SET state='superseded',text=NULL "
-                "WHERE workspace=? AND parent=? AND state='queued'",
-                (workspace, parent),
-            )
+            _supersede(db, workspace, parent)
         return
     row = _find(db, workspace, parent, submission.command_id) if _schema_exists(db) else None
     schema = _saved_schema(db, turn_id) if row is not None else None
+    mixed = _mixed(db, turn_id)
     if (
         row is None or row["state"] != "queued" or row["turn_id"] != turn_id
         or row["at"] != submission.at or row["text"] != display_prompt or row["text"] != submission.text
-        or row["at"] != conversation_tail(db, workspace, parent)
-        or row["digest"] != _submission_digest(submission.at, submission.text, schema["sha256"] if schema else None)
+        or mixed != submission.include_darwin or row["at"] != _tail(db, workspace, parent, include_darwin=mixed)
+        or row["digest"] != submission_digest(submission.at, submission.text, schema["sha256"] if schema else None,
+                                               include_darwin=mixed)
     ):
         raise JournalConflict("The queued prompt changed or was superseded")
     if schema is not None and _schema_record(schema) != response_schema:
@@ -209,3 +253,13 @@ def bind_submission(db, workspace, parent, turn_id, display_prompt, submission, 
         "WHERE workspace=? AND parent=? AND command_id=?",
         (workspace, parent, submission.command_id),
     )
+
+
+def verify_darwin_submission(db, workspace, parent, turn, command, prompt, *, response_schema=None):
+    row = _find(db, workspace, parent, command) if _schema_exists(db) else None
+    schema = _saved_schema(db, turn)
+    if (row is None or row["state"] != "admitted" or row["turn_id"] != turn or not _mixed(db, turn)
+            or (schema is not None and (response_schema or {}).get("sha256") != schema["sha256"])
+            or row["digest"] != submission_digest(row["at"], prompt, schema["sha256"] if schema else None,
+                                                  include_darwin=True)):
+        raise ValueError("The recorded Darwin prompt differs from its companion submission.")

@@ -14623,6 +14623,14 @@ original receipt and reserved turn ID. A prompt that was queued before the
 owner exited is still available when the same session reopens. Once the owner
 admits the prompt, use its recorded turn ID for normal recovery.
 
+For a conversation with recorded Darwin history, add `--include-darwin`
+to the attachment. An opted-in recorded Lite or Darwin owner can admit
+the prompt from that mixed view. For a Darwin owner, set
+`repl_record_turns = true` in `[wairu.darwin]` or open a guarded recorded
+Darwin session. The mixed view uses the full conversation position. A
+read-only replacement listener can confirm an already queued or admitted
+prompt when you repeat the original draft.
+
 On a writable host, `/cancel` in either attached view requests a stop for the
 last inspected recorded turn and sequence. If the turn changes before the host
 receives the request, inspect the updated conversation and try again. If the

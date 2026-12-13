@@ -121,6 +121,7 @@ class HostConnection:
                     "question_conversation_mixed": 1,
                     "transcript_mixed": 1,
                     "mixed_turn_controls": 1,
+                    "mixed_turn_submissions": 1,
                     "darwin_live": 1,
                     "response_schema": 1,
                 }

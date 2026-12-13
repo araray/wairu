@@ -273,6 +273,14 @@ class DarwinRecording:
                     on_receipt(event, self)
         if not self.opening:
             raise ValueError("Darwin turn has no admission record.")
+        if command := self.opening.get("submission_id"):
+            from wairu.sessions.turn_submissions import verify_darwin_submission
+
+            writer = self.writer
+            verify_darwin_submission(
+                db, writer.workspace, writer.parent, writer.id, command, self.opening["display_prompt"],
+                response_schema=(self.opening.get("response_contract") or {}).get("schema"),
+            )
         if provenance := self.opening.get("background_reply"):
             from wairu.sessions.background_questions import darwin_background_source, verify_background_followup
 
@@ -298,6 +306,12 @@ class DarwinRecording:
     def _apply(self, sequence: int, kind: str, body: dict):
         if kind == "darwin.opened" and not self.opening:
             interactive = self.writer.category == INTERACTIVE_DARWIN_RECORDING
+            if "submission_id" in body and (
+                not interactive or "background_reply" in body or not isinstance(body["submission_id"], str)
+                or not re.fullmatch("[0-9a-f]{32}", body["submission_id"])
+                or not isinstance(body.get("display_prompt"), str) or body.get("prompt") != body["display_prompt"]
+            ):
+                raise ValueError("Invalid companion submission in the Darwin opening.")
             if "persona_name" in body and (
                 not interactive or not isinstance(body["persona_name"], str) or not body["persona_name"].strip()
             ):
@@ -764,7 +778,16 @@ class DarwinRecording:
             self.commit_event.set()
 
     async def open(self, body: dict, route: FlyDarwinRoute, cycle_seconds: float | None, *, version=1,
-                   dialogue_scope: tuple[str, str] | None = None, inline_images=(), background_reply=None):
+                   dialogue_scope: tuple[str, str] | None = None, inline_images=(), background_reply=None,
+                   attached_submission=None):
+        command = attached_submission.command_id if attached_submission is not None else None
+        if ("submission_id" in body) != (attached_submission is not None) or body.get("submission_id") != command:
+            raise ValueError("Invalid companion submission in the Darwin opening.")
+        if attached_submission and (
+            self.writer.category != INTERACTIVE_DARWIN_RECORDING or not attached_submission.include_darwin
+            or background_reply is not None or "background_reply" in body or body.get("prompt") != body.get("display_prompt")
+        ):
+            raise ValueError("Invalid companion submission in the Darwin opening.")
         blobs = ()
         if inline_images:
             from wairu.sessions.darwin_editor_images import prepare_editor_images
@@ -776,10 +799,15 @@ class DarwinRecording:
 
         def require_idle(db):
             from wairu.sessions.coding_receipts import require_current_dialogue, require_idle_recorded_conversation
+            from wairu.sessions.turn_submissions import bind_submission
 
             require_idle_recorded_conversation(db, self.writer.workspace, self.writer.parent)
             if dialogue_scope is not None:
                 require_current_dialogue(db, self.writer.workspace, self.writer.parent, *dialogue_scope)
+            bind_submission(
+                db, self.writer.workspace, self.writer.parent, self.writer.id, body.get("display_prompt"), attached_submission,
+                response_schema=(body.get("response_contract") or {}).get("schema"),
+            )
             if blobs:
                 from wairu.sessions.darwin_editor_images import insert_editor_images
 

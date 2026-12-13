@@ -67,6 +67,7 @@ _STEER_REPLY_UNAVAILABLE = "Steering reply unavailable. Retry the unchanged corr
 _RESEND_REPLY_UNAVAILABLE = "Reply unavailable. Repeat the same /retry-provider command after reconnecting"
 _ANSWER_REPLY_UNAVAILABLE = "Answer reply unavailable. Repeat the unchanged answer after reconnecting"
 _DECISION_REPLY_UNAVAILABLE = "Decision reply unavailable. Repeat the same decision after reconnecting"
+_PROMPT_REPLY_UNAVAILABLE = "Prompt reply unavailable. Retry the unchanged draft after reconnecting"
 _DARWIN_PHASE_LABEL = {
     "plan": "Planning",
     "think": "Choosing the next action",
@@ -463,10 +464,7 @@ class TurnObserver:
                                 await self.job_notices.poll(self.jobs, self.notices.job_completed)
                             if "job.review-completions" in methods and not self.action:
                                 await self.review_notices.poll(self.jobs, self.notices.review_completed)
-                            if self.submission and self.submission["state"] == "queued" and not self.action:
-                                current = await client.turn_submission(self.turn_id, self.submission["command_id"])
-                                if current != self.submission:
-                                    self._show_submission(current)
+                            await self._refresh_submission(client)
                             if self.goal_run_watch and "goal.verified.run.status" in methods and not self.action:
                                 receipt = await client.verified_goal_run_status(self.turn_id, self.goal_run_watch)
                                 if receipt["state"] != "queued":
@@ -496,6 +494,8 @@ class TurnObserver:
                     self.status.set_text(_ANSWER_REPLY_UNAVAILABLE)
                 elif self.unconfirmed is not None:
                     self.status.set_text(_DECISION_REPLY_UNAVAILABLE)
+                elif self.unconfirmed_prompt is not None:
+                    self.status.set_text(_PROMPT_REPLY_UNAVAILABLE)
                 else:
                     self.status.set_text(f"Shared host unavailable · {exc}")
                 await asyncio.sleep(0.5)
@@ -517,6 +517,8 @@ class TurnObserver:
             hint = f"Alt+R or /review · {hint}"
         if questions and "question.background.list" in methods:
             hint = f"/questions · {hint}"
+        if client.hello.get("mixed_turn_submissions") == 1 and "turn.submit" in methods:
+            hint = f"Enter sends · {hint}"
         self.help.set_text(hint)
         async for page in self._pages(client, self.cursor, self.opening_through, follow=True):
             for row in page["records"]:
@@ -530,6 +532,7 @@ class TurnObserver:
                 if connected:
                     writable = any(method in methods for method in (
                         "question.answer", "interaction.decide", "darwin.review.decide", "turn.steer", "turn.pause", "turn.cancel",
+                        "turn.submit",
                     ))
                     label = "writable host" if writable else "read-only"
                     if self.unconfirmed_answer is not None:
@@ -542,6 +545,8 @@ class TurnObserver:
                         label = "repeat /cancel to check its receipt"
                     elif self.unconfirmed_steer is not None:
                         label = "retry the unchanged correction to check its receipt"
+                    elif self.unconfirmed_prompt is not None:
+                        label = "retry the unchanged prompt to check its receipt"
                     self.status.set_text(self.approval_message or f"Mixed transcript connected · {label}")
                     self.client = client
                 self._mixed_control_targets(page.get("controls"), methods, hint)
@@ -560,6 +565,7 @@ class TurnObserver:
                 await self._refresh_cancellation(client)
                 await self._refresh_pause(client)
                 await self._refresh_steering(client)
+                await self._refresh_submission(client)
 
     def _mixed_control_targets(self, controls, methods, hint):
         self.mixed_steering_target = self.cancel_target = self.pause_target = None
@@ -717,6 +723,8 @@ class TurnObserver:
                         allowed.update(("/review", "/allow", "/deny"))
                     if self.client.hello.get("mixed_turn_controls") == 1:
                         allowed.update(("/pause", "/cancel", "/steer"))
+                    if self.client.hello.get("mixed_turn_submissions") == 1:
+                        allowed.add("/send")
                 if self.unconfirmed is not None:
                     allowed.update(("/allow", "/deny"))
                 if self.unconfirmed_pause is not None:
@@ -725,7 +733,10 @@ class TurnObserver:
                     allowed.add("/cancel")
                 if self.unconfirmed_steer is not None:
                     allowed.add("/steer")
-                if ("/steer" if steer else command) not in allowed:
+                if self.unconfirmed_prompt is not None:
+                    allowed.add("/send")
+                selected = "/steer" if steer else command if command.startswith("/") else "/send"
+                if selected not in allowed:
                     raise ValueError("Attach to the source turn for that action.")
             if steer:
                 await self._steer_turn(draft.strip())
@@ -1648,22 +1659,44 @@ class TurnObserver:
         }[receipt["state"]]
         self.status.set_text(label)
 
+    async def _refresh_submission(self, client):
+        if self.submission and self.submission["state"] == "queued" and not self.action:
+            current = await client.turn_submission(
+                self.turn_id, self.submission["command_id"], include_darwin=self.include_darwin,
+            )
+            if current != self.submission:
+                self._show_submission(current)
+
     async def _send_prompt(self, text):
-        client = self._connected("turn.submit")
-        if self.unconfirmed_prompt is not None:
+        recovering = self.unconfirmed_prompt is not None
+        client = self._connected("turn.submit.status" if recovering else "turn.submit")
+        writable = "turn.submit" in client.hello["capabilities"]
+        if recovering:
             old_text, command_id, at = self.unconfirmed_prompt
             if old_text != text:
                 raise ValueError("Retry the unchanged prompt to check its receipt first")
         else:
             command_id, at = uuid4().hex, self.ready_position
         try:
-            receipt = await client.submit_turn(self.turn_id, command_id, at=at, text=text)
+            if writable:
+                receipt = await client.submit_turn(self.turn_id, command_id, at=at, text=text,
+                                                   include_darwin=self.include_darwin)
+            else:
+                from wairu.sessions.turn_submissions import submission_digest
+
+                digest = submission_digest(at, text, include_darwin=self.include_darwin)
+                receipt = await client.turn_submission(
+                    self.turn_id, command_id, include_darwin=self.include_darwin, digest=digest,
+                )
         except OSError as exc:
             self.unconfirmed_prompt = (text, command_id, at)
-            raise ValueError("Prompt reply unavailable. Retry the unchanged draft after reconnecting") from exc
-        except HostError:
-            self.unconfirmed_prompt = None
+            raise ValueError(_PROMPT_REPLY_UNAVAILABLE) from exc
+        except HostError as exc:
+            if writable or exc.error["code"] != "not_found":
+                self.unconfirmed_prompt = None
             raise
+        if receipt["at"] != at:
+            raise ValueError("The recorded prompt does not match the original cursor")
         self.unconfirmed_prompt = None
         self._show_submission(receipt)
         if receipt["state"] == "superseded":
