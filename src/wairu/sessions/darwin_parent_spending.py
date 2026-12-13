@@ -291,8 +291,10 @@ class DarwinParentSpending:
         proof = self._recording.last_input_preflight()
         if proof is None or proof["rejection"] != refusal:
             raise ValueError("The Darwin input fallback did not end at its saved refusal.")
+        latest = self._recording.require_pool_input_exhaustion(proof["attempt"])
         await self._recording.checkpoint(session_id=self._recording.session_id,
-                                         extra={POOL_INPUT_EXHAUSTED: proof["attempt"]})
+                                         extra={POOL_INPUT_EXHAUSTED: proof["attempt"]},
+                                         before_insert=partial(self.check_input_refusal, latest))
 
     def already_completed(self, binding):
         return self._recording.attempts[binding["number"]]["outcome"] == "completed"

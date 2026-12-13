@@ -537,11 +537,9 @@ class DarwinRecording:
                     self._save_input_preflight(body, saved, sequence)
                 if POOL_INPUT_EXHAUSTED in body:
                     number = body[POOL_INPUT_EXHAUSTED]
-                    if (body.keys() != {POOL_INPUT_EXHAUSTED} or not self.pending or not self.pool_input_limit_failover
-                            or self.input_pool_exhausted is not None or type(number) is not int
-                            or number != len(self.parent_attempts) or number <= self.parent_phase_anchor
-                            or number not in self.input_preflights):
+                    if body.keys() != {POOL_INPUT_EXHAUSTED}:
                         raise ValueError("Invalid recorded Darwin pool input exhaustion.")
+                    self.require_pool_input_exhaustion(number)
                     self.input_pool_exhausted = number
                     return
                 if NATIVE_INPUT in body:
@@ -1271,6 +1269,19 @@ class DarwinRecording:
         if self.pool_input_limit_failover:
             return self.input_preflights.get(self.input_pool_exhausted)
         return self.last_input_preflight()
+
+    def require_pool_input_exhaustion(self, number: int) -> dict:
+        latest_number = len(self.parent_attempts)
+        if (not self.pending or not self.pool_input_limit_failover or self.input_pool_exhausted is not None
+                or type(number) is not int or number <= self.parent_phase_anchor or number not in self.input_preflights
+                or self.attempts.get(latest_number, {}).get("outcome") != "failed"):
+            raise ValueError("Invalid recorded Darwin pool input exhaustion.")
+        origin = self.parent_attempts[number]
+        latest = self.parent_attempts[latest_number]
+        phase_fields = ("phase", "iteration", "phase_input")
+        if any(origin[field] != latest[field] for field in phase_fields):
+            raise ValueError("The Darwin pool exhaustion belongs to a different phase.")
+        return latest
 
     def last_native_input(self) -> dict | None:
         context = next(reversed(self.native_inputs.values()), None)
