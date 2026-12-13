@@ -85,6 +85,7 @@ main()
      pytest.param("context-local-cut", "on_failure", "direct", id="context-local-cut"),
      pytest.param("context-local", "on_failure", "pool", id="context-local-pool"),
      pytest.param("pool-input-cut", "on_failure", "pool", id="pool-input-cut"),
+     pytest.param("pool-input-exhausted", "on_failure", "pool", id="pool-input-exhausted"),
      pytest.param("context-excerpt", "on_failure", "direct", id="context-excerpt"),
      pytest.param("context-excerpt-cut", "on_failure", "direct", id="context-excerpt-cut"),
      pytest.param("model", "on_failure", "pool", id="pool-saved-fallback"),
@@ -98,10 +99,11 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
     if not hasattr(LLMCore, "run_hosted_tool_engine"):
         pytest.skip("requires llmcore hosted Darwin")
     guarded, pooled = budget_route is not None, budget_route == "pool"
-    pool_input = boundary == "pool-input-cut"
+    pool_exhausted = boundary == "pool-input-exhausted"
+    pool_input = boundary in {"pool-input-cut", "pool-input-exhausted"}
     context_retry = boundary.startswith("context-")
     context_limit = boundary.startswith("context-local")
-    cap_only = boundary == "context-local-only"
+    cap_only = boundary == "context-local-only" or pool_exhausted
     context_stopped = cap_only or boundary == "context-exhausted"
     context_excerpt = boundary.startswith("context-excerpt")
     context_live = context_stopped or boundary in {"context-live", "context-local", "context-excerpt"}
@@ -326,6 +328,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                     '\n[routing.pools.writer]\nstrategy="priority"\n'
                     f'targets=["{primary}:{fixture.MODEL}", "fallback:{fixture.MODEL}"]\n'
                 )
+                if pool_exhausted:
+                    stream.write("max_attempts=1\n")
             stream.write(evidence_context if skip_successful_reflection else full_context)
             if custom_guidance:
                 stream.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
@@ -521,13 +525,18 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 [refusal] = [row for row in usage["attempts"] if row.get("reason") == "phase_input_limit"]
                 assert refusal["state"] == "not_sent" and refusal["usage"] is None
                 assert refusal["source"] == "stream_step" and refusal["darwin_phase"] == "cognitive.think"
-                assert writer["engine_policy"]["max_phase_input_tokens"] == 3000
+                assert writer["engine_policy"]["max_phase_input_tokens"] == (12000 if pool_exhausted else 3000)
                 assert "retry_history_iterations" not in writer["engine_policy"]
                 assert "pinned input cap" in action["reason"] and "retry excerpts" not in action["reason"]
                 timeline = command("swarm", "timeline", batch["id"], "--member", "2")
                 [local] = [row for row in timeline["worker_events"] if row["kind"] == "attempt.context_rejected"]
                 assert local["request_not_sent"] is True
-                assert local["context_rejection"]["input_tokens"] > local["context_rejection"]["input_limit"] == 3000
+                context = local["context_rejection"]
+                assert context["input_tokens"] > context["input_limit"] == (2800 if pool_exhausted else 3000)
+                if pool_exhausted:
+                    [member_refusal] = [row for row in timeline["worker_events"] if row["kind"] == "attempt.pool_input_refused"]
+                    assert member_refusal["context_rejection"] == context
+                    assert not any(row["path"].startswith("/fallback/") for row in model.requests)
                 if guarded:
                     charges = ledger.status(budget, attempts=True)["attempts"]
                     assert len(charges) == expected_requests and all(row["state"] == "settled" for row in charges)
