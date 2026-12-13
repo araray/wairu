@@ -2055,6 +2055,9 @@ def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_a
                 return False
             followup = CodingReceipts(journal, workspace, latest, parent="owner")
             followup.load()
+            if pool and followup.closed:
+                assert followup.opened["pool_input_limit"] == 8000
+                assert followup.pool.destination_bindings()
             return followup.closed is not None
 
         actions = []

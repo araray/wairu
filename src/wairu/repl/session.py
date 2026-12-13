@@ -2257,9 +2257,12 @@ class REPLSession:
 
                     cap = coding_pool_input_limit(protocol)
                     input_policy = require_pool_input_policy(self._llmcore) if cap else None
+                    admitted = self._recorded_pool
+                    if cap and admitted and not admitted.destination_bindings():
+                        admitted = admitted.bind_destinations(self._llmcore)
                     spending = await prepare_coding_pool(
                         self._llmcore, receipts, self._recorded_budget, self.recorded_pool_name,
-                        admitted=self._recorded_pool, reactive=reactive, input_policy=input_policy,
+                        admitted=admitted, reactive=reactive, input_policy=input_policy,
                     )
                     budget_fields.update(pool_name=self.recorded_pool_name, budget_pool=asdict(spending[1]))
                     if cap:
