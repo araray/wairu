@@ -718,20 +718,12 @@ def combine_range_calls(calls):
     return {"id": calls[0]["id"], "name": READ_FILE_RANGES, "arguments": {"ranges": ranges}}
 
 
-def _local_darwin_refusal(body, cap):
-    from llmcore.context.recovery import LocalInputLimitRejection
-
-    proof = LocalInputLimitRejection(**body["rejection"])
-    if not cap or proof.input_limit != min(cap, max(0, proof.context_window - proof.reserved_tokens)):
-        raise ValueError("Darwin input rejection differs from its admitted limit")
-    return proof
-
-
 def project_phase(receipts, kind, body, sequence=None):
     """Validate both the append candidate and the reconstructed journal row."""
     from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt
 
     from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT
+    from wairu.sessions.pool_input import local_input_proof
 
     step = body["step"]
     prior = receipts.provider_attempt
@@ -745,7 +737,7 @@ def project_phase(receipts, kind, body, sequence=None):
                 or prior is None or receipts.inflight != step or body["attempt_sequence"] != prior["sequence"]
                 or prior.get("darwin_context_retry")):
             raise ValueError("A Darwin pool input refusal requires its original capped phase")
-        proof = _local_darwin_refusal(body, engine.get("max_phase_input_tokens"))
+        proof = local_input_proof(body["rejection"], engine.get("max_phase_input_tokens"))
         pool.offer({"provider": proof.provider, "instance": proof.instance, "model": proof.model})
         member = (proof.instance, proof.model)
         if member in receipts.darwin_pool_input_refusals:
@@ -774,7 +766,7 @@ def project_phase(receipts, kind, body, sequence=None):
         fields = {"step", "attempt_sequence", "rejection", "retry_history"}
         if body.get("request_not_sent") is True:
             fields.add("request_not_sent")
-            rejected = _local_darwin_refusal(body, cap)
+            rejected = local_input_proof(body["rejection"], cap)
             if "pool_refusal_sequence" in body:
                 fields.add("pool_refusal_sequence")
                 refusal = receipts.darwin_pool_input_refusals.get((rejected.instance, rejected.model), {})
@@ -1149,28 +1141,10 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
                 **({"max_input_tokens": input_limit} if input_limit else {}),
             )
         if pool is not None and receipts.worker.engine.get("pool_input_fallback") and not attempt.get("darwin_context_retry"):
-            from llmcore.context.recovery import GuardedPoolInputRecovery
-            from llmcore.sessions.completion import pooled_spend_attempt
+            from wairu.sessions.pool_input import pool_input_recovery
 
-            from wairu.sessions.spending import BudgetLedger
-
-            ledger = BudgetLedger(receipts.journal, receipts.workspace)
-
-            async def retain_refusal(proof):
-                charge = pooled_spend_attempt(completion["key"], pool.name, proof.instance, proof.model)
-
-                def verify_no_admission(db):
-                    if ledger.has_admission(db, receipts.budget_id, [charge]):
-                        raise ValueError("A refused Darwin pool member cannot have a ledger admission")
-
-                await receipts.add(
-                    "attempt.pool_input_refused", f"{attempt['sequence']}-{len(receipts.darwin_pool_input_refusals) + 1}",
-                    step=attempt["step"], attempt_sequence=attempt["sequence"], rejection=record_context_rejection(proof),
-                    before_insert=verify_no_admission,
-                )
-
-            options["guarded_pool_input_recovery"] = GuardedPoolInputRecovery(
-                retain_refusal, tuple(_local_darwin_refusal(row, input_limit) for row in receipts.darwin_pool_input_refusals.values()),
+            options["guarded_pool_input_recovery"] = pool_input_recovery(
+                receipts, attempt, receipts.darwin_pool_input_refusals, input_limit,
             )
         with ExitStack() as trace:
             if recorder := dispatcher._recorder:
