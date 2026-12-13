@@ -15,8 +15,17 @@ from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_scheduling import RouteScheduler
 
 
-@pytest.mark.parametrize("boundary", ["before-admission", "plan", "streamed-tool", "settled-tool", "after-proposal"])
-def test_guarded_parent_resumes_saved_native_reply(tmp_path, boundary):
+@pytest.mark.parametrize(("boundary", "capture"), [
+    pytest.param("before-admission", True, id="before-admission"),
+    pytest.param("plan", True, id="plan"),
+    pytest.param("streamed-tool", True, id="streamed-tool"),
+    pytest.param("settled-tool", True, id="settled-tool"),
+    pytest.param("after-proposal", True, id="after-proposal"),
+    pytest.param("plan", False, id="plan-without-measurement"),
+])
+def test_guarded_parent_resumes_saved_native_reply(tmp_path, boundary, capture):
+    from llmcore.context.native_input import measure_native_input
+
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     target = workspace / "answer.txt"
@@ -68,7 +77,7 @@ def retain(self, binding, key, proof):
         import threading
         threading.Event().wait()
 
-def before_admission(self, binding):
+def before_admission(self, binding, **kwargs):
     Path({str(marker)!r}).touch()
     import threading
     threading.Event().wait()
@@ -89,6 +98,9 @@ main()
         if boundary == "streamed-tool":
             with profile.open("a") as settings:
                 settings.write("headless_stream_decision_bytes = 4096\n")
+        if not capture:
+            with profile.open("a") as settings:
+                settings.write("native_context_receipts = false\n")
         ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
         if boundary == "streamed-tool":
             RouteScheduler(ledger.journal, str(workspace)).set_route_limit("deepseek", replacement.MODEL, 1)
@@ -109,6 +121,18 @@ main()
         assert recovery.get("parent_phase", {}).get("reply_saved", False) is saved_reply
         assert recovery["recovery"]["kind"] == ("recover_provider_reply" if saved_reply else "resume")
         assert "--retry-provider-at" not in recovery["recovery"]["command"]
+        if saved_reply:
+            with ledger.journal.transaction() as db:
+                proof = db.execute("SELECT proof FROM darwin_guarded_replies WHERE turn=? AND number=?",
+                                   (turn, attempt)).fetchone()
+            retained = json.loads(proof["proof"])
+            if capture:
+                tokens, size = measure_native_input(provider.requests[attempt - 1]["body"])
+                assert retained["native_input"] == {
+                    "version": 1, "exchange": 1, "input_tokens": tokens, "input_bytes": size,
+                }
+            else:
+                assert "native_input" not in retained
 
         if boundary == "settled-tool":
             original = profile.read_text()
@@ -130,6 +154,21 @@ main()
         assert len(settled) == len(sent) and all(row["state"] == "settled" for row in settled)
         assert [r["id"] for r in settled[:attempt]] == [r["id"] for r in before]
         assert ledger.status(budget, by_workload=True)["workloads"]["darwin-parent"]["attempts"] == len(sent)
+        inspection = invoke(workspace, env, profile, "turn", "show", turn)
+        assert inspection.returncode == 0, inspection.stderr
+        status = json.loads(inspection.stdout)
+        if capture:
+            samples = [measure_native_input(request["body"]) for request in provider.requests]
+            summary = status["native_input_summary"]
+            unsent = int(boundary == "before-admission")
+            assert summary["measured_attempts"] == len(samples)
+            assert summary["recorded_attempts"] == len(samples) + unsent
+            assert summary["input_bytes"] == sum(size for _, size in samples)
+            assert summary["estimated_input_tokens"] == sum(tokens for tokens, _ in samples)
+            assert summary["peak"]["attempt"] == unsent + 1 + samples.index(max(samples))
+        else:
+            assert "native_input_summary" not in status
+        assert len(provider.requests) == len(settled)
         with ledger.journal.transaction() as db:
             assert not db.execute("SELECT 1 FROM darwin_guarded_replies WHERE turn=?", (turn,)).fetchone()
             if boundary == "streamed-tool":
