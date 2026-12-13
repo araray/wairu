@@ -49,7 +49,7 @@ from contextlib import aclosing, contextmanager, nullcontext
 
 from wairu.sessions.stream_idle import DEFAULT_STREAM_IDLE_SECONDS
 from wairu.sessions.context_retry_evidence import record_context_rejection
-from wairu.sessions.pool_input import MODEL_WINDOW_INPUT_LIMIT, coding_opening_version, configured_pool_input_limit
+from wairu.sessions.pool_input import coding_opening_version, configured_pool_input_limit, native_input_limit_options
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial, wraps
@@ -5924,11 +5924,10 @@ class ToolDispatcher:
                 )
             pool_walk = False
             if pool_input_limit:
-                recovery = prepared_options.get("context_recovery")
-                limit = ({"enforce_input_window": True} if pool_input_limit == MODEL_WINDOW_INPUT_LIMIT
-                         else {"max_input_tokens": pool_input_limit})
-                policy = replace(recovery, **limit) if recovery else ContextRecovery(**limit)
-                prepared_options = {**prepared_options, "context_recovery": policy}
+                policy = prepared_options.get("context_recovery")
+                if policy is None:
+                    policy = ContextRecovery(**native_input_limit_options(pool_input_limit))
+                    prepared_options = {**prepared_options, "context_recovery": policy}
                 pool_walk = not (policy.retry_after or policy.target or policy.image_limits)
             retry = receipts.context_retry
             if retry and retry["step"] == step and (feedback := retry.get("feedback")):
@@ -6307,22 +6306,26 @@ class ToolDispatcher:
                         kind = "attempt.input_changed" if step == 0 else "attempt.feedback_input_changed"
                         await receipts.add(kind, attempt, step=step)
                         raise UnsettledTurn("history_changed", str(exc)) from exc
+                saved_refusal = None
                 if pool_input_limit and isinstance(exc, ContextRequestRejected) and isinstance(exc.receipt, LocalInputLimitRejection):
                     proof = exc.receipt
-                    saved = receipts.lite_pool_input_refusals.get((proof.instance, proof.model)) if pool_walk else None
-                    if pool_walk and (saved is None or saved["rejection"] != proof.record()):
-                        raise UnsettledTurn("contract_changed", "The stopped pool lacks its native refusal receipt") from exc
-                    await receipts.add(
-                        "attempt.not_sent", attempt, step=step,
-                        required_input_tokens=proof.input_tokens, available_input_tokens=proof.input_limit,
-                        **({"pool_refusal_sequence": saved["sequence"]} if saved else {}),
-                    )
-                    raise UnsettledTurn("context_request_overflow", str(exc)) from exc
+                    if pool_walk:
+                        saved_refusal = receipts.lite_pool_input_refusals.get((proof.instance, proof.model))
+                        if saved_refusal is None or saved_refusal["rejection"] != proof.record():
+                            raise UnsettledTurn("contract_changed", "The stopped pool lacks its native refusal receipt") from exc
+                    if not reactive:
+                        await receipts.add(
+                            "attempt.not_sent", attempt, step=step,
+                            required_input_tokens=proof.input_tokens, available_input_tokens=proof.input_limit,
+                            **({"pool_refusal_sequence": saved_refusal["sequence"]} if saved_refusal else {}),
+                        )
+                        raise UnsettledTurn("context_request_overflow", str(exc)) from exc
                 if reactive and isinstance(exc, ContextRequestRejected):
                     rejection = record_context_rejection(exc.receipt)
                     await receipts.add(
                         "attempt.context_rejected", attempt, step=step, request=request,
                         rejection=rejection,
+                        **({"pool_refusal_sequence": saved_refusal["sequence"]} if saved_refusal else {}),
                         **({"attempt_sequence": receipts.provider_attempt["sequence"]} if "input_limit" in rejection else {}),
                         **({"request_not_sent": True} if getattr(exc, "request_not_sent", False) else {}),
                     )

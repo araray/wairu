@@ -909,6 +909,13 @@ tool results, the recorded input policy and the pool's attempt ceiling. It skips
 a refused member on recovery only when the original input still matches
 and the interrupted request has no spending admission.
 
+With reactive compaction enabled, Wairu can use its one saved context
+retry when a pool walk ends in a local native input refusal and no member
+has a spending admission for that step. The retry keeps the member whose
+refusal ended the walk and its original input limit. Headless JSONL reports
+the individual refusals and links the reactive rejection to its source
+receipt. Earlier settled charges are kept.
+
 #### Load nested workspace instructions
 
 `wairu-next` loads scoped guidance for new recorded Lite turns with a

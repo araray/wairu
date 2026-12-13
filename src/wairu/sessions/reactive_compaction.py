@@ -23,6 +23,7 @@ from wairu.sessions.context_retry_evidence import REQUEST_CHANGED, RETRY_EXHAUST
 from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE, render_images
 from wairu.sessions.handoff_recovery import capture_footer, render_footer, require_footer_revision
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
+from wairu.sessions.pool_input import MODEL_WINDOW_INPUT_LIMIT, native_input_limit_options
 from wairu.sessions.saved_commands import saved_commands_enabled
 from wairu.sessions.saved_text_reads import saved_text_prefix, saved_text_reads_enabled
 from wairu.sessions.swarm_history_inputs import steered_opening_message
@@ -259,9 +260,8 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
     limits = receipts.image_limits
     policy = require_reactive_context(client, targeted=bool(authorized), image_limits=limits is not None,
                                       input_window=receipts.direct_input_window)
-    policy_options = {}
-    if receipts.direct_input_window:
-        policy_options["enforce_input_window"] = True
+    limit = MODEL_WINDOW_INPUT_LIMIT if receipts.direct_input_window else receipts.opened.get("pool_input_limit")
+    policy_options = native_input_limit_options(limit)
     if limits is not None:
         from llmcore.context import ImageRequestLimits
 

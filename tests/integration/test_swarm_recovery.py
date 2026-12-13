@@ -169,6 +169,134 @@ next_main()
         assert unsent["state"] == "not_sent" and unsent["configured_instance"] == "deepseek"
 
 
+@pytest.mark.parametrize("prior_charge", [False, True], ids=["unsent-pool", "earlier-hold"])
+def test_guarded_lite_pool_reopens_a_smaller_worker_request(tmp_path, prior_charge):
+    from benchmarks import replacement as fixture
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.spending import BudgetLedger
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    archive = workspace / "archive.txt"
+    archive.write_text("Settled background evidence.\n" * 120)
+    (workspace / "current.txt").write_text("Current result 42.\n")
+    assignment = "Read the archive, check the current result, and report both."
+
+    class Review(Script):
+        def answer(self, body):
+            messages = body["messages"]
+            request = self.requests[-1]
+            step = len(self.requests)
+            if step == 1:
+                return "archive", "read_file_lines", {"path": "archive.txt", "limit": 120}
+            if step == 2:
+                [call, result] = fixture.native_feedback(messages, "archive")
+                assert call == ("call", "read_file_lines") and "Settled background evidence" in result[1]
+                return "current", "read_file_lines", {"path": "current.txt", "limit": 1}
+            assert step == 3
+            if prior_charge:
+                assert request["path"] == "/v1/chat/completions"
+                return fixture.HttpFailure(429, {"message": "rate limit", "code": "rate_limit"})
+            assert request["path"] == "/peer/v1/chat/completions"
+            [call, result] = fixture.native_feedback(messages, "current")
+            assert call == ("call", "read_file_lines") and "Current result 42." in result[1]
+            assert not fixture.native_feedback(messages, "archive")
+            assert assignment in json.dumps(messages)
+            return "Reviewed the current result. GOAL_COMPLETE"
+
+    host = """
+import os
+from dataclasses import replace
+from pathlib import Path
+from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch
+from wairu.cli.main import next_main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+native_check = ContextRecoveryDispatch.check
+def check(self, body, **kwargs):
+    if (any(row.get('tool_call_id') == 'current' for row in body['messages'])
+            and not (self.instance == 'deepseek' and Path('earlier-hold').exists())):
+        evidence = Path(f'{self.instance}-window')
+        if not evidence.exists():
+            measured = native_check(replace(self, policy=ContextRecovery()), body, **kwargs)
+            evidence.write_text(str(measured.input_tokens + measured.reserved_tokens - 1))
+        self = replace(self, context_window=int(evidence.read_text()))
+    return native_check(self, body, **kwargs)
+
+record = RecordedWorkerTurn.add
+async def stop(self, kind, key, **body):
+    await record(self, kind, key, **body)
+    if kind == 'context.retry.prepared' and Path('interrupt').exists():
+        os._exit(74)
+
+ContextRecoveryDispatch.check = check
+RecordedWorkerTurn.add = stop
+next_main()
+"""
+    with fixture.serve(script := Review()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        profile = Path(flags[1])
+        config = profile.read_text() + (
+            'worker_pool_input_limit="model-window"\n'
+            '\n[routing]\nreroute_on_context_overflow=true\n'
+            '\n[providers.peer]\ntype="deepseek"\napi_key="fixture"\n'
+            f'default_model="{fixture.MODEL}"\nbase_url="{endpoint}/peer/v1"\n'
+            '\n[routing.pools.review]\nstrategy="priority"\n'
+            f'targets=["deepseek:{fixture.MODEL}", "deepseek:{fixture.MODEL}#peer"]\n'
+            '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=1\nreactive=true\n'
+        )
+        profile.write_text(config)
+        (workspace / ("earlier-hold" if prior_charge else "interrupt")).touch()
+
+        def invoke(*args):
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-B", "-c", host, *flags[:2], *args], env, workspace, 75,
+            )
+            assert not expired, (output, error)
+            return code, output, error
+
+        code, output, error = invoke("budget", "create", "--usd", "1", "--max-output-tokens", "256")
+        assert code == 0, error
+        budget = json.loads(output)["budget_id"]
+        code, output, error = invoke("swarm", "run", "--task", assignment, "--model", "pool:review", "--budget", budget)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        if prior_charge:
+            assert code != 74 and len(script.requests) == 3, (code, error, script.failures)
+        else:
+            assert code == 74 and len(script.requests) == 2, (code, error, script.failures)
+            archive.write_text("The archive changed after the crash.\n")
+            profile.write_text(config.replace('worker_pool_input_limit="model-window"', "worker_pool_input_limit=0"))
+            (workspace / "interrupt").unlink()
+            code, output, error = invoke("swarm", "resume", batch["id"], "--member", "1", "--generation", "1")
+            assert code == 0 and json.loads(output)["state"] == "completed", (output, error, script.failures)
+            assert len(script.requests) == 3
+        assert not script.failures
+
+        [turn] = journal.streams(str(workspace), "swarm-turn")
+        events = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))
+        refused = [event for event in events if event["kind"] == "attempt.pool_input_refused"]
+        assert [event["body"]["rejection"]["instance"] for event in refused] == (["peer"] if prior_charge else ["deepseek", "peer"])
+        retries = [event for event in events if event["kind"] == "context.retry.prepared"]
+        if prior_charge:
+            assert not retries
+        else:
+            [retry] = retries
+            [rejected] = [event for event in events if event["kind"] == "attempt.context_rejected"]
+            assert rejected["body"]["pool_refusal_sequence"] == refused[-1]["seq"]
+            assert retry["body"]["rejection_sequence"] == rejected["seq"]
+            assert events[-1]["kind"] == "turn.closed"
+        ledger = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)
+        assert [row["state"] for row in ledger["attempts"]] == ["settled", "settled", "unknown" if prior_charge else "settled"]
+        assert bool(ledger["held"]) == prior_charge
+        code, output, error = invoke("swarm", "usage", batch["id"], "--attempts", "--member", "1")
+        assert code == 0, error
+        unsent = [row for row in json.loads(output)["attempts"] if row.get("reason") == "phase_input_limit"]
+        assert len(unsent) == len(refused) and all(row["state"] == "not_sent" for row in unsent)
+
+
 @pytest.mark.parametrize("mode", ["direct", "pool", "opt-out", "guarded-window", "guarded-no-fit"])
 def test_native_swarm_recovers_a_worker_when_tool_annotations_fill_context(tmp_path, mode):
     from benchmarks import replacement as fixture

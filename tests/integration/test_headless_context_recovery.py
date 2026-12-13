@@ -3069,6 +3069,7 @@ def test_guarded_headless_stall_closes_without_a_third_request_or_charge(routes,
     ("budgeted", "feedback", True), ("unbudgeted", "feedback", False),
     ("budgeted", "local_window", True), ("unbudgeted", "local_window", False),
     ("budgeted", "local_window_exhausted", True),
+    ("budgeted", "pool_window", True), ("budgeted", "pool_fixed", True),
 ], indirect=["routes"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
 def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, monkeypatch, mode, budgeted):
@@ -3079,8 +3080,11 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
 
     config, calls = routes
     workspace = config.parent
+    local_pool = mode.startswith("pool_")
+    fixed_cap = mode == "pool_fixed"
+    pool_setting = f'coding_pool_input_limit={json.dumps(4600 if fixed_cap else "model-window")}'
     local_exhausted = mode == "local_window_exhausted"
-    local_window = mode.startswith("local_window")
+    local_window = local_pool or mode.startswith("local_window")
     if local_window:
         mode = "feedback"
     history = mode != "feedback"
@@ -3096,7 +3100,10 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         )
         if history:
             settings.write('[wairu.protocol]\nprogram_tools=true\n')
-        if local_window:
+        if local_pool:
+            settings.write('[routing]\nreroute_on_context_overflow=true\n[wairu.protocol]\n'
+                           f'{pool_setting}\n')
+        elif local_window:
             settings.write('[wairu.protocol]\ndirect_input_window_preflight=true\n')
         if scoped:
             settings.write('[wairu.project]\nscoped_instructions=true\n')
@@ -3160,7 +3167,7 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         flags += ["--budget", budget]
     else:
         flags += ["--model", "deepseek:deepseek-fixture"]
-    if history:
+    if history or local_pool:
         flags += ["--pool", "review"]
     rejected_path = workspace / "rejected.json"
     preflight_path = workspace / "native-preflight.json"
@@ -3178,13 +3185,14 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
 
         def use_serving_window(self, body, **kwargs):
             if any(row.get("tool_call_id") == rejected_id for row in body["messages"]):
-                if not preflight_path.exists():
+                path = preflight_path.with_name(f"native-preflight-{self.instance}.json") if local_pool else preflight_path
+                if not path.exists():
                     original = check(replace(self, policy=ContextRecovery()), body, **kwargs)
                     allowance = 128 if local_exhausted else original.input_tokens - 1
-                    window = allowance + original.reserved_tokens
-                    preflight_path.write_text(json.dumps({"window": window, "wire": body}))
+                    window = self.context_window if fixed_cap else allowance + original.reserved_tokens
+                    path.write_text(json.dumps({"window": window, "wire": body}))
                 else:
-                    window = json.loads(preflight_path.read_text())["window"]
+                    window = json.loads(path.read_text())["window"]
                 self = replace(self, context_window=window)
             return check(self, body, **kwargs)
 
@@ -3225,7 +3233,8 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     assert all(contains_task(wire) for wire in original_wires)
     if local_window:
         assert len(original_wires) == 1
-        before = json.loads(preflight_path.read_text())["wire"]
+        before_path = preflight_path.with_name("native-preflight-kimi.json") if local_pool else preflight_path
+        before = json.loads(before_path.read_text())["wire"]
     else:
         before = original_wires[-1]
     if exhausted:
@@ -3241,8 +3250,11 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         config.write_text(saved_config + '\n[context_management]\nreserved_response_tokens=700\n')
         refused = _invoke(config, resume, expected=1)
         assert refused[-1]["state"] == "contract_changed" and not calls
-    setting = "direct_input_window_preflight" if local_window else "reactive"
-    config.write_text(saved_config.replace(f"{setting}=true", f"{setting}=false"))
+    if local_pool:
+        config.write_text(saved_config.replace(pool_setting, "coding_pool_input_limit=0"))
+    else:
+        setting = "direct_input_window_preflight" if local_window else "reactive"
+        config.write_text(saved_config.replace(f"{setting}=true", f"{setting}=false"))
     if scoped:
         rules.write_text("Review every source file.")
     frames = _invoke(config, resume, expected=1 if exhausted or local_exhausted else 0)
@@ -3270,8 +3282,21 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     assert 0 < rejected["input_tokens"] and 0 <= rejected["reserved_tokens"] < rejected["context_window"]
     if local_window:
         assert rejected["request_not_sent"] is True
-        assert rejected["input_limit"] == rejected["context_window"] - rejected["reserved_tokens"]
-        assert rejected["input_tokens"] == rejected["input_limit"] + 1
+        if fixed_cap:
+            assert rejected["input_tokens"] > rejected["input_limit"] == 4600
+        else:
+            assert rejected["input_limit"] == rejected["context_window"] - rejected["reserved_tokens"]
+            assert rejected["input_tokens"] == rejected["input_limit"] + 1
+    if local_pool:
+        from wairu.sessions.journal import default_journal
+
+        events = default_journal().events(str(workspace), "coding", ident)
+        refused = [event for event in events if event["kind"] == "attempt.pool_input_refused"]
+        assert [event["body"]["rejection"]["instance"] for event in refused] == ["deepseek", "kimi"]
+        assert rejected["pool_refusal_at"] == refused[-1]["seq"]
+        refusals = [frame for frame in frames if frame["type"] == "model.pool_input_refused"]
+        assert [frame["at"] for frame in refusals] == [event["seq"] for event in refused]
+        assert all(frame["replayed"] and frame["request_not_sent"] for frame in refusals)
     requests = {request["start"]["at"]: request for request in report_activity(frames)["model_requests"]}
     assert requests[rejected["attempt_at"]]["context_outcomes"] == [rejected]
     if exhausted:

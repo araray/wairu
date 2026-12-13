@@ -784,16 +784,26 @@ class CodingReceipts(JournalWriter):
                 or body["available_input_tokens"] != refusal["rejection"]["input_limit"]):
             raise ValueError("The Lite pool stop differs from the last retained input refusal")
 
-    def _validate_direct_input_refusal(self, body):
+    def _validate_reactive_input_refusal(self, body):
         step = body.get("step")
         rejection = body["rejection"]
-        if (not self.direct_input_window or not self.reactive_context or type(step) is not int or step != self.inflight
+        limit = MODEL_WINDOW_INPUT_LIMIT if self.direct_input_window else self.opened.get("pool_input_limit")
+        if (not limit or not self.reactive_context or type(step) is not int or step != self.inflight
                 or type(body.get("attempt_sequence")) is not int
                 or body["attempt_sequence"] != (self.provider_attempt or {}).get("sequence")
                 or not _valid_digest(body.get("request"))
                 or body.get("request_not_sent") is not True or "limits" in rejection or "preparation_source" in rejection):
             raise ValueError("Invalid recorded native input window refusal")
-        local_input_proof(rejection, MODEL_WINDOW_INPUT_LIMIT)
+        proof = local_input_proof(rejection, limit)
+        if self.pool and (not self.context_retry or self.context_retry["step"] != step):
+            retained = self.lite_pool_input_refusals.get((proof.instance, proof.model))
+            if (retained is None or type(body.get("pool_refusal_sequence")) is not int
+                    or body["pool_refusal_sequence"] != retained["sequence"] or retained["rejection"] != rejection):
+                raise ValueError("The context retry did not bind a retained pool member refusal")
+        elif "pool_refusal_sequence" in body:
+            raise ValueError("The native refusal cannot cite an earlier pool walk")
+        elif self.pool:
+            self.require_context_retry_member(rejection, step)
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
         reviewed_decision = kind == "approval.decided" and self.opened.get("headless_review") and "request_id" in body
@@ -1936,7 +1946,7 @@ class CodingReceipts(JournalWriter):
                 ):
                     raise ValueError("The context rejection differs from the recorded budgeted route")
             if "input_limit" in rejection:
-                self._validate_direct_input_refusal(body)
+                self._validate_reactive_input_refusal(body)
             elif "limits" in rejection or "request_not_sent" in body:
                 if (body.get("request_not_sent") is not True or not self.image_limits
                         or rejection.get("limits") != self.image_limits):
@@ -3571,15 +3581,24 @@ class CodingReceipts(JournalWriter):
                 body["version"] = DIRECT_INPUT_WINDOW_TURN_VERSION
             elif kind == "attempt.pool_input_refused":
                 self._lite_pool_refusal(body)
-        if kind == "attempt.context_rejected" and "input_limit" in body.get("rejection", {}):
-            self._validate_direct_input_refusal(body)
+        if (kind == "attempt.context_rejected" and "input_limit" in body.get("rejection", {})
+                and (self.category == "coding" or (self.category == "swarm-turn" and self.worker.engine is None))):
+            self._validate_reactive_input_refusal(body)
             if self.budget_id:
+                from wairu.sessions.spending import BudgetLedger
+
+                completion = (self.provider_attempt or {}).get("completion", {})
+                if not completion.get("spend"):
+                    raise ValueError("A guarded input refusal requires the saved spending request")
+                key = completion["key"]
+                attempts = self.pool.attempt_ids(key) if self.pool else [key]
+                ledger = BudgetLedger(self.journal, self.workspace)
                 prior_refusal_check = before_insert
 
                 def before_insert(db):
                     if prior_refusal_check is not None:
                         prior_refusal_check(db)
-                    if self.provider_no_send_source(db) != "spend_ledger":
+                    if ledger.has_admission(db, self.budget_id, attempts):
                         raise UnsettledTurn("provider_outcome_unknown", "The native input refusal lacks a no-send ledger check")
         if kind == "attempt.not_sent" and "pool_refusal_sequence" in body:
             self._validate_lite_pool_stop(body)

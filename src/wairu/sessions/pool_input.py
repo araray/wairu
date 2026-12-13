@@ -27,6 +27,12 @@ def configured_pool_input_limit(protocol, key="coding_pool_input_limit"):
     return limit
 
 
+def native_input_limit_options(limit):
+    if limit == MODEL_WINDOW_INPUT_LIMIT:
+        return {"enforce_input_window": True}
+    return {"max_input_tokens": limit} if limit else {}
+
+
 def require_pool_input_policy(client, expected=None, *, input_limit=None):
     from wairu.sessions.coding_receipts import UnsettledTurn
 

@@ -521,12 +521,18 @@ class CodingFrames:
         elif kind == "attempt.idle_retry":
             self.emit("model.retry_scheduled", step=body["step"], reason="stream_idle",
                       previous_attempt=body["attempt_sequence"], possible_additional_charge=True, **origin)
+        elif kind == "attempt.pool_input_refused":
+            proof = body["rejection"]
+            fields = ("provider", "instance", "model", "input_tokens", "input_limit", "preparation_source")
+            self.emit("model.pool_input_refused", step=body["step"], **origin, **self._request_link(body),
+                      request_not_sent=True, **{key: proof[key] for key in fields if key in proof})
         elif kind == "attempt.context_rejected":
             proof = body["rejection"]
             measures = ("input_tokens", "input_bytes", "context_window", "reserved_tokens", "input_limit", "api",
                         "image_count", "image_encoded_bytes", "offload_count")
             self.emit("model.context_rejected", step=body["step"], **origin, **self._request_link(body),
                       **{key: proof[key] for key in measures if key in proof},
+                      **({"pool_refusal_at": body["pool_refusal_sequence"]} if "pool_refusal_sequence" in body else {}),
                       **({"request_not_sent": True} if body.get("request_not_sent") else {}))
         elif kind == "context.retry.prepared":
             projection = ("target" if "target" in body else "feedback" if "feedback" in body else

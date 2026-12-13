@@ -201,10 +201,15 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                             raise ValueError("Worker provider observation has no matching admission")
                     else:
                         provider_requests.append(_worker_request(observation, ordinal, admission, stream, event))
-            elif kind == "attempt.pool_input_refused" or (worker.engine is not None and kind in {
-                "attempt.capacity_retry", "attempt.undispatched_retry", "attempt.owner_retry", "attempt.context_rejected",
-                "context.retry.stopped",
-            }):
+            elif (
+                kind == "attempt.pool_input_refused"
+                or (kind == "attempt.context_rejected" and body.get("request_not_sent") is True
+                    and "input_limit" in body.get("rejection", {}) and "pool_refusal_sequence" not in body)
+                or (worker.engine is not None and kind in {
+                    "attempt.capacity_retry", "attempt.undispatched_retry", "attempt.owner_retry",
+                    "attempt.context_rejected", "context.retry.stopped",
+                })
+            ):
                 opening = start["body"] if start else {}
                 generation = opening.get("worker_generation")
                 admission = starts.get((ordinal, generation)) if type(generation) is int else None
@@ -346,7 +351,7 @@ def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_d
                 if kind in {"attempt.context_rejected", "context.retry.stopped"} and body.get("request_not_sent", body.get("not_sent")) is True:
                     state = "not_sent"
                     if worker.engine is not None and kind == "attempt.context_rejected":
-                        pending.update(_darwin_input_refusal(body))
+                        pending.update(_pool_input_refusal(body))
                 pending.update(state=state, end_sequence=seq)
                 if kind == "attempt.capacity_retry" and deadline:
                     pending.update(deadline_scope="route_queue", batch_deadline_sequence=deadline)
