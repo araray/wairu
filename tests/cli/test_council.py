@@ -2275,7 +2275,8 @@ def test_council_resume_closes_outage_without_model_client(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("route_unavailable", [False, True], ids=["same-command", "startup-failure"])
-def test_automatic_council_seals_saved_ballots_before_next_route_startup(tmp_path, monkeypatch, route_unavailable):
+@pytest.mark.parametrize("pending_peer", [False, True], ids=["all-ballots-saved", "one-ballot-saved"])
+def test_automatic_council_seals_saved_ballots_before_next_route_startup(tmp_path, monkeypatch, route_unavailable, pending_peer):
     from wairu import credentials
     from wairu.sessions.journal import JournalWriter, default_journal
     from wairu.sessions.trace import inspect_trace
@@ -2284,17 +2285,18 @@ def test_automatic_council_seals_saved_ballots_before_next_route_startup(tmp_pat
     record = JournalWriter.record
 
     async def interrupt(self, command, kind, body, **kwargs):
-        if kind == "round.sealed":
-            raise OSError("interrupted after the last ballot")
+        if (pending_peer and kind == "seat.started" and body["seat"] == "second"
+                or not pending_peer and kind == "round.sealed"):
+            raise OSError("interrupted before the first seal")
         return await record(self, command, kind, body, **kwargs)
 
     with monkeypatch.context() as cut:
         cut.setattr(JournalWriter, "record", interrupt)
         opened, provider = run_council(
             tmp_path, cut, SEATS, {"p:a#p": ("A", "a"), "q:b#q": ("A", "b")},
-            "--max-rounds", "3", "--min-votes", "2", "--stop-after-stable-rounds", "0", "--record",
+            "--max-rounds", "3", "--min-votes", "2", "--stop-after-stable-rounds", "0", "--order", "fixed", "--record",
         )
-        assert opened.exit_code != 0 and "interrupted after the last ballot" in opened.output
+        assert opened.exit_code != 0 and "interrupted before the first seal" in opened.output
 
     journal = default_journal()
     workspace = str(tmp_path)
@@ -2305,11 +2307,13 @@ def test_automatic_council_seals_saved_ballots_before_next_route_startup(tmp_pat
         return list(journal.replay(workspace, "council", key))
 
     before = events()
-    assert len(provider.calls) == 2 and before[-1]["kind"] == "seat.returned"
+    assert len(provider.calls) == (1 if pending_peer else 2) and before[-1]["kind"] == "seat.returned"
     assert not any(event["kind"] == "round.sealed" for event in before)
 
     future = Provider({"p:a#p": ("A", "a"), "q:b#q": ("A", "b")})
+    current = Provider({"q:b#q": ("A", "b")})
     startup_boundaries = []
+    first_round_clients = []
     credential_boundaries = []
 
     def credential_check(*args):
@@ -2318,36 +2322,41 @@ def test_automatic_council_seals_saved_ballots_before_next_route_startup(tmp_pat
 
     monkeypatch.setattr(credentials, "first_missing_provider_credential", credential_check)
 
-    async def restored(*args, **kwargs):
-        startup_boundaries.append(events()[-1])
+    async def start_client(*args, **kwargs):
+        tail = events()[-1]
+        if tail["kind"] != "round.sealed":
+            assert pending_peer and tail == before[-1] and args[1] == "q"
+            first_round_clients.append(tail)
+            return current
+        if pending_peer:
+            assert current.closed
+        startup_boundaries.append(tail)
+        if route_unavailable and len(startup_boundaries) == 1:
+            raise credentials.ProviderStartupError("Route unavailable for the next round")
         return future
-
-    async def unavailable(*args, **kwargs):
-        startup_boundaries.append(events()[-1])
-        raise credentials.ProviderStartupError("Route unavailable for the next round")
 
     cli = CliRunner()
     resume = ["council", "resume", key]
     trace = tmp_path / "resume.jsonl"
-    monkeypatch.setattr(print_cmd, "_create_llmcore", unavailable if route_unavailable else restored)
+    monkeypatch.setattr(print_cmd, "_create_llmcore", start_client)
     finished = cli.invoke(app, [*resume, "--trace-file", str(trace)])
     if route_unavailable:
         assert finished.exit_code == 2 and "Route unavailable" in finished.output
         assert "Council sealed round 1" in finished.output
-        assert len(events()) == len(before) + 1 and not future.calls
-        monkeypatch.setattr(print_cmd, "_create_llmcore", restored)
+        assert len(events()) == len(before) + (3 if pending_peer else 1) and not future.calls
         finished = cli.invoke(app, resume)
 
     assert finished.exit_code == 0, (finished.output, finished.exception)
     after = events()
     assert after[:len(before)] == before
-    first_seal = after[len(before)]
+    first_seal = after[len(before) + (2 if pending_peer else 0)]
     assert first_seal["kind"] == "round.sealed" and first_seal["body"]["round"] == 1
     assert startup_boundaries == [first_seal] * (2 if route_unavailable else 1)
     assert credential_boundaries == [first_seal]
+    assert first_round_clients == ([before[-1]] if pending_peer else [])
     memo = json.loads(finished.stdout)
     assert memo["rounds"][0] == first_seal["body"]["decision"] and len(memo["rounds"]) == 3
-    assert len(provider.calls) == 2 and len(future.calls) == 4
+    assert len(provider.calls) + len(current.calls) == 2 and len(future.calls) == 4
     records = []
     inspect_trace(trace, on_record=records.append)
     assert len([record for record in records if record["kind"] == "round.sealed"]) == (1 if route_unavailable else 3)

@@ -1800,24 +1800,29 @@ async def _drive(
     if continuing and facilitator and not refresh and not facilitator_settled:
         needed.append(facilitator)
     replay_only = continuing and (previous.needs_no_provider() or not active)
-    seal_before_startup = (
-        continuing and previous.automatic and not replay_only and previous.ready_to_seal()
-        and all(round_options.get(key) is None for key in ("intent", "retry_unknown_at", "retry_request"))
-    )
+    resume_current_round = False
+    future = []
     deferred = None
-    if (continuing and previous.automatic and not replay_only and not seal_before_startup
-            and round_options.get("retry_request") is None):
+    if continuing and previous.automatic and not replay_only and round_options.get("retry_request") is None:
         settled_now, facilitator_done = previous.settled_routes(current_round_only=True)
         pending = [seat for seat in needed if not (facilitator_done if seat is facilitator else seat.name in settled_now)]
         pending_providers = {seat.provider for seat in pending}
         future = [seat.provider for seat in needed if seat.provider and seat.provider not in pending_providers]
-        if future:
+        ready = previous.ready_to_seal()
+        resume_current_round = (
+            (ready or pending != needed)
+            and round_options.get("intent") is None and round_options.get("retry_unknown_at") is None
+        )
+        if resume_current_round:
+            needed = pending
+            replay_only = ready
+        elif future:
             credential_context = session if session is not None else SimpleNamespace(config_path=config)
             if deferred := await asyncio.to_thread(first_missing_provider_credential, credential_context, future):
                 needed = pending
                 round_options["stop_after_current_round"] = True
-                replay_only = previous.ready_to_seal()
-    if replay_only or seal_before_startup:
+                replay_only = ready
+    if replay_only:
         runtime = llm = None
     elif session is None:
         runtime = None if continuing else build_grimoire_runtime(grimoire or {})
@@ -1847,7 +1852,7 @@ async def _drive(
                 trace_file, council_id=owner.id if owner else uuid.uuid4().hex, provider_attempts=True,
                 trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
             )
-        phase_options = {**round_options, "stop_after_current_round": True} if seal_before_startup else round_options
+        phase_options = {**round_options, "stop_after_current_round": True} if resume_current_round else round_options
         async with AsyncExitStack() as resources:
             if capacity_owner:
                 resources.enter_context(capacity_owner.claim())
@@ -1855,13 +1860,12 @@ async def _drive(
                 llm, runtime, seats, writer=writer, trace=trace, capacity_owner=capacity_owner,
                 journal_lifetime=resources, **phase_options,
             )
-        if ((deferred or seal_before_startup) and report.get("status") == "incomplete" and (events := report.get("events"))
+        if ((deferred or resume_current_round) and report.get("status") == "incomplete" and (events := report.get("events"))
                 and events[-1]["kind"] == "round.sealed" and events[-1]["seq"] > previous.events[-1]["seq"]):
             round_number = events[-1]["body"]["round"]
-            if seal_before_startup:
+            if resume_current_round and future:
                 credential_context = session if session is not None else SimpleNamespace(config_path=config)
-                providers = [seat.provider for seat in needed if seat.provider]
-                deferred = await asyncio.to_thread(first_missing_provider_credential, credential_context, providers)
+                deferred = await asyncio.to_thread(first_missing_provider_credential, credential_context, future)
             if deferred:
                 exit_code = 2
                 raise ProviderStartupError(
@@ -1871,6 +1875,9 @@ async def _drive(
                 )
             snapshot = await asyncio.to_thread(CouncilReview.read, writer)
             if snapshot.events[-1]["seq"] == events[-1]["seq"]:
+                if llm is not None and (session is None or llm is not session._llmcore):
+                    finished_client, llm = llm, None
+                    await finished_client.close()
                 try:
                     report = await _drive(
                         session, config, grimoire, seats, writer, None, recorder=trace,
