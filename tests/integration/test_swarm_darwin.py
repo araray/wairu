@@ -158,7 +158,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
 
                 estimated, size = measure_native_input(wire)
                 with (tmp_path / "native-measurements.jsonl").open("a") as output:
-                    output.write(json.dumps({"path": self.requests[-1]["path"], "tokens": estimated, "bytes": size}) + "\n")
+                    output.write(json.dumps({"path": self.requests[-1]["path"], "tokens": estimated, "bytes": size,
+                                             "output_limit": wire.get("max_tokens")}) + "\n")
             text = "\n".join(row["content"] or "" for row in messages)
             tools = {tool["function"]["name"] for tool in wire.get("tools", ())}
             if "Extend the verified file with a marker" in text:
@@ -311,7 +312,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                     primary = "restricted"
                     user_cards = tmp_path / "cards"
                     card = get_model_card_registry().get("deepseek", fixture.MODEL).model_dump(mode="json")
-                    card.update(provider=primary, context={**card["context"], "max_input_tokens": 3300})
+                    card.update(provider=primary, context={**card["context"], "max_input_tokens": 3824})
                     card_directory = user_cards / primary
                     card_directory.mkdir(parents=True)
                     (card_directory / f"{fixture.MODEL}.json").write_text(json.dumps(card))
@@ -536,6 +537,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 if pool_exhausted:
                     [member_refusal] = [row for row in timeline["worker_events"] if row["kind"] == "attempt.pool_input_refused"]
                     assert member_refusal["context_rejection"] == context
+                    assert context["context_window"] == 3824 and context["reserved_tokens"] == 1024
                     assert not any(row["path"].startswith("/fallback/") for row in model.requests)
                 if guarded:
                     charges = ledger.status(budget, attempts=True)["attempts"]
@@ -657,6 +659,8 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert refusal["request_not_sent"] and refusal["context_refused_route"]["configured_instance"] == "restricted"
             assert refusal["step"] == final_phase - 1
             assert refusal["context_rejection"]["input_tokens"] > refusal["context_rejection"]["input_limit"]
+            assert refusal["context_rejection"]["reserved_tokens"] == 1024
+            assert refusal["context_rejection"]["input_limit"] == 2800
             usage = command("swarm", "usage", batch["id"], "--attempts", "--member", "2")
             [unsent] = [row for row in usage["attempts"] if row.get("reason") == "phase_input_limit"]
             assert unsent["state"] == "not_sent" and unsent["configured_instance"] == "restricted" and unsent["usage"] is None
