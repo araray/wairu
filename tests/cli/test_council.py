@@ -2274,6 +2274,85 @@ def test_council_resume_closes_outage_without_model_client(tmp_path, monkeypatch
     assert len(report["rounds"]) == 1
 
 
+@pytest.mark.parametrize("route_unavailable", [False, True], ids=["same-command", "startup-failure"])
+def test_automatic_council_seals_saved_ballots_before_next_route_startup(tmp_path, monkeypatch, route_unavailable):
+    from wairu import credentials
+    from wairu.sessions.journal import JournalWriter, default_journal
+    from wairu.sessions.trace import inspect_trace
+
+    monkeypatch.chdir(tmp_path)
+    record = JournalWriter.record
+
+    async def interrupt(self, command, kind, body, **kwargs):
+        if kind == "round.sealed":
+            raise OSError("interrupted after the last ballot")
+        return await record(self, command, kind, body, **kwargs)
+
+    with monkeypatch.context() as cut:
+        cut.setattr(JournalWriter, "record", interrupt)
+        opened, provider = run_council(
+            tmp_path, cut, SEATS, {"p:a#p": ("A", "a"), "q:b#q": ("A", "b")},
+            "--max-rounds", "3", "--min-votes", "2", "--stop-after-stable-rounds", "0", "--record",
+        )
+        assert opened.exit_code != 0 and "interrupted after the last ballot" in opened.output
+
+    journal = default_journal()
+    workspace = str(tmp_path)
+    [stream] = journal.streams(workspace, "council")
+    key = stream["id"]
+
+    def events():
+        return list(journal.replay(workspace, "council", key))
+
+    before = events()
+    assert len(provider.calls) == 2 and before[-1]["kind"] == "seat.returned"
+    assert not any(event["kind"] == "round.sealed" for event in before)
+
+    future = Provider({"p:a#p": ("A", "a"), "q:b#q": ("A", "b")})
+    startup_boundaries = []
+    credential_boundaries = []
+
+    def credential_check(*args):
+        credential_boundaries.append(events()[-1])
+        return None
+
+    monkeypatch.setattr(credentials, "first_missing_provider_credential", credential_check)
+
+    async def restored(*args, **kwargs):
+        startup_boundaries.append(events()[-1])
+        return future
+
+    async def unavailable(*args, **kwargs):
+        startup_boundaries.append(events()[-1])
+        raise credentials.ProviderStartupError("Route unavailable for the next round")
+
+    cli = CliRunner()
+    resume = ["council", "resume", key]
+    trace = tmp_path / "resume.jsonl"
+    monkeypatch.setattr(print_cmd, "_create_llmcore", unavailable if route_unavailable else restored)
+    finished = cli.invoke(app, [*resume, "--trace-file", str(trace)])
+    if route_unavailable:
+        assert finished.exit_code == 2 and "Route unavailable" in finished.output
+        assert "Council sealed round 1" in finished.output
+        assert len(events()) == len(before) + 1 and not future.calls
+        monkeypatch.setattr(print_cmd, "_create_llmcore", restored)
+        finished = cli.invoke(app, resume)
+
+    assert finished.exit_code == 0, (finished.output, finished.exception)
+    after = events()
+    assert after[:len(before)] == before
+    first_seal = after[len(before)]
+    assert first_seal["kind"] == "round.sealed" and first_seal["body"]["round"] == 1
+    assert startup_boundaries == [first_seal] * (2 if route_unavailable else 1)
+    assert credential_boundaries == [first_seal]
+    memo = json.loads(finished.stdout)
+    assert memo["rounds"][0] == first_seal["body"]["decision"] and len(memo["rounds"]) == 3
+    assert len(provider.calls) == 2 and len(future.calls) == 4
+    records = []
+    inspect_trace(trace, on_record=records.append)
+    assert len([record for record in records if record["kind"] == "round.sealed"]) == (1 if route_unavailable else 3)
+
+
 @pytest.mark.parametrize("fenced", [False, True])
 @pytest.mark.parametrize("route,status", [("actual", "published"), ("unexpected", "route_mismatch")])
 def test_configured_moderator_instance_and_prior_round_cutoff(tmp_path, monkeypatch, route, status, fenced):

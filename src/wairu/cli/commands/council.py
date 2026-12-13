@@ -1777,7 +1777,7 @@ async def interactive_council_client(session, seats):
 
 async def _drive(
     session, config, grimoire, seats, writer, trace_file, *,
-    trace_context=False, trace_http=False, trace_http_bodies=None, **round_options,
+    trace_context=False, trace_http=False, trace_http_bodies=None, recorder: TraceRecorder | None = None, **round_options,
 ) -> dict:
     from types import SimpleNamespace
 
@@ -1800,8 +1800,13 @@ async def _drive(
     if continuing and facilitator and not refresh and not facilitator_settled:
         needed.append(facilitator)
     replay_only = continuing and (previous.needs_no_provider() or not active)
+    seal_before_startup = (
+        continuing and previous.automatic and not replay_only and previous.ready_to_seal()
+        and all(round_options.get(key) is None for key in ("intent", "retry_unknown_at", "retry_request"))
+    )
     deferred = None
-    if continuing and previous.automatic and not replay_only and round_options.get("retry_request") is None:
+    if (continuing and previous.automatic and not replay_only and not seal_before_startup
+            and round_options.get("retry_request") is None):
         settled_now, facilitator_done = previous.settled_routes(current_round_only=True)
         pending = [seat for seat in needed if not (facilitator_done if seat is facilitator else seat.name in settled_now)]
         pending_providers = {seat.provider for seat in pending}
@@ -1812,7 +1817,7 @@ async def _drive(
                 needed = pending
                 round_options["stop_after_current_round"] = True
                 replay_only = previous.ready_to_seal()
-    if replay_only:
+    if replay_only or seal_before_startup:
         runtime = llm = None
     elif session is None:
         runtime = None if continuing else build_grimoire_runtime(grimoire or {})
@@ -1827,7 +1832,7 @@ async def _drive(
     else:
         runtime = None if continuing else session._require_grimoire_runtime()
         llm = await interactive_council_client(session, needed)
-    trace = None
+    trace = recorder
     exit_code = 1
     try:
         capacity_owner = None
@@ -1837,34 +1842,54 @@ async def _drive(
             if await asyncio.to_thread(scheduler.has_configured_limits):
                 capacity_owner = JournalWriter(journal, workspace, "", "council")
         owner = writer or capacity_owner
-        if trace_file is not None:
+        if trace_file is not None and trace is None:
             trace = TraceRecorder(
                 trace_file, council_id=owner.id if owner else uuid.uuid4().hex, provider_attempts=True,
                 trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
             )
+        phase_options = {**round_options, "stop_after_current_round": True} if seal_before_startup else round_options
         async with AsyncExitStack() as resources:
             if capacity_owner:
                 resources.enter_context(capacity_owner.claim())
             report = await deliberate(
                 llm, runtime, seats, writer=writer, trace=trace, capacity_owner=capacity_owner,
-                journal_lifetime=resources, **round_options,
+                journal_lifetime=resources, **phase_options,
             )
-        if (deferred and report.get("status") == "incomplete" and (events := report.get("events"))
+        if ((deferred or seal_before_startup) and report.get("status") == "incomplete" and (events := report.get("events"))
                 and events[-1]["kind"] == "round.sealed" and events[-1]["seq"] > previous.events[-1]["seq"]):
-            sealed = events[-1]["body"]["round"]
-            exit_code = 2
-            raise ProviderStartupError(
-                f"The Council sealed round {sealed}. Restore the credential before resuming round {sealed + 1}. "
-                f"{format_missing_provider_credential(deferred)}",
-                requirement=deferred,
-            )
+            round_number = events[-1]["body"]["round"]
+            if seal_before_startup:
+                credential_context = session if session is not None else SimpleNamespace(config_path=config)
+                providers = [seat.provider for seat in needed if seat.provider]
+                deferred = await asyncio.to_thread(first_missing_provider_credential, credential_context, providers)
+            if deferred:
+                exit_code = 2
+                raise ProviderStartupError(
+                    f"The Council sealed round {round_number}. Restore the credential before resuming round {round_number + 1}. "
+                    f"{format_missing_provider_credential(deferred)}",
+                    requirement=deferred,
+                )
+            snapshot = await asyncio.to_thread(CouncilReview.read, writer)
+            if snapshot.events[-1]["seq"] == events[-1]["seq"]:
+                try:
+                    report = await _drive(
+                        session, config, grimoire, seats, writer, None, recorder=trace,
+                        **{**round_options, "previous": snapshot},
+                    )
+                except ProviderStartupError as exc:
+                    exit_code = 2
+                    raise ProviderStartupError(
+                        f"The Council sealed round {round_number}. {exc}",
+                        requirement=exc.requirement,
+                        dependency=exc.dependency,
+                    ) from exc
         exit_code = council_exit_code(report)
         return report
     except asyncio.CancelledError:
         exit_code = 130
         raise
     finally:
-        if trace:
+        if trace and recorder is None:
             await trace.aclose(exit_code)
         if llm is not None and (session is None or llm is not session._llmcore):
             await llm.close()
