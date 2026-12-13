@@ -1957,6 +1957,8 @@ def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_a
             assert turn.status()["pending_pool_attempts"] == [first["id"], attempt]
             assert first["state"] == "unknown" and balance["held"] == first["ceiling"]
             assert winner["quote"]["configured_instance"] == "kimi" and winner["state"] == "settled"
+            config = harness.config.read_text()
+            harness.config.write_text(config.replace('tool_loop="coding"', 'tool_loop="coding"\ncoding_pool_input_limit=8000'))
         else:
             assert turn.opened["budget_route"] == {
                 "grant": "deepseek/deepseek-chat", "provider": "deepseek", "instance": "deepseek",

@@ -1696,7 +1696,6 @@ class REPLSession:
         frozen_interactive_compaction: bool = False,
         frozen_dialogue_policy: bool = False,
         frozen_dialogue_lookup: bool = False,
-        frozen_pool_input: bool = False,
         config: dict[str, Any] | None = None,
         project_context: ProjectContextSnapshot | None = None,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
@@ -1719,11 +1718,10 @@ class REPLSession:
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
             frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback", "stream_text",
+                           "coding_pool_input_limit",
                            "compact_tool_annotations", "interactive_native_response_repair", *RESERVED_CHECK_FIELDS}
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
-            if frozen_pool_input:
-                frozen_keys.add("coding_pool_input_limit")
             if isinstance(protocol, dict) and frozen_keys.intersection(protocol):
                 # These policies are bound by the turn or by its individual requests.
                 wairu = dict(settings)
@@ -2382,7 +2380,6 @@ class REPLSession:
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
                     offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
                     frozen_dialogue_lookup="dialogue_lookup" in instruction_options,
-                    frozen_pool_input="pool_input_limit" in budget_fields,
                     **tool_limits,
                 ),
                 archive_history_digest=history.pop("archive_digest"), history=history,
@@ -2406,7 +2403,6 @@ class REPLSession:
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
                     offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
                     frozen_dialogue_lookup="dialogue_lookup" in instruction_options,
-                    frozen_pool_input="pool_input_limit" in budget_fields,
                     **tool_limits,
                 )}
                    if not planning and self._tool_dispatcher.supports_managed_source() else {}),
@@ -2747,7 +2743,6 @@ class REPLSession:
                            "frozen_interactive_compaction": bool(opened.get("interactive_compaction")),
                            "frozen_dialogue_policy": "prior_dialogue" in opened,
                            "frozen_dialogue_lookup": "dialogue_lookup" in opened,
-                           "frozen_pool_input": "pool_input_limit" in opened,
                            "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
                            "max_output_tokens": opened.get("max_output_tokens"),
                            "reasoning_tokens": opened.get("reasoning_tokens", 0),
