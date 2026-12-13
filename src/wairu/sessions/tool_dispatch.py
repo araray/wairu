@@ -49,6 +49,7 @@ from contextlib import aclosing, contextmanager, nullcontext
 
 from wairu.sessions.stream_idle import DEFAULT_STREAM_IDLE_SECONDS
 from wairu.sessions.context_retry_evidence import record_context_rejection
+from wairu.sessions.pool_input import coding_opening_version
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial, wraps
@@ -3633,7 +3634,7 @@ class ToolDispatcher:
         )
 
         check_reminder_enabled = bool(
-            self.coding_loop and receipts and receipts.opened.get("version") in CHECK_REMINDER_VERSIONS
+            self.coding_loop and receipts and coding_opening_version(receipts.opened) in CHECK_REMINDER_VERSIONS
         )
         edit_paths = receipts.opened.get("required_edit_paths") if receipts else None
         if edit_paths:
@@ -5603,7 +5604,7 @@ class ToolDispatcher:
             raise SavedAnswerNeedsReview
         if receipts.requires_guarded_context(step):
             if self._spend_guard is None or not self._supports_chat_field("require_guarded_context"):
-                raise UnsettledTurn("contract_changed", "The worker cannot enforce its recorded guarded context")
+                raise UnsettledTurn("contract_changed", "The recorded turn cannot enforce its guarded context")
             options = {**options, "route_options": {**(options.get("route_options") or {}), "require_guarded_context": True}}
         from wairu.sessions.provider_failure import (
             buffered_retry_failure, format_provider_failure, provider_failure_metadata, unconfirmed_buffered_failure,
@@ -5720,11 +5721,11 @@ class ToolDispatcher:
         worker_compaction = worker_rolling_policy(receipts.opened) if worker_turn else None
         refusal = None
         reactive = receipts.reactive_context
-        pool_input_limit = receipts.opened.get("pool_input_limit") if worker_turn else None
+        pool_input_limit = receipts.opened.get("pool_input_limit")
         if pool_input_limit:
             from llmcore.context.recovery import ContextRecovery, LocalInputLimitRejection
 
-            self._require_worker_pool_input_policy(receipts.opened["pool_input_policy"])
+            self._require_pool_input_policy(receipts.opened["pool_input_policy"])
         if reactive or pool_input_limit:
             from llmcore.context import ContextRequestRejected, ContextRetryRefused
 
@@ -9752,20 +9753,15 @@ class ToolDispatcher:
             return max(output_limit, default)
         return None
 
-    def _require_worker_pool_input_policy(self, expected=None) -> str:
+    def _require_pool_input_policy(self, expected=None) -> str:
+        from wairu.sessions.pool_input import require_pool_input_policy
+
         pool = self._coding_pool
-        routing = getattr(self._llmcore, "routing", None)
-        settings = routing.settings() if routing is not None else {}
         if (pool is None or self._spend_guard is None or not pool.destination_bindings()
-                or getattr(self._llmcore, "supports_guarded_pool_input_recovery", False) is not True
                 or not _accepts_kwarg(self._llmcore.chat, "guarded_pool_input_recovery")
-                or not self._supports_chat_field("require_guarded_context")
-                or not settings.get("reroute_on_context_overflow")):
-            raise UnsettledTurn("contract_changed", "A capped worker pool requires pinned destinations and native context fallback")
-        policy = contract_digest(settings)
-        if expected is not None and policy != expected:
-            raise UnsettledTurn("contract_changed", "The recorded worker pool routing policy changed")
-        return policy
+                or not self._supports_chat_field("require_guarded_context")):
+            raise UnsettledTurn("contract_changed", "A capped pool requires pinned destinations and native context fallback")
+        return require_pool_input_policy(self._llmcore, expected)
 
     def worker_guarded_context_policy(self, protocol) -> dict[str, bool | int | str]:
         opening = protocol.get("require_guarded_opening_input", True)
@@ -9783,7 +9779,7 @@ class ToolDispatcher:
         if cap:
             if not opening:
                 raise ValueError("A capped worker pool requires wairu.protocol.require_guarded_opening_input")
-            policy = {"pool_input_limit": cap, "pool_input_policy": self._require_worker_pool_input_policy()}
+            policy = {"pool_input_limit": cap, "pool_input_policy": self._require_pool_input_policy()}
         else:
             policy = {}
         if opening and self._supports_chat_field("require_guarded_context"):

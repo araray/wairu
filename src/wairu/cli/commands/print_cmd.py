@@ -75,6 +75,7 @@ from wairu.repl.startup_route import (
 )
 from wairu.sessions.approval_policy import HEADLESS_APPROVAL_CATALOG_VERSION, build_approval_callback, parse_allowed_tools
 from wairu.sessions.coding_pool import bind_coding_pool
+from wairu.sessions.pool_input import coding_pool_input_limit, require_pool_input_policy
 from wairu.sessions.coding_program_contract import (
     EXIT_PROGRAM_APPROVAL_REQUIRED,
     HEADLESS_PROGRAM_TURN_VERSION,
@@ -809,7 +810,7 @@ def print_command(
     receipts = None
     saved_route = named_launch_route
     direct_opening = None
-    council_opening = None
+    deferred_opening = None
     exit_code = EXIT_FATAL
     run_engine = _resolve_headless_engine(effective_engine, resolved_prompt)
     approval_catalog = HEADLESS_APPROVAL_CATALOG_VERSION if (
@@ -1048,6 +1049,7 @@ def print_command(
                     resolved_prompt = receipts.opened["prompt"]
                     attachments = receipts.opened["attachments"]
                 else:
+                    pool_cap = coding_pool_input_limit(protocol_section or {}) if pool is not None else 0
                     version = CODING_RECEIPT_VERSION
                     if pool is not None:
                         version = POOLED_CODING_RECEIPT_VERSION
@@ -1121,8 +1123,10 @@ def print_command(
                     )
                     if direct_route:
                         direct_opening = opening, binding_fields
-                    elif council_preset is not None:
-                        council_opening = opening
+                    elif council_preset is not None or pool_cap:
+                        if pool_cap:
+                            opening["pool_input_limit"] = pool_cap
+                        deferred_opening = opening
                     else:
                         asyncio.run(_open_headless_turn(receipts, opening))
             worker_capture = (headless_worker_capture(trace_file, trace_context, trace_http, trace_worker_http_bodies)
@@ -1174,7 +1178,8 @@ def print_command(
                 **({"program_config": early_config} if program_opt_in else {}),
                 **({"swarm_retry": swarm_recovery} if swarm_recovery else {}),
                 **({"retry_timeout": (retry_provider_at, retry_read_timeout)} if retry_read_timeout is not None else {}),
-                **({"council_preset": council_preset, "council_budget": council_budget or budget, "council_opening": council_opening,
+                **({"deferred_opening": deferred_opening} if deferred_opening is not None else {}),
+                **({"council_preset": council_preset, "council_budget": council_budget or budget,
                     "council_settings": wairu_config.get("council", {}),
                     "coordination_settings": wairu_config.get("coordination", {})} if council_preset is not None else {}),
                 **({"key_from_dotenv": key_from_dotenv} if key_from_dotenv is not None else {}),
@@ -1429,7 +1434,7 @@ async def _run_headless(
     council_preset: str | None = None,
     council_capture=None,
     council_budget: str | None = None,
-    council_opening: dict | None = None,
+    deferred_opening: dict | None = None,
     council_settings: dict | None = None,
     coordination_settings: dict | None = None,
     retry_timeout: tuple[int, int] | None = None,
@@ -1526,7 +1531,7 @@ async def _run_headless(
         if answer_contract is None and engine == "darwin" and response_schema is not None:
             answer_contract = DarwinResponse.render(response_schema, runtime, native=native_response_repair)
         route_options = {}
-        opening_to_record = council_opening
+        opening_to_record = deferred_opening
         council_source = None
         managed_effort = None
         preview_effort = effort
@@ -1616,6 +1621,8 @@ async def _run_headless(
             if opening_to_record is not None:
                 opening_to_record["private_council_scope"] = council_source.recorded_scope()
         if opening_to_record is not None:
+            if opening_to_record.get("pool_input_limit"):
+                opening_to_record["pool_input_policy"] = require_pool_input_policy(llmcore)
             await _open_headless_turn(receipts, opening_to_record)
         if receipts and recorder and receipts.opened:
             from wairu.sessions.trace_catalog import index_capture

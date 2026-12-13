@@ -405,37 +405,10 @@ class RecordedWorkerTurn(CodingReceipts):
         self.checked_summary: tuple[int, dict] | None = None
         self.darwin_context_rejection: dict | None = None
         self.darwin_pool_input_refusals: dict[tuple[str, str], dict] = {}
-        self.lite_pool_input_refusals: dict[tuple[str, str], dict] = {}
-        self._lite_pool_resume_sequence: int | None = None
 
     @property
     def pool_input_refusals(self):
         return self.darwin_pool_input_refusals if self.worker.engine is not None else self.lite_pool_input_refusals
-
-    def _lite_pool_refusal(self, body):
-        from wairu.sessions.pool_input import local_input_proof
-
-        current = self.provider_attempt or {}
-        if (body.keys() != {"step", "attempt_sequence", "rejection"} or self.pool is None
-                or self.inflight is None or self.inflight != body["step"]
-                or current.get("sequence") != body["attempt_sequence"] or not current.get("replay_pin")
-                or not (current.get("completion") or {}).get("spend")):
-            raise ValueError("A Lite pool input refusal requires its original capped request")
-        proof = local_input_proof(body["rejection"], self.opened.get("pool_input_limit"))
-        self.pool.offer({"provider": proof.provider, "instance": proof.instance, "model": proof.model})
-        member = (proof.instance, proof.model)
-        if member in self.lite_pool_input_refusals:
-            raise ValueError("A Lite pool member already refused this request")
-        return member
-
-    def _validate_lite_pool_stop(self, body):
-        refusal = next(reversed(self.lite_pool_input_refusals.values()), None)
-        if (refusal is None or type(body["pool_refusal_sequence"]) is not int
-                or body["pool_refusal_sequence"] != refusal["sequence"]
-                or body["step"] != refusal["step"]
-                or body["required_input_tokens"] != refusal["rejection"]["input_tokens"]
-                or body["available_input_tokens"] != refusal["rejection"]["input_limit"]):
-            raise ValueError("The Lite pool stop differs from the last retained input refusal")
 
     def _receipt_version(self):
         if isinstance(self.worker.route, CodingPool):
@@ -451,12 +424,6 @@ class RecordedWorkerTurn(CodingReceipts):
         } and self.worker.engine is not None:
             project_phase(self, kind, body, sequence)
             return
-        if kind == "attempt.pool_input_refused":
-            member = self._lite_pool_refusal(body)
-            self.lite_pool_input_refusals[member] = {**body, "sequence": sequence}
-            return
-        if kind == "attempt.not_sent" and "pool_refusal_sequence" in body:
-            self._validate_lite_pool_stop(body)
         if kind in {"attempt.started", "attempt.settled", "attempt.reconciled"}:
             if self.worker.engine is not None:
                 if kind == "attempt.reconciled":
@@ -745,14 +712,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 body.get("tool_stop") or not self.can_repair_output_cutoff()
             ):
                 raise ValueError("The draft repair lacks a verified cutoff and continuation policy")
-        super()._apply("attempt.owner_retry" if kind == "attempt.undispatched_retry" else kind, body, sequence)
-        if kind == "attempt.undispatched_retry" and self.lite_pool_input_refusals:
-            self._lite_pool_resume_sequence = sequence
-            self.pending_provider_retry["source"] = "spend_ledger"
-        if kind == "attempt.started" and self.lite_pool_input_refusals:
-            if self._lite_pool_resume_sequence is None or self._lite_pool_resume_sequence != body.get("owner_retry_sequence"):
-                self.lite_pool_input_refusals.clear()
-            self._lite_pool_resume_sequence = None
+        legacy_retry = kind == "attempt.undispatched_retry" and not self.lite_pool_input_refusals
+        super()._apply("attempt.owner_retry" if legacy_retry else kind, body, sequence)
         if kind in {"attempt.settled", "attempt.reconciled"} and "checked_draft_summary" in body:
             self.checked_summary = (body["step"] + 1, body["checked_draft_summary"])
         if kind == "attempt.started" and self.worker.guarded:
@@ -1266,15 +1227,10 @@ class RecordedWorkerTurn(CodingReceipts):
                 validate_darwin_close(self, body)
         elif kind == "attempt.pool_input_refused":
             self._lite_pool_refusal(body)
-        if kind == "attempt.not_sent" and "pool_refusal_sequence" in body:
-            self._validate_lite_pool_stop(body)
-
         def authorize(db):
             self.worker.require_current(db)
             if before_insert is not None:
                 before_insert(db)
-            if kind == "attempt.not_sent" and "pool_refusal_sequence" in body and self._has_charge(db, self.provider_attempt):
-                raise JournalConflict("A stopped Lite pool attempt already has a spending admission")
             if kind == "attempt.started" and "guarded_input" in body:
                 self._reserve_input(db, body["step"], body["guarded_input"])
             if kind in {"attempt.settled", "attempt.reconciled"} and "checked_draft_summary" in body:

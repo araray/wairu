@@ -788,13 +788,10 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             and not turn._has_charge(db, attempt)
         )
         if no_send == "pool_input_refusal" or resumed_pool:
+            from wairu.sessions.pool_input import input_refusal_status
+
             refusal = next(reversed(turn.pool_input_refusals.values()))
-            proof = refusal["rejection"]
-            return {"dispatch_state": SAVED_PROVIDER_RETRY, "pool_input_preflight": {
-                "step": refusal["step"], "at": refusal["sequence"],
-                **{key: proof[key] for key in ("instance", "model", "input_tokens", "input_limit")},
-                **({"preparation_source": proof["preparation_source"]} if "preparation_source" in proof else {}),
-            }}
+            return {"dispatch_state": SAVED_PROVIDER_RETRY, "pool_input_preflight": input_refusal_status(refusal)}
         if preflight_only:
             return None
         if (

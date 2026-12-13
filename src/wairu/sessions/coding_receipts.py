@@ -207,6 +207,7 @@ from wairu.sessions.tool_outcomes import (
 )
 from wairu.sessions.tool_routes import ToolRoute
 from wairu.sessions.turn_pausing import PAUSE_FENCED, require_no_pause
+from wairu.sessions.pool_input import CAPPED_CODING_POOL_TURN_VERSION, coding_opening_version
 from wairu.sessions.turn_usage import valid_model_usage
 
 CODING_RECEIPT_VERSION = 2
@@ -252,6 +253,7 @@ def guarded_worker_context_version(opening):
     if version == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION:
         return opening.get("guarded_worker_context_version")
     return version
+
 
 _HEADLESS_CONTEXT_VERSIONS = (HEADLESS_CONTEXT_TURN_VERSION, HEADLESS_TASK_CONTEXT_TURN_VERSION)
 # Older readers must refuse these profiles before resuming a turn with an output contract.
@@ -714,6 +716,7 @@ class CodingReceipts(JournalWriter):
         self.provider_retries: dict[int, dict[str, Any]] = {}
         self.retry_transport_reviews: dict[int, int] = {}
         self.pending_provider_retry: dict[str, Any] | None = None
+        self.lite_pool_input_refusals: dict[tuple[str, str], dict] = {}
         self.reconciled_attempts: dict[int, dict[str, Any]] = {}
         self.initial_input: dict[str, Any] | None = None
         self.input_refusals: dict[int, int] = {}
@@ -751,6 +754,31 @@ class CodingReceipts(JournalWriter):
         self.saved_text_pages: dict[str, dict[str, int]] = {}
         self.restored_saved_text_reads: dict[int, int] = {}
 
+    def _lite_pool_refusal(self, body):
+        from wairu.sessions.pool_input import local_input_proof
+
+        current = self.provider_attempt or {}
+        if (body.keys() != {"step", "attempt_sequence", "rejection"} or self.pool is None
+                or self.inflight is None or self.inflight != body["step"]
+                or current.get("sequence") != body["attempt_sequence"] or not current.get("replay_pin")
+                or not (current.get("completion") or {}).get("spend")):
+            raise ValueError("A Lite pool input refusal requires its original capped request")
+        proof = local_input_proof(body["rejection"], self.opened.get("pool_input_limit"))
+        self.pool.offer({"provider": proof.provider, "instance": proof.instance, "model": proof.model})
+        member = (proof.instance, proof.model)
+        if member in self.lite_pool_input_refusals:
+            raise ValueError("A Lite pool member already refused this request")
+        return member
+
+    def _validate_lite_pool_stop(self, body):
+        refusal = next(reversed(self.lite_pool_input_refusals.values()), None)
+        if (refusal is None or type(body["pool_refusal_sequence"]) is not int
+                or body["pool_refusal_sequence"] != refusal["sequence"]
+                or body["step"] != refusal["step"]
+                or body["required_input_tokens"] != refusal["rejection"]["input_tokens"]
+                or body["available_input_tokens"] != refusal["rejection"]["input_limit"]):
+            raise ValueError("The Lite pool stop differs from the last retained input refusal")
+
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
         reviewed_decision = kind == "approval.decided" and self.opened.get("headless_review") and "request_id" in body
         if self.paused and kind in PAUSE_FENCED and not reviewed_decision:
@@ -786,7 +814,7 @@ class CodingReceipts(JournalWriter):
                 from wairu.sessions.participant_guidance import validate_participant_guidance
 
                 if (self.stream_category != "coding" or not body.get("parent_session")
-                        or body.get("version") not in _INTERACTIVE_VERSIONS
+                        or coding_opening_version(body) not in _INTERACTIVE_VERSIONS
                         or {"spec_workflow_scope", "swarm_scope", "private_council_scope", "program_profile",
                             "task_policy", "required_check"} & body.keys()):
                     raise ValueError("Participant guidance requires a recorded Lite conversation turn.")
@@ -824,7 +852,18 @@ class CodingReceipts(JournalWriter):
                 or body["host_tool_validation"] not in HOST_TOOL_VALIDATION_POLICIES
             ):
                 raise ValueError("Unsupported host tool validation policy")
-            version = guarded_worker_context_version(body)
+            version = coding_opening_version(body)
+            if body.get("version") == CAPPED_CODING_POOL_TURN_VERSION:
+                if (self.category != "coding" or not _valid_digest(body.get("pool_input_policy"))
+                        or type(body.get("pool_input_limit")) is not int or body["pool_input_limit"] <= 0
+                        or not body.get("pool_name") or not body.get("budget_id")):
+                    raise ValueError("Invalid capped coding pool opening")
+            elif self.category == "coding" and any(
+                key in body for key in ("pool_input_limit", "pool_input_policy", "coding_pool_profile_version")
+            ):
+                raise ValueError("Unsupported coding pool input cap")
+            if self.category == "swarm-turn":
+                version = guarded_worker_context_version(body)
             if body.get("version") == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION and (
                 version not in GUARDED_WORKER_CONTEXT_VERSIONS or type(body.get("pool_input_limit")) is not int
                 or body["pool_input_limit"] <= 0 or body.get("guarded_worker_profile_version") != POOLED_CODING_RECEIPT_VERSION
@@ -1092,7 +1131,7 @@ class CodingReceipts(JournalWriter):
                     ):
                         raise ValueError("Invalid pooled interactive route")
                     self.pool = CodingPool.from_record(body["pool_name"], body.get("budget_pool"))
-                    if guarded_recovery and not self.pool.destination_bindings():
+                    if (guarded_recovery or body.get("pool_input_limit")) and not self.pool.destination_bindings():
                         raise ValueError("Guarded pool context recovery requires pinned destinations")
                 else:
                     route = body.get("budget_route")
@@ -1464,8 +1503,11 @@ class CodingReceipts(JournalWriter):
             if not self.pool_name or self.pool is not None or self.provider_attempt or self.steps:
                 raise ValueError("Unexpected guarded pool admission")
             self.pool = CodingPool.from_record(self.pool_name, body.get("pool"))
-            if self.headless_context and not self.pool.destination_bindings():
-                raise ValueError("Headless pool context recovery requires pinned destinations")
+            if (self.headless_context or self.opened.get("pool_input_limit")) and not self.pool.destination_bindings():
+                raise ValueError("Guarded pool context recovery requires pinned destinations")
+        elif kind == "attempt.pool_input_refused":
+            member = self._lite_pool_refusal(body)
+            self.lite_pool_input_refusals[member] = {**body, "sequence": sequence}
         elif kind == "turn.managed_route_admitted":
             if (not self.budget_id or self.pool_name or self.interactive or self.headless_context or self.closed
                     or self.managed_budget_route or self.provider_attempt or self.steps or body.keys() != {"budget_route"}):
@@ -1566,7 +1608,7 @@ class CodingReceipts(JournalWriter):
                 and all(self.call_key(previous["step"], call["id"]) in self.results for call in after_calls)
             )
             if (
-                self.opened.get("version") not in CHECK_REMINDER_VERSIONS or body != expected
+                coding_opening_version(self.opened) not in CHECK_REMINDER_VERSIONS or body != expected
                 or self.check_reminder_step is not None or self.inflight is not None or self.closed
                 or (self.tool_stall and (not after_stall or type(body.get("tool_stall_at")) is not int))
                 or type(step) is not int or not 1 <= step < self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
@@ -1770,6 +1812,8 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("The model step did not bind the recorded context retry")
             self.inflight = body["step"]
             self.provider_attempt = {**body, "sequence": sequence}
+            if not retry or retry.get("source") != "spend_ledger":
+                self.lite_pool_input_refusals.clear()
             self.pending_provider_retry = None
         elif kind == "attempt.retry_transport":
             retry = self.pending_provider_retry
@@ -1804,7 +1848,8 @@ class CodingReceipts(JournalWriter):
                 or (kind == "attempt.capacity_retry" and (not attempt.get("capacity_queue")
                     or attempt.get("http_read_timeout") != body.get("http_read_timeout")))
                 or (kind == "attempt.undispatched_retry" and (
-                    self.category != "coding" or not self.budget_id or not (attempt.get("completion") or {}).get("spend")
+                    (self.category != "coding" and not self.lite_pool_input_refusals)
+                    or not self.budget_id or not (attempt.get("completion") or {}).get("spend")
                 ))
                 or (kind == "attempt.throttled_retry" and (
                     self.category != "coding" or not attempt.get("completion")
@@ -1936,6 +1981,8 @@ class CodingReceipts(JournalWriter):
             self.context_retry_stop = {**body, "sequence": sequence}
             self.inflight = None
         elif kind == "attempt.not_sent":
+            if "pool_refusal_sequence" in body:
+                self._validate_lite_pool_stop(body)
             step = body.get("step")
             required, available = body.get("required_input_tokens"), body.get("available_input_tokens")
             source = body.get("context_source")
@@ -3488,6 +3535,23 @@ class CodingReceipts(JournalWriter):
     async def add(self, kind: str, key: str, *, before_insert=None, **body: Any) -> None:
         from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, require_no_cancel
 
+        if self.category == "coding":
+            if (kind == "turn.opened" and "pool_input_limit" in body
+                    and body["version"] != CAPPED_CODING_POOL_TURN_VERSION):
+                body["coding_pool_profile_version"] = body["version"]
+                body["version"] = CAPPED_CODING_POOL_TURN_VERSION
+            elif kind == "attempt.pool_input_refused":
+                self._lite_pool_refusal(body)
+        if kind == "attempt.not_sent" and "pool_refusal_sequence" in body:
+            self._validate_lite_pool_stop(body)
+            prior_stop_check = before_insert
+
+            def before_insert(db):
+                if prior_stop_check is not None:
+                    prior_stop_check(db)
+                if self.provider_no_send_source(db) not in ("spend_ledger", "pool_input_refusal"):
+                    raise JournalConflict("A stopped Lite pool requires verified no-send evidence")
+
         if observes_verifier_edits(self, kind, body):
             body["required_edit_inputs"] = await asyncio.to_thread(observe_verifier_edits, self)
         if kind in ROLLING_COMPACTION_EVENTS and (error := self._rolling_event_error(kind, body)):
@@ -3777,10 +3841,10 @@ class CodingReceipts(JournalWriter):
     def version(self) -> int | None:
         for key in ("swarm_profile", "program_profile_version", "plan_profile_version", "task_profile_version",
                     "headless_context_profile_version", "headless_route_profile_version", "response_schema_profile_version",
-                    "required_check_profile_version", "guarded_worker_profile_version", "version"):
+                    "required_check_profile_version", "guarded_worker_profile_version"):
             if key in self.opened:
                 return self.opened[key]
-        return None
+        return coding_opening_version(self.opened)
 
     @property
     def guarded_feedback_context(self) -> bool:
@@ -3789,8 +3853,10 @@ class CodingReceipts(JournalWriter):
         )
 
     def requires_guarded_context(self, step: int) -> bool:
-        return self.guarded_feedback_context or (
-            step == 0 and guarded_worker_context_version(self.opened) == GUARDED_WORKER_CONTEXT_TURN_VERSION
+        return (
+            (self.category == "coding" and bool(self.opened.get("pool_input_limit")))
+            or self.guarded_feedback_context
+            or (step == 0 and guarded_worker_context_version(self.opened) == GUARDED_WORKER_CONTEXT_TURN_VERSION)
         )
 
     @property
@@ -3800,7 +3866,7 @@ class CodingReceipts(JournalWriter):
     @property
     def session_profile(self) -> int | None:
         return self.opened.get("response_schema_profile_version",
-                               self.opened.get("required_check_profile_version", self.opened.get("version")))
+                               self.opened.get("required_check_profile_version", coding_opening_version(self.opened)))
 
     @property
     def interactive(self) -> bool:
@@ -3856,7 +3922,7 @@ class CodingReceipts(JournalWriter):
     @property
     def _headless_profile(self) -> int | None:
         return self.opened.get("headless_route_profile_version",
-                               self.opened.get("required_check_profile_version", self.opened.get("version")))
+                               self.opened.get("required_check_profile_version", coding_opening_version(self.opened)))
 
     @property
     def program_profile(self) -> dict | None:
@@ -3933,7 +3999,7 @@ class CodingReceipts(JournalWriter):
 
     @property
     def check_round_reserved(self) -> bool:
-        return self.opened.get("version") in RESERVED_CHECK_TURN_VERSIONS
+        return coding_opening_version(self.opened) in RESERVED_CHECK_TURN_VERSIONS
 
     @property
     def ordinary_tool_round_limit(self) -> int:
@@ -4845,6 +4911,11 @@ class CodingReceipts(JournalWriter):
                             "retry_eligible": self.provider_retry_eligible and source is None,
                             **({"http_read_timeout": self.provider_attempt["http_read_timeout"]}
                                if "http_read_timeout" in self.provider_attempt else {})}
+        if recovery and self.lite_pool_input_refusals:
+            from wairu.sessions.pool_input import input_refusal_status
+
+            refusal = next(reversed(self.lite_pool_input_refusals.values()))
+            recovery["pool_input_preflight"] = input_refusal_status(refusal)
         return {"turn_id": self.id, "through_seq": self.tail, "recovery": recovery}
 
     def attempt_key(self, step: int) -> str:

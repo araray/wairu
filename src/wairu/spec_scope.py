@@ -6,6 +6,7 @@ from dataclasses import replace
 from functools import wraps
 from pathlib import Path
 
+from wairu.sessions.pool_input import coding_opening_version
 from wairu.sessions.required_check import (
     RESERVED_HEADLESS_CHECK_TURN_VERSION,
     RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
@@ -134,7 +135,7 @@ def validate_spec_scope(scope: dict, workspace: str | Path, *, opening: dict | N
         if (not valid_check_command(command) or root != Path(workspace).resolve()
                 or scope["directories"] != ["."] or scope["files"] or opening is None
                 or opening.get("required_check") != command
-                or opening.get("version") not in (RESERVED_HEADLESS_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION)
+                or coding_opening_version(opening) not in (RESERVED_HEADLESS_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION)
                 or opening.get("verifier_only_run_command") is not True
                 or _CHECKPOINT_FIELDS & opening.keys()):
             raise ValueError("The recorded spec workflow verifier must match the sole reserved project check.")

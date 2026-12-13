@@ -515,6 +515,13 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
             lines.append(f"Check the credential for {provider} before resending.")
     if recovery := snapshot.get("recovery"):
         lines.append(f"Model step {recovery['step'] + 1} · request #{recovery['attempt_sequence']}")
+        if refusal := recovery.get("pool_input_preflight"):
+            route = f"{_tool_text(refusal['instance'])}:{_tool_text(refusal['model'])}"
+            boundary = "preparation" if refusal.get("preparation_source") else "native input check"
+            lines.append(
+                f"Pool refusal #{refusal['at']} · {route} · {boundary} · "
+                f"{refusal['input_tokens']:,} tokens with {refusal['input_limit']:,} available"
+            )
         state, source = recovery["state"], recovery.get("source")
         if snapshot.get("saved_reply"):
             lines.append("A saved reply matches the pending request.")

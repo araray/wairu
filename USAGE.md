@@ -888,6 +888,22 @@ configured, it uses the run’s budget. Reactive compaction is incompatible with
 the guarded native stream.
 Separate model-using tools have their own enrollment.
 
+#### Recover a budgeted Lite pool input refusal
+
+Set `wairu.protocol.coding_pool_input_limit` to a positive estimated-token cap
+for new foreground Lite turns with `--record-turns` or `--record-turn`,
+`--budget`, and `--pool`. Use a pool whose routing enables
+`reroute_on_context_overflow`. Wairu records the cap at the turn's
+start and can move the same step to another admitted member after
+a proved input refusal before transport.
+
+Inspect the rejected member, measured tokens and attempt position with
+`wairu turn recovery TURN_ID`. Resume the saved turn in AVUI or with
+`--resume-turn TURN_ID` for a headless invocation. Wairu preserves saved
+tool results, the recorded cap and the pool's attempt ceiling. It skips
+a refused member on recovery only when the original input still matches
+and the interrupted request has no spending admission.
+
 #### Load nested workspace instructions
 
 `wairu-next` loads scoped guidance for new recorded Lite turns with a
@@ -1584,6 +1600,8 @@ before the provider starts a response can move the request to another member.
 The earlier hold remains in the budget. Resume with the same configuration
 and approval settings using `--resume-turn TURN_ID`. The journal supplies the
 pool. `turn show` lists its possible charge IDs while the model reply is pending.
+The [Lite pool input cap](#recover-a-budgeted-lite-pool-input-refusal)
+also applies to this entry point.
 
 With a compatible llmcore, the current native assistant request and its tool
 results must fit together on the serving route. If a recorded turn reports

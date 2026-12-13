@@ -141,8 +141,9 @@ class CodingPool:
         return cls(**record)
 
 
-async def prepare_coding_pool(client, receipts, budget_id, name, *, admitted=None, reactive=False):
+async def prepare_coding_pool(client, receipts, budget_id, name, *, admitted=None, reactive=False, input_policy=None):
     from wairu.sessions.coding_receipts import UnsettledTurn
+    from wairu.sessions.pool_input import require_pool_input_policy
 
     if getattr(client, "supports_guarded_chat_pools", False) is not True:
         raise UnsettledTurn("contract_changed", "This llmcore build lacks saved guarded pools")
@@ -150,7 +151,12 @@ async def prepare_coding_pool(client, receipts, budget_id, name, *, admitted=Non
     ledger = BudgetLedger(receipts.journal, receipts.workspace)
     guard = await asyncio.to_thread(ledger.bind, budget_id, receipts.budget_owner)
     try:
-        pool = CodingPool.preview(client, name, guard.output_limit, reactive=reactive)
+        if input_policy is not None:
+            require_pool_input_policy(client, input_policy)
+        pool = CodingPool.preview(
+            client, name, guard.output_limit, reactive=reactive or input_policy is not None,
+            bind_destinations=bool(admitted and admitted.destination_bindings()),
+        )
         if admitted is not None and admitted != pool:
             raise ValueError("The guarded pool membership, tariffs or routing policy changed")
     except UnsettledTurn:
@@ -164,6 +170,7 @@ async def bind_coding_pool(client, receipts):
     guard, pool = await prepare_coding_pool(
         client, receipts, receipts.budget_id, receipts.pool_name,
         admitted=receipts.pool, reactive=receipts.reactive_context,
+        input_policy=receipts.opened.get("pool_input_policy"),
     )
     if receipts.pool is None:
         await receipts.add("turn.pool_admitted", "", pool=asdict(pool))

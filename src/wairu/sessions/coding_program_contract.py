@@ -5,6 +5,7 @@ import re
 from uuid import UUID, uuid5
 
 from wairu.sessions.journal import JournalConflict, contract_digest
+from wairu.sessions.pool_input import coding_opening_version
 from wairu.sessions.turn_cancellation import cancellation_requested_in
 
 PROGRAM_TOOL = "run_program"
@@ -66,7 +67,7 @@ def program_effect(owner, plan_sha256):
 
 
 def program_editor_mode(opening):
-    if opening.get("task_profile_version", opening.get("version")) == ACP_PROGRAM_TURN_VERSION:
+    if opening.get("task_profile_version", coding_opening_version(opening)) == ACP_PROGRAM_TURN_VERSION:
         return "handoff" if opening.get("editor_edit_handoff") else "buffer"
     return None
 
