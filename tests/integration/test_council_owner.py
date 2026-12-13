@@ -236,9 +236,10 @@ def test_retry_ballots_recovers_the_successor_without_redispatching_the_peer(wor
     monkeypatch.setattr(print_cmd, "_create_llmcore", invalid_first)
     original = invoke([
         "council", "run", "--question", "Ship?", "--option", "A", "--option", "B", "--record", "--min-votes", "2",
-        "--seat", "lead=alpha:one", "--seat", "reviewer=beta:two", "--prompt-ballots",
-    ])
-    retry = ["council", "retry-ballots", original["council_id"], "--replace", "lead=alpha:fallback"]
+        "--seat", "lead=alpha:one", "--seat", "reviewer=beta:two", "--prompt-ballots", "--require-recommendation",
+    ], exit_code=1)
+    retry = ["council", "retry-ballots", original["council_id"], "--replace", "lead=alpha:fallback",
+             "--require-recommendation"]
     child = invoke([*retry, "--preview"])["council_id"]
     with stopped_command(workspace, retry, cut):
         pass
@@ -248,7 +249,7 @@ def test_retry_ballots_recovers_the_successor_without_redispatching_the_peer(wor
         monkeypatch.setattr(print_cmd, "_create_llmcore", install_provider(workspace, offline=True)[0])
     else:
         monkeypatch.setattr(print_cmd, "_create_llmcore", create)
-    resume = ["council", "resume", child]
+    resume = ["council", "resume", child, "--require-recommendation"]
     if cut == "first-fallback":
         [pending] = show["unconfirmed"]
         invoke(resume, error="unconfirmed outcome")

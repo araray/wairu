@@ -656,6 +656,8 @@ post_edit_evidence_paths = 0  # Set a positive path limit to include recorded po
 # context_lines = 12  # Preferred Git hunk context for new assignments. Set 3 to use the minimum.
 
 [wairu.council]
+# Return a failing CLI status until a final decision has a recommendation.
+require_recommendation = false
 # Diversity floors for ad hoc votes. A preset can set its own quorum.
 minimum_serving_routes = 2
 minimum_model_identities = 2

@@ -2151,6 +2151,84 @@ CHALLENGE = {"source": "first", "target": "second", "field": "verification",
 SEATS = ["first=p/a", "second=q/b"]
 
 
+@pytest.mark.parametrize("configured", [False, True], ids=["flag", "profile"])
+def test_council_can_require_a_recommendation(tmp_path, monkeypatch, configured):
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.trace import inspect_trace
+
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "council.toml"
+    config.write_text("[wairu.council]\nrequire_recommendation=" + str(configured).lower() + "\n")
+    trace = tmp_path / "split.jsonl"
+    gate = [] if configured else ["--require-recommendation"]
+    split, provider = run_council(
+        tmp_path, monkeypatch, SEATS, {"p:a#p": ("A", "a"), "q:b#q": ("B", "b")},
+        "--record", "--max-rounds", "2", "--trace-file", str(trace), *gate, config=config,
+    )
+    assert split.exit_code == 1, (split.output, split.exception)
+    memo = json.loads(split.stdout)
+    assert memo["status"] == "unresolved" and memo["recommendation"] is None
+    assert memo["votes"] == {"A": 1, "B": 1} and all(seat["status"] == "voted" for seat in memo["seats"])
+    assert inspect_trace(trace)["exit_code"] == 1
+    identifier = memo["council_id"]
+    journal = default_journal()
+    before = list(journal.replay(str(tmp_path), "council", identifier))
+
+    async def no_provider(*args, **kwargs):
+        raise AssertionError("Checking a closed recommendation opened a provider")
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", no_provider)
+    cli = CliRunner()
+    for command in ("show", "resume"):
+        args = ["--config", str(config), "council", command, identifier]
+        strict = cli.invoke(app, [*args, *gate])
+        assert strict.exit_code == 1 and json.loads(strict.stdout) == memo
+        report_only = cli.invoke(app, [*args, "--allow-unresolved"])
+        assert report_only.exit_code == 0 and json.loads(report_only.stdout) == memo
+    assert len(provider.calls) == 4 and list(journal.replay(str(tmp_path), "council", identifier)) == before
+
+    preview, preview_provider = run_council(
+        tmp_path, monkeypatch, SEATS, {}, "--preview-roster", *gate, config=config,
+    )
+    assert preview.exit_code == 0 and "roster_preview" in json.loads(preview.stdout) and not preview_provider.calls
+
+    decision, _ = run_council(
+        tmp_path, monkeypatch, SEATS, {"p:a#p": ("A", "a"), "q:b#q": ("A", "b")},
+        "--record", "--max-rounds", "2", *gate, config=config,
+    )
+    assert decision.exit_code == 0 and json.loads(decision.stdout)["recommendation"] == "A"
+
+
+@pytest.mark.parametrize("action", ["pass", "end"])
+def test_council_requires_a_final_recommendation_after_owner_review(tmp_path, monkeypatch, action):
+    from wairu.sessions.trace import inspect_trace
+
+    monkeypatch.chdir(tmp_path)
+    trace = tmp_path / "review.jsonl"
+    paused, provider = run_council(
+        tmp_path, monkeypatch, SEATS, {"p:a#p": ("A", "a"), "q:b#q": ("A", "b")},
+        "--max-rounds", "2", "--review-between-rounds", "--record", "--require-recommendation",
+        "--trace-file", str(trace),
+    )
+    assert paused.exit_code == 1, (paused.output, paused.exception)
+    memo = json.loads(paused.stdout)
+    assert memo["status"] == "awaiting_owner" and inspect_trace(trace)["exit_code"] == 1
+    boundary = memo["boundary"]
+    final_trace = tmp_path / "after-pass.jsonl"
+    args = ["council", "review", memo["council_id"], action, "--seal", str(boundary["seal_seq"]),
+            "--revision", str(boundary["brief_revision"]), "--require-recommendation", "--trace-file", str(final_trace)]
+    done = CliRunner().invoke(app, args)
+    if action == "end":
+        assert done.exit_code == 1, (done.output, done.exception)
+        assert "ended_by_owner" in json.loads(done.stdout)
+        assert len(provider.calls) == 2 and inspect_trace(final_trace)["exit_code"] == 1
+        return
+    assert done.exit_code == 0, (done.output, done.exception)
+    report = json.loads(done.stdout)
+    assert report["status"] == "advisory" and report["recommendation"] == "A"
+    assert len(provider.calls) == 4 and inspect_trace(final_trace)["exit_code"] == 0
+
+
 @pytest.mark.parametrize("invalid", [
     {**CHALLENGE, "target": "absent"}, {**CHALLENGE, "source": "missing"},
     {**CHALLENGE, "field": "choice"}, {**CHALLENGE, "question": " "},

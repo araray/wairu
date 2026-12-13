@@ -6374,6 +6374,16 @@ whose identity comes only from the resolved route. Ties remain unresolved.
 The default requests one advisory round. `--max-rounds 2` or `3` gives every seat
 the same sealed ballots from the preceding round. Provider charges apply per call.
 
+For scripts, add `--require-recommendation` to `council run`. The command
+prints its memo and exits 1 when the outcome is unresolved, incomplete,
+or still awaiting an owner decision. A completed recommendation exits 0.
+Roster previews also exit 0. Apply the same check to an existing Council
+with `council show ID --require-recommendation`, which reads the saved result
+offline. `resume`, `review` and `retry-ballots` accept the same option.
+Set `require_recommendation = true` under `[wairu.council]` for these commands
+to use the check by default. `--allow-unresolved` selects their standard
+status for one invocation.
+
 Concurrent rounds allow three voting requests in flight by default. Set
 `max_parallel` under `[wairu.council]` in your profile, or pass
 `--max-parallel N` for one run. Wairu binds that limit to the previewed

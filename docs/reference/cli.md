@@ -137,7 +137,7 @@ a language model or an embedder.
 | Command | Purpose | Notable subcommands |
 |---|---|---|
 | `swarm` | Read-only (and optional worktree) reviewer batches. Use `run --findings FILE` with required reads to check the worker's report. | `run`, `status`, `watch`, `attach`, `list`, `result`, `brief`, `recovery`, `resume`, `request-retry`, `stop`, `stop-worker`, `address`, `steer`, `broadcast`, `usage`, `timeline`, `reads`, `presets`, `roles`, `board`, `capacity` (40+ total; see `wairu-next swarm --help`) |
-| `council` | Operator-selected model council with a sealed memo. | `run`, `show`, `list`, `watch`, `timeline`, `resume`, `review`, `pause`, `memo`, `ballots`, `rank`, `diff`, `compare`, `usage`, `poll`, `polls`, `workgroup(s)`, `requests`, `presets`, `roles`, `sources`, `index-register`, `index-search`, `discuss`, `plan`, `inspect`, `reads` |
+| `council` | Operator-selected model council with a sealed memo. | `run`, `show`, `list`, `watch`, `timeline`, `resume`, `review`, `retry-ballots`, `pause`, `memo`, `ballots`, `rank`, `diff`, `compare`, `usage`, `poll`, `polls`, `workgroup(s)`, `requests`, `presets`, `roles`, `sources`, `index-register`, `index-search`, `discuss`, `plan`, `inspect`, `reads`. Use `--require-recommendation` on `run`, `show`, `resume`, `review` or `retry-ballots` to require a completed recommendation for exit 0. |
 | `budget` | Workspace USD budgets shared by turns, swarms and councils. | `create --usd N`, `extend`, `show ID [--attempts] [--by-workload] [--by-route]`, `list`, `quote`, `reconcile` |
 
 Launch a checked writer with `swarm run --worktree 1=ASSIGNMENT --draft-check 1=CHECK`.
