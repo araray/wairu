@@ -75,7 +75,7 @@ from wairu.repl.startup_route import (
 )
 from wairu.sessions.approval_policy import HEADLESS_APPROVAL_CATALOG_VERSION, build_approval_callback, parse_allowed_tools
 from wairu.sessions.coding_pool import bind_coding_pool
-from wairu.sessions.pool_input import coding_pool_input_limit, require_pool_input_policy
+from wairu.sessions.pool_input import configured_pool_input_limit, require_pool_input_policy
 from wairu.sessions.coding_program_contract import (
     EXIT_PROGRAM_APPROVAL_REQUIRED,
     HEADLESS_PROGRAM_TURN_VERSION,
@@ -1049,7 +1049,7 @@ def print_command(
                     resolved_prompt = receipts.opened["prompt"]
                     attachments = receipts.opened["attachments"]
                 else:
-                    pool_cap = coding_pool_input_limit(protocol_section or {}) if pool is not None else 0
+                    pool_cap = configured_pool_input_limit(protocol_section or {}) if pool is not None else 0
                     version = CODING_RECEIPT_VERSION
                     if pool is not None:
                         version = POOLED_CODING_RECEIPT_VERSION
@@ -1621,8 +1621,8 @@ async def _run_headless(
             if opening_to_record is not None:
                 opening_to_record["private_council_scope"] = council_source.recorded_scope()
         if opening_to_record is not None:
-            if opening_to_record.get("pool_input_limit"):
-                opening_to_record["pool_input_policy"] = require_pool_input_policy(llmcore)
+            if input_limit := opening_to_record.get("pool_input_limit"):
+                opening_to_record["pool_input_policy"] = require_pool_input_policy(llmcore, input_limit=input_limit)
             await _open_headless_turn(receipts, opening_to_record)
         if receipts and recorder and receipts.opened:
             from wairu.sessions.trace_catalog import index_capture

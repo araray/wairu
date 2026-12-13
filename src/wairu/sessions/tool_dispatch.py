@@ -49,7 +49,7 @@ from contextlib import aclosing, contextmanager, nullcontext
 
 from wairu.sessions.stream_idle import DEFAULT_STREAM_IDLE_SECONDS
 from wairu.sessions.context_retry_evidence import record_context_rejection
-from wairu.sessions.pool_input import coding_opening_version
+from wairu.sessions.pool_input import MODEL_WINDOW_INPUT_LIMIT, coding_opening_version, configured_pool_input_limit
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial, wraps
@@ -5725,7 +5725,7 @@ class ToolDispatcher:
         if pool_input_limit:
             from llmcore.context.recovery import ContextRecovery, LocalInputLimitRejection
 
-            self._require_pool_input_policy(receipts.opened["pool_input_policy"])
+            self._require_pool_input_policy(receipts.opened["pool_input_policy"], input_limit=pool_input_limit)
         if reactive or pool_input_limit:
             from llmcore.context import ContextRequestRejected, ContextRetryRefused
 
@@ -5925,9 +5925,9 @@ class ToolDispatcher:
             pool_walk = False
             if pool_input_limit:
                 recovery = prepared_options.get("context_recovery")
-                policy = replace(recovery, max_input_tokens=pool_input_limit) if recovery else ContextRecovery(
-                    max_input_tokens=pool_input_limit,
-                )
+                limit = ({"enforce_input_window": True} if pool_input_limit == MODEL_WINDOW_INPUT_LIMIT
+                         else {"max_input_tokens": pool_input_limit})
+                policy = replace(recovery, **limit) if recovery else ContextRecovery(**limit)
                 prepared_options = {**prepared_options, "context_recovery": policy}
                 pool_walk = not (policy.retry_after or policy.target or policy.image_limits)
             retry = receipts.context_retry
@@ -5991,7 +5991,7 @@ class ToolDispatcher:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "feedback_reuse": feedback_reuse})
             if pool_input_limit:
                 if replay_basis is None:
-                    raise UnsettledTurn("contract_changed", "A capped worker pool requires a replayable native input")
+                    raise UnsettledTurn("contract_changed", "Pool input fallback requires replayable native input")
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "pool_input_limit": pool_input_limit})
             replay_pin = contract_digest(replay_basis) if replay_basis is not None else None
             parts = replay_parts(replay_basis) if replay_basis is not None else None
@@ -9753,15 +9753,15 @@ class ToolDispatcher:
             return max(output_limit, default)
         return None
 
-    def _require_pool_input_policy(self, expected=None) -> str:
+    def _require_pool_input_policy(self, expected=None, *, input_limit=None) -> str:
         from wairu.sessions.pool_input import require_pool_input_policy
 
         pool = self._coding_pool
         if (pool is None or self._spend_guard is None or not pool.destination_bindings()
                 or not _accepts_kwarg(self._llmcore.chat, "guarded_pool_input_recovery")
                 or not self._supports_chat_field("require_guarded_context")):
-            raise UnsettledTurn("contract_changed", "A capped pool requires pinned destinations and native context fallback")
-        return require_pool_input_policy(self._llmcore, expected)
+            raise UnsettledTurn("contract_changed", "Pool input fallback requires pinned destinations and native recovery")
+        return require_pool_input_policy(self._llmcore, expected, input_limit=input_limit)
 
     def worker_guarded_context_policy(self, protocol) -> dict[str, bool | int | str]:
         opening = protocol.get("require_guarded_opening_input", True)
@@ -9773,13 +9773,11 @@ class ToolDispatcher:
             raise ValueError("wairu.protocol.require_guarded_feedback_input must be a boolean")
         if type(steering) is not bool:
             raise ValueError("wairu.protocol.retain_delivered_worker_steering must be a boolean")
-        cap = protocol.get("worker_pool_input_limit", 0) if self._coding_pool is not None else 0
-        if type(cap) is not int or cap < 0:
-            raise ValueError("wairu.protocol.worker_pool_input_limit must be a nonnegative integer")
+        cap = configured_pool_input_limit(protocol, "worker_pool_input_limit") if self._coding_pool is not None else 0
         if cap:
             if not opening:
                 raise ValueError("A capped worker pool requires wairu.protocol.require_guarded_opening_input")
-            policy = {"pool_input_limit": cap, "pool_input_policy": self._require_pool_input_policy()}
+            policy = {"pool_input_limit": cap, "pool_input_policy": self._require_pool_input_policy(input_limit=cap)}
         else:
             policy = {}
         if opening and self._supports_chat_field("require_guarded_context"):

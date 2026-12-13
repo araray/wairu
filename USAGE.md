@@ -890,17 +890,22 @@ Separate model-using tools have their own enrollment.
 
 #### Recover a budgeted Lite pool input refusal
 
-Set `wairu.protocol.coding_pool_input_limit` to a positive estimated-token cap
-for new foreground Lite turns with `--record-turns` or `--record-turn`,
-`--budget`, and `--pool`. Use a pool whose routing enables
-`reroute_on_context_overflow`. Wairu records the cap at the turn's
-start and can move the same step to another admitted member after
-a proved input refusal before transport.
+Set `wairu.protocol.coding_pool_input_limit` for new foreground Lite turns
+with `--record-turns` or `--record-turn`, `--budget`, and `--pool`. Use a
+positive estimated-token cap or set it to `"model-window"` to use each
+member's resolved window after reserving space for its response. The same
+option is available as `wairu.protocol.worker_pool_input_limit` for guarded
+Lite Swarm workers. Set either value to `0` to disable the check for new
+turns. Use a pool whose routing enables `reroute_on_context_overflow`.
+
+Wairu records the input limit policy at the turn's start and can move the
+same step to another admitted member after a proved input refusal before
+transport.
 
 Inspect the rejected member, measured tokens and attempt position with
 `wairu turn recovery TURN_ID`. Resume the saved turn in AVUI or with
 `--resume-turn TURN_ID` for a headless invocation. Wairu preserves saved
-tool results, the recorded cap and the pool's attempt ceiling. It skips
+tool results, the recorded input policy and the pool's attempt ceiling. It skips
 a refused member on recovery only when the original input still matches
 and the interrupted request has no spending admission.
 

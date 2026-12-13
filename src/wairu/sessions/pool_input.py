@@ -3,6 +3,7 @@
 from wairu.sessions.journal import contract_digest
 
 CAPPED_CODING_POOL_TURN_VERSION = 53
+MODEL_WINDOW_INPUT_LIMIT = "model-window"
 
 
 def coding_opening_version(opening):
@@ -12,21 +13,28 @@ def coding_opening_version(opening):
     return version
 
 
-def coding_pool_input_limit(protocol):
-    cap = protocol.get("coding_pool_input_limit", 0)
-    if type(cap) is not int or cap < 0:
-        raise ValueError("wairu.protocol.coding_pool_input_limit must be a nonnegative integer")
-    return cap
+def valid_pool_input_limit(limit):
+    return (type(limit) is int and limit > 0) or limit == MODEL_WINDOW_INPUT_LIMIT
 
 
-def require_pool_input_policy(client, expected=None):
+def configured_pool_input_limit(protocol, key="coding_pool_input_limit"):
+    limit = protocol.get(key, 0)
+    if not (type(limit) is int and limit == 0) and not valid_pool_input_limit(limit):
+        raise ValueError(f'wairu.protocol.{key} must be a nonnegative integer or "{MODEL_WINDOW_INPUT_LIMIT}"')
+    return limit
+
+
+def require_pool_input_policy(client, expected=None, *, input_limit=None):
     from wairu.sessions.coding_receipts import UnsettledTurn
 
     routing = getattr(client, "routing", None)
     settings = routing.settings() if routing is not None else {}
     if (getattr(client, "supports_guarded_pool_input_recovery", False) is not True
             or not settings.get("reroute_on_context_overflow")):
-        raise UnsettledTurn("contract_changed", "A capped pool requires native context fallback")
+        raise UnsettledTurn("contract_changed", "A pool input limit requires native context fallback")
+    if (input_limit == MODEL_WINDOW_INPUT_LIMIT
+            and getattr(client, "supports_guarded_pool_window_recovery", False) is not True):
+        raise UnsettledTurn("contract_changed", "This llmcore build cannot enforce each pool member's input window")
     policy = contract_digest(settings)
     if expected is not None and policy != expected:
         raise UnsettledTurn("contract_changed", "The recorded pool routing policy changed")
@@ -36,12 +44,16 @@ def require_pool_input_policy(client, expected=None):
 def local_input_proof(record, cap):
     from llmcore.context.recovery import LocalInputLimitRejection
 
-    if cap and "preparation_source" in record:
+    if not valid_pool_input_limit(cap):
+        raise ValueError("A pool input refusal requires a recorded input limit")
+    if "preparation_source" in record:
         from llmcore.context.recovery import PreparationInputRejection
 
         return PreparationInputRejection(**record)
     proof = LocalInputLimitRejection(**record)
-    if not cap or proof.input_limit != min(cap, max(0, proof.context_window - proof.reserved_tokens)):
+    available = max(0, proof.context_window - proof.reserved_tokens)
+    expected = available if cap == MODEL_WINDOW_INPUT_LIMIT else min(cap, available)
+    if proof.input_limit != expected:
         raise ValueError("Native input rejection differs from its admitted limit")
     return proof
 

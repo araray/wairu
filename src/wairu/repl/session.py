@@ -2253,16 +2253,16 @@ class REPLSession:
                     )
                 budget_fields["budget_id"] = self._recorded_budget
                 if self.recorded_pool_name:
-                    from wairu.sessions.pool_input import coding_pool_input_limit, require_pool_input_policy
+                    from wairu.sessions.pool_input import configured_pool_input_limit, require_pool_input_policy
 
-                    cap = coding_pool_input_limit(protocol)
-                    input_policy = require_pool_input_policy(self._llmcore) if cap else None
+                    cap = configured_pool_input_limit(protocol)
+                    input_policy = require_pool_input_policy(self._llmcore, input_limit=cap) if cap else None
                     admitted = self._recorded_pool
                     if cap and admitted and not admitted.destination_bindings():
                         admitted = admitted.bind_destinations(self._llmcore)
                     spending = await prepare_coding_pool(
                         self._llmcore, receipts, self._recorded_budget, self.recorded_pool_name,
-                        admitted=admitted, reactive=reactive, input_policy=input_policy,
+                        admitted=admitted, reactive=reactive, input_policy=input_policy, input_limit=cap,
                     )
                     budget_fields.update(pool_name=self.recorded_pool_name, budget_pool=asdict(spending[1]))
                     if cap:

@@ -141,7 +141,9 @@ class CodingPool:
         return cls(**record)
 
 
-async def prepare_coding_pool(client, receipts, budget_id, name, *, admitted=None, reactive=False, input_policy=None):
+async def prepare_coding_pool(
+    client, receipts, budget_id, name, *, admitted=None, reactive=False, input_policy=None, input_limit=None,
+):
     from wairu.sessions.coding_receipts import UnsettledTurn
     from wairu.sessions.pool_input import require_pool_input_policy
 
@@ -152,7 +154,7 @@ async def prepare_coding_pool(client, receipts, budget_id, name, *, admitted=Non
     guard = await asyncio.to_thread(ledger.bind, budget_id, receipts.budget_owner)
     try:
         if input_policy is not None:
-            require_pool_input_policy(client, input_policy)
+            require_pool_input_policy(client, input_policy, input_limit=input_limit)
         pool = CodingPool.preview(
             client, name, guard.output_limit, reactive=reactive or input_policy is not None,
             bind_destinations=bool(admitted and admitted.destination_bindings()),
@@ -171,6 +173,7 @@ async def bind_coding_pool(client, receipts):
         client, receipts, receipts.budget_id, receipts.pool_name,
         admitted=receipts.pool, reactive=receipts.reactive_context,
         input_policy=receipts.opened.get("pool_input_policy"),
+        input_limit=receipts.opened.get("pool_input_limit"),
     )
     if receipts.pool is None:
         await receipts.add("turn.pool_admitted", "", pool=asdict(pool))

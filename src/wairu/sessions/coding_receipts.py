@@ -207,7 +207,7 @@ from wairu.sessions.tool_outcomes import (
 )
 from wairu.sessions.tool_routes import ToolRoute
 from wairu.sessions.turn_pausing import PAUSE_FENCED, require_no_pause
-from wairu.sessions.pool_input import CAPPED_CODING_POOL_TURN_VERSION, coding_opening_version
+from wairu.sessions.pool_input import CAPPED_CODING_POOL_TURN_VERSION, coding_opening_version, valid_pool_input_limit
 from wairu.sessions.turn_usage import valid_model_usage
 
 CODING_RECEIPT_VERSION = 2
@@ -762,7 +762,7 @@ class CodingReceipts(JournalWriter):
                 or self.inflight is None or self.inflight != body["step"]
                 or current.get("sequence") != body["attempt_sequence"] or not current.get("replay_pin")
                 or not (current.get("completion") or {}).get("spend")):
-            raise ValueError("A Lite pool input refusal requires its original capped request")
+            raise ValueError("A Lite pool input refusal requires its original guarded request")
         proof = local_input_proof(body["rejection"], self.opened.get("pool_input_limit"))
         self.pool.offer({"provider": proof.provider, "instance": proof.instance, "model": proof.model})
         member = (proof.instance, proof.model)
@@ -855,7 +855,7 @@ class CodingReceipts(JournalWriter):
             version = coding_opening_version(body)
             if body.get("version") == CAPPED_CODING_POOL_TURN_VERSION:
                 if (self.category != "coding" or not _valid_digest(body.get("pool_input_policy"))
-                        or type(body.get("pool_input_limit")) is not int or body["pool_input_limit"] <= 0
+                        or not valid_pool_input_limit(body.get("pool_input_limit"))
                         or not body.get("pool_name") or not body.get("budget_id")):
                     raise ValueError("Invalid capped coding pool opening")
             elif self.category == "coding" and any(
@@ -865,8 +865,8 @@ class CodingReceipts(JournalWriter):
             if self.category == "swarm-turn":
                 version = guarded_worker_context_version(body)
             if body.get("version") == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION and (
-                version not in GUARDED_WORKER_CONTEXT_VERSIONS or type(body.get("pool_input_limit")) is not int
-                or body["pool_input_limit"] <= 0 or body.get("guarded_worker_profile_version") != POOLED_CODING_RECEIPT_VERSION
+                version not in GUARDED_WORKER_CONTEXT_VERSIONS or not valid_pool_input_limit(body.get("pool_input_limit"))
+                or body.get("guarded_worker_profile_version") != POOLED_CODING_RECEIPT_VERSION
                 or not isinstance(pool_policy := body.get("pool_input_policy"), str)
                 or not re.fullmatch("[a-f0-9]{64}", pool_policy)
             ):

@@ -23,11 +23,12 @@ from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
-@pytest.mark.parametrize(("measurement", "boundary"), [
-    ("native", "live"), ("native", "restart"), ("native", "exhausted"),
-    ("preparation", "restart"), ("preparation", "exhausted"),
+@pytest.mark.parametrize(("measurement", "boundary", "input_limit"), [
+    ("native", "live", 8000), ("native", "restart", 8000), ("native", "exhausted", 8000),
+    ("preparation", "restart", 8000), ("preparation", "exhausted", 8000),
+    ("native", "restart", "model-window"), ("native", "exhausted", "model-window"),
 ])
-def test_guarded_lite_pool_retains_a_native_feedback_input_refusal(tmp_path, measurement, boundary):
+def test_guarded_lite_pool_retains_a_native_feedback_input_refusal(tmp_path, measurement, boundary, input_limit):
     from benchmarks import replacement as fixture
     from tests.integration.test_repl_route_picker import Script
     from wairu.sessions.spending import BudgetLedger
@@ -85,8 +86,9 @@ next_main()
         if source_path := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = source_path
         profile = Path(flags[1])
+        setting = f"worker_pool_input_limit={json.dumps(input_limit)}"
         config = profile.read_text() + (
-            'worker_pool_input_limit=8000\n'
+            f'{setting}\n'
             'compact_tool_annotations=false\n'
             '\n[routing]\nreroute_on_context_overflow=true\n'
             '\n[providers.peer]\ntype="deepseek"\napi_key="fixture"\n'
@@ -129,13 +131,16 @@ next_main()
             if measurement == "preparation":
                 assert offer["pool_input_preflight"]["preparation_source"] == "tool_feedback"
             cutoff.unlink()
-            profile.write_text(config.replace("worker_pool_input_limit=8000", "worker_pool_input_limit=0"))
+            profile.write_text(config.replace(setting, "worker_pool_input_limit=0"))
             code, output, error = invoke("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         [stream] = journal.streams(str(workspace), "swarm-turn")
         events = list(journal.replay(str(workspace), "swarm-turn", stream["id"]))
+        assert events[0]["body"]["pool_input_limit"] == input_limit
         [refusal] = [event for event in events if event["kind"] == "attempt.pool_input_refused"]
         proof = refusal["body"]["rejection"]
         assert refusal["body"]["step"] == 1 and proof["context_window"] == 900
+        if input_limit == "model-window":
+            assert proof["input_limit"] == max(0, proof["context_window"] - proof["reserved_tokens"])
         if measurement == "preparation":
             from wairu.sessions.trace_timeline import format_timeline_entry, project_coding_timeline
 

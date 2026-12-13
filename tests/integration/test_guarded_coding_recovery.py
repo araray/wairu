@@ -1519,8 +1519,11 @@ def kill_at_spend_cut(harness, cut, args, *, interactive=False, expected_calls=1
         child.stdout.close()
 
 
-@pytest.mark.parametrize("surface", ["headless", "avui", "headless-verifier"])
-def test_capped_foreground_pool_resumes_the_saved_edit_feedback(tmp_path, surface):
+@pytest.mark.parametrize(("surface", "input_limit"), [
+    ("headless", 8000), ("avui", 8000), ("headless-verifier", 8000),
+    ("headless-verifier", "model-window"), ("avui", "model-window"),
+])
+def test_capped_foreground_pool_resumes_the_saved_edit_feedback(tmp_path, surface, input_limit):
     from benchmarks.replacement import native_feedback
     from llmcore.sessions.completion import pooled_spend_attempt
     from wairu.sessions.journal import SessionJournal
@@ -1536,9 +1539,10 @@ def test_capped_foreground_pool_resumes_the_saved_edit_feedback(tmp_path, surfac
         )
     if interactive:
         pytest.importorskip("avui")
+    setting = f"coding_pool_input_limit={json.dumps(input_limit)}"
     with guarded_coding(
         tmp_path, "kimi", "moonshot-v1-8k", pool=True, primary_serves=True,
-        settings="coding_pool_input_limit=8000\n", verifier=verifier,
+        settings=setting + "\n", verifier=verifier,
     ) as harness:
         cli = harness.cli
         budget = cli("budget", "create", "--usd", "2", "--max-output-tokens", "100")["budget_id"]
@@ -1582,7 +1586,7 @@ def test_capped_foreground_pool_resumes_the_saved_edit_feedback(tmp_path, surfac
         assert proof["input_tokens"] > proof["input_limit"] == 0
 
         with harness.config.open() as config:
-            updated = config.read().replace("coding_pool_input_limit=8000", "coding_pool_input_limit=0")
+            updated = config.read().replace(setting, "coding_pool_input_limit=0")
         harness.config.write_text(updated)
         if not interactive:
             answer = cli(*headless, "--resume-turn", turn)
@@ -1607,6 +1611,7 @@ def test_capped_foreground_pool_resumes_the_saved_edit_feedback(tmp_path, surfac
         assert assistant == ("call", "edit_file") and result[0] == "reply" and result[2] is False
         events = journal.events(workspace, "coding", turn)
         assert events[-1]["kind"] == "turn.closed"
+        assert events[0]["body"]["pool_input_limit"] == input_limit
         assert sum(event["kind"] == "effect.started" for event in events) == (2 if verifier else 1)
         [refusal] = [event for event in events if event["kind"] == "attempt.pool_input_refused"]
         assert refusal["seq"] == proof["at"]
