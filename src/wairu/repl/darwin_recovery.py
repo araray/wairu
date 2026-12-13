@@ -200,7 +200,7 @@ async def start_recorded_darwin(
     effort: str | None, listed_effort: bool, verifier: DarwinCompletionCheck | None, options: dict,
     display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
 ) -> str:
-    from wairu.sessions.darwin_attempts import native_context_receipts
+    from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
 
     cfg = session._wairu_config_section("darwin")
     if attached_submission is not None:
@@ -221,6 +221,7 @@ async def start_recorded_darwin(
     limits = DarwinHeadlessLimits.from_config(cfg, surface="repl")
     darwin_config = {"headless_resume_snapshot": cfg.get("headless_resume_snapshot", {}),
                      "native_context_receipts": native_context_receipts(cfg),
+                     "max_phase_input_tokens": phase_input_limit(cfg),
                      "reviewed_edit_preview_bytes": edit_preview_bytes(cfg),
                      "reviewed_file_undo_bytes": reviewed_file_undo_bytes(cfg)}
     share_reviews = cfg.get("repl_share_approvals", False)
@@ -738,7 +739,8 @@ async def _drive(session, manager, recording, route, check) -> str:
             message += f"\n{BREAKER_LABELS[result.breaker_reason]}."
         if reason in ("approval_changed", "effect_outcome_unknown", "effect_checkpoint_failed", "steering_changed", "provider_resend_changed",
                       "attempt_checkpoint_failed", "awaiting_question", "question_changed",
-                      "guarded_parent_changed", "guarded_reply_unconfirmed", "budget_denied") and result.error:
+                      "guarded_parent_changed", "guarded_reply_unconfirmed", "budget_denied",
+                      "context_input_limit", "limits_unavailable") and result.error:
             message += f"\n{result.error}"
         if result.provider_failure:
             from wairu.sessions.provider_failure import format_provider_failure

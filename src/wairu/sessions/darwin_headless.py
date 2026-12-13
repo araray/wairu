@@ -50,7 +50,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
-from wairu.sessions.darwin_attempts import native_context_receipts
+from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
 
 if TYPE_CHECKING:
     from wairu.sessions.darwin_check import DarwinCompletionCheck
@@ -173,6 +173,7 @@ async def run_headless_darwin_turn(
     swarm_retry: tuple[str, dict] | None = None,
     private_council=None,
     parent_spend=None,
+    max_phase_input_tokens: int = 0,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -709,6 +710,8 @@ async def run_headless_darwin_turn(
         steering=steering,
         parent_spend=parent_spend,
         capture_native_input=recording is not None and native_context_receipts(recording.opening["darwin_config"]),
+        max_phase_input_tokens=(phase_input_limit(recording.opening["darwin_config"])
+                                if recording is not None else max_phase_input_tokens),
         **({"tally": interactive.tally, "observer_factory": interactive.observer_factory,
             "attempt_writer": interactive.attempt_writer, "on_tool_outcome": publish,
             "interactive_recording": recording} if interactive else {}),

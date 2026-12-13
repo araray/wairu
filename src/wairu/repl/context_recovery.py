@@ -98,6 +98,7 @@ def inspect_context_recovery(journal, workspace: str, parent: str, session_id: s
 
 
 def _darwin_recovery(db, journal, workspace, parent, turn_id):
+    from wairu.sessions.darwin_attempts import format_input_refusal
     from wairu.sessions.darwin_recording import DarwinRecording
     from wairu.sessions.recorded_provider import format_native_input
 
@@ -119,6 +120,9 @@ def _darwin_recovery(db, journal, workspace, parent, turn_id):
             rows.append(format_native_input(peak["estimate"]))
     else:
         rows.append("No prepared wire input is recorded for this turn.")
+    if proof := turn.last_input_preflight():
+        rows.append(f"Request #{proof['attempt']} · {proof['phase'].replace('_', ' ')} · receipt {proof['sequence']}")
+        rows.append(format_input_refusal(proof["rejection"]))
     if pending := turn.unconfirmed_provider_attempt:
         rows.append(f"Request #{pending} is awaiting a verified model result.")
     rows.append(f"Full receipt status · wairu turn show {turn_id}")

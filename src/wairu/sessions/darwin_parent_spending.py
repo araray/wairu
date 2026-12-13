@@ -267,6 +267,13 @@ class DarwinParentSpending:
     def provider(self, instance):
         return self._client.get_provider(instance)
 
+    def output_limit(self, binding):
+        return _route_scope(self._scope, binding)["quote"]["output_limit"]
+
+    def check_input_refusal(self, binding, db):
+        if self._ledger.attempt_state_in(db, self._scope["budget"], self._guard.owner, binding["key"]) is not None:
+            raise ValueError("A local Darwin input refusal cannot have a spending admission.")
+
     def already_completed(self, binding):
         return self._recording.attempts[binding["number"]]["outcome"] == "completed"
 

@@ -311,6 +311,33 @@ class _MeteredDarwinProvider:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._provider, name)
 
+    def _input_options(self, adapter, instance, model, wire, *, output_limit=None):
+        if not self._usage.max_phase_input_tokens:
+            return {}
+        from llmcore.context.recovery import ContextRecovery, supports_recovery_dispatch
+        from llmcore.models import ContextPreparationDetails
+
+        if not instance or not supports_recovery_dispatch(adapter, model, stream=bool(wire.get("stream"))):
+            raise DarwinStop("limits_unavailable", "This route cannot enforce a native Darwin input limit.")
+        window, known = adapter.describe_max_context_length(model)
+        if output_limit is None:
+            output_limit = next((wire[key] for key in ("max_completion_tokens", "max_tokens", "max_output_tokens")
+                                 if type(wire.get(key)) is int and wire[key] > 0), 0)
+        return {
+            "context_recovery": ContextRecovery(max_input_tokens=self._usage.max_phase_input_tokens),
+            "observed_context": ContextPreparationDetails(
+                max_tokens_for_model=window, max_context_length=window,
+                max_context_length_source="provider" if known else "default",
+                reserved_response_tokens=output_limit,
+            ),
+        }
+
+    def _stop_on_input_refusal(self, exc):
+        if refusal := self._usage.input_refusal(exc):
+            from wairu.sessions.darwin_attempts import format_input_refusal
+
+            raise DarwinStop("context_input_limit", format_input_refusal(refusal)) from exc
+
     async def chat_completion(self, *, model: str, **kwargs: Any) -> Any:
         self._native_input = None
         steering = self._usage.steering
@@ -331,6 +358,7 @@ class _MeteredDarwinProvider:
                 return await self._guarded_chat(model, kwargs, wire_kwargs, native_budget)
             except Exception as exc:
                 raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not record the guarded Darwin phase.") from exc
+        input_options = self._input_options(self._provider, self._instance, model, wire_kwargs)
         self._usage.admit_model_attempt()
         checkpoint = self._usage.fly_attempts
         exact_resend = steering is not None and steering.matching_resend_pending
@@ -354,14 +382,14 @@ class _MeteredDarwinProvider:
         failure = None
         async with self._usage.live_phase(number) as progress:
             try:
-                if self._request is None:
+                if self._request is None and not input_options:
                     reply = await self._provider.chat_completion(model=model, **wire_kwargs)
                 else:
                     from llmcore.routing.scheduling import call_provider
 
                     reply = await call_provider(
                         self._provider, schedule=None, model=model, instance=self._instance,
-                        observations=self._request, **wire_kwargs,
+                        observations=self._request, **input_options, **wire_kwargs,
                     )
                 response = reply if native_budget is None else await _collect_native_decision(
                     self._provider, reply, self._request.latest if self._request is not None else None,
@@ -372,13 +400,14 @@ class _MeteredDarwinProvider:
                 return response
             except BaseException as exc:
                 failure = exc
+                self._stop_on_input_refusal(exc)
                 if exact_resend and isinstance(exc, Exception):
                     raise DarwinStop("provider_resend_failed") from exc
                 raise
             finally:
                 try:
                     record = self._usage.observe(self._provider.get_name(), model, response, instance=self._instance,
-                                                 phase=self._phase, elapsed_ns=monotonic_ns() - started, failure=failure,
+                                                 phase=self._phase.replace(".", "_"), elapsed_ns=monotonic_ns() - started, failure=failure,
                                                  usage_currency=getattr(self._provider, "usage_cost_currency", None))
                     if self._native_input is not None:
                         record["native_input"] = self._native_input
@@ -466,6 +495,7 @@ class _MeteredDarwinProvider:
         spend = self._usage.parent_spend
         provider, instance, model = spend.route(binding)
         adapter = spend.provider(instance)
+        input_options = self._input_options(adapter, instance, model, wire, output_limit=spend.output_limit(binding))
         trace = self._usage.trace
         link = trace.darwin_request_link(self._request) if trace is not None and self._request is not None else None
         extra = {PARENT_ATTEMPT: binding}
@@ -493,7 +523,7 @@ class _MeteredDarwinProvider:
                 reply = await call_provider(adapter, schedule=spend.schedule, model=model, instance=instance,
                                             observations=self._request,
                                             guarded_attempt=spend.attempt(binding, read_native_input=self._single_exchange_input),
-                                            **wire)
+                                            **input_options, **wire)
                 if native_budget is not None:
                     await _collect_native_decision(
                         adapter, reply, self._request.latest if self._request is not None else None, native_budget,
@@ -502,6 +532,7 @@ class _MeteredDarwinProvider:
                 response, _ = await spend.confirmed(binding, recover=False)
             except BaseException as exc:
                 failure = exc
+                self._stop_on_input_refusal(exc)
                 rejected = spend.pool is not None and pooled_fallback_error(exc) is not None
                 if not rejected and isinstance(exc, Exception):
                     self._stop_guarded_request(exc)
@@ -554,6 +585,8 @@ class _MeteredDarwinProvider:
         provider, instance, model = spend.route(binding)
         record = self._usage.observe(provider, model, response, instance=instance,
                                      phase=self._phase.replace(".", "_"), elapsed_ns=elapsed, failure=failure)
+        if "input_refusal" in record:
+            guard = partial(spend.check_input_refusal, binding)
         estimate = native_input if recovering else self._native_input
         if estimate is not None:
             record["native_input"] = estimate
@@ -852,6 +885,7 @@ class DarwinUsage:
         steering: DarwinSteering | None = None,
         parent_spend: Any = None,
         interactive_recording: DarwinRecording | None = None, capture_native_input: bool = False,
+        max_phase_input_tokens: int = 0,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -875,6 +909,7 @@ class DarwinUsage:
         self.parent_spend = parent_spend
         self.interactive_recording = interactive_recording
         self.capture_native_input = capture_native_input
+        self.max_phase_input_tokens = max_phase_input_tokens
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
         self._started_model_attempts = 0
@@ -925,18 +960,29 @@ class DarwinUsage:
             _workspace_state.reset(workspace_token)
             _usage_observer.reset(token)
 
+    def input_refusal(self, failure):
+        if self.max_phase_input_tokens and isinstance(failure, Exception):
+            from llmcore.context.recovery import ContextRequestRejected, LocalInputLimitRejection
+
+            if isinstance(failure, ContextRequestRejected) and isinstance(failure.receipt, LocalInputLimitRejection):
+                return failure.receipt.record()
+        return None
+
     def observe(self, provider: str, model: str, response: Any, *, instance: str | None = None,
                 phase: str = "", elapsed_ns: int = 0, failure: BaseException | None = None,
                 usage_currency: str | None = None) -> dict[str, Any]:
         # An exhausted retry or a cancelled request can lack usage evidence.
         from wairu.sessions.provider_failure import provider_failure_metadata
 
-        self.failure = provider_failure_metadata(failure, observed_failure=True) if isinstance(failure, Exception) else None
-        outcome = "failed" if self.failure else "interrupted" if failure is not None else "completed"
+        refusal = self.input_refusal(failure)
+        self.failure = (provider_failure_metadata(failure, observed_failure=True)
+                        if isinstance(failure, Exception) and refusal is None else None)
+        outcome = "failed" if self.failure or refusal else "interrupted" if failure is not None else "completed"
         record = {
             "provider": provider, "model": model, "timestamp": datetime.now(timezone.utc).isoformat(),
             "configured_instance": instance, "phase": phase, "elapsed_ns": elapsed_ns,
             "outcome": outcome, "failure": self.failure,
+            **({"input_refusal": refusal} if refusal is not None else {}),
         }
         try:
             from llmcore.agents.cognitive.phases.usage import extract_usage
@@ -970,7 +1016,7 @@ class DarwinUsage:
 
     def add(self, record: dict[str, Any]) -> None:
         self.records.append(record)
-        if self._tally is None:
+        if self._tally is None or "input_refusal" in record:
             return
         route = UsageRoute.observed(record["provider"], record["model"], record.get("configured_instance"))
         self._tally.record_reported_fee(record.get("reported_cost_usd"), route=route)
@@ -992,9 +1038,10 @@ class DarwinUsage:
         return {
             "model_attempts": len(records),
             "unmetered_attempts": sum(
-                not (row.get("total_tokens") or row.get("prompt_tokens") or row.get("completion_tokens"))
+                not (row.get("input_refusal") or row.get("total_tokens") or row.get("prompt_tokens") or row.get("completion_tokens"))
                 for row in records
             ),
+            **({"input_refusals": refused} if (refused := sum("input_refusal" in row for row in records)) else {}),
             "input_tokens": sum(row.get("prompt_tokens", 0) for row in records),
             "output_tokens": sum(row.get("completion_tokens", 0) for row in records),
             "total_tokens": sum(map(attempt_total_tokens, records)),

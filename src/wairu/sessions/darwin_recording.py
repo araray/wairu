@@ -12,10 +12,17 @@ from uuid import UUID
 
 from wairu.sessions.compiler_feedback import valid_compiler_locations
 from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, pending_interactive_darwin_in
+from wairu.sessions.darwin_attempts import (
+    INPUT_PREFLIGHT,
+    NATIVE_INPUT,
+    format_input_refusal,
+    native_context_receipts,
+    phase_input_limit,
+    read_fly_attempts,
+)
+from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
-from wairu.sessions.darwin_attempts import NATIVE_INPUT, native_context_receipts, read_fly_attempts
-from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND
 from wairu.sessions.darwin_retry import (
     REQUEST_PIN,
     RESEND_OF,
@@ -165,6 +172,7 @@ class DarwinRecording:
         self.attempts: dict[int, dict] = {}
         self.attempt_sequences: dict[int, int] = {}
         self.native_inputs: dict[int, dict] = {}
+        self.input_preflights: dict[int, dict] = {}
         self.parent_attempts: dict[int, dict] = {}
         self.parent_rejections: dict[int, dict] = {}
         self.parent_steering: dict[int, dict] = {}
@@ -358,6 +366,7 @@ class DarwinRecording:
                 elif {"private_council_scope", "private_council_deadline"} & body.keys():
                     raise ValueError("Unexpected Council authority in this headless Darwin recording.")
             config = body.get("darwin_config", {})
+            phase_input_limit(config)
             if "reviewed_edit_preview_bytes" in config:
                 from wairu.sessions.darwin_approval import edit_preview_bytes
 
@@ -515,6 +524,8 @@ class DarwinRecording:
                     if "structured_outcome" in body:
                         self.response_contract.check_outcome(body["structured_outcome"])
                 saved = read_fly_attempts(body, self.writer.workspace, self.session_id)
+                if INPUT_PREFLIGHT in body:
+                    self._save_input_preflight(body, saved, sequence)
                 if NATIVE_INPUT in body:
                     context = body[NATIVE_INPUT]
                     latest = saved["recent"][-1] if saved and saved["recent"] else {}
@@ -1063,6 +1074,7 @@ class DarwinRecording:
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
             **({"last_native_input": context} if (context := self.last_native_input()) else {}),
+            **({"last_context_preflight": preflight} if (preflight := self.last_input_preflight()) else {}),
             **({"native_input_summary": totals} if (totals := self.native_input_summary()) else {}),
             "pending_provider_at": self.unconfirmed_provider_attempt,
             **({"parent_budget_id": scope["budget"], **({"parent_pool": scope["pool"]["name"]} if "pool" in scope else {})}
@@ -1148,6 +1160,9 @@ class DarwinRecording:
         return None
 
     def check_resume_boundary(self):
+        if preflight := self.last_input_preflight():
+            raise ValueError(f"{format_input_refusal(preflight['rejection'])} "
+                             "The turn keeps its original limit. Start a new turn with less input or a higher limit.")
         if self.extra.get("session_start") == "started":
             raise ValueError("Recorded Darwin startup was interrupted during session hooks. Review their effects before a new turn.")
         if self.extra.get("pending_verifier"):
@@ -1195,6 +1210,36 @@ class DarwinRecording:
 
         return FlyDarwinAttempts(self, Path(self.writer.workspace), self.session_id, self.extra)
 
+    def _save_input_preflight(self, body, saved, sequence):
+        from llmcore.context.recovery import LocalInputLimitRejection
+
+        proof = body[INPUT_PREFLIGHT]
+        latest = saved["recent"][-1] if saved and saved["recent"] else {}
+        cap = phase_input_limit(self.opening["darwin_config"])
+        if (
+            not cap or not isinstance(proof, dict) or proof.keys() != {"attempt", "rejection"}
+            or type(number := proof["attempt"]) is not int or number != latest.get("number")
+            or self.attempts.get(number, {}).get("outcome") != "started" or number in self.input_preflights
+            or latest.get("outcome") != "failed" or NATIVE_INPUT in body
+            or not isinstance(proof["rejection"], dict)
+        ):
+            raise ValueError("Invalid native input preflight for a Darwin phase.")
+        try:
+            receipt = LocalInputLimitRejection(**proof["rejection"])
+        except TypeError as exc:
+            raise ValueError("Invalid native input preflight for a Darwin phase.") from exc
+        route = tuple(latest.get(field) for field in ("provider", "configured_instance", "model"))
+        if (route != (receipt.provider, receipt.instance, receipt.model)
+                or receipt.input_limit != min(cap, max(0, receipt.context_window - receipt.reserved_tokens))
+                or any(key in latest for key in ("failure", "prompt_tokens", "completion_tokens", "cost", "reported_cost_usd"))):
+            raise ValueError("Native input preflight does not match the Darwin phase or its limit.")
+        self.input_preflights[number] = {
+            **proof, "phase": latest.get("phase", "model"), "sequence": sequence, "request_not_sent": True,
+        }
+
+    def last_input_preflight(self) -> dict | None:
+        return next(reversed(self.input_preflights.values()), None)
+
     def last_native_input(self) -> dict | None:
         context = next(reversed(self.native_inputs.values()), None)
         return self._with_input_attempt(context) if context is not None else None
@@ -1223,5 +1268,7 @@ class DarwinRecording:
         from wairu.sessions.darwin_stream import DarwinUsage
 
         usage = DarwinUsage()
-        usage.records = list(self.attempts.values())
+        for number, attempt in self.attempts.items():
+            proof = self.input_preflights.get(number)
+            usage.records.append({**attempt, "input_refusal": proof["rejection"]} if proof else attempt)
         return usage.summary()

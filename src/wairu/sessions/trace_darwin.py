@@ -24,6 +24,7 @@ HOST_STOP_MESSAGES = {
     "provider_resend_failed": "The authorized Darwin resend failed. Inspect the recorded attempt.",
     "approval_changed": "The saved Darwin approval could not be reopened.",
     "budget_denied": "The workspace budget could not admit the Darwin model phase.",
+    "context_input_limit": "Darwin stopped at its configured native input limit.",
     "deadline": "Darwin reached its cycle deadline.",
     "guarded_parent_changed": "The guarded Darwin phase differs from the recorded route or input.",
     "guarded_reply_unconfirmed": "The guarded Darwin phase has no confirmed reply. Inspect turn recovery and the spending receipt.",

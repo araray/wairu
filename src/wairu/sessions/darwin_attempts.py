@@ -17,6 +17,7 @@ _TRACE_IDENTITY = re.compile(r"[0-9a-f]{32}")
 ATTEMPT_CHECKPOINT_FAILED = "attempt_checkpoint_failed"
 FLY_ATTEMPTS = "darwin_model_attempts"
 NATIVE_INPUT = "darwin_native_input"
+INPUT_PREFLIGHT = "darwin_input_preflight"
 _RECENT_ATTEMPTS = 16
 
 
@@ -25,6 +26,18 @@ def native_context_receipts(config: dict) -> bool:
     if type(enabled) is not bool:
         raise ValueError("[wairu.darwin].native_context_receipts must be a boolean.")
     return enabled
+
+
+def phase_input_limit(config: dict) -> int:
+    limit = config.get("max_phase_input_tokens", 0)
+    if type(limit) is not int or limit < 0:
+        raise ValueError("[wairu.darwin].max_phase_input_tokens must be a nonnegative integer.")
+    return limit
+
+
+def format_input_refusal(receipt: dict) -> str:
+    return (f"The model request was not sent. Estimated native input was {receipt['input_tokens']:,} tokens "
+            f"against a limit of {receipt['input_limit']:,}.")
 
 
 @dataclass(frozen=True)
@@ -167,7 +180,10 @@ class FlyDarwinAttempts:
             row = {**recent[-1], "outcome": "unconfirmed", **fields}
             if valid_native_input(estimate := record.get("native_input")):
                 extra = {**(extra or {}), NATIVE_INPUT: {"attempt": number, "estimate": estimate}}
-            unmetered = self.unmetered - (tokens > 0 or cost is not None)
+            refusal = record.get("input_refusal")
+            if refusal is not None:
+                extra = {**(extra or {}), INPUT_PREFLIGHT: {"attempt": number, "rejection": refusal}}
+            unmetered = self.unmetered - (tokens > 0 or cost is not None or refusal is not None)
             snapshot = {**self._snapshot, "unmetered": unmetered, "recent": [*recent[:-1], row]}
             await self._save(snapshot, tokens=tokens, cost=cost or 0.0, extra=extra, before_insert=before_insert)
 

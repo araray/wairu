@@ -4207,7 +4207,7 @@ class REPLSession:
             The final answer, a displayable failure after cycle entry,
             or ``None`` when the cycle cannot be set up.
         """
-        from wairu.sessions.darwin_attempts import DARWIN_ATTEMPTS
+        from wairu.sessions.darwin_attempts import DARWIN_ATTEMPTS, phase_input_limit
         from wairu.sessions.darwin_stream import (
             DARWIN_INTERRUPTED_MESSAGE,
             DarwinStop,
@@ -4240,6 +4240,10 @@ class REPLSession:
         record_turn = section.get("repl_record_turns", False)
         if type(record_turn) is not bool:
             return _UnavailableReply("[wairu.darwin].repl_record_turns must be a boolean.")
+        try:
+            input_limit = phase_input_limit(section)
+        except ValueError as exc:
+            return _UnavailableReply(str(exc))
         record_turn = record_turn or self.guarded_darwin or getattr(self._ui, "requires_recorded_darwin", False) is True
         if background_reply is not None and not record_turn:
             return _UnavailableReply("Enable recorded Darwin turns to admit the queued answer.")
@@ -4340,7 +4344,7 @@ class REPLSession:
         trace = await self._open_darwin_trace()
         attempts = JournalWriter(default_journal(), str(Path.cwd().resolve()), self.session_id, DARWIN_ATTEMPTS)
         usage = DarwinUsage(self._darwin_usage_tally, trace=trace, observer_factory=self._provider_attempts.observer,
-                            attempt_writer=attempts, required_check=verifier)
+                            attempt_writer=attempts, required_check=verifier, max_phase_input_tokens=input_limit)
         self._darwin_attempts = usage.records
         trace_exit = 1
 

@@ -1651,7 +1651,7 @@ async def _run_headless(
                 from llmcore.agents.cognitive.phases.cycle import CognitiveCycle
 
                 from wairu.sessions.darwin_approval import edit_preview_bytes
-                from wairu.sessions.darwin_attempts import native_context_receipts
+                from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
                 from wairu.sessions.darwin_read_observation import read_observation_limit
                 from wairu.sessions.darwin_recording import (
                     DARWIN_HEADLESS_COUNCIL_VERSION, DARWIN_HEADLESS_GUARDED_POOL_VERSION, DARWIN_HEADLESS_GUARDED_VERSION,
@@ -1664,6 +1664,7 @@ async def _run_headless(
 
                 recorded_config = dict(darwin_config or {})
                 recorded_config["native_context_receipts"] = native_context_receipts(recorded_config)
+                recorded_config["max_phase_input_tokens"] = phase_input_limit(recorded_config)
                 recorded_config["reviewed_edit_preview_bytes"] = edit_preview_bytes(recorded_config)
                 recorded_config["reviewed_file_undo_bytes"] = reviewed_file_undo_bytes(recorded_config)
                 recorded_config["reflect_initial_context"] = reflection_context_enabled(
@@ -2457,6 +2458,7 @@ async def _run_headless_darwin(
         DarwinUnavailable,
         run_headless_darwin_turn,
     )
+    from wairu.sessions.darwin_attempts import phase_input_limit
     from wairu.sessions.darwin_recording import snapshot_limits
     from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE, tool_argument_feedback_enabled
     from wairu.sessions.trace_darwin import HOST_STOP_MESSAGES
@@ -2471,6 +2473,7 @@ async def _run_headless_darwin(
     skip_validation = _as_bool(darwin_config.get("skip_validation"), default=True)
     try:
         argument_feedback = tool_argument_feedback_enabled(darwin_config)
+        max_phase_input_tokens = phase_input_limit(darwin_config)
         stall_synthesis = darwin_config.get("headless_synthesis_on_progress_stall", True)
         if type(stall_synthesis) is not bool:
             raise ValueError("[wairu.darwin].headless_synthesis_on_progress_stall must be a boolean.")
@@ -2513,6 +2516,7 @@ async def _run_headless_darwin(
                 persona_tool_allow=persona_tool_allow,
                 pin_route=pin_route,
                 limits=limits,
+                max_phase_input_tokens=max_phase_input_tokens,
                 tool_argument_feedback=argument_feedback,
                 synthesis_on_progress_stall=stall_synthesis,
                 **({"reflect_initial_context": darwin_config["reflect_initial_context"]}
@@ -2552,6 +2556,8 @@ async def _run_headless_darwin(
     reason = getattr(result, "termination_reason", None)
     verification = check.report if check is not None else None
     interrupted = HOST_STOP_MESSAGES.get(reason, DARWIN_INTERRUPTED_MESSAGE)
+    if reason in {"context_input_limit", "limits_unavailable"} and result.error:
+        interrupted = result.error
     if not response and recorder is not None and reason in HOST_STOP_MESSAGES:
         recorder.darwin_stop(reason)
     usage = getattr(result, "usage", None)
@@ -2570,6 +2576,8 @@ async def _run_headless_darwin(
         return True, _emit_headless(payload, output_format, stream)
     if output_format in ("json", "jsonl"):
         payload["error"] = interrupted
+        if recording is not None and (proof := recording.last_input_preflight()):
+            payload["last_context_preflight"] = proof
         if failure:
             payload["provider_failure"] = failure
         _emit_headless(payload, output_format, stream)
