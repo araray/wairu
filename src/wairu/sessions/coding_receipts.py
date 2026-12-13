@@ -4386,7 +4386,7 @@ class CodingReceipts(JournalWriter):
             result = saved.get("result", {})
             if not isinstance(content, str) or not saved.get("executed") or not (
                 result.get("output_artifacts") or result.get("file_page") is True
-                or (file_offload and result.get("local_text_read") is True)
+                or (file_offload and (result.get("local_text_read") is True or result.get("compact_range_feedback") is True))
                 or content == compact_mcp_feedback(result)
                 or content == compact_search_feedback(result)
             ):
@@ -4429,7 +4429,7 @@ class CodingReceipts(JournalWriter):
             raise ValueError("Invalid recorded file feedback offload")
         file_original_bytes = 0
         for call_id in files:
-            candidate = offloaded_file_feedback(self, step, call_id)
+            candidate = offloaded_file_feedback(self, step, call_id, serving=measured)
             if candidate is None or candidate[1] != projected[call_id]:
                 raise ValueError("Invalid recorded file feedback offload")
             file_original_bytes += len(candidate[0].encode())

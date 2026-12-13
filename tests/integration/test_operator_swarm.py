@@ -2071,12 +2071,13 @@ main()
         assert len(script.requests) == 6 and not script.failures
 
 
-@pytest.mark.parametrize(("history", "changed_source"), [
-    pytest.param(False, False, id="active-only"),
-    pytest.param(True, False, id="after-history-cut"),
-    pytest.param(False, True, id="changed-source"),
+@pytest.mark.parametrize(("history", "changed_source", "batch_read"), [
+    pytest.param(False, False, False, id="active-only"),
+    pytest.param(True, False, False, id="after-history-cut"),
+    pytest.param(False, True, False, id="changed-source"),
+    pytest.param(False, False, True, id="partial-batch"),
 ])
-def test_swarm_serving_tokenizer_keeps_oversized_active_read_after_restart(tmp_path, history, changed_source):
+def test_swarm_serving_tokenizer_keeps_oversized_active_read_after_restart(tmp_path, history, changed_source, batch_read):
     from benchmarks import replacement as fixture
 
     workspace = tmp_path / "work"
@@ -2084,6 +2085,11 @@ def test_swarm_serving_tokenizer_keeps_oversized_active_read_after_restart(tmp_p
     marker = "ORIGINAL-COMPILER-142"
     current = workspace / "current.txt"
     current.write_text("lead detail " * 220 + marker + " tail noise" * 245 + "\n")
+    companion_marker = "original café ✓"
+    companion_prefix = "second result " * 4
+    if batch_read:
+        current.write_text(("compile detail " * 5 + "\n") * 42 + marker + "\n")
+        (workspace / "companion.txt").write_text((companion_prefix + "\n") * 31 + companion_marker + "\n")
     (workspace / "old.txt").write_text("old evidence " * 520 + "\n")
     script = DirectReviews(False)
     probes = []
@@ -2107,7 +2113,23 @@ def test_swarm_serving_tokenizer_keeps_oversized_active_read_after_restart(tmp_p
     def answer(body):
         messages = body["messages"]
         if page := fixture.native_feedback(messages, "page"):
-            assert json.loads(page[-1][1])["data"] == marker
+            saved = json.loads(page[-1][1])
+            if batch_read:
+                assert saved["lines"] == [f"43|{marker}"] and saved["batch_index"] == 1
+                if second := fixture.native_feedback(messages, "companion"):
+                    other = json.loads(second[-1][1])
+                    assert other["data"] == f"32|{companion_marker}\n" and other["batch_index"] == 3
+                    return "Reopened both original batch ranges. GOAL_COMPLETE"
+                unavailable = fixture.native_feedback(messages, "unavailable")
+                if not unavailable:
+                    return "unavailable", "read_saved_text", {"ref": saved["ref"], "batch_index": 2, "line": 1}
+                assert unavailable[-1][1].startswith("Error: [execution_failed]")
+                byte_offset = sum(len(f"{number}|{companion_prefix}\n".encode()) for number in range(1, 32))
+                return "companion", "read_saved_text", {
+                    "ref": saved["ref"], "batch_index": 3, "batch_byte_offset": byte_offset,
+                    "limit": len(f"32|{companion_marker}\n".encode()),
+                }
+            assert saved["data"] == marker
             return "Reopened the original compiler marker. GOAL_COMPLETE"
         if rows := fixture.native_feedback(messages, "current-read"):
             if count(body) > 8192:
@@ -2117,11 +2139,26 @@ def test_swarm_serving_tokenizer_keeps_oversized_active_read_after_restart(tmp_p
             assert marker not in rows[-1][1]
             earlier_bodies = [probe for probe in probes if count(probe) == 5100]
             assert any(probe["messages"] == messages and probe["tools"] == body["tools"] for probe in earlier_bodies)
+            projection = json.loads(rows[-1][1])
+            if batch_read:
+                assert [page["batch_index"] for page in projection["ranges"]] == [1, 3]
+                assert projection["unavailable_batch_indices"] == [2]
+                assert [page["path"] for page in projection["ranges"]] == ["current.txt", "companion.txt"]
+                assert companion_marker not in rows[-1][1]
+                return "page", "read_saved_text", {
+                    "ref": projection["saved_text"], "batch_index": 1, "line": 43, "limit": 64,
+                }
             return "page", "read_saved_text", {
-                "ref": json.loads(rows[-1][1])["saved_text"], "offset": original_offset[0], "limit": len(marker),
+                "ref": projection["saved_text"], "offset": original_offset[0], "limit": len(marker),
             }
         if history and not fixture.native_feedback(messages, "old-read"):
             return "old-read", "read_file_lines", {"path": "old.txt", "offset": 1, "limit": 1}
+        if batch_read:
+            return "current-read", "read_file_ranges", {"ranges": [
+                {"path": "current.txt", "limit": 43},
+                {"path": "missing.txt", "limit": 1},
+                {"path": "companion.txt", "limit": 32},
+            ]}
         return "current-read", "read_file_lines", {"path": "current.txt", "offset": 1, "limit": 1}
 
     original_offset = []
@@ -2146,13 +2183,16 @@ main()
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         profile = Path(flags[1])
+        settings = ('\n[wairu.plugins.files]\nbatch_reads=true\n'
+                    '[wairu.subagents]\nallow_tools=["read_file_lines","read_file_ranges"]\n') if batch_read else ""
         profile.write_text(profile.read_text().replace("providers.deepseek", "providers.vllm").replace(
             'default_provider="deepseek"', 'default_provider="vllm"',
         ).replace('thinking="disabled"', 'transport="httpx"\nfallback_context_length=32768\n'
                                           'rendered_chat_tokenizer="auto"')
-            + '\n[context_management]\nreserved_response_tokens=1024\nsafety_margin_tokens=512\n'
+            + settings + '\n[context_management]\nreserved_response_tokens=1024\nsafety_margin_tokens=512\n'
               '[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\nrolling_threshold_tokens=16000\n'
-              'rolling_tokenizer="provider"\nrolling_reopen_text_reads=true\n')
+              'rolling_tokenizer="provider"\nrolling_reopen_text_reads=true\n'
+            + ("rolling_reopen_batch_reads=true\n" if batch_read else ""))
         common = [*flags[:2], "swarm"]
         barrier = "context.worker_compacted" if history else "feedback.offloaded"
         args = [*common, "run", "--task", "Inspect the compiler evidence.", "--model", f"vllm:{fixture.MODEL}"]
@@ -2170,7 +2210,8 @@ main()
         native = next(row[1] for probe in probes for row in fixture.native_feedback(probe["messages"], "current-read")
                       if row[0] == "reply" and marker in row[1])
         assert marker in json.dumps(active)
-        original_offset.append(native.encode().index(marker.encode()))
+        if not batch_read:
+            original_offset.append(native.encode().index(marker.encode()))
         profile.write_text(profile.read_text() + "rolling_tokenizer_offload_feedback=false\n")
         probes_at_cut = len(probes)
         entry = Path(sys.executable).with_name("wairu")
@@ -2213,6 +2254,14 @@ main()
         entry, [*common, "receipt", batch["id"], turn["id"], str(page), "--output", "--json"], env, workspace, 45,
     )
     assert code == 0 and not expired and marker in out.decode(), (out, err)
+    if batch_read:
+        [page] = [row["seq"] for row in rows if row["kind"] == "tool.result"
+                  and row["body"]["result"]["call_id"] == "companion"]
+        code, expired, out, err = fixture.invoke(
+            entry, [*common, "receipt", batch["id"], turn["id"], str(page), "--output", "--json"], env, workspace, 45,
+        )
+        assert code == 0 and not expired, (out, err)
+        assert companion_marker in json.loads(out)["output"]["text"]
 
 
 @pytest.mark.parametrize("mode", [

@@ -4008,6 +4008,11 @@ saving it and keeps the original page available after restart. Set
 `rolling_tokenizer_offload_feedback = false` to disable this for new
 batches. `wairu swarm timeline BATCH` links the before and after counts
 to the worker's saved history decision.
+With indexed saved batch reads enabled, an excerpt for a
+`read_file_ranges` result lists the original `batch_index`, path,
+revision and line bounds of each verified range. An unavailable range
+keeps its position. Pass `batch_index` to reopen one range, using
+`line`, `match` or the admitted `batch_byte_offset` option.
 Mid-turn cuts use local extracts in both modes. In `wairu swarm timeline BATCH`, find **Worker
 history compacted** and follow its cursor from each affected model request.
 Use `wairu swarm receipt BATCH TURN RECEIPT --output` to page the saved result.

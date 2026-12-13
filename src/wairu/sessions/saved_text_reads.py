@@ -198,8 +198,8 @@ def _verified_batch_pages(turn, execution):
     if not sources:
         return {}
     pages = execution["result"]["results"]
-    return {index: source for index, (source, page) in enumerate(zip(sources, pages, strict=True), 1)
-            if source and numbered_page_handoff(page) is not None}
+    return {index: (source, proof) for index, (source, page) in enumerate(zip(sources, pages, strict=True), 1)
+            if source and (proof := numbered_page_handoff(page)) is not None}
 
 
 def _read_source_paths(turn, execution, batch_index):
@@ -212,7 +212,7 @@ def _read_source_paths(turn, execution, batch_index):
         pages = _verified_batch_pages(turn, execution)
         if batch_index not in pages:
             raise ValueError("This range has no verified saved page")
-        return (pages[batch_index],)
+        return (pages[batch_index][0],)
     sources = _source_paths(turn, execution)
     if not sources:
         positions = ", ".join(map(str, _verified_batch_pages(turn, execution)))
@@ -330,25 +330,58 @@ def _source_excerpt(prompt, content):
     return {"match": match.group(), "first_line": content.count("\n", 0, start) + 1, "text": excerpt}
 
 
-def offloaded_file_feedback(turn, step, call_id):
-    """Project a large local read with a selector tied to its receipt."""
+def _batch_feedback_excerpt(turn, execution, selector, size):
+    if not (serving_file_feedback_enabled(turn) and saved_batch_pages_enabled(turn)):
+        return None
+    verified = _verified_batch_pages(turn, execution)
+    pages = execution["result"]["results"]
+    unavailable = [index for index in range(1, len(pages) + 1) if index not in verified]
+    if not verified or (unavailable and not partial_saved_batches_enabled(turn)):
+        return None
+    ranges = []
+    for index, (path, proof) in verified.items():
+        original = proof["read_again"]
+        first = original["offset"]
+        ranges.append({"batch_index": index, "path": path, "revision": original["expected_revision"],
+                       "first_line": first, "last_line": first + original["limit"] - 1,
+                       "column_offset": original["column_offset"], "truncated": "next_read" in proof,
+                       "head": proof["row_head"]})
+    instruction = "Use read_saved_text with the saved_text selector and the original batch_index. Pass line or match within that range."
+    if saved_batch_bytes_enabled(turn):
+        instruction += " Use batch_byte_offset for exact byte pages of the numbered rows."
+    fields = {"saved_text": selector, "available_bytes": size, "ranges": ranges,
+              "unavailable_batch_indices": unavailable, "instruction": instruction}
+    return fields, tuple(dict.fromkeys(path for path, _ in verified.values()))
+
+
+def offloaded_file_feedback(turn, step, call_id, *, serving=False):
+    """Return the original feedback, excerpt and paths needed for its reader."""
     execution = _verified_result(turn, step - 1, call_id)
     if not execution:
         return None
     name = execution["tool_name"]
-    numbered = name == "read_file_lines" and worker_saved_text_enabled(turn) and serving_file_feedback_enabled(turn)
-    if name != "read_file" and not numbered:
-        return None
-    path = execution["local_text_source"]
-    policy = file_feedback_policy(turn.opened)
-    if policy == ANCHORED_FILE_FEEDBACK_POLICY and path not in turn.opened["required_edit_paths"]:
+    numbered = (name == "read_file_lines" and serving and worker_saved_text_enabled(turn)
+                and serving_file_feedback_enabled(turn))
+    if name != "read_file" and not (numbered or (name == "read_file_ranges" and serving)):
         return None
     feedback = _saved_feedback(execution)
     full = feedback.encode("utf-8")
     if len(full) < FILE_FEEDBACK_MIN_BYTES:
         return None
     sequence = turn.result_sequences[turn.call_key(step - 1, call_id)]
-    fields = {"path": path, "saved_text": _selector(turn, "file_feedback", sequence), "available_bytes": len(full)}
+    selector = _selector(turn, "file_feedback", sequence)
+    if name == "read_file_ranges":
+        excerpt = _batch_feedback_excerpt(turn, execution, selector, len(full))
+        if excerpt is None:
+            return None
+        fields, paths = excerpt
+        projected = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+        return (feedback, projected, paths) if len(projected.encode()) < len(full) else None
+    path = execution["local_text_source"]
+    policy = file_feedback_policy(turn.opened)
+    if policy == ANCHORED_FILE_FEEDBACK_POLICY and path not in turn.opened["required_edit_paths"]:
+        return None
+    fields = {"path": path, "saved_text": selector, "available_bytes": len(full)}
     result = execution["result"]
     if result.get("feedback_format") == REVISIONED_TEXT_FEEDBACK:
         fields.update(revision=result["revision"], revision_status=result["revision_status"])
@@ -384,7 +417,7 @@ def offloaded_file_feedback(turn, step, call_id):
     projected = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
     if len(projected.encode()) >= len(full):
         return None
-    return feedback, projected
+    return feedback, projected, (path,)
 
 
 def _matching_file_result(turn, step, feedback, path):
@@ -392,7 +425,7 @@ def _matching_file_result(turn, step, feedback, path):
     for old_step in range(step - 1, max(0, step - FILE_FEEDBACK_REPEAT_WINDOW - 1), -1):
         for old_call in reversed(turn.offloaded_feedback.get(old_step, {}).get("saved_text_calls", ())):
             execution = _verified_result(turn, old_step - 1, old_call)
-            if (execution is not None and execution["local_text_source"] == path
+            if (execution is not None and execution.get("local_text_source") == path
                     and _saved_feedback(execution) == feedback):
                 return turn.result_sequences[turn.call_key(old_step - 1, old_call)]
     return None

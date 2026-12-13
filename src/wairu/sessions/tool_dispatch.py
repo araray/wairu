@@ -6797,25 +6797,27 @@ class ToolDispatcher:
         }
 
     @staticmethod
-    def _offload_file_results(receipts, step, options, reader):
+    def _offload_file_results(receipts, step, options, reader, *, serving):
         projections = {}
         for message in options["extra_messages"][1:]:
             call_id = message.tool_call_id
             saved = receipts.results[receipts.call_key(step - 1, call_id)]["result"]
-            if (path := saved.get("local_text_source")) and reader.allowed(saved["tool_name"], path):
-                candidate = offloaded_file_feedback(receipts, step, call_id)
-                if candidate is not None and candidate[0] == message.content:
-                    projections[call_id] = candidate[1]
-                    if len(projections) == MAX_SAVED_TEXT_READS:
-                        break
+            candidate = offloaded_file_feedback(receipts, step, call_id, serving=serving)
+            if candidate is None:
+                continue
+            original, excerpt, paths = candidate
+            if original == message.content and all(reader.allowed(saved["tool_name"], path) for path in paths):
+                projections[call_id] = excerpt
+                if len(projections) == MAX_SAVED_TEXT_READS:
+                    break
         return projections
 
-    def _feedback_offload_packet(self, receipts, step, options, *, shell, model_reader, text_reader, owner=False):
+    def _feedback_offload_packet(self, receipts, step, options, *, shell, model_reader, text_reader, owner=False, serving=False):
         feedback = self._compact_recorded_feedback(
             receipts, step, options, output_reader=model_reader, file_reader=False,
             complete_shell_only=True, shell_success_only=owner,
         ) if shell else {}
-        files = self._offload_file_results(receipts, step, options, text_reader) if text_reader else {}
+        files = self._offload_file_results(receipts, step, options, text_reader, serving=serving) if text_reader else {}
         feedback.update(files)
         if not feedback:
             return None
@@ -6833,7 +6835,7 @@ class ToolDispatcher:
         shell = output_reader and OUTPUT_READER_TOOL in names
         return self._feedback_offload_packet(
             receipts, step, options, shell=shell, model_reader=shell,
-            text_reader=text_reader if SAVED_TEXT_READ_TOOL in names else None,
+            text_reader=text_reader if SAVED_TEXT_READ_TOOL in names else None, serving=True,
         )
 
     def _compact_recorded_feedback(

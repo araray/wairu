@@ -2496,6 +2496,7 @@ main()
     pytest.param("context.headless_compacted", False, False, id="combined-before-offload"),
     pytest.param("feedback.offloaded", False, False, id="active-shell"),
     pytest.param("feedback.offloaded", True, False, id="active-file"),
+    pytest.param("feedback.offloaded", "batch", False, id="active-batch"),
     pytest.param("feedback.offloaded", False, True, id="guarded-active-shell"),
 ])
 def test_vllm_serving_count_preserves_active_evidence_after_restart(tmp_path, barrier, file_read, guarded):
@@ -2508,9 +2509,13 @@ def test_vllm_serving_count_preserves_active_evidence_after_restart(tmp_path, ba
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     marker = "COMPILER-FAILURE-873"
+    batched = file_read == "batch"
     previous = barrier != "feedback.offloaded"
     reactive = barrier == "context.retry.prepared"
     report_text = "detail " * 780 + marker + " tail" * 980
+    if batched:
+        report_text = "detail " * 320 + marker + " tail" * 360
+        (workspace / "companion.txt").write_text("detail " * 545)
     commands = ({"history": "earlier " * 1450} if previous else {}) | ({"check": report_text} if not file_read else {})
     for name, output in commands.items():
         (workspace / f"{name}.py").write_text(
@@ -2536,6 +2541,9 @@ def test_vllm_serving_count_preserves_active_evidence_after_restart(tmp_path, ba
 
         @staticmethod
         def check():
+            if batched:
+                return "check", "read_file_ranges", {"ranges": [{"path": "report.txt", "limit": 1},
+                                                                {"path": "companion.txt", "limit": 1}]}
             if file_read:
                 return "check", "read_file", {"path": "report.txt"}
             return "check", "run_command", {"command": shlex.join([sys.executable, "check.py"])}
@@ -2558,7 +2566,11 @@ def test_vllm_serving_count_preserves_active_evidence_after_restart(tmp_path, ba
                 self.allowance = allowance
                 self.original_estimate = estimated
                 self.serving_input = estimated + window - allowance - (0 if reactive else reserve)
-                self.match_offset = last["content"].encode().index(marker.encode())
+                if batched:
+                    page = json.loads(last["content"])["results"][0]
+                    self.match_offset = "\n".join(page["lines"]).encode().index(marker.encode())
+                else:
+                    self.match_offset = last["content"].encode().index(marker.encode())
             return estimated + window - self.allowance - (0 if reactive else reserve)
 
         def tokenize(self, body):
@@ -2588,8 +2600,13 @@ def test_vllm_serving_count_preserves_active_evidence_after_restart(tmp_path, ba
                 })
             assert marker not in latest["content"]
             if file_read:
-                return "page", "read_saved_text", {"ref": json.loads(latest["content"])["saved_text"],
-                                                   "offset": self.match_offset, "limit": len(marker)}
+                excerpt = json.loads(latest["content"])
+                if batched:
+                    assert excerpt["ranges"][0]["path"] == "report.txt" and excerpt["unavailable_batch_indices"] == []
+                    coordinate = {"batch_index": 1, "batch_byte_offset": self.match_offset}
+                else:
+                    coordinate = {"offset": self.match_offset}
+                return "page", "read_saved_text", {"ref": excerpt["saved_text"], "limit": len(marker), **coordinate}
             artifact = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", latest["content"])[1]
             return "page", "read_tool_output", {"artifact_id": artifact, "find": marker, "limit": len(marker)}
 
@@ -2617,6 +2634,8 @@ main()
             env["PYTHONPATH"] = pythonpath
         profile = Path(flags[1])
         with profile.open("a") as settings:
+            if batched:
+                settings.write('\n[wairu.plugins.files]\nbatch_reads=true\n')
             settings.write('\n[providers.serving]\ntype="vllm"\ntransport="httpx"\n'
                            f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\n'
                            f'fallback_context_length={window}\nrendered_chat_tokenizer="auto"\n'
@@ -2645,7 +2664,8 @@ main()
             assert code == 0 and not expired, error
             budget = json.loads(output)["budget_id"]
             admission = ["--budget", budget]
-        tools = "read_file,read_saved_text" if file_read else "run_command,read_tool_output"
+        tools = ("read_file_ranges,read_saved_text" if batched else "read_file,read_saved_text" if file_read
+                 else "run_command,read_tool_output")
         common = [*flags[:2], "--engine", "lite", "--provider", "serving", "--model", fixture.MODEL,
                   "--allowed-tools", tools, "--output-format", "jsonl"]
         stopped = fixture.invoke(
