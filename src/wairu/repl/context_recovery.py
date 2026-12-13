@@ -188,7 +188,8 @@ def _turn_rows(turn):
     if rejected := turn.last_context_rejection:
         proof = rejected["rejection"]
         if rejected.get("request_not_sent"):
-            limit = "input window" if "input_limit" in proof else "image limit"
+            limit = ("mandatory input" if "preparation_source" in proof else
+                     "input window" if "input_limit" in proof else "image limit")
             label = f"Local {limit} · request not sent"
         else:
             label = "Provider rejected context"
@@ -196,7 +197,8 @@ def _turn_rows(turn):
         api_label = native_context_api_label(native_context_api(proof))
         api = f" · {api_label}" if api_label else ""
         yield f"{label} · {route}{api} · step {rejected['step'] + 1} · receipt {rejected['sequence']}"
-        counts = _counts(proof, ("input_tokens", "estimated input tokens"), ("context_window", "window"),
+        token_label = "mandatory message tokens" if "preparation_source" in proof else "estimated input tokens"
+        counts = _counts(proof, ("input_tokens", token_label), ("context_window", "window"),
                          ("input_limit", "available input tokens"),
                          ("input_bytes", "input bytes"), ("image_count", "images"), ("image_encoded_bytes", "image bytes"))
         if counts:

@@ -169,17 +169,22 @@ next_main()
         assert unsent["state"] == "not_sent" and unsent["configured_instance"] == "deepseek"
 
 
-@pytest.mark.parametrize("prior_charge", [False, True], ids=["unsent-pool", "earlier-hold"])
-def test_guarded_lite_pool_reopens_a_smaller_worker_request(tmp_path, prior_charge):
+@pytest.mark.parametrize("boundary", ["unsent-pool", "earlier-hold", "preparation"])
+def test_guarded_lite_pool_reopens_a_smaller_worker_request(tmp_path, boundary):
     from benchmarks import replacement as fixture
     from tests.integration.test_repl_route_picker import Script
     from wairu.sessions.spending import BudgetLedger
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    preparation = boundary == "preparation"
+    prior_charge = boundary == "earlier-hold"
     archive = workspace / "archive.txt"
     archive.write_text("Settled background evidence.\n" * 120)
-    (workspace / "current.txt").write_text("Current result 42.\n")
+    current = "Current result 42."
+    if preparation:
+        current += " " * 550 + "PAGE-CHECK-42" + " words" * 300
+    (workspace / "current.txt").write_text(current + "\n")
     assignment = "Read the archive, check the current result, and report both."
 
     class Review(Script):
@@ -193,6 +198,10 @@ def test_guarded_lite_pool_reopens_a_smaller_worker_request(tmp_path, prior_char
                 [call, result] = fixture.native_feedback(messages, "archive")
                 assert call == ("call", "read_file_lines") and "Settled background evidence" in result[1]
                 return "current", "read_file_lines", {"path": "current.txt", "limit": 1}
+            if preparation and step == 4:
+                [call, result] = fixture.native_feedback(messages, "next-page")
+                assert call == ("call", "read_file_lines") and "PAGE-CHECK-42" in result[1]
+                return "Reviewed the current result. GOAL_COMPLETE"
             assert step == 3
             if prior_charge:
                 assert request["path"] == "/v1/chat/completions"
@@ -200,8 +209,13 @@ def test_guarded_lite_pool_reopens_a_smaller_worker_request(tmp_path, prior_char
             assert request["path"] == "/peer/v1/chat/completions"
             [call, result] = fixture.native_feedback(messages, "current")
             assert call == ("call", "read_file_lines") and "Current result 42." in result[1]
-            assert not fixture.native_feedback(messages, "archive")
             assert assignment in json.dumps(messages)
+            if preparation:
+                page = json.loads(result[1])
+                assert page["compacted"] and page["next_read"]["expected_revision"] == page["revision"]
+                assert "PAGE-CHECK-42" not in result[1]
+                return "next-page", "read_file_lines", page["next_read"]
+            assert not fixture.native_feedback(messages, "archive")
             return "Reviewed the current result. GOAL_COMPLETE"
 
     host = """
@@ -209,6 +223,7 @@ import os
 from dataclasses import replace
 from pathlib import Path
 from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch
+from llmcore.memory import context_builder
 from wairu.cli.main import next_main
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
@@ -223,13 +238,28 @@ def check(self, body, **kwargs):
         self = replace(self, context_window=int(evidence.read_text()))
     return native_check(self, body, **kwargs)
 
+build_context = context_builder.build_context_payload
+async def prepare(**kwargs):
+    required = kwargs['required_tool_result_ids']
+    if not any(row.id in required and row.tool_call_id == 'current' for row in kwargs['session'].messages):
+        return await build_context(**kwargs)
+    evidence = Path('preparation-window')
+    if not evidence.exists():
+        full = await build_context(**kwargs)
+        reserved = full.max_tokens_for_model - full.available_context_tokens
+        evidence.write_text(str(full.mandatory_input_tokens + reserved - 1))
+    return await build_context(**{**kwargs, 'max_model_tokens': int(evidence.read_text())})
+
 record = RecordedWorkerTurn.add
 async def stop(self, kind, key, **body):
     await record(self, kind, key, **body)
     if kind == 'context.retry.prepared' and Path('interrupt').exists():
         os._exit(74)
 
-ContextRecoveryDispatch.check = check
+if Path('preparation').exists():
+    context_builder.build_context_payload = prepare
+else:
+    ContextRecoveryDispatch.check = check
 RecordedWorkerTurn.add = stop
 next_main()
 """
@@ -249,6 +279,8 @@ next_main()
         )
         profile.write_text(config)
         (workspace / ("earlier-hold" if prior_charge else "interrupt")).touch()
+        if preparation:
+            (workspace / "preparation").touch()
 
         def invoke(*args):
             code, expired, output, error = fixture.invoke(
@@ -267,12 +299,13 @@ next_main()
             assert code != 74 and len(script.requests) == 3, (code, error, script.failures)
         else:
             assert code == 74 and len(script.requests) == 2, (code, error, script.failures)
-            archive.write_text("The archive changed after the crash.\n")
+            if not preparation:
+                archive.write_text("The archive changed after the crash.\n")
             profile.write_text(config.replace('worker_pool_input_limit="model-window"', "worker_pool_input_limit=0"))
             (workspace / "interrupt").unlink()
             code, output, error = invoke("swarm", "resume", batch["id"], "--member", "1", "--generation", "1")
             assert code == 0 and json.loads(output)["state"] == "completed", (output, error, script.failures)
-            assert len(script.requests) == 3
+            assert len(script.requests) == (4 if preparation else 3)
         assert not script.failures
 
         [turn] = journal.streams(str(workspace), "swarm-turn")
@@ -289,13 +322,20 @@ next_main()
             [rejected] = [event for event in events if event["kind"] == "attempt.context_rejected"]
             assert rejected["body"]["pool_refusal_sequence"] == refused[-1]["seq"]
             assert retry["body"]["rejection_sequence"] == rejected["seq"]
+            if preparation:
+                assert rejected["body"]["rejection"]["preparation_source"] == "tool_feedback"
+                assert set(retry["body"]["feedback"]) == {"current"}
             assert events[-1]["kind"] == "turn.closed"
         ledger = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)
-        assert [row["state"] for row in ledger["attempts"]] == ["settled", "settled", "unknown" if prior_charge else "settled"]
+        expected = ["settled"] * len(script.requests)
+        if prior_charge:
+            expected[-1] = "unknown"
+        assert [row["state"] for row in ledger["attempts"]] == expected
         assert bool(ledger["held"]) == prior_charge
         code, output, error = invoke("swarm", "usage", batch["id"], "--attempts", "--member", "1")
         assert code == 0, error
-        unsent = [row for row in json.loads(output)["attempts"] if row.get("reason") == "phase_input_limit"]
+        reason = "phase_preparation_limit" if preparation else "phase_input_limit"
+        unsent = [row for row in json.loads(output)["attempts"] if row.get("reason") == reason]
         assert len(unsent) == len(refused) and all(row["state"] == "not_sent" for row in unsent)
 
 

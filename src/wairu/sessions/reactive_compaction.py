@@ -270,14 +270,21 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
     retry = receipts.context_retry
     proof = None
     if rejected and rejected["step"] == step:
-        image_rejection = "limits" in rejected["rejection"]
+        fields = rejected["rejection"]
+        image_rejection = "limits" in fields
+        preparation = fields.get("preparation_source")
         if retry and retry["rejection_sequence"] != rejected["sequence"]:
             await stop_context_retry(receipts, step, RETRY_EXHAUSTED, code="retry_exhausted")
         if request != rejected["request"]:
             await stop_context_retry(receipts, step, REQUEST_CHANGED, code="request_changed")
+        if preparation and getattr(client, "supports_preparation_input_retry", False) is not True:
+            raise UnsettledTurn("contract_changed", "This llmcore build cannot recheck a recorded preparation refusal")
         if not retry:
+            feedback = await asyncio.to_thread(compact_feedback) if preparation == "tool_feedback" and compact_feedback else None
             if authorized and not rejected.get("request_not_sent"):
                 projection = {"target": authorized}
+            elif feedback:
+                projection = {"feedback": feedback}
             else:
                 headless = receipts.opened.get("headless_compaction") if receipts.headless_context else None
                 try:
@@ -298,7 +305,8 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
                 except UnsettledTurn:
                     raise
                 except ValueError as exc:
-                    feedback = await asyncio.to_thread(compact_feedback) if compact_feedback and not image_rejection else None
+                    if compact_feedback and not image_rejection and preparation != "tool_feedback":
+                        feedback = await asyncio.to_thread(compact_feedback)
                     if not feedback:
                         await stop_context_retry(receipts, step, str(exc), code="projection_unavailable")
                     projection = {"feedback": feedback}
@@ -312,17 +320,16 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
         if image_rejection:
             from llmcore.context import ImageLimitRejection, ImageRequestLimits
 
-            fields = rejected["rejection"]
             proof = ImageLimitRejection(**{
                 **fields, "limits": ImageRequestLimits(**fields["limits"]),
                 "image_source_ids": tuple(fields["image_source_ids"]),
             })
-        elif "input_limit" in rejected["rejection"]:
-            from llmcore.context.recovery import LocalInputLimitRejection
+        elif "input_limit" in fields:
+            from wairu.sessions.pool_input import local_input_proof
 
-            proof = LocalInputLimitRejection(**rejected["rejection"])
+            proof = local_input_proof(fields, limit)
         else:
-            proof = ChatInputRejection(**rejected["rejection"])
+            proof = ChatInputRejection(**fields)
     if retry and (handoff := retry.get("handoff")):
         if handoff["storage"] != storage_binding(client):
             raise UnsettledTurn("handoff_changed", "The context retry's saved conversation store changed")

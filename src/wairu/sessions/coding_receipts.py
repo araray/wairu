@@ -792,8 +792,10 @@ class CodingReceipts(JournalWriter):
                 or type(body.get("attempt_sequence")) is not int
                 or body["attempt_sequence"] != (self.provider_attempt or {}).get("sequence")
                 or not _valid_digest(body.get("request"))
-                or body.get("request_not_sent") is not True or "limits" in rejection or "preparation_source" in rejection):
-            raise ValueError("Invalid recorded native input window refusal")
+                or body.get("request_not_sent") is not True or "limits" in rejection):
+            raise ValueError("Invalid recorded local input window refusal")
+        if "preparation_source" in rejection and self.image_limits is not None:
+            raise ValueError("A preparation retry cannot change a recorded native image policy")
         proof = local_input_proof(rejection, limit)
         if self.pool and (not self.context_retry or self.context_retry["step"] != step):
             retained = self.lite_pool_input_refusals.get((proof.instance, proof.model))
@@ -1964,7 +1966,8 @@ class CodingReceipts(JournalWriter):
                 valid = self._valid_active_context_retry(body)
             elif "feedback" in body:
                 valid = (
-                    self.feedback_context_retry and not {"target", "handoff"} & body.keys()
+                    (self.feedback_context_retry or self.worker_preparation_feedback_retry)
+                    and not {"target", "handoff"} & body.keys()
                     and "limits" not in (rejected or {}).get("rejection", {})
                     and self._has_compact_feedback_sources(body.get("step"), body["feedback"])
                 )
@@ -4344,6 +4347,11 @@ class CodingReceipts(JournalWriter):
     @property
     def feedback_context_retry(self) -> bool:
         return self.headless_context or self.opened.get("compaction", {}).get("feedback_retry") == 1
+
+    @property
+    def worker_preparation_feedback_retry(self) -> bool:
+        return (self.stream_category == "swarm-turn" and self.worker.engine is None
+                and (self.last_context_rejection or {}).get("rejection", {}).get("preparation_source") == "tool_feedback")
 
     def _has_compact_feedback_sources(self, step, projection, *, file_offload=False):
         if type(step) is not int or step < 1 or not isinstance(projection, dict) or not projection:

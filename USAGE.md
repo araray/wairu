@@ -910,9 +910,11 @@ a refused member on recovery only when the original input still matches
 and the interrupted request has no spending admission.
 
 With reactive compaction enabled, Wairu can use its one saved context
-retry when a pool walk ends in a local native input refusal and no member
+retry when a pool walk ends in a local input refusal and no member
 has a spending admission for that step. The retry keeps the member whose
-refusal ended the walk and its original input limit. Headless JSONL reports
+refusal ended the walk and its original input limit. If required tool
+feedback is too large during preparation, Wairu can shorten it and give
+the model a way to page the saved result. Headless JSONL reports
 the individual refusals and links the reactive rejection to its source
 receipt. Earlier settled charges are kept.
 
@@ -1159,8 +1161,9 @@ under `[wairu.protocol]` while reactive compaction is enabled. llmcore checks
 the serialized input against the resolved model window after reserving room
 for the response. Wairu can use its one saved context retry after this local
 refusal. The retry keeps the original route, tool call and result receipt.
-`/context --recovery` and headless JSONL show the estimated input and available
-tokens for the unsent request.
+`/context --recovery` and headless JSONL show the available tokens and whether
+the refusal measured mandatory messages during preparation or estimated
+tokens after native serialization.
 
 Unbudgeted direct `openai` SDK routes also support reactive recovery.
 Profiles using the Responses API keep that API on retry. Profiles with

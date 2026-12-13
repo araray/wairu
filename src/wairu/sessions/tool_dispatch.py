@@ -5912,10 +5912,12 @@ class ToolDispatcher:
                     request = contract_digest({"request": request, "source_digest": handoff.source_digest,
                                                "text": handoff.text})
                 compact_feedback = None
-                if receipts.feedback_context_retry and input_options.get("required_tool_result_ids"):
+                worker_feedback = receipts.worker_preparation_feedback_retry
+                if (receipts.feedback_context_retry or worker_feedback) and input_options.get("required_tool_result_ids"):
                     compact_feedback = partial(
                         self._compact_recorded_feedback, receipts, step, input_options,
                         output_reader=output_reader, file_reader=file_reader, mcp_reader=mcp_reader,
+                        require_shell_reader=worker_feedback,
                     )
                 prepared_options = await recovery_options(
                     self._llmcore, receipts, step, request, input_options, compact_feedback=compact_feedback,
@@ -6245,11 +6247,20 @@ class ToolDispatcher:
                 source = exc.source if exc.source in ("request_guidance", "inline_images", "chat_request") else "history_handoff"
                 defer_reviews = bool(reviews and reviews["records"] and not owner_retry and not retry)
                 refusal_details = {}
-                if pool_walk and (proof := getattr(exc, "receipt", None)) is not None:
+                proof = getattr(exc, "receipt", None)
+                if pool_walk and proof is not None:
                     saved_refusal = receipts.lite_pool_input_refusals.get((proof.instance, proof.model))
                     if saved_refusal is None or saved_refusal["rejection"] != proof.record():
                         raise UnsettledTurn("contract_changed", "The stopped pool lacks its preparation refusal receipt") from exc
                     refusal_details["pool_refusal_sequence"] = saved_refusal["sequence"]
+                if (proof is not None and reactive and (pool_input_limit or receipts.direct_input_window)
+                        and not defer_reviews and receipts.image_limits is None
+                        and getattr(self._llmcore, "supports_preparation_input_retry", False) is True):
+                    await receipts.add(
+                        "attempt.context_rejected", attempt, step=step, request=request, rejection=proof.record(),
+                        attempt_sequence=receipts.provider_attempt["sequence"], request_not_sent=True, **refusal_details,
+                    )
+                    continue
                 if defer_reviews:
                     refusal_details["deferred_review_notices"] = True
                 elif not feedback:
@@ -6790,12 +6801,15 @@ class ToolDispatcher:
     def _compact_recorded_feedback(
         self, receipts: CodingReceipts, step: int, options: dict[str, Any],
         *, output_reader: bool, file_reader: bool, mcp_reader=None, complete_shell_only=False, shell_success_only=False,
+        require_shell_reader=False,
     ) -> dict[str, str]:
         projected = {}
         for message in options["extra_messages"][1:]:
             saved = receipts.results[receipts.call_key(step - 1, message.tool_call_id)]["result"]
             compact = None
             if saved.get("output_artifacts"):
+                if require_shell_reader and not output_reader:
+                    continue
                 if shell_success_only and not successful_shell_feedback(saved):
                     continue
                 compact = self._compact_shell_result(receipts, saved, output_reader=output_reader,

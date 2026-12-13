@@ -3070,6 +3070,8 @@ def test_guarded_headless_stall_closes_without_a_third_request_or_charge(routes,
     ("budgeted", "local_window", True), ("unbudgeted", "local_window", False),
     ("budgeted", "local_window_exhausted", True),
     ("budgeted", "pool_window", True), ("budgeted", "pool_fixed", True),
+    ("budgeted", "pool_preparation", True), ("unbudgeted", "local_window_preparation", False),
+    ("budgeted", "pool_preparation_exhausted", True),
 ], indirect=["routes"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
 def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, monkeypatch, mode, budgeted):
@@ -3081,9 +3083,10 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     config, calls = routes
     workspace = config.parent
     local_pool = mode.startswith("pool_")
+    preparation = "_preparation" in mode
     fixed_cap = mode == "pool_fixed"
     pool_setting = f'coding_pool_input_limit={json.dumps(4600 if fixed_cap else "model-window")}'
-    local_exhausted = mode == "local_window_exhausted"
+    local_exhausted = mode in ("local_window_exhausted", "pool_preparation_exhausted")
     local_window = local_pool or mode.startswith("local_window")
     if local_window:
         mode = "feedback"
@@ -3176,7 +3179,25 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     reached = context.Event()
     build_context = context_builder.build_context_payload
 
-    if local_window:
+    if preparation:
+        async def use_preparation_window(**kwargs):
+            required = set(kwargs["required_tool_result_ids"])
+            if not any(row.id in required and row.tool_call_id == rejected_id for row in kwargs["session"].messages):
+                return await build_context(**kwargs)
+            model = kwargs["target_model"]
+            path = preflight_path.with_name(f"preparation-{model}.json")
+            if not path.exists():
+                full = await build_context(**kwargs)
+                reserved = full.max_tokens_for_model - full.available_context_tokens
+                available = 32 if local_exhausted else full.mandatory_input_tokens - 1
+                window = available + reserved
+                path.write_text(json.dumps({"window": window, "mandatory": full.mandatory_input_tokens}))
+            else:
+                window = json.loads(path.read_text())["window"]
+            return await build_context(**{**kwargs, "max_model_tokens": window})
+
+        monkeypatch.setattr(context_builder, "build_context_payload", use_preparation_window)
+    elif local_window:
         from dataclasses import replace
 
         from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch
@@ -3231,7 +3252,10 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     assert host.exitcode == -9
     original_wires = json.loads(rejected_path.read_text())
     assert all(contains_task(wire) for wire in original_wires)
-    if local_window:
+    if preparation:
+        assert len(original_wires) == 1
+        before = None
+    elif local_window:
         assert len(original_wires) == 1
         before_path = preflight_path.with_name("native-preflight-kimi.json") if local_pool else preflight_path
         before = json.loads(before_path.read_text())["wire"]
@@ -3263,7 +3287,10 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         assert first["replayed"] and not second["replayed"]
         assert first["request_not_sent"] and second["request_not_sent"]
         assert second["input_tokens"] < first["input_tokens"]
-        assert first["input_limit"] == second["input_limit"] == 128
+        assert first["input_limit"] == second["input_limit"] == (32 if preparation else 128)
+        if preparation:
+            assert first["preparation_source"] == second["preparation_source"] == "tool_feedback"
+            assert "input_bytes" not in first and "input_bytes" not in second
         assert not calls and (workspace / "checks").read_text() == "once\n"
         assert frames[-1]["state"] == "context_recovery_stopped"
         [stop] = [frame for frame in frames if frame["type"] == "model.context_retry_stopped"]
@@ -3276,9 +3303,12 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     [rejected] = [frame for frame in frames if frame["type"] == "model.context_rejected"]
     [prepared] = [frame for frame in frames if frame["type"] == "model.context_retry_prepared"]
     assert rejected["replayed"] and prepared["replayed"] and prepared["rejection_at"] == rejected["at"]
-    measured_input = {key: before[key] for key in ("messages", "tools", "response_format") if key in before}
-    assert rejected["input_bytes"] == len(json.dumps(measured_input, ensure_ascii=False, sort_keys=True,
-                                                    separators=(",", ":")).encode("utf-8"))
+    if preparation:
+        assert rejected["preparation_source"] == "tool_feedback" and "input_bytes" not in rejected
+    else:
+        measured_input = {key: before[key] for key in ("messages", "tools", "response_format") if key in before}
+        assert rejected["input_bytes"] == len(json.dumps(measured_input, ensure_ascii=False, sort_keys=True,
+                                                        separators=(",", ":")).encode("utf-8"))
     assert 0 < rejected["input_tokens"] and 0 <= rejected["reserved_tokens"] < rejected["context_window"]
     if local_window:
         assert rejected["request_not_sent"] is True
@@ -3321,12 +3351,19 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     assert frames[-1]["result"]["response"] == "Verified the workspace."
     assert prepared["projection"] == mode
     [(_, retry), (_, following)] = calls
-    assert all(contains_task(wire) for wire in (before, retry, following))
-    for wire in (before, retry):
-        assert wire["messages"][-2]["tool_call_id"] == rejected_id
-    assert before["messages"][-3] == retry["messages"][-3]
-    assert before["model"] == retry["model"]
-    assert len(json.dumps(retry["messages"])) < len(json.dumps(before["messages"]))
+    assert all(contains_task(wire) for wire in (retry, following))
+    assert retry["messages"][-2]["tool_call_id"] == rejected_id
+    if preparation:
+        expected_model = "kimi-fixture" if local_pool else "deepseek-fixture"
+        assert retry["model"] == expected_model
+        measurement = json.loads(preflight_path.with_name(f"preparation-{expected_model}.json").read_text())
+        assert rejected["context_window"] == measurement["window"]
+        assert rejected["input_tokens"] == measurement["mandatory"]
+    else:
+        assert contains_task(before) and before["messages"][-2]["tool_call_id"] == rejected_id
+        assert before["messages"][-3] == retry["messages"][-3]
+        assert before["model"] == retry["model"]
+        assert len(json.dumps(retry["messages"])) < len(json.dumps(before["messages"]))
     assert (workspace / "checks").read_text() == "once\n"
     status = _command(["turn", "show", ident])
     assert status["closed"] and len(status["calls"]) == (3 if mode == "history" else 2)
