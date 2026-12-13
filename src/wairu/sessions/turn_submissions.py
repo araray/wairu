@@ -6,7 +6,9 @@ from uuid import uuid4
 
 from wairu.sessions.conversation_index import (
     INTERACTIVE_DARWIN_RECORDING,
+    conversation_parent,
     conversation_tail,
+    conversation_turn,
     pending_interactive_darwin_in,
 )
 from wairu.sessions.journal import (
@@ -136,11 +138,34 @@ def validate_prompt(text):
         raise ValueError("Prompt must contain between 1 and 32768 UTF-8 bytes of text")
 
 
+def _pending_turn(db, workspace, parent):
+    from wairu.sessions.coding_receipts import pending_interactive_in
+
+    return pending_interactive_in(db, workspace, parent) or pending_interactive_darwin_in(db, workspace, parent)
+
+
+def submission_target(journal, workspace, anchor):
+    """Read the native mixed inbox and most recently admitted turn at one cursor."""
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        parent = conversation_parent(db, workspace, anchor, include_darwin=True)
+        if parent is None:
+            return None
+        latest = conversation_turn(db, workspace, parent, include_darwin=True)["id"]
+        at = conversation_tail(db, workspace, parent, include_darwin=True)
+        seq = db.execute("SELECT max(seq) FROM events WHERE stream=?", (latest,)).fetchone()[0]
+        if _pending_turn(db, workspace, parent):
+            state = "busy"
+        elif queued_submission_in(db, workspace, parent):
+            state = "queued"
+        else:
+            state = "ready"
+        return {"anchor_turn_id": anchor, "turn_id": latest, "at": at, "seq": seq, "state": state}
+
+
 def queue_submission(journal, workspace, parent, command_id, at, text, *, response_schema=None, include_darwin=False):
     # A retry can return the original receipt even after the conversation has
     # advanced, and the prompt can be erased once it has been admitted.
-    from wairu.sessions.coding_receipts import pending_interactive_in
-
     validate_prompt(text)
     digest = submission_digest(at, text, response_schema.digest if response_schema else None, include_darwin=include_darwin)
     with journal.transaction(write=True) as db:
@@ -154,7 +179,7 @@ def queue_submission(journal, workspace, parent, command_id, at, text, *, respon
             raise JournalConflict("Attach with mixed history before submitting to this conversation")
         if tail != at:
             raise JournalConflict("Conversation advanced. Refresh before submitting")
-        if pending_interactive_in(db, workspace, parent) or pending_interactive_darwin_in(db, workspace, parent):
+        if _pending_turn(db, workspace, parent):
             raise CoordinatorBusy("Wait for the recorded turn to settle")
         if row := _queued_row(db, workspace, parent):
             if _receipt(db, workspace, parent, row)["state"] == "queued":

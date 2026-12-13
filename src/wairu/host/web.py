@@ -24,6 +24,7 @@ from wairu.sessions.produced_artifacts import PRODUCED_KINDS
 from wairu.sessions.tool_artifacts import image_output_type, speech_output_type
 from wairu.sessions.turn_recovery import describe_recovery_phase, recorded_route_row, resend_cursor, retry_timeout_cursor
 from wairu.sessions.turn_steering import MAX_STEER_BYTES, validate_steer_text
+from wairu.sessions.turn_submissions import MAX_PROMPT_BYTES, submission_digest, validate_prompt
 from wairu.sessions.user_questions import ANSWER_JSON_BYTES
 
 _LOCAL = "127.0.0.1"
@@ -34,6 +35,9 @@ _DARWIN_DECIDE = "darwin.review.decide"
 _TURN_PAUSE = "turn.pause"
 _TURN_STEER = "turn.steer"
 _STEER_RECEIPT = "turn.steer.receipt"
+_PROMPT_SUBMIT = "turn.submit"
+_PROMPT_TARGET = "turn.submit.target"
+_PROMPT_STATUS = "turn.submit.status"
 _RETRY_INSPECT = "turn.provider_retry.inspect"
 _RETRY_AUTHORIZE = "turn.provider_retry.authorize"
 _RETRY_RECEIPT = "turn.provider_retry.receipt"
@@ -199,6 +203,7 @@ class BrowserCompanion:
                 (turn + "/questions", self.questions), (turn + "/questions/{kind}/{question}", self.question),
                 (turn + "/pause/{command}", self.pause_status),
                 (turn + "/steering/{command}", self.steering_status),
+                (turn + "/prompts/{command}", self.prompt_status),
                 (turn + "/provider-retry", self.provider_recovery),
                 ("/api/deliverables", self.artifact_catalogs),
             ):
@@ -206,6 +211,8 @@ class BrowserCompanion:
             app.router.add_post(turn + "/questions/{kind}/{question}", self.answer_question)
             app.router.add_post(turn + "/pause", self.pause_turn)
             app.router.add_post(turn + "/steering", self.steer_turn)
+            app.router.add_post(turn + "/prompts", self.submit_prompt)
+            app.router.add_post(turn + "/prompts/{command}", self.prompt_status)
             app.router.add_post(turn + "/provider-retry", self.authorize_provider_retry)
             if self.share:
                 app.router.add_get("/api/share/grants", self.list_grants, allow_head=False)
@@ -306,7 +313,27 @@ class BrowserCompanion:
                         raise HostConnectionError("Unexpected steering coordinates")
                     view["steering"] = {"at": steering_at, "tag": self.review_tag(request, _TURN_STEER, turn, steering_at),
                                         "max_bytes": MAX_STEER_BYTES}
+            if current and request.get(_GRANT) is None and host.hello.get("mixed_turn_submissions") == 1:
+                if _PROMPT_STATUS in host.hello["capabilities"]:
+                    view["prompt_receipts"] = True
+                if self.can_decide(request, host, _PROMPT_SUBMIT) and _PROMPT_TARGET in host.hello["capabilities"]:
+                    view["prompt_target"] = await self.prompt_target(request, host, view)
             return web.json_response(view)
+
+    async def prompt_target(self, request, host, view):
+        turn = view["turn_id"]
+        try:
+            target = await host.turn_submission_target(turn)
+        except HostError as error:
+            if error.error["code"] == "not_found":
+                return None
+            raise
+        if (target["state"] == "ready" and target["turn_id"] == turn
+                and target["seq"] == view["next_after"] == view["through_seq"]):
+            at = target["at"]
+            target["review"] = {"at": at, "tag": self.review_tag(request, _PROMPT_SUBMIT, turn, at),
+                                "max_bytes": MAX_PROMPT_BYTES}
+        return target
 
     async def darwin_transcript(self, request, host, view, *, current):
         cursor, end = view["after"], view["next_after"]
@@ -593,6 +620,49 @@ class BrowserCompanion:
                     if error.error["code"] != "not_found":
                         raise
         return _error(409, "review_changed", "Refresh the exact recorded turn before sending a correction")
+
+    @staticmethod
+    async def prompt_body(request, *, submission):
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(reason="Send a JSON prompt request")
+        body = await request.clone(client_max_size=MAX_PROMPT_BYTES * 6 + 1024).json()
+        if not isinstance(body, dict):
+            raise ValueError("Invalid prompt request")
+        require_fields(body, ("at", "text", "tag", "command_id") if submission else ("at", "text"))
+        if type(body["at"]) is not int or not 0 < body["at"] < 2**63:
+            raise ValueError("Invalid prompt cursor")
+        validate_prompt(body["text"])
+        return body
+
+    async def submit_prompt(self, request):
+        if not self.approval_control(request):
+            raise HostError("forbidden", "This browser companion is read-only")
+        body = await self.prompt_body(request, submission=True)
+        turn = UUID(request.match_info["turn"]).hex
+        if not isinstance(body["command_id"], str):
+            raise ValueError("Invalid prompt command")
+        command = UUID(body["command_id"]).hex
+        at = body["at"]
+        if not hmac.compare_digest(_digest(body["tag"]), self.review_tag(request, _PROMPT_SUBMIT, turn, at)):
+            return _error(409, "review_changed", "Refresh the latest turn before submitting a prompt")
+        async with self.attach() as host:
+            if not self.can_decide(request, host, _PROMPT_SUBMIT):
+                raise HostError("forbidden", "The workspace host is read-only")
+            if host.hello.get("mixed_turn_submissions") != 1:
+                raise HostError("unavailable", "The workspace host cannot accept mixed prompts")
+            return web.json_response(await host.submit_turn(turn, command, at=at, text=body["text"], include_darwin=True))
+
+    async def prompt_status(self, request):
+        turn = UUID(request.match_info["turn"]).hex
+        command = UUID(request.match_info["command"]).hex
+        proof = {}
+        if request.method == "POST":
+            body = await self.prompt_body(request, submission=False)
+            proof["digest"] = submission_digest(body["at"], body["text"], include_darwin=True)
+        async with self.attach() as host:
+            if _PROMPT_STATUS not in host.hello["capabilities"] or host.hello.get("mixed_turn_submissions") != 1:
+                raise HostError("unavailable", "The workspace host cannot verify mixed prompt receipts")
+            return web.json_response(await host.turn_submission(turn, command, include_darwin=True, **proof))
 
     async def provider_recovery(self, request):
         turn = UUID(request.match_info["turn"]).hex

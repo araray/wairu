@@ -113,7 +113,7 @@ from wairu.sessions.turn_cancellation import (
 )
 from wairu.sessions.turn_pausing import pause_darwin_turn, pause_headless_turn, pause_receipt_in, pause_target
 from wairu.sessions.turn_steering import attached_steering_at, queue_steering, steering_status, validate_steer_text
-from wairu.sessions.turn_submissions import queue_submission, submission_status, validate_prompt
+from wairu.sessions.turn_submissions import queue_submission, submission_status, submission_target, validate_prompt
 from wairu.sessions.user_questions import darwin_question_scope, question_status, resolve_question
 
 logger = logging.getLogger(__name__)
@@ -131,7 +131,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "goal.queue.read", "goal.queue.page",
          "goal.verified.read", "goal.verified.history", "goal.verified.page", "goal.verified.run.status",
          "schedule.list", "schedule.show", "schedule.history", "schedule.notifications", "schedule.page",
-         "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
+         "turn.submit.target", "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.pause.target", "turn.pause.status",
          "turn.steer.status", "turn.steer.receipt", "turn.provider_retry.inspect", "turn.provider_retry.receipt", "turn.archive.inspect",
          "interaction.read", "conversation.approvals",
@@ -556,6 +556,12 @@ class HostService:
                     _stream_id(params[field], field), conversation=field == "anchor_turn_id",
                     include_darwin=_boolean(params.get("include_darwin", False), "include_darwin"),
                 )
+            case "turn.submit.target":
+                require_fields(params, ("anchor_turn_id",))
+                anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
+                if (target := submission_target(self.journal, self.workspace, anchor)) is None:
+                    raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
+                return target
             case "turn.submit":
                 from wairu.sessions.response_schema import ResponseSchema
 

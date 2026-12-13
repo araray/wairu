@@ -207,6 +207,10 @@ async def test_installed_browser_shares_exact_records_and_revokes_during_live_ou
                     await request(client, reader._replace(url=owner.url), "api/access", status=401)
                     await request(client, reader, f"api/turns/{turn}/approvals/" + "0" * 64, status=403,
                                   method="POST", data={}, headers={"Origin": origin})
+                    page = await request(client, reader, f"api/turns/{turn}")
+                    assert "prompt_receipts" not in page and "prompt_target" not in page
+                    await request(client, reader, f"api/turns/{turn}/prompts", status=404,
+                                  method="POST", data={}, headers={"Origin": origin})
                     assert (await request(client, reader, "", auth=False, headers={
                         "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document",
                     })).startswith(b"<!doctype html>")

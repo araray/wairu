@@ -992,6 +992,17 @@ class HostClient:
             raise HostConnectionError("Invalid reviewer completion page boundary")
         return reply
 
+    async def turn_submission_target(self, anchor_turn_id: str) -> dict[str, Any]:
+        """Read the current submission cursor and most recently admitted turn."""
+        anchor = UUID(anchor_turn_id).hex
+        reply = await self.call("turn.submit.target", anchor_turn_id=anchor)
+        latest, at, seq = reply.get("turn_id"), reply.get("at"), reply.get("seq")
+        if (reply.get("anchor_turn_id") != anchor or not isinstance(latest, str) or not _HANDLE.fullmatch(latest)
+                or type(at) is not int or type(seq) is not int or not 0 < seq <= at < 2**63
+                or reply.get("state") not in ("busy", "queued", "ready")):
+            raise HostConnectionError("Invalid prompt submission target")
+        return reply
+
     async def submit_turn(self, anchor_turn_id: str, command_id: str, *, at: int, text: str,
                           response_schema: bool | dict | None = None, include_darwin: bool = False) -> dict[str, Any]:
         """Queue text at a settled conversation cursor using a caller-owned command ID."""

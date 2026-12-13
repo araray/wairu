@@ -91,6 +91,15 @@
         </form>
         <p id="steering-status" role="status" hidden></p>
       </section>
+      <section id="turn-prompt" class="panel" aria-label="Next prompt" hidden>
+        <form id="prompt-form" hidden>
+          <label for="prompt-text">Next prompt</label>
+          <textarea id="prompt-text" rows="3" required></textarea>
+          <button type="submit" id="prompt-send">Send prompt</button>
+        </form>
+        <p id="prompt-status" role="status" hidden></p>
+        <button type="button" id="prompt-open" hidden>Open latest turn</button>
+      </section>
       <section id="approvals" class="approvals" aria-label="Pending approvals" hidden>
         <h3>Pending approvals</h3>
         <div id="approval-list" class="row"></div>

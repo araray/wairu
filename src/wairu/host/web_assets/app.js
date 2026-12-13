@@ -490,6 +490,102 @@ byId("steering-form").addEventListener("submit", async event => {
   }
 });
 
+const promptWrites = new Set();
+const promptKey = turn => "wairu.prompt." + turn;
+const savedPrompt = turn => JSON.parse(sessionStorage.getItem(promptKey(turn)));
+const promptLabels = {
+  queued: "Prompt queued. Waiting for the owning client.",
+  admitted: "Prompt admitted.",
+  superseded: "Another turn superseded this prompt.",
+  busy: "Wait for the current turn to settle.",
+};
+
+function renderPrompt() {
+  const {turn, promptReceipts, promptTarget} = state;
+  const saved = promptReceipts ? savedPrompt(turn) : null;
+  const {pending, receipt} = saved || {};
+  const writing = promptWrites.has(turn);
+  const review = receipt?.state === "queued" || receipt?.state === "admitted" ? null : promptTarget?.review;
+  const latest = promptTarget?.turn_id;
+  const follow = receipt?.state === "admitted" ? receipt.turn_id : latest;
+  const input = byId("prompt-text");
+  if (pending) input.value = pending.text;
+  input.readOnly = Boolean(pending);
+  byId("prompt-form").hidden = !pending && !review;
+  const send = byId("prompt-send");
+  send.disabled = writing || (!pending && !review);
+  send.textContent = pending && !writing ? "Check prompt receipt" : "Send prompt";
+  const label = writing ? "Checking prompt submission." : pending ? "Prompt receipt unavailable." :
+    promptLabels[receipt?.state || (!review && promptTarget?.state)];
+  const feedback = byId("prompt-status");
+  if (feedback.textContent !== (label || "")) feedback.textContent = label || "";
+  feedback.hidden = !label;
+  const open = byId("prompt-open");
+  open.hidden = !follow || follow === turn || Boolean(pending);
+  open.dataset.turn = follow || "";
+  open.textContent = receipt?.state === "admitted" ? "Open admitted turn" : "Open latest turn";
+  byId("turn-prompt").hidden = byId("prompt-form").hidden && feedback.hidden && open.hidden;
+  return receipt;
+}
+
+async function pollPrompt(page, turn, generation) {
+  state.promptReceipts = page.prompt_receipts === true;
+  state.promptTarget = page.prompt_target;
+  const receipt = renderPrompt();
+  if (receipt?.state !== "queued" || promptWrites.has(turn)) return;
+  const latest = await api(code(turn, "prompts/" + receipt.command_id));
+  if (savedPrompt(turn)?.receipt?.command_id === receipt.command_id) {
+    sessionStorage.setItem(promptKey(turn), JSON.stringify({receipt: latest}));
+    if (state.generation === generation) renderPrompt();
+  }
+}
+
+byId("prompt-open").addEventListener("click", event =>
+  openRecord(event.currentTarget.dataset.turn).catch(error => notice(error.message)));
+
+byId("prompt-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const {turn, generation, promptReceipts, promptTarget} = state;
+  if (!promptReceipts || promptWrites.has(turn) || document.body.classList.contains("offline")) return;
+  const input = byId("prompt-text");
+  const key = promptKey(turn);
+  const saved = savedPrompt(turn);
+  const pending = saved?.pending;
+  const review = promptTarget?.review;
+  if (!pending && (!review || ["queued", "admitted"].includes(saved?.receipt?.state))) return;
+  const text = pending?.text ?? input.value;
+  if (!pending && (!text.trim() || text.includes("\0") || new TextEncoder().encode(text).length > review.max_bytes)) {
+    notice("Enter a prompt with up to " + review.max_bytes + " UTF-8 bytes.");
+    return;
+  }
+  const submission = pending || {at: review.at, text, command_id: crypto.randomUUID()};
+  sessionStorage.setItem(key, JSON.stringify({pending: submission}));
+  promptWrites.add(turn);
+  renderPrompt();
+  try {
+    const receipt = pending
+      ? await api(code(turn, "prompts/" + pending.command_id), {at: pending.at, text})
+      : await api(code(turn, "prompts"), {...submission, tag: review.tag});
+    sessionStorage.setItem(key, JSON.stringify({receipt}));
+    if (state.generation === generation) {
+      input.value = receipt.state === "superseded" ? text : "";
+      notice();
+    }
+  } catch (error) {
+    const missingOnReadOnly = pending && error.status === 404 && !state.promptTarget?.review;
+    if (error.status >= 400 && error.status < 500 && error.status !== 401 && !missingOnReadOnly) {
+      if (saved?.receipt) sessionStorage.setItem(key, JSON.stringify(saved));
+      else sessionStorage.removeItem(key);
+      if (state.generation === generation && pending && error.status === 404) {
+        notice("No receipt found. Review the current turn and send again if needed.");
+      } else if (state.generation === generation) notice(error.message);
+    } else if (state.generation === generation) notice(error.message);
+  } finally {
+    promptWrites.delete(turn);
+    if (state.turn === turn) renderPrompt();
+  }
+});
+
 async function pollTurn() {
   const {turn, cursor, generation} = state;
   if (!turn) return;
@@ -516,6 +612,8 @@ async function pollTurn() {
   updateShareTarget();
   renderLive(page.live);
   await pollSteering(page, turn, generation);
+  if (state.generation !== generation) return;
+  await pollPrompt(page, turn, generation);
   if (state.generation !== generation) return;
   if (page.question_view) await pollQuestions(turn, generation);
 }
@@ -564,6 +662,10 @@ function selectRecord(id) {
   state.steeringReview = null;
   byId("steering-text").value = "";
   renderSteering();
+  state.promptReceipts = false;
+  state.promptTarget = null;
+  byId("prompt-text").value = "";
+  renderPrompt();
   byId("views").hidden = workflow || !id;
   byId("views").querySelector('[data-view="recovery"]').hidden = true;
   byId("workflow-views").hidden = !workflow || !id;

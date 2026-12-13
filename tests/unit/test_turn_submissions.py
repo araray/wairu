@@ -170,6 +170,9 @@ async def test_mixed_submission_binds_history_mode_and_rejects_old_cursors(tmp_p
     scope = {"workspace": workspace, "parent": "owner", "category": "darwin-interactive", "stream": darwin}
     journal.append(**scope, expected_tail=0, command="open", kind="darwin.opened",
                    body={"display_prompt": "A newer prompt."})
+    read_only = HostService(journal, workspace, read_only=True)
+    target = {"anchor_turn_id": lite, "turn_id": darwin}
+    assert read_only.call("turn.submit.target", {"anchor_turn_id": lite}) == {**target, "at": 3, "seq": 1, "state": "busy"}
     assert service.call("turn.submit", legacy) == {**first, "state": "superseded"}
     assert next_submission(journal, workspace, "owner") is None
     fresh = {"anchor_turn_id": darwin, "command_id": uuid4().hex, "at": 3, "text": "New draft.", "include_darwin": True}
@@ -178,6 +181,7 @@ async def test_mixed_submission_binds_history_mode_and_rejects_old_cursors(tmp_p
     assert busy.value.error["code"] == "busy"
     journal.append(**scope, expected_tail=1, command="settle", kind="darwin.completed",
                    body={"response": "The newer answer."})
+    assert read_only.call("turn.submit.target", {"anchor_turn_id": lite}) == {**target, "at": 4, "seq": 2, "state": "ready"}
     for params in (fresh, {**legacy, "command_id": uuid4().hex}):
         with pytest.raises(HostError) as stale:
             service.call("turn.submit", params)
@@ -186,6 +190,7 @@ async def test_mixed_submission_binds_history_mode_and_rejects_old_cursors(tmp_p
     payload = {**fresh, "at": 4}
     queued = service.call("turn.submit", payload)
     assert queued["include_darwin"] is True
+    assert read_only.call("turn.submit.target", {"anchor_turn_id": lite}) == {**target, "at": 4, "seq": 2, "state": "queued"}
     assert service.call("turn.submit", {**payload, "anchor_turn_id": lite}) == queued
     with pytest.raises(HostError) as mismatch:
         service.call("turn.submit", {**payload, "anchor_turn_id": lite, "include_darwin": False})
@@ -198,6 +203,9 @@ async def test_mixed_submission_binds_history_mode_and_rejects_old_cursors(tmp_p
                                       display_prompt=request.text, llmcore_session_id="owner")
     await native.open_interactive(submission=request, display_prompt=request.text, llmcore_session_id="owner")
     assert service.call("turn.submit", payload) == {**queued, "state": "admitted"}
+    assert read_only.call("turn.submit.target", {"anchor_turn_id": darwin}) == {
+        "anchor_turn_id": darwin, "turn_id": native.id, "at": 5, "seq": 1, "state": "busy",
+    }
 
 
 async def test_darwin_submission_reopens_with_the_requested_response_schema(tmp_path):

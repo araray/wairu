@@ -84,11 +84,12 @@ def conversation_parent(db, workspace, anchor, *, include_darwin=False):
     return row["parent"] if row else None
 
 
-def conversation_turn(db, workspace, parent, turn_id=None):
+def conversation_turn(db, workspace, parent, turn_id=None, *, include_darwin=False):
     """Find an interactive turn by ID or by most recent admission."""
+    predicate = MIXED_INTERACTIVE_TURN if include_darwin else INTERACTIVE_TURN
     return db.execute(f"""
         SELECT s.id, s.parent FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-        WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+        WHERE s.workspace=? AND s.parent=? AND {predicate}
             AND (? IS NULL OR s.id=?)
         ORDER BY opening.rowid DESC LIMIT 1
     """, (workspace, parent, turn_id, turn_id)).fetchone()

@@ -14984,6 +14984,18 @@ If the host disconnects, the browser keeps its transcript cursor and reconnects
 for reads. Check the transcript for a decision or reopen a still-pending
 proposal before acting again.
 
+To send the **Next prompt**, start the local bridge with `--control` and
+use a writable host. Open the latest settled turn in a recorded Lite or
+Darwin conversation whose owner has enabled
+`[wairu.protocol].accept_attached_prompts`. The browser queues your text
+for the owning terminal. The owner chooses the route and admits the next
+turn. Select **Open admitted turn** to follow it.
+
+If the submission reply is lost, **Check prompt receipt** verifies the
+same draft, even through a read-only replacement listener. The tab
+retains the draft through a reload. Use a fixed `--port` and the same
+tab to keep that draft across browser bridge restarts.
+
 The local **Questions** panel opens individual questions and forms. For
 Darwin, enable `repl_questions` and `repl_share_questions` for blocking
 questions, or `repl_background_questions` and `repl_share_questions` for
