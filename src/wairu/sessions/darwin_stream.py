@@ -359,6 +359,11 @@ class _MeteredDarwinProvider:
             except Exception as exc:
                 raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not record the guarded Darwin phase.") from exc
         input_options = self._input_options(self._provider, self._instance, model, wire_kwargs)
+        provider_name = self._provider.get_name()
+        if input_options:
+            from llmcore.providers.base import adapter_name
+
+            provider_name = adapter_name(self._provider)
         self._usage.admit_model_attempt()
         checkpoint = self._usage.fly_attempts
         exact_resend = steering is not None and steering.matching_resend_pending
@@ -370,12 +375,12 @@ class _MeteredDarwinProvider:
                 state = _workspace_state.get()
                 current = state.current_iteration if state is not None else None
                 number, wire_kwargs = await steering.begin(
-                    checkpoint, self._provider.get_name(), model, instance=self._instance,
+                    checkpoint, provider_name, model, instance=self._instance,
                     phase=self._phase, trace=link, wire=wire_kwargs,
                     iteration=current.iteration_number if current is not None else None,
                 )
             else:
-                number = await checkpoint.begin(self._provider.get_name(), model, instance=self._instance,
+                number = await checkpoint.begin(provider_name, model, instance=self._instance,
                                                 phase=self._phase, **({"trace": link} if link is not None else {}))
         started = monotonic_ns()
         response = None
@@ -406,7 +411,7 @@ class _MeteredDarwinProvider:
                 raise
             finally:
                 try:
-                    record = self._usage.observe(self._provider.get_name(), model, response, instance=self._instance,
+                    record = self._usage.observe(provider_name, model, response, instance=self._instance,
                                                  phase=self._phase.replace(".", "_"), elapsed_ns=monotonic_ns() - started, failure=failure,
                                                  usage_currency=getattr(self._provider, "usage_cost_currency", None))
                     if self._native_input is not None:

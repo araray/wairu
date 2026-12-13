@@ -16,7 +16,7 @@ from wairu.sessions.swarm_scheduling import RouteScheduler
 
 
 @pytest.mark.parametrize(("guarded", "interrupted"), [(False, False), (True, False), (True, True)],
-                         ids=["direct", "budgeted", "budgeted-process-cut"])
+                         ids=["direct-alias", "budgeted", "budgeted-process-cut"])
 def test_recorded_darwin_input_preflight_blocks_transport_and_resend(tmp_path, guarded, interrupted):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -24,6 +24,10 @@ def test_recorded_darwin_input_preflight_blocks_transport_and_resend(tmp_path, g
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         original = profile.read_text()
+        if not guarded:
+            original = original.replace('default_provider="deepseek"', 'default_provider="lan_deepseek"').replace(
+                '[providers.deepseek]\n', '[providers.lan_deepseek]\ntype="deepseek"\n',
+            )
         profile.write_text(original + "max_phase_input_tokens = 1\nnative_context_receipts = false\n")
         ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
         budget = ledger.create(500_000_000, 256) if guarded else None
@@ -63,6 +67,8 @@ main()
         receipt = recovery["last_context_preflight"]
         assert receipt["request_not_sent"] is True
         assert receipt["rejection"]["input_tokens"] > receipt["rejection"]["input_limit"] == 1
+        assert receipt["rejection"]["provider"] == "deepseek"
+        assert receipt["rejection"]["instance"] == ("deepseek" if guarded else "lan_deepseek")
         if result:
             assert result["last_context_preflight"] == receipt
         assert recovery["usage"]["input_refusals"] == 1
