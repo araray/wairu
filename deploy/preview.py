@@ -674,6 +674,13 @@ def main() -> int:
     builder.add_argument("--repos", type=Path, default=Path("/av/repos"))
     builder.add_argument("--wairu-ref", default="HEAD")
     builder.add_argument("--python", default="3.12")
+    github = commands.add_parser(
+        "github-requirements", help="Print qualified GitHub requirements for an editable Wairu install"
+    )
+    github.add_argument(
+        "--llmcore-extra", action="append", choices=SOURCES["llmcore"].extras.split(","),
+        help="llmcore extra to install (repeatable, defaults to openai)",
+    )
     verifier = commands.add_parser("verify", help="Verify wheel hashes and the exact lock")
     verifier.add_argument("bundle", type=Path)
     installer = commands.add_parser("install", help="Create and check a new environment offline")
@@ -688,6 +695,13 @@ def main() -> int:
     selector.add_argument("profile", type=Path)
     selector.add_argument("--python", default="3.12")
     args = parser.parse_args()
+    if args.action == "github-requirements":
+        extras = ",".join(dict.fromkeys(args.llmcore_extra or ["openai"]))
+        for name in ("confy", "grimoire", "llmcore"):
+            requirement = f"llmcore[{extras}]" if name == "llmcore" else name
+            print(f"{requirement} @ git+https://github.com/araray/{name}.git@{SOURCES[name].ref}")
+        return 0
+
     bundle = args.bundle.resolve()
     try:
         if args.action == "build":

@@ -55,18 +55,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      # Resolve the declared ecosystem dependencies from their GitHub repos.
+      # Use the same ecosystem revisions as the qualified preview.
       # The OpenAI SDK serves the loopback DeepSeek fixtures.
-      - name: Install ecosystem dependencies from GitHub
+      - name: Install Wairu and qualified ecosystem dependencies
         run: |
-          pip install \
-            "confy @ git+https://github.com/araray/confy.git" \
-            "grimoire @ git+https://github.com/araray/grimoire.git" \
-            "llmcore[openai] @ git+https://github.com/araray/llmcore.git"
-
-      # Install the standard test profile.
-      - name: Install wairu
-        run: pip install -e ".[test]"
+          python deploy/preview.py github-requirements > "$RUNNER_TEMP/wairu-requirements.txt"
+          python -m pip install -r "$RUNNER_TEMP/wairu-requirements.txt" -e ".[test]"
+          python -m pip check
 
       - name: Check editable runtime capabilities
         run: |

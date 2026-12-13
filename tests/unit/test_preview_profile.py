@@ -3,11 +3,30 @@
 import hashlib
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from deploy import preview
+
+
+@pytest.mark.parametrize(
+    ("flags", "extras"),
+    [
+        ([], "openai"),
+        (["--llmcore-extra", "sandbox-docker"], "sandbox-docker"),
+    ],
+)
+def test_editable_github_requirements_use_the_preview_pins(monkeypatch, capsys, flags, extras):
+    monkeypatch.setattr(sys, "argv", ["preview.py", "github-requirements", *flags])
+
+    assert preview.main() == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"confy @ git+https://github.com/araray/confy.git@{preview.SOURCES['confy'].ref}",
+        f"grimoire @ git+https://github.com/araray/grimoire.git@{preview.SOURCES['grimoire'].ref}",
+        f"llmcore[{extras}] @ git+https://github.com/araray/llmcore.git@{preview.SOURCES['llmcore'].ref}",
+    ]
 
 
 @pytest.fixture

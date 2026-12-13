@@ -32,16 +32,11 @@ jobs:
         with:
           python-version: "3.11"
 
-      # Use the ecosystem repositories and llmcore's Docker SDK extra.
-      - name: Install ecosystem dependencies from GitHub
+      - name: Install Wairu and qualified ecosystem dependencies
         run: |
-          pip install \
-            "confy @ git+https://github.com/araray/confy.git" \
-            "grimoire @ git+https://github.com/araray/grimoire.git" \
-            "llmcore[sandbox-docker] @ git+https://github.com/araray/llmcore.git"
-
-      - name: Install wairu
-        run: pip install -e ".[test]"
+          python deploy/preview.py github-requirements --llmcore-extra sandbox-docker > "$RUNNER_TEMP/wairu-requirements.txt"
+          python -m pip install -r "$RUNNER_TEMP/wairu-requirements.txt" -e ".[test]"
+          python -m pip check
 
       - name: Guard docker + sandbox deps importable
         run: python -c "import docker, llmcore, wairu; print('docker/llmcore/wairu importable')"
@@ -89,15 +84,11 @@ jobs:
           python-version: "3.11"
 
       # The DeepSeek smoke test uses llmcore's OpenAI SDK extra.
-      - name: Install ecosystem dependencies from GitHub
+      - name: Install Wairu and qualified ecosystem dependencies
         run: |
-          pip install \
-            "confy @ git+https://github.com/araray/confy.git" \
-            "grimoire @ git+https://github.com/araray/grimoire.git" \
-            "llmcore[openai] @ git+https://github.com/araray/llmcore.git"
-
-      - name: Install wairu
-        run: pip install -e ".[test]"
+          python deploy/preview.py github-requirements > "$RUNNER_TEMP/wairu-requirements.txt"
+          python -m pip install -r "$RUNNER_TEMP/wairu-requirements.txt" -e ".[test]"
+          python -m pip check
 
       # Select ONLY the live_llm-marked test. -rs surfaces skip/pass so the log
       # shows whether the secret was present. The test self-skips when
