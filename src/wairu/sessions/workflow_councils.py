@@ -37,6 +37,10 @@ def enroll_council(client, ledger, preset, runtime, budget: str, *, live_efforts
     defaults = load_default_config()["wairu"]["council"]
     max_seats = settings.get("workflow_max_seats", defaults["workflow_max_seats"])
     seat_seconds = settings.get("workflow_seat_seconds", defaults["workflow_seat_seconds"])
+    wait_setting = "workflow_wait_for_peer_reservations"
+    wait_for_peers = settings.get(wait_setting, defaults[wait_setting])
+    if type(wait_for_peers) is not bool:
+        raise ValueError(f"[wairu.council] {wait_setting} must be a boolean")
     for name, value in (("workflow_max_seats", max_seats), ("workflow_seat_seconds", seat_seconds)):
         if type(value) is not int or value < 1:
             raise ValueError(f"[wairu.council] {name} must be a positive integer")
@@ -91,6 +95,7 @@ def enroll_council(client, ledger, preset, runtime, budget: str, *, live_efforts
         "roster": roster,
         "prompts_sha256": reviewer_prompts_digest(system, facilitator_prompt),
         "seat_seconds": seat_seconds,
+        "wait_for_peer_reservations": wait_for_peers,
     }
 
 
@@ -199,6 +204,7 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
                         previous=previous,
                         workflow_effect=effect,
                         item_budget_nusd=request.get("item", {}).get("max_spend_nusd"),
+                        wait_for_peer_reservations=authority.get("wait_for_peer_reservations", False),
                         trace=trace,
                         **({} if previous else roster.get("generation_policy", {})),
                         **request["arguments"],
@@ -242,14 +248,19 @@ def _result(saved: CouncilReview, *, recovered: bool, require_recommendation: bo
     )
     seats = [seat for seal in saved.seals for seat in seal["body"]["decision"]["seats"]]
     facilitations = [round_.get("facilitation") for round_ in report["rounds"]]
+    if waits := sum(seat.get("budget_waits", 0) for seat in seats):
+        service.update(budget_waits=waits, budget_wait_ms=sum(seat.get("budget_wait_ms", 0) for seat in seats))
     unknown = any(
         row and row["status"] in {"budget_unconfirmed", "schedule_release_failed"}
         for row in [*seats, *facilitations]
     )
     if unknown or any(seat["status"] not in {"voted", "abstained"} for seat in seats):
+        reason = "council_ballots_incomplete"
+        if not unknown and any(seat["status"] == "budget_denied" for seat in seats):
+            reason = "council_budget_denied"
         return {
             "state": "unconfirmed" if unknown else "failed",
-            "reason": "council_ballots_incomplete",
+            "reason": reason,
             "service": service,
         }
     if require_recommendation and not completed_recommendation(report):

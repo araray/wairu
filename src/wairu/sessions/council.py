@@ -1323,6 +1323,8 @@ async def _ask(
             return {**record, "status": "pool_changed", "error": str(exc)}
     destinations = seat.destination_bindings()
     observed_usage = CouncilUsageObservation()
+    waits_before = getattr(guard, "reservation_waits", 0)
+    wait_seconds_before = getattr(guard, "reservation_wait_seconds", 0.0)
     try:
         chat = llm.chat_with_usage
         observation = trace.provider_options(
@@ -1417,8 +1419,14 @@ async def _ask(
                     _check_direct_destination(llm, target, revision)
                 answer = await submit(**_seat_output_options(llm, seat, fitted, context, rendered_window))
             finally:
+                if isinstance(guard, BudgetGuard):
+                    guard.retire_peer_reservations()
                 if diagnostics is not None and (summary := diagnostics.summary()):
                     record["provider_diagnostics"] = summary
+                if waits := getattr(guard, "reservation_waits", 0) - waits_before:
+                    record.update(budget_waits=waits, budget_wait_ms=round(
+                        (guard.reservation_wait_seconds - wait_seconds_before) * 1000,
+                    ))
     except asyncio.TimeoutError as exc:
         scope = None
         if deadline.expired():
@@ -1887,6 +1895,7 @@ async def deliberate(
     workflow_effect: dict | None = None,
     finding_review: dict | None = None,
     item_budget_nusd: int | None = None,
+    wait_for_peer_reservations: bool = False,
     order: str = "concurrent",
     knowledge: str = "previous-round",
     poll: dict | None = None,
@@ -2289,6 +2298,7 @@ async def deliberate(
             writer.journal if writer else default_journal(),
             writer.workspace if writer else str(Path.cwd().resolve()),
             owner_limit=(council_owner_prefix(council_id), item_budget_nusd) if item_budget_nusd is not None else None,
+            wait_for_peer_reservations=wait_for_peer_reservations,
         )
         balance = await asyncio.to_thread(ledger.status, budget_id)
         effective = council_budget_output_limit(balance)
@@ -2843,6 +2853,7 @@ async def deliberate(
                 **({"order": order, "base_version": base_version} if ordered and owner_review else {}),
                 **({"knowledge": knowledge} if latest else {}),
                 **({"workflow": workflow_effect} if workflow_owned else {}),
+                **({"wait_for_peer_reservations": True} if wait_for_peer_reservations else {}),
                 **({"finding_review": finding_review} if finding_owned else {}),
                 **({"transport": transport} if transport else {}),
                 **({"model_identity_policy": catalog_policy} if catalog_policy else {}),

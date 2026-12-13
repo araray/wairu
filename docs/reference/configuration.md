@@ -80,6 +80,7 @@ reasoning_tokens = 4096
 max_parallel = 3
 workflow_max_seats = 20
 workflow_seat_seconds = 90
+workflow_wait_for_peer_reservations = true
 structured_ballots = false
 line_citations = false
 ```
@@ -96,6 +97,10 @@ sets the deadline for each voter and facilitator in the workflow. Both
 accept positive integers. Concurrent voting uses the shared
 `max_parallel` limit. The approved plan records the effective deadline,
 roster, and concurrency so an existing run can resume after profile changes.
+`workflow_wait_for_peer_reservations` allows a seat to wait within its
+deadline when active seats in the same Council could release enough of
+the shared budget. Set it to `false` to decline immediately on a budget
+shortfall. Workflow approvals record this setting.
 
 `[wairu.swarm_darwin]` sets `max_iterations`, `max_model_attempts`,
 `max_tool_attempts`, and `planning_mode` for managed workers selected with

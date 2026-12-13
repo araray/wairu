@@ -10744,6 +10744,13 @@ their limits after a profile change.
 Concurrent rounds use `max_parallel`, which defaults to three. The
 approved roster and seat deadline stay fixed through recovery.
 
+When active seats temporarily hold the funds another seat needs, the
+waiting seat uses its existing deadline and retries budget admission as
+peers finish. The workflow report shows the accumulated wait. A shortfall
+that these live requests cannot cover fails with `council_budget_denied`.
+Set `[wairu.council] workflow_wait_for_peer_reservations = false` to
+decline immediately instead. Each approval records its budget wait policy.
+
 Each vote spends from the same ledger. Use `workflow run` to recover
 the original council. The native memo keeps every round, including
 minority opinions. A completed split exports `status: unresolved` and an

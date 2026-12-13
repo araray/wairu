@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
 from wairu.sessions.journal import SessionJournal, UninitializedJournal, contract_digest, drain_write
@@ -132,15 +133,22 @@ def format_usd(nanodollars: int) -> str:
     return f"${whole}.{fraction:09d}".rstrip("0").rstrip(".")
 
 
+class _ReservationFundsError(ValueError):
+    def __init__(self, message: str, shortfall: int):
+        super().__init__(message)
+        self.shortfall = shortfall
+
+
 def _require_reservation_funds(scope: str, cap: int, totals: _SpendTotals, ceiling: int) -> None:
     if totals.quote_breached:
         raise ValueError(f"{scope} is blocked because an earlier charge exceeded its quote")
     available = cap - totals.held - totals.settled
     if ceiling > available:
-        raise ValueError(
+        raise _ReservationFundsError(
             f"{scope} has insufficient unreserved funds. This request needs {format_usd(ceiling)} reserved. "
             f"{format_usd(max(0, available))} available, {format_usd(totals.held)} held, "
-            f"{format_usd(totals.settled)} settled, {format_usd(cap)} total limit."
+            f"{format_usd(totals.settled)} settled, {format_usd(cap)} total limit.",
+            ceiling - available,
         )
 
 
@@ -343,9 +351,27 @@ async def guarded_turn_schedule(
     return await bind_turn_schedule(scheduler, receipts, scheduled=scheduled)
 
 
+class _PeerReservations:
+    """Wake admission waiters when a request in this live operation finishes."""
+
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.changed = asyncio.Event()
+        self.active: dict[tuple[str, str], int] = {}
+
+    def releasable(self, budget: str) -> int:
+        return sum(ceiling for (owner_budget, _), ceiling in self.active.items() if owner_budget == budget)
+
+    def finished(self, budget: str, attempt: str) -> None:
+        if self.active.pop((budget, attempt), None) is not None:
+            changed, self.changed = self.changed, asyncio.Event()
+            changed.set()
+
+
 class BudgetLedger:
     def __init__(
         self, journal: SessionJournal, workspace: str, *, owner_limit: tuple[str, int] | None = None,
+        wait_for_peer_reservations: bool = False,
     ) -> None:
         if owner_limit is not None:
             prefix, cap = owner_limit
@@ -354,6 +380,7 @@ class BudgetLedger:
         self.journal = journal
         self.workspace = workspace
         self.owner_limit = owner_limit
+        self._peer_reservations = _PeerReservations() if wait_for_peer_reservations else None
 
     def create(self, cap: int, output_limit: int, *, accounting_wait_seconds: int = DEFAULT_ACCOUNTING_WAIT_SECONDS,
                council_output_limit: int | None = None, settlement_wait_seconds: int | None = None) -> str:
@@ -1165,6 +1192,9 @@ class BudgetGuard:
         self.accounting_wait_seconds = accounting_wait_seconds
         self._settlement_wait_seconds = settlement_wait_seconds
         self.admissions = 0
+        self.reservation_waits = 0
+        self.reservation_wait_seconds = 0.0
+        self._peer_attempts: set[str] = set()
         self.openrouter_completion_staged = False
         self.verified_text_reply_staged = False
         self._staged_council_attempt = None
@@ -1193,13 +1223,58 @@ class BudgetGuard:
         if self.attempt_limit is not None and self._slots_taken >= self.attempt_limit:
             raise ValueError("This operation reached its spending attempt limit")
         self._slots_taken += 1
-        _, cancelled = await drain_write(self.ledger.journal.run_write(
+        reserve = partial(
             self.ledger.reserve, self.budget, self.owner, attempt, quote, dispatch=True,
-            **({"check_admission": self._check_admission} if self._check_admission is not None else {}),
-        ))
+            check_admission=self._check_admission,
+        )
+        peers = self.ledger._peer_reservations
+        if peers is None:
+            _, cancelled = await drain_write(self.ledger.journal.run_write(reserve))
+        else:
+            cancelled = await self._admit_with_peers(peers, attempt, quote.ceiling_nusd, reserve)
         self.admissions += 1
         if cancelled:
             raise cancelled
+
+    async def _admit_with_peers(self, peers: _PeerReservations, attempt: str, ceiling: int, reserve):
+        def try_reserve():
+            try:
+                reserve()
+            except _ReservationFundsError as denial:
+                return denial
+            return None
+
+        clock = asyncio.get_running_loop().time
+        while True:
+            # Serialize the admission and its local registration. A later seat
+            # must see peers whose hold SQLite already includes in its balance.
+            async with peers.lock:
+                changed = peers.changed
+                denial, cancelled = await drain_write(self.ledger.journal.run_write(try_reserve))
+                if denial is None:
+                    if not cancelled:
+                        peers.active[self.budget, attempt] = ceiling
+                        self._peer_attempts.add(attempt)
+                    return cancelled
+                if cancelled:
+                    raise cancelled
+                if changed.is_set():
+                    continue
+                if peers.releasable(self.budget) < denial.shortfall:
+                    raise denial
+            started = clock()
+            self.reservation_waits += 1
+            try:
+                await changed.wait()
+            finally:
+                self.reservation_wait_seconds += clock() - started
+
+    def retire_peer_reservations(self) -> None:
+        """Stop counting this request's live holds when it leaves the coordinator."""
+        if peers := self.ledger._peer_reservations:
+            for attempt in self._peer_attempts:
+                peers.finished(self.budget, attempt)
+            self._peer_attempts.clear()
 
     async def bind_openrouter_generation(self, attempt, generation_id):
         generation, cancelled = await drain_write(self.ledger.journal.run_write(
@@ -1257,9 +1332,14 @@ class BudgetGuard:
         options = {"charge": charge} if charge is not None else {}
         if self._settlement_wait_seconds is not None and (usage is not None or charge is not None):
             options["write_timeout"] = self._settlement_wait_seconds
-        _, cancelled = await drain_write(self.ledger.journal.run_write(
-            self.ledger.finish, self.budget, self.owner, attempt, usage, model, **options,
-        ))
+        try:
+            _, cancelled = await drain_write(self.ledger.journal.run_write(
+                self.ledger.finish, self.budget, self.owner, attempt, usage, model, **options,
+            ))
+        finally:
+            self._peer_attempts.discard(attempt)
+            if peers := self.ledger._peer_reservations:
+                peers.finished(self.budget, attempt)
         if cancelled:
             raise cancelled
 

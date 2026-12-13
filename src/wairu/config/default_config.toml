@@ -667,6 +667,8 @@ max_parallel = 3
 workflow_max_seats = 20
 # Seconds allowed for a voter or facilitator in a workflow Council.
 workflow_seat_seconds = 90
+# Wait inside the seat deadline for releasable holds from its own Council.
+workflow_wait_for_peer_reservations = true
 # Maximum ready live provider checkpoints per durable Council write. Set 1 to write them individually.
 provider_checkpoint_batch_size = 8
 # End automatic rounds after every seat loses its provider connection.

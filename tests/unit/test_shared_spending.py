@@ -79,6 +79,56 @@ def test_one_winner_after_process_death(tmp_path):
             p.join(5)
 
 
+@pytest.mark.parametrize("outcome", ["settled", "settled-item", "reconciled", "unknown", "cancelled"])
+async def test_spend_admission_only_waits_for_live_peer_holds(tmp_path, outcome):
+    item = outcome == "settled-item"
+    store = BudgetLedger(SessionJournal(tmp_path), "workspace", owner_limit=("seat/", 40) if item else None,
+                         wait_for_peer_reservations=True)
+    budget = store.create(100 if item else 40, 5)
+    first, second = (store.bind(budget, f"seat/{name}", attempt_limit=1) for name in ("one", "two"))
+    await first.admit("first", Quote())
+    pending = asyncio.create_task(second.admit("second", Quote()))
+    try:
+        async with asyncio.timeout(5):
+            while not second.reservation_waits and not pending.done():
+                await asyncio.sleep(0.01)
+        assert second.reservation_waits == 1 and not pending.done()
+        assert store.attempt_state(budget, second.owner, "second") is None
+        assert store.status(budget)["held"] == 35
+        if outcome == "cancelled":
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        usage = None if outcome == "unknown" else {"prompt_tokens": 0, "completion_tokens": 1}
+        if outcome == "reconciled":
+            await asyncio.to_thread(store.finish, budget, first.owner, "first", usage, "example")
+            first.retire_peer_reservations()
+        else:
+            await first.finish("first", usage=usage, model="example" if usage else None)
+        if outcome == "unknown":
+            with pytest.raises(ValueError, match="insufficient unreserved funds"):
+                await asyncio.wait_for(pending, 5)
+            assert store.status(budget)["held"] == 35
+            third = store.bind(budget, "seat/three")
+            with pytest.raises(ValueError, match="insufficient unreserved funds"):
+                await asyncio.wait_for(third.admit("third", Quote()), 5)
+            assert third.reservation_waits == 0
+        elif outcome != "cancelled":
+            await asyncio.wait_for(pending, 5)
+            assert second.admissions == 1 and store.status(budget)["held"] == 35
+            await second.finish("second", usage=usage, model="example")
+        balance = store.status(budget, attempts=True)
+        states = {row["id"]: row["state"] for row in balance["attempts"]}
+        expected = {"first": "unknown" if outcome == "unknown" else "settled"}
+        if outcome not in {"unknown", "cancelled"}:
+            expected["second"] = "settled"
+        assert states == expected
+    finally:
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
 async def test_confirmed_settlement_wait_survives_a_journal_reopen(tmp_path, monkeypatch):
     from wairu.sessions import journal as journal_module
 

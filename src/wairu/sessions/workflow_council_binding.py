@@ -58,6 +58,7 @@ def _check_council_open(opened, request):
         or opened.get("max_parallel") != roster.get("max_parallel")
         or opened["budget_id"] != roster["budget_id"]
         or opened["seat_seconds"] != authority["seat_seconds"]
+        or opened.get("wait_for_peer_reservations", False) != authority.get("wait_for_peer_reservations", False)
         or reviewer_prompts_digest(opened["voter_system"], opened["facilitator_system"])
         != authority["prompts_sha256"]
     ):

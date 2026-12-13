@@ -68,7 +68,7 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
     if step["needs"]:
         lines.append("Depends on " + ", ".join(step["needs"]))
     if reason := record.get("reason"):
-        lines.append(str(reason))
+        lines.append("The budget could not admit all Council ballots" if reason == "council_budget_denied" else str(reason))
     if recovery := record.get("recovery"):
         lines.append("Recovery " + recovery.replace("_", " "))
     if activity := record.get("model_activity"):
@@ -135,6 +135,8 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
     if council:
         lines.append(f"Council {council}")
         lines.append("Press l to preview the council timeline.")
+        if waits := service.get("budget_waits"):
+            lines.append(f"Budget waits · {waits:,} · {service['budget_wait_ms'] / 1000:.2f}s across seats")
         if seal := service.get("seal_seq"):
             lines.append(f"Seal #{seal} · {service['status']}")
         if votes := service.get("votes"):
