@@ -1959,6 +1959,7 @@ def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_a
         if pool:
             first = balance["attempts"][0]
             assert turn.pool_name == "review" and "budget_route" not in turn.opened
+            assert not turn.pool.destination_bindings()
             assert turn.status()["pending_pool_attempts"] == [first["id"], attempt]
             assert first["state"] == "unknown" and balance["held"] == first["ceiling"]
             assert winner["quote"]["configured_instance"] == "kimi" and winner["state"] == "settled"
@@ -2102,8 +2103,13 @@ def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_a
         if pool:
             assert next_record["pool"] == "review"
             [opening] = [event["body"] for event in events if event["kind"] == "turn.opened"]
-            assert opening["budget_pool"] == turn.opened["budget_pool"]
-            offers = opening["budget_pool"]["offers"]
+            new_pool = opening["budget_pool"]
+            offers = new_pool["offers"]
+            unpinned_offers = [
+                {key: value for key, value in offer.items() if key != "destination_revision"}
+                for offer in offers
+            ]
+            assert {**new_pool, "offers": unpinned_offers} == turn.opened["budget_pool"]
             assert pressure["routes"] == [
                 {"instance": offer["instance"], "model": offer["model"], "window": offer["quote"]["input_limit"]}
                 for offer in offers
