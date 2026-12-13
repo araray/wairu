@@ -464,6 +464,8 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                             entry["context_retry"]["saved_text_read_count"] = len(reads)
                         if isinstance(commands := archive.get("saved_commands"), list) and len(commands) <= MAX_SAVED_COMMANDS:
                             entry["context_retry"]["saved_command_count"] = len(commands)
+                        if isinstance(body.get("feedback"), dict):
+                            entry["context_retry"]["tool_results"] = len(body["feedback"])
                     elif isinstance(body.get("feedback"), dict):
                         entry["context_retry"] = {"projection": "feedback", "tool_results": len(body["feedback"])}
                     elif isinstance(body.get("target"), str):

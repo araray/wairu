@@ -19,7 +19,7 @@ from wairu.sessions.coding_handoff import (
     supports_handoff,
 )
 from wairu.sessions.coding_receipts import UnsettledTurn, pending_interactive_in
-from wairu.sessions.context_retry_evidence import REQUEST_CHANGED, RETRY_EXHAUSTED
+from wairu.sessions.context_retry_evidence import REQUEST_CHANGED, RETRY_EXHAUSTED, unsent_native_input_limit
 from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE, render_images
 from wairu.sessions.handoff_recovery import capture_footer, render_footer, require_footer_revision
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
@@ -236,7 +236,7 @@ async def _settled_candidate(client, receipts, step, request_text, options, *, w
         published = saved_text_prefix(handoff["text"], {})
         estimate = await _local_estimate((), published, source_tokens=handoff["estimate"]["source_tokens"])
         projection["published_handoff_tokens"] = estimate["handoff_tokens"]
-    return projection
+    return projection, decision["before_tokens"] - decision["after_tokens"]
 
 
 async def _interactive_candidate(client, receipts, step, request_text, options):
@@ -253,6 +253,28 @@ async def _interactive_candidate(client, receipts, step, request_text, options):
     return {"active_handoff": {
         **decision, "step": step, "store": storage_binding(client), "history": receipts.steps[step - 1]["history"],
     }}
+
+
+async def _fit_native_retry(projection, options, compact_feedback, *, history_savings, excess):
+    """Use local savings estimates to select projections for one native preflight."""
+    if history_savings >= excess:
+        return projection
+    feedback = await asyncio.to_thread(compact_feedback)
+    if not feedback:
+        return projection
+
+    from llmcore.context.native_input import measure_native_input
+
+    # The unchanged tool names, call IDs and message structure cancel in the comparison.
+    original = [message for message in options["extra_messages"][1:] if message.tool_call_id in feedback]
+    before = {"messages": [{"content": message.content} for message in original]}
+    after = {"messages": [{"content": feedback[message.tool_call_id]} for message in original]}
+    feedback_savings = measure_native_input(before)[0] - measure_native_input(after)[0]
+    if feedback_savings <= 0:
+        return projection
+    if feedback_savings >= excess:
+        return {"feedback": feedback}
+    return {**projection, "feedback": feedback}
 
 
 async def recovery_options(client, receipts, step, request, options, *, compact_feedback=None,
@@ -289,22 +311,29 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
             elif feedback:
                 projection = {"feedback": feedback}
             else:
+                history_savings = None
                 headless = receipts.opened.get("headless_compaction") if receipts.headless_context else None
                 try:
                     if worker_options is not None:
-                        projection = await _settled_candidate(
+                        projection, history_savings = await _settled_candidate(
                             client, receipts, step, request_text, worker_options, worker=True, assignment_pinned=assignment_pinned,
                         )
                     elif step and headless and not image_rejection and (
                         saved_text_reads_enabled(headless) or saved_commands_enabled(headless)
                     ):
-                        projection = await _settled_candidate(client, receipts, step, request_text, options)
+                        projection, history_savings = await _settled_candidate(client, receipts, step, request_text, options)
                     else:
                         projection = None
                         if step and receipts.opened.get("interactive_compaction") and not image_rejection:
                             projection = await _interactive_candidate(client, receipts, step, request_text, options)
                         if projection is None:
-                            projection = {"handoff": await _candidate(client, receipts, rejected, options.get("history_handoff"))}
+                            handoff = await _candidate(client, receipts, rejected, options.get("history_handoff"))
+                            projection = {"handoff": handoff}
+                            estimate = handoff["estimate"]
+                            history_savings = estimate["source_tokens"] - estimate["handoff_tokens"]
+                        else:
+                            active = projection["active_handoff"]
+                            history_savings = active["before_tokens"] - active["after_tokens"]
                 except UnsettledTurn:
                     raise
                 except ValueError as exc:
@@ -313,6 +342,11 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
                     if not feedback:
                         await stop_context_retry(receipts, step, str(exc), code="projection_unavailable")
                     projection = {"feedback": feedback}
+                if history_savings is not None and compact_feedback and unsent_native_input_limit(rejected):
+                    projection = await _fit_native_retry(
+                        projection, options, compact_feedback, history_savings=history_savings,
+                        excess=fields["input_tokens"] - fields["input_limit"],
+                    )
             handoff = projection.get("handoff")
             await receipts.add(
                 "context.retry.prepared", str(step), step=step, rejection_sequence=rejected["sequence"],

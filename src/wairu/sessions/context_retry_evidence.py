@@ -38,6 +38,11 @@ def record_context_rejection(receipt):
     return serialize() if callable(serialize) else asdict(receipt)
 
 
+def unsent_native_input_limit(refusal):
+    proof = refusal.get("rejection", {})
+    return refusal.get("request_not_sent") is True and "input_limit" in proof and "preparation_source" not in proof
+
+
 def native_context_api(rejection):
     api = rejection.get("api")
     if isinstance(api, str) and api in _NATIVE_APIS and rejection.get("provider") in _NATIVE_APIS[api][0]:

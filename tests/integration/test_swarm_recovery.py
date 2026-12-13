@@ -169,7 +169,7 @@ next_main()
         assert unsent["state"] == "not_sent" and unsent["configured_instance"] == "deepseek"
 
 
-@pytest.mark.parametrize("boundary", ["unsent-pool", "earlier-hold", "preparation"])
+@pytest.mark.parametrize("boundary", ["unsent-pool", "earlier-hold", "preparation", "combined"])
 def test_guarded_lite_pool_reopens_a_smaller_worker_request(tmp_path, boundary):
     from benchmarks import replacement as fixture
     from tests.integration.test_repl_route_picker import Script
@@ -178,12 +178,13 @@ def test_guarded_lite_pool_reopens_a_smaller_worker_request(tmp_path, boundary):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     preparation = boundary == "preparation"
+    combined = boundary == "combined"
     prior_charge = boundary == "earlier-hold"
     archive = workspace / "archive.txt"
-    archive.write_text("Settled background evidence.\n" * 120)
+    archive.write_text("ARCHIVE-FACT-7 Settled background evidence.\n" + "Settled background evidence.\n" * 119)
     current = "Current result 42."
-    if preparation:
-        current += " " * 550 + "PAGE-CHECK-42" + " words" * 300
+    if preparation or combined:
+        current += " " * 550 + "PAGE-CHECK-42" + " words" * (540 if combined else 300)
     (workspace / "current.txt").write_text(current + "\n")
     assignment = "Read the archive, check the current result, and report both."
 
@@ -198,7 +199,7 @@ def test_guarded_lite_pool_reopens_a_smaller_worker_request(tmp_path, boundary):
                 [call, result] = fixture.native_feedback(messages, "archive")
                 assert call == ("call", "read_file_lines") and "Settled background evidence" in result[1]
                 return "current", "read_file_lines", {"path": "current.txt", "limit": 1}
-            if preparation and step == 4:
+            if (preparation or combined) and step == 4:
                 [call, result] = fixture.native_feedback(messages, "next-page")
                 assert call == ("call", "read_file_lines") and "PAGE-CHECK-42" in result[1]
                 return "Reviewed the current result. GOAL_COMPLETE"
@@ -210,10 +211,13 @@ def test_guarded_lite_pool_reopens_a_smaller_worker_request(tmp_path, boundary):
             [call, result] = fixture.native_feedback(messages, "current")
             assert call == ("call", "read_file_lines") and "Current result 42." in result[1]
             assert assignment in json.dumps(messages)
-            if preparation:
+            if preparation or combined:
                 page = json.loads(result[1])
                 assert page["compacted"] and page["next_read"]["expected_revision"] == page["revision"]
                 assert "PAGE-CHECK-42" not in result[1]
+                if combined:
+                    assert not fixture.native_feedback(messages, "archive")
+                    assert "ARCHIVE-FACT-7" in json.dumps(messages)
                 return "next-page", "read_file_lines", page["next_read"]
             assert not fixture.native_feedback(messages, "archive")
             return "Reviewed the current result. GOAL_COMPLETE"
@@ -222,6 +226,7 @@ def test_guarded_lite_pool_reopens_a_smaller_worker_request(tmp_path, boundary):
 import os
 from dataclasses import replace
 from pathlib import Path
+from llmcore.context.native_input import measure_native_input
 from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch
 from llmcore.memory import context_builder
 from wairu.cli.main import next_main
@@ -229,12 +234,24 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 native_check = ContextRecoveryDispatch.check
 def check(self, body, **kwargs):
-    if (any(row.get('tool_call_id') == 'current' for row in body['messages'])
+    pending = next((row.get('tool_call_id') for row in reversed(body['messages']) if row['role'] == 'tool'), None)
+    if (pending == 'current'
             and not (self.instance == 'deepseek' and Path('earlier-hold').exists())):
         evidence = Path(f'{self.instance}-window')
         if not evidence.exists():
             measured = native_check(replace(self, policy=ContextRecovery()), body, **kwargs)
-            evidence.write_text(str(measured.input_tokens + measured.reserved_tokens - 1))
+            allowance = measured.input_tokens - 1
+            if Path('combined').exists():
+                messages = body['messages']
+                # Give each single-change control the smallest possible payload
+                # for the part it can change. The real projections are larger.
+                no_history = [row for row in messages if row['role'] == 'system' or row is messages[-1]
+                              or row.get('tool_call_id') == 'current'
+                              or any(call.get('id') == 'current' for call in row.get('tool_calls', []))]
+                no_feedback = [{**row, 'content': ''} if row.get('tool_call_id') == 'current' else row for row in messages]
+                allowance = min(measure_native_input({**body, 'messages': rows})[0]
+                                for rows in (no_history, no_feedback)) - 1
+            evidence.write_text(str(allowance + measured.reserved_tokens))
         self = replace(self, context_window=int(evidence.read_text()))
     return native_check(self, body, **kwargs)
 
@@ -281,6 +298,8 @@ next_main()
         (workspace / ("earlier-hold" if prior_charge else "interrupt")).touch()
         if preparation:
             (workspace / "preparation").touch()
+        if combined:
+            (workspace / "combined").touch()
 
         def invoke(*args):
             code, expired, output, error = fixture.invoke(
@@ -305,7 +324,7 @@ next_main()
             (workspace / "interrupt").unlink()
             code, output, error = invoke("swarm", "resume", batch["id"], "--member", "1", "--generation", "1")
             assert code == 0 and json.loads(output)["state"] == "completed", (output, error, script.failures)
-            assert len(script.requests) == (4 if preparation else 3)
+            assert len(script.requests) == (4 if preparation or combined else 3)
         assert not script.failures
 
         [turn] = journal.streams(str(workspace), "swarm-turn")
@@ -324,7 +343,10 @@ next_main()
             assert retry["body"]["rejection_sequence"] == rejected["seq"]
             if preparation:
                 assert rejected["body"]["rejection"]["preparation_source"] == "tool_feedback"
+            if preparation or combined:
                 assert set(retry["body"]["feedback"]) == {"current"}
+            if combined:
+                assert retry["body"]["handoff"]["source_ids"]
             assert events[-1]["kind"] == "turn.closed"
         ledger = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)
         expected = ["settled"] * len(script.requests)

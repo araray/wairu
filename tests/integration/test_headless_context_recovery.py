@@ -3072,6 +3072,7 @@ def test_guarded_headless_stall_closes_without_a_third_request_or_charge(routes,
     ("budgeted", "pool_window", True), ("budgeted", "pool_fixed", True),
     ("budgeted", "pool_preparation", True), ("unbudgeted", "local_window_preparation", False),
     ("budgeted", "pool_preparation_exhausted", True),
+    ("budgeted", "local_window_combined", True),
 ], indirect=["routes"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
 def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, monkeypatch, mode, budgeted):
@@ -3083,6 +3084,7 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     config, calls = routes
     workspace = config.parent
     local_pool = mode.startswith("pool_")
+    combined = mode == "local_window_combined"
     preparation = "_preparation" in mode
     fixed_cap = mode == "pool_fixed"
     pool_setting = f'coding_pool_input_limit={json.dumps(4600 if fixed_cap else "model-window")}'
@@ -3126,6 +3128,12 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         'with Path("checks").open("a") as record: record.write("once\\n")\n'
         f'sys.stdout.write("BEGIN\\n" + {report!r} + "END\\n")\n'
     )
+    if combined:
+        (workspace / "earlier.py").write_text(
+            'from pathlib import Path\n'
+            'with Path("earlier-checks").open("a") as record: record.write("once\\n")\n'
+            'print("EARLIER-CHECK-7", "noise " * 1200, "EARLIER-CHECK-7")\n'
+        )
     (workspace / "answer.py").write_text("value = 42\n")
     prompt = "Run the local verifier and report its result."
     rejected_id = "read-target" if history else "verifier"
@@ -3146,7 +3154,9 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
 
     async def reply(wire, _message):
         feedback = [row for row in wire["messages"] if row.get("role") == "tool"]
-        if not feedback:
+        if not feedback and combined:
+            return _call("earlier", "run_command", {"command": shlex.join([sys.executable, "earlier.py"])})
+        if not feedback or feedback[-1]["tool_call_id"] == "earlier":
             return _call("verifier", "run_command", {"command": shlex.join([sys.executable, "verifier.py"])})
         if history and feedback[-1]["tool_call_id"] == "verifier":
             return _call("read-target", "read_file_lines", {"path": "answer.py"})
@@ -3200,16 +3210,28 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     elif local_window:
         from dataclasses import replace
 
+        from llmcore.context.native_input import measure_native_input
         from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch
 
         check = ContextRecoveryDispatch.check
 
         def use_serving_window(self, body, **kwargs):
-            if any(row.get("tool_call_id") == rejected_id for row in body["messages"]):
+            messages = body["messages"]
+            pending = next((row.get("tool_call_id") for row in reversed(messages) if row["role"] == "tool"), None)
+            if pending == rejected_id:
                 path = preflight_path.with_name(f"native-preflight-{self.instance}.json") if local_pool else preflight_path
                 if not path.exists():
                     original = check(replace(self, policy=ContextRecovery()), body, **kwargs)
                     allowance = 128 if local_exhausted else original.input_tokens - 1
+                    if combined:
+                        no_history = [row for row in messages if row["role"] == "system" or row is messages[-1]
+                                      or (row["role"] == "user" and row["content"] == prompt)
+                                      or row.get("tool_call_id") == rejected_id
+                                      or any(call.get("id") == rejected_id for call in row.get("tool_calls", []))]
+                        no_feedback = [{**row, "content": ""} if row.get("tool_call_id") == rejected_id else row
+                                       for row in messages]
+                        allowance = min(measure_native_input({**body, "messages": rows})[0]
+                                        for rows in (no_history, no_feedback)) - 1
                     window = self.context_window if fixed_cap else allowance + original.reserved_tokens
                     path.write_text(json.dumps({"window": window, "wire": body}))
                 else:
@@ -3256,7 +3278,7 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         assert len(original_wires) == 1
         before = None
     elif local_window:
-        assert len(original_wires) == 1
+        assert len(original_wires) == (2 if combined else 1)
         before_path = preflight_path.with_name("native-preflight-kimi.json") if local_pool else preflight_path
         before = json.loads(before_path.read_text())["wire"]
     else:
@@ -3316,7 +3338,9 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
             assert rejected["input_tokens"] > rejected["input_limit"] == 4600
         else:
             assert rejected["input_limit"] == rejected["context_window"] - rejected["reserved_tokens"]
-            assert rejected["input_tokens"] == rejected["input_limit"] + 1
+            assert rejected["input_tokens"] > rejected["input_limit"]
+            if not combined:
+                assert rejected["input_tokens"] == rejected["input_limit"] + 1
     if local_pool:
         from wairu.sessions.journal import default_journal
 
@@ -3349,7 +3373,9 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         assert (workspace / "checks").read_text() == "once\n"
         return
     assert frames[-1]["result"]["response"] == "Verified the workspace."
-    assert prepared["projection"] == mode
+    assert prepared["projection"] == ("history" if combined else mode)
+    if combined:
+        assert prepared["feedback_calls"] == 1
     [(_, retry), (_, following)] = calls
     assert all(contains_task(wire) for wire in (retry, following))
     assert retry["messages"][-2]["tool_call_id"] == rejected_id
@@ -3366,7 +3392,12 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         assert len(json.dumps(retry["messages"])) < len(json.dumps(before["messages"]))
     assert (workspace / "checks").read_text() == "once\n"
     status = _command(["turn", "show", ident])
-    assert status["closed"] and len(status["calls"]) == (3 if mode == "history" else 2)
+    assert status["closed"] and len(status["calls"]) == (3 if mode == "history" or combined else 2)
+    if combined:
+        assert not any(row.get("tool_call_id") == "earlier" for row in retry["messages"])
+        assert "EARLIER-CHECK-7" in json.dumps(retry["messages"])
+        assert (workspace / "earlier-checks").read_text() == "once\n"
+        assert status["context_retry"]["estimate"]["handoff_tokens"] < status["context_retry"]["estimate"]["source_tokens"]
     usage = _command(["session", "usage", "--workspace"])
     assert usage["verified_turn_kinds"] == {"interactive": 0, "headless": 1}
     assert usage["model_steps"]["steps"] == len(status["calls"]) + 1

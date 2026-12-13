@@ -535,11 +535,12 @@ class CodingFrames:
                       **({"pool_refusal_at": body["pool_refusal_sequence"]} if "pool_refusal_sequence" in body else {}),
                       **({"request_not_sent": True} if body.get("request_not_sent") else {}))
         elif kind == "context.retry.prepared":
-            projection = ("target" if "target" in body else "feedback" if "feedback" in body else
-                          "active_history" if "active_handoff" in body else "history")
+            projection = ("target" if "target" in body else "active_history" if "active_handoff" in body else
+                          "history" if "handoff" in body else "feedback")
             self.emit("model.context_retry_prepared", step=body["step"],
                       rejection_at=body["rejection_sequence"],
-                      projection=projection, **origin, **context_pressure_fields(body.get("active_handoff", body)))
+                      projection=projection, **origin, **context_pressure_fields(body.get("active_handoff", body)),
+                      **({"feedback_calls": len(body["feedback"])} if projection != "feedback" and "feedback" in body else {}))
         elif kind == "context.retry.stopped":
             self.emit("model.context_retry_stopped", step=body["step"],
                       **project_context_retry_stop(body.get("code"), body.get("reason"), not_sent=body.get("not_sent")),

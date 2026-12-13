@@ -27,7 +27,7 @@ from wairu.sessions.coding_program_contract import (
     valid_profile,
 )
 from wairu.sessions.context_observation import valid_context_observation
-from wairu.sessions.context_retry_evidence import native_context_api
+from wairu.sessions.context_retry_evidence import native_context_api, unsent_native_input_limit
 from wairu.sessions.deferred_tools import REQUEST_TOOL_COMPACTION, TOOL_COMPACTION_EVENTS
 from wairu.sessions.trace_context import context_pressure_fields
 from wairu.sessions.conversation_index import conversation_positions, pending_interactive_darwin_in
@@ -1957,37 +1957,7 @@ class CodingReceipts(JournalWriter):
             self.last_context_rejection = {**body, "sequence": sequence}
             self.inflight = None
         elif kind == "context.retry.prepared" and self.reactive_context:
-            rejected = self.last_context_rejection
-            proposal = body.get("handoff")
-            authorized = self.opened.get("context_retry_target")
-            if authorized and not (rejected and rejected.get("request_not_sent")):
-                valid = body.get("target") == authorized and not {"handoff", "active_handoff", "feedback"} & body.keys()
-            elif "active_handoff" in body:
-                valid = self._valid_active_context_retry(body)
-            elif "feedback" in body:
-                valid = (
-                    (self.feedback_context_retry or self.worker_local_feedback_retry)
-                    and not {"target", "handoff"} & body.keys()
-                    and "limits" not in (rejected or {}).get("rejection", {})
-                    and self._has_compact_feedback_sources(body.get("step"), body["feedback"])
-                )
-            else:
-                valid = ("target" not in body and isinstance(proposal, dict)
-                         and proposal.get("source_session") == self.opened["llmcore_session_id"])
-                worker = self.stream_category == "swarm-turn"
-                if valid and (worker or {"saved_text_reads", "saved_commands"} & body.keys()):
-                    active = self.active_handoff or {}
-                    valid = (proposal.get("source_turn") == self.id
-                             and proposal.get("through_seq") == (rejected or {}).get("sequence")
-                             and proposal.get("storage") == (self.provider_attempt or {}).get("completion", {}).get("store")
-                             and proposal.get("previous") == active.get("proposal")
-                             and proposal.get("previous_sequence") == active.get("sequence", 0)
-                             and (not worker or type(proposal.get("retain_assignment")) is bool))
-            if (
-                self.inflight is not None or not rejected or self.context_retry or self.context_retry_stop
-                or body.get("rejection_sequence") != rejected["sequence"] or body.get("step") != rejected["step"]
-                or not valid or not valid_retry_saved_text_roster(self, body) or not valid_retry_saved_command_roster(self, body)
-            ):
+            if not self._valid_context_retry(body):
                 raise ValueError("Invalid recorded context retry")
             self.context_retry = {**body, "sequence": sequence}
             archive = body.get("active_handoff", body)
@@ -3551,6 +3521,43 @@ class CodingReceipts(JournalWriter):
             return "Invalid rolling context compaction receipt"
         return None
 
+    def _valid_context_retry(self, body):
+        rejected = self.last_context_rejection
+        if (self.inflight is not None or not rejected or self.context_retry or self.context_retry_stop
+                or type(body.get("step")) is not int or body["step"] != rejected["step"]
+                or body.get("rejection_sequence") != rejected["sequence"]
+                or not valid_retry_saved_text_roster(self, body) or not valid_retry_saved_command_roster(self, body)):
+            return False
+        authorized = self.opened.get("context_retry_target")
+        if authorized and not rejected.get("request_not_sent"):
+            return body.get("target") == authorized and not {"handoff", "active_handoff", "feedback"} & body.keys()
+        if "target" in body:
+            return False
+        if "feedback" in body:
+            if (not (self.feedback_context_retry or self.worker_local_feedback_retry)
+                    or "limits" in rejected["rejection"]
+                    or not self._has_compact_feedback_sources(body["step"], body["feedback"])):
+                return False
+            if not {"handoff", "active_handoff"} & body.keys():
+                return True
+            if not unsent_native_input_limit(rejected):
+                return False
+        if "active_handoff" in body:
+            return self._valid_active_context_retry(body)
+        proposal = body.get("handoff")
+        if not isinstance(proposal, dict) or proposal.get("source_session") != self.opened["llmcore_session_id"]:
+            return False
+        worker = self.stream_category == "swarm-turn"
+        if not (worker or {"saved_text_reads", "saved_commands"} & body.keys()):
+            return True
+        active = self.active_handoff or {}
+        return (proposal.get("source_turn") == self.id
+                and proposal.get("through_seq") == rejected["sequence"]
+                and proposal.get("storage") == (self.provider_attempt or {}).get("completion", {}).get("store")
+                and proposal.get("previous") == active.get("proposal")
+                and proposal.get("previous_sequence") == active.get("sequence", 0)
+                and (not worker or type(proposal.get("retain_assignment")) is bool))
+
     def _valid_active_context_retry(self, body):
         decision = body["active_handoff"]
         step = body.get("step")
@@ -3559,7 +3566,7 @@ class CodingReceipts(JournalWriter):
         prior = self.steps.get(step - 1) if type(step) is int else None
         return (
             bool(policy and prior and rejected.get("step") == step and "limits" not in rejected.get("rejection", {}))
-            and body.keys() == {"step", "rejection_sequence", "active_handoff"}
+            and body.keys() - {"feedback"} == {"step", "rejection_sequence", "active_handoff"}
             and body["rejection_sequence"] == rejected["sequence"]
             and isinstance(decision, dict) and decision.get("step") == step
             and decision.get("store") == (self.provider_attempt or {}).get("completion", {}).get("store")
@@ -3617,10 +3624,7 @@ class CodingReceipts(JournalWriter):
             body["required_edit_inputs"] = await asyncio.to_thread(observe_verifier_edits, self)
         if kind in ROLLING_COMPACTION_EVENTS and (error := self._rolling_event_error(kind, body)):
             raise RejectedRollingCut(error)
-        if kind == "context.retry.prepared" and (
-            not valid_retry_saved_text_roster(self, body) or not valid_retry_saved_command_roster(self, body)
-            or ("active_handoff" in body and not self._valid_active_context_retry(body))
-        ):
+        if kind == "context.retry.prepared" and not self._valid_context_retry(body):
             raise UnsettledTurn("context_recovery_stopped", "The prepared retry has invalid saved-evidence bindings")
         if kind == WORKER_TOKENIZER_FALLBACK_EVENT and (error := self._rolling_event_error(kind, body)):
             raise ValueError(error)
@@ -4354,7 +4358,7 @@ class CodingReceipts(JournalWriter):
         proof = refusal.get("rejection", {})
         return (self.stream_category == "swarm-turn" and self.worker.engine is None
                 and refusal.get("request_not_sent") is True and "input_limit" in proof
-                and (self.direct_input_window or proof.get("preparation_source") == "tool_feedback"))
+                and proof.get("preparation_source") in (None, "tool_feedback"))
 
     def _has_compact_feedback_sources(self, step, projection, *, file_offload=False):
         if type(step) is not int or step < 1 or not isinstance(projection, dict) or not projection:
@@ -5240,11 +5244,11 @@ class CodingReceipts(JournalWriter):
             }} if self.last_context_rejection else {}),
             **({"context_retry": {
                 **{key: self.context_retry[key] for key in ("step", "sequence", "rejection_sequence")},
+                **({"feedback_calls": len(self.context_retry["feedback"])} if "feedback" in self.context_retry else {}),
                 **({"target": self.context_retry["target"]} if "target" in self.context_retry else
-                   {"feedback_calls": len(self.context_retry["feedback"])} if "feedback" in self.context_retry else
                    {"projection": "active_history", **context_pressure_fields(self.context_retry["active_handoff"])}
                    if "active_handoff" in self.context_retry else
-                   {"estimate": self.context_retry["handoff"]["estimate"]}),
+                   {"estimate": self.context_retry["handoff"]["estimate"]} if "handoff" in self.context_retry else {}),
             }} if self.context_retry else {}),
             **({"context_retry_stop": self.context_retry_stop} if self.context_retry_stop else {}),
             **({"workspace_instructions": {key: instructions[key] for key in ("scope", "sources")}}

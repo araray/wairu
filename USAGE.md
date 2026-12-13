@@ -925,6 +925,11 @@ the model a way to page the saved result. Headless JSONL reports
 the individual refusals and links the reactive rejection to its source
 receipt. Earlier settled charges are kept.
 
+When a native input check still needs room after a history cut, Wairu can
+also shorten pageable tool feedback in the same saved retry. The trace
+shows both changes. The original tool result is available at its saved
+receipt or through its permitted reader.
+
 #### Load nested workspace instructions
 
 `wairu-next` loads scoped guidance for new recorded Lite turns with a
