@@ -2569,6 +2569,7 @@ async def _run_headless_darwin(
         **({"required_check": verification} if verification is not None else {}),
         **({"turn_id": recording.writer.id, "native_effects": list(recording.native_effects.values())}
            if recording is not None else {}),
+        **({"last_context_preflight": proof} if recording is not None and (proof := recording.last_input_preflight()) else {}),
     }
     if response or structured is not None:
         if recording is not None:
@@ -2576,8 +2577,6 @@ async def _run_headless_darwin(
         return True, _emit_headless(payload, output_format, stream)
     if output_format in ("json", "jsonl"):
         payload["error"] = interrupted
-        if recording is not None and (proof := recording.last_input_preflight()):
-            payload["last_context_preflight"] = proof
         if failure:
             payload["provider_failure"] = failure
         _emit_headless(payload, output_format, stream)

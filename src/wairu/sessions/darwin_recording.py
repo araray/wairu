@@ -20,7 +20,7 @@ from wairu.sessions.darwin_attempts import (
     phase_input_limit,
     read_fly_attempts,
 )
-from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND
+from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
 from wairu.sessions.darwin_retry import (
@@ -177,6 +177,7 @@ class DarwinRecording:
         self.attempt_sequences: dict[int, int] = {}
         self.native_inputs: dict[int, dict] = {}
         self.input_preflights: dict[int, dict] = {}
+        self.input_pool_exhausted: int | None = None
         self.parent_attempts: dict[int, dict] = {}
         self.parent_rejections: dict[int, dict] = {}
         self.parent_steering: dict[int, dict] = {}
@@ -534,6 +535,15 @@ class DarwinRecording:
                 saved = read_fly_attempts(body, self.writer.workspace, self.session_id)
                 if INPUT_PREFLIGHT in body:
                     self._save_input_preflight(body, saved, sequence)
+                if POOL_INPUT_EXHAUSTED in body:
+                    number = body[POOL_INPUT_EXHAUSTED]
+                    if (body.keys() != {POOL_INPUT_EXHAUSTED} or not self.pending or not self.pool_input_limit_failover
+                            or self.input_pool_exhausted is not None or type(number) is not int
+                            or number != len(self.parent_attempts) or number <= self.parent_phase_anchor
+                            or number not in self.input_preflights):
+                        raise ValueError("Invalid recorded Darwin pool input exhaustion.")
+                    self.input_pool_exhausted = number
+                    return
                 if NATIVE_INPUT in body:
                     context = body[NATIVE_INPUT]
                     latest = saved["recent"][-1] if saved and saved["recent"] else {}
@@ -1086,6 +1096,7 @@ class DarwinRecording:
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
             **({"last_native_input": context} if (context := self.last_native_input()) else {}),
             **({"last_context_preflight": preflight} if (preflight := self.last_input_preflight()) else {}),
+            **({"pool_input_exhausted_at": self.input_pool_exhausted} if self.input_pool_exhausted is not None else {}),
             **({"native_input_summary": totals} if (totals := self.native_input_summary()) else {}),
             "pending_provider_at": self.unconfirmed_provider_attempt,
             **({"parent_budget_id": scope["budget"], **({"parent_pool": scope["pool"]["name"]} if "pool" in scope else {})}
@@ -1171,8 +1182,9 @@ class DarwinRecording:
         return None
 
     def check_resume_boundary(self):
-        if preflight := self.last_input_preflight():
-            raise ValueError(f"{format_input_refusal(preflight['rejection'])} "
+        if preflight := self.blocking_input_preflight():
+            exhausted = "The recorded pool has no remaining eligible route. " if self.input_pool_exhausted else ""
+            raise ValueError(f"{format_input_refusal(preflight['rejection'])} {exhausted}"
                              "The turn keeps its original limit. Start a new turn with less input or a higher limit.")
         if self.extra.get("session_start") == "started":
             raise ValueError("Recorded Darwin startup was interrupted during session hooks. Review their effects before a new turn.")
@@ -1250,6 +1262,15 @@ class DarwinRecording:
 
     def last_input_preflight(self) -> dict | None:
         return next(reversed(self.input_preflights.values()), None)
+
+    @property
+    def pool_input_limit_failover(self) -> bool:
+        return self.opening.get(PARENT_SPEND, {}).get("input_limit_failover") is True
+
+    def blocking_input_preflight(self) -> dict | None:
+        if self.pool_input_limit_failover:
+            return self.input_preflights.get(self.input_pool_exhausted)
+        return self.last_input_preflight()
 
     def last_native_input(self) -> dict | None:
         context = next(reversed(self.native_inputs.values()), None)

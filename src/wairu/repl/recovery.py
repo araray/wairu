@@ -785,7 +785,7 @@ class TurnRecovery:
                 else:
                     lines.append(f"The post-tool hook for {due['tool']} has not run. Its input could not be saved.")
                 lines.append(f"/recovery skip-hook {turn.cursor} --resume continues from the saved result.")
-            elif proof := status.get("last_context_preflight"):
+            elif proof := turn.blocking_input_preflight():
                 lines.append(format_input_refusal(proof["rejection"]))
                 lines.append("Start a new turn with less input or a higher limit.")
             elif budget:

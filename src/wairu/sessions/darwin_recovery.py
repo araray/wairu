@@ -56,6 +56,8 @@ def _next_boundary(recording, snapshot):
                 return "recover_provider_reply", f"Check the saved guarded reply for phase {attempt['number']} and its charge.", resume
             if attempt.get("rejected_before_reply"):
                 return "recover_pool_fallback", "Check the saved rejection before continuing the original pool request.", resume
+            if attempt.get("local_input_refused"):
+                return "recover_pool_fallback", "Continue the original pool request after its unsent native input refusal.", resume
             if attempt["charge_state"] is not None:
                 return "inspect", f"Guarded phase {attempt['number']} has a charge record but no saved reply.", inspect
     elif (attempt := snapshot["pending_provider_at"]) is not None:

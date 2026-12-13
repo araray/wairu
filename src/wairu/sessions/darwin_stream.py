@@ -460,7 +460,7 @@ class _MeteredDarwinProvider:
         current = state.current_iteration if state is not None else None
         iteration = current.iteration_number if current is not None else 0
         coordinate = (adapter_name(self._provider), self._instance, model, self._phase, wire, iteration)
-        binding, response, native_input, rejected = await spend.recover(*coordinate, steering=prepared)
+        binding, response, native_input, rejected, input_rejections = await spend.recover(*coordinate, steering=prepared)
         if binding is not None and not spend.already_completed(binding):
             await self._finish_guarded(checkpoint, binding, response, kwargs,
                                        recovering=True, native_input=native_input)
@@ -482,8 +482,11 @@ class _MeteredDarwinProvider:
             response = await dispatch()
         else:
             try:
-                response = await spend.dispatch_pool(wire, dispatch, rejected=rejected)
+                response = await spend.dispatch_pool(wire, dispatch, rejected=rejected, input_rejections=input_rejections)
             except Exception as exc:
+                if spend.input_limit_failover and (refusal := self._usage.input_refusal(exc)):
+                    await spend.stop_input_fallback(refusal)
+                    self._stop_on_input_refusal(exc)
                 self._stop_guarded_request(exc)
         self._guarded_finish_reason(response, native_budget)
         return response
@@ -537,7 +540,10 @@ class _MeteredDarwinProvider:
                 response, _ = await spend.confirmed(binding, recover=False)
             except BaseException as exc:
                 failure = exc
-                self._stop_on_input_refusal(exc)
+                if self._usage.input_refusal(exc):
+                    if not spend.input_limit_failover:
+                        self._stop_on_input_refusal(exc)
+                    raise
                 rejected = spend.pool is not None and pooled_fallback_error(exc) is not None
                 if not rejected and isinstance(exc, Exception):
                     self._stop_guarded_request(exc)
