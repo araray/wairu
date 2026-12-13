@@ -244,6 +244,8 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
         rows = journal.replay_in(db, receipt.workspace, "swarm-turn", stream)
         worker_turn = worker.turn(iteration)
         entries, receipts, tail = _project_worker(rows, starts, needed, db, receipt, worker_turn, manifest)
+        if (opening := entries.get(1)) and (copied := _copied_opening_inputs(db, worker, manifest, iteration)) is not None:
+            opening["copied_inputs"] = copied
         root = Path(worktrees[ordinal - 1]["path"] if worktrees[ordinal - 1] else receipt.workspace)
         sources = partial(prepared_handoff_sources, db, worker, root, receipts, cache={}, turn_id=stream)
         for number, report, marks in selected:
@@ -652,11 +654,22 @@ def _handoff_evidence(db, worker, manifest, turn, kind, body):
     return None
 
 
+def _copied_opening_inputs(db, worker, manifest, iteration):
+    if iteration != 0:
+        return None
+    try:
+        return inspect_copied_inputs(db, worker, manifest)
+    except (KeyError, TypeError, ValueError, sqlite3.Error):
+        return {"entries": [], "unavailable": True}
+
+
 def timeline_inbox_address(event, receipt):
     address = {"member": event["member"], "turn_id": event["turn_id"], "at": event["sequence"],
                "receipt": receipt["sequence"], "expected": contract_digest(receipt)}
     if archived := event.get("archived_inputs"):
         address["handoff"] = archived["handoff_sequence"]
+    elif "copied_inputs" in event:
+        address["prefix_position"] = receipt["prefix_position"]
     return address
 
 
@@ -668,9 +681,13 @@ def read_timeline_inbox_text(journal: SessionJournal, workspace: str, batch: str
         raise ValueError("Inbox receipt could not be verified") from exc
 
 
-def read_timeline_inbox(journal, workspace, batch, *, member, turn_id, at, receipt, expected, handoff=None):
+def read_timeline_inbox(journal, workspace, batch, *, member, turn_id, at, receipt, expected,
+                        handoff=None, prefix_position=None):
     """Verify the exact occurrence and read its message in one scoped snapshot."""
-    unavailable = "Archived inbox receipt could not be verified" if handoff is not None else "Inbox receipt could not be verified"
+    if handoff is not None and prefix_position is not None:
+        raise ValueError("Select either a handoff or a copied prefix position")
+    label = "Archived inbox" if handoff is not None else "Copied inbox" if prefix_position is not None else "Inbox"
+    unavailable = f"{label} receipt could not be verified"
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
@@ -686,12 +703,19 @@ def read_timeline_inbox(journal, workspace, batch, *, member, turn_id, at, recei
                 evidence = _handoff_evidence(db, worker, manifest, turn_id, kind, body)
                 if not evidence or evidence["handoff_sequence"] != handoff:
                     raise ValueError(unavailable)
+            elif prefix_position is not None:
+                if kind != "turn.opened" or at != 1:
+                    raise ValueError(unavailable)
+                evidence = _copied_opening_inputs(db, worker, manifest, iteration)
+                if not evidence:
+                    raise ValueError(unavailable)
             else:
                 if kind != "attempt.started" or not body.get("guarded_input"):
                     raise ValueError(unavailable)
                 _request_admission(starts, worker, body)
                 evidence = worker.turn(iteration).trace_input_delivery(db, body, limit=MAX_FEEDBACK)
-            [entry] = [item for item in evidence["entries"] if item["sequence"] == receipt]
+            [entry] = [item for item in evidence["entries"] if item["sequence"] == receipt
+                       and (prefix_position is None or item.get("prefix_position") == prefix_position)]
             if contract_digest(entry) != expected:
                 raise ValueError(unavailable)
             message = db.execute(
@@ -1205,7 +1229,9 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + f"  Nested review batch {entry['nested_batch']}"
     if delivery := entry.get("inbox_delivery"):
         details += ("\n" if details else "") + "\n".join(format_worker_inbox_delivery(delivery))
-    if evidence := entry.get("archived_inputs"):
+    for evidence_key, label in (("archived_inputs", "Archived"), ("copied_inputs", "Copied")):
+        if not (evidence := entry.get(evidence_key)):
+            continue
         lines = []
         for item in evidence["entries"]:
             source = item.get("source")
@@ -1215,7 +1241,9 @@ def format_swarm_worker_entry(entry):
                 actor = f"peer {sender} g{source['generation']}"
             else:
                 actor = "operator"
-            lines.append(f"  Archived {actor} receipt #{item['sequence']}")
+            lines.append(f"  {label} {actor} receipt #{item['sequence']}")
+            if "prefix_position" in item:
+                lines.append(f"    Prefix position {item['prefix_position']}")
             if source and "worker_id" in source:
                 lines.append(f"    Stable sender {source['worker_id']}")
             lines.extend((
@@ -1223,9 +1251,9 @@ def format_swarm_worker_entry(entry):
                 f"    Turn {item['turn_id']} · request #{item['attempt_sequence']} · g{item['attempt_generation']}",
             ))
         if evidence["unavailable"]:
-            lines.append("  Some archived inbox receipts could not be verified")
+            lines.append(f"  Some {label.lower()} inbox receipts could not be verified")
         if evidence.get("truncated"):
-            lines.append("  More archived inbox receipts are outside this view")
+            lines.append(f"  More {label.lower()} inbox receipts are outside this view")
         details += ("\n" if details else "") + "\n".join(lines)
     return f"{prefix} · {heading}" + ((sep or "\n") + details if details else "")
 

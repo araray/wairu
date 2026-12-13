@@ -232,7 +232,7 @@ class TraceTimelineView(Stack):
 
     def _inbox_at(self, report, index):
         if self.inbox_reader and (event := self._worker_at(report, index)) is not None:
-            evidence = event.get("archived_inputs") or event.get("inbox_delivery")
+            evidence = event.get("archived_inputs") or event.get("copied_inputs") or event.get("inbox_delivery")
             if evidence and (receipts := evidence.get("entries")):
                 return report["batch_id"], event, receipts
 
@@ -464,7 +464,8 @@ class TraceTimelineView(Stack):
         except (OSError, ValueError) as exc:
             self.details.set_text(str(exc))
         else:
-            label = "Archived inbox receipt" if event.get("archived_inputs") else "Inbox receipt"
+            label = ("Archived inbox receipt" if event.get("archived_inputs")
+                     else "Copied inbox receipt" if event.get("copied_inputs") else "Inbox receipt")
             self.details.set_text(f"{label} #{receipt['sequence']} · saved message\n\n"
                                   + _escape_terminal_controls(text))
         self.details.scroll_to_line(0)

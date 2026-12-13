@@ -1,5 +1,6 @@
 """Preserve native peer evidence through recovery and a later worker handoff."""
 
+import asyncio
 import json
 import sys
 import threading
@@ -9,11 +10,14 @@ from pathlib import Path
 import pytest
 
 import wairu
+from tests.integration.test_companion_socket import local_host, ready_socket
+from wairu.host.protocol import HostError
 from wairu.sessions.handoff_summary import QUERY as SUMMARY_QUERY
 from wairu.sessions.handoff_summary import WORKER_EVIDENCE, WORKER_SYSTEM
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_reads import read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_timeline import read_timeline_inbox_text
 
 PAUSE_BEFORE_SEND = """
 import asyncio
@@ -387,13 +391,52 @@ def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeyp
             assert match["original_inbox_sequences"] == [delivered["sequence"]]
             assert OBSERVATION not in json.dumps(lineage)
 
+            endpoint = tmp_path / "timeline.sock"
+            with local_host(workspace, Path(env["HOME"]), endpoint, "--read-only",
+                            command=(*cli_prefix, "host"), env=env) as listener:
+                async def read_copied_input():
+                    async with ready_socket(listener, endpoint, workspace, request_timeout=8) as client:
+                        report = await client.read_swarm_timeline(continued_batch, member=1)
+                        assert not report["captures"] and OBSERVATION not in json.dumps(report)
+                        [opening] = [row for row in report["worker_events"] if row["kind"] == "turn.opened"]
+                        assert opening["copied_inputs"]["entries"] == [historical]
+                        assert await client.read_swarm_timeline_inbox(continued_batch, opening, historical) == OBSERVATION
+                        with pytest.raises(HostError, match="Copied inbox receipt could not be verified"):
+                            await client.read_swarm_timeline_inbox(
+                                continued_batch, opening, {**historical, "prefix_position": historical["prefix_position"] + 1},
+                            )
+                        return len(report["batch_events"]) + report["worker_events"].index(opening), opening
+
+                row, selected_opening = asyncio.run(read_copied_input())
+                from tests.unit.test_avui_app import run_terminal_case
+
+                viewer = tmp_path / "viewer"
+                viewer.mkdir()
+                run_terminal_case(
+                    [*cli_prefix, "swarm", "attach", continued_batch, "--socket", str(endpoint)],
+                    {**env, "HOME": str(viewer), "XDG_DATA_HOME": str(viewer)},
+                    [
+                        (b"/timeline [MEMBER]", b"\t/timeline 1\r"),
+                        (b"Swarm timeline", b"\x1b[B" * row + b"\r"),
+                        (b"R Open inbox", b"r"),
+                        (b"Copied inbox receipt", b""),
+                        (b"The earlier revision lacks a column.", b"\x11"),
+                    ],
+                    cwd=workspace, dimensions=(30, 120), line_input=False,
+                )
+                assert not (viewer / "wairu" / "journal").exists()
+
             with journal.transaction(write=True) as db:
                 assert db.execute("UPDATE swarm_copied_input_positions SET prefix_digest=? WHERE message=?",
                                   ("0" * 64, delivered["sequence"])).rowcount == 1
+            with pytest.raises(ValueError, match="Copied inbox receipt could not be verified"):
+                read_timeline_inbox_text(journal, str(workspace), continued_batch, selected_opening, historical)
             reopened = cli("swarm", "lineage", script.receiver_id, *evidence_args)["positions"][-1]
             [start] = [event for event in reopened["worker_events"] if event["kind"] == "attempt.started"]
             [observed] = start["observed_in"]
             assert observed["input_basis"]["copied_inputs"] == {"entries": [], "unavailable": True, "truncated": False}
+            [opening] = [event for event in reopened["worker_events"] if event["kind"] == "turn.opened"]
+            assert opening["copied_inputs"] == {"entries": [], "unavailable": True, "truncated": False}
             [prepared] = observed["routes"]
             assert all("original_inbox_sequences" not in row for row in prepared["prepared_inputs"]["history"])
             assert len(script.requests) == requests_before_inspection

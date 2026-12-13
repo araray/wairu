@@ -184,30 +184,35 @@ def earlier_operator_instructions(db, worker, iteration):
 
 
 def _input_rows(db, worker, lineage, occurrence_keys, *, copied=False):
+    selected = json.dumps(list(occurrence_keys)) if occurrence_keys is not None else None
     if copied:
         fields = ", cp.position AS prefix_position, cp.prefix_digest"
-        source = """JOIN swarm_copied_input_positions cp ON cp.position=q.value
+        source = """swarm_copied_input_positions cp
                     JOIN swarm_input_occurrences x USING(session,message,generation,query_id)"""
+        matches = "(? IS NULL OR cp.position IN (SELECT value FROM json_each(?)))"
+        selection = (selected, selected)
     else:
         fields = ""
-        source = "JOIN swarm_input_occurrences x ON x.query_id=q.value"
+        source = "swarm_input_occurrences x"
+        matches = "x.query_id IN (SELECT value FROM json_each(?))"
+        selection = (selected,)
     return db.execute(
         f"""SELECT x.*, m.batch,m.member, o.body AS opening,b.body AS manifest,e.body AS start {fields}
-           FROM json_each(?) q {source}
+           FROM {source}
            JOIN swarm_messages m ON m.seq=x.message
            JOIN json_each(?) p ON p.value=m.batch || '/' || m.member
            JOIN streams s ON s.id=x.turn AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'
            JOIN events o ON o.stream=x.turn AND o.seq=1 AND o.kind='turn.opened'
            JOIN events b ON b.stream=m.batch AND b.seq=1 AND b.kind='batch.opened'
            JOIN events e ON e.stream=x.turn AND e.seq=x.attempt AND e.kind='attempt.started'
-           WHERE x.session=? ORDER BY x.message LIMIT ?""",
-        (json.dumps(list(occurrence_keys)), json.dumps(lineage), worker.workspace, worker.parent, worker.session,
+           WHERE x.session=? AND {matches} ORDER BY x.message LIMIT ?""",
+        (json.dumps(lineage), worker.workspace, worker.parent, worker.session, *selection,
          MAX_ARCHIVED_INPUTS + 1),
     ).fetchall()
 
 
-def inspect_copied_inputs(db, worker, manifest, positions):
-    """Join sampled positions from a continuation to its original delivered inputs."""
+def inspect_copied_inputs(db, worker, manifest, positions=None):
+    """Join copied prefix positions to their original delivered inputs."""
     sources = continuation_records(manifest)
     if worker.member > len(sources) or not db.execute(
         "SELECT 1 FROM sqlite_schema WHERE name='swarm_copied_input_positions' AND type='table'",
@@ -222,7 +227,8 @@ def inspect_copied_inputs(db, worker, manifest, positions):
     counts = Counter(row["message"] for row in rows)
     for row in rows[:MAX_ARCHIVED_INPUTS]:
         try:
-            if counts[row["message"]] != 1 or row["prefix_digest"] != prefix["digest"]:
+            if (counts[row["message"]] != 1 or row["prefix_digest"] != prefix["digest"]
+                    or type(row["prefix_position"]) is not int or not 0 < row["prefix_position"] <= prefix["messages"]):
                 raise ValueError("The input differs from its copied prefix")
             entries.append({"prefix_position": row["prefix_position"], **_original_delivery(db, worker, row)})
         except (KeyError, TypeError, ValueError):

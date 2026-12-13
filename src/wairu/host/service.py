@@ -960,7 +960,10 @@ class HostService:
                 except ToolReceiptNotFound as exc:
                     raise HostError("not_found", str(exc)) from exc
             case "swarm.timeline.inbox":
-                require_fields(params, ("batch_id", "member", "turn_id", "at", "receipt", "expected"), ("handoff",))
+                require_fields(params, ("batch_id", "member", "turn_id", "at", "receipt", "expected"),
+                               ("handoff", "prefix_position"))
+                if "handoff" in params and "prefix_position" in params:
+                    raise HostError("invalid_params", "Select either a handoff or a copied prefix position")
                 batch = _stream_id(params["batch_id"], "batch_id")
                 self._scope("swarm", batch)
                 address = dict(
@@ -971,6 +974,8 @@ class HostService:
                 )
                 if "handoff" in params:
                     address["handoff"] = _number(params["handoff"], "handoff", 1)
+                if "prefix_position" in params:
+                    address["prefix_position"] = _number(params["prefix_position"], "prefix_position", 1)
                 try:
                     return read_timeline_inbox(self.journal, self.workspace, batch, **address)
                 except ValueError as exc:

@@ -4043,6 +4043,12 @@ unconfirmed. This view works without a trace capture. Select a request in AVUI
 and press `r` to open the exact saved message. Attached AVUI can read it from
 the workspace's shared host.
 
+For a continued worker, select its first opening row to inspect inbox
+messages copied from its prior work. The row shows the original recipient,
+sender and prefix position. Press `r` to open the original message. This
+works without a trace capture. Use the private trace to see which copied
+positions reached the provider.
+
 Select a **Tool result recorded** row in AVUI and press **F5** to open the
 redacted saved output. **F5** advances a page, **F6** goes back a page, and
 **Esc** returns to the selected timeline row. From the shell, use the full
