@@ -282,6 +282,8 @@ next_main()
         retries = [event for event in events if event["kind"] == "context.retry.prepared"]
         if prior_charge:
             assert not retries
+            [blocked] = [event["body"] for event in events if event["kind"] == "recovery.blocked"]
+            assert blocked["state"] == "budget_unconfirmed"
         else:
             [retry] = retries
             [rejected] = [event for event in events if event["kind"] == "attempt.context_rejected"]

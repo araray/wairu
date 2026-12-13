@@ -884,9 +884,9 @@ pool, the transaction also checks the serving instance and its recorded tariff.
 The guarded route accepts text input and supports proactive compaction. If
 the run uses a pool, proactive compaction measures against its smallest
 admitted input limit. If model-assisted compaction has no summary budget
-configured, it uses the run’s budget. Reactive compaction is incompatible with
-the guarded native stream.
-Separate model-using tools have their own enrollment.
+configured, it uses the run’s budget. Reactive compaction can retry a
+supported guarded stream on the member that refused the input. Separate
+model-using tools have their own enrollment.
 
 #### Recover a budgeted Lite pool input refusal
 
