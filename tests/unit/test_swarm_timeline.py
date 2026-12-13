@@ -6,7 +6,7 @@ import pytest
 
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_streams import RecordedWorker
-from wairu.sessions.swarm_timeline import format_swarm_timeline, inspect_swarm_timeline
+from wairu.sessions.swarm_timeline import format_swarm_timeline, inspect_swarm_timeline, timeline_inbox_address
 from wairu.sessions.trace import TraceRecorder
 from wairu.sessions.trace_export import export_shareable_trace
 from wairu.sessions.trace_timeline import inspect_timeline
@@ -298,7 +298,8 @@ def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(t
     assert not inspect_swarm_timeline(journal, workspace, batch, 1)["captures"]
 
 
-async def test_archived_inbox_choice_returns_to_the_selected_lineage_event(monkeypatch):
+@pytest.mark.parametrize("copied", [False, True], ids=["archived", "archived-and-copied"])
+async def test_inbox_choice_returns_to_the_selected_lineage_event(monkeypatch, copied):
     pytest.importorskip("avui")
     from wairu.tui import trace_timeline_view
 
@@ -308,8 +309,15 @@ async def test_archived_inbox_choice_returns_to_the_selected_lineage_event(monke
                  "attempt_sequence": n, "attempt_generation": 1} for n in (5, 7)]
     opening = {"sequence": 1, "kind": "turn.opened", "member": 1, "origin": 1, "iteration": 0}
     event = {**opening, "sequence": 2, "kind": "context.pressure", "archived_inputs": {
-        "entries": receipts, "unavailable": False,
+        "entries": receipts, "unavailable": False, "handoff_sequence": 4,
     }}
+    if copied:
+        receipts[1]["prefix_position"] = 3
+        event.update(turn_id="turn", kind="turn.opened", copied_inputs={"entries": receipts[1:], "unavailable": False})
+        event["archived_inputs"]["entries"] = receipts[:1]
+        assert timeline_inbox_address(event, receipts[0])["handoff"] == 4
+        address = timeline_inbox_address(event, receipts[1])
+        assert address["prefix_position"] == 3 and "handoff" not in address
     report = {"schema": "wairu.swarm.lineage.v1", "captures": [], "positions": [{
         "batch_id": batch, "batch_events": [], "worker_events": [opening, event],
         "number": 1, "member": 1, "continued_from": None, "journal_tail": 1,
@@ -329,7 +337,9 @@ async def test_archived_inbox_choice_returns_to_the_selected_lineage_event(monke
     await view.inbox_load
     assert calls == [(batch, event, receipts[1])]
     assert "Saved evidence\\x1b[31m" in view.details.buffer.text
+    if copied:
+        assert "Copied inbox receipt" in view.details.buffer.text
     view._close_inbox()
     assert view.selection.cursor_key == 2 and view.start == 2
-    assert "History compaction decision" in view.details.buffer.text
+    assert ("Turn admitted" if copied else "History compaction decision") in view.details.buffer.text
     assert "Saved evidence" not in view.details.buffer.text

@@ -232,8 +232,11 @@ class TraceTimelineView(Stack):
 
     def _inbox_at(self, report, index):
         if self.inbox_reader and (event := self._worker_at(report, index)) is not None:
-            evidence = event.get("archived_inputs") or event.get("copied_inputs") or event.get("inbox_delivery")
-            if evidence and (receipts := evidence.get("entries")):
+            receipts = [
+                receipt for kind in ("archived_inputs", "copied_inputs", "inbox_delivery")
+                for receipt in (event.get(kind) or {}).get("entries", ())
+            ]
+            if receipts:
                 return report["batch_id"], event, receipts
 
     def _tool_at(self, key):
@@ -425,8 +428,13 @@ class TraceTimelineView(Stack):
 
     def _open_inbox(self):
         _, _, event, receipts = self.inbox_selection
-        rows = [{"id": index, "label": f"Receipt #{receipt['sequence']} · recipient member {receipt.get('member', event['member'])}"}
-                for index, receipt in enumerate(receipts)]
+        rows = []
+        for index, receipt in enumerate(receipts):
+            member = receipt.get("member", event["member"])
+            label = f"Receipt #{receipt['sequence']} · recipient member {member}"
+            if prefix := receipt.get("prefix_position"):
+                label += f" · prefix {prefix}"
+            rows.append({"id": index, "label": label})
         rows.append({"id": "back", "label": "Return to timeline"})
         self.inbox_open = True
         self.selection.model.replace_all(rows)
@@ -464,8 +472,8 @@ class TraceTimelineView(Stack):
         except (OSError, ValueError) as exc:
             self.details.set_text(str(exc))
         else:
-            label = ("Archived inbox receipt" if event.get("archived_inputs")
-                     else "Copied inbox receipt" if event.get("copied_inputs") else "Inbox receipt")
+            label = ("Copied inbox receipt" if "prefix_position" in receipt
+                     else "Archived inbox receipt" if event.get("archived_inputs") else "Inbox receipt")
             self.details.set_text(f"{label} #{receipt['sequence']} · saved message\n\n"
                                   + _escape_terminal_controls(text))
         self.details.scroll_to_line(0)

@@ -666,10 +666,10 @@ def _copied_opening_inputs(db, worker, manifest, iteration):
 def timeline_inbox_address(event, receipt):
     address = {"member": event["member"], "turn_id": event["turn_id"], "at": event["sequence"],
                "receipt": receipt["sequence"], "expected": contract_digest(receipt)}
-    if archived := event.get("archived_inputs"):
-        address["handoff"] = archived["handoff_sequence"]
-    elif "copied_inputs" in event:
+    if "prefix_position" in receipt and "copied_inputs" in event:
         address["prefix_position"] = receipt["prefix_position"]
+    elif archived := event.get("archived_inputs"):
+        address["handoff"] = archived["handoff_sequence"]
     return address
 
 
