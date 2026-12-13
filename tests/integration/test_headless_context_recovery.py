@@ -3068,6 +3068,7 @@ def test_guarded_headless_stall_closes_without_a_third_request_or_charge(routes,
     ("budgeted", "history", True), ("budgeted", "history_exhausted", True),
     ("budgeted", "feedback", True), ("unbudgeted", "feedback", False),
     ("budgeted", "local_window", True), ("unbudgeted", "local_window", False),
+    ("budgeted", "local_window_exhausted", True),
 ], indirect=["routes"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
 def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, monkeypatch, mode, budgeted):
@@ -3078,7 +3079,8 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
 
     config, calls = routes
     workspace = config.parent
-    local_window = mode == "local_window"
+    local_exhausted = mode == "local_window_exhausted"
+    local_window = mode.startswith("local_window")
     if local_window:
         mode = "feedback"
     history = mode != "feedback"
@@ -3178,7 +3180,8 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
             if any(row.get("tool_call_id") == rejected_id for row in body["messages"]):
                 if not preflight_path.exists():
                     original = check(replace(self, policy=ContextRecovery()), body, **kwargs)
-                    window = original.input_tokens + original.reserved_tokens - 1
+                    allowance = 128 if local_exhausted else original.input_tokens - 1
+                    window = allowance + original.reserved_tokens
                     preflight_path.write_text(json.dumps({"window": window, "wire": body}))
                 else:
                     window = json.loads(preflight_path.read_text())["window"]
@@ -3242,7 +3245,22 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     config.write_text(saved_config.replace(f"{setting}=true", f"{setting}=false"))
     if scoped:
         rules.write_text("Review every source file.")
-    frames = _invoke(config, resume, expected=1 if exhausted else 0)
+    frames = _invoke(config, resume, expected=1 if exhausted or local_exhausted else 0)
+    if local_exhausted:
+        first, second = [frame for frame in frames if frame["type"] == "model.context_rejected"]
+        assert first["replayed"] and not second["replayed"]
+        assert first["request_not_sent"] and second["request_not_sent"]
+        assert second["input_tokens"] < first["input_tokens"]
+        assert first["input_limit"] == second["input_limit"] == 128
+        assert not calls and (workspace / "checks").read_text() == "once\n"
+        assert frames[-1]["state"] == "context_recovery_stopped"
+        [stop] = [frame for frame in frames if frame["type"] == "model.context_retry_stopped"]
+        assert stop["code"] == "retry_exhausted"
+        attempts = _command(["budget", "show", budget, "--attempts"])["attempts"]
+        assert [attempt["state"] for attempt in attempts] == ["settled"]
+        again = _invoke(config, resume, expected=1)
+        assert again[-1]["state"] == "context_recovery_stopped" and not calls
+        return
     [rejected] = [frame for frame in frames if frame["type"] == "model.context_rejected"]
     [prepared] = [frame for frame in frames if frame["type"] == "model.context_retry_prepared"]
     assert rejected["replayed"] and prepared["replayed"] and prepared["rejection_at"] == rejected["at"]
