@@ -42,7 +42,7 @@ async def test_prepared_worker_retry_restores_the_pinned_assignment(prior_assign
     expected_guidance = f"{guidance}\n\nOriginal worker assignment:\n{task}"
     handoff = {"storage": storage_binding(client), "retain_assignment": True, "source_ids": ["opening-source"],
                "source_digest": "sha256:" + "0" * 64, "text": "Saved conversation evidence."}
-    receipts = SimpleNamespace(opened={"prompt": task}, image_limits=None, last_context_rejection=None,
+    receipts = SimpleNamespace(opened={"prompt": task}, image_limits=None, direct_input_window=False, last_context_rejection=None,
                                context_retry={"step": 4, "handoff": handoff})
 
     prepared = await recovery_options(client, receipts, 4, "saved-request", {}, worker_options={
