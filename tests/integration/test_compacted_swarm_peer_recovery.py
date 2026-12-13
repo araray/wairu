@@ -419,8 +419,7 @@ def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeyp
                         (b"/timeline [MEMBER]", b"\t/timeline 1\r"),
                         (b"Swarm timeline", b"\x1b[B" * row + b"\r"),
                         (b"R Open inbox", b"r"),
-                        (b"Copied inbox receipt", b""),
-                        (b"The earlier revision lacks a column.", b"\x11"),
+                        ((b"Copied inbox receipt", b"The earlier revision lacks a column."), b"\x11"),
                     ],
                     cwd=workspace, dimensions=(30, 120), line_input=False,
                 )
