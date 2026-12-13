@@ -263,6 +263,14 @@ sets `continuation_threshold_tokens` to a positive integer or to
 threshold. Rolling thresholds still govern compaction within a turn.
 A resumed worker uses the policy already saved with its assignment.
 
+Set `[wairu.swarm_compaction] reactive = true` and `max_context_retries`
+to a positive integer to configure the retry limit for recorded Lite
+workers. The default is one per turn. A higher limit allows another
+retry at a later model step after a settled retry and a verified local
+input refusal. The batch keeps its original limit through restarts.
+Use `wairu swarm timeline BATCH --member N --tree` to inspect the
+refusal, the smaller request and its saved history handoff.
+
 Set `wairu.protocol.worker_feedback_guidance_after_bytes` to control
 when a recorded Lite worktree worker moves appended native
 tool-feedback reminders into request-local guidance. The default
