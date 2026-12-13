@@ -110,7 +110,7 @@ def _route(fields: dict) -> dict:
             if (value := _label(fields.get(key)))}
 
 
-def _darwin_input_refusal(body):
+def _native_input_refusal(body):
     rejection = body["rejection"]
     return {
         "provider": rejection["provider"], "configured_instance": rejection["instance"],
@@ -198,16 +198,16 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                             raise ValueError("Worker provider observation has no matching admission")
                     else:
                         provider_requests.append(_worker_request(observation, ordinal, admission, stream, event))
-            elif worker.engine is not None and kind in {
+            elif kind == "attempt.pool_input_refused" or (worker.engine is not None and kind in {
                 "attempt.capacity_retry", "attempt.undispatched_retry", "attempt.owner_retry", "attempt.context_rejected",
-                "attempt.pool_input_refused", "context.retry.stopped",
-            }:
+                "context.retry.stopped",
+            }):
                 opening = start["body"] if start else {}
                 generation = opening.get("worker_generation")
                 admission = starts.get((ordinal, generation)) if type(generation) is int else None
                 if (not start or body["attempt_sequence"] != start["seq"] or body["step"] != opening.get("step")
                         or admission is None or admission.get("origin") != origin):
-                    raise ValueError("Darwin retry has no matching worker phase")
+                    raise ValueError("The native refusal or retry has no matching worker request")
                 member_refusal = kind == "attempt.pool_input_refused"
                 state = "not_sent" if member_refusal or kind == "context.retry.stopped" else _BUFFERED_END[kind]
                 if phase_charges and not member_refusal:
@@ -221,10 +221,10 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                         "member": ordinal, "generation": generation, "source": "stream_step", "turn_id": stream,
                         "step": body["step"], "start_sequence": start["seq"], "end_sequence": event["seq"],
                         "batch_start_sequence": admission["sequence"], "state": "not_sent", "usage": None,
-                        "darwin_phase": opening["darwin_input"]["operation"],
+                        **({"darwin_phase": opening["darwin_input"]["operation"]} if worker.engine is not None else {}),
                     }
                     if local_context:
-                        row.update(_darwin_input_refusal(body))
+                        row.update(_native_input_refusal(body))
                     else:
                         _admitted_route_fallback(row, worker.route)
                     unsent_phases.append(row)

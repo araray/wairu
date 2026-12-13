@@ -1932,10 +1932,12 @@ class LocalSwarm:
                 expected = (_operator_submission.expected_destinations or {}) if _operator_submission else {}
                 if any(isinstance(route, CodingPool) for route in routes):
                     client = self.dispatcher._llmcore
+                    protocol = client.config.get("wairu", {}).get("protocol", {})
+                    capped_lite = bool(protocol.get("worker_pool_input_limit", 0))
                     routes = await asyncio.to_thread(lambda: [
                         route.bind_destinations(client)
                         if isinstance(route, CodingPool) and not route.destination_bindings()
-                        and (engine_names[index] == "darwin" or route.grant in expected)
+                        and (engine_names[index] == "darwin" or route.grant in expected or capped_lite)
                         else route for index, route in enumerate(routes)
                     ])
                 if expected:

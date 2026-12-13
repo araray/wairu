@@ -238,12 +238,21 @@ GUARDED_WORKER_CONTEXT_TURN_VERSION = 48
 GUARDED_WORKER_FEEDBACK_TURN_VERSION = 49
 GUARDED_WORKER_STEERING_TURN_VERSION = 50
 GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION = 51
+GUARDED_WORKER_CAPPED_POOL_TURN_VERSION = 52
 GUARDED_WORKER_STEERING_VERSIONS = (
     GUARDED_WORKER_STEERING_TURN_VERSION, GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION,
 )
 GUARDED_WORKER_CONTEXT_VERSIONS = (
     GUARDED_WORKER_CONTEXT_TURN_VERSION, GUARDED_WORKER_FEEDBACK_TURN_VERSION, *GUARDED_WORKER_STEERING_VERSIONS,
 )
+
+
+def guarded_worker_context_version(opening):
+    version = opening.get("version")
+    if version == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION:
+        return opening.get("guarded_worker_context_version")
+    return version
+
 _HEADLESS_CONTEXT_VERSIONS = (HEADLESS_CONTEXT_TURN_VERSION, HEADLESS_TASK_CONTEXT_TURN_VERSION)
 # Older readers must refuse these profiles before resuming a turn with an output contract.
 STRUCTURED_CODING_VERSIONS = {
@@ -815,7 +824,14 @@ class CodingReceipts(JournalWriter):
                 or body["host_tool_validation"] not in HOST_TOOL_VALIDATION_POLICIES
             ):
                 raise ValueError("Unsupported host tool validation policy")
-            version = body.get("version")
+            version = guarded_worker_context_version(body)
+            if body.get("version") == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION and (
+                version not in GUARDED_WORKER_CONTEXT_VERSIONS or type(body.get("pool_input_limit")) is not int
+                or body["pool_input_limit"] <= 0 or body.get("guarded_worker_profile_version") != POOLED_CODING_RECEIPT_VERSION
+                or not isinstance(pool_policy := body.get("pool_input_policy"), str)
+                or not re.fullmatch("[a-f0-9]{64}", pool_policy)
+            ):
+                raise ValueError("Invalid guarded worker pool input cap")
             if version in GUARDED_WORKER_CONTEXT_VERSIONS:
                 version = body.get("guarded_worker_profile_version")
                 if (self.stream_category != "swarm-turn"
@@ -3768,11 +3784,13 @@ class CodingReceipts(JournalWriter):
 
     @property
     def guarded_feedback_context(self) -> bool:
-        return self.opened.get("version") in (GUARDED_WORKER_FEEDBACK_TURN_VERSION, *GUARDED_WORKER_STEERING_VERSIONS)
+        return guarded_worker_context_version(self.opened) in (
+            GUARDED_WORKER_FEEDBACK_TURN_VERSION, *GUARDED_WORKER_STEERING_VERSIONS,
+        )
 
     def requires_guarded_context(self, step: int) -> bool:
         return self.guarded_feedback_context or (
-            step == 0 and self.opened.get("version") == GUARDED_WORKER_CONTEXT_TURN_VERSION
+            step == 0 and guarded_worker_context_version(self.opened) == GUARDED_WORKER_CONTEXT_TURN_VERSION
         )
 
     @property

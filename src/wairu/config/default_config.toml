@@ -426,6 +426,9 @@ interactive_native_response_repair = false
 # require_guarded_opening_input = true
 # Also preserve the assignment and enforce the verified window on guarded follow-ups.
 # require_guarded_feedback_input = true
+# Cap each saved Lite step in a guarded Swarm pool. Zero disables this opt-in.
+# A capped pool uses routing.reroute_on_context_overflow to skip an unsent native request.
+# worker_pool_input_limit = 0
 # Keep confirmed operator corrections in guarded Lite worker follow-ups.
 # retain_delivered_worker_steering = true
 

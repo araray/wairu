@@ -757,10 +757,12 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
         if preflight_only:
             # Check the request boundary before replaying a guarded worker's journal.
             latest = db.execute(
-                """SELECT kind FROM events WHERE stream=? AND kind IN ('attempt.started','attempt.not_sent')
+                """SELECT kind, EXISTS(SELECT 1 FROM events refusal
+                           WHERE refusal.stream=events.stream AND refusal.kind='attempt.pool_input_refused') AS pool_refused
+                   FROM events WHERE stream=? AND kind IN ('attempt.started','attempt.not_sent')
                    ORDER BY seq DESC LIMIT 1""", (turn.id,),
             ).fetchone()
-            if latest is None or latest["kind"] != "attempt.not_sent":
+            if latest is None or (latest["kind"] != "attempt.not_sent" and not latest["pool_refused"]):
                 return None
         try:
             turn.load_in(db)
@@ -776,19 +778,24 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             return {"dispatch_state": SAVED_CONTEXT_PREFLIGHT, "context_preflight": {
                 "at": turn.last_preflight_sequence, **preflight,
             }}
-        if preflight_only:
-            return None
-        if turn.pending_openrouter_reply_in(db):
+        if not preflight_only and turn.pending_openrouter_reply_in(db):
             return {"dispatch_state": SAVED_ACCOUNTING_REPLY}
         no_send = (turn.provider_no_send_source(db)
                    if turn.provider_retry_eligible or (worker.engine and turn.inflight is not None) else None)
-        if no_send == "pool_input_refusal":
-            refusal = next(reversed(turn.darwin_pool_input_refusals.values()))
+        resumed_pool = (
+            attempt and turn.pool_input_refusals
+            and (turn.pending_provider_retry or {}).get("source") == "spend_ledger"
+            and not turn._has_charge(db, attempt)
+        )
+        if no_send == "pool_input_refusal" or resumed_pool:
+            refusal = next(reversed(turn.pool_input_refusals.values()))
             proof = refusal["rejection"]
             return {"dispatch_state": SAVED_PROVIDER_RETRY, "pool_input_preflight": {
                 "step": refusal["step"], "at": refusal["sequence"],
                 **{key: proof[key] for key in ("instance", "model", "input_tokens", "input_limit")},
             }}
+        if preflight_only:
+            return None
         if (
             no_send == "capacity_queue"
             or (turn.pending_provider_retry or {}).get("source") == "capacity_queue"
@@ -923,7 +930,7 @@ def _mark_saved_worker_requests(
                 if guarded_lite and boundary not in {
                     SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_WORKER_TURN,
                     SAVED_CONTEXT_PREFLIGHT,
-                }:
+                } and "pool_input_preflight" not in projection:
                     continue
                 settled_at_cutoff = result.get("timed_out") is True and boundary in {
                     SAVED_DARWIN_TURN, SAVED_WORKER_TURN,

@@ -5720,6 +5720,14 @@ class ToolDispatcher:
         worker_compaction = worker_rolling_policy(receipts.opened) if worker_turn else None
         refusal = None
         reactive = receipts.reactive_context
+        pool_input_limit = receipts.opened.get("pool_input_limit") if worker_turn else None
+        if pool_input_limit:
+            from llmcore.context.recovery import ContextRecovery, LocalInputLimitRejection
+
+            self._require_worker_pool_input_policy(receipts.opened["pool_input_policy"])
+        if reactive or pool_input_limit:
+            from llmcore.context import ContextRequestRejected, ContextRetryRefused
+
         if reactive:
             from wairu.sessions.reactive_compaction import (
                 recovery_options, require_reactive_context, require_worker_context_recovery, stop_context_retry,
@@ -5732,8 +5740,6 @@ class ToolDispatcher:
                     self._llmcore, targeted="context_retry_target" in receipts.opened, guarded=bool(receipts.budget_id),
                     pooled=bool(receipts.pool),
                 )
-            from llmcore.context import ContextRequestRejected, ContextRetryRefused
-
         while True:
             retry_at_ms = (receipts.pending_provider_retry or {}).get("retry_at_ms")
             if retry_at_ms is not None:
@@ -5915,6 +5921,14 @@ class ToolDispatcher:
                     worker_options=worker_options, request_text=attempt_text,
                     assignment_pinned=guarded_assignment is not None,
                 )
+            pool_walk = False
+            if pool_input_limit:
+                recovery = prepared_options.get("context_recovery")
+                policy = replace(recovery, max_input_tokens=pool_input_limit) if recovery else ContextRecovery(
+                    max_input_tokens=pool_input_limit,
+                )
+                prepared_options = {**prepared_options, "context_recovery": policy}
+                pool_walk = not (policy.retry_after or policy.target or policy.image_limits)
             retry = receipts.context_retry
             if retry and retry["step"] == step and (feedback := retry.get("feedback")):
                 prepared_options = self._project_feedback(prepared_options, feedback)
@@ -5974,6 +5988,10 @@ class ToolDispatcher:
             )
             if replay_basis is not None and feedback_reuse:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "feedback_reuse": feedback_reuse})
+            if pool_input_limit:
+                if replay_basis is None:
+                    raise UnsettledTurn("contract_changed", "A capped worker pool requires a replayable native input")
+                replay_basis["input"] = contract_digest({"input": replay_basis["input"], "pool_input_limit": pool_input_limit})
             replay_pin = contract_digest(replay_basis) if replay_basis is not None else None
             parts = replay_parts(replay_basis) if replay_basis is not None else None
             if owner_retry and (step != owner_retry["step"] or replay_pin != owner_retry["replay_pin"]):
@@ -6190,6 +6208,16 @@ class ToolDispatcher:
                                 dispatch_options = {**prepared_options, **timeout_route, "route_options": {
                                     **(prepared_options.get("route_options") or {}), "http_read_timeout": read_timeout,
                                 }}
+                            if pool_walk:
+                                from wairu.sessions.pool_input import pool_input_recovery
+
+                                dispatch_options = {**dispatch_options, "route_options": {
+                                    **(dispatch_options.get("route_options") or {}),
+                                    "guarded_pool_input_recovery": pool_input_recovery(
+                                        receipts, receipts.provider_attempt, receipts.lite_pool_input_refusals,
+                                        pool_input_limit,
+                                    ),
+                                }}
                             answer = await self._chat(
                                 attempt_text, system_prompt,
                                 **dispatch_options,
@@ -6273,6 +6301,17 @@ class ToolDispatcher:
                         kind = "attempt.input_changed" if step == 0 else "attempt.feedback_input_changed"
                         await receipts.add(kind, attempt, step=step)
                         raise UnsettledTurn("history_changed", str(exc)) from exc
+                if pool_input_limit and isinstance(exc, ContextRequestRejected) and isinstance(exc.receipt, LocalInputLimitRejection):
+                    proof = exc.receipt
+                    saved = receipts.lite_pool_input_refusals.get((proof.instance, proof.model)) if pool_walk else None
+                    if pool_walk and (saved is None or saved["rejection"] != proof.record()):
+                        raise UnsettledTurn("contract_changed", "The stopped pool lacks its native refusal receipt") from exc
+                    await receipts.add(
+                        "attempt.not_sent", attempt, step=step,
+                        required_input_tokens=proof.input_tokens, available_input_tokens=proof.input_limit,
+                        **({"pool_refusal_sequence": saved["sequence"]} if saved else {}),
+                    )
+                    raise UnsettledTurn("context_request_overflow", str(exc)) from exc
                 if reactive and isinstance(exc, ContextRequestRejected):
                     await receipts.add(
                         "attempt.context_rejected", attempt, step=step, request=request,
@@ -9708,7 +9747,22 @@ class ToolDispatcher:
             return max(output_limit, default)
         return None
 
-    def worker_guarded_context_policy(self, protocol) -> dict[str, bool]:
+    def _require_worker_pool_input_policy(self, expected=None) -> str:
+        pool = self._coding_pool
+        routing = getattr(self._llmcore, "routing", None)
+        settings = routing.settings() if routing is not None else {}
+        if (pool is None or self._spend_guard is None or not pool.destination_bindings()
+                or getattr(self._llmcore, "supports_guarded_pool_input_recovery", False) is not True
+                or not _accepts_kwarg(self._llmcore.chat, "guarded_pool_input_recovery")
+                or not self._supports_chat_field("require_guarded_context")
+                or not settings.get("reroute_on_context_overflow")):
+            raise UnsettledTurn("contract_changed", "A capped worker pool requires pinned destinations and native context fallback")
+        policy = contract_digest(settings)
+        if expected is not None and policy != expected:
+            raise UnsettledTurn("contract_changed", "The recorded worker pool routing policy changed")
+        return policy
+
+    def worker_guarded_context_policy(self, protocol) -> dict[str, bool | int | str]:
         opening = protocol.get("require_guarded_opening_input", True)
         feedback = protocol.get("require_guarded_feedback_input", True)
         steering = protocol.get("retain_delivered_worker_steering", True)
@@ -9718,9 +9772,18 @@ class ToolDispatcher:
             raise ValueError("wairu.protocol.require_guarded_feedback_input must be a boolean")
         if type(steering) is not bool:
             raise ValueError("wairu.protocol.retain_delivered_worker_steering must be a boolean")
+        cap = protocol.get("worker_pool_input_limit", 0) if self._coding_pool is not None else 0
+        if type(cap) is not int or cap < 0:
+            raise ValueError("wairu.protocol.worker_pool_input_limit must be a nonnegative integer")
+        if cap:
+            if not opening:
+                raise ValueError("A capped worker pool requires wairu.protocol.require_guarded_opening_input")
+            policy = {"pool_input_limit": cap, "pool_input_policy": self._require_worker_pool_input_policy()}
+        else:
+            policy = {}
         if opening and self._supports_chat_field("require_guarded_context"):
             return {"require_guarded_opening_input": True, "require_guarded_feedback_input": feedback,
-                    "retain_delivered_worker_steering": steering}
+                    "retain_delivered_worker_steering": steering, **policy}
         return {}
 
     def _extra_messages_supported(self) -> bool:
