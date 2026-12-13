@@ -12,8 +12,10 @@ import sys
 import tomllib
 import venv
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 BRANCHES = {"confy": "main", "grimoire": "main", "llmcore": "main", "wairu": "main"}
+RENAMED = ("confy", "grimoire", "llmcore")
 
 
 def run(args: list[str], *, capture: bool = False) -> str:
@@ -40,7 +42,7 @@ def switch_merged_wairu_checkout(repo: list[str], path: Path, tracking: str) -> 
         run([*repo, "switch", "--create", "main", "--track", tracking])
 
 
-def check_distribution(name: str, pyproject: str, installed: set[str]) -> None:
+def check_distribution(name: str, pyproject: str, installed: set[str]) -> set[str]:
     distribution = tomllib.loads(pyproject)["project"]["name"]
     other_names = {name, f"namandu-{name}"} - {distribution}
     if conflicting := sorted(other_names & installed):
@@ -49,6 +51,7 @@ def check_distribution(name: str, pyproject: str, installed: set[str]) -> None:
             f"The virtual environment contains {names}, which shares imports with {distribution}. "
             "Choose a new installation directory for this editable upgrade."
         )
+    return other_names
 
 
 def checkout(
@@ -58,7 +61,7 @@ def checkout(
     https = f"https://github.com/araray/{name}.git"
     ssh = f"git@github.com:araray/{name}.git"
     url = ssh if use_ssh else https
-    check_name = installed and name in ("confy", "grimoire", "llmcore")
+    check_name = installed and name in RENAMED
     if not path.exists():
         print(f"Cloning {name} [{branch}]", flush=True)
         run([*git, "clone", "--single-branch", "--branch", branch, "--", url, str(path)])
@@ -175,10 +178,22 @@ def main() -> int:
         python = virtualenv_python(environment)
         pip = [str(python), "-I", "-m", "pip"]
         editables = []
+        excluded_distributions = set()
         for name in branches:
+            if name in RENAMED:
+                project = (directory / name / "pyproject.toml").read_text(encoding="utf-8")
+                excluded_distributions.update(check_distribution(name, project, installed))
             extras = args.llmcore_extras if name == "llmcore" else ""
             editables.extend(["-e", f"{directory / name}[{extras}]" if extras else str(directory / name)])
-        run([*pip, "install", *editables])
+        with TemporaryDirectory(prefix=".wairu-editable-", dir=environment) as temporary:
+            constraints = Path(temporary) / "single-owner.txt"
+            # Constraints do not request installation. These conflicting pins
+            # make resolution fail if a selected branch needs a second owner.
+            constraints.write_text(
+                "".join(f"{name}==0,!=0\n" for name in sorted(excluded_distributions)),
+                encoding="utf-8",
+            )
+            run([*pip, "install", "-c", str(constraints), *editables])
         run([*pip, "check"])
 
         launcher = python.with_name("wairu-next.exe" if os.name == "nt" else "wairu-next")

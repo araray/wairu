@@ -15,7 +15,8 @@ from scripts.install_next import check_distribution, check_runtime, checkout
 
 def test_editable_install_rejects_a_conflicting_distribution():
     manifest = '[project]\nname = "namandu-llmcore"'
-    check_distribution("llmcore", manifest, {"namandu-llmcore"})
+    assert check_distribution("llmcore", manifest, {"namandu-llmcore"}) == {"llmcore"}
+    assert check_distribution("llmcore", '[project]\nname = "llmcore"', set()) == {"namandu-llmcore"}
     with pytest.raises(ValueError, match="llmcore, which shares imports with namandu-llmcore"):
         check_distribution("llmcore", manifest, {"llmcore"})
 
