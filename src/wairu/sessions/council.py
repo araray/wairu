@@ -1808,8 +1808,8 @@ async def _facilitate(
         if choose_order:
             receipt["voting_order"] = _voting_order(ordinals, "no_source_ballots")
         return {**receipt, "status": "no_source_ballots", "challenges": []}
-    retain_reply = bool(verified_reply_limit and writer and guard and facilitator.destination_revision
-                        and not (facilitator.pool or facilitator.openrouter_quote))
+    retain_reply = bool(verified_reply_limit and writer and guard and facilitator.destination_bindings()
+                        and not facilitator.openrouter_quote)
     if guarded_stream or facilitator.openrouter_quote or retain_reply:
         receipt["budget_owner"] = guard.owner
     opening = dict(receipt)
@@ -3029,8 +3029,8 @@ async def deliberate(
             admitted = {key: source_packet["entries"][key] for key in source_ids} if source_packet else None
             role = roles.get(seat.name)
             can_assess = bool(answer_request and answer_request["seat"] == seat.name)
-            retain_reply = bool(retain_verified_reply and guard and seat.destination_revision
-                                and not (seat.pool or seat.openrouter_quote or hosted or memory))
+            retain_reply = bool(retain_verified_reply and guard and seat.destination_bindings()
+                                and not (seat.openrouter_quote or hosted or memory))
             opening = {
                 "round": number, "seat": seat.name, "requested": seat.target, "brief_sha256": brief_digest,
                 **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),

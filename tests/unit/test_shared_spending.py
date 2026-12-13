@@ -142,6 +142,30 @@ def test_request_dispatch_receipts_match_the_owner_or_its_nested_phases(tmp_path
         assert not store.has_request_attempts_in(db, budget, root + "review-more/attempt/2")
 
 
+def test_saved_pool_ballot_must_match_the_charged_offer():
+    from wairu.sessions.council_text_recovery import _check_reply
+
+    def offer(instance, revision):
+        return {"provider": "deepseek", "instance": instance, "model": "example",
+                "destination_revision": revision,
+                "quote": {"provider": "deepseek", "configured_instance": instance, "model": "example",
+                          "price_revision": "published", "input_limit": 10, "output_limit": 5,
+                          "input_nusd": 2, "output_nusd": 3}}
+
+    primary, fallback = offer("primary", "a" * 64), offer("fallback", "b" * 64)
+    seat = {"pool_name": "review", "pool": {"name": "review", "policy": "fixed", "offers": [primary, fallback]}}
+    quote = {**fallback["quote"], "output_limit": 3}
+    proof = {"destination_revision": fallback["destination_revision"], "model": "example",
+             "text": "A verified ballot", "finish_reason": "stop", "prompt_tokens": 4, "completion_tokens": 2}
+    assert _check_reply(proof, quote, seat) == fallback
+    with pytest.raises(ValueError, match="destination and tariff"):
+        _check_reply(proof, primary["quote"], seat)
+    with pytest.raises(ValueError, match="recorded pool tariff"):
+        _check_reply(proof, {**quote, "price_revision": "changed"}, seat)
+    with pytest.raises(ValueError, match="recorded pool tariff"):
+        _check_reply(proof, {**quote, "output_limit": 6}, seat)
+
+
 async def test_confirmed_settlement_wait_survives_a_journal_reopen(tmp_path, monkeypatch):
     from wairu.sessions import journal as journal_module
 

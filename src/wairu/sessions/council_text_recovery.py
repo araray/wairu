@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 
+from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.council_usage import OUTPUT_BUDGET_EXCEEDED, measured_output_overrun
 from wairu.sessions.journal import contract_digest, drain_write
 from wairu.sessions.openrouter_recovery import RecoveredCouncilReply
 from wairu.sessions.private_council import CouncilDeliveryRevoked
-from wairu.sessions.spending import BudgetLedger, _has_table
+from wairu.sessions.spending import BudgetLedger, _has_table, require_pool_quote
 
 
 def _usage(reply):
@@ -17,9 +18,21 @@ def _usage(reply):
 
 
 def _check_reply(reply, quote, seat):
-    if (reply["destination_revision"] != seat["destination_revision"]
-            or reply["model"] != seat["model"] or quote["model"] != seat["model"]
-            or quote["provider"] != seat["adapter"] or "charge_basis" in quote
+    if seat.get("pool"):
+        pool = CodingPool.from_record(seat["pool_name"], seat["pool"])
+        member = quote.get("configured_instance"), quote["model"]
+        offer = next((candidate for candidate in pool.offers
+                      if (candidate["instance"], candidate["model"]) == member), None)
+        if offer is None:
+            raise ValueError("The saved Council text has no matching admitted pool member")
+        require_pool_quote(quote, offer["quote"])
+    else:
+        offer = {"provider": seat["adapter"], "instance": seat["instance"], "model": seat["model"],
+                 "destination_revision": seat["destination_revision"]}
+        if quote["provider"] != offer["provider"] or quote["model"] != offer["model"] or "charge_basis" in quote:
+            raise ValueError("The saved Council text does not match the admitted tariff")
+    if (not offer.get("destination_revision") or reply["destination_revision"] != offer["destination_revision"]
+            or reply["model"] != offer["model"]
             or not isinstance(reply["text"], str) or reply["finish_reason"] not in ("stop", "length")
             or type(reply["prompt_tokens"]) is not int or not 0 <= reply["prompt_tokens"] <= quote["input_limit"]
             or type(reply["completion_tokens"]) is not int or not 0 <= reply["completion_tokens"] <= quote["output_limit"]):
@@ -32,6 +45,7 @@ def _check_reply(reply, quote, seat):
     cached = reply.get("cached_prompt_tokens")
     if cached is not None and (type(cached) is not int or not 0 <= cached <= reply["prompt_tokens"]):
         raise ValueError("The saved Council text has invalid cache-read evidence")
+    return offer
 
 
 def _output_evidence(reply, usage, policy):
@@ -117,8 +131,8 @@ def _read(ledger, budget, start, seat):
         attempt, reply, quote = row["attempt"], json.loads(row["reply"]), json.loads(row["quote"])
         if row["digest"] != _fingerprint(budget, owner, attempt, start_seq, quote, reply):
             raise ValueError("The saved Council text reply no longer matches its spending attempt")
-        _check_reply(reply, quote, seat)
-        return attempt, reply, row["state"]
+        offer = _check_reply(reply, quote, seat)
+        return attempt, reply, row["state"], offer
 
 
 def recover_council_replies(review, *, check=None):
@@ -134,7 +148,7 @@ def recover_council_replies(review, *, check=None):
     for item in review.unconfirmed():
         role, name = item["role"], item["seat"]
         seat = seats.get(name) if role == "seat" else review.opened["pinned_facilitator"]
-        if not seat or not seat.get("destination_revision"):
+        if not seat or not (seat.get("destination_revision") or seat.get("pool")):
             continue
         start = starts.get(item["started_seq"])
         if start is None:
@@ -147,7 +161,7 @@ def recover_council_replies(review, *, check=None):
         saved = _read(ledger, budget, start, seat)
         if saved is None:
             continue
-        attempt, reply, state = saved
+        attempt, reply, state, offer = saved
         owner = body["budget_owner"]
         if check is not None:
             with ledger.journal.transaction() as db:
@@ -156,16 +170,18 @@ def recover_council_replies(review, *, check=None):
         if state == "started":
             guard = ledger.bind(budget, owner)
             ledger.finish(budget, owner, attempt, usage, model, write_timeout=guard.settlement_wait_seconds)
-        ledger.require_settled(budget, owner, attempt, model, usage)
+        pool_quote = offer.get("quote")
+        ledger.require_settled(budget, owner, attempt, model, usage, quote=pool_quote)
         measured_usage = {**usage, "total_tokens": sum(usage.values()), "token_source": "provider"}
         if (cached := reply.get("cached_prompt_tokens")) is not None:
             measured_usage["cached_tokens"] = cached
         output_evidence = _output_evidence(reply, measured_usage, review.opened.get("generation_policy") or {})
         review.recovered[(role, name)] = RecoveredCouncilReply(start, {
-            "requested": body["requested"], "resolved": f"{seat['adapter']}:{model}",
-            "configured_instance": seat["instance"], "reported_model": model, "budget_owner": owner,
+            "requested": body["requested"], "resolved": f"{offer['provider']}:{model}",
+            "configured_instance": offer["instance"], "reported_model": model, "budget_owner": owner,
             "spend_attempt": attempt,
             "destination_revision": reply["destination_revision"], "status": "returned",
             "usage": measured_usage, **output_evidence,
             "response": reply["text"], "finish_reason": reply["finish_reason"], "completion_recovered": True,
+            **({"pool_spend": {"attempt": attempt, "price_revision": pool_quote["price_revision"]}} if pool_quote else {}),
         })

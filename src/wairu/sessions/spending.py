@@ -133,6 +133,14 @@ def format_usd(nanodollars: int) -> str:
     return f"${whole}.{fraction:09d}".rstrip("0").rstrip(".")
 
 
+def require_pool_quote(actual: dict, expected: dict) -> None:
+    """Confirm the quoted pool member and tariff, allowing a lower output limit."""
+    limit = actual.get("output_limit")
+    if (type(limit) is not int or not 0 < limit <= expected["output_limit"]
+            or {**actual, "output_limit": expected["output_limit"]} != expected):
+        raise ValueError("The charge differs from the recorded pool tariff or configured instance")
+
+
 class _ReservationFundsError(ValueError):
     def __init__(self, message: str, shortfall: int):
         super().__init__(message)
@@ -1185,10 +1193,7 @@ class BudgetLedger:
             if actual != quote:
                 raise ValueError("The charge differs from the exact managed endpoint quote")
         elif quote is not None:
-            limit = actual.pop("output_limit", None)
-            expected = {key: value for key, value in quote.items() if key != "output_limit"}
-            if actual != expected or type(limit) is not int or not 0 < limit <= quote["output_limit"]:
-                raise ValueError("The charge differs from the recorded pool tariff or configured instance")
+            require_pool_quote(actual, quote)
         return int(row["amount"])
 
 

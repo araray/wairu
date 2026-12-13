@@ -10765,9 +10765,11 @@ council seals without a recommendation. Use a `when` condition on
 A later edit still needs its own approval.
 
 `[wairu.council] verified_reply_max_bytes` controls the private recovery
-record for supported direct replies. The default is 262,144 bytes. Set it
-to `0` to disable retention for new approvals. The temporary reply
-record is removed when the Council commits the ballot.
+record for supported direct routes and pools with pinned destinations.
+The default is 262,144 bytes. Set it to `0` to disable retention for new
+approvals. A recovered pool ballot keeps the member that served it and
+its original charge. The Council removes the temporary reply record
+when it commits the ballot.
 
 #### Trace a council launched by a workflow
 

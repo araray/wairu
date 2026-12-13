@@ -52,6 +52,7 @@ async def interrupt(self, command, kind, body, **kwargs):
         or (cut == "before_memo" and kind == "council.closed")
         or (cut == "after_memo" and kind == "step.finished" and body.get("step") == "vote")
         or (cut == "seat_unknown" and kind == "seat.returned")
+        or (cut == "pool_winner" and kind == "seat.returned" and body["record"]["seat"] == "review")
     ):
         os.killpg(os.getpid(), signal.SIGKILL)
     return await record(self, command, kind, body, **kwargs)
@@ -64,6 +65,95 @@ if os.getenv("COUNCIL_CUT") == "seat_unknown":
     council_text_recovery.retain_council_reply = lambda *args, **kwargs: None
 main()
 """
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a process kill")
+def test_workflow_council_recovers_the_winning_pool_ballot_offline(tmp_path):
+    from benchmarks import replacement as fixture
+
+    ballot = json.dumps({"choice": "accept", "rationale": "The check passed.",
+                         "strongest_objection": "Verify the boundary.", "verification": "Repeat the check."})
+
+    class Provider:
+        def __init__(self, *, primary=False):
+            self.primary = primary
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert body["stream"]
+            if self.primary and body["model"] == fixture.MODEL:
+                return fixture.HttpFailure(429, {"error": {"message": "Fixture rate limit", "type": "rate_limit_error"}},
+                                           headers={"Retry-After": "0"})
+            return ballot
+
+    workspace, grimoire = tmp_path / "workspace", tmp_path / "grimoire"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Recorded check passed.\n")
+    decision = workspace / "decision.txt"
+    decision.write_text("Pending\n")
+    (grimoire / "rituals").mkdir(parents=True)
+    (grimoire / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (grimoire / "rituals" / "decide.ritual.yaml").write_text(RITUAL)
+    harness = tmp_path / "cut"
+    harness.write_text(f"#!{sys.executable}\n" + CLI)
+    harness.chmod(0o700)
+    primary, fallback = Provider(primary=True), Provider()
+
+    with fixture.serve(primary) as first, fixture.serve(fallback) as second:
+        env, flags = fixture.configure("wairu", tmp_path, first)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            profile.write(f'\n[providers.fallback]\ntype="deepseek"\napi_key="{fixture.KEY}"\nbase_url="{second}/v1"\n'
+                          f'default_model="{fixture.MODEL}"\nthinking="disabled"\n'
+                          '[routing.pools.review]\nstrategy="priority"\n'
+                          f'targets=["deepseek:{fixture.MODEL}", "fallback:{fixture.MODEL}"]\n'
+                          f'[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n'
+                          '[wairu.council.presets.release]\nrevision=1\norder="fixed"\n'
+                          'seats=["check=deepseek:deepseek-chat", "review=pool:review"]\n')
+
+        def cli(*args, launch="wairu", status=0):
+            cut = launch == "cut"
+            entry = harness if cut else Path(sys.executable).with_name(launch)
+            child_env = {**env, **({"COUNCIL_CUT": "pool_winner"} if cut else {})}
+            code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], child_env, workspace, 60)
+            assert not expired and code == status, (code, out, err, primary.failures, fallback.failures)
+            return json.loads(out) if out and code == 0 else None
+
+        budget = cli("budget", "create", "--usd", "2", "--max-output-tokens", "18000")["budget_id"]
+        options = ("team/decide", "--budget", budget, "--council-preset", "release", "--council-tokens", "6000")
+        plan = cli("workflow", "plan", *options)
+        run = cli("workflow", "open", *options, "--expect", plan["sha256"])["id"]
+        offer = cli("workflow", "run", run)["steps"]["vote"]
+        cli("workflow", "decide", run, offer["approval"], "approve")
+        cli("workflow", "run", run, launch="cut", status=-signal.SIGKILL)
+        assert [row["body"]["model"] for row in primary.requests] == ["deepseek-chat", fixture.MODEL]
+        assert [row["body"]["model"] for row in fallback.requests] == [fixture.MODEL]
+        assert not primary.failures and not fallback.failures
+        captured = cli("budget", "show", budget, "--attempts")["attempts"]
+        original, rejected, winner = captured
+        assert (original["state"], rejected["state"], winner["state"]) == ("settled", "unknown", "settled")
+        assert (rejected["quote"]["configured_instance"], winner["quote"]["configured_instance"]) == ("deepseek", "fallback")
+        config.write_text(config.read_text().replace(f"{second}/v1", f"{second}/moved/v1"))
+
+    result = cli("workflow", "run", run, launch="wairu-next")
+    assert result["steps"]["vote"]["outputs"]["recommendation"] == "accept"
+    assert result["steps"]["record"]["state"] == "awaiting_approval" and decision.read_text() == "Pending\n"
+    memo = cli("council", "show", offer["call_id"])
+    [row] = [seat for seat in memo["seats"] if seat["seat"] == "review"]
+    [pinned] = [candidate for seat in plan["council"]["roster"]["seats"] if seat["name"] == "review"
+                for candidate in seat["pool"]["offers"] if candidate["instance"] == "fallback"]
+    assert winner["completion_saved"] and memo["votes"] == {"accept": 2, "reject": 0}
+    assert row["configured_instance"] == "fallback" and row["destination_revision"] == pinned["destination_revision"]
+    assert row["pool_spend"] == {"attempt": winner["id"], "price_revision": pinned["quote"]["price_revision"]}
+    assert row["completion_recovered"] is True
+    attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+    assert attempts == [{key: value for key, value in record.items() if key != "completion_saved"} for record in captured]
+    events = cli("workflow", "timeline", run, "vote")["report"]["events"]
+    assert sum(event.get("completion_recovered") is True for event in events) == 1
+    assert not any(event["kind"] == "owner.queue_recovered" for event in events)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a process kill")

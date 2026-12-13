@@ -182,7 +182,7 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
             return _result(previous, recovered=True, require_recommendation=required)
         if previous and not sealed and previous.unconfirmed():
             if (previous.opened.get("generation_policy") or {}).get("verified_reply_max_bytes"):
-                check = partial(require_parent, child=writer, effect=effect)
+                check = partial(require_council_open, writer=writer, effect=effect, opened=previous.opened)
                 await asyncio.to_thread(recover_council_replies, previous, check=check)
             proof = partial(_unreserved_starts, review=previous, writer=writer)
             await previous.recover_queued(writer, before_dispatch=proof)
