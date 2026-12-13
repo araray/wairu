@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 
 DISTRIBUTIONS = ("avui", "confy", "grimoire", "llmcore", "semantiscan", "wairu")
 EDITABLE_DISTRIBUTIONS = ("confy", "grimoire", "llmcore", "wairu")
+RENAMED_DISTRIBUTIONS = {"confy", "grimoire", "llmcore"}
 
 
 def _roles() -> bool:
@@ -313,11 +314,21 @@ def _probe(check: Callable[[], bool]) -> dict[str, str]:
 
 def preview_report(*, editable: bool = False) -> dict:
     packages = {}
+    distributions = {}
+    conflicts = {}
     for name in EDITABLE_DISTRIBUTIONS if editable else DISTRIBUTIONS:
-        try:
-            packages[name] = version(name)
-        except PackageNotFoundError:
-            packages[name] = None
+        aliases = (name, f"namandu-{name}") if name in RENAMED_DISTRIBUTIONS else (name,)
+        installed = {}
+        for alias in aliases:
+            try:
+                installed[alias] = version(alias)
+            except PackageNotFoundError:
+                continue
+        packages[name] = None
+        if len(installed) == 1:
+            ((distributions[name], packages[name]),) = installed.items()
+        elif installed:
+            conflicts[name] = list(installed)
     checks = {
         "layered_config": _layered_config,
         "host_research": _host_research,
@@ -352,6 +363,8 @@ def preview_report(*, editable: bool = False) -> dict:
         "schema": "wairu.preview.check.v1",
         "ready": available and all(packages.values()),
         "packages": packages,
+        "distributions": distributions,
+        "package_conflicts": conflicts,
         "capabilities": capabilities,
     }
 

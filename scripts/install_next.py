@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tomllib
 import venv
 from pathlib import Path
 
@@ -39,13 +40,30 @@ def switch_merged_wairu_checkout(repo: list[str], path: Path, tracking: str) -> 
         run([*repo, "switch", "--create", "main", "--track", tracking])
 
 
-def checkout(git: list[str], name: str, branch: str, path: Path, *, use_ssh: bool = False) -> None:
+def check_distribution(name: str, pyproject: str, installed: set[str]) -> None:
+    distribution = tomllib.loads(pyproject)["project"]["name"]
+    other_names = {name, f"namandu-{name}"} - {distribution}
+    if conflicting := sorted(other_names & installed):
+        names = ", ".join(conflicting)
+        raise ValueError(
+            f"The virtual environment contains {names}, which shares imports with {distribution}. "
+            "Choose a new installation directory for this editable upgrade."
+        )
+
+
+def checkout(
+    git: list[str], name: str, branch: str, path: Path, *,
+    use_ssh: bool = False, installed: set[str] | None = None,
+) -> None:
     https = f"https://github.com/araray/{name}.git"
     ssh = f"git@github.com:araray/{name}.git"
     url = ssh if use_ssh else https
+    check_name = installed and name in ("confy", "grimoire", "llmcore")
     if not path.exists():
         print(f"Cloning {name} [{branch}]", flush=True)
         run([*git, "clone", "--single-branch", "--branch", branch, "--", url, str(path)])
+        if check_name:
+            check_distribution(name, (path / "pyproject.toml").read_text(encoding="utf-8"), installed)
         return
 
     if not (path / ".git").exists():
@@ -63,9 +81,14 @@ def checkout(git: list[str], name: str, branch: str, path: Path, *, use_ssh: boo
     print(f"Fetching {name} [{branch}]", flush=True)
     tracking = f"refs/remotes/origin/{branch}"
     run([*repo, "fetch", "--no-tags", url, f"refs/heads/{branch}:{tracking}"])
+    if check_name:
+        incoming = run([*repo, "show", f"{tracking}:pyproject.toml"], capture=True)
+        check_distribution(name, incoming, installed)
     if moving_to_main:
         switch_merged_wairu_checkout(repo, path, tracking)
     run([*repo, "merge", "--ff-only", tracking])
+    if check_name:
+        check_distribution(name, (path / "pyproject.toml").read_text(encoding="utf-8"), installed)
 
 
 def virtualenv_python(path: Path) -> Path:
@@ -137,10 +160,19 @@ def main() -> int:
                 raise ValueError(f"Invalid Git branch {branch!r}.")
             run([*git, "check-ref-format", f"refs/heads/{branch}"])
         directory.mkdir(parents=True, exist_ok=True)
+        environment = directory / ".venv"
+        installed = set()
+        if (environment / "pyvenv.cfg").is_file():
+            python = virtualenv_python(environment)
+            packages = json.loads(run([str(python), "-I", "-m", "pip", "list", "--format=json"], capture=True))
+            installed = {entry["name"].lower().replace("_", "-") for entry in packages}
         for name, branch in branches.items():
-            checkout(git, name, branch, directory / name, use_ssh=args.ssh and name == "wairu")
+            checkout(
+                git, name, branch, directory / name, use_ssh=args.ssh and name == "wairu",
+                installed=installed,
+            )
 
-        python = virtualenv_python(directory / ".venv")
+        python = virtualenv_python(environment)
         pip = [str(python), "-I", "-m", "pip"]
         editables = []
         for name in branches:

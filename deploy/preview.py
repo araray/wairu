@@ -40,15 +40,17 @@ class Source:
     ref: str
     subdir: str = ""
     extras: str = ""
+    distribution: str = ""
 
 
 SOURCES = {
     "avui": Source("0629d67119c2d306db798aa5e840cd6dab81ed34", "python"),
-    "confy": Source("fb4848842358f825ed6b52463754c571c76dcb96"),
-    "grimoire": Source("3748aed16a304621f825d9327a439fa1dd1c50b7"),
-    "llmcore": Source("3ccd8697c860d8da463b71327b78e157e804708d",
-                      extras="anthropic,chromadb,kimi,openai,openrouter,sandbox-docker"),
-    "semantiscan": Source("aa983671c0d0b9e37eb0e1b6d8c2b3e2f23ab909"),
+    "confy": Source("0f4bd2f0f2a7df59a212a865ceadcafac0e6ec12", distribution="namandu-confy"),
+    "grimoire": Source("e1f3bacf862dc4756d53d712866f2f0ef7cf8f15", distribution="namandu-grimoire"),
+    "llmcore": Source("15eadac88cb5bc7d48b1137d8499a374c606ce4c",
+                      extras="anthropic,chromadb,kimi,openai,openrouter,sandbox-docker",
+                      distribution="namandu-llmcore"),
+    "semantiscan": Source("6f1b646020a7965634bcf578c36b8573b21aa042"),
     "wairu": Source("HEAD", extras="acp,index-evidence,mcp"),
 }
 
@@ -127,11 +129,29 @@ def _wheels(folder: Path) -> list[dict]:
         (_wheel(path) for path in folder.glob("*.whl")), key=lambda wheel: wheel["name"]
     )
     names = {wheel["name"] for wheel in wheels}
-    if len(wheels) != len(names) or not SOURCES.keys() <= names:
+    if len(wheels) != len(names) or any(
+        len({name, source.distribution} & names) != 1 for name, source in SOURCES.items()
+    ):
         raise ValueError(
             "The wheelhouse must contain one wheel per distribution and all six source packages"
         )
     return wheels
+
+
+def _source_distributions(sources: dict) -> dict[str, str]:
+    # The first manifest format used the Git repository name as the distribution.
+    return {name: source.get("distribution", name) for name, source in sources.items()}
+
+
+def _superseded_distributions(manifest: dict) -> list[str]:
+    names = {wheel["name"] for wheel in manifest["wheels"]}
+    superseded = []
+    for name, source in SOURCES.items():
+        if source.distribution in names:
+            superseded.append(name)
+        elif source.distribution and name in names:
+            superseded.append(source.distribution)
+    return superseded
 
 
 def _requirements(wheels: list[dict]) -> str:
@@ -155,7 +175,14 @@ def verify(bundle: Path) -> dict:
             raise ValueError("Invalid llmcore source patch receipt")
     wheels = _wheels(bundle / "wheels")
     files = {wheel["name"]: wheel["file"] for wheel in wheels}
-    if any(source.get("wheel") != files[name] for name, source in sources.items()):
+    distributions = _source_distributions(sources)
+    if any(
+        distribution not in (name, SOURCES[name].distribution)
+        or not distribution
+        or distribution not in files
+        or sources[name].get("wheel") != files[distribution]
+        for name, distribution in distributions.items()
+    ):
         raise ValueError("Source commit receipts do not name the corresponding wheels")
     if wheels != manifest["wheels"] or _requirements(wheels) != (
         bundle / "requirements.txt"
@@ -196,9 +223,14 @@ def _qualify(destination: Path, manifest: dict, clean: Path) -> dict:
     if report.returncode:
         raise ValueError(f"Installed Wairu preview contracts failed\n{report.stdout.strip()}")
     checked = json.loads(report.stdout)
-    if (checked.get("ready") is not True or checked["packages"] != {
-        wheel["name"]: wheel["version"] for wheel in manifest["wheels"] if wheel["name"] in SOURCES
-    }):
+    distributions = _source_distributions(manifest["sources"])
+    versions = {wheel["name"]: wheel["version"] for wheel in manifest["wheels"]}
+    reported_distributions = checked.get("distributions", {name: name for name in checked["packages"]})
+    if (
+        checked.get("ready") is not True
+        or reported_distributions != distributions
+        or checked["packages"] != {name: versions[dist] for name, dist in distributions.items()}
+    ):
         raise ValueError("Installed packages do not match the preview report")
     return checked
 
@@ -276,7 +308,7 @@ for distribution in importlib.metadata.distributions(path=sites):
         paths.extend(os.fspath(distribution.locate_file(file)) for file in distribution.files or ())
 print(json.dumps(paths))
 """
-    names = [wheel["name"] for wheel in manifest["wheels"]]
+    names = [wheel["name"] for wheel in manifest["wheels"]] + _superseded_distributions(manifest)
     paths = json.loads(_run([_python(destination), "-I", "-B", "-c", probe, json.dumps(names)], capture=True))
     entries = {"include"}
     for raw in paths:
@@ -400,11 +432,19 @@ def install_existing(bundle: Path, destination: Path) -> dict:
         manifest = verify(bundle)
         _check_interpreter(target, manifest)
         entries = _installation_entries(bundle, destination, manifest)
-        reinstall_sources = [flag for name in SOURCES for flag in ("--reinstall-package", name)]
+        reinstall_sources = [
+            flag for name in _source_distributions(manifest["sources"]).values()
+            for flag in ("--reinstall-package", name)
+        ]
         clean = snapshot / "work"
         try:
             _save_installation(destination, snapshot, entries)
             clean.mkdir()
+            if superseded := _superseded_distributions(manifest):
+                _uv(
+                    "pip", "uninstall", "--python", target, *superseded,
+                    cwd=clean, **lock_options,
+                )
             _uv(
                 "pip", "install", "--python", target, "--offline", "--no-index", "--no-cache",
                 "--find-links", bundle / "wheels", "--require-hashes", "--only-binary", ":all:",
@@ -615,12 +655,14 @@ def build(repositories: Path, destination: Path, python: str, wairu_ref: str) ->
             (built,) = output.glob("*.whl")
             wheel = wheels / built.name
             shutil.copyfile(built, wheel)
-            if _wheel(wheel)["name"] != name:
+            distribution = source.distribution or name
+            if _wheel(wheel)["name"] != distribution:
                 raise ValueError(f"Unexpected wheel built for {name}")
             extras = f"[{source.extras}]" if source.extras else ""
-            roots.append(f"{name}{extras} @ {wheel.as_uri()}")
+            roots.append(f"{distribution}{extras} @ {wheel.as_uri()}")
             projects[name] = {
                 "commit": commit,
+                "distribution": distribution,
                 "wheel": wheel.name,
                 "extras": source.extras.split(",") if source.extras else [],
             }
@@ -698,8 +740,9 @@ def main() -> int:
     if args.action == "github-requirements":
         extras = ",".join(dict.fromkeys(args.llmcore_extra or ["openai"]))
         for name in ("confy", "grimoire", "llmcore"):
-            requirement = f"llmcore[{extras}]" if name == "llmcore" else name
-            print(f"{requirement} @ git+https://github.com/araray/{name}.git@{SOURCES[name].ref}")
+            source = SOURCES[name]
+            requirement = f"{source.distribution}[{extras}]" if name == "llmcore" else source.distribution
+            print(f"{requirement} @ git+https://github.com/araray/{name}.git@{source.ref}")
         return 0
 
     bundle = args.bundle.resolve()

@@ -59,6 +59,12 @@ upgrade, the next `install-existing` call recovers the previous installation
 before applying its bundle. An installation worker that is still running
 holds the environment lock until it exits.
 
+When the bundle switches between legacy and `namandu-*` distributions,
+the installer removes the superseded distribution inside the same rollback
+boundary. An existing environment can also contain companion tools such as
+agent-lens. Make sure the selected bundle and those tools agree on the
+distribution names. A failed dependency check restores the prior installation.
+
 `install BUNDLE ENV` creates a new environment at the selected path.
 `use BUNDLE PROFILE` selects an offline release under an explicit profile path.
 

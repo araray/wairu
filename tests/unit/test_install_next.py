@@ -10,7 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from scripts.install_next import check_runtime, checkout
+from scripts.install_next import check_distribution, check_runtime, checkout
+
+
+def test_editable_install_rejects_a_conflicting_distribution():
+    manifest = '[project]\nname = "namandu-llmcore"'
+    check_distribution("llmcore", manifest, {"namandu-llmcore"})
+    with pytest.raises(ValueError, match="llmcore, which shares imports with namandu-llmcore"):
+        check_distribution("llmcore", manifest, {"llmcore"})
 
 
 @pytest.fixture
@@ -78,7 +85,7 @@ def test_editable_bootstrap_preserves_local_work_on_migration(legacy_install, pr
     previous_head = git(working, "rev-parse", "HEAD")
     previous_status = git(working, "status", "--porcelain")
 
-    with pytest.raises(ValueError, match="local changes|commits outside"):
+    with pytest.raises(ValueError, match=r"local changes|commits outside"):
         checkout(command, "wairu", "main", working)
 
     assert git(working, "branch", "--show-current") == "feature/wairu-next"

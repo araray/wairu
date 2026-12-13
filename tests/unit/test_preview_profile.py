@@ -5,10 +5,44 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
 from deploy import preview
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_preview_verify_binds_each_source_to_its_distribution(tmp_path, renamed):
+    folder = tmp_path / "wheels"
+    folder.mkdir()
+    sources = {}
+    for name, source in preview.SOURCES.items():
+        distribution = (source.distribution or name) if renamed else name
+        filename = distribution.replace("-", "_")
+        wheel = f"{filename}-1-py3-none-any.whl"
+        with ZipFile(folder / wheel, "w") as archive:
+            archive.writestr(f"{filename}-1.dist-info/METADATA", f"Name: {distribution}\nVersion: 1\n")
+        sources[name] = {"commit": "a" * 40, "wheel": wheel}
+        if renamed:
+            sources[name]["distribution"] = distribution
+    wheels = preview._wheels(folder)
+    lock = {"schema": preview.SCHEMA, "sources": sources, "wheels": wheels}
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(lock))
+    (tmp_path / "requirements.txt").write_text(preview._requirements(wheels))
+    assert preview.verify(tmp_path) == lock
+
+    sources["llmcore"]["distribution"] = "avui"
+    sources["llmcore"]["wheel"] = sources["avui"]["wheel"]
+    manifest.write_text(json.dumps(lock))
+    with pytest.raises(ValueError, match="corresponding wheels"):
+        preview.verify(tmp_path)
+    duplicate = "llmcore" if renamed else "namandu_llmcore"
+    with ZipFile(folder / f"{duplicate}-1-py3-none-any.whl", "w") as archive:
+        archive.writestr(f"{duplicate}-1.dist-info/METADATA", f"Name: {duplicate}\nVersion: 1\n")
+    with pytest.raises(ValueError, match="one wheel per distribution"):
+        preview.verify(tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -23,9 +57,9 @@ def test_editable_github_requirements_use_the_preview_pins(monkeypatch, capsys, 
 
     assert preview.main() == 0
     assert capsys.readouterr().out.splitlines() == [
-        f"confy @ git+https://github.com/araray/confy.git@{preview.SOURCES['confy'].ref}",
-        f"grimoire @ git+https://github.com/araray/grimoire.git@{preview.SOURCES['grimoire'].ref}",
-        f"llmcore[{extras}] @ git+https://github.com/araray/llmcore.git@{preview.SOURCES['llmcore'].ref}",
+        f"namandu-confy @ git+https://github.com/araray/confy.git@{preview.SOURCES['confy'].ref}",
+        f"namandu-grimoire @ git+https://github.com/araray/grimoire.git@{preview.SOURCES['grimoire'].ref}",
+        f"namandu-llmcore[{extras}] @ git+https://github.com/araray/llmcore.git@{preview.SOURCES['llmcore'].ref}",
     ]
 
 
@@ -108,7 +142,7 @@ def existing_environment(tmp_path, monkeypatch):
     (environment / "operator-state.txt").write_bytes(b"retained")
     script = target.with_name("wairu")
     script.write_bytes(b"previous launcher")
-    monkeypatch.setattr(preview, "verify", lambda _bundle: {"wheels": []})
+    monkeypatch.setattr(preview, "verify", lambda _bundle: {"sources": {}, "wheels": []})
     monkeypatch.setattr(preview, "_check_interpreter", lambda _target, _manifest: None)
     entries = ["include", "lib", target.parent.name]
     monkeypatch.setattr(preview, "_installation_entries", lambda *_: entries)
