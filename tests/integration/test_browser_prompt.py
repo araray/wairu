@@ -105,7 +105,7 @@ async def test_browser_recovers_a_mixed_prompt_after_the_listener_loses_its_repl
 
                 replacement_host = resources.enter_context(local_host(workspace, env["HOME"], endpoint, "--read-only", env=env))
                 receipt_path = f"{route}/prompts/{submission.command_id}"
-                async with ready_socket(replacement_host, endpoint, workspace) as check:
+                async with ready_socket(replacement_host, endpoint, workspace, request_timeout=8) as check:
                     page = await request(session, link, route)
                     assert page["prompt_receipts"] and "prompt_target" not in page
                     await request(session, link, route + "/prompts", method="POST", data={**sample, "tag": review["tag"]},
@@ -123,17 +123,14 @@ async def test_browser_recovers_a_mixed_prompt_after_the_listener_loses_its_repl
 
                     flags = ["--engine", engine, *(["--record-turns"] if engine == "lite" else [])]
                     with Peer([*args, *flags], env, workspace, 90, tmp_path / "owner.log", screen=True) as owner:
-                        async with asyncio.timeout(50):
+                        await asyncio.to_thread(owner.visible, answer)
+                        async with asyncio.timeout(20):
                             while True:
-                                finished = [
-                                    row async for page in check.conversation_pages(anchor, include_darwin=True)
-                                    for row in page["records"]
-                                    if row["turn_id"] == submission.turn_id and row["kind"] == "turn.closed"
-                                ]
-                                if finished:
+                                page = await check.turn_transcript_snapshot(submission.turn_id)
+                                if page["turn_state"] == "closed":
                                     break
-                                await asyncio.sleep(0.1)
-                        assert [row["text"] for row in finished] == [answer]
+                                await asyncio.sleep(0.25)
+                        assert [row["text"] for row in page["records"] if row["kind"] == "turn.closed"] == [answer]
                         owner.send(b"/quit\r")
                         assert await asyncio.to_thread(owner.process.wait, timeout=10) == 0
                     await browser_expect(tab, "document.querySelector('#prompt-open').textContent === 'Open admitted turn'")
