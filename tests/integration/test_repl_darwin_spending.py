@@ -30,6 +30,8 @@ def wait_for(peer, ready):
 @pytest.mark.parametrize("kind", ["direct", "pool", "pool-picker", "ambiguous"])
 def test_terminal_darwin_recovers_guarded_phases(tmp_path, monkeypatch, kind):
     pytest.importorskip("avui")
+    from llmcore.context.native_input import measure_native_input
+
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
 
@@ -124,6 +126,11 @@ tool_allow = ["write_file"]
         [turn] = [row["id"] for row in json.loads(turns.stdout) if row.get("engine") == "darwin"]
         saved = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
         assert saved["parent_budget_id"] == budget
+        context = saved["last_native_input"]
+        measured = 1 if kind == "direct" else 2
+        assert context["attempt"] == measured and context["configured_instance"] == "deepseek"
+        tokens, size = measure_native_input(primary.requests[measured - 1]["body"])
+        assert context["estimate"] == {"version": 1, "exchange": 1, "input_tokens": tokens, "input_bytes": size}
         if kind != "direct":
             assert saved["parent_pool"] == "parent"
         listing = json.loads(invoke(workspace, env, profile, "session", "list").stdout)

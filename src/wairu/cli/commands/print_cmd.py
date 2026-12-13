@@ -1651,6 +1651,7 @@ async def _run_headless(
                 from llmcore.agents.cognitive.phases.cycle import CognitiveCycle
 
                 from wairu.sessions.darwin_approval import edit_preview_bytes
+                from wairu.sessions.darwin_attempts import native_context_receipts
                 from wairu.sessions.darwin_read_observation import read_observation_limit
                 from wairu.sessions.darwin_recording import (
                     DARWIN_HEADLESS_COUNCIL_VERSION, DARWIN_HEADLESS_GUARDED_POOL_VERSION, DARWIN_HEADLESS_GUARDED_VERSION,
@@ -1662,6 +1663,7 @@ async def _run_headless(
                 from wairu.sessions.patch_undo import reviewed_file_undo_bytes
 
                 recorded_config = dict(darwin_config or {})
+                recorded_config["native_context_receipts"] = native_context_receipts(recorded_config)
                 recorded_config["reviewed_edit_preview_bytes"] = edit_preview_bytes(recorded_config)
                 recorded_config["reviewed_file_undo_bytes"] = reviewed_file_undo_bytes(recorded_config)
                 recorded_config["reflect_initial_context"] = reflection_context_enabled(

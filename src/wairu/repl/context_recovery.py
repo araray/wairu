@@ -8,8 +8,12 @@ from uuid import UUID
 from wairu.sessions.coding_handoff import _event
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
 from wairu.sessions.context_retry_evidence import native_context_api, native_context_api_label
-from wairu.sessions.conversation_index import INTERACTIVE_TURN
-from wairu.sessions.journal import UninitializedJournal, contract_digest
+from wairu.sessions.conversation_index import (
+    INTERACTIVE_DARWIN_RECORDING,
+    MIXED_INTERACTIVE_TURN,
+    pending_interactive_darwin_in,
+)
+from wairu.sessions.journal import JournalWriter, UninitializedJournal, contract_digest
 
 RECOVERY_OPTION = "--recovery"
 _PRESSURE = {
@@ -30,7 +34,7 @@ _SOURCES = {
 }
 _TURN_SCOPE = f"""
     FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-    WHERE s.workspace=:workspace AND s.parent=:parent AND {INTERACTIVE_TURN}
+    WHERE s.workspace=:workspace AND s.parent=:parent AND {MIXED_INTERACTIVE_TURN}
 """
 _RECOVERY_EVENTS = """
     (e.kind IN ('attempt.not_sent', 'attempt.context_rejected', 'context.retry.prepared',
@@ -40,26 +44,31 @@ _RECOVERY_EVENTS = """
 """
 
 
-def _select_turn(db, workspace, parent, turn_id):
-    scope = {"workspace": workspace, "parent": parent}
+def _select_turn(db, workspace, parent, turn_id, *, darwin_only=False):
+    scope = {"workspace": workspace, "parent": parent, "darwin": INTERACTIVE_DARWIN_RECORDING}
+    select = f"SELECT s.id,s.category {_TURN_SCOPE}"
+    if darwin_only:
+        return db.execute(f"{select} AND s.category=:darwin ORDER BY opening.rowid DESC LIMIT 1", scope).fetchone()
     if turn_id is not None:
-        row = db.execute(f"SELECT s.id {_TURN_SCOPE} AND s.id=:turn", {**scope, "turn": turn_id}).fetchone()
+        row = db.execute(f"{select} AND s.id=:turn", {**scope, "turn": turn_id}).fetchone()
         if row is None:
             raise ValueError("Unknown recorded turn in this conversation.")
-        return row["id"]
-    if pending := pending_interactive_in(db, workspace, parent):
-        return pending
+        return row
+    pending = pending_interactive_in(db, workspace, parent) or pending_interactive_darwin_in(db, workspace, parent)
+    if pending is not None:
+        return db.execute(f"{select} AND s.id=:turn", {**scope, "turn": pending}).fetchone()
     row = db.execute(
-        f"""SELECT s.id {_TURN_SCOPE} AND EXISTS (
+        f"""{select} AND (s.category=:darwin OR EXISTS (
                 SELECT 1 FROM events e WHERE e.stream=s.id AND {_RECOVERY_EVENTS}
-            ) ORDER BY opening.rowid DESC LIMIT 1""", scope,
+            )) ORDER BY opening.rowid DESC LIMIT 1""", scope,
     ).fetchone()
     if row is None:
-        row = db.execute(f"SELECT s.id {_TURN_SCOPE} ORDER BY opening.rowid DESC LIMIT 1", scope).fetchone()
-    return row["id"] if row else None
+        row = db.execute(f"{select} ORDER BY opening.rowid DESC LIMIT 1", scope).fetchone()
+    return row
 
 
-def inspect_context_recovery(journal, workspace: str, parent: str, session_id: str, reference: str = "") -> str:
+def inspect_context_recovery(journal, workspace: str, parent: str, session_id: str, reference: str = "",
+                             *, darwin_only=False) -> str:
     """Select and replay one scoped turn and read its handoff in the same snapshot."""
     turn_id = None
     if reference:
@@ -72,15 +81,45 @@ def inspect_context_recovery(journal, workspace: str, parent: str, session_id: s
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            if stream := _select_turn(db, workspace, parent, turn_id):
-                turn = CodingReceipts(journal, workspace, stream, parent=parent)
+            if stream := _select_turn(db, workspace, parent, turn_id, darwin_only=darwin_only):
+                if stream["category"] == INTERACTIVE_DARWIN_RECORDING:
+                    return _darwin_recovery(db, journal, workspace, parent, stream["id"])
+                turn = CodingReceipts(journal, workspace, stream["id"], parent=parent)
                 turn.load_in(db)
                 session_id = turn.opened["llmcore_session_id"]
-            sequence, handoff = _event(db, workspace, parent, session_id)
+            if not darwin_only:
+                sequence, handoff = _event(db, workspace, parent, session_id)
     except (FileNotFoundError, UninitializedJournal):
         if turn_id is not None:
             raise ValueError("Unknown recorded turn in this conversation.") from None
+    if darwin_only:
+        return "Darwin context\nNo recorded Darwin turn in this conversation."
     return _format_recovery(turn, sequence, handoff)
+
+
+def _darwin_recovery(db, journal, workspace, parent, turn_id):
+    from wairu.sessions.darwin_recording import DarwinRecording
+    from wairu.sessions.recorded_provider import format_native_input
+
+    turn = DarwinRecording(JournalWriter(journal, workspace, parent, INTERACTIVE_DARWIN_RECORDING, turn_id))
+    turn.load_in(db)
+    state = "archived" if turn.abandoned else "pending" if turn.pending else "settled"
+    rows = ["Context recovery · Darwin", f"Turn {turn_id} · {state} · receipt {turn.writer.tail}"]
+    if dialogue := turn.opening.get("prior_dialogue"):
+        rows.append(f"Bound prior dialogue · {dialogue['bytes']:,} bytes")
+    if context := turn.last_native_input():
+        phase = _text(context.get("phase")).replace("_", " ")
+        instance = _text(context.get("configured_instance") or context.get("provider"))
+        route = f"{instance}:{_text(context.get('model'))}"
+        rows.append(f"Prepared wire input · {route} · {phase} · request #{context['attempt']} "
+                    f"· {context['outcome']} · receipt {context['sequence']}")
+        rows.append(format_native_input(context["estimate"]))
+    else:
+        rows.append("No prepared wire input is recorded for this turn.")
+    if pending := turn.unconfirmed_provider_attempt:
+        rows.append(f"Request #{pending} is awaiting a verified model result.")
+    rows.append(f"Full receipt status · wairu turn show {turn_id}")
+    return "\n".join(rows)
 
 
 def _text(value, fallback="unavailable") -> str:

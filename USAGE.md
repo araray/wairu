@@ -5632,6 +5632,16 @@ Receipt numbers lead back to `wairu turn show TURN_ID`. In AVUI the report is
 available during a live turn. It works offline with the local journal and
 shows counts and routes without including the saved prompt or tool contents.
 
+In a recorded Darwin session, `/context` opens the latest Darwin turn.
+`/context --recovery` can open either engine in a mixed conversation.
+Darwin shows the last saved HTTP input estimate with its serving route,
+phase, attempt and receipt. The estimate covers the serialized model
+input and uses a character-based token estimate. It is separate from
+provider-reported usage. `wairu turn show TURN_ID` exposes the same
+measurement as `last_native_input`. Set
+`[wairu.darwin].native_context_receipts = false` to disable these
+measurements for new recorded turns.
+
 For a recorded session with `--pool`, the preview assembles the draft for each
 configured candidate using the quoted input limit for that route. It compares
 which messages fit, which history was shortened and which routes cannot keep

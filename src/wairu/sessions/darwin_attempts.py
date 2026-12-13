@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.provider_failure import valid_provider_failure
+from wairu.sessions.trace_provider import valid_native_input
 from wairu.sessions.usage import nonnegative_usd
 
 DARWIN_ATTEMPTS = "darwin_usage"
@@ -15,7 +16,15 @@ _IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@+\-]{0,255}")
 _TRACE_IDENTITY = re.compile(r"[0-9a-f]{32}")
 ATTEMPT_CHECKPOINT_FAILED = "attempt_checkpoint_failed"
 FLY_ATTEMPTS = "darwin_model_attempts"
+NATIVE_INPUT = "darwin_native_input"
 _RECENT_ATTEMPTS = 16
+
+
+def native_context_receipts(config: dict) -> bool:
+    enabled = config.get("native_context_receipts", True)
+    if type(enabled) is not bool:
+        raise ValueError("[wairu.darwin].native_context_receipts must be a boolean.")
+    return enabled
 
 
 @dataclass(frozen=True)
@@ -156,6 +165,8 @@ class FlyDarwinAttempts:
             tokens = attempt_total_tokens(record)
             cost = attempt_budget_cost(fields)
             row = {**recent[-1], "outcome": "unconfirmed", **fields}
+            if valid_native_input(estimate := record.get("native_input")):
+                extra = {**(extra or {}), NATIVE_INPUT: {"attempt": number, "estimate": estimate}}
             unmetered = self.unmetered - (tokens > 0 or cost is not None)
             snapshot = {**self._snapshot, "unmetered": unmetered, "recent": [*recent[:-1], row]}
             await self._save(snapshot, tokens=tokens, cost=cost or 0.0, extra=extra, before_insert=before_insert)

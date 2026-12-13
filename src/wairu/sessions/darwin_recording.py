@@ -14,7 +14,7 @@ from wairu.sessions.compiler_feedback import valid_compiler_locations
 from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, pending_interactive_darwin_in
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
-from wairu.sessions.darwin_attempts import read_fly_attempts
+from wairu.sessions.darwin_attempts import NATIVE_INPUT, native_context_receipts, read_fly_attempts
 from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND
 from wairu.sessions.darwin_retry import (
     REQUEST_PIN,
@@ -28,6 +28,7 @@ from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED, approval_
 from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
 from wairu.sessions.fly_checkpoint import FLY_DARWIN_ROUTE, FlyDarwinRoute
 from wairu.sessions.journal import JournalConflict, JournalWriter, UninitializedJournal, contract_digest, default_journal
+from wairu.sessions.trace_provider import valid_native_input
 from wairu.sessions.turn_pausing import DARWIN_PAUSED, DARWIN_PAUSED_EVENT, DARWIN_RESUMED, DARWIN_RESUMED_EVENT, SHARED_DARWIN_PAUSE
 
 DARWIN_RECORDING = "darwin-headless"
@@ -163,6 +164,7 @@ class DarwinRecording:
         self.extra: dict = {}
         self.attempts: dict[int, dict] = {}
         self.attempt_sequences: dict[int, int] = {}
+        self.native_inputs: dict[int, dict] = {}
         self.parent_attempts: dict[int, dict] = {}
         self.parent_rejections: dict[int, dict] = {}
         self.parent_steering: dict[int, dict] = {}
@@ -513,6 +515,18 @@ class DarwinRecording:
                     if "structured_outcome" in body:
                         self.response_contract.check_outcome(body["structured_outcome"])
                 saved = read_fly_attempts(body, self.writer.workspace, self.session_id)
+                if NATIVE_INPUT in body:
+                    context = body[NATIVE_INPUT]
+                    latest = saved["recent"][-1] if saved and saved["recent"] else {}
+                    if (
+                        not isinstance(context, dict) or context.keys() != {"attempt", "estimate"}
+                        or type(number := context["attempt"]) is not int or number != latest.get("number")
+                        or self.attempts.get(number, {}).get("outcome") != "started" or number in self.native_inputs
+                        or latest.get("outcome") == "started" or not valid_native_input(context["estimate"])
+                        or not native_context_receipts(self.opening.get("darwin_config", {}))
+                    ):
+                        raise ValueError("Invalid prepared input receipt for a Darwin phase.")
+                    self.native_inputs[number] = {**context, "sequence": sequence}
                 if PARENT_ATTEMPT in body:
                     from wairu.sessions.darwin_parent_spending import validate_parent_attempt
                     from wairu.sessions.darwin_steering import STEERING_BINDING, carries_steering, validate_guarded_steering
@@ -1048,6 +1062,7 @@ class DarwinRecording:
             **({"paused": self.paused} if self.paused and self.pending else {}),
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
+            **({"last_native_input": context} if (context := self.last_native_input()) else {}),
             "pending_provider_at": self.unconfirmed_provider_attempt,
             **({"parent_budget_id": scope["budget"], **({"parent_pool": scope["pool"]["name"]} if "pool" in scope else {})}
                if (scope := self.opening.get(PARENT_SPEND)) else {}),
@@ -1178,6 +1193,14 @@ class DarwinRecording:
         from wairu.sessions.darwin_attempts import FlyDarwinAttempts
 
         return FlyDarwinAttempts(self, Path(self.writer.workspace), self.session_id, self.extra)
+
+    def last_native_input(self) -> dict | None:
+        context = next(reversed(self.native_inputs.values()), None)
+        if context is None:
+            return None
+        attempt = self.attempts[context["attempt"]]
+        return {**context, **{key: attempt[key] for key in ("provider", "configured_instance", "model", "phase", "outcome")
+                              if key in attempt}}
 
     def usage_summary(self):
         from wairu.sessions.darwin_stream import DarwinUsage

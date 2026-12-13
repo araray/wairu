@@ -134,6 +134,9 @@ resource_throttle_wait_seconds = 0.0
 # Darwin engine (F4) — only relevant when execution_engine is "darwin"/"auto"
 # -----------------------------------------------------------------------------
 [wairu.darwin]
+# Store prepared HTTP input counts alongside settled recorded Darwin phases.
+native_context_receipts = true
+
 # Streaming cognitive loop for `wairu fly --engine darwin`: live
 # perceive → plan → act phase updates per iteration. The darwin engine is
 # itself opt-in, so streaming defaults ON for it; set to false to restore

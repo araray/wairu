@@ -50,6 +50,8 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
+from wairu.sessions.darwin_attempts import native_context_receipts
+
 if TYPE_CHECKING:
     from wairu.sessions.darwin_check import DarwinCompletionCheck
     from wairu.sessions.darwin_recording import DarwinRecording
@@ -706,6 +708,7 @@ async def run_headless_darwin_turn(
         native_decision_stream_bytes=native_decision_stream_bytes,
         steering=steering,
         parent_spend=parent_spend,
+        capture_native_input=recording is not None and native_context_receipts(recording.opening["darwin_config"]),
         **({"tally": interactive.tally, "observer_factory": interactive.observer_factory,
             "attempt_writer": interactive.attempt_writer, "on_tool_outcome": publish,
             "interactive_recording": recording} if interactive else {}),

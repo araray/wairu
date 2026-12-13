@@ -43,11 +43,12 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequen
 from contextlib import aclosing, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import copy, deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
 from inspect import isawaitable
 from math import fsum
+from secrets import token_bytes
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -64,6 +65,7 @@ from wairu.sessions.tool_outcomes import (
     tool_error_summary,
     tool_outcome_ok,
 )
+from wairu.sessions.trace_provider import NATIVE_INPUT_PHASE, provider_fields
 from wairu.sessions.usage import UsageRoute, UsageTally, nonnegative_usd
 
 if TYPE_CHECKING:
@@ -270,14 +272,41 @@ class _MeteredDarwinProvider:
         self._provider = provider
         self._usage = usage
         self._instance = instance
-        self._request = request
         self._phase = phase
         self._checkpoint_result = checkpoint_result
+        self._native_input = None
+        self._request = self._context_request(request) if usage.capture_native_input else request
+
+    def _context_request(self, request):
+        try:
+            from llmcore.routing.context_manifest import AttemptContextPolicy
+            from llmcore.routing.observations import ObservationRequest
+        except ImportError:
+            return request
+
+        if not hasattr(AttemptContextPolicy, "capture_native_input"):
+            return request
+        if request is None:
+            policy = AttemptContextPolicy(token_bytes(32), capture_manifest=False, capture_native_input=True)
+            return ObservationRequest(self._observe_native_input, self._usage.parent_pool_name, policy)
+        policy = request.context_policy or AttemptContextPolicy(token_bytes(32), capture_manifest=False)
+        observe = request.observer
+
+        def observe_with_context(event):
+            self._observe_native_input(event)
+            return observe(event)
+
+        return ObservationRequest(observe_with_context, request.pool, replace(policy, capture_native_input=True))
+
+    def _observe_native_input(self, event):
+        if event.phase == NATIVE_INPUT_PHASE:
+            self._native_input = provider_fields(event)["native_input"]
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._provider, name)
 
     async def chat_completion(self, *, model: str, **kwargs: Any) -> Any:
+        self._native_input = None
         steering = self._usage.steering
         if steering is not None and self._phase == "plan":
             replay = steering.replay_plan(self._provider, model, kwargs, _workspace_state.get())
@@ -345,6 +374,8 @@ class _MeteredDarwinProvider:
                     record = self._usage.observe(self._provider.get_name(), model, response, instance=self._instance,
                                                  phase=self._phase, elapsed_ns=monotonic_ns() - started, failure=failure,
                                                  usage_currency=getattr(self._provider, "usage_cost_currency", None))
+                    if self._native_input is not None:
+                        record["native_input"] = self._native_input
                     if checkpoint is not None:
                         extra = None
                         if response is not None and failure is None:
@@ -424,6 +455,7 @@ class _MeteredDarwinProvider:
         from wairu.sessions.darwin_steering import STEERING_BINDING
         from wairu.sessions.turn_steering import SteeringAdvanced, bind_steering
 
+        self._native_input = None
         spend = self._usage.parent_spend
         provider, instance, model = spend.route(binding)
         adapter = spend.provider(instance)
@@ -513,6 +545,8 @@ class _MeteredDarwinProvider:
         provider, instance, model = spend.route(binding)
         record = self._usage.observe(provider, model, response, instance=instance,
                                      phase=self._phase.replace(".", "_"), elapsed_ns=elapsed, failure=failure)
+        if not recovering and self._native_input is not None:
+            record["native_input"] = self._native_input
         if response is None and recovering:
             record["outcome"] = "failed"
         await checkpoint.finish(binding["number"], record, extra=extra, before_insert=guard, recovering=recovering)
@@ -807,7 +841,7 @@ class DarwinUsage:
         native_decision_stream_bytes: int | None = None,
         steering: DarwinSteering | None = None,
         parent_spend: Any = None,
-        interactive_recording: DarwinRecording | None = None,
+        interactive_recording: DarwinRecording | None = None, capture_native_input: bool = False,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -830,6 +864,7 @@ class DarwinUsage:
         self.steering = steering
         self.parent_spend = parent_spend
         self.interactive_recording = interactive_recording
+        self.capture_native_input = capture_native_input
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
         self._started_model_attempts = 0

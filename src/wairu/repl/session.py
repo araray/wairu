@@ -1866,9 +1866,14 @@ class REPLSession:
                 self.session_id, self.llmcore_session_id, fields[1] if len(fields) == 2 else "",
             )
         if not draft:
+            workspace = str(Path.cwd().resolve())
+            if self.active_engine == "darwin":
+                return await asyncio.to_thread(
+                    inspect_context_recovery, default_journal(), workspace,
+                    self.session_id, self.llmcore_session_id, darwin_only=True,
+                )
             from wairu.sessions.context_observation import read_live_context, read_prepared_native_context, read_saved_context
 
-            workspace = str(Path.cwd().resolve())
             details = await read_live_context(self._llmcore, self.llmcore_session_id)
             native = await read_prepared_native_context(workspace, self.session_id, self.llmcore_session_id)
             suffix = f"\nPrepared wire input · {native}" if native else ""

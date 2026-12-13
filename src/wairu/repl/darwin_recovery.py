@@ -198,6 +198,8 @@ async def start_recorded_darwin(
     effort: str | None, listed_effort: bool, verifier: DarwinCompletionCheck | None, options: dict,
     display_prompt: str | None = None, inline_images=(), background_reply=None, attached_submission=None,
 ) -> str:
+    from wairu.sessions.darwin_attempts import native_context_receipts
+
     cfg = session._wairu_config_section("darwin")
     if attached_submission is not None:
         if (background_reply is not None or not attached_submission.include_darwin
@@ -216,6 +218,7 @@ async def start_recorded_darwin(
     history_recall = DialogueRecall.from_config(cfg)
     limits = DarwinHeadlessLimits.from_config(cfg, surface="repl")
     darwin_config = {"headless_resume_snapshot": cfg.get("headless_resume_snapshot", {}),
+                     "native_context_receipts": native_context_receipts(cfg),
                      "reviewed_edit_preview_bytes": edit_preview_bytes(cfg),
                      "reviewed_file_undo_bytes": reviewed_file_undo_bytes(cfg)}
     share_reviews = cfg.get("repl_share_approvals", False)
