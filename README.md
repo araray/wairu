@@ -180,9 +180,6 @@ For the full walkthrough, see [Getting started](docs/guides/getting-started.md).
 - [USAGE.md](USAGE.md): long-form reference for every feature
 
 For the exact options of any command, run `wairu-next COMMAND --help`.
-Plans under `docs/` such as the
-[improvement plan](docs/IMPROVEMENT_PLAN_2026-07.md) describe direction,
-not shipped behavior.
 
 ## Development
 

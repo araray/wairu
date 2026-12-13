@@ -7,9 +7,6 @@ default ``chat()`` + ToolDispatcher loop) and ``darwin`` (the 8-phase llmcore
 cognitive cycle) — across a set of remote models, and records deterministic
 per-run metrics so the two engines can be compared on equal footing.
 
-See ``docs/DARWIN_VS_LITE_EVAL_PLAN.md`` for the methodology (hypotheses,
-task categories, metrics, analysis).
-
 Both engines run through the SAME CLI path — ``wairu -p PROMPT --engine
 {lite,darwin} --output-format json`` — so the only variable is the engine.
 Each run's JSON is scored by a deterministic checker (exact/substring on the

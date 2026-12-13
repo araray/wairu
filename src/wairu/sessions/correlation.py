@@ -19,9 +19,6 @@ folds one metered LLM call into a process-shared **in-memory** llmcore
 ``CostTracker`` (nothing is persisted to disk), but only while a
 correlation id is active.  :func:`cost_summary_by_correlation` reads the
 per-correlation totals back for the fly completion summary and ``/cost``.
-
-References:
-    - IMPROVEMENT_PLAN_2026-07.md Section 5.2 (S-3 federated event spine)
 """
 
 from __future__ import annotations
