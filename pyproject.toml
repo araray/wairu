@@ -28,9 +28,9 @@ authors = [
 ]
 
 dependencies = [
-    "namandu-confy>=0.4.4",
-    "namandu-llmcore>=0.54.0",
-    "namandu-grimoire>=0.4.2,<0.5",
+    "namandu-confy>=0.4.5",
+    "namandu-llmcore>=0.55.0",
+    "namandu-grimoire>=0.4.3,<0.5",
     "typer>=0.12.0",
     "rich>=14.3.0",
     "markdown-it-py>=2.2",

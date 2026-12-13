@@ -198,7 +198,7 @@ WAIRU_VENV=/av/venvs/wairu
 Live-provider and sandbox end-to-end tests are behind opt-in markers
 (`live_llm`, `sandbox_e2e`) and do not run by default.
 
-Requirements: Python 3.11+, llmcore >= 0.52.0, typer >= 0.12,
+Requirements: Python 3.11+, namandu-llmcore >= 0.55.0, typer >= 0.12,
 rich >= 14.3, prompt_toolkit >= 3.0 and pydantic >= 2.0. Source:
 <https://github.com/araray/wairu>.
 
