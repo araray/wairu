@@ -30,9 +30,6 @@ Backend seam: today a subagent is a wairu-driven ``run_turn`` loop.  When
 llmcore Layer 3 (``agents/manager.py``) lands, :class:`SubagentRunner.run` can
 delegate to it without changing the ``task`` tool contract or
 :class:`SubagentResult`.
-
-References:
-    - IMPROVEMENT_PLAN_2026-07.md Section 4 (F10 — Subagents & parallel fan-out)
 """
 
 from __future__ import annotations

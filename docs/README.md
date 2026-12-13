@@ -46,9 +46,7 @@ promise of shipped behavior.
 - Council: [usage and spending](COUNCIL_USAGE.md), [decision methods](COUNCIL_DECISION_METHODS.md),
   [polls](COUNCIL_POLLS.md), [workgroups](COUNCIL_WORKGROUPS.md),
   [evidence requests](COUNCIL_EVIDENCE_REQUESTS.md)
-- [Fresh goal rounds](FRESH_GOAL_ROUNDS.md), [Continuation guide](CONTINUATION_GUIDE.md),
-  [Skill pack review](SKILL_PACK_REVIEW.md), [Tool inventory](TOOL_INVENTORY.md)
+- [Fresh goal rounds](FRESH_GOAL_ROUNDS.md), [Skill pack review](SKILL_PACK_REVIEW.md),
+  [Tool inventory](TOOL_INVENTORY.md)
 - llmcore integration: [buffered native replies](LLMCORE_BUFFERED_NATIVE_REPLIES.md),
   [HTTP observation](LLMCORE_HTTP_OBSERVATION.md)
-- Plans: [Improvement plan 2026-07](IMPROVEMENT_PLAN_2026-07.md),
-  [Darwin vs Lite evaluation plan](DARWIN_VS_LITE_EVAL_PLAN.md)

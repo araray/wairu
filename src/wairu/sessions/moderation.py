@@ -17,9 +17,6 @@ The gateway/policy are built from the ``[wairu.moderation]`` config section
 or absent, and the dispatcher then runs the byte-identical no-moderation
 path. Construction failures while *enabled* propagate (matching llmcore's
 factory contract) — a requested safety net is never silently dropped.
-
-References:
-    - IMPROVEMENT_PLAN_2026-07.md Section 5.5 (SF-1 moderation gateway)
 """
 
 from __future__ import annotations
