@@ -255,14 +255,13 @@ next_main()
             until(lambda: any(row["kind"] == "turn.closed"
                               for row in journal.replay(scope, "coding", item["id"])))
             peer.send(b"/context --recovery\r")
+            if local_window:
+                peer.terminal(b"Local mandatory input" if successive else b"Local input window")
             if successive:
-                peer.terminal(b"Local mandatory input")
                 peer.terminal(b"2 of 2 used")
                 peer.terminal(b"shortened tool feedback")
             else:
                 peer.terminal(b"shorter active history")
-                if local_window:
-                    peer.terminal(b"Local input window")
             [resumed_capture] = set(captures.glob("*.jsonl")) - prior_captures
             peer.send(f'/trace ancestry "{resumed_capture.relative_to(workspace)}" 1\r'.encode())
             peer.terminal(b"Active-turn history")
