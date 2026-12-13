@@ -67,7 +67,8 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a process kill")
-def test_workflow_council_recovers_a_saved_vote_and_an_unsent_budget_waiter(tmp_path):
+@pytest.mark.parametrize("keep_reply", [True, False], ids=["saved-reply", "charged-without-reply"])
+def test_workflow_council_recovers_a_saved_vote_and_an_unsent_budget_waiter(tmp_path, keep_reply):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
 
@@ -148,8 +149,10 @@ main()
         env["BUDGET_WAIT_MARKER"] = str(waiting)
         config = Path(flags[1])
         with config.open("a") as profile:
-            profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n'
-                          '[wairu.council.presets.release]\nrevision=1\n'
+            profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n')
+            if not keep_reply:
+                profile.write('[wairu.council]\nverified_reply_max_bytes=0\n')
+            profile.write('[wairu.council.presets.release]\nrevision=1\n'
                           f'seats=["review=deepseek:{fixture.MODEL}", "review-more=deepseek:{fixture.MODEL}"]\n'
                           '[wairu.council.presets.release.quorum]\nminimum_serving_routes=1\nminimum_model_identities=1\n')
 
@@ -173,27 +176,36 @@ main()
         starts = {event["body"]["budget_owner"]: event for event in events if event["kind"] == "seat.started"}
         assert len(starts) == 2 and not any(event["kind"] == "seat.returned" for event in events)
         [settled] = cli("budget", "show", budget, "--attempts")["attempts"]
-        assert settled["state"] == "settled"
+        assert settled["state"] == "settled" and bool(settled.get("completion_saved")) is keep_reply
         paid = starts.pop(settled["owner"])
         [unsent] = starts.values()
         assert (paid["body"]["seat"], unsent["body"]["seat"]) == ("review-more", "review")
-        resumed = cli("workflow", "run", run)
-        assert resumed["steps"]["vote"]["outputs"]["recommendation"] == "accept"
-        assert resumed["steps"]["record"]["state"] == "awaiting_approval"
-        assert len(script.requests) == 2 and not script.failures
+        resumed = cli("workflow", "run", run, status=int(not keep_reply))
+        vote = resumed["steps"]["vote"]
+        if keep_reply:
+            assert vote["outputs"]["recommendation"] == "accept"
+            assert resumed["steps"]["record"]["state"] == "awaiting_approval"
+        else:
+            assert vote["reason"] == "council_request_unconfirmed"
+            assert [item["started_seq"] for item in vote["service"]["unconfirmed"]] == [paid["seq"]]
+            assert resumed["steps"]["record"]["state"] == "skipped"
+        assert len(script.requests) == 1 + int(keep_reply) and not script.failures
 
-    assert cli("workflow", "run", run, entry="wairu-next") == resumed
+    assert cli("workflow", "run", run, entry="wairu-next", status=int(not keep_reply)) == resumed
+    events = list(journal.replay(str(workspace), "council", child))
+    [recovery] = [event for event in events if event["kind"] == "owner.queue_recovered"]
+    assert [item["started_seq"] for item in recovery["body"]["requests"]] == [unsent["seq"]]
+    attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+    if not keep_reply:
+        assert attempts == [settled]
+        return
     memo = cli("council", "show", child)
     assert memo["votes"] == {"accept": 2, "reject": 0}
     records = {seat["seat"]: seat for seat in memo["seats"]}
     assert records[paid["body"]["seat"]]["completion_recovered"] is True
     assert records[unsent["body"]["seat"]]["attempt"] == 2
-    events = list(journal.replay(str(workspace), "council", child))
-    [recovery] = [event for event in events if event["kind"] == "owner.queue_recovered"]
-    assert [item["started_seq"] for item in recovery["body"]["requests"]] == [unsent["seq"]]
     [replayed] = [event for event in events if event["kind"] == "seat.started" and event["body"]["attempt"] == 2]
     assert replayed["body"]["brief_sha256"] == unsent["body"]["brief_sha256"]
-    attempts = cli("budget", "show", budget, "--attempts")["attempts"]
     assert {attempt["owner"] for attempt in attempts} == {settled["owner"], replayed["body"]["budget_owner"]}
     assert all(attempt["state"] == "settled" for attempt in attempts)
     assert all(not attempt.get("completion_saved") for attempt in attempts)
