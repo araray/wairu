@@ -556,8 +556,13 @@ def _install_checkpoint_resume_guard(db):
     db.execute("DROP TRIGGER IF EXISTS require_buffered_worker_checkpoint")
 
 
+def _can_settle_saved_stop(member, generation):
+    return (member["state"] == "started" and member.get("generation", 1) == generation and "stop_requested_at" not in member
+            and (member.get("context_stop") or {}).get("request_not_sent") is True)
+
+
 def operator_settlement_state(roster: dict) -> str | None:
-    """Determine the terminal state using only already published member results."""
+    """Determine the terminal state from member results and proved no-send stops."""
     if roster.get("submission") != "operator" or "dispatch_paused_at" in roster:
         return None
     members = roster["members"]
@@ -567,7 +572,7 @@ def operator_settlement_state(roster: dict) -> str | None:
             recovery != "context_recovery_stopped" or not (member.get("context_stop") or {}).get("request_not_sent")
         ))
         or result.get("timed_out")
-        for member in members
+        for member in members if not _can_settle_saved_stop(member, roster["generation"])
     ):
         return None
     return "completed" if all(member["state"] == "completed" for member in members) else "partial"
@@ -576,7 +581,9 @@ def operator_settlement_state(roster: dict) -> str | None:
 def operator_settlement_offer(roster: dict) -> dict | None:
     """Describe the exact roster that a successor can close under the lease."""
     if roster["state"] == "open" and (state := operator_settlement_state(roster)) is not None:
-        return {"generation": roster["generation"], "through_seq": roster["through_seq"], "state": state}
+        recovered = [member["ordinal"] for member in roster["members"] if _can_settle_saved_stop(member, roster["generation"])]
+        return {"generation": roster["generation"], "through_seq": roster["through_seq"], "state": state,
+                **({"recover_members": recovered} if recovered else {})}
     return None
 
 
@@ -594,13 +601,22 @@ async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_
             raise JournalConflict(f"Stale generation {generation}. This swarm is on generation {roster['generation']}")
         cursor = roster["through_seq"]
         state = operator_settlement_state(roster)
-        if state is not None and roster["state"] == state and reviewed_at in {None, cursor, cursor - 1}:
-            return roster  # The final append may have committed before the caller saw it.
+        if state is not None and roster["state"] == state:
+            if reviewed_at in {None, cursor, cursor - 1}:
+                return roster  # The final append may have committed before the caller saw it.
+            [last] = await asyncio.to_thread(journal.events, workspace, "swarm", batch, after=cursor - 1, limit=1)
+            if last["kind"] == "batch.closed" and last["body"].get("settled_from") == reviewed_at:
+                return roster
         if reviewed_at is not None and reviewed_at != cursor:
             raise JournalConflict("The reviewed roster has changed")
         if state is None or roster["state"] != "open":
             raise ValueError("Swarm has unfinished results or cannot settle in its current state. Inspect swarm recovery.")
         receipt.generation, receipt.tail = generation, cursor
+        if saved_stops := [member for member in roster["members"] if _can_settle_saved_stop(member, generation)]:
+            from wairu.sessions.swarm_offline_settlement import commit_offline_swarm_results
+
+            await journal.run_write(commit_offline_swarm_results, receipt, saved_stops)
+            return await asyncio.to_thread(read_swarm, journal, workspace, batch)
         if opening.get("route_schedule") == 1:
             scheduler = RouteScheduler(journal, workspace)
             await journal.run_write(scheduler.start_generation, batch, generation, recover_existing=True)
@@ -776,7 +792,9 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
         if (worker.engine is None and turn.inflight is None and not (turn.cancelled or turn.closed or turn.archive_request)
                 and not (turn.effects.keys() - turn.results.keys())
                 and (stop := saved_context_stop(turn))):
-            return {"dispatch_state": SAVED_CONTEXT_STOP, "context_stop": {**stop, "turn_id": turn.id}}
+            return {"dispatch_state": SAVED_CONTEXT_STOP, "context_stop": {
+                **stop, "turn_id": turn.id, "turn_through_seq": turn.tail,
+            }}
         attempt = turn.provider_attempt
         preflight = turn.last_preflight
         if (worker.engine is None and attempt and preflight and turn.inflight is None

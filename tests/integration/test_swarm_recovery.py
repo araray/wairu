@@ -367,12 +367,21 @@ next_main()
             code, output, error = invoke("swarm", "resume", batch["id"], "--member", "1", "--generation", "1")
             if interrupted_stop:
                 assert code == 74 and len(script.requests) == 4, (output, error, script.failures)
-                code, output, error = invoke("swarm", "recovery", batch["id"])
+                code, output, error = invoke("swarm", "recovery", batch["id"], "--member", "1")
                 assert code == 0, error
                 [member] = json.loads(output)["workers"]
                 assert member["action"] == "resume" and member["retry_unknown"] is False
                 assert member["context_stop"]["code"] == "retry_exhausted"
-                code, output, error = invoke("swarm", "resume", batch["id"], "--member", "1", "--generation", "2")
+                code, output, error = invoke("swarm", "recovery", batch["id"])
+                assert code == 0, error
+                recovery = json.loads(output)
+                [choice] = recovery["choices"]
+                assert choice["action"] == "settle" and choice["members"] == [1]
+                code, output, error = invoke("swarm", "resume", batch["id"], "--settle", "--generation", "2",
+                                             "--at", str(recovery["through_seq"]))
+                assert code == 0, error
+                [member] = json.loads(output)["members"]
+                assert member["result"]["usage"]["metered_calls"] == 4
             if multiple and not exhausted:
                 assert code == 74 and len(script.requests) == 4, (output, error, script.failures)
                 (workspace / "interrupt-second").unlink()
@@ -386,7 +395,7 @@ next_main()
                     (workspace / "interrupt-close").unlink()
                     code, output, error = invoke("swarm", "resume", batch["id"], "--member", "1", "--generation", "3")
             if exhausted:
-                assert code != 0 and len(script.requests) == 4, (output, error, script.failures)
+                assert (code == 0 if interrupted_stop else code != 0) and len(script.requests) == 4, (output, error, script.failures)
                 code, output, error = invoke("swarm", "recovery", batch["id"])
                 assert code == 0, error
                 recovery = json.loads(output)
@@ -465,7 +474,8 @@ next_main()
         assert len(unsent) == len(refused) and all(row["state"] == "not_sent" for row in unsent)
 
 
-def test_stopped_lite_writer_keeps_an_exportable_edit_and_settles_offline(tmp_path):
+@pytest.mark.parametrize("boundary", ["before-result", "after-result"])
+def test_stopped_lite_writer_keeps_an_exportable_edit_and_settles_offline(tmp_path, boundary):
     from benchmarks import replacement as fixture
     from tests.integration.test_repl_route_picker import Script
     from wairu.plugins.text_edits import byte_revision
@@ -497,7 +507,9 @@ from dataclasses import replace
 from llmcore.api import LLMCore
 from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch
 from wairu.cli.main import next_main
+from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_receipts import SwarmReceipts
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 original = ContextRecoveryDispatch.check
 def check(self, body, **kwargs):
@@ -509,15 +521,29 @@ def check(self, body, **kwargs):
 save = SwarmReceipts.record
 async def stop(self, command, kind, body, **kwargs):
     await save(self, command, kind, body, **kwargs)
-    if kind == 'member.result' and os.environ.get('WAIRU_TEST_INTERRUPT_RESULT'):
+    if kind == 'member.result' and os.environ.get('WAIRU_TEST_INTERRUPT_RESULT') == 'after-result':
+        os._exit(74)
+
+record = RecordedWorkerTurn.add
+async def stop_before_result(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == 'context.retry.stopped' and os.environ.get('WAIRU_TEST_INTERRUPT_RESULT') == 'before-result':
         os._exit(74)
 
 if os.environ.get('WAIRU_TEST_NO_PROVIDER'):
     async def refuse_clients(*args, **kwargs):
         raise AssertionError('The stopped Swarm recovery tried to construct a model client')
     LLMCore.create = refuse_clients
+if os.environ.get('WAIRU_TEST_FAIL_OFFLINE_CLOSE'):
+    append = SessionJournal.append_in_transaction
+    def fail_close(self, db, **event):
+        if event['kind'] == 'batch.closed' and 'settled_from' in event['body']:
+            os._exit(73)
+        return append(self, db, **event)
+    SessionJournal.append_in_transaction = fail_close
 ContextRecoveryDispatch.check = check
 SwarmReceipts.record = stop
+RecordedWorkerTurn.add = stop_before_result
 next_main()
 """
     script = Writer()
@@ -541,7 +567,7 @@ next_main()
         assignment = json.loads(invoke("worktree", "create", str(checkout), "--target", "main",
                                        "--owns", "source.txt")[0])["assignment"]
         budget = json.loads(invoke("budget", "create", "--usd", "1", "--max-output-tokens", "256")[0])["budget_id"]
-        env["WAIRU_TEST_INTERRUPT_RESULT"] = "1"
+        env["WAIRU_TEST_INTERRUPT_RESULT"] = boundary
         invoke("swarm", "run", "--task", "Edit source.txt as directed.", "--worktree", f"1={assignment}",
                "--model", f"deepseek:{fixture.MODEL}", "--budget", budget, expected=74)
         del env["WAIRU_TEST_INTERRUPT_RESULT"]
@@ -551,18 +577,35 @@ next_main()
         batch = stream["id"]
         report = json.loads(invoke("swarm", "recovery", batch)[0])
         [writer] = report["workers"]
-        assert writer["action"] is None and writer["context_stop"]["request_not_sent"]
-        assert writer["context_stop"]["step"] == 2 and writer["worktree_writes"] == 1
-        assert writer["export_patch"] == f"wairu swarm diff {batch} 1 --generation 1 --patch"
-        recovery_text = invoke("swarm", "recovery", batch, "--text")[0].decode()
-        assert "Worktree edits recorded before the stop · 1" in recovery_text
-        assert "Model step 3" in recovery_text and writer["export_patch"] in recovery_text
+        needs_result = boundary == "before-result"
+        assert writer["action"] == ("settle" if needs_result else None) and writer["context_stop"]["request_not_sent"]
+        assert writer["context_stop"]["step"] == 2
         assert [option["action"] for option in report["choices"]] == ["settle"]
         command = ("swarm", "resume", batch, "--generation", "1", "--settle", "--at", str(report["through_seq"]))
+        if needs_result:
+            assert report["choices"][0]["members"] == [1]
+            env["WAIRU_TEST_FAIL_OFFLINE_CLOSE"] = "1"
+            invoke(*command, expected=73)
+            del env["WAIRU_TEST_FAIL_OFFLINE_CLOSE"]
+            assert json.loads(invoke("swarm", "recovery", batch)[0]) == report
         finished = json.loads(invoke(*command)[0])
         assert finished["state"] == "partial" and finished["members"][0]["state"] == "failed"
-        assert finished["members"][0]["result"]["recovery_state"] == "context_recovery_stopped"
+        result = finished["members"][0]["result"]
+        assert result["recovery_state"] == "context_recovery_stopped" and result["worktree_writes"] == 1
         assert json.loads(invoke(*command)[0])["through_seq"] == finished["through_seq"]
+        timeline = json.loads(invoke("swarm", "timeline", batch, "--member", "1")[0])
+        [outcome] = [row for row in timeline["batch_events"] if row["kind"] == "member.result"]
+        if needs_result:
+            assert outcome["recovered_context_stop"] == {
+                "turn_id": writer["context_stop"]["turn_id"], "sequence": writer["context_stop"]["sequence"],
+            }
+            assert result["tools_used"] == ["read_file_lines", "patch_file"]
+        else:
+            assert "recovered_context_stop" not in outcome
+        recovery_text = invoke("swarm", "recovery", batch, "--text")[0].decode()
+        assert "Worktree edits recorded before the stop · 1" in recovery_text
+        assert "Model step 3" in recovery_text
+        assert f"wairu swarm diff {batch} 1 --generation 1 --patch" in recovery_text
         patch = invoke("swarm", "diff", batch, "1", "--generation", "1", "--patch")[0]
         assert b"-original\n+edited\n" in patch
         patch_path = tmp_path / "writer.patch"
@@ -575,6 +618,108 @@ next_main()
         ledger = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)
         assert [row["state"] for row in ledger["attempts"]] == ["settled", "settled"]
         assert len(script.requests) == 2 and not script.failures
+
+
+@pytest.mark.parametrize("all_stopped", [False, True], ids=["unfinished-sibling", "two-local-stops"])
+def test_offline_settlement_requires_a_terminal_boundary_for_each_worker(tmp_path, all_stopped):
+    from benchmarks import replacement as fixture
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.spending import BudgetLedger
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    for path in ("left.txt", "right.txt"):
+        (workspace / path).write_text(f"{path}: " + "Long evidence. " * 500 + "\n")
+
+    class Review(Script):
+        def answer(self, wire):
+            user = "\n".join(row["content"] for row in wire["messages"] if row["role"] == "user")
+            [path] = [file for file in ("left.txt", "right.txt") if file in user]
+            return f"read-{path}", "read_file_lines", {"path": path, "limit": 1}
+
+    host = """
+import asyncio
+import os
+from dataclasses import replace
+from llmcore.api import LLMCore
+from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch
+from wairu.cli.main import next_main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+check = ContextRecoveryDispatch.check
+def narrow(self, body, **kwargs):
+    if any((row.get('tool_call_id') or '').startswith('read-') for row in body['messages']):
+        measured = check(replace(self, policy=ContextRecovery()), body, **kwargs)
+        self = replace(self, context_window=measured.reserved_tokens + 128)
+    return check(self, body, **kwargs)
+
+count = 0
+record = RecordedWorkerTurn.add
+async def stop(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if os.environ.get('TEST_EXPECTED_STOPS') == '1' and self.worker.member == 2 and kind == 'attempt.started':
+        await asyncio.Future()
+    if kind == 'context.retry.stopped':
+        global count
+        count += 1
+        if count == int(os.environ['TEST_EXPECTED_STOPS']):
+            os._exit(74)
+        await asyncio.Future()
+
+if os.environ.get('TEST_NO_PROVIDER'):
+    async def refuse(*args, **kwargs):
+        raise AssertionError('Offline settlement opened a model client')
+    LLMCore.create = refuse
+RecordedWorkerTurn.add = stop
+ContextRecoveryDispatch.check = narrow
+next_main()
+"""
+    script = Review()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        expected_stops = 2 if all_stopped else 1
+        env["TEST_EXPECTED_STOPS"] = str(expected_stops)
+        with Path(flags[1]).open("a") as profile:
+            profile.write('\n[wairu.swarm_compaction]\nauto="literal"\nreactive=true\n'
+                          'direct_input_window_preflight=true\n')
+
+        def invoke(*args, expected=0):
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-B", "-c", host, *flags[:2], *args], env, workspace, 75,
+            )
+            assert not expired and (code == expected if expected is not None else code != 0), (output, error)
+            return output, error
+
+        budget = json.loads(invoke("budget", "create", "--usd", "1", "--max-output-tokens", "256")[0])["budget_id"]
+        invoke("swarm", "run", "--task", "Read left.txt and report the evidence.",
+               "--task", "Read right.txt and report the evidence.", "--model", f"deepseek:{fixture.MODEL}",
+               "--budget", budget, expected=74)
+        env["TEST_NO_PROVIDER"] = "1"
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        key = batch["id"]
+        recovery = json.loads(invoke("swarm", "recovery", key)[0])
+        cursor = recovery["through_seq"]
+        settle = ("swarm", "resume", key, "--generation", "1", "--settle", "--at", str(cursor))
+        if all_stopped:
+            [choice] = recovery["choices"]
+            assert choice["action"] == "settle" and choice["members"] == [1, 2]
+            output, _ = invoke(*settle)
+            done = json.loads(output)
+            assert done["state"] == "partial" and done["through_seq"] == cursor + 3
+            assert [row["result"]["tools_used"] for row in done["members"]] == [["read_file_lines"]] * 2
+            assert json.loads(invoke(*settle)[0]) == done
+        else:
+            assert not any(choice["action"] == "settle" for choice in recovery["choices"])
+            assert recovery["workers"][0]["context_stop"]["request_not_sent"]
+            _, error = invoke(*settle, expected=None)
+            assert b"unfinished results" in error
+            assert json.loads(invoke("swarm", "recovery", key)[0])["through_seq"] == cursor
+        ledger = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)
+        assert [row["state"] for row in ledger["attempts"]] == ["settled"] * expected_stops
+        assert len(script.requests) == expected_stops and not script.failures
 
 
 @pytest.mark.parametrize("transport", ["buffered", "stream", "guarded", "preparation", "vllm"])

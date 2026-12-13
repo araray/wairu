@@ -410,9 +410,15 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
                         withdrawals.append({"action": "withdraw", "members": [worker["ordinal"]],
                                             "sequence": sequence, "retry_unknown": False, "command": command})
     if operation and not blockers:
-        if not selected and operator_settlement_offer(roster):
+        if not selected and (offline := operator_settlement_offer(roster)):
+            recover_members = offline.get("recover_members", [])
+            for worker in workers:
+                if worker["ordinal"] in recover_members:
+                    worker.update(action="settle", reason=(
+                        f"{format_context_retry_stop(worker['context_stop'])}. Settle offline from the saved stop."
+                    ))
             choices.insert(0, {
-                "action": "settle", "members": [], "retry_unknown": False,
+                "action": "settle", "members": recover_members, "retry_unknown": False,
                 "command": f"wairu swarm resume {batch} --generation {generation} --settle --at {cursor}",
             })
 

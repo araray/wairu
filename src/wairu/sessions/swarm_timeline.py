@@ -153,10 +153,23 @@ def _batch_timeline(rows, opening, batch):
                     reason, colon, _ = error.partition(": ")
                     if colon and reason in _WORKER_SPEND_STOPS:
                         entry["spend_stop"] = reason
+                if "recovered_context_stop" in body:
+                    recovered = body["recovered_context_stop"]
+                    if (not isinstance(recovered, dict) or recovered.keys() != {"turn_id", "sequence"}
+                            or not isinstance(stream := recovered["turn_id"], str) or UUID(stream).hex != stream
+                            or type(recovered["sequence"]) is not int or recovered["sequence"] <= 1
+                            or entry["outcome"] != "failed" or result.get("recovery_state") != "context_recovery_stopped"):
+                        raise ValueError("Invalid recovered Swarm context stop")
+                    entry["recovered_context_stop"] = recovered
                 results[ordinal] = entry
         elif kind == "batch.closed":
             if body.get("state") in _BATCH_OUTCOMES:
                 entry["outcome"] = body["state"]
+            if "settled_from" in body:
+                cursor = body["settled_from"]
+                if type(cursor) is not int or not 0 < cursor < sequence or entry.get("outcome") != "partial":
+                    raise ValueError("Invalid offline Swarm settlement cursor")
+                entry["settled_from"] = cursor
             if body.get("coding_result") is not None:
                 result = body["coding_result"]
                 if (not isinstance(result, dict) or result.get("generation") != generation
@@ -1043,6 +1056,10 @@ def format_swarm_batch_entry(entry, parent):
             value = entry[field].replace("_", " ") if field == "outcome" else entry[field]
             title += f" · {label}{value}"
     lines = [title]
+    if recovered := entry.get("recovered_context_stop"):
+        lines.append(f"  Recovered offline from worker context stop #{recovered['sequence']}")
+    if cursor := entry.get("settled_from"):
+        lines.append(f"  Settled offline from batch receipt #{cursor}")
     if entry["kind"] == "batch.opened" and parent and (repair := parent.get("repair_after")):
         lines.append(f"  Repair after unchanged goal round {repair['ordinal']} · verification {repair['verification']}")
         lines.append(f"  Original failed verification {repair['failed_verification']}")
