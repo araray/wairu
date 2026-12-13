@@ -395,9 +395,12 @@ def active_saved_evidence_cut(turn):
     if ((active := retry.get("active_handoff")) and attempt.get("context_retry_sequence") == retry["sequence"]
             and attempt.get("rolling_cut_sequence") == retry["sequence"]):
         return {**active, "sequence": retry["sequence"]}, "context_retry_sequence"
-    if (retry.get("handoff") and attempt.get("context_retry_sequence") == retry["sequence"]
-            and (worker_saved_text_enabled(turn) or {"saved_text_reads", "saved_commands"} & retry.keys())):
-        return {**retry, "source_digest": retry["handoff"]["source_digest"]}, "context_retry_sequence"
+    inherited = attempt.get("context_handoff_sequence")
+    history_retry = (getattr(turn, "context_retry_handoff", None) or {}) if inherited is not None else retry
+    bound = attempt.get("context_retry_sequence") if inherited is None else inherited
+    if (history_retry.get("handoff") and bound == history_retry["sequence"]
+            and (worker_saved_text_enabled(turn) or {"saved_text_reads", "saved_commands"} & history_retry.keys())):
+        return {**history_retry, "source_digest": history_retry["handoff"]["source_digest"]}, "context_retry_sequence"
     cut = turn.rolling_cut or {}
     return (cut if _projected_cut(attempt) == cut.get("sequence") else {}), "context_cut_sequence"
 

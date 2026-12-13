@@ -752,6 +752,8 @@ class CodingReceipts(JournalWriter):
         self.context_rejections: dict[int, int] = {}
         self.last_context_rejection: dict[str, Any] | None = None
         self.context_retry: dict[str, Any] | None = None
+        self.context_retry_handoff: dict[str, Any] | None = None
+        self.context_retry_count = 0
         self.context_retry_stop: dict[str, Any] | None = None
         self.headless_context_binding: dict[str, Any] | None = None
         self.rolling_cut: dict[str, Any] | None = None
@@ -1843,6 +1845,7 @@ class CodingReceipts(JournalWriter):
             if self.reactive_context and (
                 self.context_retry_stop
                 or body.get("context_retry_sequence") != (self.context_retry or {}).get("sequence")
+                or body.get("context_handoff_sequence") != self.retained_context_handoff_sequence
             ):
                 raise ValueError("The model step did not bind the recorded context retry")
             self.inflight = body["step"]
@@ -1960,6 +1963,9 @@ class CodingReceipts(JournalWriter):
             if not self._valid_context_retry(body):
                 raise ValueError("Invalid recorded context retry")
             self.context_retry = {**body, "sequence": sequence}
+            self.context_retry_count += 1
+            if "handoff" in body:
+                self.context_retry_handoff = self.context_retry
             archive = body.get("active_handoff", body)
             self.saved_command_refs.update({entry["ref"]: entry["receipt"] for entry in archive.get("saved_commands", ())})
         elif kind == "context.retry.stopped" and self.reactive_context:
@@ -3523,8 +3529,9 @@ class CodingReceipts(JournalWriter):
 
     def _valid_context_retry(self, body):
         rejected = self.last_context_rejection
-        if (self.inflight is not None or not rejected or self.context_retry or self.context_retry_stop
+        if (self.inflight is not None or not rejected or self.context_retry_stop
                 or type(body.get("step")) is not int or body["step"] != rejected["step"]
+                or not self.can_prepare_context_retry(body["step"])
                 or body.get("rejection_sequence") != rejected["sequence"]
                 or not valid_retry_saved_text_roster(self, body) or not valid_retry_saved_command_roster(self, body)):
             return False
@@ -3551,6 +3558,10 @@ class CodingReceipts(JournalWriter):
         if not (worker or {"saved_text_reads", "saved_commands"} & body.keys()):
             return True
         active = self.active_handoff or {}
+        prior = (self.context_retry_handoff or {}).get("handoff")
+        sources = proposal.get("source_ids")
+        if prior and (not isinstance(sources, list) or sources[:len(prior["source_ids"])] != prior["source_ids"]):
+            return False
         return (proposal.get("source_turn") == self.id
                 and proposal.get("through_seq") == rejected["sequence"]
                 and proposal.get("storage") == (self.provider_attempt or {}).get("completion", {}).get("store")
@@ -4347,6 +4358,28 @@ class CodingReceipts(JournalWriter):
     @property
     def direct_input_window(self) -> bool:
         return self.opened.get("direct_input_window") is True
+
+    @property
+    def max_context_retries(self) -> int:
+        if self.stream_category == "swarm-turn" and self.worker.engine is None:
+            return self.opened.get("compaction", {}).get("max_context_retries", 1)
+        return 1
+
+    @property
+    def retained_context_handoff_sequence(self) -> int | None:
+        handoff = self.context_retry_handoff
+        if handoff and handoff["sequence"] != (self.context_retry or {}).get("sequence"):
+            return handoff["sequence"]
+        return None
+
+    def can_prepare_context_retry(self, step: int) -> bool:
+        previous = self.context_retry
+        if previous is None:
+            return True
+        refusal = self.last_context_rejection or {}
+        return (self.context_retry_count < self.max_context_retries and previous["step"] < step
+                and previous["step"] in self.steps and refusal.get("request_not_sent") is True
+                and "input_limit" in refusal.get("rejection", {}))
 
     @property
     def feedback_context_retry(self) -> bool:

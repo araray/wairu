@@ -169,7 +169,9 @@ next_main()
         assert unsent["state"] == "not_sent" and unsent["configured_instance"] == "deepseek"
 
 
-@pytest.mark.parametrize("boundary", ["unsent-pool", "earlier-hold", "preparation", "combined"])
+@pytest.mark.parametrize("boundary", [
+    "unsent-pool", "earlier-hold", "preparation", "combined", "multiple", "multiple-history", "multiple-exhausted",
+])
 def test_guarded_lite_pool_reopens_a_smaller_worker_request(tmp_path, boundary):
     from benchmarks import replacement as fixture
     from tests.integration.test_repl_route_picker import Script
@@ -178,7 +180,10 @@ def test_guarded_lite_pool_reopens_a_smaller_worker_request(tmp_path, boundary):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     preparation = boundary == "preparation"
-    combined = boundary == "combined"
+    multiple = boundary.startswith("multiple")
+    second_history = boundary == "multiple-history"
+    exhausted = boundary == "multiple-exhausted"
+    combined = boundary == "combined" or multiple
     prior_charge = boundary == "earlier-hold"
     archive = workspace / "archive.txt"
     archive.write_text("ARCHIVE-FACT-7 Settled background evidence.\n" + "Settled background evidence.\n" * 119)
@@ -186,6 +191,8 @@ def test_guarded_lite_pool_reopens_a_smaller_worker_request(tmp_path, boundary):
     if preparation or combined:
         current += " " * 550 + "PAGE-CHECK-42" + " words" * (540 if combined else 300)
     (workspace / "current.txt").write_text(current + "\n")
+    if multiple:
+        (workspace / "final.txt").write_text("Final observation. " + "word " * 116 + "FINAL-CHECK-7 " + " noise" * 2000)
     assignment = "Read the archive, check the current result, and report both."
 
     class Review(Script):
@@ -202,7 +209,23 @@ def test_guarded_lite_pool_reopens_a_smaller_worker_request(tmp_path, boundary):
             if (preparation or combined) and step == 4:
                 [call, result] = fixture.native_feedback(messages, "next-page")
                 assert call == ("call", "read_file_lines") and "PAGE-CHECK-42" in result[1]
+                if multiple:
+                    return "final", "read_file_lines", {"path": "final.txt", "limit": 1, "max_chars": 20000}
                 return "Reviewed the current result. GOAL_COMPLETE"
+            if multiple and step == 5:
+                [call, result] = fixture.native_feedback(messages, "final")
+                page = json.loads(result[1])
+                assert call == ("call", "read_file_lines") and "ARCHIVE-FACT-7" in json.dumps(messages)
+                if second_history:
+                    assert "FINAL-CHECK-7" in result[1] and not page.get("compacted")
+                    return "Reviewed both results. GOAL_COMPLETE"
+                assert page["compacted"] and "FINAL-CHECK-7" not in result[1]
+                assert page["next_read"]["expected_revision"] == page["revision"]
+                return "last-page", "read_file_lines", page["next_read"]
+            if multiple and step == 6:
+                [call, result] = fixture.native_feedback(messages, "last-page")
+                assert call == ("call", "read_file_lines") and "FINAL-CHECK-7" in result[1]
+                return "Reviewed both results. GOAL_COMPLETE"
             assert step == 3
             if prior_charge:
                 assert request["path"] == "/v1/chat/completions"
@@ -235,13 +258,15 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 native_check = ContextRecoveryDispatch.check
 def check(self, body, **kwargs):
     pending = next((row.get('tool_call_id') for row in reversed(body['messages']) if row['role'] == 'tool'), None)
-    if (pending == 'current'
+    if (pending in ('current', 'final')
             and not (self.instance == 'deepseek' and Path('earlier-hold').exists())):
-        evidence = Path(f'{self.instance}-window')
+        evidence = Path(f'{self.instance}-{pending}-window')
         if not evidence.exists():
             measured = native_check(replace(self, policy=ContextRecovery()), body, **kwargs)
             allowance = measured.input_tokens - 1
-            if Path('combined').exists():
+            if pending == 'final' and not Path('second-history').exists():
+                allowance = measured.input_tokens - 1500
+            elif pending == 'current' and Path('combined').exists():
                 messages = body['messages']
                 # Give each single-change control the smallest possible payload
                 # for the part it can change. The real projections are larger.
@@ -270,7 +295,11 @@ async def prepare(**kwargs):
 record = RecordedWorkerTurn.add
 async def stop(self, kind, key, **body):
     await record(self, kind, key, **body)
-    if kind == 'context.retry.prepared' and Path('interrupt').exists():
+    if kind == 'context.retry.prepared' and (
+        Path('interrupt').exists() or (body['step'] == 4 and Path('interrupt-second').exists())
+    ):
+        os._exit(74)
+    if kind == 'turn.closed' and Path('interrupt-close').exists():
         os._exit(74)
 
 if Path('preparation').exists():
@@ -294,12 +323,16 @@ next_main()
             f'targets=["deepseek:{fixture.MODEL}", "deepseek:{fixture.MODEL}#peer"]\n'
             '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=1\nreactive=true\n'
         )
+        if multiple:
+            config += f"max_context_retries={1 if exhausted else 2}\n"
         profile.write_text(config)
         (workspace / ("earlier-hold" if prior_charge else "interrupt")).touch()
         if preparation:
             (workspace / "preparation").touch()
         if combined:
             (workspace / "combined").touch()
+        if second_history:
+            (workspace / "second-history").touch()
 
         def invoke(*args):
             code, expired, output, error = fixture.invoke(
@@ -320,26 +353,45 @@ next_main()
             assert code == 74 and len(script.requests) == 2, (code, error, script.failures)
             if not preparation:
                 archive.write_text("The archive changed after the crash.\n")
-            profile.write_text(config.replace('worker_pool_input_limit="model-window"', "worker_pool_input_limit=0"))
+            profile.write_text(config.replace('worker_pool_input_limit="model-window"', "worker_pool_input_limit=0")
+                               .replace("max_context_retries=2", "max_context_retries=1"))
             (workspace / "interrupt").unlink()
+            if multiple and not exhausted:
+                (workspace / "interrupt-second").touch()
             code, output, error = invoke("swarm", "resume", batch["id"], "--member", "1", "--generation", "1")
-            assert code == 0 and json.loads(output)["state"] == "completed", (output, error, script.failures)
-            assert len(script.requests) == (4 if preparation or combined else 3)
+            if multiple and not exhausted:
+                assert code == 74 and len(script.requests) == 4, (output, error, script.failures)
+                (workspace / "interrupt-second").unlink()
+                if second_history:
+                    (workspace / "interrupt-close").touch()
+                code, output, error = invoke("swarm", "resume", batch["id"], "--member", "1", "--generation", "2")
+                if second_history:
+                    assert code == 74 and len(script.requests) == 5, (output, error, script.failures)
+                    [handoff_stream] = journal.streams(str(workspace), "coding-context")
+                    assert handoff_stream["tail"] == 1
+                    (workspace / "interrupt-close").unlink()
+                    code, output, error = invoke("swarm", "resume", batch["id"], "--member", "1", "--generation", "3")
+            if exhausted:
+                assert code != 0 and len(script.requests) == 4, (output, error, script.failures)
+            else:
+                assert code == 0 and json.loads(output)["state"] == "completed", (output, error, script.failures)
+                assert len(script.requests) == (5 if second_history else 6 if multiple else 4 if preparation or combined else 3)
         assert not script.failures
 
         [turn] = journal.streams(str(workspace), "swarm-turn")
         events = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))
         refused = [event for event in events if event["kind"] == "attempt.pool_input_refused"]
-        assert [event["body"]["rejection"]["instance"] for event in refused] == (["peer"] if prior_charge else ["deepseek", "peer"])
+        assert [event["body"]["rejection"]["instance"] for event in refused[:2]] == (["peer"] if prior_charge else ["deepseek", "peer"])
+        assert len(refused) == (4 if multiple else 1 if prior_charge else 2)
         retries = [event for event in events if event["kind"] == "context.retry.prepared"]
         if prior_charge:
             assert not retries
             [blocked] = [event["body"] for event in events if event["kind"] == "recovery.blocked"]
             assert blocked["state"] == "budget_unconfirmed"
         else:
-            [retry] = retries
-            [rejected] = [event for event in events if event["kind"] == "attempt.context_rejected"]
-            assert rejected["body"]["pool_refusal_sequence"] == refused[-1]["seq"]
+            retry, *later = retries
+            rejected, *later_refusals = [event for event in events if event["kind"] == "attempt.context_rejected"]
+            assert rejected["body"]["pool_refusal_sequence"] == refused[1]["seq"]
             assert retry["body"]["rejection_sequence"] == rejected["seq"]
             if preparation:
                 assert rejected["body"]["rejection"]["preparation_source"] == "tool_feedback"
@@ -347,7 +399,36 @@ next_main()
                 assert set(retry["body"]["feedback"]) == {"current"}
             if combined:
                 assert retry["body"]["handoff"]["source_ids"]
-            assert events[-1]["kind"] == "turn.closed"
+            if multiple:
+                [second_refusal] = later_refusals
+                assert second_refusal["body"]["pool_refusal_sequence"] == refused[-1]["seq"]
+                if exhausted:
+                    assert not later
+                    [stop] = [event for event in events if event["kind"] == "context.retry.stopped"]
+                    assert stop["body"]["step"] == 4 and stop["body"]["code"] == "retry_exhausted"
+                else:
+                    [second_retry] = later
+                    assert second_retry["body"]["rejection_sequence"] == second_refusal["seq"]
+                    [resumed] = [event["body"] for event in events if event["kind"] == "attempt.started"
+                                 and event["body"].get("context_retry_sequence") == second_retry["seq"]
+                                 and event["body"]["step"] == 4]
+                    if second_history:
+                        previous_sources = retry["body"]["handoff"]["source_ids"]
+                        current_sources = second_retry["body"]["handoff"]["source_ids"]
+                        assert previous_sources == current_sources[:len(previous_sources)]
+                        assert len(current_sources) > len(previous_sources) and "context_handoff_sequence" not in resumed
+                    else:
+                        assert set(second_retry["body"]["feedback"]) == {"final"} and "handoff" not in second_retry["body"]
+                        assert resumed["context_handoff_sequence"] == retry["seq"]
+                    expected = second_retry if second_history else retry
+                    [handoff_stream] = journal.streams(str(workspace), "coding-context")
+                    [published] = list(journal.replay(str(workspace), "coding-context", handoff_stream["id"]))
+                    assert published["kind"] == "context.compacted"
+                    assert published["body"]["source_ids"] == expected["body"]["handoff"]["source_ids"]
+            else:
+                assert not later and not later_refusals
+            if not exhausted:
+                assert events[-1]["kind"] == "turn.closed"
         ledger = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)
         expected = ["settled"] * len(script.requests)
         if prior_charge:

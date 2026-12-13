@@ -1479,6 +1479,8 @@ def read_swarm(
         **({"worker_generation_budget": opened["worker_generation_budget"]} if "worker_generation_budget" in opened else {}),
         **({"owner_recovery": True} if owner_recovery and state == "open" else {}),
         **({"worker_compaction": compaction["policy"]["auto"]} if compaction else {}),
+        **({"max_context_retries": compaction["policy"]["max_context_retries"]}
+           if compaction and "max_context_retries" in compaction["policy"] else {}),
         **({"nested_reviewers": opened["nested_reviewers"]} if "nested_reviewers" in opened else {}),
         **({"nested_depth": opened["nested_depth"]} if "nested_depth" in opened else {}),
         **({"peer_tree_root": effect.get("root_batch", batch)} if opened.get("nested_peer_group") else {}),

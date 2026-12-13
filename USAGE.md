@@ -759,7 +759,7 @@ the exact read pages kept by each cut. `swarm receipt` can still open the
 original tool result. [Worker compaction options](#compact-recorded-swarm-worker-history)
 
 Set `reactive = true` in `[wairu.swarm_compaction]` to let a native streaming
-worker recover once per recorded turn after a definitive provider context
+worker recover once per recorded turn by default after a definitive provider context
 rejection. Wairu keeps the admitted route, current assignment, and tool
 feedback. It journals the smaller history cut before retrying. A second
 rejection or an unavailable cut stops the worker. `goal status` and
@@ -773,6 +773,13 @@ against the serving model window before sending. The batch pins the route and
 policy. A retry can shorten saved history or page the current tool output. Use
 `swarm usage BATCH --attempts` to see local preparation and native input
 refusals in the worker's attempt history.
+
+Set `max_context_retries` in `[wairu.swarm_compaction]` to allow a Lite worker
+to recover at more than one step in a recorded turn. The default is one. Each
+additional retry needs a later step, a settled earlier retry, and a verified local
+refusal before transport. `swarm status` shows the admitted limit when it exceeds
+one. `swarm timeline` links a later retry to any earlier history handoff it still
+uses.
 
 Fresh verified goal workers can use `glob` and `grep` in their assigned
 checkout when the workspace and persona permit them. A grep hit carries

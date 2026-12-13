@@ -211,8 +211,15 @@ async def _settled_candidate(client, receipts, step, request_text, options, *, w
     if worker and step and not task:
         opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages, required=True)
         task, task_id = opening.content, opening.id
+    current = receipts.rolling_cut
+    if worker and (prior_retry := receipts.context_retry_handoff):
+        current = {**prior_retry["handoff"], "saved_text_reads": prior_retry.get("saved_text_reads", ())}
+        if policy.get("preserve_worktree_reads"):
+            from wairu.sessions.worktree_read_context import quoted_worktree_reads
+
+            current["exact_read_pages"] = len(quoted_worktree_reads(current["text"]))
     decision = await _prepare_cut(
-        session, policy, receipts.rolling_cut, task, request_text, options,
+        session, policy, current, task, request_text, options,
         worker=worker, checkout=receipts.worker.checkout if policy.get("preserve_worktree_reads") else None,
         receipts=receipts, reactive_step=step, worker_task_id=task_id, assignment_pinned=assignment_pinned,
     )
@@ -277,6 +284,29 @@ async def _fit_native_retry(projection, options, compact_feedback, *, history_sa
     return {**projection, "feedback": feedback}
 
 
+async def _bind_retry_handoff(client, receipts, handoff, options, *, worker_options, assignment_pinned):
+    if handoff["storage"] != storage_binding(client):
+        raise UnsettledTurn("handoff_changed", "The context retry's saved conversation store changed")
+    prepared = {**options, "history_handoff": _handoff(handoff)}
+    if worker_options is not None and handoff.get("retain_assignment") and not assignment_pinned:
+        from wairu.sessions.headless_compaction import worker_assignment_guidance
+        from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
+
+        task = receipts.opened["prompt"]
+        steered = not task
+        if steered:
+            session = await client.get_session(receipts.opened["llmcore_session_id"])
+            opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages, required=True)
+            if opening.id not in handoff["source_ids"]:
+                raise UnsettledTurn("worker_input_changed", "The retry handoff differs from the saved opening instruction")
+            task = opening.content
+        guidance = worker_assignment_guidance(worker_options.get("request_guidance"), task, steered=steered)
+        if len(guidance.encode()) > MAX_GUIDANCE_BYTES:
+            raise UnsettledTurn("context_instructions_overflow", "The pinned worker assignment and guidance exceed the native limit")
+        prepared["request_guidance"] = guidance
+    return prepared
+
+
 async def recovery_options(client, receipts, step, request, options, *, compact_feedback=None,
                            worker_options=None, request_text=None, assignment_pinned=False):
     from llmcore.context import ChatInputRejection
@@ -298,13 +328,16 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
         fields = rejected["rejection"]
         image_rejection = "limits" in fields
         preparation = fields.get("preparation_source")
-        if retry and retry["rejection_sequence"] != rejected["sequence"]:
-            await stop_context_retry(receipts, step, RETRY_EXHAUSTED, code="retry_exhausted")
+        saved_retry = retry if retry and retry["step"] == step else None
+        if (saved_retry and saved_retry["rejection_sequence"] != rejected["sequence"]
+                or not saved_retry and not receipts.can_prepare_context_retry(step)):
+            await stop_context_retry(receipts, step, RETRY_EXHAUSTED, code="retry_exhausted",
+                                     not_sent=rejected.get("request_not_sent") is True)
         if request != rejected["request"]:
             await stop_context_retry(receipts, step, REQUEST_CHANGED, code="request_changed")
         if preparation and getattr(client, "supports_preparation_input_retry", False) is not True:
             raise UnsettledTurn("contract_changed", "This llmcore build cannot recheck a recorded preparation refusal")
-        if not retry:
+        if not saved_retry:
             feedback = await asyncio.to_thread(compact_feedback) if preparation == "tool_feedback" and compact_feedback else None
             if authorized and not rejected.get("request_not_sent"):
                 projection = {"target": authorized}
@@ -315,8 +348,14 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
                 headless = receipts.opened.get("headless_compaction") if receipts.headless_context else None
                 try:
                     if worker_options is not None:
+                        selection = worker_options
+                        if prior := receipts.context_retry_handoff:
+                            selection = await _bind_retry_handoff(
+                                client, receipts, prior["handoff"], worker_options,
+                                worker_options=worker_options, assignment_pinned=assignment_pinned,
+                            )
                         projection, history_savings = await _settled_candidate(
-                            client, receipts, step, request_text, worker_options, worker=True, assignment_pinned=assignment_pinned,
+                            client, receipts, step, request_text, selection, worker=True, assignment_pinned=assignment_pinned,
                         )
                     elif step and headless and not image_rejection and (
                         saved_text_reads_enabled(headless) or saved_commands_enabled(headless)
@@ -367,26 +406,9 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
             proof = local_input_proof(fields, limit)
         else:
             proof = ChatInputRejection(**fields)
-    if retry and (handoff := retry.get("handoff")):
-        if handoff["storage"] != storage_binding(client):
-            raise UnsettledTurn("handoff_changed", "The context retry's saved conversation store changed")
-        if worker_options is not None and handoff.get("retain_assignment") and not assignment_pinned:
-            from wairu.sessions.headless_compaction import worker_assignment_guidance
-            from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
-
-            task = receipts.opened["prompt"]
-            steered = not task
-            if steered:
-                session = await client.get_session(receipts.opened["llmcore_session_id"])
-                opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages, required=True)
-                if opening.id not in handoff["source_ids"]:
-                    raise UnsettledTurn("worker_input_changed", "The retry handoff differs from the saved opening instruction")
-                task = opening.content
-            guidance = worker_assignment_guidance(worker_options.get("request_guidance"), task, steered=steered)
-            if len(guidance.encode()) > MAX_GUIDANCE_BYTES:
-                raise UnsettledTurn("context_instructions_overflow", "The pinned worker assignment and guidance exceed the native limit")
-            options = {**options, "request_guidance": guidance}
-        options = {**options, "history_handoff": _handoff(handoff)}
+    if history_retry := receipts.context_retry_handoff:
+        options = await _bind_retry_handoff(client, receipts, history_retry["handoff"], options,
+                                            worker_options=worker_options, assignment_pinned=assignment_pinned)
     if retry and step == retry["step"] and (active := retry.get("active_handoff")):
         if active["store"] != storage_binding(client):
             raise UnsettledTurn("handoff_changed", "The active context retry's saved conversation store changed")
@@ -400,8 +422,8 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
 async def publish_recovered_handoff(client, receipts):
     from llmcore.context.history_handoff import resolve_history_handoff
 
-    retry = receipts.context_retry
-    if "handoff" not in retry or retry["step"] not in receipts.steps:
+    retry = receipts.context_retry_handoff
+    if not retry or retry["step"] not in receipts.steps:
         return
     body = retry["handoff"]
     source = body["source_session"]

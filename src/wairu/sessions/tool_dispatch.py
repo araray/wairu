@@ -6056,7 +6056,7 @@ class ToolDispatcher:
             if self._recorder and self._recorder.captures_ancestry and original_handoff:
                 local_cut = None
                 if worker_turn or receipts.headless_context or receipts.opened.get("headless_compaction"):
-                    local_cut = retry if retry and retry.get("handoff") else receipts.rolling_cut
+                    local_cut = receipts.context_retry_handoff or receipts.rolling_cut
                 if local_cut:
                     local_ancestry = await asyncio.to_thread(
                         self._recorder.capture_local_ancestry, receipts, local_cut, original_handoff,
@@ -6115,6 +6115,8 @@ class ToolDispatcher:
                     **({"pressure_sequence": pressure_sequence} if pressure_sequence else {}),
                     **({"rolling_cut_sequence": interactive_cut["sequence"]} if interactive_cut else {}),
                     **({"context_retry_sequence": retry_sequence} if retry_sequence else {}),
+                    **({"context_handoff_sequence": inherited_cut}
+                       if (inherited_cut := receipts.retained_context_handoff_sequence) else {}),
                     **({"handoff_feedback_reuse": feedback_reuse} if feedback_reuse else {}),
                     **({"replay_pin": replay_pin, "replay_parts": parts} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),

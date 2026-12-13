@@ -560,6 +560,12 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                 recovery = entries.get(context_retry, {})
                 if recovery.get("kind") == "context.retry.prepared" and recovery.get("step") == step and "rejection_sequence" in recovery:
                     entry["context_retry_sequence"] = context_retry
+            inherited_cut = body.get("context_handoff_sequence")
+            if "step" in entry and type(inherited_cut) is int and type(context_retry) is int and inherited_cut < context_retry:
+                history_retry = entries.get(inherited_cut, {})
+                if (history_retry.get("kind") == "context.retry.prepared" and history_retry.get("step", step) < step
+                        and history_retry.get("context_retry", {}).get("projection") == "history"):
+                    entry["context_handoff_sequence"] = inherited_cut
             schema_recovery = body.get("tool_schema_sequence")
             if "step" in entry and type(schema_recovery) is int and schema_recovery < tail:
                 recovery = entries.get(schema_recovery, {})
@@ -1294,6 +1300,7 @@ def format_timeline_entry(entry):
                        ("queued_recovered_at", "Undispatched request recovered at"),
                        ("retry_authorized_sequence", "Retry authorized at"), ("queue_recovery_sequence", "Queue recovery"),
                        ("rejection_sequence", "Context rejection"), ("context_retry_sequence", "Context retry preparation"),
+                       ("context_handoff_sequence", "Retained history handoff"),
                        ("preflight_sequence", "Local context refusal"), ("tool_schema_sequence", "Tool description recovery"),
                        ("pressure_sequence", "History compaction decision"),
                        ("rolling_cut_sequence", "Active history handoff"),
