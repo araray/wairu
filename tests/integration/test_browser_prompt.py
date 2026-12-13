@@ -28,13 +28,14 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.turn_submissions import next_submission
 
 pytestmark = pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+_BENCHMARKS = Path(__file__).resolve().parents[2] / "benchmarks"
 
 
 @pytest.mark.parametrize("engine", ["lite", "darwin"])
 async def test_browser_recovers_a_mixed_prompt_after_the_listener_loses_its_reply(tmp_path, monkeypatch, engine):
     pytest.importorskip("avui")
     monkeypatch.setenv("TERM", "xterm-256color")
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    monkeypatch.syspath_prepend(str(_BENCHMARKS))
     from replacement_interactive import Peer
 
     workspace = tmp_path / "project"
