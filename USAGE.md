@@ -13077,6 +13077,16 @@ It can cross its watermark before the token estimate does. The saved cut
 and watermarks survive `--resume-turn`. Check `wairu turn watch ID --once`
 or the private trace timeline for before and after estimates.
 
+Set `headless_tokenizer = "provider"` with `headless_threshold_tokens` to
+compare the original prompt and proposed cut using the serving tokenizer.
+For vLLM, set `rendered_chat_tokenizer = "auto"` on the selected provider.
+Wairu uses the saved route and reduces the token watermark when the serving
+window minus the response reserve is smaller. Set
+`headless_tokenizer_timeout_ms` to change the 5,000 ms comparison deadline.
+The JSONL stream and private timeline show provider counts and any fallback
+to local estimates. A saved cut or fallback applies to the same step after
+restart. Set `headless_tokenizer = "local"` for local estimates.
+
 When the byte policy reaches a watermark and cannot use a cut, the same
 watch shows `context.headless_compaction_skipped` with its reason and size
 estimates. The turn continues with its active history projection.

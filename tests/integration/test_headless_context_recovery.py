@@ -2333,6 +2333,164 @@ main()
     }))
 
 
+@pytest.mark.parametrize(("available", "guarded"), [
+    pytest.param(True, False, id="serving-cut"),
+    pytest.param(False, False, id="saved-fallback"),
+    pytest.param(True, True, id="guarded-serving-cut"),
+])
+def test_headless_rolling_tokenizer_survives_restart(tmp_path, available, guarded):
+    from llmcore.context.native_input import measure_native_input
+
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.trace_timeline import inspect_timeline
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    marker = "VERIFIER-SOURCE-42"
+    for name, output in (("history", "early " * 2100 + marker + " tail" * 700),
+                         ("check", "latest check succeeded " + "detail " * 500)):
+        (workspace / f"{name}.py").write_text(
+            'from pathlib import Path\n'
+            f'with Path("{name}.runs").open("a") as count: count.write("once\\n")\n'
+            f'print({output!r})\n'
+        )
+    task = "Run the history and current checks, then retrieve the verifier's exact marker."
+    serving_window = 13_300
+    reserve = 500
+    tokenizer_calls = []
+
+    def count(body):
+        return measure_native_input(body)[0] + 4600
+
+    def tokenize(body):
+        tokenizer_calls.append(body)
+        assert body["model"] == fixture.MODEL
+        if not available and fixture.native_feedback(body["messages"], "check"):
+            return fixture.HttpFailure(501, {"message": "Tokenizer unavailable"})
+        return {"count": count(body), "max_model_len": serving_window}
+
+    class Script:
+        lock = Lock()
+
+        def __init__(self):
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if feedback := fixture.native_feedback(messages, "page"):
+                assert marker in json.loads(feedback[-1][1])["data"]
+                return "Recovered the exact historical verifier marker."
+            if active := fixture.native_feedback(messages, "check"):
+                assert "latest check succeeded" in active[-1][1]
+                if not available:
+                    assert marker in fixture.native_feedback(messages, "history")[-1][1]
+                    return "Kept the verifier result with local token estimates."
+                if count(body) > serving_window - reserve:
+                    return fixture.HttpFailure(400, {"code": "context_length_exceeded"})
+                quote = next(json.loads(line) for item in messages for line in (item["content"] or "").splitlines()
+                             if line.startswith("{") and '"saved_command":' in line)
+                assert quote["result_for"] == "history" and marker not in quote["head"] + quote["tail"]
+                return "page", "read_saved_command", {
+                    "ref": quote["saved_command"], "part": "feedback", "offset": self.offset, "limit": len(marker),
+                }
+            if evidence := fixture.native_feedback(messages, "history"):
+                assert count(body) < serving_window - reserve
+                self.offset = evidence[-1][1].encode().index(marker.encode())
+                return "check", "run_command", {"command": shlex.join([sys.executable, "check.py"])}
+            return "history", "run_command", {"command": shlex.join([sys.executable, "history.py"])}
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    assert entry.is_file()
+    script = Script()
+    event = "context.headless_compacted" if available else "context.headless_tokenizer_fallback"
+    cut = f"""
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+record = CodingReceipts.add
+async def stop(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == {event!r} and kwargs.get('step') == 2:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = stop
+main()
+"""
+    with fixture.serve(script, tokenize=tokenize) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        with profile.open("a") as settings:
+            settings.write('\n[providers.serving]\ntype="vllm"\ntransport="httpx"\n'
+                           f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\n'
+                           'fallback_context_length=32768\nrendered_chat_tokenizer="auto"\n'
+                           f'[context_management]\nreserved_response_tokens={reserve}\n'
+                           '[wairu.compaction]\nkeep_recent=1\nheadless_threshold_tokens=16000\n'
+                           'headless_reopen_shell_commands=true\nheadless_tokenizer="provider"\n')
+        common = [*flags[:2], "--engine", "lite", "--provider", "serving", "--model", fixture.MODEL,
+                  "--allowed-tools", "run_command,read_saved_command", "--output-format", "jsonl"]
+        admission = []
+        if guarded:
+            cards = tmp_path / "cards"
+            cards.mkdir()
+            (cards / "serving.json").write_text(json.dumps({
+                "provider": "serving", "model_id": fixture.MODEL, "model_type": "chat",
+                "context": {"max_input_tokens": 32768, "max_output_tokens": 2048},
+                "pricing": {"per_million_tokens": {"input": 1, "output": 2}},
+            }))
+            with profile.open("a") as settings:
+                settings.write('auto="literal"\nreactive=true\n'
+                               f'[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n')
+            code, expired, output, error = fixture.invoke(
+                entry, [*flags[:2], "budget", "create", "--usd", "1", "--max-output-tokens", "100"], env, workspace, 30,
+            )
+            assert code == 0 and not expired, error
+            budget = json.loads(output)["budget_id"]
+            admission = ["--budget", budget]
+        stopped = fixture.invoke(
+            sys.executable, ["-B", "-c", cut, *common, *admission, "--record-turn", "-p", task], env, workspace, 40,
+        )
+        assert stopped[:2] == (-signal.SIGKILL, False) and len(script.requests) == 2, (stopped[2:], script.failures)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        prior_counts = len(tokenizer_calls)
+        profile.write_text(profile.read_text().replace('headless_tokenizer="provider"', 'headless_tokenizer="local"'))
+        trace = tmp_path / "resume.jsonl"
+        code, expired, output, error = fixture.invoke(
+            entry, [*common, "--resume-turn", turn["id"], "--trace-file", str(trace)], env, workspace, 40,
+        )
+        if guarded and code == 0:
+            budget_code, budget_expired, budget_output, budget_error = fixture.invoke(
+                entry, [*flags[:2], "budget", "show", budget, "--attempts"], env, workspace, 30,
+            )
+            assert budget_code == 0 and not budget_expired, budget_error
+            attempts = json.loads(budget_output)["attempts"]
+            assert len(attempts) == len(script.requests) == 4 and {attempt["state"] for attempt in attempts} == {"settled"}
+    assert code == 0 and not expired and not script.failures, (output, error, script.failures)
+    assert (workspace / "history.runs").read_text() == (workspace / "check.runs").read_text() == "once\n"
+    frames = [json.loads(line) for line in output.splitlines()]
+    [decision] = [frame for frame in frames if frame["type"] == event and frame["step"] == 2]
+    assert decision["replayed"]
+    timeline = inspect_timeline([trace], journal=journal, workspace=str(workspace))["events"]
+    assert not any(row["kind"] == "attempt.context_rejected" for row in timeline)
+    [record] = [row for row in timeline if row["kind"] == event and row["step"] == 2]
+    if available:
+        assert len(script.requests) == 4
+        assert record["tokenizer_window"] == serving_window and record["tokenizer_reserve"] == reserve
+        assert record["before_tokens"] > record["watermark_tokens"] == serving_window - reserve >= record["after_tokens"]
+        projected = tokenizer_calls[prior_counts - 1]
+        assert script.requests[2]["body"]["messages"] == projected["messages"]
+        assert script.requests[2]["body"]["tools"] == projected["tools"]
+        assert sum(bool(fixture.native_feedback(body["messages"], "check")) for body in tokenizer_calls[:prior_counts]) == 2
+        assert all(fixture.native_feedback(body["messages"], "page") for body in tokenizer_calls[prior_counts:])
+    else:
+        assert record["reason"] == "unavailable" and len(tokenizer_calls) == prior_counts and len(script.requests) == 3
+
+
 def test_vllm_serving_count_drives_combined_retry_after_restart(tmp_path):
     from llmcore.context.native_input import measure_native_input
 

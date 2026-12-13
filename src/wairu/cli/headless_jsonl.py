@@ -15,8 +15,8 @@ from functools import partial
 from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
 from wairu.sessions.context_retry_evidence import project_context_retry_stop
 from wairu.sessions.headless_compaction import (
-    HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, ROLLING_SKIP_EVENTS, WORKER_COMPACTION_EVENT,
-    WORKER_TOKENIZER_FALLBACK_EVENT, WORKER_TOKENIZER_FALLBACK_REASONS,
+    HEADLESS_COMPACTION_EVENT, HEADLESS_TOKENIZER_FALLBACK_EVENT, INTERACTIVE_COMPACTION_EVENT,
+    ROLLING_SKIP_EVENTS, ROLLING_TOKENIZER_FALLBACK_REASONS, WORKER_COMPACTION_EVENT, WORKER_TOKENIZER_FALLBACK_EVENT,
 )
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
 from wairu.sessions.live_response import VisibleResponse
@@ -378,7 +378,7 @@ class HeadlessJsonl:
             self.emit(f"swarm.{kind}", step=step, **origin, **context_pressure_fields(body))
         elif kind == WORKER_TOKENIZER_FALLBACK_EVENT:
             reason = body.get("reason")
-            if isinstance(reason, str) and reason in WORKER_TOKENIZER_FALLBACK_REASONS:
+            if isinstance(reason, str) and reason in ROLLING_TOKENIZER_FALLBACK_REASONS:
                 self.emit(f"swarm.{kind}", step=step, **origin, reason=reason)
         elif kind == "attempt.started":
             self._worker_requests[key] = at
@@ -504,6 +504,10 @@ class CodingFrames:
         elif kind in ("context.pressure", HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, *ROLLING_SKIP_EVENTS):
             self.emit(kind, **origin, **context_pressure_fields(body),
                       **({"step": body["step"]} if kind != "context.pressure" else {}))
+        elif kind == HEADLESS_TOKENIZER_FALLBACK_EVENT:
+            reason = body.get("reason")
+            if isinstance(reason, str) and reason in ROLLING_TOKENIZER_FALLBACK_REASONS:
+                self.emit(kind, **origin, step=body["step"], reason=reason)
         elif kind == HEADLESS_PROMPT_EVENT and (recall := headless_recall_summary(body)) is not None:
             self.emit("context.memory_recall", **origin, **recall)
         elif kind == "attempt.not_sent":

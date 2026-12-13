@@ -747,15 +747,18 @@ def print_command(
         headless_context = None
         headless_compaction = None
         direct_input_window = False
-        compact_tool_annotations = (
-            record_turn and direct_route and effective_engine == "lite" and budget is None and pool is None
-            and compact_tool_annotations_from_config(protocol_section)
-        )
         settings = wairu_config.get("compaction")
         if record_turn:
             from wairu.sessions.headless_compaction import headless_compaction_policy
 
             headless_compaction = headless_compaction_policy(settings)
+            if ((headless_compaction or {}).get("native_tokenizer") and resume_turn is None
+                    and effective_engine == "lite" and budget is None and pool is None):
+                direct_route = True
+        compact_tool_annotations = (
+            record_turn and direct_route and effective_engine == "lite" and budget is None and pool is None
+            and compact_tool_annotations_from_config(protocol_section)
+        )
         if (record_turn and isinstance(settings, dict)
                 and (settings.get("reactive") or "max_context_retries" in settings)):
             from wairu.sessions.automatic_compaction import compaction_policy

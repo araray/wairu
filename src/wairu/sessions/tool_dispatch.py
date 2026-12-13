@@ -5698,12 +5698,15 @@ class ToolDispatcher:
             options = self._project_feedback(options, offloaded["feedback"])
             if self._recorder:
                 self._recorder.receipt("feedback.offloaded", offloaded["sequence"])
-        if policy := receipts.opened.get("headless_compaction"):
+        headless_rolling = receipts.opened.get("headless_compaction")
+        if headless_rolling:
             from wairu.sessions.coding_handoff import supports_handoff
 
             if not self.supports_planning() or not supports_handoff(self._llmcore):
                 raise UnsettledTurn("context_recovery_unavailable", "Headless compaction needs native tool feedback and handoffs")
-            options = await rolling_compaction_options(self._llmcore, receipts, step, request_text, options, policy)
+            if not headless_rolling.get("native_tokenizer"):
+                options = await rolling_compaction_options(self._llmcore, receipts, step, request_text, options, headless_rolling)
+                headless_rolling = None
         interactive_compaction = receipts.opened.get("interactive_compaction")
         if interactive_compaction and not self.supports_interactive_compaction():
             raise UnsettledTurn("context_recovery_unavailable", "Interactive compaction requires llmcore active history handoffs")
@@ -5894,6 +5897,11 @@ class ToolDispatcher:
                 else:
                     attempt_text = f"{pinned_assignment}\n\n{attempt_text}"
             worker_options = prepared_options if worker_turn and reactive else None
+            if headless_rolling:
+                prepared_options = await rolling_compaction_options(
+                    self._llmcore, receipts, step, attempt_text, prepared_options, headless_rolling,
+                    reserved_output_tokens=self._spend_guard.output_limit if self._spend_guard else 0,
+                )
             if worker_compaction:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, worker_compaction, worker=True,
@@ -5905,7 +5913,7 @@ class ToolDispatcher:
                 )
             if reactive:
                 input_options = (prepared_options if receipts.steering_enabled or reviews is not None or selection
-                                 or interactive_compaction or worker_turn else options)
+                                 or headless_rolling or interactive_compaction or worker_turn else options)
                 request = request_fingerprint(
                     attempt_text if pinned_assignment is not None else request_text, runtime_digest, input_options,
                 )

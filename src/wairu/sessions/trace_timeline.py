@@ -32,13 +32,15 @@ from wairu.sessions.council_memo import (
 from wairu.sessions.headless_compaction import (
     HEADLESS_COMPACTION_EVENT,
     HEADLESS_COMPACTION_SKIPPED,
+    HEADLESS_TOKENIZER_FALLBACK_EVENT,
     INTERACTIVE_COMPACTION_EVENT,
     INTERACTIVE_COMPACTION_SKIPPED,
     ROLLING_COMPACTION_EVENTS,
     ROLLING_SKIP_EVENTS,
+    ROLLING_TOKENIZER_FALLBACK_EVENTS,
+    ROLLING_TOKENIZER_FALLBACK_REASONS,
     WORKER_COMPACTION_EVENT,
     WORKER_TOKENIZER_FALLBACK_EVENT,
-    WORKER_TOKENIZER_FALLBACK_REASONS,
 )
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
 from wairu.sessions.hooks import valid_hook_outcome
@@ -144,6 +146,7 @@ _CODING_LABELS = {
     INTERACTIVE_COMPACTION_SKIPPED: "Active turn history compaction skipped",
     WORKER_COMPACTION_EVENT: "Worker history compacted",
     WORKER_TOKENIZER_FALLBACK_EVENT: "Worker tokenizer fell back to local estimates",
+    HEADLESS_TOKENIZER_FALLBACK_EVENT: "Headless turn used local token estimates",
     "context.retry.prepared": "Context retry prepared",
     "context.retry.stopped": "Context retry stopped",
     "approval.requested": "Approval requested",
@@ -551,9 +554,9 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
             entry["feedback_guidance_bytes"] = size
         if kind in ("context.pressure", *ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS):
             entry.update(context_pressure_fields(body))
-        if kind == WORKER_TOKENIZER_FALLBACK_EVENT:
+        if kind in ROLLING_TOKENIZER_FALLBACK_EVENTS:
             reason = body.get("reason")
-            if isinstance(reason, str) and reason in WORKER_TOKENIZER_FALLBACK_REASONS:
+            if isinstance(reason, str) and reason in ROLLING_TOKENIZER_FALLBACK_REASONS:
                 entry["reason"] = reason
         if kind == "attempt.started":
             if "step" in entry:
@@ -1234,7 +1237,7 @@ def format_timeline_entry(entry):
     if recall := entry.get("memory_recall"):
         detail = f" · {recall['retrieval_time_ms']:,} ms retrieval" if "retrieval_time_ms" in recall else ""
         lines.append(f"  Memory recall · {recall['status'].replace('_', ' ')} · {recall['selected_items']} items{detail}")
-    if entry["kind"] == WORKER_TOKENIZER_FALLBACK_EVENT and "reason" in entry:
+    if entry["kind"] in ROLLING_TOKENIZER_FALLBACK_EVENTS and "reason" in entry:
         lines.append(f"  Tokenizer · {entry['reason'].replace('_', ' ')}")
     if entry["kind"] in ("context.pressure", *ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS):
         if entry["kind"] in ROLLING_SKIP_EVENTS and "outcome" in entry:

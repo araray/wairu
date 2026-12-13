@@ -6,7 +6,9 @@ import re
 from collections.abc import Mapping
 
 from wairu.sessions.automatic_compaction import compaction_policy
-from wairu.sessions.headless_compaction import ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE
+from wairu.sessions.headless_compaction import (
+    DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS, ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE,
+)
 from wairu.sessions.worktree_read_context import (
     BATCHED_WORKTREE_HISTORY,
     COALESCED_WORKTREE_HISTORY,
@@ -19,7 +21,6 @@ DEFAULT_CONTINUATION_TOKENS = 6000
 DEFAULT_WORKTREE_ROLLING_TOKENS = 24000
 DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES = 8192
 DEFAULT_WORKTREE_CONTINUATION_HANDOFF_BYTES = 16384
-DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS = 5000
 DEFAULT_OPENING_FIT_ATTEMPTS = 3
 MAX_OPENING_FIT_ATTEMPTS = 8
 _ROLLING_WATERMARKS = {"rolling_threshold_tokens", "rolling_threshold_bytes"}
