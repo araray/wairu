@@ -19,7 +19,7 @@ import pytest
 
 @contextmanager
 def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=None, structured=False,
-                   structured_cutoff=False, respond=None, settings=""):
+                   structured_cutoff=False, respond=None, settings="", primary_serves=False, verifier=None):
     from llmcore.api import LLMCore
 
     if not getattr(LLMCore, "supports_saved_guarded_streams", False):
@@ -49,7 +49,7 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
                 respond(self, wire)
                 return
             assert wire["stream"] is True and wire["stream_options"] == {"include_usage": True}
-            if pool and wire["model"] == "deepseek-chat":
+            if pool and wire["model"] == "deepseek-chat" and not primary_serves:
                 body = b'{"error":{"message":"Rate limit","type":"rate_limit_error"}}'
                 self.send_response(429)
                 self.send_header("Content-Type", "application/json")
@@ -58,9 +58,9 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            assert wire["model"] == model
+            assert wire["model"] in ({model, "deepseek-chat"} if primary_serves else {model})
             assert wire.get("max_completion_tokens", wire.get("max_tokens")) == 100
-            header = {"id": "native", "object": "chat.completion.chunk", "created": 1, "model": model}
+            header = {"id": "native", "object": "chat.completion.chunk", "created": 1, "model": wire["model"]}
 
             def chunk(delta, finish=None):
                 return {**header, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
@@ -76,8 +76,15 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
             elif "Check the budget again." in query:
                 assert "Keep other files untouched." in query
                 frames = [chunk({"content": "Budget still active."}, "stop")]
+            elif feedback and feedback[-1]["tool_call_id"] == "edit" and verifier:
+                frames = [
+                    chunk({"tool_calls": [{"index": 0, "id": "verify", "type": "function", "function": {
+                        "name": "run_command", "arguments": json.dumps({"command": verifier}),
+                    }}]}),
+                    chunk({}, "tool_calls"),
+                ]
             elif feedback:
-                assert feedback[-1]["tool_call_id"] == "edit"
+                assert feedback[-1]["tool_call_id"] == ("verify" if verifier else "edit")
                 assert source.read_text() == updated
                 result = first_answer if structured else "Updated the fixture."
                 frames = [chunk({"content": result}, "length" if structured_cutoff else "stop")]
@@ -1435,6 +1442,23 @@ if cut == "after-journal":
     CodingReceipts.add = pause_at_journal
 elif cut in ("before-first-admission", "before-next-admission"):
     BudgetGuard.admit = pause_before_admission
+elif cut == "pool-refusal":
+    from llmcore.memory.manager import MemoryManager
+
+    prepare_context = MemoryManager.prepare_context
+
+    async def limit_primary(self, **kwargs):
+        if kwargs["provider_name"] == "deepseek-primary" and kwargs.get("required_tool_result_ids"):
+            kwargs["local_context_limit"] = 128
+        return await prepare_context(self, **kwargs)
+
+    async def pause_after_refusal(self, kind, key, **kwargs):
+        await add(self, kind, key, **kwargs)
+        if kind == "attempt.pool_input_refused":
+            await wait_at_cut()
+
+    MemoryManager.prepare_context = limit_primary
+    CodingReceipts.add = pause_after_refusal
 else:
     SessionManager.save_session = pause_at_save
 if os.environ.get("WAIRU_TEST_INTERACTIVE"):
@@ -1493,6 +1517,105 @@ def kill_at_spend_cut(harness, cut, args, *, interactive=False, expected_calls=1
             child.kill()
         child.wait(timeout=10)
         child.stdout.close()
+
+
+@pytest.mark.parametrize("surface", ["headless", "avui", "headless-verifier"])
+def test_capped_foreground_pool_resumes_the_saved_edit_feedback(tmp_path, surface):
+    from benchmarks.replacement import native_feedback
+    from llmcore.sessions.completion import pooled_spend_attempt
+    from wairu.sessions.journal import SessionJournal
+
+    interactive = surface == "avui"
+    verifier = None
+    if surface == "headless-verifier":
+        verifier = shlex.join((sys.executable, "-B", "verify.py"))
+        (tmp_path / "verify.py").write_text(
+            "from pathlib import Path\n"
+            "assert Path('fixture.py').read_text() == 'answer = 1\\n'\n"
+            "with Path('verified').open('a') as marker: marker.write('verified\\n')\n",
+        )
+    if interactive:
+        pytest.importorskip("avui")
+    with guarded_coding(
+        tmp_path, "kimi", "moonshot-v1-8k", pool=True, primary_serves=True,
+        settings="coding_pool_input_limit=8000\n", verifier=verifier,
+    ) as harness:
+        cli = harness.cli
+        budget = cli("budget", "create", "--usd", "2", "--max-output-tokens", "100")["budget_id"]
+        spending = ["--budget", budget, "--pool", "review"]
+        prompt = "Set the fixture answer to one."
+        allowed = "edit_file,run_command" if verifier else "edit_file"
+        headless = ["--engine", "lite", "--allowed-tools", allowed, "--output-format", "json"]
+        terminal = ["run", "--engine", "lite", "--tui-backend", "avui"]
+        if not interactive:
+            check = ["--require-check", verifier, "--reserve-check-round", "--max-tool-rounds", "2"] if verifier else []
+            kill_at_spend_cut(
+                harness, "pool-refusal", [*headless, *check, "--record-turn", *spending, "--print", prompt], edited=True,
+            )
+        else:
+            from replacement_interactive import Peer
+
+            command = [*harness.exe[:2], CUT_SCRIPT, *harness.exe[3:], *terminal, "--record-turns",
+                       "--session", "owner", *spending]
+            with Peer(command, {**harness.env, "WAIRU_TEST_CUT": "pool-refusal"}, tmp_path, 45,
+                      tmp_path / "before-pool-refusal.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send((prompt + "\r").encode())
+                peer.terminal(b"/allow 1")
+                peer.send(b"/allow 1\r")
+                deadline = time.monotonic() + 30
+                while not (tmp_path / "at-settlement-cut").exists():
+                    assert peer.process.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.02)
+                peer.kill()
+        assert harness.source.read_text() == harness.updated
+        assert [call["model"] for call in harness.calls] == ["deepseek-chat"]
+
+        workspace = str(tmp_path)
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        [identity] = journal.streams(workspace, "coding")
+        turn = identity["id"]
+        recovery = cli("turn", "recovery", turn, "--json")["recovery"]
+        assert recovery["state"] == "unadmitted" and recovery["retry_eligible"] is False
+        proof = recovery["pool_input_preflight"]
+        assert proof["instance"] == "deepseek-primary" and proof["preparation_source"] == "tool_feedback"
+        assert proof["input_tokens"] > proof["input_limit"] == 0
+
+        with harness.config.open() as config:
+            updated = config.read().replace("coding_pool_input_limit=8000", "coding_pool_input_limit=0")
+        harness.config.write_text(updated)
+        if not interactive:
+            answer = cli(*headless, "--resume-turn", turn)
+            assert answer["response"] == "Updated the fixture."
+            if verifier:
+                assert answer["required_check"]["status"] == "passed"
+                assert (tmp_path / "verified").read_text() == "verified\n"
+        else:
+            with Peer([*harness.exe, *terminal, "--resume-turn", turn], harness.env, tmp_path, 45,
+                      tmp_path / "after-pool-refusal.log") as peer:
+                peer.terminal(b"Updated the fixture.")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+        assert harness.source.read_text() == harness.updated
+        assert len(harness.calls) == (3 if verifier else 2)
+        assert [call["model"] for call in harness.calls[:2]] == ["deepseek-chat", "moonshot-v1-8k"]
+        [assistant, result] = native_feedback(harness.calls[1]["messages"], "edit")
+        assert assistant == ("call", "edit_file") and result[0] == "reply" and result[2] is False
+        events = journal.events(workspace, "coding", turn)
+        assert sum(event["kind"] == "effect.started" for event in events) == (2 if verifier else 1)
+        [refusal] = [event for event in events if event["kind"] == "attempt.pool_input_refused"]
+        assert refusal["seq"] == proof["at"]
+        starts = [event["body"] for event in events if event["kind"] == "attempt.started" and event["body"]["step"] == 1]
+        original, resumed = starts
+        assert original["replay_pin"] == resumed["replay_pin"]
+        assert original["completion"]["session"] == resumed["completion"]["session"]
+        balance = cli("budget", "show", budget, "--attempts")
+        assert [charge["state"] for charge in balance["attempts"]] == ["settled"] * len(harness.calls)
+        ledger_ids = {charge["id"] for charge in balance["attempts"]}
+        for attempt in starts:
+            assert pooled_spend_attempt(
+                attempt["completion"]["key"], "review", "deepseek-primary", "deepseek-chat",
+            ) not in ledger_ids
 
 
 @pytest.mark.parametrize(("pool", "previous_admission"), [
