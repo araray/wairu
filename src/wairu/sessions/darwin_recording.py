@@ -65,6 +65,7 @@ _HEADLESS_STREAM_VERSIONS = (DARWIN_HEADLESS_STREAM_VERSION, DARWIN_HEADLESS_STR
                              DARWIN_HEADLESS_SWARM_STREAM_VERSION)
 _DARWIN_TEST_OUTPUT_OFFSET = 16
 _DARWIN_VITEST_OUTPUT_OFFSET = 32
+_DARWIN_INPUT_LIMIT_OFFSET = 128
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
 DARWIN_HOOK_SKIPPED = "darwin.hook.skipped"
@@ -86,13 +87,16 @@ _SKIPPED_UNSTARTED_HOOK_GUIDANCE = (
 
 
 def _base_recording_version(version: int | None) -> int | None:
-    if type(version) is int:
-        for guarded in _EXTENDED_GUARDED_VERSIONS:
-            if version in (guarded, guarded + _DARWIN_VITEST_OUTPUT_OFFSET):
-                return guarded
-    if type(version) is int and version > _DARWIN_VITEST_OUTPUT_OFFSET:
+    if type(version) is not int:
+        return version
+    if version >= _DARWIN_INPUT_LIMIT_OFFSET:
+        version -= _DARWIN_INPUT_LIMIT_OFFSET
+    for guarded in _EXTENDED_GUARDED_VERSIONS:
+        if version in (guarded, guarded + _DARWIN_VITEST_OUTPUT_OFFSET):
+            return guarded
+    if version > _DARWIN_VITEST_OUTPUT_OFFSET:
         return version - _DARWIN_VITEST_OUTPUT_OFFSET
-    if type(version) is int and version > _DARWIN_TEST_OUTPUT_OFFSET:
+    if version > _DARWIN_TEST_OUTPUT_OFFSET:
         return version - _DARWIN_TEST_OUTPUT_OFFSET
     return version
 
@@ -250,6 +254,8 @@ class DarwinRecording:
         from wairu.sessions.required_check import ShellTestPolicy
 
         version = self.opening.get("version", 0)
+        if version >= _DARWIN_INPUT_LIMIT_OFFSET:
+            version -= _DARWIN_INPUT_LIMIT_OFFSET
         if version in _EXTENDED_GUARDED_VERSIONS:
             return ShellTestPolicy.STANDARD
         if version > _DARWIN_VITEST_OUTPUT_OFFSET:
@@ -366,7 +372,9 @@ class DarwinRecording:
                 elif {"private_council_scope", "private_council_deadline"} & body.keys():
                     raise ValueError("Unexpected Council authority in this headless Darwin recording.")
             config = body.get("darwin_config", {})
-            phase_input_limit(config)
+            limited_input = body["version"] >= _DARWIN_INPUT_LIMIT_OFFSET
+            if bool(phase_input_limit(config)) != limited_input:
+                raise ValueError("The Darwin recording version and native input limit disagree.")
             if "reviewed_edit_preview_bytes" in config:
                 from wairu.sessions.darwin_approval import edit_preview_bytes
 
@@ -384,7 +392,7 @@ class DarwinRecording:
                 or config.get("repl_observe_file_edits") is not True
             ):
                 raise ValueError("Invalid recorded terminal Darwin grouped patch policy.")
-            if version != body["version"]:
+            if version != body["version"] - (_DARWIN_INPUT_LIMIT_OFFSET if limited_input else 0):
                 from wairu.sessions.required_check import valid_check_command
 
                 if (not isinstance(arguments := body.get("verifier_arguments"), dict)
@@ -854,6 +862,9 @@ class DarwinRecording:
 
         if body.get("verifier_arguments") is not None:
             version += _DARWIN_VITEST_OUTPUT_OFFSET
+        if phase_input_limit(body.get("darwin_config", {})):
+            # Older readers must fail closed instead of resuming without the pinned limit.
+            version += _DARWIN_INPUT_LIMIT_OFFSET
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,
