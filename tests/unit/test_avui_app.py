@@ -3324,7 +3324,6 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
     import struct
     import subprocess
     import time
-    from pathlib import Path
 
     fcntl = pytest.importorskip("fcntl")
     pty = pytest.importorskip("pty")
