@@ -1139,7 +1139,14 @@ interactive_threshold_bytes = 128000
 keep_recent = 8
 ```
 
-Use `interactive_threshold_tokens` for an additional local token watermark.
+Use `interactive_threshold_tokens` for an additional token watermark.
+Set `interactive_tokenizer = "provider"` to use that route's tokenizer for
+active-turn continuations. Select an exact route with `/model INSTANCE:MODEL`
+or launch with `--model INSTANCE:MODEL`. For vLLM, set
+`rendered_chat_tokenizer = "auto"` on the provider. A pinned guarded route
+also works. Set `interactive_tokenizer_timeout_ms` to change the 5,000 ms
+comparison deadline. The active turn keeps the measured cut or a recorded
+fallback to local estimates through restart.
 With `auto = "literal"` or `auto = "model"`, the byte watermark also applies
 to the opening request. Wairu measures replay of completed-turn history
 before sending the new prompt. A cut can trigger on bytes while the

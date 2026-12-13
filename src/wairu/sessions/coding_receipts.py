@@ -37,6 +37,7 @@ from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR
 from wairu.sessions.headless_compaction import (
     INTERACTIVE_COMPACTION_EVENT,
     INTERACTIVE_COMPACTION_SKIPPED,
+    INTERACTIVE_TOKENIZER_FALLBACK_EVENT,
     ROLLING_COMPACTION_EVENTS,
     ROLLING_SKIP_EVENTS,
     ROLLING_TOKENIZER_FALLBACK_EVENTS,
@@ -1135,11 +1136,13 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid recorded headless compaction policy")
             elif "headless_compaction" in body:
                 raise ValueError("Unsupported headless compaction profile")
-            if "interactive_compaction" in body and (
-                self.stream_category != "coding" or not body.get("parent_session") or version not in _INTERACTIVE_VERSIONS
-                or not valid_headless_compaction_policy(body["interactive_compaction"])
-            ):
-                raise ValueError("Invalid interactive rolling compaction policy")
+            if "interactive_compaction" in body:
+                policy, route = body["interactive_compaction"], body.get("options", {})
+                if (self.stream_category != "coding" or not body.get("parent_session") or version not in _INTERACTIVE_VERSIONS
+                        or not valid_headless_compaction_policy(policy, provider_tokenizer=True, interactive=True)
+                        or ("tokenizer_destination" in policy and ("budget_id" in body or not isinstance(route, dict)
+                            or route.get("manual_route") is not True or not route.get("provider") or not route.get("model")))):
+                    raise ValueError("Invalid interactive rolling compaction policy")
             if structured_interactive or version in STRUCTURED_CODING_VERSIONS.values():
                 self.response_schema = ResponseSchema.from_record(body.get("response_schema"))
             elif "response_schema" in body:
@@ -3495,7 +3498,7 @@ class CodingReceipts(JournalWriter):
         """Pure structural validation shared by append-time checks and replay."""
         fallback = kind in ROLLING_TOKENIZER_FALLBACK_EVENTS
         worker = kind in (WORKER_COMPACTION_EVENT, WORKER_TOKENIZER_FALLBACK_EVENT)
-        interactive = kind in (INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED)
+        interactive = kind in (INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED, INTERACTIVE_TOKENIZER_FALLBACK_EVENT)
         skipped = kind in ROLLING_SKIP_EVENTS
         policy = (worker_rolling_policy(self.opened) if worker else
                   self.opened.get("interactive_compaction" if interactive else "headless_compaction"))

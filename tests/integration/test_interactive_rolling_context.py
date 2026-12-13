@@ -3,6 +3,7 @@
 import inspect
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +21,202 @@ from wairu.sessions.headless_compaction import (
 )
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.turn_steering import queue_steering
+
+
+@pytest.mark.parametrize(("available", "guarded"), [
+    pytest.param(True, False, id="serving-cut"),
+    pytest.param(False, False, id="local-fallback"),
+    pytest.param(True, True, id="guarded-serving-cut"),
+])
+def test_avui_serving_tokenizer_recovers_the_saved_decision(tmp_path, monkeypatch, available, guarded):
+    from llmcore.context.native_input import measure_native_input
+
+    from benchmarks import replacement as fixture
+
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "archived.txt"
+    marker, active_marker = "ARCHIVED-SOURCE-147", "CURRENT-SOURCE-27"
+    source.write_text("Earlier settled evidence.\n" * 72 + marker + "\n" + "Later settled evidence.\n" * 60)
+    (workspace / "current.txt").write_text(active_marker + "\n" + "More current evidence.\n" * 62)
+    prompt = "Read both files and recover the exact archived source marker."
+    final = "Recovered the exact archived source marker."
+    reserve = 500
+    probes = []
+
+    def count(body):
+        return measure_native_input(body)[0] + 4600
+
+    class Script(fixture.CodingScript):
+        window = None
+        refused = False
+
+        def observe_window(self, body):
+            if self.window is None:
+                self.window = count(body) + reserve + 64
+            return self.window
+
+        def answer(self, body):
+            messages = body["messages"]
+            if fixture.TITLE in json.dumps(messages) and not body.get("tools"):
+                return super().answer(body)
+            step = len(self.checks)
+            self.checks.append(step)
+            if step == 0:
+                return "archive", "read_file_ranges", {"ranges": [{"path": "archived.txt", "limit": 133}]}
+            if step == 1:
+                self.original = fixture.native_feedback(messages, "archive")[-1][1].encode()
+                self.offset = self.original.index(marker.encode())
+                assert count(body) < self.observe_window(body) - reserve
+                return "current", "read_file_ranges", {"ranges": [{"path": "current.txt", "limit": 63}]}
+            if step == 2:
+                assert active_marker in fixture.native_feedback(messages, "current")[-1][1]
+                assert sum(row["role"] == "user" and row.get("content") == prompt for row in messages) == 1
+                if not available:
+                    assert fixture.native_feedback(messages, "archive")[-1][1].encode() == self.original
+                    return final
+                if count(body) > self.window - reserve:
+                    self.refused = True
+                    return fixture.HttpFailure(400, {"code": "context_length_exceeded"})
+                assert not fixture.native_feedback(messages, "archive")
+                [quote] = [row for message in messages for line in (message.get("content") or "").splitlines()
+                           if line.startswith("{") and "saved_text" in (row := json.loads(line))]
+                return "saved", "read_saved_text", {"ref": quote["saved_text"], "offset": self.offset, "limit": len(marker)}
+            assert step == 3
+            page = json.loads(fixture.native_feedback(messages, "saved")[-1][1])
+            assert page["data"] == marker and page["data"].encode() == self.original[page["start"]:page["end"]]
+            return final
+
+    script = Script("wairu", workspace)
+
+    def tokenize(body):
+        probes.append(body)
+        if not available and fixture.native_feedback(body["messages"], "current"):
+            return fixture.HttpFailure(501, {"message": "Tokenization is unavailable"})
+        return {"count": count(body), "max_model_len": script.observe_window(body)}
+
+    decision_kind = "context.interactive_compacted" if available else "context.interactive_tokenizer_fallback"
+    crash = f"""
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+record = CodingReceipts.add
+async def stop(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == {decision_kind!r} and kwargs.get('step') == 2:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = stop
+next_main()
+"""
+    with fixture.serve(script, tokenize=tokenize) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["TERM"] = "xterm-256color"
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        with profile.open("a") as settings:
+            settings.write('\n[providers.serving]\ntype="vllm"\ntransport="httpx"\n'
+                           f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\n'
+                           'fallback_context_length=32768\nrendered_chat_tokenizer="auto"\n'
+                           f'[context_management]\nreserved_response_tokens={reserve}\n'
+                           '[wairu.plugins.files]\nbatch_reads=true\n'
+                           '[wairu.compaction]\nkeep_recent=1\ninteractive_threshold_tokens=16000\n'
+                           'interactive_reopen_text_reads=true\ninteractive_tokenizer="provider"\n')
+        traces = workspace / "traces"
+        traces.mkdir()
+        command = [*flags[:2], "run", "--engine", "lite", "--tui-backend", "avui", "--trace-dir", str(traces), "--trace-context"]
+        launch = [*command, "--record-turns", "--model", f"serving:{fixture.MODEL}"]
+        if guarded:
+            cards = tmp_path / "cards"
+            cards.mkdir()
+            (cards / "serving.json").write_text(json.dumps({
+                "provider": "serving", "model_id": fixture.MODEL, "model_type": "chat",
+                "context": {"max_input_tokens": 32768, "max_output_tokens": 2048},
+                "pricing": {"per_million_tokens": {"input": 1, "output": 2}},
+            }))
+            with profile.open("a") as settings:
+                settings.write('auto="literal"\nreactive=true\n'
+                               f'[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n')
+            code, expired, output, error = fixture.invoke(
+                entry, [*flags[:2], "budget", "create", "--usd", "1", "--max-output-tokens", "100"], env, workspace, 30,
+            )
+            assert code == 0 and not expired, error
+            budget = json.loads(output)["budget_id"]
+            launch.extend(("--budget", budget))
+        with Peer([sys.executable, "-B", "-c", crash, *launch], env, workspace, 50, tmp_path / "before.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(prompt.encode() + b"\r")
+            while peer.process.poll() is None and not script.refused and not script.failures:
+                try:
+                    peer.read("the saved tokenizer decision")
+                except ValueError:
+                    break  # EOF after the process cut.
+            assert not script.refused and not script.failures, (script.refused, script.failures)
+            assert peer.process.wait(timeout=5) == -signal.SIGKILL and script.checks == [0, 1]
+        before_probes = len(probes)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        turn_id = turn["id"]
+        source.write_text("The current working copy has different evidence.\n")
+        updated = profile.read_text().replace('interactive_tokenizer="provider"', 'interactive_tokenizer="local"')
+        resume = [str(entry), *command, "--resume-turn", turn_id]
+        if available and not guarded:
+            redirected = fixture.CodingScript("wairu", workspace)
+            redirected_probes = []
+
+            def unexpected_tokenize(body):
+                redirected_probes.append(body)
+                return {"count": 1, "max_model_len": 4096}
+
+            with fixture.serve(redirected, tokenize=unexpected_tokenize) as other:
+                profile.write_text(updated.replace(endpoint, other))
+                with Peer(resume, env, workspace, 35, tmp_path / "redirected.log") as peer:
+                    peer.terminal(b"Resume with the original configuration", b"destination changed")
+                    peer.send(b"/quit\r")
+                    assert peer.process.wait(timeout=10) == 0
+            assert not redirected.requests and not redirected_probes and script.checks == [0, 1]
+        profile.write_text(updated)
+        with Peer(resume, env, workspace, 50, tmp_path / "resumed.log") as peer:
+            peer.terminal(final.encode())
+            until(lambda: any(row["kind"] == "turn.closed" for row in journal.replay(str(workspace), "coding", turn_id)))
+            peer.send(b"/context --recovery\r")
+            peer.terminal(b"provider-rendered tokens" if available else b"Serving tokenizer fallback")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        if guarded:
+            code, expired, output, error = fixture.invoke(
+                entry, [*flags[:2], "budget", "show", budget, "--attempts"], env, workspace, 30,
+            )
+            assert code == 0 and not expired, error
+            attempts = json.loads(output)["attempts"]
+            assert len(attempts) == len(script.checks) == 4 and {attempt["state"] for attempt in attempts} == {"settled"}
+    assert script.checks == (list(range(4)) if available else list(range(3))) and not script.failures
+    receipts = list(journal.replay(str(workspace), "coding", turn_id))
+    assert not any(row["kind"] == "attempt.context_rejected" for row in receipts)
+    [decision] = [row for row in receipts if row["kind"] == decision_kind and row["body"]["step"] == 2]
+    measured = decision["body"]
+    if available:
+        [start] = [row for row in receipts if row["kind"] == "attempt.started" and row["body"]["step"] == 2]
+        assert start["body"]["rolling_cut_sequence"] == decision["seq"]
+        assert measured["before_tokens"] > measured["watermark_tokens"] >= measured["after_tokens"]
+        [measured_cut] = [probe for probe in probes[:before_probes]
+                          if fixture.native_feedback(probe["messages"], "current")
+                          and not fixture.native_feedback(probe["messages"], "archive")]
+        [dispatched] = [item["body"] for item in script.requests if fixture.native_feedback(item["body"]["messages"], "current")
+                        and not fixture.native_feedback(item["body"]["messages"], "saved")]
+        assert dispatched["messages"] == measured_cut["messages"] and dispatched["tools"] == measured_cut["tools"]
+    else:
+        assert measured["reason"] == "unavailable" and len(probes) == before_probes
 
 
 @pytest.mark.parametrize(("rolling", "local_window", "successive"), [

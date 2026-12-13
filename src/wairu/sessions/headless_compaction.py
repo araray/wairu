@@ -38,8 +38,10 @@ INTERACTIVE_COMPACTION_EVENT = "context.interactive_compacted"
 INTERACTIVE_COMPACTION_SKIPPED = "context.interactive_compaction_skipped"
 WORKER_COMPACTION_EVENT = "context.worker_compacted"
 HEADLESS_TOKENIZER_FALLBACK_EVENT = "context.headless_tokenizer_fallback"
+INTERACTIVE_TOKENIZER_FALLBACK_EVENT = "context.interactive_tokenizer_fallback"
 WORKER_TOKENIZER_FALLBACK_EVENT = "context.worker_tokenizer_fallback"
-ROLLING_TOKENIZER_FALLBACK_EVENTS = (HEADLESS_TOKENIZER_FALLBACK_EVENT, WORKER_TOKENIZER_FALLBACK_EVENT)
+FOREGROUND_TOKENIZER_FALLBACK_EVENTS = (HEADLESS_TOKENIZER_FALLBACK_EVENT, INTERACTIVE_TOKENIZER_FALLBACK_EVENT)
+ROLLING_TOKENIZER_FALLBACK_EVENTS = (*FOREGROUND_TOKENIZER_FALLBACK_EVENTS, WORKER_TOKENIZER_FALLBACK_EVENT)
 ROLLING_TOKENIZER_FALLBACK_REASONS = frozenset({"timed_out", "unavailable", "provider_error", "inconsistent_window"})
 DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS = 5000
 ROLLING_COMPACTION_EVENTS = (HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, WORKER_COMPACTION_EVENT)
@@ -57,26 +59,32 @@ class NativeRollingMeasurementUnavailable(Exception):
 
 
 def headless_compaction_policy(settings):
-    policy = _coding_compaction_policy(settings, "headless")
-    if not isinstance(settings, dict):
-        return policy
-    tokenizer = settings.get("headless_tokenizer", "local")
-    if tokenizer not in ("local", "provider"):
-        raise ValueError("headless_tokenizer must be 'local' or 'provider'")
-    if tokenizer == "provider":
-        if not policy or "threshold_tokens" not in policy:
-            raise ValueError("Provider headless tokenization needs headless_threshold_tokens")
-        timeout = settings.get("headless_tokenizer_timeout_ms", DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS)
-        if type(timeout) is not int or not 0 < timeout <= 2**31 - 1:
-            raise ValueError("headless_tokenizer_timeout_ms must be a positive millisecond limit")
-        return {**policy, "native_tokenizer": True, "tokenizer_timeout_ms": timeout}
-    if "headless_tokenizer_timeout_ms" in settings:
-        raise ValueError("headless_tokenizer_timeout_ms requires the provider tokenizer")
-    return policy
+    return _foreground_compaction_policy(settings, "headless")
 
 
 def interactive_compaction_policy(settings):
-    return _coding_compaction_policy(settings, "interactive")
+    return _foreground_compaction_policy(settings, "interactive")
+
+
+def _foreground_compaction_policy(settings, scope):
+    policy = _coding_compaction_policy(settings, scope)
+    if not isinstance(settings, dict):
+        return policy
+    key = f"{scope}_tokenizer"
+    timeout_key = f"{key}_timeout_ms"
+    tokenizer = settings.get(key, "local")
+    if tokenizer not in ("local", "provider"):
+        raise ValueError(f"{key} must be 'local' or 'provider'")
+    if tokenizer == "provider":
+        if not policy or "threshold_tokens" not in policy:
+            raise ValueError(f"Provider {scope} tokenization needs {scope}_threshold_tokens")
+        timeout = settings.get(timeout_key, DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS)
+        if type(timeout) is not int or not 0 < timeout <= 2**31 - 1:
+            raise ValueError(f"{timeout_key} must be a positive millisecond limit")
+        return {**policy, "native_tokenizer": True, "tokenizer_timeout_ms": timeout}
+    if timeout_key in settings:
+        raise ValueError(f"{timeout_key} requires the provider tokenizer")
+    return policy
 
 
 def _coding_compaction_policy(settings, scope):
@@ -123,7 +131,7 @@ def _coding_compaction_policy(settings, scope):
     return policy
 
 
-def valid_headless_compaction_policy(policy, *, provider_tokenizer=False):
+def valid_headless_compaction_policy(policy, *, provider_tokenizer=False, interactive=False):
     if not isinstance(policy, dict):
         return False
     base = dict(policy)
@@ -132,6 +140,10 @@ def valid_headless_compaction_policy(policy, *, provider_tokenizer=False):
         if (not provider_tokenizer or base.pop("native_tokenizer", None) is not True
                 or "threshold_tokens" not in base or type(timeout) is not int or not 0 < timeout <= 2**31 - 1):
             return False
+        if "tokenizer_destination" in base:
+            destination = base.pop("tokenizer_destination")
+            if not interactive or not isinstance(destination, str) or not _DIGEST.fullmatch(destination):
+                return False
     version = base.pop("rolling_read_evidence", ROLLING_READ_EVIDENCE)
     if base.pop("reopen_shell_commands", True) is not True:
         return False
@@ -243,6 +255,11 @@ def describe_rolling_compaction(decision):
     if reported := decision.get("prior_provider_prompt_tokens"):
         parts.append(f"{reported:,} prior provider prompt tokens")
     return " · ".join(parts)
+
+
+def describe_tokenizer_fallback(fallback):
+    reason = fallback["reason"].replace("_", " ")
+    return f"step {fallback['step'] + 1} · local estimates · {reason} · receipt {fallback['sequence']}"
 
 
 def _reduces_pressure(before, after, watermarks, *, refresh=False, reported=False):
@@ -427,7 +444,7 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
             if worker:
                 native = worker_history_tokenizer(client, receipts, options)
             else:
-                native = headless_history_tokenizer(client, receipts, options)
+                native = foreground_history_tokenizer(client, receipts, options)
                 if native is None:
                     reason = "unavailable"
         cut_args = (session, policy, current, task, request, options)
@@ -435,7 +452,7 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         if native is not None:
             timeout_ms = policy.get("tokenizer_timeout_ms")
             deadline = asyncio.timeout(timeout_ms / 1000 if timeout_ms is not None else None)
-            reserve = None if worker else headless_tokenizer_reserve(client, receipts, options, reserved_output_tokens)
+            reserve = None if worker else foreground_tokenizer_reserve(client, receipts, options, reserved_output_tokens)
             try:
                 async with deadline:
                     decision = await _prepare_cut(*cut_args, native_tokenizer=native, tokenizer_reserve=reserve, **prepare)
@@ -446,7 +463,8 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
                     raise
                 reason = "timed_out"
         if reason is not None and policy.get("tokenizer_timeout_ms") is not None:
-            event = WORKER_TOKENIZER_FALLBACK_EVENT if worker else HEADLESS_TOKENIZER_FALLBACK_EVENT
+            event = (WORKER_TOKENIZER_FALLBACK_EVENT if worker else
+                     INTERACTIVE_TOKENIZER_FALLBACK_EVENT if interactive else HEADLESS_TOKENIZER_FALLBACK_EVENT)
             await receipts.add(event, str(step), step=step, reason=reason)
         if native is None or reason is not None:
             decision = await _prepare_cut(*cut_args, **prepare)
@@ -516,7 +534,27 @@ def worker_history_tokenizer(client, receipts, options):
     return _history_tokenizer(count, route.model, effort, options)
 
 
-def headless_history_tokenizer(client, receipts, options):
+def interactive_tokenizer_destination(client, options):
+    """Bind a manual turn's native destination without using credential-store policy."""
+    from llmcore.exceptions import ConfigError
+
+    provider, model = options.get("provider"), options.get("model")
+    if not (options.get("manual_route") is True and provider and model):
+        return None
+    preview = getattr(client, "preview_chat_destination", None)
+    if not callable(preview):
+        return None
+    try:
+        destination = preview(f"{provider}:{model}#{provider}")
+    except (ConfigError, ValueError):
+        return None
+    if (destination.status == "resolved" and (destination.instance, destination.model) == (provider, model)
+            and isinstance(destination.revision, str) and _DIGEST.fullmatch(destination.revision)):
+        return destination.revision
+    return None
+
+
+def foreground_history_tokenizer(client, receipts, options):
     from llmcore.exceptions import ConfigError
 
     from wairu.repl.model_catalog import provider_config_scope
@@ -533,6 +571,11 @@ def headless_history_tokenizer(client, receipts, options):
             instance, model, effort = route.choice.provider, route.choice.model, route.choice.effort
             if provider_config_scope(client, instance) != route.scope:
                 raise ValueError("The tokenizer provider configuration changed")
+        elif destination := (receipts.opened.get("interactive_compaction") or {}).get("tokenizer_destination"):
+            choice = receipts.opened["options"]
+            if interactive_tokenizer_destination(client, choice) != destination:
+                raise ValueError("The tokenizer destination changed")
+            instance, model, effort = choice["provider"], choice["model"], choice.get("effort")
         elif saved := (receipts.headless_context_binding or receipts.opened).get("budget_route"):
             member = MemberRoute(**saved)
             if not member.instance or not member.destination_revision:
@@ -545,11 +588,11 @@ def headless_history_tokenizer(client, receipts, options):
             return None
         count = getattr(client.get_provider(instance), "count_rendered_chat_tokens", None)
     except (ConfigError, ValueError) as exc:
-        raise UnsettledTurn("contract_changed", "Could not verify the headless tokenizer route") from exc
+        raise UnsettledTurn("contract_changed", "Could not verify the tokenizer route") from exc
     return _history_tokenizer(count, model, effort, options) if callable(count) else None
 
 
-def headless_tokenizer_reserve(client, receipts, options, reserved_output_tokens):
+def foreground_tokenizer_reserve(client, receipts, options, reserved_output_tokens):
     reserve = client.default_context_reserves
     explicit = (options.get("route_options") or {}).get("response_token_reserve", reserve.reserved_response_tokens)
     return max(explicit, receipts.opened.get("max_output_tokens", 0), reserved_output_tokens) + reserve.safety_margin_tokens

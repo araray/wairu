@@ -15,7 +15,7 @@ from functools import partial
 from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
 from wairu.sessions.context_retry_evidence import project_context_retry_stop
 from wairu.sessions.headless_compaction import (
-    HEADLESS_COMPACTION_EVENT, HEADLESS_TOKENIZER_FALLBACK_EVENT, INTERACTIVE_COMPACTION_EVENT,
+    FOREGROUND_TOKENIZER_FALLBACK_EVENTS, HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT,
     ROLLING_SKIP_EVENTS, ROLLING_TOKENIZER_FALLBACK_REASONS, WORKER_COMPACTION_EVENT, WORKER_TOKENIZER_FALLBACK_EVENT,
 )
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
@@ -504,7 +504,7 @@ class CodingFrames:
         elif kind in ("context.pressure", HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, *ROLLING_SKIP_EVENTS):
             self.emit(kind, **origin, **context_pressure_fields(body),
                       **({"step": body["step"]} if kind != "context.pressure" else {}))
-        elif kind == HEADLESS_TOKENIZER_FALLBACK_EVENT:
+        elif kind in FOREGROUND_TOKENIZER_FALLBACK_EVENTS:
             reason = body.get("reason")
             if isinstance(reason, str) and reason in ROLLING_TOKENIZER_FALLBACK_REASONS:
                 self.emit(kind, **origin, step=body["step"], reason=reason)

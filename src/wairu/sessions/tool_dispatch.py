@@ -5910,6 +5910,7 @@ class ToolDispatcher:
             if interactive_compaction:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, interactive_compaction, interactive=True,
+                    reserved_output_tokens=self._spend_guard.output_limit if self._spend_guard else 0,
                 )
             if reactive:
                 input_options = (prepared_options if receipts.steering_enabled or reviews is not None or selection

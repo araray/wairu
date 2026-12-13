@@ -13,7 +13,7 @@ from wairu.cli.headless_jsonl import (
 )
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.headless_compaction import (
-    HEADLESS_TOKENIZER_FALLBACK_EVENT, ROLLING_COMPACTION_EVENTS, ROLLING_SKIP_EVENTS,
+    FOREGROUND_TOKENIZER_FALLBACK_EVENTS, ROLLING_COMPACTION_EVENTS, ROLLING_SKIP_EVENTS,
 )
 from wairu.sessions.journal import UninitializedJournal, format_elapsed_us, journal_elapsed_us
 from wairu.sessions.live_process_usage import format_live_process_activity
@@ -498,7 +498,7 @@ def format_watch_record(record):
                     if (field := f"{title}_{unit}") in event:
                         basis = "provider-rendered" if unit == "tokens" and "tokenizer_window" in event else "estimated"
                         label += f" · {title} {event[field]:,} {basis} {unit}"
-        if event["type"] == HEADLESS_TOKENIZER_FALLBACK_EVENT:
+        if event["type"] in FOREGROUND_TOKENIZER_FALLBACK_EVENTS:
             label += " · local estimates · " + event["reason"].replace("_", " ")
         if event["type"] == "model.retry_scheduled" and event.get("reason") == "stream_idle":
             label += (f" · stream idle · original request #{event['previous_attempt']}"

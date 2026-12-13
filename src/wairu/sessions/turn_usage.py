@@ -517,6 +517,8 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
             {**context_pressure_fields(decision), "step": decision["step"], "sequence": decision["sequence"]}
             for decision in (turn.rolling_cut, turn.rolling_skip) if decision
         ]
+    if turn.opened.get("interactive_compaction") and turn.rolling_tokenizer_fallback:
+        detail["interactive_tokenizer_fallback"] = turn.rolling_tokenizer_fallback
     if include_provider_latency or include_requests:
         from wairu.sessions.provider_latency import provider_latency_profile
         from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in

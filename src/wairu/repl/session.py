@@ -1741,7 +1741,8 @@ class REPLSession:
                 and isinstance(compaction := settings.get("compaction"), dict)):
             wairu = dict(settings)
             admitted = {"interactive_threshold_tokens", "interactive_threshold_bytes", "interactive_reopen_text_reads",
-                        "interactive_reopen_shell_commands", "keep_recent"} if frozen_interactive_compaction else set()
+                        "interactive_reopen_shell_commands", "interactive_tokenizer", "interactive_tokenizer_timeout_ms",
+                        "keep_recent"} if frozen_interactive_compaction else set()
             if frozen_context_retry_limit:
                 admitted.add("max_context_retries")
             other = {key: value for key, value in compaction.items() if key not in admitted}
@@ -2156,7 +2157,7 @@ class REPLSession:
     ):
         from wairu.sessions.automatic_compaction import compaction_policy
         from wairu.sessions.coding_receipts import EDITOR_HANDOFF_VERSION
-        from wairu.sessions.headless_compaction import interactive_compaction_policy
+        from wairu.sessions.headless_compaction import interactive_compaction_policy, interactive_tokenizer_destination
         from wairu.sessions.headless_prompt import CHECK_SPELL, CHECKPOINT_SPELL
         from wairu.sessions.memory_recall import bind_recall
 
@@ -2236,6 +2237,9 @@ class REPLSession:
             rolling = interactive_compaction_policy(settings)
             if rolling and not self._tool_dispatcher.supports_interactive_compaction():
                 raise UnsettledTurn("context_recovery_unavailable", "Interactive compaction requires llmcore active history handoffs")
+            if rolling and rolling.get("native_tokenizer") and self._recorded_budget is None and not planning:
+                if destination := interactive_tokenizer_destination(self._llmcore, options):
+                    rolling["tokenizer_destination"] = destination
             spending = None
             budget_fields = {}
             direct_turn = not planning and self._recorded_budget is None
@@ -2797,6 +2801,11 @@ class REPLSession:
                     if labels := replay_change_labels(changes):
                         detail += f". The authorized resend differs in {labels}."
                 raise UnsettledTurn("contract_changed", detail, replay_changes=changes)
+        if destination := (opened.get("interactive_compaction") or {}).get("tokenizer_destination"):
+            from wairu.sessions.headless_compaction import interactive_tokenizer_destination
+
+            if interactive_tokenizer_destination(self._llmcore, opened["options"]) != destination:
+                raise UnsettledTurn("contract_changed", "The recorded serving tokenizer destination changed")
         if instructions := opened.get("workspace_instructions"):
             from wairu.workspace_instructions import instruction_scope
 

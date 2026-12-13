@@ -39,7 +39,7 @@ _TURN_SCOPE = f"""
 _RECOVERY_EVENTS = """
     (e.kind IN ('attempt.not_sent', 'attempt.context_rejected', 'context.retry.prepared',
                 'context.retry.stopped', 'feedback.compacted', 'context.interactive_compacted',
-                'context.interactive_compaction_skipped')
+                'context.interactive_compaction_skipped', 'context.interactive_tokenizer_fallback')
      OR (e.kind='context.pressure' AND json_extract(e.body,'$.outcome')='compacted'))
 """
 
@@ -173,10 +173,12 @@ def _turn_rows(turn):
                             ("watermark_bytes", "watermark")):
             yield f"Local byte estimates · {counts}"
     if turn.opened.get("interactive_compaction"):
-        from wairu.sessions.headless_compaction import describe_rolling_compaction
+        from wairu.sessions.headless_compaction import describe_rolling_compaction, describe_tokenizer_fallback
 
         yield from (f"Active-turn compaction · {describe_rolling_compaction(decision)}"
                     for decision in (turn.rolling_cut, turn.rolling_skip) if decision)
+        if fallback := turn.rolling_tokenizer_fallback:
+            yield f"Serving tokenizer fallback · {describe_tokenizer_fallback(fallback)}"
     if preflight := turn.last_preflight:
         source = _SOURCES.get(preflight.get("context_source"), "required native tool feedback")
         yield (f"Local preflight · step {preflight['step'] + 1} · {source} · request not sent"
