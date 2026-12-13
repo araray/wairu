@@ -19,7 +19,7 @@ from wairu.sessions.coding_handoff import (
     supports_handoff,
 )
 from wairu.sessions.coding_receipts import UnsettledTurn, pending_interactive_in
-from wairu.sessions.context_retry_evidence import REQUEST_CHANGED, RETRY_EXHAUSTED, unsent_native_input_limit
+from wairu.sessions.context_retry_evidence import REQUEST_CHANGED, RETRY_EXHAUSTED, measured_native_context_excess
 from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE, render_images
 from wairu.sessions.handoff_recovery import capture_footer, render_footer, require_footer_revision
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
@@ -385,10 +385,9 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
                     if not feedback:
                         await stop_context_retry(receipts, step, str(exc), code="projection_unavailable")
                     projection = {"feedback": feedback}
-                if history_savings is not None and compact_feedback and unsent_native_input_limit(rejected):
+                if history_savings is not None and compact_feedback and (excess := measured_native_context_excess(rejected)):
                     projection = await _fit_native_retry(
-                        projection, options, compact_feedback, history_savings=history_savings,
-                        excess=fields["input_tokens"] - fields["input_limit"],
+                        projection, options, compact_feedback, history_savings=history_savings, excess=excess,
                     )
             handoff = projection.get("handoff")
             await receipts.add(

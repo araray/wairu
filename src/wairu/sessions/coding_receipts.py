@@ -27,7 +27,7 @@ from wairu.sessions.coding_program_contract import (
     valid_profile,
 )
 from wairu.sessions.context_observation import valid_context_observation
-from wairu.sessions.context_retry_evidence import native_context_api, unsent_native_input_limit
+from wairu.sessions.context_retry_evidence import measured_native_context_excess, native_context_api
 from wairu.sessions.deferred_tools import REQUEST_TOOL_COMPACTION, TOOL_COMPACTION_EVENTS
 from wairu.sessions.trace_context import context_pressure_fields
 from wairu.sessions.conversation_index import conversation_positions, pending_interactive_darwin_in
@@ -3559,7 +3559,7 @@ class CodingReceipts(JournalWriter):
                 return False
             if not {"handoff", "active_handoff"} & body.keys():
                 return True
-            if not unsent_native_input_limit(rejected):
+            if not measured_native_context_excess(rejected):
                 return False
         if "active_handoff" in body:
             return self._valid_active_context_retry(body)

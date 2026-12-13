@@ -3215,6 +3215,8 @@ def test_guarded_headless_stall_closes_without_a_third_request_or_charge(routes,
     ("budgeted", "pool_preparation", True), ("unbudgeted", "local_window_preparation", False),
     ("budgeted", "pool_preparation_exhausted", True),
     ("budgeted", "local_window_combined", True),
+    ("budgeted", "http_window_combined", True),
+    ("unbudgeted", "http_window_combined", False),
 ], indirect=["routes"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
 def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, monkeypatch, mode, budgeted):
@@ -3226,13 +3228,14 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     config, calls = routes
     workspace = config.parent
     local_pool = mode.startswith("pool_")
-    combined = mode == "local_window_combined"
+    http_combined = mode == "http_window_combined"
+    combined = mode == "local_window_combined" or http_combined
     preparation = "_preparation" in mode
     fixed_cap = mode == "pool_fixed"
     pool_setting = f'coding_pool_input_limit={json.dumps(4600 if fixed_cap else "model-window")}'
     local_exhausted = mode in ("local_window_exhausted", "pool_preparation_exhausted")
     local_window = local_pool or mode.startswith("local_window")
-    if local_window:
+    if local_window or http_combined:
         mode = "feedback"
     history = mode != "feedback"
     exhausted = mode == "history_exhausted"
@@ -3289,6 +3292,13 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
 
     def http_failure(wire):
         nonlocal reject
+        if http_combined:
+            from llmcore.context.native_input import measure_native_input
+
+            feedback = next((row.get("tool_call_id") for row in reversed(wire["messages"]) if row["role"] == "tool"), None)
+            if feedback == rejected_id and measure_native_input(wire)[0] > json.loads(preflight_path.read_text())["allowance"]:
+                return 400, "context_length_exceeded"
+            return None
         if reject and any(row.get("tool_call_id") == rejected_id for row in wire["messages"]):
             reject = False
             return 400, "context_length_exceeded"
@@ -3349,7 +3359,7 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
             return await build_context(**{**kwargs, "max_model_tokens": window})
 
         monkeypatch.setattr(context_builder, "build_context_payload", use_preparation_window)
-    elif local_window:
+    elif local_window or http_combined:
         from dataclasses import replace
 
         from llmcore.context.native_input import measure_native_input
@@ -3375,7 +3385,7 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
                         allowance = min(measure_native_input({**body, "messages": rows})[0]
                                         for rows in (no_history, no_feedback)) - 1
                     window = self.context_window if fixed_cap else allowance + original.reserved_tokens
-                    path.write_text(json.dumps({"window": window, "wire": body}))
+                    path.write_text(json.dumps({"window": window, "wire": body, "allowance": allowance}))
                 else:
                     window = json.loads(path.read_text())["window"]
                 self = replace(self, context_window=window)
@@ -3483,6 +3493,10 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
             assert rejected["input_tokens"] > rejected["input_limit"]
             if not combined:
                 assert rejected["input_tokens"] == rejected["input_limit"] + 1
+    if http_combined:
+        assert rejected.get("request_not_sent") is not True
+        assert rejected["input_tokens"] > rejected["context_window"] - rejected["reserved_tokens"]
+        assert len(original_wires) == 3
     if local_pool:
         from wairu.sessions.journal import default_journal
 

@@ -38,9 +38,25 @@ def record_context_rejection(receipt):
     return serialize() if callable(serialize) else asdict(receipt)
 
 
-def unsent_native_input_limit(refusal):
+def measured_native_context_excess(refusal: dict) -> int:
+    """Estimate the savings needed from a definitive serialized-input rejection."""
     proof = refusal.get("rejection", {})
-    return refusal.get("request_not_sent") is True and "input_limit" in proof and "preparation_source" not in proof
+    if "limits" in proof or "preparation_source" in proof:
+        return 0
+    tokens, size = proof.get("input_tokens"), proof.get("input_bytes")
+    if type(tokens) is not int or type(size) is not int or tokens <= 0 or size <= 0:
+        return 0
+    if refusal.get("request_not_sent") is True:
+        limit = proof.get("input_limit")
+        if type(limit) is not int or limit < 0:
+            return 0
+    else:
+        window, reserve = proof.get("context_window"), proof.get("reserved_tokens")
+        if ("input_limit" in proof or type(window) is not int or window <= 0
+                or type(reserve) is not int or reserve < 0):
+            return 0
+        limit = max(0, window - reserve)
+    return max(0, tokens - limit)
 
 
 def native_context_api(rejection):
