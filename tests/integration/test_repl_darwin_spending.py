@@ -195,6 +195,14 @@ tool_allow = ["write_file"]
             assert after[-1]["state"] == "settled"
             closed = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
             assert closed["state"] == "completed" and closed["native_effects_count"] == 1
+            totals = closed["native_input_summary"]
+            samples = [measure_native_input(request["body"]) for request in primary.requests + fallback.requests]
+            assert totals["measured_attempts"] == totals["recorded_attempts"] == len(samples) == len(calls)
+            assert totals["input_bytes"] == sum(size for _, size in samples)
+            assert totals["estimated_input_tokens"] == sum(tokens for tokens, _ in samples)
+            tokens, size = max(samples)
+            assert totals["peak"]["estimate"]["input_bytes"] == size
+            assert totals["peak"]["estimate"]["input_tokens"] == tokens
             matches = json.loads(invoke(workspace, env, profile, "session", "search", "guarded terminal").stdout)
             assert matches["sessions"][0]["match_turn_id"] == turn
             detail = json.loads(invoke(workspace, env, profile, "session", "show", "guard-test").stdout)

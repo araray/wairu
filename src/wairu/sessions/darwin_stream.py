@@ -302,6 +302,12 @@ class _MeteredDarwinProvider:
         if event.phase == NATIVE_INPUT_PHASE:
             self._native_input = provider_fields(event)["native_input"]
 
+    def _single_exchange_input(self):
+        observation = self._request.latest if self._request is not None else None
+        capture = observation.http_capture if observation is not None else None
+        # A multi-exchange measurement cannot be joined to this saved reply by ordinal alone.
+        return self._native_input if capture is not None and capture.exchanges == 1 else None
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._provider, name)
 
@@ -420,9 +426,10 @@ class _MeteredDarwinProvider:
         current = state.current_iteration if state is not None else None
         iteration = current.iteration_number if current is not None else 0
         coordinate = (adapter_name(self._provider), self._instance, model, self._phase, wire, iteration)
-        binding, response, rejected = await spend.recover(*coordinate, steering=prepared)
+        binding, response, native_input, rejected = await spend.recover(*coordinate, steering=prepared)
         if binding is not None and not spend.already_completed(binding):
-            await self._finish_guarded(checkpoint, binding, response, kwargs, recovering=True)
+            await self._finish_guarded(checkpoint, binding, response, kwargs,
+                                       recovering=True, native_input=native_input)
         if response is not None:
             self._guarded_finish_reason(response, native_budget)
             return response
@@ -484,13 +491,15 @@ class _MeteredDarwinProvider:
         async with self._usage.live_phase(binding["number"]) as progress:
             try:
                 reply = await call_provider(adapter, schedule=spend.schedule, model=model, instance=instance,
-                                            observations=self._request, guarded_attempt=spend.attempt(binding), **wire)
+                                            observations=self._request,
+                                            guarded_attempt=spend.attempt(binding, read_native_input=self._single_exchange_input),
+                                            **wire)
                 if native_budget is not None:
                     await _collect_native_decision(
                         adapter, reply, self._request.latest if self._request is not None else None, native_budget,
                         guarded=True, progress=progress,
                     )
-                response = await spend.confirmed(binding, recover=False)
+                response, _ = await spend.confirmed(binding, recover=False)
             except BaseException as exc:
                 failure = exc
                 rejected = spend.pool is not None and pooled_fallback_error(exc) is not None
@@ -525,7 +534,7 @@ class _MeteredDarwinProvider:
                 raise DarwinStop("native_stream_unconfirmed", "The saved native decision reached its output limit.")
 
     async def _finish_guarded(self, checkpoint, binding, response, kwargs, *, recovering=False, failure=None, elapsed=0,
-                              rejected=False):
+                              rejected=False, native_input=None):
         from wairu.sessions.darwin_parent_spending import PARENT_REJECTION
 
         spend = self._usage.parent_spend
@@ -545,8 +554,9 @@ class _MeteredDarwinProvider:
         provider, instance, model = spend.route(binding)
         record = self._usage.observe(provider, model, response, instance=instance,
                                      phase=self._phase.replace(".", "_"), elapsed_ns=elapsed, failure=failure)
-        if not recovering and self._native_input is not None:
-            record["native_input"] = self._native_input
+        estimate = native_input if recovering else self._native_input
+        if estimate is not None:
+            record["native_input"] = estimate
         if response is None and recovering:
             record["outcome"] = "failed"
         await checkpoint.finish(binding["number"], record, extra=extra, before_insert=guard, recovering=recovering)

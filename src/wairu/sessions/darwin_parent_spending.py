@@ -10,9 +10,11 @@ from importlib.util import find_spec
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.darwin_attempts import native_context_receipts
 from wairu.sessions.darwin_retry import provider_request_digest
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.spending import BudgetLedger, _has_table
+from wairu.sessions.trace_provider import valid_native_input
 
 PARENT_SPEND = "darwin_parent_spend"
 PARENT_ATTEMPT = "darwin_parent_attempt"
@@ -330,12 +332,15 @@ class DarwinParentSpending:
         )
         return result.value
 
-    def attempt(self, binding):
+    def attempt(self, binding, *, read_native_input=None):
         from llmcore.routing.reservations import GuardedAttempt, SpendQuote
         from llmcore.routing.verified_chat import VerifiedChatCapture
 
         async def retain(key, proof):
-            await self._writer.journal.run_write(self._save, binding, key, asdict(proof))
+            saved = asdict(proof)
+            if read_native_input is not None and self._allows_native_input(estimate := read_native_input()):
+                saved["native_input"] = estimate
+            await self._writer.journal.run_write(self._save, binding, key, saved)
 
         route = _route_scope(self._scope, binding)
         return GuardedAttempt(self._guard, SpendQuote(**route["quote"]), completion_key=binding["key"],
@@ -344,6 +349,10 @@ class DarwinParentSpending:
 
     def _identity(self, binding, proof):
         return contract_digest({"turn": self._writer.id, "scope": self._scope, "binding": binding, "proof": proof})
+
+    def _allows_native_input(self, estimate):
+        return (valid_native_input(estimate) and estimate["exchange"] == 1
+                and native_context_receipts(self._recording.opening.get("darwin_config", {})))
 
     def _save(self, binding, key, proof):
         from wairu.sessions.saved_commands import approval_evidence_allowed
@@ -371,15 +380,16 @@ class DarwinParentSpending:
             row = db.execute("SELECT proof,digest FROM darwin_guarded_replies WHERE turn=? AND number=?",
                              (self._writer.id, binding["number"])).fetchone() if _has_table(db, _PROOFS) else None
             if row is None:
-                return state, None
+                return state, None, None
             proof = json.loads(row["proof"])
             charge = self._ledger._dispatched_attempt(db, self._scope["budget"], self._guard.owner, binding["key"])
             if (row["digest"] != self._identity(binding, proof) or json.loads(charge["quote"]) != route["quote"]
                     or proof["destination_revision"] != route["destination"]
                     or not _DIGEST.fullmatch(proof["request_sha256"])
-                    or len(proof["response_json"]) > self._scope["max_bytes"]):
+                    or len(proof["response_json"]) > self._scope["max_bytes"]
+                    or ("native_input" in proof and not self._allows_native_input(proof["native_input"]))):
                 raise ValueError("The saved reply differs from its original native request.")
-            return state, json.loads(proof["response_json"])
+            return state, json.loads(proof["response_json"]), proof.get("native_input")
 
     def settlement_check(self, binding, response):
         from llmcore.routing.reservations import reported_token_counts
@@ -411,10 +421,10 @@ class DarwinParentSpending:
         try:
             quote = _route_scope(self._scope, binding)["quote"]
             model = quote["model"]
-            state, reply = await asyncio.to_thread(self._read, binding)
+            state, reply, native_input = await asyncio.to_thread(self._read, binding)
             if reply is None:
                 if state is None and recover and not self.already_completed(binding):
-                    return None
+                    return None, None
                 raise ValueError("A guarded provider reply could not be confirmed from its saved receipt.")
             usage = reported_token_counts(reply)
             if usage is None or reply.get("model") != model:
@@ -424,7 +434,7 @@ class DarwinParentSpending:
             await self._guard.require_settled(attempt=binding["key"], model=model, quote=quote, **usage)
             if self.pool is not None:
                 self._last_served = self.route(binding)[1:]
-            return reply
+            return reply, native_input
         except ValueError as exc:
             raise DarwinStop("guarded_reply_unconfirmed", str(exc)) from None
 
@@ -441,11 +451,14 @@ class DarwinParentSpending:
                                        offer=binding.get("offer"), options=binding.get("options")):
                 raise DarwinStop("guarded_parent_changed", "The rebuilt Darwin phase differs from its recorded input.")
             if number not in self._recording.parent_rejections:
-                response = await self.confirmed(binding, recover=True)
+                response, native_input = await self.confirmed(binding, recover=True)
                 self._replay.popleft()
-                return binding, response, rejected
+                # A phase that already wrote its outcome cannot record a second input sample.
+                if self._recording.attempts[number]["outcome"] != "started":
+                    native_input = None
+                return binding, response, native_input, rejected
             await asyncio.to_thread(self._verify_rejection, binding)
             _, selected_instance, selected_model = self.route(binding)
             rejected.append((selected_instance, selected_model))
             self._replay.popleft()
-        return None, None, rejected
+        return None, None, None, rejected
