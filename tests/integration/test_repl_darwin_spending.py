@@ -131,6 +131,14 @@ tool_allow = ["write_file"]
         assert context["attempt"] == measured and context["configured_instance"] == "deepseek"
         tokens, size = measure_native_input(primary.requests[measured - 1]["body"])
         assert context["estimate"] == {"version": 1, "exchange": 1, "input_tokens": tokens, "input_bytes": size}
+        totals = saved["native_input_summary"]
+        samples = [measure_native_input(request["body"]) for request in primary.requests[:measured]]
+        assert totals["measured_attempts"] == measured
+        assert totals["recorded_attempts"] == len(before)
+        assert totals["estimated_input_tokens"] == sum(tokens for tokens, _ in samples)
+        assert totals["input_bytes"] == sum(size for _, size in samples)
+        assert totals["peak"]["attempt"] == 1 + samples.index(max(samples))
+        assert totals["peak"]["configured_instance"] == "deepseek"
         if kind != "direct":
             assert saved["parent_pool"] == "parent"
         listing = json.loads(invoke(workspace, env, profile, "session", "list").stdout)

@@ -107,19 +107,30 @@ def _darwin_recovery(db, journal, workspace, parent, turn_id):
     rows = ["Context recovery · Darwin", f"Turn {turn_id} · {state} · receipt {turn.writer.tail}"]
     if dialogue := turn.opening.get("prior_dialogue"):
         rows.append(f"Bound prior dialogue · {dialogue['bytes']:,} bytes")
-    if context := turn.last_native_input():
-        phase = _text(context.get("phase")).replace("_", " ")
-        instance = _text(context.get("configured_instance") or context.get("provider"))
-        route = f"{instance}:{_text(context.get('model'))}"
-        rows.append(f"Prepared wire input · {route} · {phase} · request #{context['attempt']} "
-                    f"· {context['outcome']} · receipt {context['sequence']}")
+    totals = turn.native_input_summary()
+    if totals is not None and (context := turn.last_native_input()):
+        rows.append(_input_sample("Prepared wire input", context))
         rows.append(format_native_input(context["estimate"]))
+        rows.append(f"Measured input · {totals['measured_attempts']:,}/{totals['recorded_attempts']:,} attempts "
+                    f"· {totals['input_bytes']:,} B · {totals['estimated_input_tokens']:,} estimated tokens")
+        peak = totals["peak"]
+        if peak["attempt"] != context["attempt"]:
+            rows.append(_input_sample("Peak estimated input", peak))
+            rows.append(format_native_input(peak["estimate"]))
     else:
         rows.append("No prepared wire input is recorded for this turn.")
     if pending := turn.unconfirmed_provider_attempt:
         rows.append(f"Request #{pending} is awaiting a verified model result.")
     rows.append(f"Full receipt status · wairu turn show {turn_id}")
     return "\n".join(rows)
+
+
+def _input_sample(label, context):
+    phase = _text(context.get("phase")).replace("_", " ")
+    instance = _text(context.get("configured_instance") or context.get("provider"))
+    route = f"{instance}:{_text(context.get('model'))}"
+    return (f"{label} · {route} · {phase} · request #{context['attempt']} "
+            f"· {context['outcome']} · receipt {context['sequence']}")
 
 
 def _text(value, fallback="unavailable") -> str:

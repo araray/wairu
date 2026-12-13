@@ -1063,6 +1063,7 @@ class DarwinRecording:
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
             **({"last_native_input": context} if (context := self.last_native_input()) else {}),
+            **({"native_input_summary": totals} if (totals := self.native_input_summary()) else {}),
             "pending_provider_at": self.unconfirmed_provider_attempt,
             **({"parent_budget_id": scope["budget"], **({"parent_pool": scope["pool"]["name"]} if "pool" in scope else {})}
                if (scope := self.opening.get(PARENT_SPEND)) else {}),
@@ -1196,11 +1197,27 @@ class DarwinRecording:
 
     def last_native_input(self) -> dict | None:
         context = next(reversed(self.native_inputs.values()), None)
-        if context is None:
-            return None
+        return self._with_input_attempt(context) if context is not None else None
+
+    def _with_input_attempt(self, context: dict) -> dict:
         attempt = self.attempts[context["attempt"]]
         return {**context, **{key: attempt[key] for key in ("provider", "configured_instance", "model", "phase", "outcome")
                               if key in attempt}}
+
+    def native_input_summary(self) -> dict | None:
+        samples = self.native_inputs.values()
+        if not samples:
+            return None
+        peak = max(samples, key=lambda sample: (
+            sample["estimate"]["input_tokens"], sample["estimate"]["input_bytes"],
+        ))
+        return {
+            "measured_attempts": len(samples),
+            "recorded_attempts": len(self.attempts),
+            "input_bytes": sum(sample["estimate"]["input_bytes"] for sample in samples),
+            "estimated_input_tokens": sum(sample["estimate"]["input_tokens"] for sample in samples),
+            "peak": self._with_input_attempt(peak),
+        }
 
     def usage_summary(self):
         from wairu.sessions.darwin_stream import DarwinUsage

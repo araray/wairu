@@ -143,6 +143,9 @@ def test_darwin_context_reopens_a_saved_phase_after_the_owner_exits(tmp_path, mo
                 owner.send(b"/context --recovery\r")
                 owner.terminal(b"Context recovery")
                 owner.terminal(marker)
+                if capture:
+                    owner.terminal(b"Measured input")
+                    owner.terminal(b"1/2 attempts")
                 owner.terminal(b"Request #2 is awaiting a verified model result.")
                 owner.process.kill()
                 owner.process.wait(timeout=10)
@@ -156,11 +159,18 @@ def test_darwin_context_reopens_a_saved_phase_after_the_owner_exits(tmp_path, mo
     if capture:
         assert set(turn.native_inputs) == {1}
         tokens, size = measure_native_input(script.requests[0]["body"])
-        assert turn.status()["last_native_input"]["estimate"] == {
+        status = turn.status()
+        assert status["last_native_input"]["estimate"] == {
             "version": 1, "exchange": 1, "input_tokens": tokens, "input_bytes": size,
+        }
+        assert status["native_input_summary"] == {
+            "measured_attempts": 1, "recorded_attempts": 2,
+            "input_bytes": size, "estimated_input_tokens": tokens,
+            "peak": status["last_native_input"],
         }
     else:
         assert not turn.native_inputs
+        assert "native_input_summary" not in turn.status()
     with pytest.raises(ValueError, match="Unknown recorded turn"):
         inspect_context_recovery(journal, workspace, "other-parent", "other-parent", turn_id)
 
