@@ -2333,6 +2333,114 @@ main()
     }))
 
 
+def test_vllm_serving_count_drives_combined_retry_after_restart(tmp_path):
+    from llmcore.context.native_input import measure_native_input
+
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.trace_timeline import inspect_timeline
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    marker = "COMPILER-FAILURE-873"
+    for name, output in (("history", "earlier " * 1450), ("check", "detail " * 780 + marker + " tail" * 980)):
+        (workspace / f"{name}.py").write_text(
+            'from pathlib import Path\n'
+            f'with Path("{name}.runs").open("a") as count: count.write("once\\n")\n'
+            f'print({output!r})\n'
+        )
+    window = 32768
+    task = "Run the two local checks and report the exact compiler failure."
+
+    class Script:
+        lock = Lock()
+
+        def __init__(self):
+            self.requests, self.failures = [], []
+            self.allowance = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            feedback = [row for row in messages if row.get("role") == "tool"]
+            if not feedback:
+                return "history", "run_command", {"command": shlex.join([sys.executable, "history.py"])}
+            latest = feedback[-1]
+            if latest["tool_call_id"] == "history":
+                return "check", "run_command", {"command": shlex.join([sys.executable, "check.py"])}
+            if latest["tool_call_id"] == "page":
+                assert json.loads(latest["content"])["data"] == marker
+                return "Recovered the exact compiler failure."
+            assert latest["tool_call_id"] == "check"
+            estimated, _ = measure_native_input(body)
+            if self.allowance is None:
+                history_removed = [row for row in messages if row.get("tool_call_id") != "history"
+                                   and not any(tool.get("id") == "history" for tool in row.get("tool_calls") or [])]
+                feedback_removed = [{**row, "content": ""} if row is latest else row for row in messages]
+                self.allowance = min(measure_native_input({**body, "messages": projected})[0]
+                                     for projected in (history_removed, feedback_removed)) - 1
+                self.original_estimate = estimated
+                self.serving_input = estimated + window - self.allowance
+            if estimated > self.allowance:
+                return fixture.HttpFailure(400, {
+                    "type": "BadRequestError", "param": "input_tokens", "code": 400,
+                    "message": f"This model's maximum context length is {window} tokens. However, your prompt contains "
+                               f"{estimated + window - self.allowance} input tokens, which exceeds this limit even without any output tokens.",
+                })
+            assert marker not in latest["content"]
+            artifact = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", latest["content"])[1]
+            return "page", "read_tool_output", {"artifact_id": artifact, "find": marker, "limit": len(marker)}
+
+    cut = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+record = CodingReceipts.add
+async def stop(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == 'context.retry.prepared':
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = stop
+main()
+"""
+    script = Script()
+    entry = Path(sys.executable).with_name("wairu-next")
+    assert entry.is_file()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        with profile.open("a") as settings:
+            settings.write('\n[providers.serving]\ntype="vllm"\ntransport="httpx"\n'
+                           f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\n'
+                           f'fallback_context_length={window}\n'
+                           '[wairu.compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n')
+        common = [*flags[:2], "--engine", "lite", "--provider", "serving", "--model", fixture.MODEL,
+                  "--allowed-tools", "run_command,read_tool_output", "--output-format", "jsonl"]
+        stopped = fixture.invoke(sys.executable, ["-B", "-c", cut, *common, "--record-turn", "-p", task], env, workspace, 40)
+        assert stopped[:2] == (-signal.SIGKILL, False) and len(script.requests) == 3, (stopped[2:], script.failures)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        trace = tmp_path / "resume.jsonl"
+        code, expired, output, error = fixture.invoke(
+            entry, [*common, "--resume-turn", turn["id"], "--trace-file", str(trace)], env, workspace, 40,
+        )
+    assert code == 0 and not expired and not script.failures, (output, error, script.failures)
+    assert len(script.requests) == 5
+    assert (workspace / "history.runs").read_text() == (workspace / "check.runs").read_text() == "once\n"
+    assert json.loads(output.splitlines()[-1])["result"]["response"] == "Recovered the exact compiler failure."
+    report = inspect_timeline([trace], journal=journal, workspace=str(workspace))
+    [rejection] = [row["context_rejection"] for row in report["events"] if row["kind"] == "attempt.context_rejected"]
+    assert rejection["input_tokens"] == script.original_estimate < window - rejection["reserved_tokens"]
+    assert rejection["serving_input_tokens"] == script.serving_input > rejection["serving_context_window"] == window
+    [retry] = [row["body"] for row in journal.replay(str(workspace), "coding", turn["id"])
+               if row["kind"] == "context.retry.prepared"]
+    assert retry["feedback"].keys() == {"check"} and retry["handoff"]["source_ids"]
+
+
 @pytest.mark.parametrize("watermark", ["tokens", "bytes", "both", "keep-recent"])
 def test_headless_compaction_tracks_reasoning_replay_without_losing_the_verifier(tmp_path, monkeypatch, watermark):
     from benchmarks import replacement as fixture

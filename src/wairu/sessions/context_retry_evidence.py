@@ -38,6 +38,14 @@ def record_context_rejection(receipt):
     return serialize() if callable(serialize) else asdict(receipt)
 
 
+def serving_context_counts(proof: dict) -> tuple[int, int] | None:
+    actual, window = proof.get("serving_input_tokens"), proof.get("serving_context_window")
+    if (proof.get("api", "chat_completions") == "chat_completions" and type(actual) is int and type(window) is int
+            and 0 < window < actual < 2**63):
+        return actual, window
+    return None
+
+
 def measured_native_context_excess(refusal: dict) -> int:
     """Estimate the savings needed from a definitive serialized-input rejection."""
     proof = refusal.get("rejection", {})
@@ -56,6 +64,10 @@ def measured_native_context_excess(refusal: dict) -> int:
                 or type(reserve) is not int or reserve < 0):
             return 0
         limit = max(0, window - reserve)
+        if counts := serving_context_counts(proof):
+            actual, serving_window = counts
+            # Keep the retry's response reserve when using server-reported prompt counts.
+            return max(tokens - limit, actual - max(0, serving_window - reserve))
     return max(0, tokens - limit)
 
 

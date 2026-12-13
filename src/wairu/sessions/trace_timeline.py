@@ -20,6 +20,7 @@ from wairu.sessions.darwin_recording import (
 )
 from wairu.sessions.context_retry_evidence import (
     format_context_retry_stop, native_context_api, native_context_api_label, project_context_retry_stop,
+    serving_context_counts,
 )
 from wairu.sessions.darwin_retry import RETRY_AUTHORIZED_EVENT
 from wairu.sessions.deferred_tools import REQUEST_TOOL_COMPACTION, TOOL_COMPACTION_EVENTS
@@ -443,6 +444,8 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                                 "input_tokens", "input_bytes", "context_window", "reserved_tokens", "input_limit",
                             )
                             if type(rejection.get(key)) is int and 0 <= rejection[key] < 2**63}
+                if not entry.get("request_not_sent") and (counts := serving_context_counts(rejection)):
+                    measured.update(serving_input_tokens=counts[0], serving_context_window=counts[1])
                 if measured:
                     entry["context_rejection"] = measured
                 for field in ("image_count", "image_encoded_bytes", "offload_count"):
@@ -1212,7 +1215,9 @@ def format_timeline_entry(entry):
     if measured := entry.get("context_rejection"):
         units = (("input_bytes", "input bytes"), ("input_tokens", "estimated input tokens"),
                  ("input_limit", "estimated input token limit"),
-                 ("context_window", "window tokens"), ("reserved_tokens", "reserved tokens"))
+                 ("context_window", "window tokens"), ("reserved_tokens", "reserved tokens"),
+                 ("serving_input_tokens", "server-reported input tokens"),
+                 ("serving_context_window", "server-reported window tokens"))
         context = "Required messages" if entry.get("context_preparation_source") else "Rejected input"
         lines.append(f"  {context} · " + " · ".join(f"{measured[key]:,} {label}" for key, label in units if key in measured))
     if retry := entry.get("context_retry"):
