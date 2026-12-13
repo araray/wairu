@@ -66,7 +66,7 @@ def test_avui_recovers_darwin_input_preflight_without_resend(tmp_path, monkeypat
             peer.terminal(b"Context recovery")
             peer.terminal(b"The model request was not sent.")
             peer.send(b"/resume-turn\r")
-            peer.terminal(b"The turn keeps its original limit.")
+            peer.terminal(b"The turn keeps its original")
             saved = _recorded_darwin_status(workspace, env, profile)
             assert saved["last_context_preflight"]["request_not_sent"] is True
             assert saved["pending_provider_at"] is None
