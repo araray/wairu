@@ -303,7 +303,7 @@ def admit_cross_peer(source, group, worker, request_id, wire_id, arguments, enab
     recipient, text = arguments["worker"], arguments["text"]
     identity = _invocation(source, group, worker, request_id, wire_id, guarded)
     digest = contract_digest(arguments)
-    with source.journal.transaction(write=True) as db:
+    with source.journal.write_receipts() as db:
         if guarded:
             guarded.require_spend(db)
         else:
@@ -356,7 +356,7 @@ def admit_peer_broadcast(source, group, worker, request_id, wire_id, arguments, 
     recipients = _broadcast_recipients(arguments)
     identity = _invocation(source, group, worker, request_id, wire_id, guarded)
     digest = contract_digest(arguments)
-    with source.journal.transaction(write=True) as db:
+    with source.journal.write_receipts() as db:
         admission = _scope(db, source.workspace, source.parent, source.batch)
         if admission.get("peer_broadcast") != PEER_BROADCAST_VERSION or admission.get("peer_group") != group:
             raise ValueError("This batch did not admit the peer broadcast tool")

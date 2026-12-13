@@ -479,7 +479,7 @@ class WorkerInbox:
         return self.replay[1] if self.replay else None
 
     def close_if_empty(self) -> bool:
-        with self.journal.transaction(write=True) as db:
+        with self.journal.write_receipts() as db:
             if _stopped(db, self.batch, self.member, self.generation):
                 raise StopBeforeDispatch
             if next_queued_message(db, self.batch, self.member):
@@ -491,7 +491,7 @@ class WorkerInbox:
             return True
 
     def _record_dispatch(self, sequence, checkpoint):
-        with self.journal.transaction(write=True) as db:
+        with self.journal.write_receipts() as db:
             admission = _scope(db, self.workspace, self.parent, self.batch)
             _active(db, self.batch, self.member, self.generation, admission, dispatch=True)
             sequences = checkpoint.get("wake_messages", [sequence])
@@ -515,7 +515,7 @@ class WorkerInbox:
         """Keep the frozen request for retry when the ledger proves zero paid admissions."""
         if self.inflight is None:
             return
-        with self.journal.transaction(write=True) as db:
+        with self.journal.write_receipts() as db:
             db.executemany(
                 """UPDATE swarm_deliveries SET checkpoint=json_set(checkpoint,'$.budget_denied',1)
                    WHERE message=? AND generation=? AND delivered=0""",
@@ -526,7 +526,7 @@ class WorkerInbox:
     def confirm(self):
         if self.inflight is None:
             return
-        with self.journal.transaction(write=True) as db:
+        with self.journal.write_receipts() as db:
             db.executemany(
                 "UPDATE swarm_deliveries SET delivered=1 WHERE message=? AND generation=?",
                 [(sequence, self.generation) for sequence in self.inflight],

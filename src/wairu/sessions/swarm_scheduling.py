@@ -395,7 +395,7 @@ class RouteScheduler:
     def _poll_group(self, requests: list[_Admission]) -> list[float | None | Exception]:
         self.reconcile_releases()
         outcomes: list[float | None | Exception] = [None] * len(requests)
-        with self._capacity_wakes.publish_after_commit() as wake, self.journal.transaction(write=True) as db:
+        with self._capacity_wakes.publish_after_commit() as wake, self.journal.write_receipts() as db:
             ordered = list(enumerate(requests))
             if len(ordered) > 1:
                 queued = dict(db.execute("""
@@ -467,7 +467,7 @@ class RouteScheduler:
         self, batch: str, generation: int, *, recover_existing: bool = False, dispatch_control: bool = False,
     ) -> None:
         """Retire abandoned tickets under the batch lease before enqueue."""
-        with self.journal.transaction(write=True) as db:
+        with self.journal.write_receipts() as db:
             ensure_stop_table(db)
             _ensure_scheduling(db)
             if dispatch_control:
@@ -818,7 +818,7 @@ class RouteScheduler:
     def poll(self, token, owner, provider, model) -> float | None:
         """Return a wait, a committed grant, or None for a cooldown that expired the ticket."""
         self.reconcile_releases()
-        with self._capacity_wakes.publish_after_commit() as wake, self.journal.transaction(write=True) as db:
+        with self._capacity_wakes.publish_after_commit() as wake, self.journal.write_receipts() as db:
             outcome = self._poll_with_expiry(db, wake, _Admission(token, owner, provider, model, copy_context()))
         if isinstance(outcome, Exception):
             raise outcome
@@ -953,7 +953,7 @@ class RouteScheduler:
         return await self._releases.submit(request, self._finish_group)
 
     def _finish_group(self, releases: list[_Release]) -> list[bool | Exception]:
-        with self._capacity_wakes.publish_after_commit() as wake, self.journal.transaction(write=True) as db:
+        with self._capacity_wakes.publish_after_commit() as wake, self.journal.write_receipts() as db:
             return [
                 release.context.run(
                     self._finish_in, db, wake, release.token, release.state, release.hint, release.share_cooldown,
@@ -968,7 +968,7 @@ class RouteScheduler:
         """Retire a slot and report whether its ticket ended before admission."""
         with (
             self._capacity_wakes.publish_after_commit() as wake,
-            self.journal.transaction(write=True, timeout=timeout) as db,
+            self.journal.write_receipts(timeout=timeout) as db,
         ):
             return self._finish_in(db, wake, token, state, hint, share_cooldown)
 

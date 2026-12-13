@@ -19,6 +19,7 @@ from wairu.sessions.swarm_control import (
     request_member_stop,
     set_dispatch_hold,
 )
+from wairu.sessions.swarm_inbox import WorkerInbox, enable_inbox
 from wairu.sessions.swarm_overload import RouteOverload
 from wairu.sessions.swarm_scheduling import (
     POLL_SECONDS,
@@ -30,6 +31,50 @@ from wairu.sessions.swarm_scheduling import (
     queued_requests_before_dispatch_in,
     worker_request_waited_without_dispatch,
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_size", [1, 4])
+async def test_route_and_inbox_receipts_share_the_retained_writer(tmp_path, monkeypatch, batch_size):
+    journal = SessionJournal(tmp_path)
+    writer = JournalWriter(journal, "repo", "parent", "swarm")
+    scheduler = RouteScheduler(
+        journal, "repo", clock=lambda: 1000, admission_batch_size=batch_size, release_batch_size=batch_size,
+    )
+    owner = scheduler.bind(writer.id, 1, 1, 2000)
+    inbox = WorkerInbox(journal, "repo", "parent", writer.id, 1, 1, None)
+    acquired = []
+    acquire = journal._acquire_write_transaction
+
+    def track_writer(*args, **kwargs):
+        db = acquire(*args, **kwargs)
+        assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
+        acquired.append(db)
+        return db
+
+    monkeypatch.setattr(journal, "_acquire_write_transaction", track_writer)
+    with writer.claim():
+        async with journal.retain_wal():
+            await writer.record("open", "batch.opened", {"steering": 1}, before_insert=enable_inbox)
+            await journal.run_write(scheduler.start_generation, writer.id, 1)
+            assert await scheduler.admit("first", owner, "provider", "model") == 0
+            assert not await scheduler.settle("first", "completed", None, share_cooldown=True)
+            assert await journal.run_write(inbox.close_if_empty)
+            assert len(acquired) == 5 and all(db is acquired[0] for db in acquired)
+
+            assert await scheduler.admit("second", owner, "provider", "model") == 0
+            assert not await journal.run_write(scheduler.finish, "second", "completed", timeout=0)
+            assert acquired[-1] is not acquired[0]
+            await writer.record("close", "batch.closed", {})
+            assert acquired[-1] is acquired[0]
+
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        acquired[0].execute("SELECT 1")
+    with journal.transaction() as reader:
+        assert dict(reader.execute("SELECT id,state FROM swarm_slots")) == {"first": "completed", "second": "completed"}
+        assert tuple(reader.execute("SELECT batch,member,generation FROM swarm_inbox_closed").fetchone()) == (
+            writer.id, 1, 1,
+        )
 
 
 @pytest.mark.asyncio

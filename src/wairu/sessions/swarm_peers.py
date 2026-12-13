@@ -325,7 +325,7 @@ class PeerMessenger:
                 "call": wire_id,
             }
         )
-        with sender.journal.transaction(write=True) as db:
+        with sender.journal.write_receipts() as db:
             if guarded:
                 guarded.require_spend(db)
                 if prior := self._previous_send(db, message_id, member, generation, text):

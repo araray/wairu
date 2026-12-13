@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
+from contextlib import AbstractContextManager, asynccontextmanager, closing, contextmanager, nullcontext
 from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -215,7 +215,7 @@ class _RetainedWal:
     def __init__(self, connect: Callable[[], sqlite3.Connection | None]) -> None:
         self._connect = connect
         self._db = None
-        self._append_db: tuple[tuple[int, int], sqlite3.Connection] | None = None
+        self._writer: tuple[tuple[int, int], sqlite3.Connection] | None = None
         self._closed = False
         self._lock = threading.Lock()
 
@@ -230,32 +230,36 @@ class _RetainedWal:
     def active(self) -> bool:
         return not self._closed
 
-    def take_append_connection(self, identity: tuple[int, int]) -> sqlite3.Connection | None:
+    def take_writer(self, identity: tuple[int, int]) -> sqlite3.Connection | None:
         with self._lock:
-            saved, self._append_db = self._append_db, None
-            if saved is not None:
-                recorded, db = saved
-                if recorded == identity:
-                    return db
-                db.close()
+            saved, self._writer = self._writer, None
+        if saved is not None:
+            recorded, db = saved
+            if recorded == identity:
+                return db
+            db.close()
         return None
 
-    def keep_append_connection(self, identity: tuple[int, int], db: sqlite3.Connection) -> bool:
+    def keep_writer(self, identity: tuple[int, int], db: sqlite3.Connection) -> bool:
         with self._lock:
-            if self._closed or self._append_db is not None:
+            if self._closed or self._writer is not None:
                 return False
-            self._append_db = identity, db
+            self._writer = identity, db
             return True
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            if self._append_db is not None:
-                self._append_db[1].close()
-                self._append_db = None
-            if self._db is not None:
-                self._db.close()
-                self._db = None
+            writer, self._writer = self._writer, None
+            idle, self._db = self._db, None
+        # The last SQLite close can checkpoint. Writers that outlive the scope
+        # can leave their connection uncached while the retired handles close.
+        try:
+            if writer is not None:
+                writer[1].close()
+        finally:
+            if idle is not None:
+                idle.close()
 
 
 class SessionJournal:
@@ -350,9 +354,16 @@ class SessionJournal:
                     if cancelled:
                         raise cancelled
 
+    def write_receipts(self, *, timeout: float | None = None) -> AbstractContextManager[sqlite3.Connection]:
+        """Commit internal receipts that leave the connection settings intact."""
+        scopes = _retained_wals.get()
+        if timeout is None and scopes is not None and self in scopes:
+            return self.transaction(write=True, _reuse_writer=True)
+        return self.transaction(write=True, timeout=timeout)
+
     @contextmanager
     def transaction(
-        self, *, write: bool = False, timeout: float | None = None, _reuse_append_connection: bool = False,
+        self, *, write: bool = False, timeout: float | None = None, _reuse_writer: bool = False,
     ) -> Iterator[sqlite3.Connection]:
         default_caller = timeout is None
         if default_caller:
@@ -368,12 +379,12 @@ class SessionJournal:
                 initially_empty = metadata.st_size == 0
                 scopes = _retained_wals.get()
                 retention = scopes.get(self) if scopes is not None else None
-                append_scope = retention if _reuse_append_connection and default_caller else None
+                writer_scope = retention if _reuse_writer and default_caller else None
                 identity = (metadata.st_dev, metadata.st_ino)
                 db = self._acquire_write_transaction(
                     timeout, default_caller=default_caller, max_wait=max_wait, initially_empty=initially_empty,
-                    connection=append_scope.take_append_connection(identity) if append_scope is not None else None,
-                    reusable=append_scope is not None,
+                    connection=writer_scope.take_writer(identity) if writer_scope is not None else None,
+                    reusable=writer_scope is not None,
                 )
                 kept = False
                 try:
@@ -383,8 +394,8 @@ class SessionJournal:
                     # Attach before closing the writer so SQLite can defer the checkpoint.
                     if retention is not None:
                         retention.ensure_open()
-                    if append_scope is not None:
-                        kept = append_scope.keep_append_connection(identity, db)
+                    if writer_scope is not None:
+                        kept = writer_scope.keep_writer(identity, db)
                 finally:
                     if not kept:
                         db.close()
@@ -567,7 +578,7 @@ class SessionJournal:
         before_insert: Callable[[sqlite3.Connection], None] | None = None,
     ) -> int:
         """Atomically admit, fence and persist a command or return its original sequence."""
-        with self.transaction(write=True, _reuse_append_connection=True) as db:
+        with self.write_receipts() as db:
             return self.append_in_transaction(
                 db, stream=stream, workspace=workspace, parent=parent, category=category,
                 expected_tail=expected_tail, command=command, kind=kind, body=body, before_insert=before_insert,
@@ -765,7 +776,7 @@ class _AppendBatch:
 
     def _commit(self, selected: list[_PendingAppend]) -> list[int | Exception]:
         results: list[int | Exception] = []
-        with self.journal.transaction(write=True, _reuse_append_connection=True) as db:
+        with self.journal.write_receipts() as db:
             for request in selected:
                 db.execute("SAVEPOINT append_event")
                 try:

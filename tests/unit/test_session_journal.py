@@ -329,6 +329,34 @@ async def test_cancelled_wal_open_closes_its_idle_connection(tmp_path, monkeypat
         opened[0].execute("SELECT 1")
 
 
+def test_retired_wal_releases_its_lock_and_closes_idle_handle_after_a_writer_error():
+    closing_writer = threading.Event()
+    release = threading.Event()
+    closed_idle = []
+    idle = SimpleNamespace(close=lambda: closed_idle.append(True))
+    retention = journal_module._RetainedWal(lambda: idle)
+    retention.ensure_open()
+
+    def close_writer():
+        closing_writer.set()
+        assert release.wait(10)
+        raise sqlite3.OperationalError("fixture close failure")
+
+    assert retention.keep_writer((1, 2), SimpleNamespace(close=close_writer))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        closing = pool.submit(retention.close)
+        try:
+            assert closing_writer.wait(5)
+            assert pool.submit(retention.take_writer, (1, 2)).result(timeout=5) is None
+            assert pool.submit(retention.keep_writer, (1, 2), object()).result(timeout=5) is False
+        finally:
+            release.set()
+        with pytest.raises(sqlite3.OperationalError, match="fixture close failure"):
+            closing.result(timeout=5)
+    retention.close()
+    assert closed_idle == [True]
+
+
 @pytest.mark.parametrize("batch_size", [1, 4])
 def test_committed_event_recovers_after_process_exit_with_retained_wal(tmp_path, batch_size):
     batch = "a" * 32

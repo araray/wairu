@@ -95,7 +95,7 @@ def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: st
                 archived[message.id] = content
     if not pending:
         return pending
-    with inbox.journal.transaction(write=True) as db:
+    with inbox.journal.write_receipts() as db:
         admission = _scope(db, inbox.workspace, inbox.parent, inbox.batch, require_steering=not guarded)
         if (
             admission["generation"] != inbox.generation
