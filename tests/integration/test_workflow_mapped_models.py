@@ -95,7 +95,7 @@ def test_mapped_model_effects_preserve_exact_item_admissions(tmp_path, monkeypat
     (grimoire / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
     ritual = grimoire / "rituals" / "inspect.ritual.yaml"
     arguments = (
-        {"question": "Is this file ready?", "options": ["accept", "reject"]}
+        {"question": "Is this file ready?", "options": ["accept", "reject"], "require_recommendation": True}
         if council else {"instruction": "Check the supplied file."}
     )
 
@@ -139,12 +139,13 @@ def test_mapped_model_effects_preserve_exact_item_admissions(tmp_path, monkeypat
         def open_items(limit):
             run = cli("workflow", "open", *options)["id"]
             graph = cli("workflow", "run", run)
-            assert graph["plan"]["version"] == 11
+            assert graph["plan"]["version"] == (16 if council else 11)
             first, second = (graph["steps"][sid] for sid in ("assess:1", "assess:2"))
             for row, path in zip((first, second), ("a.txt", "b.txt"), strict=True):
                 item = row["request"]["item"]
                 assert item == {"path": path, "revision": row["bound_revision"], "max_spend_nusd": limit}
                 assert row["state"] == "awaiting_approval"
+                assert row["request"].get("require_recommendation", False) is council
             assert first["approval"] != second["approval"] and first["call_id"] != second["call_id"]
             return run, first, second
 

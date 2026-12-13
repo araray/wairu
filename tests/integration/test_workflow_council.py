@@ -61,6 +61,114 @@ main()
 """
 
 
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a process kill")
+@pytest.mark.parametrize(("required", "agrees", "requested"), [
+    pytest.param(False, False, None, id="legacy-split"),
+    pytest.param(True, False, None, id="strict-split"),
+    pytest.param(True, True, 6000, id="strict-agreement-with-override"),
+])
+def test_workflow_council_keeps_the_approved_decision_and_output_policy(tmp_path, required, agrees, requested):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert body.get("stream") and not body.get("tools")
+            return json.dumps({
+                "choice": "accept" if agrees or body["model"] == fixture.MODEL else "reject",
+                "rationale": "Review the recorded check.",
+                "strongest_objection": "The test may omit a case.",
+                "verification": "Exercise the original procedure.",
+            })
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Recorded check passed.\n")
+    decision = workspace / "decision.txt"
+    decision.write_text("Pending\n")
+    grimoire = tmp_path / "grimoire"
+    (grimoire / "rituals").mkdir(parents=True)
+    (grimoire / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    ritual = RITUAL.replace(
+        'new_string: {step: vote, output: recommendation}', 'new_string: {step: vote, output: status}',
+    ).replace("      when: {value: {step: vote, output: status}, equals: advisory}\n", "")
+    if required:
+        ritual = ritual.replace("        options: [accept, reject]\n",
+                                "        options: [accept, reject]\n        require_recommendation: true\n")
+    (grimoire / "rituals" / "decide.ritual.yaml").write_text(ritual)
+    entry = Path(sys.executable).with_name("wairu")
+    harness = tmp_path / "cut"
+    harness.write_text(f"#!{sys.executable}\n" + CLI)
+    harness.chmod(0o700)
+    script = Script()
+
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n')
+            if requested is not None:
+                profile.write('[wairu.council]\nmax_output_tokens=9000\n')
+            profile.write('[wairu.council.presets.release]\nrevision=1\n'
+                          f'seats=["first=deepseek:{fixture.MODEL}", "second=deepseek:deepseek-chat"]\n')
+
+        def cli(*args, binary=entry, expected=0, cut=None):
+            child_env = {**env, **({"COUNCIL_CUT": cut} if cut else {})}
+            code, expired, out, err = fixture.invoke(binary, [*flags[:2], *args], child_env, workspace, 60)
+            assert code == expected and not expired, (out, err, script.failures)
+            return json.loads(out) if out and code in (0, 1) else None
+
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "18000")["budget_id"]
+        options = ["team/decide", "--council-preset", "release", "--budget", budget]
+        if requested is not None:
+            options.extend(["--council-tokens", str(requested)])
+        plan = cli("workflow", "plan", *options)
+        roster = plan["council"]["roster"]
+        assert roster["output_token_limit"] == (requested or 15000)
+        assert roster["generation_policy"]["count_reasoning_tokens"] is False
+        run = cli("workflow", "open", *options, "--expect", plan["sha256"])["id"]
+        offered = cli("workflow", "run", run)["steps"]["vote"]
+        assert offered["state"] == "awaiting_approval"
+        assert offered["request"].get("require_recommendation", False) is required
+        cli("workflow", "decide", run, offered["approval"], "approve")
+        config.write_text(config.read_text().replace("[wairu.council]\nmax_output_tokens=9000\n", "")
+                          + "\n[wairu.council]\nmax_output_tokens=1111\ncount_reasoning_tokens=true\n")
+        cli("workflow", "run", run, binary=harness, expected=-signal.SIGKILL, cut="after_memo")
+        assert len(script.requests) == 2 and not script.failures
+        seat_limits = {seat["model"]: seat["generation"]["max_output_tokens"] for seat in roster["seats"]}
+        for call in script.requests:
+            body = call["body"]
+            assert body["max_tokens"] == seat_limits[body["model"]]
+
+    recovered = cli("workflow", "run", run, expected=1 if required and not agrees else 0)
+    vote = recovered["steps"]["vote"]
+    memo = cli("council", "show", offered["call_id"])
+    assert memo["recommendation"] == ("accept" if agrees else None)
+    assert memo["generation_policy"]["max_output_tokens"] == (requested or 15000)
+    assert memo["generation_policy"]["count_reasoning_tokens"] is False
+    assert vote["service"]["council"] == offered["call_id"]
+    if required and not agrees:
+        assert recovered["state"] == "partial"
+        assert vote["state"] == "failed" and vote["reason"] == "council_recommendation_required"
+        assert recovered["steps"]["record"]["state"] == "skipped"
+        assert recovered["steps"]["record"]["reason"] == "dependency_unsatisfied"
+        assert "approval" not in recovered["steps"]["record"]
+    else:
+        assert vote["state"] == "succeeded"
+        assert vote["outputs"]["recommendation"] == ("accept" if agrees else "")
+        assert recovered["steps"]["record"]["state"] == "awaiting_approval"
+    assert decision.read_text() == "Pending\n"
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+    assert sum(event["kind"] == "council.closed"
+               for event in journal.replay(str(workspace), "council", offered["call_id"])) == 1
+
+
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
 @pytest.mark.parametrize(("pooled", "directed"), [(False, False), (True, False), (True, True)],
                          ids=["exact", "pool", "facilitator-pool"])
@@ -200,8 +308,9 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
         options = ("team/decide", "--council-preset", "release", "--budget", budget)
         plan = cli("workflow", "plan", *options)
-        assert plan["version"] == 5
+        assert plan["version"] == 16
         assert plan["council"]["roster"]["max_model_calls"] == 5
+        assert plan["council"]["roster"]["output_token_limit"] == 200
 
         def approve(*, terminal=False, scheduled=False):
             if scheduled:

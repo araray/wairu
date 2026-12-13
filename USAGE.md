@@ -10733,11 +10733,20 @@ wairu council show "$council"
 
 The approval binds the question, choices, evidence and exact roster.
 The preset controls the round count, roles and optional facilitator.
+Workflow Council steps use `[wairu.council]` for the answer allowance and
+reasoning accounting. Pass `--council-tokens N` to `workflow plan`, `open`
+or `schedule create` to override the requested answer allowance. The
+workspace budget and model ceilings still apply. Approved runs keep
+their limits after a profile change.
+
 Each vote spends from the same ledger. Use `workflow run` to recover
 the original council. The native memo keeps every round, including
 minority opinions. A completed split exports `status: unresolved` and an
-empty recommendation. Use a `when` condition on `status` to act only on
-advisory outcomes. A later edit still needs its own approval.
+empty recommendation. Add `require_recommendation: true` under the
+step's `arguments` to fail that step and skip dependent steps when the
+council seals without a recommendation. Use a `when` condition on
+`status` when the workflow should keep an unresolved advisory result.
+A later edit still needs its own approval.
 
 #### Trace a council launched by a workflow
 

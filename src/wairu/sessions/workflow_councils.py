@@ -8,12 +8,13 @@ import json
 from contextlib import nullcontext
 from functools import partial
 
-from wairu.sessions.council import CouncilRosterChanged, Seat, council_roster, deliberate
+from wairu.sessions.council import CouncilRosterChanged, Seat, council_generation_policy, council_roster, deliberate
+from wairu.sessions.council_decision import completed_recommendation
 from wairu.sessions.council_presets import restore_preset
 from wairu.sessions.council_review import CouncilReview
 from wairu.sessions.council_roles import facilitator_system, voter_roles, voter_system
 from wairu.sessions.journal import JournalWriter
-from wairu.sessions.spending import require_guarded_chat
+from wairu.sessions.spending import council_budget_output_limit, require_guarded_chat
 from wairu.sessions.trace_capture import CouncilCapture
 from wairu.sessions.trace_catalog import index_workflow_council_capture
 from wairu.sessions.workflow_council_binding import WORKFLOW_EVIDENCE_GUIDANCE, require_parent
@@ -24,13 +25,25 @@ MAX_SEATS = 8
 _SEAT_SECONDS = 90
 
 
-def enroll_council(client, ledger, preset, runtime, budget: str, *, live_efforts=None) -> dict:
+def enroll_council(client, ledger, preset, runtime, budget: str, *, live_efforts=None, settings=None,
+                   max_output_tokens=None) -> dict:
     if len(preset.seats) > MAX_SEATS:
         raise ValueError(f"Workflow councils support up to {MAX_SEATS} voting seats")
     require_guarded_chat(client, stream=True, scheduled=True)
     if "expected_destinations" not in inspect.signature(client.chat_with_usage).parameters:
         raise ValueError("Workflow councils need destination-bound llmcore requests")
-    limit = min(1200, ledger.status(budget)["output_token_limit"])
+    settings = settings or {}
+    generation = council_generation_policy(
+        max_output_tokens=max_output_tokens if max_output_tokens is not None else settings.get("max_output_tokens"),
+        count_reasoning_tokens=settings.get("count_reasoning_tokens"),
+        reasoning_tokens=settings.get("reasoning_tokens"),
+        context_preflight=settings.get("context_preflight"),
+        output_budget_fit=settings.get("output_budget_fit"),
+        enforce_output_budget=settings.get("enforce_output_budget", True),
+        fit_model_output=True,
+    )
+    workspace_limit = council_budget_output_limit(ledger.status(budget))
+    limit = min(generation["max_output_tokens"], workspace_limit)
     system = voter_system(runtime, preset.knowledge) + WORKFLOW_EVIDENCE_GUIDANCE
     facilitator_prompt = (
         facilitator_system(runtime, preset.order) + WORKFLOW_EVIDENCE_GUIDANCE
@@ -52,6 +65,8 @@ def enroll_council(client, ledger, preset, runtime, budget: str, *, live_efforts
         guarded_stream=True,
         bind_destinations=True,
         live_efforts=live_efforts,
+        generation_policy=generation,
+        workspace_output_limit=workspace_limit,
     )
     if roster["one_attempt_total_nusd"] is None:
         raise ValueError("Workflow councils require metered routes for all participants")
@@ -78,7 +93,10 @@ def prepare_council(arguments: dict, authority: dict) -> dict:
     brief = {"question": question, "options": options, "evidence": evidence}
     if len(json.dumps(brief, ensure_ascii=False).encode()) > 48 * 1024:
         raise ValueError("The workflow council brief exceeds 48 KiB")
-    return {"arguments": brief, "council": authority}
+    required = arguments.get("require_recommendation", False)
+    if type(required) is not bool:
+        raise ValueError("A workflow council recommendation requirement must be a boolean")
+    return {"arguments": brief, "council": authority, **({"require_recommendation": True} if required else {})}
 
 
 def _load(writer, effect):
@@ -109,11 +127,12 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
     )
     authority = request["council"]
     roster = authority["roster"]
+    required = request.get("require_recommendation") is True
     with writer.claim():
         previous = await asyncio.to_thread(_load, writer, effect)
         sealed = previous and previous.seals and previous.seals[-1]["body"]["round"] == roster["rounds"]
         if previous and previous.events[-1]["kind"] == "council.closed":
-            return _result(previous, recovered=True)
+            return _result(previous, recovered=True, require_recommendation=required)
         if previous and not sealed and (unresolved := previous.unconfirmed()):
             return {
                 "state": "unconfirmed",
@@ -166,6 +185,7 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
                         workflow_effect=effect,
                         item_budget_nusd=request.get("item", {}).get("max_spend_nusd"),
                         trace=trace,
+                        **({} if previous else roster.get("generation_policy", {})),
                         **request["arguments"],
                     )
                     if previous and previous.needs_no_provider():
@@ -187,11 +207,12 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
                 "service": {"council": call_id, "error": type(exc).__name__},
             }
         return _result(
-            await asyncio.to_thread(_load, writer, effect), recovered=previous is not None
+            await asyncio.to_thread(_load, writer, effect), recovered=previous is not None,
+            require_recommendation=required,
         )
 
 
-def _result(saved: CouncilReview, *, recovered: bool) -> dict:
+def _result(saved: CouncilReview, *, recovered: bool, require_recommendation: bool) -> dict:
     event = saved.events[-1]
     service = {"council": saved.council_id, "through_seq": event["seq"]}
     if event["kind"] != "council.closed":
@@ -216,6 +237,8 @@ def _result(saved: CouncilReview, *, recovered: bool) -> dict:
             "reason": "council_ballots_incomplete",
             "service": service,
         }
+    if require_recommendation and not completed_recommendation(report):
+        return {"state": "failed", "reason": "council_recommendation_required", "service": service}
     rows = []
     for seat in report["seats"]:
         ballot = {

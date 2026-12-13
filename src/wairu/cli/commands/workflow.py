@@ -52,6 +52,9 @@ ModelBudget = Annotated[
 CouncilPreset = Annotated[
     str | None, typer.Option(help="Configured NAME or NAME@SHA256 for council steps.")
 ]
+CouncilTokens = Annotated[
+    int | None, typer.Option(min=1, help="Council answer tokens per seat, further limited by the budget."),
+]
 ModelTokens = Annotated[
     int | None,
     typer.Option(help="Per-step output cap, further limited by the budget.", min=1, max=1600),
@@ -150,6 +153,7 @@ async def _prepare(
     model_tokens: int | None,
     council_preset: str | None,
     jobs: int,
+    council_tokens: int | None = None,
 ) -> dict:
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
     from wairu.sessions.program_sandbox import program_runtime
@@ -178,6 +182,8 @@ async def _prepare(
     )
     host = await WorkflowTools.load(Path.cwd().resolve(), config)
     model = council = None
+    if council_tokens is not None and council_preset is None:
+        raise ValueError("--council-tokens needs --council-preset")
     if any(value is not None for value in (model_route, council_preset, budget, model_tokens)):
         if (
             not budget
@@ -206,13 +212,16 @@ async def _prepare(
         from wairu.sessions.council_presets import council_presets_for_profile, resolve_preset
         from wairu.sessions.workflow_councils import enroll_council
 
-        presets = await asyncio.to_thread(council_presets_for_profile, config_path, section.get("council", {}))
+        settings = section.get("council", {})
+        presets = await asyncio.to_thread(council_presets_for_profile, config_path, settings)
         selected = resolve_preset(presets, council_preset)
         first = selected.seats[0]
         async with _model_client(config_path, first.provider, first.model) as client:
             live_efforts = await council_effort_catalogs(client, selected.seats, selected.facilitator)
-            council = await asyncio.to_thread(enroll_council, client, ledger, selected, runtime, budget,
-                                              live_efforts=live_efforts)
+            council = await asyncio.to_thread(
+                enroll_council, client, ledger, selected, runtime, budget,
+                live_efforts=live_efforts, settings=settings, max_output_tokens=council_tokens,
+            )
     plan = compile_workflow(
         ritual_spec,
         values,
@@ -238,10 +247,12 @@ def plan(
     budget: ModelBudget = None,
     model_tokens: ModelTokens = None,
     council_preset: CouncilPreset = None,
+    council_tokens: CouncilTokens = None,
     jobs: Jobs = 1,
 ) -> None:
     """Validate and show the graph without creating a workflow or executing tools."""
-    _operate(_prepare, ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs)
+    _operate(_prepare, ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs,
+             council_tokens=council_tokens)
 
 
 @app.command("open")
@@ -254,13 +265,14 @@ def open_workflow(
     budget: ModelBudget = None,
     model_tokens: ModelTokens = None,
     council_preset: CouncilPreset = None,
+    council_tokens: CouncilTokens = None,
     jobs: Jobs = 1,
 ) -> None:
     """Pin a validated plan and return its durable run ID before executing tools."""
 
     async def admit():
         definition = await _prepare(
-            ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs
+            ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs, council_tokens=council_tokens,
         )
         _require_preview(definition, expect)
         return await asyncio.to_thread(_store().open, definition)
@@ -551,6 +563,7 @@ def create_schedule(
     budget: ModelBudget = None,
     model_tokens: ModelTokens = None,
     council_preset: CouncilPreset = None,
+    council_tokens: CouncilTokens = None,
     jobs: Jobs = 1,
     cron: Cron = None,
     rrule: RRule = None,
@@ -567,7 +580,7 @@ def create_schedule(
 
         webhook = enroll_webhook(webhook_env, approvals=notify_approvals) if webhook_env is not None else None
         definition = await _prepare(
-            ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs
+            ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs, council_tokens=council_tokens,
         )
         _require_preview(definition, expect)
         return await asyncio.to_thread(local_schedules().create, definition, rule, approval_ttl, webhook=webhook)

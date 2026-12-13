@@ -36,6 +36,7 @@ MAX_PLAN_PROGRAM_CALLS = 128
 MAX_REVIEW_MEMBERS = 16
 MAPPED_FILE_TOOLS = frozenset({READ, PATCH, PRESENT})
 MAPPED_MODEL_TOOLS = frozenset({ASK, COUNCIL})
+COUNCIL_POLICY_PLAN_VERSION = 16
 COLLECTION_OUTPUTS = {"count": int, "items": list, "text": str}
 MAX_MAPPED_ITEMS = 16
 MAX_MAPPED_CALLS = 128
@@ -87,6 +88,7 @@ COUNCIL_ARGUMENTS = {
     "question": {"type": "string", "required": True},
     "options": {"type": "array", "required": True},
     "evidence": {"type": "string"},
+    "require_recommendation": {"type": "boolean"},
 }
 PROGRAM_ARGUMENTS = {
     "path": {"type": "string", "required": True},
@@ -247,7 +249,7 @@ def _discovery_roster(value, graph, dependencies):
 
 def plan_version(
     steps: list[dict], *, model: bool, jobs: int = 1,
-    program_owner: dict | None = None, program_editor: str | None = None,
+    program_owner: dict | None = None, program_editor: str | None = None, council: dict | None = None,
 ) -> int:
     if type(jobs) is not int or not 1 <= jobs <= MAX_WORKFLOW_JOBS:
         raise ValueError(f"Workflow concurrency must be between 1 and {MAX_WORKFLOW_JOBS}")
@@ -260,6 +262,11 @@ def plan_version(
         if program_editor == VERSIONED_PROGRAM_EDITOR:
             return ACP_VERSIONED_PROGRAM_WORKFLOW_VERSION
         return ACP_PROGRAM_WORKFLOW_VERSION if program_editor else PROGRAM_WORKFLOW_VERSION
+    if COUNCIL in tools and (
+        "generation_policy" in (council or {}).get("roster", {})
+        or any(step["tool"] == COUNCIL and "require_recommendation" in step["arguments"] for step in steps)
+    ):
+        return COUNCIL_POLICY_PLAN_VERSION
     if PROGRAM in tools:
         return 12
     if any("for_each" in step and step["tool"] in MAPPED_MODEL_TOOLS for step in steps):
@@ -431,11 +438,11 @@ def compile_workflow(
                 )
             if (
                 step["tool"] == COUNCIL
-                and name == "question"
+                and name in {"question", "require_recommendation"}
                 and isinstance(value, dict)
                 and "step" in value
             ):
-                raise ValueError("A council question must come from the ritual or operator inputs")
+                raise ValueError(f"Council {name} must come from the ritual or operator inputs")
         _condition(step["when"], inputs, graph, dependencies)
         if not dependencies <= graph.keys():
             raise ValueError(f"Step {step['id']} has an unknown dependency")
@@ -455,6 +462,7 @@ def compile_workflow(
     plan = {
         "version": plan_version(
             ordered, model=model is not None, jobs=jobs, program_owner=program_owner, program_editor=program_editor,
+            council=council,
         ),
         "ritual": ritual.id,
         "ritual_version": ritual.version,

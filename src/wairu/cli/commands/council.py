@@ -40,6 +40,7 @@ from wairu.sessions.council_blind import (
 from wairu.sessions.council_decision import (
     COUNCIL_STOP_TEXT,
     READ_TRANSPORT_TIMEOUT,
+    completed_recommendation,
     DIVERSITY_MINIMA, MAX_COUNCIL_ROUNDS, configured_quorum_diversity, council_quorum, format_quorum, method_rounds,
     quorum_diversity, terminal_seal, validate_council_rounds, validate_method_inputs,
 )
@@ -1931,12 +1932,7 @@ def council_exit_code(report: dict, *, require_recommendation: bool = False) -> 
     if "roster_preview" in report and "status" not in report:
         return 0
     if require_recommendation:
-        completed = (
-            report["status"] == "advisory" and bool(report.get("recommendation"))
-            and (report.get("decision_stage") or {}).get("state", "complete") == "complete"
-            and not (report.get("ended_by_owner") or report.get("ended_by_pause"))
-        )
-        return 0 if completed else 1
+        return 0 if completed_recommendation(report) else 1
     if report["status"] == "incomplete" or report.get("decision_stage", {}).get("state") == "incomplete":
         return 1
     return (

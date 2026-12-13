@@ -46,6 +46,7 @@ def _check_council_open(opened, request):
         or opened["preset"] != authority["preset"]
         # Admission records can contain tuples that JSON persists as arrays.
         or contract_digest(opened["roster_preview"]) != contract_digest(roster)
+        or ("generation_policy" in roster and opened.get("generation_policy") != roster["generation_policy"])
         or len(pins) != len(roster["seats"])
         or any(
             contract_digest({key: row.get(key) for key in pin}) != contract_digest(pin)

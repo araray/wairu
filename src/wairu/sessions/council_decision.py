@@ -385,6 +385,14 @@ def stable_round_evidence(decisions, threshold):
     return {"round_count": threshold, "state_sha256": digest}
 
 
+def completed_recommendation(report: dict) -> bool:
+    return (
+        report["status"] == "advisory" and bool(report.get("recommendation"))
+        and (report.get("decision_stage") or {}).get("state", "complete") == "complete"
+        and not (report.get("ended_by_owner") or report.get("ended_by_pause"))
+    )
+
+
 def terminal_seal(body: dict, rounds: int) -> bool:
     decision = body.get("decision", {})
     if decision.get("stop_reason") == TRANSPORT_FAILURE_STOP:

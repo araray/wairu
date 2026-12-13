@@ -346,6 +346,7 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
     editor_mode = plan.get("program_editor")
     version = plan_version(
         plan["steps"], model="model" in plan, jobs=jobs, program_owner=owner, program_editor=editor_mode,
+        council=plan.get("council"),
     )
     if plan.get("version") != version or plan.get("sha256") != contract_digest(
         {k: v for k, v in plan.items() if k != "sha256"}
@@ -353,7 +354,7 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
         raise ValueError("Unknown or inconsistent workflow definition")
     if version >= 8 and plan.get("maximum_mapped_calls", 0) != mapped_call_limit(plan["steps"]):
         raise ValueError("Inconsistent mapped workflow call limit")
-    if version >= 12 and (
+    if any(step["tool"] == PROGRAM for step in plan["steps"]) and (
         not plan.get("program_runtime") or plan.get("maximum_program_calls") != program_call_limit(plan["steps"])
     ):
         raise ValueError("Inconsistent workflow program limits")
