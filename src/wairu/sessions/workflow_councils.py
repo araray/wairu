@@ -22,11 +22,13 @@ from wairu.sessions.council_decision import completed_recommendation
 from wairu.sessions.council_presets import restore_preset
 from wairu.sessions.council_review import CouncilReview
 from wairu.sessions.council_roles import facilitator_system, voter_roles, voter_system
+from wairu.sessions.council_text_recovery import recover_council_replies
+from wairu.sessions.council_usage import council_request_owner
 from wairu.sessions.journal import JournalWriter
-from wairu.sessions.spending import council_budget_output_limit, require_guarded_chat
+from wairu.sessions.spending import BudgetLedger, council_budget_output_limit, require_guarded_chat
 from wairu.sessions.trace_capture import CouncilCapture
 from wairu.sessions.trace_catalog import index_workflow_council_capture
-from wairu.sessions.workflow_council_binding import WORKFLOW_EVIDENCE_GUIDANCE, require_parent
+from wairu.sessions.workflow_council_binding import WORKFLOW_EVIDENCE_GUIDANCE, require_council_open, require_parent
 from wairu.sessions.workflow_parent import workflow_effect
 from wairu.sessions.worktree_advice import reviewer_prompts_digest
 
@@ -57,6 +59,7 @@ def enroll_council(client, ledger, preset, runtime, budget: str, *, live_efforts
         context_preflight=settings.get("context_preflight"),
         output_budget_fit=settings.get("output_budget_fit"),
         enforce_output_budget=settings.get("enforce_output_budget", True),
+        verified_reply_max_bytes=settings.get("verified_reply_max_bytes", defaults["verified_reply_max_bytes"]),
         fit_model_output=True,
     )
     workspace_limit = council_budget_output_limit(ledger.status(budget))
@@ -136,6 +139,31 @@ def _load(writer, effect):
     return previous
 
 
+def _unreserved_starts(db, requests, *, review, writer):
+    opened = review.opened
+    if not review.workflow_owned or opened.get("transport") != review.stream_transport:
+        return set()
+    require_council_open(db, writer, opened["workflow"], opened)
+    ledger = BudgetLedger(writer.journal, writer.workspace)
+    starts = {event["seq"]: event for event in review.eligible_events()}
+    proved = set()
+    for request in requests:
+        sequence = request["started_seq"]
+        event = starts.get(sequence)
+        role = request["role"]
+        if event is None or event["kind"] != f"{role}.started":
+            continue
+        body = event["body"]
+        number = body["round"] if role == "seat" else body["for_round"]
+        owner = council_request_owner(writer.id, number, revision=body["brief_revision"],
+                                      attempt=request["attempt"], seat=request["seat"])
+        # A guarded workflow request commits a reservation before any native send.
+        # Include nested Darwin phase owners and every state, including settled charges.
+        if body.get("budget_owner") == owner and not ledger.has_request_attempts_in(db, opened["budget_id"], owner):
+            proved.add(sequence)
+    return proved
+
+
 async def run_council(client_factory, runtime_factory, workflow_writer, step, call_id, request, *, capture=None):
     from llmcore.exceptions import LLMCoreError
 
@@ -152,16 +180,22 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
         sealed = previous and previous.seals and previous.seals[-1]["body"]["round"] == roster["rounds"]
         if previous and previous.events[-1]["kind"] == "council.closed":
             return _result(previous, recovered=True, require_recommendation=required)
-        if previous and not sealed and (unresolved := previous.unconfirmed()):
-            return {
-                "state": "unconfirmed",
-                "reason": "council_request_unconfirmed",
-                "service": {
-                    "council": call_id,
-                    "through_seq": writer.tail,
-                    "unconfirmed": unresolved,
-                },
-            }
+        if previous and not sealed and previous.unconfirmed():
+            if (previous.opened.get("generation_policy") or {}).get("verified_reply_max_bytes"):
+                check = partial(require_parent, child=writer, effect=effect)
+                await asyncio.to_thread(recover_council_replies, previous, check=check)
+            proof = partial(_unreserved_starts, review=previous, writer=writer)
+            await previous.recover_queued(writer, before_dispatch=proof)
+            if unresolved := previous.unconfirmed():
+                return {
+                    "state": "unconfirmed",
+                    "reason": "council_request_unconfirmed",
+                    "service": {
+                        "council": call_id,
+                        "through_seq": writer.tail,
+                        "unconfirmed": unresolved,
+                    },
+                }
         try:
             capture_options = {"workspace": writer.workspace} if isinstance(capture, CouncilCapture) else {}
             async with capture(call_id, **capture_options) if capture else nullcontext() as trace:

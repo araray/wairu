@@ -10752,13 +10752,22 @@ Set `[wairu.council] workflow_wait_for_peer_reservations = false` to
 decline immediately instead. Each approval records its budget wait policy.
 
 Each vote spends from the same ledger. Use `workflow run` to recover
-the original council. The native memo keeps every round, including
+the original council. Recovery reuses verified replies and restarts
+requests with proof that they reached no provider. A request with a
+spending record and no recoverable reply remains unconfirmed. The
+timeline links each resumed request to the original start. The native
+memo keeps every round, including
 minority opinions. A completed split exports `status: unresolved` and an
 empty recommendation. Add `require_recommendation: true` under the
 step's `arguments` to fail that step and skip dependent steps when the
 council seals without a recommendation. Use a `when` condition on
 `status` when the workflow should keep an unresolved advisory result.
 A later edit still needs its own approval.
+
+`[wairu.council] verified_reply_max_bytes` controls the private recovery
+record for supported direct replies. The default is 262,144 bytes. Set it
+to `0` to disable retention for new approvals. The temporary reply
+record is removed when the Council commits the ballot.
 
 #### Trace a council launched by a workflow
 

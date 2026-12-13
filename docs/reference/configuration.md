@@ -81,6 +81,7 @@ max_parallel = 3
 workflow_max_seats = 20
 workflow_seat_seconds = 90
 workflow_wait_for_peer_reservations = true
+verified_reply_max_bytes = 262144
 structured_ballots = false
 line_citations = false
 ```
@@ -101,6 +102,9 @@ roster, and concurrency so an existing run can resume after profile changes.
 deadline when active seats in the same Council could release enough of
 the shared budget. Set it to `false` to decline immediately on a budget
 shortfall. Workflow approvals record this setting.
+`verified_reply_max_bytes` controls the temporary private receipt for
+supported direct Council replies, including workflow-owned Councils.
+Use `0` to disable it. The workflow approval pins the limit.
 
 `[wairu.swarm_darwin]` sets `max_iterations`, `max_model_attempts`,
 `max_tool_attempts`, and `planning_mode` for managed workers selected with

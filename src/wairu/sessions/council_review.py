@@ -1352,7 +1352,7 @@ class CouncilReview:
                     numbers[key] = max(numbers.get(key, 1), body["attempt"] + 1)
         return numbers
 
-    async def recover_queued(self, writer: JournalWriter) -> None:
+    async def recover_queued(self, writer: JournalWriter, *, before_dispatch=None) -> None:
         """Retire proved unsent starts while the successor holds the Council lease."""
         pending = self.unconfirmed()
         if not pending:
@@ -1363,6 +1363,8 @@ class CouncilReview:
         ) for row in pending}
 
         def eligible(db):
+            if before_dispatch is not None:
+                return before_dispatch(db, pending)
             return queued_requests_before_dispatch_in(db, writer.workspace, writer.id, members)
 
         def observe():
@@ -1375,6 +1377,8 @@ class CouncilReview:
         boundary = self.active_boundary() or {"round": len(self.seals) + 1, "brief_revision": 1}
         body = {"round": boundary["round"], "brief_revision": boundary["brief_revision"], "through_seq": writer.tail,
                 "requests": [row for row in pending if row["started_seq"] in proved]}
+        if before_dispatch is not None:
+            body["proof"] = "no_reservation"
 
         def confirm(db):
             if not proved <= eligible(db):

@@ -748,6 +748,16 @@ class BudgetLedger:
             (budget, len(owner_prefix), owner_prefix),
         ).fetchone() is not None
 
+    def has_request_attempts_in(self, db, budget: str, owner: str) -> bool:
+        """Check an exact request and its nested phase owners for any reservation."""
+        self._budget(db, budget)
+        descendants = owner + "/"
+        return db.execute(
+            """SELECT 1 FROM spend_attempts WHERE budget=?
+               AND (owner=? OR substr(owner,1,?)=?) LIMIT 1""",
+            (budget, owner, len(descendants), descendants),
+        ).fetchone() is not None
+
     def reserve(self, budget, owner, attempt, quote, *, dispatch=False, check_admission=None):
         ceiling = quote.ceiling_nusd
         if type(ceiling) is not int or not 0 <= ceiling <= _MAX:

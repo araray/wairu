@@ -57,8 +57,151 @@ async def interrupt(self, command, kind, body, **kwargs):
     return await record(self, command, kind, body, **kwargs)
 
 JournalWriter.record = interrupt
+if os.getenv("COUNCIL_CUT") == "seat_unknown":
+    from wairu.sessions import council_text_recovery
+
+    # Simulate a transport that settled usage without retaining verified text.
+    council_text_recovery.retain_council_reply = lambda *args, **kwargs: None
 main()
 """
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a process kill")
+def test_workflow_council_recovers_a_saved_vote_and_an_unsent_budget_waiter(tmp_path):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert body["stream"] and body["model"] == fixture.MODEL
+            if len(self.requests) == 1:
+                waiting.with_suffix(".wire").touch()
+                return self.after_peer_waits
+            return ballot
+
+        def after_peer_waits(self):
+            deadline = time.monotonic() + 20
+            while not waiting.exists():
+                if time.monotonic() >= deadline:
+                    raise ValueError("The sibling never entered the budget wait")
+                time.sleep(0.02)
+            return ballot
+
+    waiting = tmp_path / "peer-waiting"
+    ballot = json.dumps({"choice": "accept", "rationale": "The check passed.",
+                         "strongest_objection": "Verify the boundary.", "verification": "Repeat the check."})
+    workspace, grimoire = tmp_path / "workspace", tmp_path / "grimoire"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Recorded check passed.\n")
+    (workspace / "decision.txt").write_text("Pending\n")
+    (grimoire / "rituals").mkdir(parents=True)
+    (grimoire / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (grimoire / "rituals" / "decide.ritual.yaml").write_text(RITUAL)
+    harness = tmp_path / "cut"
+    harness.write_text(f"#!{sys.executable}\n" + '''\
+import asyncio
+import os
+import signal
+from pathlib import Path
+from wairu.sessions.spending import BudgetGuard
+from wairu.cli.main import main
+
+original_admit = BudgetGuard._admit_with_peers
+original_finish = BudgetGuard.finish
+
+async def observe_wait(self, *args):
+    marker = Path(os.environ["BUDGET_WAIT_MARKER"])
+    if self.owner.endswith("/seat/review"):
+        while not marker.with_suffix(".wire").exists():
+            await asyncio.sleep(0.01)
+    admission = asyncio.create_task(original_admit(self, *args))
+    try:
+        while not admission.done() and self.reservation_waits == 0:
+            await asyncio.sleep(0.01)
+        if self.reservation_waits:
+            marker.touch()
+        return await admission
+    finally:
+        if not admission.done():
+            admission.cancel()
+            await asyncio.gather(admission, return_exceptions=True)
+
+async def stop_after_settlement(self, *args, **kwargs):
+    await original_finish(self, *args, **kwargs)
+    if kwargs.get("usage") is not None:
+        os.killpg(os.getpid(), signal.SIGKILL)
+
+BudgetGuard._admit_with_peers = observe_wait
+BudgetGuard.finish = stop_after_settlement
+main()
+''')
+    harness.chmod(0o700)
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        env["BUDGET_WAIT_MARKER"] = str(waiting)
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n'
+                          '[wairu.council.presets.release]\nrevision=1\n'
+                          f'seats=["review=deepseek:{fixture.MODEL}", "review-more=deepseek:{fixture.MODEL}"]\n'
+                          '[wairu.council.presets.release.quorum]\nminimum_serving_routes=1\nminimum_model_identities=1\n')
+
+        def cli(*args, entry="wairu", status=0):
+            binary = harness if entry == "cut" else Path(sys.executable).with_name(entry)
+            code, expired, out, err = fixture.invoke(binary, [*flags[:2], *args], env, workspace, 60)
+            assert not expired and code == status, (out, err, code, script.failures)
+            return json.loads(out) if out and code in (0, 1) else None
+
+        budget = cli("budget", "create", "--usd", "0.4", "--max-output-tokens", "18000")["budget_id"]
+        options = ("team/decide", "--budget", budget, "--council-preset", "release", "--council-tokens", "6000")
+        plan = cli("workflow", "plan", *options)
+        run = cli("workflow", "open", *options, "--expect", plan["sha256"])["id"]
+        offered = cli("workflow", "run", run)["steps"]["vote"]
+        child = offered["call_id"]
+        cli("workflow", "decide", run, offered["approval"], "approve")
+        cli("workflow", "run", run, entry="cut", status=-signal.SIGKILL)
+        assert waiting.exists() and len(script.requests) == 1 and not script.failures
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        events = list(journal.replay(str(workspace), "council", child))
+        starts = {event["body"]["budget_owner"]: event for event in events if event["kind"] == "seat.started"}
+        assert len(starts) == 2 and not any(event["kind"] == "seat.returned" for event in events)
+        [settled] = cli("budget", "show", budget, "--attempts")["attempts"]
+        assert settled["state"] == "settled"
+        paid = starts.pop(settled["owner"])
+        [unsent] = starts.values()
+        assert (paid["body"]["seat"], unsent["body"]["seat"]) == ("review-more", "review")
+        resumed = cli("workflow", "run", run)
+        assert resumed["steps"]["vote"]["outputs"]["recommendation"] == "accept"
+        assert resumed["steps"]["record"]["state"] == "awaiting_approval"
+        assert len(script.requests) == 2 and not script.failures
+
+    assert cli("workflow", "run", run, entry="wairu-next") == resumed
+    memo = cli("council", "show", child)
+    assert memo["votes"] == {"accept": 2, "reject": 0}
+    records = {seat["seat"]: seat for seat in memo["seats"]}
+    assert records[paid["body"]["seat"]]["completion_recovered"] is True
+    assert records[unsent["body"]["seat"]]["attempt"] == 2
+    events = list(journal.replay(str(workspace), "council", child))
+    [recovery] = [event for event in events if event["kind"] == "owner.queue_recovered"]
+    assert [item["started_seq"] for item in recovery["body"]["requests"]] == [unsent["seq"]]
+    [replayed] = [event for event in events if event["kind"] == "seat.started" and event["body"]["attempt"] == 2]
+    assert replayed["body"]["brief_sha256"] == unsent["body"]["brief_sha256"]
+    attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+    assert {attempt["owner"] for attempt in attempts} == {settled["owner"], replayed["body"]["budget_owner"]}
+    assert all(attempt["state"] == "settled" for attempt in attempts)
+    assert all(not attempt.get("completion_saved") for attempt in attempts)
+    timeline = cli("workflow", "timeline", run, "vote")["report"]["events"]
+    [reused_reply] = [row for row in timeline if row.get("completion_recovered")]
+    assert reused_reply["start_sequence"] == paid["seq"]
+    [proof] = [row for row in timeline if row["kind"] == "owner.queue_recovered"]
+    assert proof["proof"] == "no_reservation" and proof["recovered_starts"] == [unsent["seq"]]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a process kill")

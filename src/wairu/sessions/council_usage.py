@@ -116,6 +116,14 @@ def council_owner_prefix(council_id: str) -> str:
     return f"council/{council_id}/"
 
 
+def council_request_owner(council_id: str, number: int, *, revision: int | None, attempt: int,
+                          seat: str | None = None) -> str:
+    revision_prefix = f"revision/{revision}/" if revision is not None else ""
+    participant = f"seat/{seat}" if seat is not None else "facilitator"
+    suffix = f"/attempt/{attempt}" if attempt > 1 else ""
+    return f"{council_owner_prefix(council_id)}{revision_prefix}round/{number}/{participant}{suffix}"
+
+
 def _activity(row: dict, owner_prefix: str) -> dict:
     match = _OWNER.fullmatch(row["owner"].removeprefix(owner_prefix))
     position = {}

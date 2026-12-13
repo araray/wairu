@@ -103,6 +103,7 @@ from wairu.sessions.council_usage import (
     CouncilUsageObservation,
     council_budget_snapshot,
     council_owner_prefix,
+    council_request_owner,
     measured_output_overrun,
 )
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
@@ -2635,6 +2636,8 @@ async def deliberate(
 
     retain_verified_reply = (generation_policy or {}).get("verified_reply_max_bytes", 0) if budget_id and writer else 0
     check_reply_authority = partial(private_call.require_current, workspace=writer.workspace) if private_call else None
+    if workflow_effect:
+        check_reply_authority = partial(require_parent, child=writer, effect=workflow_effect)
 
     def original_billed_vote(record):
         if not record.get("carried_from"):
@@ -2698,9 +2701,14 @@ async def deliberate(
 
                 before_insert = cleanup_verified_reply
             if (managed or retain_verified_reply) and kind == "council.closed":
-                before_insert = partial(
-                    ledger.discard_text_completions, budget=budget_id, owner=council_owner_prefix(council_id), by_prefix=True,
-                )
+                previous_check = before_insert
+
+                def cleanup_council_replies(db):
+                    if previous_check:
+                        previous_check(db)
+                    ledger.discard_text_completions(db, budget_id, council_owner_prefix(council_id), by_prefix=True)
+
+                before_insert = cleanup_council_replies
             if (pooled or managed) and kind == "round.sealed":
                 def check_seal(db):
                     for record in body["decision"]["seats"]:
@@ -2911,7 +2919,6 @@ async def deliberate(
     history = []
     stability_history = [event["body"]["decision"] for event in previous.seals] if stable_rounds and previous else []
     limit = asyncio.Semaphore(max_parallel)
-    owner_prefix = f"revision/{revision}/" if owner_review else ""
     if scheduler is not None:
         generation = schedule_owner.tail + 1
         # The caller holds the invocation's journal lease. This is also
@@ -2936,10 +2943,12 @@ async def deliberate(
             )
         return None
 
-    async def guard_for(owner: str, *, admission_check=None, attempt_limit=None) -> BudgetGuard | None:
+    async def guard_for(number, attempt, *, seat=None, admission_check=None, attempt_limit=None) -> BudgetGuard | None:
         if budget_id:
+            owner = council_request_owner(council_id, number, revision=revision if owner_review else None,
+                                          seat=seat, attempt=attempt)
             return await asyncio.to_thread(
-                ledger.bind, budget_id, f"{council_owner_prefix(council_id)}{owner_prefix}{owner}",
+                ledger.bind, budget_id, owner,
                 output_limit=budget_limit, attempt_limit=attempt_limit,
                 check_admission=admission_check or (check_council_admission if managed and live else None),
             )
@@ -2972,7 +2981,6 @@ async def deliberate(
             return None
         async with limit:
             attempt = attempts.get(("seat", seat.name), 1)
-            suffix = f"/attempt/{attempt}" if attempt > 1 else ""
             http_read_timeout = retry_timeout if number == first_round and retry_target == ("seat", seat.name) else None
             hosted = seat.engine == "darwin"
             hosted_managed = hosted and bool(seat.openrouter_quote)
@@ -3013,7 +3021,7 @@ async def deliberate(
                     private_call.require_current(db, writer.workspace)
 
             guard = await guard_for(
-                f"round/{number}/seat/{seat.name}{suffix}",
+                number, attempt, seat=seat.name,
                 admission_check=admit_memory if memory else admit_darwin if hosted else None,
                 attempt_limit=seat.model_calls if hosted else None,
             )
@@ -3385,7 +3393,6 @@ async def deliberate(
             if retry_target is not None and retry_target[0] != "facilitator" and prior_agenda is None and recovered_agenda is None:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
             moderator_attempt = attempts.get(("facilitator", None), 1)
-            suffix = f"/attempt/{moderator_attempt}" if moderator_attempt > 1 else ""
             moderator_material = blind_material(material, blind_swarm, "facilitator")
             if source_packet:
                 grants = source_packet["seats"]
@@ -3416,7 +3423,7 @@ async def deliberate(
                 facilitator_system,
                 number,
                 seat_seconds,
-                await guard_for(f"round/{number}/facilitator{suffix}"),
+                await guard_for(number, moderator_attempt),
                 publish,
                 sort_brief_keys=sort_brief_keys,
                 output_limit=output_limit or _LEGACY_OUTPUT_TOKENS, generation_policy=generation_policy,

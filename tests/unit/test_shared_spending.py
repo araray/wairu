@@ -129,6 +129,19 @@ async def test_spend_admission_only_waits_for_live_peer_holds(tmp_path, outcome)
         await asyncio.gather(pending, return_exceptions=True)
 
 
+def test_request_dispatch_receipts_match_the_owner_or_its_nested_phases(tmp_path):
+    store = ledger(tmp_path)
+    budget = store.create(100, 5)
+    phase = "council/run/revision/1/round/1/seat/review-more/phase/1/"
+    store.reserve(budget, phase, "phase", Quote(), dispatch=True)
+    store.finish(budget, phase, "phase", {"prompt_tokens": 0, "completion_tokens": 1}, "example")
+    with store.journal.transaction() as db:
+        root = "council/run/revision/1/round/1/seat/"
+        assert store.has_request_attempts_in(db, budget, root + "review-more")
+        assert not store.has_request_attempts_in(db, budget, root + "review")
+        assert not store.has_request_attempts_in(db, budget, root + "review-more/attempt/2")
+
+
 async def test_confirmed_settlement_wait_survives_a_journal_reopen(tmp_path, monkeypatch):
     from wairu.sessions import journal as journal_module
 
