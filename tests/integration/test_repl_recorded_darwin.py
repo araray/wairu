@@ -1075,6 +1075,15 @@ main()
             async with ready_socket(host, endpoint, workspace, request_timeout=5) as client:
                 return await client.turn_submission(anchor, submission.command_id, include_darwin=True, digest=digest)
 
+        async def committed_answer():
+            async with ready_socket(host, endpoint, workspace, request_timeout=5) as client, asyncio.timeout(20):
+                while True:
+                    async for page in client.conversation_pages(anchor, include_darwin=True):
+                        for row in page["records"]:
+                            if row["turn_id"] == submission.turn_id and row["kind"] == "turn.closed":
+                                return row["text"]
+                    await asyncio.sleep(0.05)
+
         with Peer(attach, viewer_env, workspace, 90, tmp_path / "attach.log", screen=True) as viewer:
             viewer.visible("Enter sends", prior)
             viewer.send(("/send " + prompt + "\r").encode())
@@ -1109,6 +1118,7 @@ main()
             if engine == "darwin":
                 owner.send(b"/resume-turn\r")
             owner.visible(answer)
+            assert asyncio.run(committed_answer()) == answer
             owner.send(b"/quit\r")
             assert owner.process.wait(timeout=10) == 0
         final = asyncio.run(receipt(digest=digest))
