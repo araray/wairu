@@ -110,6 +110,14 @@ def _route(fields: dict) -> dict:
             if (value := _label(fields.get(key)))}
 
 
+def _darwin_input_refusal(body):
+    rejection = body["rejection"]
+    return {
+        "provider": rejection["provider"], "configured_instance": rejection["instance"],
+        "model": rejection["model"], "reason": "phase_input_limit",
+    }
+
+
 def _ledger_rows(db, receipt, budget, starts):
     prefix = f"swarm/{receipt.id}/"
     ledger = BudgetLedger(receipt.journal, receipt.workspace)
@@ -211,9 +219,7 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                         "darwin_phase": opening["darwin_input"]["operation"],
                     }
                     if local_context:
-                        rejection = body["rejection"]
-                        row.update(provider=rejection["provider"], configured_instance=rejection["instance"],
-                                   model=rejection["model"], reason="phase_input_limit")
+                        row.update(_darwin_input_refusal(body))
                     else:
                         _admitted_route_fallback(row, worker.route)
                     unsent_phases.append(row)
@@ -304,13 +310,17 @@ def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_d
                 observation = observations.get(seq)
                 if provider_requests is not None and (observation is not None or include_unobserved):
                     provider_requests.append(_worker_request(observation, ordinal, start, stream, event))
+                darwin_phase = body.get("darwin_input") if worker.engine is not None else None
+                streamed = body["completion"]["stream"] if darwin_phase else worker.native_stream
                 pending = {
                     "member": ordinal, "generation": generation,
-                    "source": "stream_step" if worker.native_stream else "buffered_step",
+                    "source": "stream_step" if streamed else "buffered_step",
                     "origin": origin, "iteration": iteration, "turn_id": stream, "step": step,
                     "start_sequence": seq, "batch_start_sequence": start["sequence"],
                     "state": "unconfirmed", "usage": None,
                 }
+                if darwin_phase:
+                    pending["darwin_phase"] = darwin_phase["operation"]
                 deadline = None
                 if body.get("capacity_queue") is True:
                     deadline = member_deadlines.get((ordinal, generation)) or generation_deadlines.get(generation)
@@ -322,6 +332,8 @@ def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_d
                 state = _BUFFERED_END[kind]
                 if kind in {"attempt.context_rejected", "context.retry.stopped"} and body.get("request_not_sent", body.get("not_sent")) is True:
                     state = "not_sent"
+                    if worker.engine is not None and kind == "attempt.context_rejected":
+                        pending.update(_darwin_input_refusal(body))
                 pending.update(state=state, end_sequence=seq)
                 if kind == "attempt.capacity_retry" and deadline:
                     pending.update(deadline_scope="route_queue", batch_deadline_sequence=deadline)

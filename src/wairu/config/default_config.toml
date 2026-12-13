@@ -585,7 +585,7 @@ warn_usd = 0.0
 
 [wairu.swarm_darwin]
 retry_history_iterations = 0  # Keep this many recent iterations in one retry after a confirmed context rejection. Zero disables.
-max_phase_input_tokens = 0  # Estimated native input cap before sending. Requires retry_history_iterations. Zero disables.
+max_phase_input_tokens = 0  # Estimated native input cap before sending. Zero disables.
 phase_steering = true  # Deliver an owner instruction at the next recorded phase.
 follow_history_bytes = 16384  # Cap the evidence presented to a continued Darwin worker.
 turn_history_bytes = 16384  # Carry evidence across turns within the same Darwin assignment. Zero disables.

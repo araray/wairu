@@ -75,6 +75,8 @@ main()
      pytest.param("context-exhausted", "on_failure", "direct", id="context-exhausted"),
      pytest.param("context-live", "on_failure", "pool", id="context-pool"),
      pytest.param("context-local", "on_failure", "direct", id="context-local"),
+     pytest.param("context-local-only", "on_failure", "direct", id="context-local-only"),
+     pytest.param("context-local-only", "on_failure", None, id="context-local-only-scheduled"),
      pytest.param("context-local-cut", "on_failure", "direct", id="context-local-cut"),
      pytest.param("context-local", "on_failure", "pool", id="context-local-pool"),
      pytest.param("context-excerpt", "on_failure", "direct", id="context-excerpt"),
@@ -92,11 +94,13 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
     guarded, pooled = budget_route is not None, budget_route == "pool"
     context_retry = boundary.startswith("context-")
     context_limit = boundary.startswith("context-local")
+    cap_only = boundary == "context-local-only"
+    context_stopped = cap_only or boundary == "context-exhausted"
     context_excerpt = boundary.startswith("context-excerpt")
-    context_live = boundary in {"context-live", "context-local", "context-exhausted", "context-excerpt"}
+    context_live = context_stopped or boundary in {"context-live", "context-local", "context-excerpt"}
     if pooled and not getattr(LLMCore, "supports_guarded_chat_pools", False):
         pytest.skip("requires llmcore guarded pools")
-    if context_retry and not hasattr(HostedToolModelRequest, "reduced_history_prompt"):
+    if context_retry and not cap_only and not hasattr(HostedToolModelRequest, "reduced_history_prompt"):
         pytest.skip("requires hosted history projection")
     entry = Path(sys.executable).with_name("wairu")
     wrapper = tmp_path / "cut-worker"
@@ -173,6 +177,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                 return "Lite review settled. GOAL_COMPLETE"
             assert "Update and verify assigned.txt" in text
             if context_retry and self.phases == final_phase - 1:
+                assert not cap_only, "The oversized final phase must stay local"
                 if not context_limit and self.context_rejected is None:
                     assert "state=done" in text
                     self.context_rejected = text
@@ -260,7 +265,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             'compact_context=false\npost_edit_evidence_paths=0\nmax_calls_per_reply=1\nshow_tool_budget=false\n'
         )
         evidence_context = f'\n[wairu.swarm_darwin]\npost_edit_evidence_paths=8\nshow_tool_budget={str(steer).lower()}\n'
-        if context_retry:
+        if context_retry and not cap_only:
             evidence_context += "retry_history_iterations=1\n"
         if context_limit:
             evidence_context += "max_phase_input_tokens=3000\n"
@@ -411,7 +416,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             "state=pending\n" if boundary in ("model", "steered-model") else "state=done\n"
         )
         stopped_at = (
-            final_phase if boundary == "final" or (context_live and boundary != "context-exhausted")
+            final_phase if boundary == "final" or (context_live and not context_stopped)
             else final_phase - 1 if context_retry else patch_phase + sent
         )
         assert model.phases == stopped_at
@@ -465,7 +470,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
                     config.write_text(original_config)
             roster = command("swarm", "resume", batch["id"], "--generation", "1", "--retry-unknown", "--member", "2")
         reader, writer = roster["members"]
-        if boundary == "context-exhausted":
+        if context_stopped:
             assert reader["state"] == "completed" and writer["state"] == "failed"
             assert writer["result"]["recovery_state"] == "context_recovery_stopped"
             assert writer["result"]["worktree_writes"] == 1 and (checkout / "assigned.txt").read_text() == "state=done\n"
@@ -473,11 +478,27 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert action["action"] is None
             assert action["worktree_writes"] == 1
             assert action["inspect_context"] == f"wairu swarm timeline {batch['id']} --member 2 --tree"
-            assert "retry excerpts" in action["reason"]
             assert action["export_patch"] == f"wairu swarm diff {batch['id']} 2 --generation 1 --patch"
             usage = command("swarm", "usage", batch["id"], "--attempts", "--member", "2")
-            assert sum(row.get("phase_state") == "context_rejected" for row in usage["attempts"]) == 2
-            assert len(model.requests) == final_phase + 2 and not model.failures
+            expected_requests = final_phase if cap_only else final_phase + 2
+            assert len(model.requests) == expected_requests and not model.failures
+            if cap_only:
+                [refusal] = [row for row in usage["attempts"] if row.get("reason") == "phase_input_limit"]
+                assert refusal["state"] == "not_sent" and refusal["usage"] is None
+                assert refusal["source"] == "stream_step" and refusal["darwin_phase"] == "cognitive.think"
+                assert writer["engine_policy"]["max_phase_input_tokens"] == 3000
+                assert "retry_history_iterations" not in writer["engine_policy"]
+                assert "pinned input cap" in action["reason"] and "retry excerpts" not in action["reason"]
+                timeline = command("swarm", "timeline", batch["id"], "--member", "2")
+                [local] = [row for row in timeline["worker_events"] if row["kind"] == "attempt.context_rejected"]
+                assert local["request_not_sent"] is True
+                assert local["context_rejection"]["input_tokens"] > local["context_rejection"]["input_limit"] == 3000
+                if guarded:
+                    charges = ledger.status(budget, attempts=True)["attempts"]
+                    assert len(charges) == expected_requests and all(row["state"] == "settled" for row in charges)
+            else:
+                assert "retry excerpts" in action["reason"]
+                assert sum(row.get("phase_state") == "context_rejected" for row in usage["attempts"]) == 2
 
             (checkout / "other.txt").write_text("operator's later change\n")
             patch_args = ("swarm", "diff", batch["id"], "2", "--generation", "1", "--patch")
@@ -498,7 +519,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
             assert "byte limit" in command(*patch_args, "--max-bytes", "1", expected=2)
             (checkout / "assigned.txt").write_text("later edited target\n")
             assert "differs from its recorded post-image" in command(*patch_args, expected=2)
-            assert len(model.requests) == final_phase + 2
+            assert len(model.requests) == expected_requests
             return
         assert reader["state"] == writer["state"] == "completed", writer
         assert writer["required_edit"] is True and "required_edit" not in reader

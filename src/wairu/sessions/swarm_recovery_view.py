@@ -97,8 +97,10 @@ def _worker_action(roster, member, *, findings_required=False):
                 "reason": "The saved opening exceeds the pinned model window. A fresh assignment can use a larger window."}
     if member.get("engine") == "darwin" and result.get("recovery_state") == "context_recovery_stopped":
         policy = member.get("engine_policy") or {}
-        if policy.get("max_phase_input_tokens"):
+        if policy.get("max_phase_input_tokens") and policy.get("retry_history_iterations"):
             reason = "Review the pinned input cap and retry excerpts before starting a fresh assignment."
+        elif policy.get("max_phase_input_tokens"):
+            reason = "Review the pinned input cap before starting a fresh assignment."
         else:
             reason = "A fresh assignment can use shorter retry excerpts or a model with a larger window."
         return {
