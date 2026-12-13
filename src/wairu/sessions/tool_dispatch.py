@@ -6215,7 +6215,7 @@ class ToolDispatcher:
                                     **(dispatch_options.get("route_options") or {}),
                                     "guarded_pool_input_recovery": pool_input_recovery(
                                         receipts, receipts.provider_attempt, receipts.lite_pool_input_refusals,
-                                        pool_input_limit,
+                                        pool_input_limit, client=self._llmcore,
                                     ),
                                 }}
                             answer = await self._chat(
@@ -6241,10 +6241,15 @@ class ToolDispatcher:
             except RequiredContextOverflow as exc:
                 if not exc.request_not_sent:
                     raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
-                feedback = isinstance(exc, RequiredFeedbackOverflow)
+                feedback = isinstance(exc, RequiredFeedbackOverflow) or exc.source == "tool_feedback"
                 source = exc.source if exc.source in ("request_guidance", "inline_images", "chat_request") else "history_handoff"
                 defer_reviews = bool(reviews and reviews["records"] and not owner_retry and not retry)
                 refusal_details = {}
+                if pool_walk and (proof := getattr(exc, "receipt", None)) is not None:
+                    saved_refusal = receipts.lite_pool_input_refusals.get((proof.instance, proof.model))
+                    if saved_refusal is None or saved_refusal["rejection"] != proof.record():
+                        raise UnsettledTurn("contract_changed", "The stopped pool lacks its preparation refusal receipt") from exc
+                    refusal_details["pool_refusal_sequence"] = saved_refusal["sequence"]
                 if defer_reviews:
                     refusal_details["deferred_review_notices"] = True
                 elif not feedback:

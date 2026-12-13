@@ -793,6 +793,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             return {"dispatch_state": SAVED_PROVIDER_RETRY, "pool_input_preflight": {
                 "step": refusal["step"], "at": refusal["sequence"],
                 **{key: proof[key] for key in ("instance", "model", "input_tokens", "input_limit")},
+                **({"preparation_source": proof["preparation_source"]} if "preparation_source" in proof else {}),
             }}
         if preflight_only:
             return None

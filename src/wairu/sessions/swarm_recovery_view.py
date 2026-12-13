@@ -162,8 +162,12 @@ def _worker_action(roster, member, *, findings_required=False):
         reason = "The retry is authorized. Resume to continue from the saved request."
         if preflight := member.get("pool_input_preflight"):
             row["pool_input_preflight"] = preflight
-            reason = (f"The saved pool member refused {preflight['input_tokens']:,} estimated input tokens "
-                      f"at a limit of {preflight['input_limit']:,} before transport. Resume to check the remaining members.")
+            if "preparation_source" in preflight:
+                reason = (f"Required input needed {preflight['input_tokens']:,} tokens with "
+                          f"{preflight['input_limit']:,} available during preparation. Resume to check the remaining members.")
+            else:
+                reason = (f"The saved pool member refused {preflight['input_tokens']:,} estimated input tokens "
+                          f"at a limit of {preflight['input_limit']:,} before transport. Resume to check the remaining members.")
     elif pending:
         action = "resume"
         reason = "Check the guarded attempt for a saved reply before authorizing another send."

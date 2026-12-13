@@ -110,11 +110,14 @@ def _route(fields: dict) -> dict:
             if (value := _label(fields.get(key)))}
 
 
-def _native_input_refusal(body):
+def _pool_input_refusal(body):
     rejection = body["rejection"]
+    preparation = rejection.get("preparation_source")
     return {
         "provider": rejection["provider"], "configured_instance": rejection["instance"],
-        "model": rejection["model"], "reason": "phase_input_limit",
+        "model": rejection["model"],
+        "reason": "phase_preparation_limit" if preparation else "phase_input_limit",
+        **({"preparation_source": preparation} if preparation else {}),
     }
 
 
@@ -224,7 +227,7 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                         **({"darwin_phase": opening["darwin_input"]["operation"]} if worker.engine is not None else {}),
                     }
                     if local_context:
-                        row.update(_native_input_refusal(body))
+                        row.update(_pool_input_refusal(body))
                     else:
                         _admitted_route_fallback(row, worker.route)
                     unsent_phases.append(row)

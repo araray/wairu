@@ -435,6 +435,10 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                     }
                 if api := native_context_api(rejection):
                     entry["context_api"] = api
+                if (preparation := rejection.get("preparation_source")) in (
+                    "chat_request", "history_handoff", "request_guidance", "tool_feedback",
+                ):
+                    entry["context_preparation_source"] = preparation
                 measured = {key: rejection[key] for key in (
                                 "input_tokens", "input_bytes", "context_window", "reserved_tokens", "input_limit",
                             )
@@ -1132,6 +1136,8 @@ def format_timeline_entry(entry):
             "Estimated native input limit before send" if "input_limit" in entry.get("context_rejection", {})
             else "Native image limit before send"
         )
+    if entry.get("context_preparation_source"):
+        label = "Required input overflow during preparation"
     if route := entry.get("context_refused_route"):
         instance = route.get("configured_instance") or route.get("provider")
         label += " · " + ":".join(part for part in (instance, route.get("model")) if part)
@@ -1198,7 +1204,8 @@ def format_timeline_entry(entry):
         units = (("input_bytes", "input bytes"), ("input_tokens", "estimated input tokens"),
                  ("input_limit", "estimated input token limit"),
                  ("context_window", "window tokens"), ("reserved_tokens", "reserved tokens"))
-        lines.append("  Rejected input · " + " · ".join(f"{measured[key]:,} {label}" for key, label in units if key in measured))
+        context = "Required messages" if entry.get("context_preparation_source") else "Rejected input"
+        lines.append(f"  {context} · " + " · ".join(f"{measured[key]:,} {label}" for key, label in units if key in measured))
     if retry := entry.get("context_retry"):
         parts = [retry["projection"].replace("_", " ")]
         if "source_messages" in retry:

@@ -767,6 +767,10 @@ def project_phase(receipts, kind, body, sequence=None):
         if body.get("request_not_sent") is True:
             fields.add("request_not_sent")
             rejected = local_input_proof(body["rejection"], cap)
+            if "preparation_source" in body["rejection"] and (
+                "pool_refusal_sequence" not in body or body["retry_history"] is not False
+            ):
+                raise ValueError("A Darwin preparation stop requires the retained pool refusal")
             if "pool_refusal_sequence" in body:
                 fields.add("pool_refusal_sequence")
                 refusal = receipts.darwin_pool_input_refusals.get((rejected.instance, rejected.model), {})
@@ -1144,7 +1148,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
             from wairu.sessions.pool_input import pool_input_recovery
 
             options["guarded_pool_input_recovery"] = pool_input_recovery(
-                receipts, attempt, receipts.darwin_pool_input_refusals, input_limit,
+                receipts, attempt, receipts.darwin_pool_input_refusals, input_limit, client=client,
             )
         with ExitStack() as trace:
             if recorder := dispatcher._recorder:
@@ -1313,6 +1317,7 @@ async def run_darwin_worker(dispatcher, receipts):
     from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt, HostedProposalRejection, HostedReplay
     from llmcore.agents.cognitive.hosted_tools import HostedToolDeferred
     from llmcore.context.recovery import ContextRequestRejected, ContextRetryRefused
+    from llmcore.exceptions import RequiredContextOverflow
     from llmcore.models import ToolResult
     from llmcore.usage import ChatUsage
 
@@ -1542,17 +1547,21 @@ async def run_darwin_worker(dispatcher, receipts):
             )
         except UnsettledTurn as exc:
             raise AdviceModelRefused(exc.state) from None
-        except ContextRequestRejected as exc:
+        except (ContextRequestRejected, RequiredContextOverflow) as exc:
+            preparation = isinstance(exc, RequiredContextOverflow)
+            proof = getattr(exc, "receipt", None)
+            if proof is None:
+                raise
             if exc.request_not_sent:
                 from llmcore.context.recovery import LocalInputLimitRejection
 
-                if not input_limit or not isinstance(exc.receipt, LocalInputLimitRejection):
+                if not input_limit or not (preparation or isinstance(proof, LocalInputLimitRejection)):
                     raise AdviceModelRefused("context_recovery_stopped") from None
             if not (retry_enabled or input_limit):
                 raise AdviceModelRefused("context_recovery_stopped") from None
-            can_retry = bool(retry_enabled and request.reduced_history_prompt) and rejection is None
-            saved_refusal = receipts.darwin_pool_input_refusals.get((exc.receipt.instance, exc.receipt.model))
-            recorded = record_context_rejection(exc.receipt)
+            can_retry = not preparation and bool(retry_enabled and request.reduced_history_prompt) and rejection is None
+            saved_refusal = receipts.darwin_pool_input_refusals.get((proof.instance, proof.model))
+            recorded = record_context_rejection(proof)
             await receipts.add(
                 "attempt.context_rejected", str(attempt["sequence"]), step=step, attempt_sequence=attempt["sequence"],
                 rejection=recorded, retry_history=can_retry,

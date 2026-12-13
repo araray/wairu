@@ -23,8 +23,11 @@ from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
-@pytest.mark.parametrize("boundary", ["live", "restart", "exhausted"])
-def test_guarded_lite_pool_retains_a_native_feedback_input_refusal(tmp_path, boundary):
+@pytest.mark.parametrize(("measurement", "boundary"), [
+    ("native", "live"), ("native", "restart"), ("native", "exhausted"),
+    ("preparation", "restart"), ("preparation", "exhausted"),
+])
+def test_guarded_lite_pool_retains_a_native_feedback_input_refusal(tmp_path, measurement, boundary):
     from benchmarks import replacement as fixture
     from tests.integration.test_repl_route_picker import Script
     from wairu.sessions.spending import BudgetLedger
@@ -48,14 +51,23 @@ import os
 from dataclasses import replace
 from pathlib import Path
 from llmcore.context.recovery import ContextRecoveryDispatch
+from llmcore.memory.manager import MemoryManager
 from wairu.cli.main import next_main
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 native_check = ContextRecoveryDispatch.check
 def check(self, body, **kwargs):
     if self.instance == 'deepseek' and any(row['role'] == 'tool' for row in body['messages']):
+        assert not Path('preparation-limit').is_file(), 'mandatory context reached native dispatch'
         self = replace(self, context_window=900)
     return native_check(self, body, **kwargs)
+
+prepare_context = MemoryManager.prepare_context
+async def prepare(self, **kwargs):
+    if (Path('preparation-limit').is_file() and kwargs['provider_name'] == 'deepseek'
+            and kwargs.get('required_tool_result_ids')):
+        kwargs['local_context_limit'] = 900
+    return await prepare_context(self, **kwargs)
 
 add = RecordedWorkerTurn.add
 async def record(self, kind, key, **body):
@@ -64,6 +76,7 @@ async def record(self, kind, key, **body):
         os._exit(74)
 
 ContextRecoveryDispatch.check = check
+MemoryManager.prepare_context = prepare
 RecordedWorkerTurn.add = record
 next_main()
 """
@@ -74,6 +87,7 @@ next_main()
         profile = Path(flags[1])
         config = profile.read_text() + (
             'worker_pool_input_limit=8000\n'
+            'compact_tool_annotations=false\n'
             '\n[routing]\nreroute_on_context_overflow=true\n'
             '\n[providers.peer]\ntype="deepseek"\napi_key="fixture"\n'
             f'default_model="{fixture.MODEL}"\nbase_url="{endpoint}/peer/v1"\n'
@@ -86,6 +100,8 @@ next_main()
         cutoff = workspace / "cut"
         if boundary != "live":
             cutoff.touch()
+        if measurement == "preparation":
+            (workspace / "preparation-limit").touch()
 
         def invoke(*args):
             code, expired, output, error = fixture.invoke(
@@ -110,18 +126,29 @@ next_main()
             [offer] = json.loads(output)["workers"]
             assert offer["action"] == "resume" and offer["retry_unknown"] is False
             assert offer["pool_input_preflight"]["instance"] == "deepseek"
+            if measurement == "preparation":
+                assert offer["pool_input_preflight"]["preparation_source"] == "tool_feedback"
             cutoff.unlink()
             profile.write_text(config.replace("worker_pool_input_limit=8000", "worker_pool_input_limit=0"))
             code, output, error = invoke("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         [stream] = journal.streams(str(workspace), "swarm-turn")
         events = list(journal.replay(str(workspace), "swarm-turn", stream["id"]))
         [refusal] = [event for event in events if event["kind"] == "attempt.pool_input_refused"]
-        assert refusal["body"]["step"] == 1 and refusal["body"]["rejection"]["context_window"] == 900
+        proof = refusal["body"]["rejection"]
+        assert refusal["body"]["step"] == 1 and proof["context_window"] == 900
+        if measurement == "preparation":
+            from wairu.sessions.trace_timeline import format_timeline_entry, project_coding_timeline
+
+            assert proof["preparation_source"] == "tool_feedback" and "input_bytes" not in proof
+            projected = project_coding_timeline(events)[0][refusal["seq"]]
+            assert projected["context_preparation_source"] == "tool_feedback"
+            assert "Required input overflow during preparation" in format_timeline_entry(projected)
         assert sum(event["kind"] == "tool.result" for event in events) == 1
         [member] = read_swarm(journal, str(workspace), batch["id"])["members"]
         if boundary == "exhausted":
             assert len(script.requests) == 1 and member["state"] == "failed", (code, output, error)
-            assert member["result"]["error"].startswith("context_request_overflow:")
+            state = "context_feedback_overflow" if measurement == "preparation" else "context_request_overflow"
+            assert member["result"]["error"].startswith(f"{state}:")
             [stop] = [event for event in events if event["kind"] == "attempt.not_sent"]
             assert stop["body"]["pool_refusal_sequence"] == refusal["seq"]
         else:
@@ -132,7 +159,8 @@ next_main()
         assert [row["state"] for row in balance["attempts"]] == ["settled"] * len(script.requests)
         code, output, error = invoke("swarm", "usage", batch["id"], "--attempts", "--member", "1")
         assert code == 0, error
-        [unsent] = [row for row in json.loads(output)["attempts"] if row.get("reason") == "phase_input_limit"]
+        reason = "phase_preparation_limit" if measurement == "preparation" else "phase_input_limit"
+        [unsent] = [row for row in json.loads(output)["attempts"] if row.get("reason") == reason]
         assert unsent["state"] == "not_sent" and unsent["configured_instance"] == "deepseek"
 
 
