@@ -8,7 +8,16 @@ import json
 from contextlib import nullcontext
 from functools import partial
 
-from wairu.sessions.council import CouncilRosterChanged, Seat, council_generation_policy, council_roster, deliberate
+from wairu.config import load_default_config
+from wairu.sessions.council import (
+    LEGACY_COUNCIL_PARALLEL,
+    CouncilRosterChanged,
+    Seat,
+    council_generation_policy,
+    council_parallelism,
+    council_roster,
+    deliberate,
+)
 from wairu.sessions.council_decision import completed_recommendation
 from wairu.sessions.council_presets import restore_preset
 from wairu.sessions.council_review import CouncilReview
@@ -21,18 +30,22 @@ from wairu.sessions.workflow_council_binding import WORKFLOW_EVIDENCE_GUIDANCE, 
 from wairu.sessions.workflow_parent import workflow_effect
 from wairu.sessions.worktree_advice import reviewer_prompts_digest
 
-MAX_SEATS = 8
-_SEAT_SECONDS = 90
-
 
 def enroll_council(client, ledger, preset, runtime, budget: str, *, live_efforts=None, settings=None,
                    max_output_tokens=None) -> dict:
-    if len(preset.seats) > MAX_SEATS:
-        raise ValueError(f"Workflow councils support up to {MAX_SEATS} voting seats")
+    settings = settings or {}
+    defaults = load_default_config()["wairu"]["council"]
+    max_seats = settings.get("workflow_max_seats", defaults["workflow_max_seats"])
+    seat_seconds = settings.get("workflow_seat_seconds", defaults["workflow_seat_seconds"])
+    for name, value in (("workflow_max_seats", max_seats), ("workflow_seat_seconds", seat_seconds)):
+        if type(value) is not int or value < 1:
+            raise ValueError(f"[wairu.council] {name} must be a positive integer")
+    if len(preset.seats) > max_seats:
+        raise ValueError(f"This profile allows up to {max_seats} workflow voting seats")
+    max_parallel = council_parallelism(settings=settings)
     require_guarded_chat(client, stream=True, scheduled=True)
     if "expected_destinations" not in inspect.signature(client.chat_with_usage).parameters:
         raise ValueError("Workflow councils need destination-bound llmcore requests")
-    settings = settings or {}
     generation = council_generation_policy(
         max_output_tokens=max_output_tokens if max_output_tokens is not None else settings.get("max_output_tokens"),
         count_reasoning_tokens=settings.get("count_reasoning_tokens"),
@@ -67,6 +80,7 @@ def enroll_council(client, ledger, preset, runtime, budget: str, *, live_efforts
         live_efforts=live_efforts,
         generation_policy=generation,
         workspace_output_limit=workspace_limit,
+        max_parallel=max_parallel,
     )
     if roster["one_attempt_total_nusd"] is None:
         raise ValueError("Workflow councils require metered routes for all participants")
@@ -76,7 +90,7 @@ def enroll_council(client, ledger, preset, runtime, budget: str, *, live_efforts
         "preset": preset.snapshot(),
         "roster": roster,
         "prompts_sha256": reviewer_prompts_digest(system, facilitator_prompt),
-        "seat_seconds": _SEAT_SECONDS,
+        "seat_seconds": seat_seconds,
     }
 
 
@@ -181,6 +195,7 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
                         reviewer_prompts_sha256=authority["prompts_sha256"],
                         role_selectors=preset.roles,
                         guarded_stream=True,
+                        max_parallel=roster.get("max_parallel", LEGACY_COUNCIL_PARALLEL),
                         previous=previous,
                         workflow_effect=effect,
                         item_budget_nusd=request.get("item", {}).get("max_spend_nusd"),

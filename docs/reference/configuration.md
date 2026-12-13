@@ -77,6 +77,9 @@ tool_loop = "coding"                    # "legacy" = single tool round
 [wairu.council]
 max_output_tokens = 15000
 reasoning_tokens = 4096
+max_parallel = 3
+workflow_max_seats = 20
+workflow_seat_seconds = 90
 structured_ballots = false
 line_citations = false
 ```
@@ -86,6 +89,13 @@ Provider endpoints and their default models live under
 `ollama` (local, keyless). See [Providers and secrets](../guides/providers-and-secrets.md).
 
 ## Section index
+
+`[wairu.council] workflow_max_seats` limits the voting roster admitted by
+`workflow plan`, `open`, or `schedule create`. `workflow_seat_seconds`
+sets the deadline for each voter and facilitator in the workflow. Both
+accept positive integers. Concurrent voting uses the shared
+`max_parallel` limit. The approved plan records the effective deadline,
+roster, and concurrency so an existing run can resume after profile changes.
 
 `[wairu.swarm_darwin]` sets `max_iterations`, `max_model_attempts`,
 `max_tool_attempts`, and `planning_mode` for managed workers selected with

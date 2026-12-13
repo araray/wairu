@@ -62,28 +62,54 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a process kill")
-@pytest.mark.parametrize(("required", "agrees", "requested"), [
-    pytest.param(False, False, None, id="legacy-split"),
-    pytest.param(True, False, None, id="strict-split"),
-    pytest.param(True, True, 6000, id="strict-agreement-with-override"),
+@pytest.mark.parametrize(("required", "agrees", "requested", "seat_count"), [
+    pytest.param(False, False, None, 2, id="legacy-split"),
+    pytest.param(True, False, None, 2, id="strict-split"),
+    pytest.param(True, True, 6000, 2, id="strict-agreement-with-override"),
+    pytest.param(True, True, 6000, 20, id="strict-wide-roster"),
 ])
-def test_workflow_council_keeps_the_approved_decision_and_output_policy(tmp_path, required, agrees, requested):
+def test_workflow_council_keeps_the_approved_decision_and_output_policy(tmp_path, required, agrees, requested, seat_count):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
+
+    wide = seat_count > 2
+    expected_parallel = 5 if wide else 3
+    expected_timeout = 125 if wide else 90
 
     class Script:
         def __init__(self):
             self.lock = threading.Lock()
             self.requests, self.failures = [], []
+            self.barrier = threading.Barrier(expected_parallel)
+            self.active = self.peak = 0
 
         def answer(self, body):
             assert body.get("stream") and not body.get("tools")
-            return json.dumps({
+            ballot = json.dumps({
                 "choice": "accept" if agrees or body["model"] == fixture.MODEL else "reject",
                 "rationale": "Review the recorded check.",
                 "strongest_objection": "The test may omit a case.",
                 "verification": "Exercise the original procedure.",
             })
+            if not wide:
+                return ballot
+            first_group = len(self.requests) <= expected_parallel
+
+            def respond():
+                with self.lock:
+                    self.active += 1
+                    self.peak = max(self.peak, self.active)
+                try:
+                    if first_group:
+                        self.barrier.wait(15)
+                    return ballot
+                except threading.BrokenBarrierError as exc:
+                    raise ValueError("The approved Council concurrency was not reached") from exc
+                finally:
+                    with self.lock:
+                        self.active -= 1
+
+            return respond
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -115,32 +141,47 @@ def test_workflow_council_keeps_the_approved_decision_and_output_policy(tmp_path
             profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n')
             if requested is not None:
                 profile.write('[wairu.council]\nmax_output_tokens=9000\n')
-            profile.write('[wairu.council.presets.release]\nrevision=1\n'
-                          f'seats=["first=deepseek:{fixture.MODEL}", "second=deepseek:deepseek-chat"]\n')
+            if wide:
+                profile.write('workflow_max_seats=19\nworkflow_seat_seconds=125\nmax_parallel=5\n')
+            models = (fixture.MODEL, "deepseek-chat")
+            seats = [f"reader-{index}=deepseek:{models[index % len(models)]}" for index in range(seat_count)]
+            profile.write(f'[wairu.council.presets.release]\nrevision=1\nseats={json.dumps(seats)}\n')
 
         def cli(*args, binary=entry, expected=0, cut=None):
             child_env = {**env, **({"COUNCIL_CUT": cut} if cut else {})}
             code, expired, out, err = fixture.invoke(binary, [*flags[:2], *args], child_env, workspace, 60)
             assert code == expected and not expired, (out, err, script.failures)
-            return json.loads(out) if out and code in (0, 1) else None
+            return json.loads(out) if out and code in (0, 1) else err.decode(errors="replace")
 
-        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "18000")["budget_id"]
+        budget = cli("budget", "create", "--usd", "5" if wide else "1", "--max-output-tokens", "18000")["budget_id"]
         options = ["team/decide", "--council-preset", "release", "--budget", budget]
         if requested is not None:
             options.extend(["--council-tokens", str(requested)])
+        if wide:
+            assert "allows up to 19 workflow voting seats" in cli("workflow", "plan", *options, expected=2)
+            config.write_text(config.read_text().replace("workflow_max_seats=19\n", "workflow_max_seats=20\n"))
         plan = cli("workflow", "plan", *options)
         roster = plan["council"]["roster"]
         assert roster["output_token_limit"] == (requested or 15000)
         assert roster["generation_policy"]["count_reasoning_tokens"] is False
+        assert plan["council"]["seat_seconds"] == expected_timeout
+        assert roster.get("max_parallel", 3) == expected_parallel
+        assert roster["max_model_calls"] == seat_count
         run = cli("workflow", "open", *options, "--expect", plan["sha256"])["id"]
         offered = cli("workflow", "run", run)["steps"]["vote"]
         assert offered["state"] == "awaiting_approval"
         assert offered["request"].get("require_recommendation", False) is required
         cli("workflow", "decide", run, offered["approval"], "approve")
-        config.write_text(config.read_text().replace("[wairu.council]\nmax_output_tokens=9000\n", "")
-                          + "\n[wairu.council]\nmax_output_tokens=1111\ncount_reasoning_tokens=true\n")
+        profile = config.read_text()
+        settings = "[wairu.council]\nmax_output_tokens=9000\n"
+        if wide:
+            settings += "workflow_max_seats=20\nworkflow_seat_seconds=125\nmax_parallel=5\n"
+        config.write_text(profile.replace(settings, "") + "\n[wairu.council]\nmax_output_tokens=1111\n"
+                          "count_reasoning_tokens=true\nworkflow_max_seats=2\nworkflow_seat_seconds=1\nmax_parallel=1\n")
         cli("workflow", "run", run, binary=harness, expected=-signal.SIGKILL, cut="after_memo")
-        assert len(script.requests) == 2 and not script.failures
+        assert len(script.requests) == seat_count and not script.failures
+        if wide:
+            assert script.peak == expected_parallel
         seat_limits = {seat["model"]: seat["generation"]["max_output_tokens"] for seat in roster["seats"]}
         for call in script.requests:
             body = call["body"]
@@ -152,6 +193,7 @@ def test_workflow_council_keeps_the_approved_decision_and_output_policy(tmp_path
     assert memo["recommendation"] == ("accept" if agrees else None)
     assert memo["generation_policy"]["max_output_tokens"] == (requested or 15000)
     assert memo["generation_policy"]["count_reasoning_tokens"] is False
+    assert memo.get("max_parallel", 3) == expected_parallel
     assert vote["service"]["council"] == offered["call_id"]
     if required and not agrees:
         assert recovered["state"] == "partial"
@@ -165,8 +207,9 @@ def test_workflow_council_keeps_the_approved_decision_and_output_policy(tmp_path
         assert recovered["steps"]["record"]["state"] == "awaiting_approval"
     assert decision.read_text() == "Pending\n"
     journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
-    assert sum(event["kind"] == "council.closed"
-               for event in journal.replay(str(workspace), "council", offered["call_id"])) == 1
+    events = list(journal.replay(str(workspace), "council", offered["call_id"]))
+    assert events[0]["body"]["seat_seconds"] == expected_timeout
+    assert sum(event["kind"] == "council.closed" for event in events) == 1
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")

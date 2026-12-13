@@ -10739,6 +10739,11 @@ or `schedule create` to override the requested answer allowance. The
 workspace budget and model ceilings still apply. Approved runs keep
 their limits after a profile change.
 
+`[wairu.council] workflow_max_seats` defaults to 20 voters.
+`workflow_seat_seconds` defaults to 90 seconds per voter or facilitator.
+Concurrent rounds use `max_parallel`, which defaults to three. The
+approved roster and seat deadline stay fixed through recovery.
+
 Each vote spends from the same ledger. Use `workflow run` to recover
 the original council. The native memo keeps every round, including
 minority opinions. A completed split exports `status: unresolved` and an

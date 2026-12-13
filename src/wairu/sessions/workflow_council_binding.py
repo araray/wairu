@@ -55,6 +55,7 @@ def _check_council_open(opened, request):
         or opened["round_limit"] != roster["rounds"]
         or opened.get("order") != roster.get("order")
         or opened.get("knowledge") != roster.get("knowledge")
+        or opened.get("max_parallel") != roster.get("max_parallel")
         or opened["budget_id"] != roster["budget_id"]
         or opened["seat_seconds"] != authority["seat_seconds"]
         or reviewer_prompts_digest(opened["voter_system"], opened["facilitator_system"])
