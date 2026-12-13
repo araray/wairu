@@ -890,7 +890,7 @@ def provider_dependency_failure(failure: BaseException) -> ProviderStartupError 
         dependency["provider"] = instance
     subject = f"Provider {instance}" if instance else "The selected provider"
     return ProviderStartupError(
-        f"{subject} requires the {package} package. Install llmcore's {extra} extra in Wairu's Python environment.",
+        f"{subject} requires the {package} package. Install namandu-llmcore's {extra} extra in Wairu's Python environment.",
         dependency=dependency,
     )
 

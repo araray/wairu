@@ -4894,7 +4894,7 @@ will see `unknown` and any output captured so far.
 
 #### Run managed Docker jobs
 
-With an available Linux Docker engine, install llmcore's
+With an available Linux Docker engine, install namandu-llmcore's
 `sandbox-docker` extra and configure a locally available Python 3.10+
 image without declared volumes. An image ID keeps the target stable when a
 tag changes.

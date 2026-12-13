@@ -113,8 +113,8 @@ If Wairu can identify a missing SDK, the provider picker marks the entry
 `SDK missing`. Selecting that instance with `/provider` or `/model` shows the
 package and the llmcore install extra. `/status providers INSTANCE` reports
 the same diagnosis. Install that extra in the Python environment that runs
-Wairu, then restart. OpenAI and DeepSeek use llmcore's `openai` extra. Kimi uses
-`kimi`.
+Wairu, then restart. OpenAI and DeepSeek use namandu-llmcore's `openai` extra.
+Kimi uses `kimi`.
 
 Headless runs exit **3** with `state: provider_dependency_missing` and a
 `dependency_required` object in JSON or the final JSONL frame.
