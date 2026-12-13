@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict
 
 from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.council_catalog import VLLM_IDENTITY, VLLM_IDENTITY_POLICY, vllm_identity_fields
 from wairu.sessions.council_usage import OUTPUT_BUDGET_EXCEEDED, measured_output_overrun
 from wairu.sessions.journal import contract_digest, drain_write
 from wairu.sessions.openrouter_recovery import RecoveredCouncilReply
@@ -45,6 +47,13 @@ def _check_reply(reply, quote, seat):
     cached = reply.get("cached_prompt_tokens")
     if cached is not None and (type(cached) is not int or not 0 <= cached <= reply["prompt_tokens"]):
         raise ValueError("The saved Council text has invalid cache-read evidence")
+    if "model_identity_policy" in reply and reply["model_identity_policy"] != VLLM_IDENTITY_POLICY:
+        raise ValueError("The saved Council text has an invalid catalog policy")
+    if VLLM_IDENTITY in reply:
+        identity = reply[VLLM_IDENTITY]
+        if (reply.get("model_identity_policy") != VLLM_IDENTITY_POLICY
+                or identity is not None and (not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity))):
+            raise ValueError("The saved Council text has invalid model identity evidence")
     return offer
 
 
@@ -67,7 +76,7 @@ def _fingerprint(budget, owner, attempt, start_seq, quote, reply):
                             "quote": quote, "reply": reply})
 
 
-def _stage(guard, writer, start_seq, start_kind, seat, check, attempt, proof):
+def _stage(guard, writer, start_seq, start_kind, seat, check, catalogs, attempt, proof):
     ledger, budget, owner = guard.ledger, guard.budget, guard.owner
     if ledger.journal.path.stat().st_mode & 0o077:
         return False
@@ -75,7 +84,11 @@ def _stage(guard, writer, start_seq, start_kind, seat, check, attempt, proof):
     with ledger.journal.transaction(write=True, timeout=guard.settlement_wait_seconds) as db:
         row = ledger._dispatched_attempt(db, budget, owner, attempt)
         quote = json.loads(row["quote"])
-        _check_reply(reply, quote, seat)
+        offer = _check_reply(reply, quote, seat)
+        if catalogs is not None:
+            reply["model_identity_policy"] = VLLM_IDENTITY_POLICY
+            reply.update(vllm_identity_fields(offer["instance"], offer["provider"], offer["model"], reply["model"], catalogs,
+                                              requested_instance=seat.get("instance") or seat.get("provider")))
         start = db.execute("SELECT body FROM events WHERE stream=? AND seq=? AND kind=?",
                            (writer.id, start_seq, start_kind)).fetchone()
         if start is None or json.loads(start["body"]).get("budget_owner") != owner or row["state"] != "started":
@@ -101,10 +114,10 @@ def _stage(guard, writer, start_seq, start_kind, seat, check, attempt, proof):
     return True
 
 
-def retain_council_reply(guard, writer, start_seq, seat, limit, *, start_kind, check=None):
+def retain_council_reply(guard, writer, start_seq, seat, limit, *, start_kind, check=None, catalogs=None):
     async def stage(attempt, proof):
         saved, cancelled = await drain_write(writer.journal.run_write(
-            _stage, guard, writer, start_seq, start_kind, seat, check, attempt, proof,
+            _stage, guard, writer, start_seq, start_kind, seat, check, catalogs, attempt, proof,
         ))
         guard.verified_text_reply_staged = saved
         if cancelled:
@@ -176,12 +189,20 @@ def recover_council_replies(review, *, check=None):
         if (cached := reply.get("cached_prompt_tokens")) is not None:
             measured_usage["cached_tokens"] = cached
         output_evidence = _output_evidence(reply, measured_usage, review.opened.get("generation_policy") or {})
+        identity = {}
+        if role == "seat" and review.opened.get("model_identity_policy") == VLLM_IDENTITY_POLICY:
+            if reply.get("model_identity_policy") != VLLM_IDENTITY_POLICY:
+                # A legacy receipt cannot establish how its wire alias counted in the original catalog.
+                identity[VLLM_IDENTITY] = None
+            elif VLLM_IDENTITY in reply:
+                identity[VLLM_IDENTITY] = reply[VLLM_IDENTITY]
         review.recovered[(role, name)] = RecoveredCouncilReply(start, {
             "requested": body["requested"], "resolved": f"{offer['provider']}:{model}",
             "configured_instance": offer["instance"], "reported_model": model, "budget_owner": owner,
             "spend_attempt": attempt,
             "destination_revision": reply["destination_revision"], "status": "returned",
             "usage": measured_usage, **output_evidence,
+            **identity,
             "response": reply["text"], "finish_reason": reply["finish_reason"], "completion_recovered": True,
             **({"pool_spend": {"attempt": attempt, "price_revision": pool_quote["price_revision"]}} if pool_quote else {}),
         })

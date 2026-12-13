@@ -39,6 +39,7 @@ steps:
 """
 
 CLI = """\
+import json
 import os
 import signal
 from wairu.cli.main import main
@@ -58,6 +59,13 @@ async def interrupt(self, command, kind, body, **kwargs):
     return await record(self, command, kind, body, **kwargs)
 
 JournalWriter.record = interrupt
+if os.getenv("COUNCIL_MODEL_CATALOG"):
+    from wairu.sessions import council
+
+    async def catalog(*args, **kwargs):
+        return json.loads(os.environ["COUNCIL_MODEL_CATALOG"])
+
+    council.vllm_council_catalogs = catalog
 if os.getenv("COUNCIL_CUT") == "seat_unknown":
     from wairu.sessions import council_text_recovery
 
@@ -68,7 +76,8 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a process kill")
-def test_workflow_council_recovers_the_winning_pool_ballot_offline(tmp_path):
+@pytest.mark.parametrize("same_catalog_model", [False, True], ids=["pool-charge", "catalog-alias"])
+def test_workflow_council_recovers_the_winning_pool_ballot_offline(tmp_path, same_catalog_model):
     from benchmarks import replacement as fixture
 
     ballot = json.dumps({"choice": "accept", "rationale": "The check passed.",
@@ -104,6 +113,12 @@ def test_workflow_council_recovers_the_winning_pool_ballot_offline(tmp_path):
         env, flags = fixture.configure("wairu", tmp_path, first)
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
+        identity = "4" * 64
+        if same_catalog_model:
+            env["COUNCIL_MODEL_CATALOG"] = json.dumps({
+                "deepseek": {"deepseek-chat": identity, fixture.MODEL: identity},
+                "fallback": {fixture.MODEL: identity},
+            })
         config = Path(flags[1])
         with config.open("a") as profile:
             profile.write(f'\n[providers.fallback]\ntype="deepseek"\napi_key="{fixture.KEY}"\nbase_url="{second}/v1"\n'
@@ -139,8 +154,9 @@ def test_workflow_council_recovers_the_winning_pool_ballot_offline(tmp_path):
         config.write_text(config.read_text().replace(f"{second}/v1", f"{second}/moved/v1"))
 
     result = cli("workflow", "run", run, launch="wairu-next")
-    assert result["steps"]["vote"]["outputs"]["recommendation"] == "accept"
-    assert result["steps"]["record"]["state"] == "awaiting_approval" and decision.read_text() == "Pending\n"
+    assert result["steps"]["vote"]["outputs"]["recommendation"] == ("" if same_catalog_model else "accept")
+    assert result["steps"]["record"]["state"] == ("skipped" if same_catalog_model else "awaiting_approval")
+    assert decision.read_text() == "Pending\n"
     memo = cli("council", "show", offer["call_id"])
     [row] = [seat for seat in memo["seats"] if seat["seat"] == "review"]
     [pinned] = [candidate for seat in plan["council"]["roster"]["seats"] if seat["name"] == "review"
@@ -149,6 +165,9 @@ def test_workflow_council_recovers_the_winning_pool_ballot_offline(tmp_path):
     assert row["configured_instance"] == "fallback" and row["destination_revision"] == pinned["destination_revision"]
     assert row["pool_spend"] == {"attempt": winner["id"], "price_revision": pinned["quote"]["price_revision"]}
     assert row["completion_recovered"] is True
+    if same_catalog_model:
+        assert memo["support"]["accept"]["distinct_model_identities"] == 1
+        assert {item["vllm_model_identity_sha256"] for item in memo["seats"]} == {identity}
     attempts = cli("budget", "show", budget, "--attempts")["attempts"]
     assert attempts == [{key: value for key, value in record.items() if key != "completion_saved"} for record in captured]
     events = cli("workflow", "timeline", run, "vote")["report"]["events"]

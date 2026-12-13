@@ -3054,7 +3054,8 @@ async def deliberate(
                     from wairu.sessions.council_text_recovery import retain_council_reply
 
                     retain_council_reply(guard, writer, started, seat.record(), retain_verified_reply,
-                                         start_kind="seat.started", check=check_reply_authority)
+                                         start_kind="seat.started", check=check_reply_authority,
+                                         catalogs=catalog_identities if catalog_policy == VLLM_IDENTITY_POLICY else None)
                 seat_system = system + "\n\n" + role["instructions"] if role else system
                 trace_inputs = None
                 if trace and not memory and trace.captures_council_inputs and type(started) is int:
