@@ -1939,6 +1939,7 @@ class LocalSwarm:
                 engine_names = [resumed_engines.get(source["agent_id"]) for source in sources]
                 engine_names.extend(fresh_engines or [None] * (len(items) - len(sources)))
                 expected = (_operator_submission.expected_destinations or {}) if _operator_submission else {}
+                pool_reviews = (_operator_submission.expected_pool_reviews or {}) if _operator_submission else {}
                 if any(isinstance(route, CodingPool) for route in routes):
                     client = self.dispatcher._llmcore
                     protocol = client.config.get("wairu", {}).get("protocol", {})
@@ -1946,13 +1947,19 @@ class LocalSwarm:
                     routes = await asyncio.to_thread(lambda: [
                         route.bind_destinations(client)
                         if isinstance(route, CodingPool) and not route.destination_bindings()
-                        and (engine_names[index] == "darwin" or route.grant in expected or capped_lite)
+                        and (engine_names[index] == "darwin" or route.grant in expected
+                             or route.grant in pool_reviews or capped_lite)
                         else route for index, route in enumerate(routes)
                     ])
                 if expected:
                     observed = {route.grant: route.destination_bindings() for route in routes if route is not None}
                     if any(observed.get(grant) != bindings for grant, bindings in expected.items()):
                         raise ValueError("A saved worker destination changed. Choose the worker's route again.")
+                if pool_reviews:
+                    observed_pools = {route.grant: route.review_digest for route in routes
+                                      if isinstance(route, CodingPool) and route.grant in pool_reviews}
+                    if observed_pools != pool_reviews:
+                        raise ValueError("A reviewed pool changed. Preview the worker's pool again before launching.")
                 if guarded:
                     routes = await self._prepare_managed_worker_routes(
                         routes, budget_id, output_cap=workflow_review["output_limit"] if workflow_review else None,

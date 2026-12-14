@@ -153,7 +153,7 @@ def _conversation_route(session) -> str | None:
 
 def _inline_submission(flags, default_route, tasks, continued, *, member_models=None, member_roles=None,
                        reviewed_preset=None, member_workers=None, member_worktrees=None, expected_destinations=None,
-                       reviewed_checks=None, review_commits=None, finding_contract=None):
+                       expected_pool_reviews=None, reviewed_checks=None, review_commits=None, finding_contract=None):
     template = flags.template
     if template is not None:
         check_inline_template(template, tasks)
@@ -225,6 +225,8 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
         args["member_worktrees"] = member_worktrees
     if expected_destinations:
         args["expected_destinations"] = expected_destinations
+    if expected_pool_reviews:
+        args["expected_pool_reviews"] = expected_pool_reviews
     return validate_submission(args, preset=flags.preset)
 
 
@@ -747,10 +749,12 @@ class OperatorSwarmLaunch:
         return self.submit(assignments, **options).message()
 
     def submit(self, assignments=None, *, member_models=None, member_roles=None, member_workers=None,
-               reviewed_worktrees=None, route_scopes=None, expected_destinations=None) -> SwarmLaunchReceipt:
+               reviewed_worktrees=None, route_scopes=None, expected_destinations=None,
+               expected_pool_reviews=None) -> SwarmLaunchReceipt:
         if (assignments is not None) != self.guided or (
             not self.guided and any(value is not None for value in (member_models, member_roles, member_workers,
-                                                                  reviewed_worktrees, route_scopes, expected_destinations))
+                                                                  reviewed_worktrees, route_scopes, expected_destinations,
+                                                                  expected_pool_reviews))
         ):
             raise ValueError(_LAUNCH_USAGE)
         path = None
@@ -780,7 +784,8 @@ class OperatorSwarmLaunch:
                 self.flags, self.default_route, tasks, self.continued,
                 member_models=member_models, member_roles=member_roles, member_workers=member_workers,
                 reviewed_preset=self.reviewed_preset, member_worktrees=member_worktrees,
-                expected_destinations=expected_destinations, reviewed_checks=self.reviewed_checks,
+                expected_destinations=expected_destinations, expected_pool_reviews=expected_pool_reviews,
+                reviewed_checks=self.reviewed_checks,
                 review_commits=self.review_commits, finding_contract=self.finding_contract,
             )
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)

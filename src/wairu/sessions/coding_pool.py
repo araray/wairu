@@ -33,6 +33,10 @@ class CodingPool:
     def record(self) -> dict:
         return {"grant": self.grant, "pool": asdict(self)}
 
+    @property
+    def review_digest(self) -> str:
+        return contract_digest(self.record())
+
     @classmethod
     def preview(cls, client, name, output_limit, *, bind_destinations=False, reactive=False, stream=True):
         from llmcore.exceptions import ConfigError

@@ -4626,10 +4626,11 @@ provider. Every member of the pool must still resolve and pass the budget checks
 
 In AVUI, open `/swarm launch --draft --budget BUDGET_ID` and press **F3** to
 preview a shared pool. This works before choosing a chat model. The preview
-shows the candidate routes and per-attempt ceilings. The background coordinator
-verifies the reviewed provider destinations before sending a request. If a
-member needs a session-only key, use `/auth save INSTANCE` to make the key
-available to background jobs before launching the pool.
+shows the candidates in configured order and their per-attempt ceilings.
+Before dispatch, the background coordinator checks the reviewed order,
+destinations, tariffs, output cap, and routing policy. Preview the pool again
+after changing any of those settings. If a member needs a session-only key,
+use `/auth save INSTANCE` to make the key available to background jobs.
 
 ```text
 /swarm on --budget BUDGET_ID --guarded-stream --route pool:review --route deepseek/deepseek-chat

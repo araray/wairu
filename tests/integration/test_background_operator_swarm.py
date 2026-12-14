@@ -1829,8 +1829,9 @@ def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_
             assert peer.process.wait(timeout=10) == 0
 
 
-@pytest.mark.parametrize("moved", [False, True], ids=["completed", "destination-changed"])
-def test_avui_launches_a_reviewed_pool_without_a_chat_model(tmp_path, monkeypatch, moved):
+@pytest.mark.parametrize("drift", [None, "destination", "order", "policy", "tariff"],
+                         ids=["completed", "destination-changed", "fallback-reordered", "policy-changed", "tariff-changed"])
+def test_avui_launches_a_reviewed_pool_without_a_chat_model(tmp_path, monkeypatch, drift):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
@@ -1848,8 +1849,26 @@ def test_avui_launches_a_reviewed_pool_without_a_chat_model(tmp_path, monkeypatc
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         env["TERM"] = "xterm-256color"
         profile = tmp_path / "wairu.toml"
+        cards = tmp_path / "cards"
+        cards.mkdir()
+        card = cards / "deepseek.json"
+
+        def write_tariff(output_price):
+            card.write_text(json.dumps({
+                "provider": "deepseek", "model_id": replacement.MODEL, "model_type": "chat",
+                "context": {"max_input_tokens": 16384, "max_output_tokens": 2048},
+                "pricing": {"per_million_tokens": {"input": 1, "output": output_price}},
+            }))
+
+        write_tariff(1)
+        targets = [f"deepseek:{replacement.MODEL}", f"deepseek:{replacement.MODEL}#second"]
         baseline = profile.read_text().replace('default_provider="deepseek"', 'default_provider="offline-startup"')
-        profile.write_text(baseline + f'\n[routing.pools.review]\ntargets=["deepseek:{replacement.MODEL}"]\n')
+        profile.write_text(baseline + (
+            f'\n[providers.second]\ntype="deepseek"\napi_key="{replacement.KEY}"\nbase_url="{endpoint}/second/v1"\n'
+            f'default_model="{replacement.MODEL}"\nthinking="disabled"\n'
+            f'[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
+            f'[routing.pools.review]\nstrategy="priority"\ntargets={json.dumps(targets)}\n'
+        ))
         workspace = str(tmp_path.resolve())
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         ledger = BudgetLedger(journal, workspace)
@@ -1874,8 +1893,14 @@ def test_avui_launches_a_reviewed_pool_without_a_chat_model(tmp_path, monkeypatc
             assert not script.requests and not jobs.list() and not ledger.status(budget, attempts=True)["attempts"]
             peer.send(b"\r")
             peer.visible("Models · pool:review")
-            if moved:
+            if drift == "destination":
                 profile.write_text(profile.read_text().replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
+            elif drift == "order":
+                profile.write_text(profile.read_text().replace(json.dumps(targets), json.dumps(targets[::-1])))
+            elif drift == "policy":
+                profile.write_text(profile.read_text() + "max_attempts=1\n")
+            elif drift == "tariff":
+                write_tariff(2)
             peer.send(b"\r")
             peer.visible("Background swarm", batch)
             peer.send(b"/quit\r")
@@ -1889,10 +1914,11 @@ def test_avui_launches_a_reviewed_pool_without_a_chat_model(tmp_path, monkeypatc
             assert time.monotonic() < deadline, job
             time.sleep(.1)
         balance = ledger.status(budget, attempts=True)
-        if moved:
+        if drift:
             assert job["returncode"] != 0
             _, stderr = jobs.read(job["id"], "stderr", 0, 4096)
-            assert b"saved worker destination changed" in stderr
+            expected = b"saved worker destination changed" if drift == "destination" else b"reviewed pool changed"
+            assert expected in stderr
             assert not script.requests and not balance["attempts"]
             assert not journal.streams(workspace, "swarm")
         else:

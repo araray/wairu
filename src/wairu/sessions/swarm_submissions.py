@@ -45,7 +45,8 @@ _FIELDS = {
     "preset", "worker", "member_workers", "member_worktrees", "member_draft_checks", "check_base", "code_index",
     "member_engines", "resume_engines",
     "member_timeout_seconds", "require_edit", "member_required_edits", "member_required_edit_paths",
-    "compare_models", "expected_destinations", "member_required_reads", "member_required_findings", "review_commits", "stream",
+    "compare_models", "expected_destinations", "expected_pool_reviews", "member_required_reads",
+    "member_required_findings", "review_commits", "stream",
     "worker_generation_budget", "member_opening_sources", "member_opening_queries",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
@@ -415,9 +416,9 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         args["model"] = canonical_worker_route(args["model"])
     if "member_models" in args and not compare:
         args["member_models"] = [canonical_worker_route(route) for route in args["member_models"]]
+    selected = set(args.get("member_models") or [args.get("model")])
     if "expected_destinations" in args:
         expected = args["expected_destinations"]
-        selected = set(args.get("member_models") or [args.get("model")])
         if (not isinstance(expected, dict) or not expected or expected.keys() - selected
                 or compare or instructions or "preset" in args or any(
                     not isinstance(bindings, dict) or not bindings or any(
@@ -428,6 +429,15 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
                     ) for bindings in expected.values()
                 )):
             raise ValueError("Expected destinations must bind explicit fresh swarm routes.")
+    if "expected_pool_reviews" in args:
+        reviews = args["expected_pool_reviews"]
+        pools = {route for route in selected if pool_grant(route) is not None}
+        if (not isinstance(reviews, dict) or not reviews or reviews.keys() - pools
+                or compare or instructions or "preset" in args or any(
+                    not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                    for digest in reviews.values()
+                )):
+            raise ValueError("Expected pool reviews must bind explicit fresh swarm pools.")
     try:
         # Refuse escaped lone surrogates before interacting with any model or journal.
         if compare:
@@ -453,6 +463,7 @@ class OperatorSubmission:
     worktrees: tuple[str, ...] = ()
     compare_models: bool = False
     expected_destinations: dict | None = None
+    expected_pool_reviews: dict[str, str] | None = None
     key_destination: str | None = None
     requires_reads: bool = False
     requires_findings: bool = False
@@ -527,7 +538,8 @@ class OperatorSubmission:
             legacy_review_sha256 = contract_digest({**request, "arguments": previous_arguments})
         return cls(batch, contract_digest(request), readers=readers, destinations=destinations, source_pins=source_pins,
                    worktrees=worktrees, compare_models=args.get("compare_models") is True,
-                   expected_destinations=args.get("expected_destinations"), requires_reads="member_required_reads" in args,
+                   expected_destinations=args.get("expected_destinations"), expected_pool_reviews=args.get("expected_pool_reviews"),
+                   requires_reads="member_required_reads" in args,
                    requires_findings="member_required_findings" in args,
                    stream=stream, verification=verification, recheck=recheck, draft_failure=draft_failure,
                    member_verifications=member_verifications, review_commits=review_commits,

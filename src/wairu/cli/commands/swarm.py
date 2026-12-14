@@ -190,7 +190,7 @@ def reset_route_capacity(route: str = typer.Argument(..., metavar="INSTANCE:MODE
 async def _coordinate_operator(
     ctx, journal, workspace, routes, budget, action, *, roles=(), preset_selector=None, recovering_preset=False,
     reader_grants=None, worktrees=None, route_scopes=None, code_index=None, key_from_dotenv=None, trace_dir=None,
-    trace_http_bodies=None, key_destination=None,
+    trace_http_bodies=None, key_destination=None, disable_warm_up=False,
 ):
     from llmcore.exceptions import LLMCoreError
 
@@ -233,6 +233,7 @@ async def _coordinate_operator(
         client = await _create_llmcore(
             options.get("config_path"), provider, model, grimoire_instance=runtime.grimoire,
             **({"require_default_provider": False} if pool_startup else {}),
+            **({"disable_warm_up": True} if disable_warm_up else {}),
             **({"key_from_dotenv": key_from_dotenv, "expected_key_destination": key_destination}
                if key_from_dotenv is not None else {}),
         )
@@ -285,6 +286,7 @@ def _submit_operator(
         selector = args.pop("preset", None)
         args.pop("compare_models", None)
         args.pop("expected_destinations", None)
+        args.pop("expected_pool_reviews", None)
         args.pop("stream", None)
         args.pop("resume_verifications", None)
         args.pop("resume_draft_check", None)
@@ -329,6 +331,7 @@ def _submit_operator(
             worktrees=submission.worktrees, route_scopes=route_scopes, code_index=code_index,
             key_from_dotenv=key_from_dotenv, trace_dir=trace_dir, trace_http_bodies=trace_http_bodies,
             key_destination=key_destination,
+            **({"disable_warm_up": True} if submission.expected_pool_reviews else {}),
         ))
         if not operator_manifest(journal, workspace, submission.batch, submission=submission):
             raise ValueError(result.get("error", "Swarm submission was refused"))

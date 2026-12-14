@@ -15,6 +15,7 @@ from wairu.exceptions import ConfigurationError
 from wairu.host.job_access import plain_output
 from wairu.repl.startup_route import StartupRoute
 from wairu.repl.swarm_launch import ReviewedCheck
+from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.swarm_assignments import display_assignment_text
 from wairu.sessions.swarm_submissions import check_inline_template, comparison_routes
 from wairu.tui.trace_browser import TraceEntryList
@@ -52,7 +53,7 @@ class SwarmLaunchView(Stack):
         self.role_overrides = {}
         self.profile_overrides = {}
         self.worktree_overrides = {}
-        self.reviewed_destinations = {}
+        self.route_reviews: dict[str | None, CodingPool | dict[str, str]] = {}
         self.assignment_divider = None
         self.choosing_worktree = False
         self.creating_worktree = False
@@ -74,7 +75,7 @@ class SwarmLaunchView(Stack):
                 if not launch.flags.model:
                     self.model_overrides.update((task, route) for task, route in zip(reused.prompts, reused.routes, strict=True)
                                                 if route is not None)
-                    self.reviewed_destinations.update(
+                    self.route_reviews.update(
                         (task, bindings) for task, bindings in zip(reused.prompts, reused.destinations, strict=True) if bindings
                     )
                 if launch.flags.role is None:
@@ -717,7 +718,6 @@ class SwarmLaunchView(Stack):
         self._picker_cleanup = asyncio.create_task(picker.shutdown())
         problem = None
         if route is not None:
-            from wairu.sessions.coding_pool import CodingPool
             from wairu.sessions.swarm_routes import worker_grant
 
             saved = route if isinstance(route, StartupRoute) else None
@@ -740,9 +740,9 @@ class SwarmLaunchView(Stack):
                 else:
                     self.saved_model_routes.pop(task, None)
                 if pool is not None:
-                    self.reviewed_destinations[task] = pool.destination_bindings()
+                    self.route_reviews[task] = pool
                 else:
-                    self.reviewed_destinations.pop(task, None)
+                    self.route_reviews.pop(task, None)
                 if index is None:
                     self.launch.flags.model = [spec]
                     self.selection.set_text(self._selection_text())
@@ -1031,7 +1031,7 @@ class SwarmLaunchView(Stack):
             return
         task = self.worker_tasks[index]
         self.model_overrides.pop(task, None)
-        self.reviewed_destinations.pop(task, None)
+        self.route_reviews.pop(task, None)
         self.saved_model_routes.pop(task, None)
         self.role_overrides.pop(task, None)
         self.profile_overrides.pop(task, None)
@@ -1098,21 +1098,28 @@ class SwarmLaunchView(Stack):
                 if scopes:
                     options["route_scopes"] = scopes
                 has_overrides = any(task in self.model_overrides for task in tasks)
-                has_reviewed_routes = bool(self.reviewed_destinations) and not self.launch.flags.compare_models
+                has_reviewed_routes = bool(self.route_reviews) and not self.launch.flags.compare_models
                 models = self._selected_models(tasks) if has_overrides or has_reviewed_routes else []
                 if has_overrides:
                     if not all(models):
                         raise ValueError("Choose a model for each worker with F2.")
                     options["member_models"] = models
                 if has_reviewed_routes:
-                    expected = {}
+                    expected, pool_reviews = {}, {}
                     for task, route in zip(tasks, models, strict=True):
                         key = task if task in self.model_overrides else None
-                        if bindings := self.reviewed_destinations.get(key):
-                            if expected.setdefault(route, bindings) != bindings:
-                                raise ValueError("Workers reviewed different destinations. Choose their routes again with F2.")
+                        review = self.route_reviews.get(key)
+                        if isinstance(review, CodingPool):
+                            digest = review.review_digest
+                            if pool_reviews.setdefault(route, digest) != digest:
+                                raise ValueError("Workers reviewed different pool offers. Preview their pool again with F2.")
+                            review = review.destination_bindings()
+                        if review and expected.setdefault(route, review) != review:
+                            raise ValueError("Workers reviewed different destinations. Choose their routes again with F2.")
                     if expected:
                         options["expected_destinations"] = expected
+                    if pool_reviews:
+                        options["expected_pool_reviews"] = pool_reviews
                 worktrees = [self.worktree_overrides.get(task) for task in tasks]
                 if any(worktrees):
                     options["reviewed_worktrees"] = worktrees
