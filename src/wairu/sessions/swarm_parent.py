@@ -276,6 +276,12 @@ def _check_workflow_batch(effect, opened, request):
         )
     ):
         raise ValueError("Swarm admission differs from the approved roster or route")
+    if opened is not None:
+        role_fields = {"member_roles", "role_bindings", "default_system", "reader_catalog"}
+        roles = review.get("role_manifest")
+        if ((roles and any(opened.get(key) != roles[key] for key in role_fields | {"version"}))
+                or (not roles and role_fields.intersection(opened))):
+            raise ValueError("Swarm admission differs from the approved workflow reviewer roles")
     if opened is not None and "report_bytes" in review:
         admitted = opened["policy"]
         approved = review["policy"]

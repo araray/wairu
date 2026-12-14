@@ -18,7 +18,7 @@ import wairu
 from wairu.sessions.journal import SessionJournal, contract_digest
 from wairu.sessions.schedule_rules import format_due
 from wairu.sessions.trace_export import read_trace_report
-from wairu.sessions.workflow_plan import SWARM_BUDGET_WAIT_PLAN_VERSION
+from wairu.sessions.workflow_plan import SWARM_BUDGET_WAIT_PLAN_VERSION, SWARM_ROLE_PLAN_VERSION
 
 RITUAL = """\
 id: team/review
@@ -106,10 +106,13 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
-@pytest.mark.parametrize(("cut", "scheduled"), [
-    ("in_flight", False), ("saved_reply", False), ("saved_reply", True),
-], ids=["member-return", "saved-reply", "scheduled-saved-reply"])
-def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, monkeypatch, cut, scheduled):
+@pytest.mark.parametrize(("cut", "scheduled", "roles"), [
+    ("in_flight", False, False),
+    ("saved_reply", False, False),
+    ("saved_reply", True, False),
+    ("saved_reply", False, True),
+], ids=["member-return", "saved-reply", "scheduled-saved-reply", "pinned-role-saved-reply"])
+def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, monkeypatch, cut, scheduled, roles):
     pytest.importorskip("openai")
     if cut == "saved_reply" and not scheduled:
         pytest.importorskip("avui")
@@ -128,6 +131,10 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
             messages = body["messages"]
             assignment = next(row["content"] for row in messages if row["role"] == "user")
             own, other = ("left", "right") if "left.txt" in assignment else ("right", "left")
+            system = next(row["content"] for row in messages if row["role"] == "system")
+            if ("RETIRED_ROLE" in system or ("PINNED_ROLE" in system) != (roles and own == "right")
+                    or "Use read_file_lines on your assigned file" not in system):
+                raise ValueError("The provider received a different system prompt than this reviewer's pinned role")
             if (
                 f"{own}.txt" not in assignment
                 or not body.get("stream")
@@ -175,7 +182,24 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
     overlay = tmp_path / "grimoire"
     (overlay / "rituals").mkdir(parents=True)
     (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
-    (overlay / "rituals" / "review.ritual.yaml").write_text(RITUAL)
+    ritual = overlay / "rituals" / "review.ritual.yaml"
+    role_id = "team/roles/evidence"
+    role_file = overlay / "spells" / "evidence.spell.md"
+    if roles:
+        role_file.parent.mkdir()
+        role_file.write_text(
+            f"---\nid: {role_id}\nname: Evidence specialist\nversion: 1.0.0\n"
+            "requires_runes: [wairu/plugins/files/read_file_lines]\n"
+            "attributes:\n  grimoire_role:\n    schema: grimoire.role.v1\n"
+            "    output: wairu.swarm.review.v2\n    effects: [read_fs]\n"
+            "---\n\n# SYSTEM\nPINNED_ROLE. Cite the exact line that supports your finding.\n"
+        )
+        role_text = role_file.read_text()
+    definition = (
+        RITUAL.replace("      exports: [batch", f"        member_roles: [null, {role_id}]\n      exports: [batch")
+        if roles else RITUAL
+    )
+    ritual.write_text(definition)
     harness = tmp_path / "wairu"
     harness.write_text(f"#!{sys.executable}\n" + CLI)
     harness.chmod(0o700)
@@ -201,12 +225,14 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
                 )
         enrolled_config = config.read_text()
 
-        def cli(*args, status=0, cut=None, json_lines=False):
+        def cli(*args, status=0, cut=None, json_lines=False, error=None):
             child = {**env, **({"SWARM_CUT": cut} if cut else {})}
             code, expired, stdout, stderr = fixture.invoke(
                 harness, ["--config", str(config), *args], child, root, 45
             )
             assert not expired and code == status, (stdout + stderr).decode(errors="replace")
+            if error:
+                assert error in stderr.decode(errors="replace")
             if json_lines:
                 return [json.loads(line) for line in stdout.splitlines()]
             return json.loads(stdout) if stdout and status >= 0 else None
@@ -221,7 +247,7 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
                 return cli(*command, *tracing, cut=fault, status=0 if status == 1 else status)
             return cli("workflow", "run", run, *tracing, cut=fault, status=status)
 
-        def offer_review():
+        def offer_review(*, pin_role=False):
             authority = (
                 "team/review",
                 "--model-route",
@@ -231,12 +257,23 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
                 "--model-tokens",
                 "50",
             )
+            if pin_role:
+                ritual.write_text(definition.replace(f"member_roles: [null, {role_id}]",
+                                                      "role: wairu/subagents/roles/worktree-coder"))
+                cli("workflow", "plan", *authority, status=2, error="needs a managed worktree")
+                assert not script.requests
+                ritual.write_text(definition)
             if scheduled:
                 cli("workflow", "schedule", "create", *authority, "--at", format_due(int(time.time()) - 1))
                 offered = drive(None)
                 run = offered["id"]
             else:
-                run = cli("workflow", "open", *authority)["id"]
+                opened = cli("workflow", "open", *authority)
+                run = opened["id"]
+                if pin_role:
+                    # A new definition with the same name must not affect the ongoing workflow.
+                    assert opened["plan"]["version"] == SWARM_ROLE_PLAN_VERSION
+                    role_file.write_text(role_text.replace("PINNED_ROLE", "RETIRED_ROLE"))
                 offered = drive(run)
             record = offered["steps"]["review"]
             assert record["state"] == "awaiting_approval"
@@ -245,10 +282,20 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
                 str(left),
                 str(root / "right.txt"),
             ]
+            if pin_role:
+                from wairu.tui.workflow_inspector import _approval_body
+
+                archived = record["request"]["review"]["role_manifest"]
+                default, specialist = archived["member_roles"]
+                assert default is None
+                assert "PINNED_ROLE" in archived["role_bindings"][specialist]["system"]
+                assert [tool["name"] for tool in archived["reader_catalog"]] == ["read_file_lines"]
+                body = _approval_body("review", "swarm.review", record)
+                assert "Standard reviewer · 1" in body and "Evidence specialist 1.0.0 · 1" in body
             cli("workflow", "decide", run, record["approval"], "approve")
             return run, record["call_id"]
 
-        run, batch = offer_review()
+        run, batch = offer_review(pin_role=roles)
         assert not script.requests and not list(trace_dir.iterdir()) and report.read_text() == "Pending\n"
         if scheduled:
             cli("daemon", "start", "--workflow-schedules", *tracing, cut=cut, status=-signal.SIGKILL)
@@ -305,6 +352,12 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
         assert [row["item"] for row in members] == ["left.txt", "right.txt"]
         assert [row["summary"] for row in members] == ["Left finding.", "Right finding."]
         assert all(len(row["read_receipts"]) == 1 and row["ok"] for row in members)
+        if roles:
+            assert "role" not in members[0]
+            assert members[1]["role"]["id"] == role_id
+            assert members[1]["role"]["version"] == "1.0.0"
+            assert len(members[1]["role"]["sha256"]) == 64
+            assert "PINNED_ROLE" not in result["outputs"]["text"]
         assert len(script.requests) == 4 and not script.failures
         assert cli("budget", "show", budget, "--attempts")["attempts"] == attempts
         flags = [arg for path in paths for arg in ("--capture", str(path))]
@@ -350,7 +403,9 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
             [route] = observation["routes"]
             assert observation["capture"] == 1
             assert [exchange["status_code"] for exchange in route["http"]["exchanges"]] == [200]
-            assert observation["input_basis"]["system_source"] == "approved_workflow_review"
+            assert observation["input_basis"]["system_source"] == (
+                "archived_grimoire_role" if roles else "approved_workflow_review"
+            )
             prepared = route["prepared_inputs"]
             assert prepared["system"] == {"status": "matched", "position": 1}
             if entry["step"] == 0:

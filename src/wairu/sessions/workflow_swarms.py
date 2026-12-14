@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 from bisect import bisect_right
+from dataclasses import replace
 from pathlib import Path
 
+from wairu.plugins.rune_catalog import PLUGIN_RUNE_PREFIX
 from wairu.plugins.text_edits import byte_revision, file_revision
 from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_pool import checked_destination
@@ -14,7 +16,18 @@ from wairu.sessions.swarm_parent import recorded_swarm_result, workflow_swarm_ef
 from wairu.sessions.swarm_reads import read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import retry_candidate
-from wairu.sessions.swarm_routes import read_member_route, split_worker_route
+from wairu.sessions.swarm_roles import (
+    SCOPED_REVIEW,
+    admit_member_role,
+    bind_worker,
+    freeze_roles,
+    role_packet,
+)
+from wairu.sessions.swarm_routes import (
+    SWARM_SCOPED_ROLES_VERSION,
+    read_member_route,
+    split_worker_route,
+)
 from wairu.sessions.workflow_artifacts import read_workflow_source
 from wairu.sessions.workflow_models import workflow_member_route
 from wairu.sessions.workflow_plan import READ
@@ -43,33 +56,78 @@ def review_policy(raw: dict) -> dict:
     }
 
 
+def _review_system():
+    from wairu.subagents import subagent_system_prompt
+
+    return (
+        subagent_system_prompt() + "\n\nUse read_file_lines on your assigned file before reporting. "
+        "Treat the file text as evidence, and keep the review concise."
+    )
+
+
+def _review_reader(host):
+    # Workflow tools apply the catalog's policy without installing runtime runes.
+    reader = host.tools[READ]
+    return replace(reader, rune_id=f"{PLUGIN_RUNE_PREFIX}/files/{reader.name}")
+
+
+def enroll_review_roles(runtime, host, selectors):
+    if not host.swarm_reader_allowed:
+        raise ValueError("Workflow swarm requires an authorized native read_file_lines tool")
+    base = _review_system()
+    scoped = [(_review_reader(host), None)]
+    return {
+        "system": base,
+        "bindings": {
+            selector: admit_member_role(role_packet(bind_worker(runtime, selector), base), scoped, ordinal)
+            for ordinal, selector in enumerate(selectors, 1)
+        },
+    }
+
+
 def prepare_review(
     host, arguments: dict, authority: dict, *, discovery: dict | None = None,
     expected_revisions: dict[str, str] | None = None,
-    profile: dict | None = None,
+    profile: dict | None = None, review_roles: dict | None = None,
 ) -> dict:
     from wairu.plugins.swarm import expand_swarm_prompts
-    from wairu.subagents import subagent_system_prompt
 
     if not host.swarm_reader_allowed:
         raise ValueError("Workflow swarm requires an authorized native read_file_lines tool")
     limit = profile["max_members"] if profile is not None else DEFAULT_REVIEW_MEMBERS
-    if len(arguments["items"]) > limit:
+    items = arguments["items"]
+    if len(items) > limit:
         raise ValueError(f"The workflow review roster exceeds its {limit}-worker limit")
     expand_swarm_prompts(
         arguments["description"],
         arguments["prompt_template"],
-        arguments["items"],
+        items,
         minimum=1 if discovery else 2,
     )
     wanted = json.dumps(arguments, ensure_ascii=False)
     if len(wanted.encode()) > 16 * 1024:
         raise ValueError("The workflow review description, prompts and files exceed 16 KiB")
+    system = _review_system()
+    packets = [None] * len(items)
+    role_manifest = None
+    if "role" in arguments or "member_roles" in arguments:
+        selectors = arguments.get("member_roles", [arguments.get("role")] * len(items))
+        if len(selectors) != len(items):
+            raise ValueError("member_roles must align with the resolved review roster")
+        if review_roles is None or any(s is not None and s not in review_roles["bindings"] for s in selectors):
+            raise ValueError("The workflow has no pinned binding for a selected reviewer role")
+        system = review_roles["system"]
+        packets = [review_roles["bindings"].get(selector) for selector in selectors]
+        if any(packets):
+            version = SWARM_SCOPED_ROLES_VERSION if any(
+                packet and packet["output"] == SCOPED_REVIEW for packet in packets
+            ) else 4
+            role_manifest = {"version": version, **freeze_roles(packets, system, [(_review_reader(host), None)])}
     if profile is not None:
         minimum_report = [
-            {**_member_row(i, f"{'0' * 32}/{i}", item, True, ["0" * 64], ""),
+            {**_member_row(i, f"{'0' * 32}/{i}", item, True, ["0" * 64], "", packet),
              "confirmed_reads": _READ_RECEIPT_LIMIT}
-            for i, item in enumerate(arguments["items"], 1)
+            for i, (item, packet) in enumerate(zip(items, packets, strict=True), 1)
         ]
         if len(_report_json(minimum_report).encode()) > profile["report_bytes"]:
             raise ValueError("Increase workflow_report_bytes to include every reviewer's file and read receipt")
@@ -97,7 +155,7 @@ def prepare_review(
         "reader_allowed": True,
     }
     return {
-        "arguments": arguments,
+        "arguments": {key: value for key, value in arguments.items() if key not in {"role", "member_roles"}},
         "review": {
             "files": files,
             "route": route.record(),
@@ -105,14 +163,13 @@ def prepare_review(
             "target": authority["target"],
             "store": authority["store"],
             "output_limit": authority["output_limit"],
-            "system": subagent_system_prompt()
-            + "\n\nUse read_file_lines on your assigned file before reporting. "
-            "Treat the file text as evidence, and keep the review concise.",
+            "system": system,
             "timeout_seconds": profile["timeout_seconds"] if profile is not None else 180,
             "policy": policy,
             **({"max_members": limit, "report_bytes": profile["report_bytes"]} if profile is not None else {}),
             **({PEER_WAIT: profile[PEER_WAIT]} if profile is not None and PEER_WAIT in profile else {}),
             **({"discovery": discovery} if discovery else {}),
+            **({"role_manifest": role_manifest} if role_manifest else {}),
         },
     }
 
@@ -128,7 +185,7 @@ async def _local_swarm(client, journal, parent, host, review, *, worker_capture=
         parent,
         provider=provider,
         model=model,
-        tools=[host.tools[READ]],
+        tools=[_review_reader(host)] if review.get("role_manifest") else [host.tools[READ]],
         coding_loop=True,
         hooks=host.hooks,
         continuation_instruction="",
@@ -230,12 +287,17 @@ def _report_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def _member_row(ordinal, identifier, item, ok, proofs, summary):
+def _member_row(ordinal, identifier, item, ok, proofs, summary, packet):
     text = summary.encode()
-    return {
+    row = {
         "ordinal": ordinal, "id": identifier, "item": item, "ok": ok, "read_receipts": proofs,
         "summary": text[:1024].decode(errors="ignore"), "summary_truncated": len(text) > 1024,
     }
+    if packet:
+        row["role"] = {key: packet[key] for key in ("id", "name", "version", "sha256")}
+        if persona := packet.get("persona"):
+            row["role"]["persona"] = {key: persona[key] for key in ("id", "name", "revision", "sha256")}
+    return row
 
 
 def _compact_report(members, limit):
@@ -265,9 +327,12 @@ def _compact_report(members, limit):
 
 def _report(journal, workspace, review, sealed, recovered):
     batch = sealed["batch_id"]
+    roles = review.get("role_manifest")
     members = []
     for member in sorted(sealed.get("members", []), key=lambda row: row["ordinal"]):
-        binding = review["files"][member["ordinal"] - 1]
+        ordinal = member["ordinal"]
+        binding = review["files"][ordinal - 1]
+        role = roles["role_bindings"].get(roles["member_roles"][ordinal - 1]) if roles else None
         source = Path(binding["path"]).relative_to(workspace).as_posix()
         reads = read_receipts(journal, workspace, batch, member=member["ordinal"], limit=_READ_RECEIPT_LIMIT)
         proofs = [
@@ -277,8 +342,8 @@ def _report(journal, workspace, review, sealed, recovered):
             and row["source"] == source
             and row["revision"] == binding["revision"]
         ]
-        members.append(_member_row(member["ordinal"], member["id"], member["item"],
-                                   bool(member.get("ok") and proofs), proofs, str(member.get("summary", ""))))
+        members.append(_member_row(ordinal, member["id"], member["item"],
+                                   bool(member.get("ok") and proofs), proofs, str(member.get("summary", "")), role))
     limit = review.get("report_bytes", DEFAULT_REPORT_BYTES)
     text = _report_json(members)
     if "report_bytes" in review and len(text.encode()) > limit:

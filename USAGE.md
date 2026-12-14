@@ -10243,6 +10243,30 @@ An incomplete batch retains its member receipts for inspection. Dependent
 steps require a complete batch with a confirmed read of every assigned
 revision. A proposed edit still has its own diff approval.
 
+#### Assign specialist roles to workflow reviewers
+
+Add `role` to apply one Grimoire role to every file. Use `member_roles`
+for a positional assignment, with `null` for a standard reviewer.
+For a discovered roster, `role` works with any number of matches.
+A positional list must match the final roster count and order.
+
+```yaml
+arguments:
+  description: Review the parser and its tests.
+  prompt_template: Inspect {{item}} and summarize the highest-priority finding.
+  items: [src/parser.py, tests/test_parser.py]
+  member_roles: [wairu/subagents/roles/explore, wairu/subagents/roles/regression]
+```
+
+Choose a qualified role from `wairu swarm roles`, a published persona
+with a `swarm_worker` mode, or a pinned selector such as
+`persona:ID@SHA256`. Each selector can come from the ritual or a string
+input supplied when opening the workflow. Wairu saves the exact role
+instructions at open. Approval shows who reviews each file, and the
+export identifies each specialist and its revision. Every reviewer has
+only the numbered reader for its assigned revision. Roles that require
+another tool or a managed worktree are rejected during planning.
+
 #### Trace a workflow review and its recovery
 
 Pass an existing directory as `--worker-trace-dir` when running or resuming

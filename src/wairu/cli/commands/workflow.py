@@ -161,6 +161,7 @@ async def _prepare(
     from wairu.sessions.tool_dispatch import _unique_json_fields
     from wairu.sessions.workflow_models import DEFAULT_OUTPUT_TOKENS, enroll_model, route_parts
     from wairu.sessions.workflow_plan import MAX_DEFINITION_BYTES, PROGRAM, REVIEW, compile_workflow
+    from wairu.sessions.workflow_swarms import enroll_review_roles
     from wairu.sessions.workflows import WorkflowTools
 
     values = {}
@@ -231,6 +232,7 @@ async def _prepare(
         model=model,
         council=council,
         swarm_review=swarm_review,
+        enroll_review_roles=lambda choices: enroll_review_roles(runtime, host, choices),
         jobs=jobs,
         discovery_runtime=host.discovery_digest,
         program_runtime=await program_runtime() if PROGRAM in typed_tools else None,

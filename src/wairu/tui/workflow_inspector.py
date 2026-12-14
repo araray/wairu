@@ -7,6 +7,7 @@ import inspect
 import json
 import sqlite3
 import unicodedata
+from collections import Counter
 from datetime import datetime, timezone
 
 from avui import Application
@@ -174,6 +175,15 @@ def _approval_body(step: str, tool: str, record: dict) -> str:
             heading += f"\n{count} reviewers · up to {parallel} concurrent · {review['timeout_seconds']} s per generation"
         if review.get("wait_for_peer_reservations"):
             heading += "\nWait for funds from active reviewers in this Swarm."
+        if roles := review.get("role_manifest"):
+            for key, seats in Counter(roles["member_roles"]).items():
+                role = roles["role_bindings"].get(key)
+                if role:
+                    persona = role.get("persona")
+                    name = f"{persona['name']} r{persona['revision']}" if persona else f"{role['name']} {role['version']}"
+                else:
+                    name = "Standard reviewer"
+                heading += f"\n{name} · {seats}"
         if discovery := review.get("discovery"):
             heading += f"\n{count} discovered files from {discovery['step']}"
     for seat, role in request.get("council", {}).get("roster", {}).get("voter_roles", {}).items():

@@ -2059,7 +2059,16 @@ class LocalSwarm:
                             workspace=receipt.workspace,
                         )
                 role_manifest = {}
-                if any(packets) or any(selected_roles):
+                if workflow_review and (approved_roles := workflow_review.get("role_manifest")):
+                    scoped = freeze_readers(scoped)
+                    if reader_catalog(scoped) != approved_roles["reader_catalog"]:
+                        raise ValueError("Worker reader schemas differ from the approved workflow catalog")
+                    packets = [
+                        admit_member_role(packet, scoped, ordinal) if packet else None
+                        for ordinal, packet in enumerate(manifest_roles({**approved_roles, "items": items}), 1)
+                    ]
+                    role_manifest = freeze_roles(packets, workflow_review["system"], scoped)
+                elif any(packets) or any(selected_roles):
                     from wairu.subagents import subagent_system_prompt
 
                     base = subagent_system_prompt()
@@ -3613,7 +3622,9 @@ class LocalSwarm:
                     for index, ordinal in enumerate(ordinals)
                 ]
             systems = []
-            for pos, packet in enumerate(packets or ([None] * len(items) if checkouts else [])):
+            if workflow_review:
+                default_system = workflow_review["system"]
+            for pos, packet in enumerate(packets or ([None] * len(items) if checkouts or workflow_review else [])):
                 if packet:
                     systems.append(packet["system"])
                 elif histories and histories[pos]:
@@ -3623,8 +3634,6 @@ class LocalSwarm:
                     systems.append(worktree_instructions(worktree_system, checkout.binding))
                 else:
                     systems.append(default_system)
-            if workflow_review:
-                systems = [workflow_review["system"]] * len(items)
             result = await asyncio.wait_for(
                 self.plugin.review_items(
                     description,
