@@ -89,6 +89,8 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
     selected_retry = service.get("authorized_retry") if record.get("recovery_pending") else None
     if selected_retry:
         lines.append(f"Resend authorized for request #{selected_retry['selected_seq']}")
+    if resend := service.get("review_resend"):
+        lines.append(f"Resend authorized for reviewer {resend['ordinal']} · generation {resend['generation']}")
     for request in service.get("budget_waiting", ()):
         if "ordinal" in request:
             participant, sequence = f"Reviewer {request['ordinal']}", request["attempt_sequence"]

@@ -50,14 +50,28 @@ REVIEW_BUDGET_WAIT = "review_budget_wait"
 
 
 def waiting_review_budget(record):
-    if (record.get("recovery_pending") and "review" in record["request"]
-            and (waiting := record["service"].get("budget_waiting"))):
-        return (record["request"]["review"]["budget"], min(row["denial"]["limit_nusd"] for row in waiting),
-                min(row["denial"]["required_nusd"] for row in waiting))
-    return None
+    if not record.get("recovery_pending") or "review" not in record["request"]:
+        return None
+    service = record["service"]
+    waiting = service.get("budget_waiting", ())
+    if resend := service.get("review_resend"):
+        if record["reason"] not in {REVIEW_BUDGET_WAIT, "swarm_result_unconfirmed"}:
+            return None
+        waiting = [row for row in waiting if row["ordinal"] == resend["ordinal"]]
+    if not waiting:
+        return None
+    return (record["request"]["review"]["budget"], min(row["denial"]["limit_nusd"] for row in waiting),
+            min(row["denial"]["required_nusd"] for row in waiting))
 
 
-def validate_review_budget_wait(service, reason, count):
+def validate_review_recovery(service, reason, count):
+    if "review_resend" in service:
+        resend = service["review_resend"]
+        if (not isinstance(resend, dict) or resend.keys() != {"ordinal", "generation", "sequence"}
+                or type(resend["ordinal"]) is not int or not 1 <= resend["ordinal"] <= count
+                or type(resend["sequence"]) is not int or resend["sequence"] < 2
+                or type(resend["generation"]) is not int or resend["generation"] != service["generation"]):
+            raise ValueError("Invalid workflow reviewer resend")
     if "budget_waiting" not in service and reason != REVIEW_BUDGET_WAIT:
         return
     waiting = service.get("budget_waiting")
@@ -351,7 +365,13 @@ async def run_review(
                         and (m["state"] != "failed" or (m.get("result") or {}).get("recovery_state"))
                         and _review_can_fund(m, balance)
                     ]
-                    if retry_member is not None:
+                    resend = roster.get("review_resend")
+                    if resend:
+                        selected = resend["ordinal"]
+                        if retry_member is not None and retry_member != selected:
+                            raise ValueError("Continue the previously authorized workflow reviewer resend first")
+                        members = [selected] if selected in members else []
+                    elif retry_member is not None:
                         if retry_member not in members:
                             raise ValueError("The selected workflow reviewer is no longer eligible for recovery")
                         members = [retry_member]
@@ -361,7 +381,8 @@ async def run_review(
                             generation=roster["generation"],
                             members=members,
                             workflow_effect=effect,
-                            retry_unknown=retry_member is not None,
+                            retry_unknown=retry_member is not None and resend is None,
+                            **({"workflow_resend": resend} if resend else {}),
                         )
                         if retry_member is not None and "batch_id" not in resumed:
                             raise ValueError(resumed.get("error") or "The selected workflow reviewer could not resume")
@@ -414,6 +435,8 @@ def _review_pending(journal, workspace, call_id, review, admitted, reason):
     }
     report = _report(journal, workspace, review, partial, False)
     service = report["service"]
+    if resend := roster.get("review_resend"):
+        service["review_resend"] = resend
     waiting = [{"ordinal": member["ordinal"], **member["budget_wait"]} for member in roster["members"]
                if member.get("budget_wait") and retry_candidate(member)]
     waiting_ordinals = {row["ordinal"] for row in waiting}
@@ -425,7 +448,7 @@ def _review_pending(journal, workspace, call_id, review, admitted, reason):
     ]
     if waiting:
         service["budget_waiting"] = waiting
-        if not service["pending_reviewers"]:
+        if not service["pending_reviewers"] and (not resend or reason == "swarm_result_unconfirmed"):
             reason = REVIEW_BUDGET_WAIT
     return {"state": "running", "reason": reason, "recovery_pending": True, "service": service}
 

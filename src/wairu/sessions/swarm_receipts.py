@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections import deque
 from functools import partial
 from itertools import count
@@ -1163,6 +1164,27 @@ def _pool_attempts(journal, budget, batch, members, routes):
         }
 
 
+def _unadmitted_review_resend(journal, workspace, batch, budget, event, members):
+    if event is None or event["body"].get("retry_unknown") is not True:
+        return None
+    body = event["body"]
+    if len(body["ordinals"]) != 1:
+        return None
+    [ordinal] = body["ordinals"]
+    member = members[ordinal - 1]
+    generation = body["generation"]
+    deadline = member.get("deadline", body.get("generation_deadline"))
+    if (member["state"] not in {"queued", "started"} or member["generation"] != generation
+            or "stop_requested_at" in member or member.get("continued_as")
+            or deadline is None or deadline <= time.time()):
+        return None
+    with journal.transaction() as db:
+        owner = f"swarm/{batch}/generation/{generation}/member/{ordinal}"
+        if BudgetLedger(journal, workspace).has_request_attempts_in(db, budget, owner):
+            return None
+    return {"ordinal": ordinal, "generation": generation, "sequence": event["seq"]}
+
+
 def read_swarm(
     journal: SessionJournal, workspace: str, batch: str, *, reconcile_stops: bool = False,
     include_result_sequences: bool = False, inspect_interrupted: bool = False,
@@ -1295,10 +1317,12 @@ def read_swarm(
     coding_result_sealed = False
     controls = opened.get("member_control")
     deadline = opened.get("generation_deadline")
+    last_resume = None
     for event in events[1:]:
         kind, body = event["kind"], event["body"]
         if kind == "batch.resumed":
             worker_retry_timeout(body, opened)
+            last_resume = event
             owner_recovery = "owner_recovery" in body
             if owner_recovery:
                 validate_owner_recovery(body, opened)
@@ -1504,6 +1528,9 @@ def read_swarm(
                 )
     effect = opened.get("parent_effect") or {}
     workflow = effect.get("workflow")
+    resend = _unadmitted_review_resend(
+        journal, workspace, batch, opened["budget_id"], last_resume, members,
+    ) if state == "open" and transport and workflow and effect.get("review") else None
     dispatch = read_dispatch_control(journal, batch) if opened.get("route_schedule") == 1 else None
     if dispatch is not None and dispatch["generation"] != generation:
         dispatch = None
@@ -1518,6 +1545,7 @@ def read_swarm(
         **({"draft_failure_feedback": operator["draft_failure"]["failure"]} if operator and "draft_failure" in operator else {}),
         **({"worker_preset": opened["worker_preset"]} if profiles else {}),
         **({"workflow": {"run": workflow, "step": opened["parent_effect"]["step"]}} if workflow else {}),
+        **({"review_resend": resend} if resend else {}),
         **({"goal": {"id": effect["goal"], "round": effect["ordinal"], "at": effect["at"]}} if "goal" in effect else {}),
         **({"coding_result_sealed": True} if coding_result_sealed else {}),
         **({"peer_messages": opened["peer_messages"]} if "peer_messages" in opened else {}),

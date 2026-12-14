@@ -131,7 +131,7 @@ from wairu.sessions.workflow_swarms import (
     review_policy,
     review_reader_allowed,
     run_review,
-    validate_review_budget_wait,
+    validate_review_recovery,
     waiting_review_budget,
 )
 
@@ -470,7 +470,7 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
             if tool == COUNCIL:
                 validate_council_recovery(service, body["reason"])
             elif tool == REVIEW:
-                validate_review_budget_wait(service, body["reason"], len(record["request"]["review"]["files"]))
+                validate_review_recovery(service, body["reason"], len(record["request"]["review"]["files"]))
             if tool == ASK:
                 number = record.get("model_attempt", {}).get("number", 1)
                 denial = service.get("budget_denial")

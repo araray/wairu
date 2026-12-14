@@ -10394,6 +10394,13 @@ The original attempt can still incur a charge. Wairu keeps its budget
 reservation while checking for the saved reply, and a resend requires
 its own reservation.
 
+If Wairu exits after authorizing a resend, run the workflow again.
+Wairu resumes the exact reviewer in the recorded generation while
+its deadline is current and the replacement has never reserved funds.
+If shared funds are short, the worker waits with its recorded file
+feedback. A scheduled occurrence wakes when enough funds return.
+Watch and AVUI identify the authorized reviewer and the budget wait.
+
 Set `stream_idle_seconds` under `[wairu.protocol]` before opening the
 workflow to pin the model-progress deadline for Lite and Darwin.
 Set it to `0` to disable the watchdog. The workflow generation

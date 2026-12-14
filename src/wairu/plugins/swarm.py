@@ -2544,6 +2544,7 @@ class LocalSwarm:
         restart: bool = False,
         restart_members: list[int] | None = None,
         workflow_effect: dict | None = None,
+        workflow_resend: dict | None = None,
         nested_effect: dict | None = None,
         recover_effect: dict | None = None,
         owner_recovery_effect: dict | None = None,
@@ -2586,6 +2587,19 @@ class LocalSwarm:
                         return {"ok": False}
                     generation = attached["generation"]
                     retry_unknown = attached["retry_unknown"]
+                if workflow_resend is not None:
+                    if (attached is not None or not workflow_effect or retry_request or retry_unknown
+                            or workflow_resend != roster.get("review_resend")
+                            or members != [workflow_resend["ordinal"]]):
+                        raise ValueError("The workflow reviewer resend changed before recovery")
+                    attached = await asyncio.to_thread(
+                        self._open_parent_retry, receipt, manifest, workflow_effect, workflow_member=members[0],
+                    )
+                    if attached is None or attached["generation"] != roster["generation"]:
+                        raise ValueError("The workflow reviewer resend has no matching authorization")
+                    if generation is None:
+                        generation = attached["generation"]
+                    retry_unknown = True
                 if generation is not None and (
                     type(generation) is not int or generation != roster["generation"]
                 ):
@@ -2665,7 +2679,7 @@ class LocalSwarm:
                     or (retry_unknown and (not members or len(members) != 1 or retry_read_timeout is not None))
                 ):
                     raise ValueError("Resume this review through its original workflow")
-                if workflow_review and retry_unknown and not any(
+                if workflow_review and retry_unknown and not attached and not any(
                     row["ordinal"] == members[0]
                     and (row.get("result") or {}).get("recovery_state") == "provider_outcome_unknown"
                     for row in roster["members"]
@@ -2973,14 +2987,16 @@ class LocalSwarm:
             self._running = False
 
     @staticmethod
-    def _open_parent_retry(receipt, manifest, effect):
+    def _open_parent_retry(receipt, manifest, effect, *, workflow_member=None):
         with receipt.journal.transaction() as db:
             db.execute("BEGIN")
-            admission = parent_retry_admission(db, receipt.workspace, receipt.parent, receipt.id)
+            admission = parent_retry_admission(
+                db, receipt.workspace, receipt.parent, receipt.id, workflow_member=workflow_member,
+            )
             if admission is None:
                 return None
             if manifest.get("parent_effect") != effect:
-                raise ValueError("The admitted retry belongs to a different coding effect")
+                raise ValueError("The admitted retry belongs to a different parent effect")
             require_parent_effect(db, receipt, effect, opened=manifest)
             return admission[0]
 

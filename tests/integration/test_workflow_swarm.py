@@ -59,6 +59,10 @@ from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 from wairu.sessions.tool_outcomes import tool_error_summary
 
+if os.getenv("SWARM_CUT") == "review_resend_arrival":
+    from pathlib import Path
+    Path(os.environ["SWARM_RESEND_PID"]).write_text(str(os.getpid()))
+
 async def cut_after_left(self, workspace, batch):
     async with asyncio.timeout(10):
         while read_swarm(self.journal, workspace, batch)["members"][0]["state"] != "completed":
@@ -75,6 +79,8 @@ async def interrupt(self, command, kind, body, **kwargs):
     if cut == "after_discovery" and kind == "step.approval_requested" and body.get("step") == "review":
         os.killpg(os.getpid(), signal.SIGKILL)
     sequence = await record(self, command, kind, body, **kwargs)
+    if cut == "after_review_retry" and kind == "batch.resumed" and body.get("retry_unknown"):
+        os.killpg(os.getpid(), signal.SIGKILL)
     if cut == "review_budget_refusal" and kind == "recovery.blocked" and body.get("state") == "worker_budget_wait":
         os.killpg(os.getpid(), signal.SIGKILL)
     if cut == "budget_waiter" and kind == "member.result" and body["result"]["ok"]:
@@ -98,6 +104,8 @@ async def saved_reply(self, kind, key, **body):
                  and self.provider_attempt.get("observe_results")))):
         await cut_after_left(self, self.worker.workspace, self.worker.batch)
     await add(self, kind, key, **body)
+    if cut == "after_review_native_start" and self.worker.member == 2 and kind == "attempt.started":
+        os.killpg(os.getpid(), signal.SIGKILL)
     if cut == "saved_page" and self.worker.member == 2 and kind == "tool.result":
         assert body["result"]["result"]["lines"]
         await cut_after_left(self, self.worker.workspace, self.worker.batch)
@@ -597,15 +605,22 @@ def test_workflow_reviews_committed_git_head_after_checkout_changes(tmp_path):
     assert len(attempts) == 5 and all(row["state"] == "settled" for row in attempts)
 
 
-@pytest.mark.parametrize(("engine", "source_changed", "scheduled"), [
-    ("lite", False, False), ("darwin", False, False), ("darwin", True, False), ("lite", False, True),
-], ids=("lite", "darwin", "darwin-changed-source", "scheduled-lite"))
+@pytest.mark.parametrize(("engine", "source_changed", "scheduled", "retry_budget"), [
+    ("lite", False, False, None), ("darwin", False, False, None),
+    ("darwin", True, False, None), ("lite", False, True, None),
+    ("lite", False, True, "finish"), ("darwin", False, True, "finish"),
+    ("lite", False, True, "interrupt-on-send"),
+], ids=("lite", "darwin", "darwin-changed-source", "scheduled-lite", "lite-budget", "darwin-budget", "lite-resend-paid"))
 def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
-    tmp_path, engine, source_changed, scheduled,
+    tmp_path, engine, source_changed, scheduled, retry_budget,
 ):
     from benchmarks import replacement as fixture
+    from llmcore.routing.reservations import SpendQuote
+    from wairu.sessions.spending import BudgetLedger
     from wairu.sessions.swarm_reads import read_receipts
 
+    if retry_budget and os.name != "posix":
+        pytest.skip("exercises a process kill after admitting the retry")
     pytest.importorskip("openai")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -619,6 +634,7 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
     ))
     release, stalled = threading.Event(), threading.Event()
     darwin = engine == "darwin"
+    resend_pid = tmp_path / "swarm-resend.pid"
 
     class Script:
         def __init__(self):
@@ -652,12 +668,16 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
 
                 return idle
             assert len(self.feedback) == 2 and self.feedback[0] == self.feedback[1]
+            if retry_budget == "interrupt-on-send":
+                os.killpg(int(resend_pid.read_text()), signal.SIGKILL)
+                return None
             return ("Final Answer: " if darwin else "") + "Right verified. GOAL_COMPLETE"
 
     script = Script()
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        env["SWARM_RESEND_PID"] = str(resend_pid)
         config = Path(flags[1])
         config.write_text(config.read_text().replace(
             "[wairu.protocol]\n", "[wairu.protocol]\nstream_idle_seconds=3\n",
@@ -666,12 +686,16 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
             '[wairu.swarm_darwin]\nplanning_mode="first"\n'
         ))
 
-        def cli(*args, status=0):
+        def cli(*args, status=0, cut=None, raw=False):
+            prefix = ["-B", "-c", CLI] if cut else ["-B", "-m", "wairu.cli.main"]
+            child = {**env, **({"SWARM_CUT": cut} if cut else {})}
             code, expired, stdout, stderr = fixture.invoke(
-                sys.executable, ["-B", "-m", "wairu.cli.main", *flags[:2], *args], env, workspace, 80,
+                sys.executable, [*prefix, *flags[:2], *args], child, workspace, 100,
             )
-            assert not expired and code == status and not script.failures, (stdout, stderr, script.failures)
-            return json.loads(stdout) if stdout else None
+            assert not expired and code == (-signal.SIGKILL if cut else status) and not script.failures, (
+                stdout, stderr, script.failures,
+            )
+            return stdout.decode() if raw else json.loads(stdout) if stdout and not cut else None
 
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "180")["budget_id"]
         authority = ("team/review", "--budget", budget, "--model-tokens", "180",
@@ -739,9 +763,68 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
         assert refreshed["state"] == "recovery_pending" and len(script.requests) == started
         cli("workflow", "run", run["id"], "--retry-review", "review:1", status=2)
         assert len(script.requests) == started
-        if source_changed:
-            (workspace / "right.txt").write_text("Updated after the timeout")
-        finished = cli("workflow", "run", run["id"], "--retry-review", "review:2", status=1 if source_changed else 0)
+        retry = ("workflow", "run", run["id"], "--retry-review", "review:2")
+        if retry_budget:
+            ledger = BudgetLedger(journal, str(workspace))
+            held = ledger.status(budget)["available"] - 1_000
+            ledger.reserve(budget, "other-work", "hold", SpendQuote("fixture", "background", "fixture", held, 1, 1, 0))
+            spending = ledger.status(budget, attempts=True)["attempts"]
+            cli(*retry, cut="after_review_native_start" if darwin else "after_review_retry")
+            [authorized] = [row for row in journal.events(str(workspace), "swarm", batch)
+                            if row["kind"] == "batch.resumed" and row["body"].get("retry_unknown")]
+            worker = ("workflow", "schedule", "worker", "--once")
+            cli(*worker, cut="review_budget_refusal")
+            waiting = cli(*worker)
+            service = waiting["steps"]["review"]["service"]
+            assert service["generation"] == authorized["body"]["generation"]
+            assert service["pending_reviewers"] == []
+            assert service["review_resend"] == {
+                "ordinal": 2, "generation": authorized["body"]["generation"], "sequence": authorized["seq"],
+            }
+            (waiter,) = service["budget_waiting"]
+            assert waiter["ordinal"] == 2 and waiter["denial"]["available_nusd"] == 1_000
+            assert waiting["yielded"]["waiting_budget_funds"] == {budget: waiter["denial"]["required_nusd"]}
+            assert len(script.requests) == started and schedules.due(int(time.time())) == []
+            watch = ("workflow", "watch", run["id"], "--step", "review", "--once")
+            assert cli(*watch, "--json")["steps"][0]["review_resend"] == service["review_resend"]
+            assert "Resend authorized for reviewer 2" in cli(*watch, raw=True)
+            if retry_budget == "interrupt-on-send":
+                ledger.transition_reserved(budget, "other-work", "hold", release=True)
+                cli(*worker, cut="review_resend_arrival")
+                assert len(script.requests) == started + 1 and len(schedules.due(int(time.time()))) == 1
+                recovered = cli(*worker)
+                resumed = recovered["steps"]["review"]["service"]
+                assert resumed["pending_reviewers"] == [{"ordinal": 2, "state": "provider_outcome_unknown"}]
+                assert "review_resend" not in resumed and len(script.requests) == started + 1
+                charges = [row for row in ledger.status(budget, attempts=True)["attempts"] if row["id"] != "hold"]
+                assert charges[-1]["state"] == "started"
+                assert charges[-1]["owner"] == f"swarm/{batch}/generation/{authorized['body']['generation']}/member/2"
+                assert charges[:-1] == [row for row in spending if row["id"] != "hold"]
+                assert recovered["steps"]["save"]["state"] == "pending" and schedules.due(int(time.time())) == []
+                return
+            if not darwin and importlib.util.find_spec("avui") is not None:
+                from tests.unit.test_avui_app import run_terminal_case
+
+                run_terminal_case(
+                    [sys.executable, "-B", "-m", "wairu.cli.main", *flags[:2], "workflow", "attach", run["id"]],
+                    {**env, "TERM": "xterm-256color"},
+                    [((b"Resend authorized for reviewer 2", b"Available $0.000001"), b"\x11")],
+                    cwd=workspace, dimensions=(32, 120), line_input=False, visible=True,
+                )
+            ledger.extend(budget, 10**9 + 1_000)
+            (new_wait,) = cli(*worker)["steps"]["review"]["service"]["budget_waiting"]
+            assert new_wait["turn_id"] == waiter["turn_id"] and new_wait["denial"]["available_nusd"] == 2_000
+            assert ledger.status(budget, attempts=True)["attempts"] == spending and len(script.requests) == started
+            assert schedules.due(int(time.time())) == []
+            ledger.transition_reserved(budget, "other-work", "hold", release=True)
+            assert len(schedules.due(int(time.time()))) == 1
+            finished = cli(*worker)
+            native = journal.events(str(workspace), "swarm-turn", waiter["turn_id"])
+            assert sum(row["kind"] == "attempt.owner_retry" for row in native) == 1
+        else:
+            if source_changed:
+                (workspace / "right.txt").write_text("Updated after the timeout")
+            finished = cli(*retry, status=1 if source_changed else 0)
         result = finished["steps"]["review"]
         if source_changed:
             assert len(script.requests) == started
@@ -759,7 +842,7 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
         retries = [row["body"] for row in journal.events(str(workspace), "swarm", batch)
                    if row["kind"] == "batch.resumed" and row["body"].get("retry_unknown")]
         assert len(retries) == 1 and retries[0]["ordinals"] == [2]
-        attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+        attempts = [row for row in cli("budget", "show", budget, "--attempts")["attempts"] if row["id"] != "hold"]
         assert len(attempts) == started + 1
         assert sum(row["state"] == "unknown" for row in attempts) == 1
         assert sum(row["state"] == "settled" for row in attempts) == started

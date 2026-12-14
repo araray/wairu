@@ -445,7 +445,7 @@ def validate_owner_recovery(body, opening):
     return effect
 
 
-def parent_retry_admission(db, workspace, parent, batch):
+def parent_retry_admission(db, workspace, parent, batch, *, workflow_member=None):
     """Bind the current root generation to its admitted command and journal order."""
     row = db.execute(
         """SELECT e.seq, e.rowid AS occurrence, e.kind, e.body FROM events e
@@ -455,6 +455,11 @@ def parent_retry_admission(db, workspace, parent, batch):
         (workspace, parent, batch),
     ).fetchone()
     admission = json.loads(row["body"]) if row else {}
+    if workflow_member is not None:
+        if (row and row["kind"] == "batch.resumed" and admission.get("retry_unknown") is True
+                and admission["ordinals"] == [workflow_member]):
+            return admission, row["occurrence"]
+        return None
     if "owner_recovery" in admission:
         opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (batch,)).fetchone()
         if opening is None or row["kind"] != "batch.resumed":

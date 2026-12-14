@@ -1677,13 +1677,14 @@ class RecordedWorkerTurn(CodingReceipts):
         if not worker.retry_unknown:
             return False
         root = worker.nested_parent["root_batch"] if worker.nested_parent else worker.batch
-        recovered = parent_retry_admission(db, worker.workspace, worker.parent, root)
+        workflow_member = worker.member if worker.workflow_review_file is not None else None
+        recovered = parent_retry_admission(db, worker.workspace, worker.parent, root, workflow_member=workflow_member)
         if recovered is None:
-            if worker.attached_retry:
+            if worker.attached_retry or workflow_member is not None:
                 raise JournalConflict("The original parent retry is unavailable")
             return True
         admission, cutoff = recovered
-        if "owner_recovery" in admission and (
+        if (workflow_member is not None or "owner_recovery" in admission) and (
             worker.batch != root or worker.generation != admission["generation"] or worker.member not in admission["ordinals"]
         ):
             return False
