@@ -9,10 +9,11 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 
-from wairu.sessions.journal import CoordinatorBusy
+from wairu.sessions.journal import CoordinatorBusy, contract_digest
 from wairu.sessions.local_process import run_local_command, shell_output_sink
 from wairu.sessions.process_jobs import RETAIN_BYTES, JobError, ProcessJobs
 from wairu.sessions.process_usage import encode_resource_usage
+from wairu.sessions.required_edits import observe_verifier_edit_plan
 
 
 class _RetainedOutput:
@@ -86,6 +87,14 @@ async def supervise(jobs, job_id, row, output_connection):
         # Preserve cmd.exe's raw command text instead of passing it through
         # Windows argv quoting, which changes nested quotes and metacharacters.
         shell_executable, _, command = command["windows_shell"]
+    edit_plan = None
+    if row["verifier_edit_plan"] is not None:
+        try:
+            edit_plan = json.loads(row["verifier_edit_plan"])
+            before_edits = await asyncio.to_thread(observe_verifier_edit_plan, cwd, edit_plan)
+        except (OSError, ValueError):
+            jobs.finish(job_id, "failed", detail="Could not observe the approved verifier edit inputs.")
+            return
     if row["terminal"]:
         from wairu.sessions.job_terminal import run_terminal
 
@@ -128,11 +137,17 @@ async def supervise(jobs, job_id, row, output_connection):
         if output.failed:
             jobs.finish(job_id, "failed", returncode=None if result["timed_out"] else result["returncode"],
                         detail="Output storage failed after the command started.", resource_usage=usage)
-        elif result["timed_out"]:
-            jobs.finish(job_id, "timed_out", detail=f"Command reached its {row['seconds']}-second timeout.",
-                        resource_usage=usage)
         else:
-            jobs.finish(job_id, "exited", returncode=result["returncode"], resource_usage=usage)
+            edit_inputs = None
+            if edit_plan is not None:
+                edit_inputs = {"plan_sha256": contract_digest(edit_plan), "before": before_edits,
+                               "after": await asyncio.to_thread(observe_verifier_edit_plan, cwd, edit_plan)}
+            if result["timed_out"]:
+                jobs.finish(job_id, "timed_out", detail=f"Command reached its {row['seconds']}-second timeout.",
+                            resource_usage=usage, verifier_edit_inputs=edit_inputs)
+            else:
+                jobs.finish(job_id, "exited", returncode=result["returncode"], resource_usage=usage,
+                            verifier_edit_inputs=edit_inputs)
     except (OSError, ValueError):
         jobs.finish(job_id, "failed", detail="The supervisor could not complete local execution.")
     finally:

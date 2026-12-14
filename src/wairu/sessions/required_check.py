@@ -726,14 +726,19 @@ def _shell_check_result(turn, step, key, *, detect_stale):
         saved["result"], summaries=summaries, test_policy=test_policy,
     ))
     if report["status"] == "passed" and detect_stale:
-        start = {row["path"]: (row["result_sequence"], row["state"])
-                 for row in turn.effects.get(key, {}).get("required_edit_inputs", ())}
-        end = {row["path"]: (row["result_sequence"], row["state"])
-               for row in saved.get("required_edit_inputs", ())}
-        observed_paths = start.keys() | end.keys()
-        unconfirmed = [path for path in turn.opened.get("required_edit_paths", ())
-                       if path in observed_paths
-                       and (start.get(path) != end.get(path) or end[path][1] != "after")]
+        phases = [turn.effects.get(key, {}).get("required_edit_inputs", ()), saved.get("required_edit_inputs", ())]
+        if supervisor := saved.get("supervisor_edit_inputs"):
+            phases.extend((supervisor["before"], supervisor["after"]))
+        observations = [
+            {row["path"]: (row["result_sequence"], row["state"]) for row in rows} for rows in phases
+        ]
+        observed_paths = set().union(*observations)
+        unconfirmed = []
+        for path in turn.opened.get("required_edit_paths", ()):
+            if path in observed_paths:
+                observed = {phase.get(path) for phase in observations}
+                if len(observed) != 1 or None in observed or next(iter(observed))[1] != "after":
+                    unconfirmed.append(path)
         if unconfirmed:
             report["unconfirmed_edit_inputs"] = unconfirmed
         if unconfirmed or _later_effect(turn, sequence):

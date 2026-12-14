@@ -45,7 +45,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Iterable
-from contextlib import aclosing, contextmanager, nullcontext, suppress
+from contextlib import aclosing, contextmanager, nullcontext
 
 from wairu.sessions.stream_idle import DEFAULT_STREAM_IDLE_SECONDS
 from wairu.sessions.context_retry_evidence import record_context_rejection
@@ -194,6 +194,7 @@ from wairu.sessions.process_jobs import (
     valid_job_wait_seconds,
 )
 from wairu.sessions.provider_replay import differing_replay_parts, replay_change_labels, replay_parts
+from wairu.sessions.required_edits import observes_verifier_edits, verifier_edit_plan
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.response_schema import OUTPUT_LIMIT_REASON, OUTPUT_LIMIT_REPAIR_GUIDANCE, AnswerCheck, ResponseSchema
 from wairu.sessions.spending import (
@@ -7949,7 +7950,8 @@ class ToolDispatcher:
             readiness_probe = command is not None and any(
                 row.get("ready_after") == command for row in receipts.opened.get("checkpoints", ())
             )
-            foreground_job = (receipts.effects.get(key, {}).get("proof") or {}).get("foreground_job")
+            proof = receipts.effects.get(key, {}).get("proof") or {}
+            foreground_job = proof.get("foreground_job")
             if ((recover_command or readiness_probe or (required is not None and command == required))
                     and call["name"] == "run_command" and result.get("success") is True and foreground_job):
                 from wairu.sessions.foreground_jobs import FOREGROUND_EXIT_STATES
@@ -7960,10 +7962,21 @@ class ToolDispatcher:
                     if recover_command and shell_receipt_allowed(self._llmcore, call["arguments"]["command"], result):
                         body["local_shell_workspace"] = receipts.workspace
                     jobs = ProcessJobs(receipts.journal, receipts.workspace, receipts.parent or f"headless-{receipts.id}")
-                    with suppress(ValueError, OSError, sqlite3.Error):
-                        settled_job = await asyncio.to_thread(jobs.foreground, foreground_job, receipts.id)
-                        if settled_job["state"] == status and (usage := settled_job.get("resource_usage")) is not None:
+                    edit_digest = proof.get("verifier_edit_plan_sha256")
+                    try:
+                        settled_job = await asyncio.to_thread(
+                            jobs.foreground, foreground_job, receipts.id, verifier_edit_plan_sha256=edit_digest,
+                        )
+                        if settled_job["state"] != status:
+                            raise ValueError("The foreground job's terminal state differs from its saved result")
+                    except (ValueError, OSError, sqlite3.Error) as exc:
+                        if edit_digest is not None:
+                            raise UnsettledTurn("outcome_unknown", "Could not verify the original shell's edit observations") from exc
+                    else:
+                        if (usage := settled_job.get("resource_usage")) is not None:
                             body["resource_usage"] = usage
+                        if edit_digest is not None:
+                            body["supervisor_edit_inputs"] = settled_job["verifier_edit_inputs"]
             try:
                 await receipts.add_call("tool.result", step, call_id, **body)
             except JournalConflict:
@@ -9050,6 +9063,8 @@ class ToolDispatcher:
                     proof = {"managed_job": contract_digest(managed_review)}
                 if foreground:
                     proof = {"foreground_job": foreground.job_id}
+                    if foreground.verifier_edit_plan_sha256 is not None:
+                        proof["verifier_edit_plan_sha256"] = foreground.verifier_edit_plan_sha256
                 if (
                     foreground is None and tool_source is None and not has_tool_hooks and _is_builtin_shell(tool_def)
                     and getattr(tool_def, "execution_target", None) != "remote"
@@ -9466,7 +9481,6 @@ class ToolDispatcher:
         from wairu.sessions.required_check import matches_turn_verifier_call
 
         if (receipts.opened.get("supervise_required_check") is not True
-                or receipts.opened.get("required_edit_paths")
                 or not matches_turn_verifier_call(receipts, step, call)):
             return False
         arguments = call["arguments"]
@@ -9495,6 +9509,14 @@ class ToolDispatcher:
         )
         if not recover and not can_supervise:
             return None
+        edit_plan = None
+        if observes_verifier_edits(receipts, "effect.started", {"step": step, "call_id": call["id"]}):
+            if recover:
+                proof = receipts.effects[receipts.call_key(step, call["id"])]["proof"]
+                if "verifier_edit_plan_sha256" not in proof:
+                    raise UnsettledTurn("outcome_unknown", "The original job has no execution-time edit observations")
+            if recover or defer_supervisor:
+                edit_plan = verifier_edit_plan(receipts)
         jobs = ProcessJobs(receipts.journal, receipts.workspace, receipts.parent or f"headless-{receipts.id}")
         policy = receipts.opened.get("host_tool_validation")
         capture = (
@@ -9510,6 +9532,7 @@ class ToolDispatcher:
             capture_pytest_failures=policy in PYTEST_FAILURE_DETAILS_POLICIES,
             test_policy=shell_test_summary_policy(policy),
             defer_supervisor=defer_supervisor,
+            verifier_edit_plan=edit_plan,
         )
 
     @staticmethod

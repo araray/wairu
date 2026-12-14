@@ -2086,7 +2086,7 @@ def test_required_check_binds_the_approved_edit_images(workspace, change):
     if change == "after-cut":
         turn = interrupted(workspace, "check-result", launch_options=args[:-2])
         key = next(key for key, row in turn.results.items() if "shell_completion" in row)
-        assert "foreground_job" not in turn.effects[key]["proof"]
+        assert "verifier_edit_plan_sha256" in turn.effects[key]["proof"]
         assert turn.effects[key]["required_edit_inputs"][0]["state"] == "after"
         assert turn.results[key]["required_edit_inputs"][0]["state"] == "before"
         (workspace / "answer.py").write_text("value = 2\n")
@@ -2103,6 +2103,82 @@ def test_required_check_binds_the_approved_edit_images(workspace, change):
     calls = (workspace / "requests").read_text()
     assert run_host(workspace, ["--resume-turn", result["turn_id"]])[:2] == (code, result)
     assert (workspace / "requests").read_text() == calls
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+@pytest.mark.parametrize("case", ["stable", "restore-after-exit", "drift-before-launch", "lost-observations", "changed-plan"])
+def test_supervised_required_edit_recovers_the_original_verifier_images(workspace, case):
+    from wairu.sessions.process_jobs import ProcessJobs
+    from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
+
+    if case == "restore-after-exit":
+        with (workspace / "fixture.toml").open("a") as profile:
+            profile.write("\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\n")
+    queued = case in ("drift-before-launch", "changed-plan")
+    change = {"restore-after-exit": 1, "drift-before-launch": 2}.get(case)
+    (workspace / "required-edit-case").write_text("bound-verifier-stable")
+    (workspace / "verify.py").write_text(
+        'from pathlib import Path\n'
+        'target = Path("answer.py")\n'
+        'with Path("checks").open("ab") as log:\n'
+        '    log.write(target.read_bytes())\n'
+        + (f'target.write_text("value = {change}\\n")\n' if change else "")
+    )
+    flags = ["--require-edit", "answer.py", "--require-check", shlex.join([sys.executable, "verify.py"]),
+             "--max-tool-rounds", "2"]
+    cut = "foreground-before-supervisor" if queued else "shell-before-receipt"
+    turn = interrupted(workspace, cut, launch_options=flags)
+    jobs = ProcessJobs(turn.journal, turn.workspace, f"headless-{turn.id}")
+    [job] = jobs.list()
+    assert job["state"] == ("queued" if queued else "exited")
+    marker = workspace / "checks"
+    if queued:
+        assert not marker.exists()
+    else:
+        assert marker.read_text() == "value = 2\n"
+    if case == "restore-after-exit":
+        assert (workspace / "answer.py").read_text() == "value = 1\n"
+        (workspace / "answer.py").write_text("value = 2\n")
+    if case == "drift-before-launch":
+        (workspace / "answer.py").write_text("value = 1\n")
+    if case in ("restore-after-exit", "drift-before-launch"):
+        (workspace / "required-edit-case").write_text("bound-verifier-after")
+    if case == "lost-observations":
+        with jobs.journal.transaction(write=True) as db:
+            db.execute("UPDATE local_jobs SET verifier_edit_inputs=NULL WHERE id=?", (job["id"],))
+    if case == "changed-plan":
+        with jobs.journal.transaction(write=True) as db:
+            db.execute("UPDATE local_jobs SET verifier_edit_plan='[]' WHERE id=?", (job["id"],))
+
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    if case == "changed-plan":
+        assert not marker.exists()
+    else:
+        assert marker.read_text() == ("value = 1\n" if queued else "value = 2\n")
+    if case in ("lost-observations", "changed-plan"):
+        assert (code, result["state"]) == (1, "outcome_unknown"), (result, stderr)
+        turn.load()
+        assert not any("shell_completion" in row for row in turn.results.values())
+        return
+
+    stable = case == "stable"
+    assert code == (0 if stable else EXIT_REQUIRED_CHECK_FAILED), (result, stderr)
+    check = result["required_check"]
+    assert check["status"] == ("passed" if stable else "superseded") and check["exit_code"] == 0
+    assert result["required_edits"]["status"] == "passed" and (workspace / "answer.py").read_text() == "value = 2\n"
+    if not stable:
+        assert check["unconfirmed_edit_inputs"] == ["answer.py"]
+    turn.load()
+    [receipt] = [row for row in turn.results.values() if "shell_completion" in row]
+    pair = receipt["supervisor_edit_inputs"]
+    assert receipt["result"]["result"]["job_id"] == job["id"]
+    assert (pair["before"][0]["state"], pair["after"][0]["state"]) == (
+        "before" if queued else "after", "before" if case == "restore-after-exit" else "after",
+    )
+    assert receipt["required_edit_inputs"][0]["state"] == "after"
+    attempts = (workspace / "requests").read_text()
+    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
+    assert (workspace / "requests").read_text() == attempts
 
 
 def test_required_edit_detects_an_operator_revert_before_turn_closes(workspace):

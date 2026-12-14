@@ -1,6 +1,7 @@
 """Require exact paths to have settled native file changes in a coding turn."""
 
 import json
+import re
 from pathlib import Path, PurePosixPath
 
 from wairu.plugins.patch_files import MAX_FILES, PATCH_FILES, inspect_patch_files
@@ -172,13 +173,60 @@ def observe_verifier_edits(turn):
     return _observe_edit_images(_net_edits(turn, turn.opened["required_edit_paths"]))
 
 
+def verifier_edit_plan(turn):
+    """Freeze just the file images and result sequences the supervisor must observe."""
+    return [
+        {"path": path, "result_sequence": sequence, "before": image["before"], "after": image["after"],
+         "mode": image.get("mode"), "post_mode": image.get("post_mode", image.get("mode")),
+         "size": size if type(size) is int and size >= 0 else None}
+        for path, (image, sequence, size) in _net_edits(turn, turn.opened["required_edit_paths"]).items()
+    ]
+
+
+def observe_verifier_edit_plan(workspace, plan):
+    """Observe a queued verifier's images without consulting the current turn."""
+    root = Path(workspace)
+    fields = {"path", "result_sequence", "before", "after", "mode", "post_mode", "size"}
+    if not isinstance(plan, list) or len(plan) > MAX_FILES or any(
+        not isinstance(row, dict) or row.keys() != fields for row in plan
+    ):
+        raise ValueError("Invalid approved verifier edit plan")
+    if plan and not valid_edit_paths([row["path"] for row in plan]):
+        raise ValueError("Invalid approved verifier edit paths")
+    edits = {}
+    for row in plan:
+        path, sequence = row["path"], row["result_sequence"]
+        target = root / path
+        revisions = (row["before"], row["after"])
+        numeric_limits = (row["mode"], row["post_mode"], row["size"])
+        if (not target.is_relative_to(root) or type(sequence) is not int or sequence <= 0
+                or any(type(value) is not str or (value != "absent" and not re.fullmatch(r"sha256:[a-f0-9]{64}", value))
+                       for value in revisions)
+                or any(value is not None and (type(value) is not int or value < 0) for value in numeric_limits)):
+            raise ValueError("Invalid approved verifier edit image")
+        edits[path] = ({**row, "path": str(target)}, sequence, row["size"])
+    return _observe_edit_images(edits)
+
+
 def validate_verifier_edit_observation(turn, kind, body):
     if observes_verifier_edits(turn, kind, body):
-        if not _valid_edit_observations(_net_edits(turn, turn.opened["required_edit_paths"]),
-                                        body.get("required_edit_inputs")):
+        net_edits = _net_edits(turn, turn.opened["required_edit_paths"])
+        if not _valid_edit_observations(net_edits, body.get("required_edit_inputs")):
             raise ValueError("Invalid required edit observations for a verifier")
+        if kind == "tool.result":
+            key = turn.call_key(body["step"], body["result"]["call_id"])
+            proof = turn.effects[key].get("proof") or {}
+            if "verifier_edit_plan_sha256" in proof:
+                pair = body.get("supervisor_edit_inputs")
+                if (not isinstance(pair, dict) or pair.keys() != {"plan_sha256", "before", "after"}
+                        or pair["plan_sha256"] != proof["verifier_edit_plan_sha256"]
+                        or not all(_valid_edit_observations(net_edits, pair[phase]) for phase in ("before", "after"))):
+                    raise ValueError("A supervised verifier requires both execution-time edit observations")
+                return
     elif "required_edit_inputs" in body:
         raise ValueError("Required edit observations need an admitted verifier")
+    if "supervisor_edit_inputs" in body:
+        raise ValueError("Supervisor edit observations need a bound verifier job")
 
 
 def edit_requirement(paths):

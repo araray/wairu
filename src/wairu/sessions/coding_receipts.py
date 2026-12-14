@@ -177,6 +177,7 @@ from wairu.sessions.required_edits import (
     valid_edit_paths,
     valid_required_edit_completion,
     validate_verifier_edit_observation,
+    verifier_edit_plan,
 )
 from wairu.sessions.swarm_index import INDEX_READER, MOUNTED_SEARCH_PROOF
 from wairu.sessions.swarm_source import REVIEW_FILE_READER
@@ -2647,11 +2648,17 @@ class CodingReceipts(JournalWriter):
             if isinstance(proof, dict) and "foreground_job" in proof:
                 step = body.get("step")
                 if (not self.step_scoped or self.stream_category != "coding" or key in self.effects
-                        or set(proof) != {"foreground_job"} or self.approvals.get(key, {}).get("approved") is not True
+                        or proof.keys() - {"foreground_job", "verifier_edit_plan_sha256"}
+                        or self.approvals.get(key, {}).get("approved") is not True
                         or proof["foreground_job"] != recorded_job_id(self.id, step, body["call_id"])
                         or not any(call["id"] == body["call_id"] and call["name"] == FOREGROUND_TOOL
                                    for call in self.steps.get(step, {}).get("calls", ()))):
                     raise ValueError("Invalid recorded foreground job binding")
+                if "verifier_edit_plan_sha256" in proof and (
+                    not observes_verifier_edits(self, kind, body)
+                    or proof["verifier_edit_plan_sha256"] != contract_digest(verifier_edit_plan(self))
+                ):
+                    raise ValueError("The supervised verifier differs from its approved edit images")
             if isinstance(proof, dict) and "local_read" in proof:
                 step = body.get("step")
                 readers = LOCAL_FILE_READS if self.stream_category == "coding" else WORKER_REPEATABLE_READS
@@ -3695,6 +3702,10 @@ class CodingReceipts(JournalWriter):
 
         if observes_verifier_edits(self, kind, body):
             body["required_edit_inputs"] = await asyncio.to_thread(observe_verifier_edits, self)
+            try:
+                validate_verifier_edit_observation(self, kind, body)
+            except ValueError as exc:
+                raise UnsettledTurn("outcome_unknown", str(exc)) from exc
         if kind in ROLLING_COMPACTION_EVENTS and (error := self._rolling_event_error(kind, body)):
             raise RejectedRollingCut(error)
         if kind == "context.retry.prepared" and not self._valid_context_retry(body):

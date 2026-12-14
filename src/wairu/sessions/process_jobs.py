@@ -155,7 +155,8 @@ class ProcessJobs:
                         foreground_turn TEXT, detached_at REAL,
                         detach_after_seconds INTEGER NOT NULL DEFAULT 0, detach_reason TEXT,
                         terminal INTEGER NOT NULL DEFAULT 0, swarm_review TEXT, swarm_input TEXT,
-                        launch_retry_at REAL, resource_usage TEXT, process_sample TEXT
+                        launch_retry_at REAL, resource_usage TEXT, process_sample TEXT,
+                        verifier_edit_plan TEXT, verifier_edit_inputs TEXT
                     ) WITHOUT ROWID
                 """)
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(local_jobs)")}
@@ -179,6 +180,10 @@ class ProcessJobs:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN resource_usage TEXT")
                 if "process_sample" not in columns:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN process_sample TEXT")
+                if "verifier_edit_plan" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN verifier_edit_plan TEXT")
+                if "verifier_edit_inputs" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN verifier_edit_inputs TEXT")
                 db.execute("""
                     CREATE INDEX IF NOT EXISTS local_jobs_scope ON local_jobs(workspace, owner, created DESC, id)
                 """)
@@ -330,7 +335,7 @@ class ProcessJobs:
     def start(
         self, argv, *, cwd=".", label="", timeout_seconds=1800, blocked=(), job_id=None,
         foreground_turn=None, detach_after_seconds=0, terminal=False, swarm_review=None, swarm_input=None,
-        large_swarm_input=False, env=None, _windows_shell=False, defer_supervisor=False,
+        large_swarm_input=False, env=None, _windows_shell=False, defer_supervisor=False, verifier_edit_plan=None,
     ):
         if os.name not in ("posix", "nt"):
             raise JobError("Persistent local jobs require a POSIX or Windows supervisor")
@@ -379,25 +384,31 @@ class ProcessJobs:
             raise JobError("Automatic detachment requires a foreground job and a whole number from 0 to 86400")
         if defer_supervisor and foreground_turn is None:
             raise JobError("Only a recorded foreground job can wait for its start receipt")
+        if verifier_edit_plan is not None:
+            if not defer_supervisor or not isinstance(verifier_edit_plan, list):
+                raise JobError("An approved verifier edit plan requires a deferred foreground job")
+            verifier_edit_plan = json.dumps(verifier_edit_plan, ensure_ascii=False, allow_nan=False)
         args = json.dumps({"windows_shell": argv} if _windows_shell else argv, ensure_ascii=False)
         with self._db(write=True) as db:
             previous = db.execute("SELECT 1 FROM local_jobs WHERE id=?", (job_id,)).fetchone()
             if previous:
                 row = self._row(db, job_id)
                 if (row["argv"], row["cwd"], row["label"], row["seconds"], row["foreground_turn"],
-                    row["detach_after_seconds"], row["terminal"], row["swarm_review"], row["swarm_input"]) != (
+                    row["detach_after_seconds"], row["terminal"], row["swarm_review"], row["swarm_input"],
+                    row["verifier_edit_plan"]) != (
                     args, requested, label, timeout_seconds, foreground_turn, detach_after_seconds, terminal,
-                    swarm_review, swarm_input,
+                    swarm_review, swarm_input, verifier_edit_plan,
                 ):
                     raise JobError("The job ID already refers to different arguments")
                 return self._admission(row)
             self._check_start_capacity(db, job_id)
             db.execute("""INSERT INTO local_jobs (
                             id,workspace,owner,argv,cwd,label,seconds,state,created,foreground_turn,
-                            detach_after_seconds,terminal,swarm_review,swarm_input
-                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?,?)""",
+                            detach_after_seconds,terminal,swarm_review,swarm_input,verifier_edit_plan
+                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
                        (job_id, self.workspace, self.owner, args, requested, label, timeout_seconds,
-                        time.time(), foreground_turn, detach_after_seconds, terminal, swarm_review, swarm_input))
+                        time.time(), foreground_turn, detach_after_seconds, terminal, swarm_review, swarm_input,
+                        verifier_edit_plan))
         if not defer_supervisor:
             self._launch_supervisor(job_id, env=env)
         return self._admission({"id": job_id, "owner": self.owner, "label": label, "terminal": terminal})
@@ -440,12 +451,20 @@ class ProcessJobs:
         else:
             Thread(target=proc.wait, daemon=True).start()
 
-    def resume_foreground(self, job_id, turn, command, *, allow_launch, env=None, pipefail=False, before_launch=None):
+    @staticmethod
+    def _edit_plan_digest(row):
+        plan = row["verifier_edit_plan"] if "verifier_edit_plan" in row.keys() else None
+        return contract_digest(json.loads(plan)) if plan is not None else None
+
+    def resume_foreground(self, job_id, turn, command, *, allow_launch, env=None, pipefail=False, before_launch=None,
+                          verifier_edit_plan_sha256=None):
         """Reissue the supervisor launch for a scoped job that never began."""
         with self._db(write=True) as db:
             row = self._row(db, job_id)
             if row["foreground_turn"] != turn:
                 raise JobError("The foreground command does not belong to this turn")
+            if self._edit_plan_digest(row) != verifier_edit_plan_sha256:
+                raise JobError("The foreground verifier edit plan differs from its start receipt")
             admitted = json.loads(row["argv"])
             if os.name == "nt":
                 shell = admitted.get("windows_shell") if isinstance(admitted, dict) else None
@@ -716,11 +735,20 @@ class ProcessJobs:
         except FileNotFoundError as exc:
             raise JobError("Unknown local job in this scope") from exc
 
-    def foreground(self, job_id, turn):
-        row = self.inspect(job_id, include_sample=True)
-        if row.get("turn_id") != turn:
-            raise JobError("The foreground command does not belong to this turn")
-        return row
+    def foreground(self, job_id, turn, *, verifier_edit_plan_sha256=None):
+        try:
+            with self._db() as db:
+                row = self._row(db, job_id)
+                if "foreground_turn" not in row.keys() or row["foreground_turn"] != turn:
+                    raise JobError("The foreground command does not belong to this turn")
+                job = self._view(row, include_sample=True)
+                if verifier_edit_plan_sha256 is not None:
+                    if self._edit_plan_digest(row) != verifier_edit_plan_sha256 or row["verifier_edit_inputs"] is None:
+                        raise JobError("The foreground verifier has no matching execution-time edit observations")
+                    job["verifier_edit_inputs"] = json.loads(row["verifier_edit_inputs"])
+                return job
+        except FileNotFoundError as exc:
+            raise JobNotFound("Unknown local job in this scope") from exc
 
     def retained_foreground_streams(self, job_id, turn, streams):
         """Read contiguous retained bytes from one settled, still-attached shell job."""
@@ -854,22 +882,25 @@ class ProcessJobs:
             db.execute("PRAGMA synchronous=NORMAL")
             db.execute("UPDATE local_jobs SET process_sample=? WHERE id=? AND state='running'", (record, job_id))
 
-    def _settle(self, job_id, expected, state, *, returncode=None, detail=None, resource_usage=None):
+    def _settle(self, job_id, expected, state, *, returncode=None, detail=None, resource_usage=None,
+                verifier_edit_inputs=None):
         with self._db(write=True) as db:
             row = self._row(db, job_id)
             if row["state"] != expected:
                 return
             encoded = json.dumps(resource_usage, separators=(",", ":")) if valid_resource_usage(resource_usage) else None
+            observations = json.dumps(verifier_edit_inputs) if verifier_edit_inputs is not None else None
             db.execute("""UPDATE local_jobs SET state=?, finished=?, returncode=?, detail=?, resource_usage=?,
-                          process_sample=NULL WHERE id=?""",
-                       (state, time.time(), returncode, detail, encoded, job_id))
+                          process_sample=NULL, verifier_edit_inputs=? WHERE id=?""",
+                       (state, time.time(), returncode, detail, encoded, observations, job_id))
             db.execute("""DELETE FROM local_job_bytes WHERE job IN (
                             SELECT id FROM local_jobs WHERE workspace=? AND state NOT IN ('queued','running')
                             ORDER BY coalesce(finished,started,created) DESC, id LIMIT -1 OFFSET 20
                           )""", (row["workspace"],))
 
-    def finish(self, job_id, state, *, returncode=None, detail=None, resource_usage=None):
-        self._settle(job_id, "running", state, returncode=returncode, detail=detail, resource_usage=resource_usage)
+    def finish(self, job_id, state, *, returncode=None, detail=None, resource_usage=None, verifier_edit_inputs=None):
+        self._settle(job_id, "running", state, returncode=returncode, detail=detail, resource_usage=resource_usage,
+                     verifier_edit_inputs=verifier_edit_inputs)
 
 
 async def wait_for_job_output(jobs, job_id, stream, offset, limit, wait_seconds, *, include_sample=False):

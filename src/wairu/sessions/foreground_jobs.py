@@ -10,7 +10,7 @@ from contextlib import suppress
 from contextvars import ContextVar
 from uuid import NAMESPACE_URL, uuid5
 
-from wairu.sessions.journal import drain_write
+from wairu.sessions.journal import contract_digest, drain_write
 from wairu.sessions.local_process import last_output_lines
 from wairu.sessions.process_jobs import (
     ACTIVE_JOB_STATES, PAGE_BYTES, RETAIN_BYTES, STREAMS, JobError, JobNotFound, ProcessJobs,
@@ -59,7 +59,7 @@ def valid_foreground_outputs(job_id, records):
 class ForegroundCommand:
     def __init__(self, jobs, job_id, turn_id, max_output, *, env, detach_after_seconds=0, pipefail=False, tail_lines=0,
                  capture_output=None, spill_minimum=None, capture_test_counts=False, capture_pytest_failures=False,
-                 test_policy=ShellTestPolicy.STANDARD, defer_supervisor=False):
+                 test_policy=ShellTestPolicy.STANDARD, defer_supervisor=False, verifier_edit_plan=None):
         self.jobs, self.job_id, self.turn_id = jobs, job_id, turn_id
         self.limit = max(0, min(PAGE_BYTES, max_output))
         self.detach_after_seconds = detach_after_seconds
@@ -72,18 +72,21 @@ class ForegroundCommand:
         self.capture_pytest_failures = capture_pytest_failures
         self.test_policy = test_policy
         self.defer_supervisor = defer_supervisor
+        self.verifier_edit_plan = verifier_edit_plan
+        self.verifier_edit_plan_sha256 = contract_digest(verifier_edit_plan) if verifier_edit_plan is not None else None
 
     async def launch(self, command, timeout_seconds):
         return await self._launch(
             self.jobs.start_shell, command, pipefail=self.pipefail, label="Shell command",
             timeout_seconds=timeout_seconds,
             job_id=self.job_id, foreground_turn=self.turn_id, detach_after_seconds=self.detach_after_seconds,
-            env=self.env, defer_supervisor=self.defer_supervisor,
+            env=self.env, defer_supervisor=self.defer_supervisor, verifier_edit_plan=self.verifier_edit_plan,
         )
 
     async def recover(self, command, *, allow_launch, before_launch=None):
         await self._launch(self.jobs.resume_foreground, self.job_id, self.turn_id, command,
-                           allow_launch=allow_launch, env=self.env, pipefail=self.pipefail, before_launch=before_launch)
+                           allow_launch=allow_launch, env=self.env, pipefail=self.pipefail, before_launch=before_launch,
+                           verifier_edit_plan_sha256=self.verifier_edit_plan_sha256)
 
     async def _launch(self, operation, *args, **kwargs):
         worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
