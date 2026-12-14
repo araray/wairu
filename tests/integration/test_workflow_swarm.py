@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -140,8 +141,8 @@ main()
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery across a process kill")
 @pytest.mark.parametrize(("engine", "route_drift"), [
-    ("lite", False), ("darwin", False), ("lite", True), ("darwin", True),
-], ids=("lite", "darwin", "lite-route", "darwin-route"))
+    ("lite", False), ("darwin", False), ("lite", True), ("darwin", True), ("lite", "competing"),
+], ids=("lite", "darwin", "lite-route", "darwin-route", "lite-route-competing"))
 def test_scheduled_review_waits_for_funds_at_saved_file_feedback(tmp_path, engine, route_drift):
     from benchmarks import replacement as fixture
     from llmcore.routing.reservations import SpendQuote
@@ -161,6 +162,7 @@ def test_scheduled_review_waits_for_funds_at_saved_file_feedback(tmp_path, engin
     (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
     ritual = RITUAL.replace("      exports: [batch", "        member_engines: [null, darwin]\n      exports: [batch")
     (overlay / "rituals" / "review.ritual.yaml").write_text(ritual if engine == "darwin" else RITUAL)
+    provider_entered, release_provider = threading.Event(), threading.Event()
 
     class Provider:
         def __init__(self):
@@ -185,7 +187,15 @@ def test_scheduled_review_waits_for_funds_at_saved_file_feedback(tmp_path, engin
                 assert fixture.native_feedback(messages, feedback["tool_call_id"]) == [
                     ("call", "read_file_lines"), ("reply", feedback["content"], False),
                 ]
-                return f"Final Answer: Reviewed {name}. GOAL_COMPLETE"
+                answer = f"Final Answer: Reviewed {name}. GOAL_COMPLETE"
+                if route_drift == "competing" and name == "right":
+                    def finish_after_competing_resume():
+                        provider_entered.set()
+                        assert release_provider.wait(40), "The competing workflow runner did not return"
+                        return answer
+
+                    return finish_after_competing_resume
+                return answer
             return f"{name}-read", "read_file_lines", {"path": f"{name}.txt"}
 
     script = Provider()
@@ -291,7 +301,22 @@ def test_scheduled_review_waits_for_funds_at_saved_file_feedback(tmp_path, engin
                     cwd=root, dimensions=(32, 120), line_input=False, visible=True,
                 )
             config.write_text(pinned)
-            recovered = cli("workflow", "run", run)
+            if route_drift == "competing":
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    winner = executor.submit(cli, "workflow", "run", run)
+                    try:
+                        assert provider_entered.wait(40), "The recovered reviewer never reached the provider"
+                        code, expired, _, error = fixture.invoke(
+                            sys.executable, ["-B", "-m", "wairu.cli.main", *flags[:2], "workflow", "run", run],
+                            env, root, 30,
+                        )
+                        assert not expired and code == 2 and b"Another coordinator owns this stream" in error
+                        assert len(script.requests) == before + 1
+                    finally:
+                        release_provider.set()
+                    recovered = winner.result(timeout=45)
+            else:
+                recovered = cli("workflow", "run", run)
         else:
             recovered = cli(*worker)
         review = recovered["steps"]["review"]
