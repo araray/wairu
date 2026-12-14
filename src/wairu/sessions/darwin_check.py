@@ -63,6 +63,7 @@ class DarwinCompletionCheck:
         self._effect_admitted = False
         self._verifier = None
         self._supervised_recording = None
+        self._pre_hook_job = None
         self.post_hook_job = None
         self.report = {"status": "missing", "command_sha256": contract_digest({"command": arguments["command"]})}
         if after:
@@ -117,6 +118,30 @@ class DarwinCompletionCheck:
                 await self._before_effect(job)
             self._effect_admitted = True
 
+    async def check_pre_tool(self, tool, arguments, *, hooks, risk):
+        from wairu.sessions.darwin_stream import DarwinStop
+        from wairu.sessions.darwin_verifier_job import VERIFIER_PRE_HOOK, DarwinVerifierJob
+        from wairu.sessions.hooks import check_pre_tool_hook
+
+        recording = self._supervised_recording
+        if recording is not None:
+            self._pre_hook_job = DarwinVerifierJob.prepare(
+                recording, tool.handler.__self__, iteration=self._active_report.get("iteration"),
+                hooks=hooks, risk=risk,
+            )
+            if self._pre_hook_job is not None:
+                if self._confirm_candidate is not None:
+                    await self._confirm_candidate()
+                try:
+                    return await self._pre_hook_job.check_pre_hook(hooks)
+                except (OSError, ValueError) as exc:
+                    raise DarwinStop("effect_outcome_unknown", str(exc)) from exc
+            if recording.extra.get(VERIFIER_PRE_HOOK):
+                raise DarwinStop("approval_changed", "Restore the saved verifier's tool policy before continuing.")
+        # A guard outside supervised verification can have effects before shell approval.
+        await self.admit_effect()
+        return await check_pre_tool_hook(hooks, "run_command", risk, arguments)
+
     async def execute_approved_shell(self, tool, arguments, *, hooks, risk):
         from wairu.plugins.builtin.shell import shell_exit_receipt
         from wairu.sessions.darwin_stream import DarwinStop
@@ -124,10 +149,14 @@ class DarwinCompletionCheck:
         from wairu.sessions.foreground_jobs import foreground_command
         from wairu.sessions.tool_dispatch import execute_tool
 
-        job = None if self._supervised_recording is None else DarwinVerifierJob.prepare(
-            self._supervised_recording, tool.handler.__self__, iteration=self._active_report.get("iteration"),
-            hooks=hooks, risk=risk,
-        )
+        job = self._pre_hook_job
+        if job is None and self._supervised_recording is not None and not self._effect_admitted:
+            job = DarwinVerifierJob.prepare(
+                self._supervised_recording, tool.handler.__self__, iteration=self._active_report.get("iteration"),
+                hooks=hooks, risk=risk,
+            )
+            if job is not None and "pre_hook" in job.proof:
+                raise DarwinStop("approval_changed", "The required verifier has no saved pre-tool guard decision.")
         if job is None:
             await self.admit_effect()
             return await execute_tool(tool, arguments)
@@ -241,6 +270,7 @@ class DarwinCompletionCheck:
             self._active_report = None
             self._before_effect = None
             self._confirm_candidate = None
+            self._pre_hook_job = None
             self.post_hook_job = None
         if iteration is None:
             return ""
@@ -256,7 +286,7 @@ class DarwinCompletionCheck:
     ) -> str:
         """Save evidence before entering an effect and again at a native exit."""
         from wairu.sessions.darwin_stream import DarwinStop
-        from wairu.sessions.darwin_verifier_job import verifier_job_key
+        from wairu.sessions.darwin_verifier_job import VERIFIER_PRE_HOOK, verifier_job_key
 
         pending = False
 
@@ -270,6 +300,7 @@ class DarwinCompletionCheck:
             await save({
                 "pending_verifier": False, "check_report": dict(self.report), "tool_calls": observed_calls,
                 **(self.post_hook_job.post_hook_settlement if self.post_hook_job is not None else {}),
+                **({VERIFIER_PRE_HOOK: None} if recording is not None and recording.extra.get(VERIFIER_PRE_HOOK) else {}),
                 **({"terminal_verified": True} if iteration is None else {"check_feedback": feedback}),
             })
 

@@ -784,6 +784,11 @@ class TurnRecovery:
                 lines.append(f"Required verifier job {job}. Use /resume-turn to check its recorded outcome.")
             elif status["pending_verifier"]:
                 lines.append("The verifier outcome is unknown. Inspect effects before abandoning the turn.")
+            elif "verifier_guard" in status:
+                if status["verifier_guard_allowed"]:
+                    lines.append("The verifier pre-tool guard allowed the call. Use /resume-turn to continue at tool approval.")
+                else:
+                    lines.append("The verifier pre-tool guard blocked the call. Use /resume-turn to record that verdict.")
             elif due := status.get("due_local_post_tool_hook"):
                 if due["has_saved_input"]:
                     lines.append(f"Use /resume-turn to run the saved post-tool hook for {due['tool']} and continue.")

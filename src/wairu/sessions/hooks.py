@@ -229,6 +229,14 @@ class HookRunner:
             stdin_payload=arguments,
         )
 
+    def pre_tool_scope(self) -> str:
+        from wairu.sessions.journal import contract_digest
+
+        return contract_digest({
+            "command": self._settings.pre_tool, "timeout": self._settings.timeout,
+            "required": self._settings.require_pre_tool,
+        })
+
     def run_post_tool(
         self,
         tool_name: str,

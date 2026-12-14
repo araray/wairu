@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
+from wairu.sessions.darwin_verifier_job import VERIFIER_PRE_HOOK
 
 if TYPE_CHECKING:
     from wairu.sessions.darwin_check import DarwinCompletionCheck
@@ -309,6 +310,7 @@ async def run_headless_darwin_turn(
     recovered_read_iteration = None
     native_decision_stream_bytes = None
     earlier = recording.extra if recording is not None else {}
+    saved_verifier_guard = earlier.get(VERIFIER_PRE_HOOK)
     executed: list[dict[str, Any]] = list(earlier.get("tool_calls", ()))
     if recording is not None:
         from wairu.sessions.batch_patch import PATCH_FILES, bound_patch
@@ -723,8 +725,10 @@ async def run_headless_darwin_turn(
     if getattr(convergence, "forced_finalize_enabled", False) and 0 < finalize_reserve < max_iterations:
         checkpoint_room = max(checkpoint_room, finalize_reserve + 1)
 
-    async def verify_edits(iteration: int, *, final: bool = False) -> bool:
+    async def verify_edits(iteration: int, *, final: bool = False, restoring_guard: bool = False) -> bool:
         candidate = await edit_gate.candidate()
+        if restoring_guard and candidate is None:
+            raise DarwinStop("approval_changed", "The named edits changed after the saved verifier guard. Inspect the workspace.")
         if candidate is not None and not edit_gate.attempted(candidate):
             feedback = await edit_gate.verify(
                 candidate, required_check, manager._tool_manager, executed, iteration,
@@ -865,9 +869,23 @@ async def run_headless_darwin_turn(
             )))
             finished = bool(response_contract and earlier.get("final_ready")
                             and (required_check is None or earlier.get("terminal_verified")))
+            if saved_verifier_guard is not None and any((act_resume, decision_resume, observe_resume)):
+                raise ValueError("Conflicting saved Darwin verifier guard and tool continuation.")
             if edit_gate is not None and not any((act_resume, decision_resume, observe_resume)):
                 with usage.track(state):
-                    finished = await verify_edits(prior_iterations, final=exhausted)
+                    finished = await verify_edits(
+                        prior_iterations, final=exhausted, restoring_guard=saved_verifier_guard is not None,
+                    )
+            elif saved_verifier_guard is not None:
+                with usage.track(state):
+                    check_deadline()
+                    checkpoint_iteration = saved_verifier_guard["job"].get("iteration")
+                    feedback = await verify(checkpoint_iteration)
+                if checkpoint_iteration is None:
+                    finished = True
+                else:
+                    state.invalidate_workspace_reads()
+                    state.context = "\n\n".join(filter(None, (state.context, feedback)))
             if not finished and not exhausted:
                 async for update in updates:
                     iterations = max(iterations, prior_iterations + int(update.get("darwin_iteration", 0) or 0))

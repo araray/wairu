@@ -1784,9 +1784,8 @@ def build_darwin_tool_handler(
         if handoff and (getattr(runner, "has_pre_tool", False) or getattr(runner, "has_post_tool", False)):
             raise PermissionError("Editor-applied edits require a profile without pre-tool or post-tool hooks.")
         if active_check is not None and getattr(runner, "has_pre_tool", False):
-            # A configured pre-tool hook can have effects before shell review.
-            await active_check.admit_effect()
-        if restored_review:
+            pre_tool = await active_check.check_pre_tool(tool_def, arguments, hooks=runner, risk=risk)
+        elif restored_review:
             pre_tool = None
         elif hook_checkpoint is not None and getattr(runner, "has_pre_tool", False):
             pre_tool = approvals.saved_pre_tool() if pending_decision else None

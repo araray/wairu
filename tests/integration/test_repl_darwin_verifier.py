@@ -377,7 +377,7 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
 
 @pytest.mark.parametrize("boundary", [
     "repair", "approval-cut", "exit-cut", "failed-exit-cut", "stale", "denied", "partial",
-    "queued-job", "queued-stale-job", "job-exit", "failed-job-exit", "restored-job", "post-hook-due",
+    "queued-job", "queued-stale-job", "job-exit", "failed-job-exit", "restored-job", "post-hook-due", "guard-approval",
 ])
 def test_recorded_darwin_verifies_exact_named_edits_before_synthesis(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
@@ -496,6 +496,17 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
                 f"    with Path({str(tmp_path / 'hook.jsonl')!r}).open('a') as out: out.write(sys.stdin.read() + '\\n')\n"
             )
             profile.write_text(profile.read_text() + f"\n[wairu.hooks]\npost_tool = {json.dumps([sys.executable, str(hook)])}\n")
+        if boundary == "guard-approval":
+            hook = tmp_path / "guard.py"
+            hook.write_text(
+                "import os, sys\nfrom pathlib import Path\n"
+                "if os.environ['WAIRU_TOOL_NAME'] == 'run_command':\n"
+                f"    with Path({str(tmp_path / 'guard.jsonl')!r}).open('a') as out: out.write(sys.stdin.read() + '\\n')\n"
+            )
+            profile.write_text(
+                profile.read_text() + "\n[wairu.hooks]\nrequire_pre_tool = true\n"
+                f"pre_tool = {json.dumps([sys.executable, str(hook)])}\n"
+            )
         options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "verify-named-edits"]
         with Peer([*start, *options, "--require-check", command], env, workspace, 60, tmp_path / "original.log") as peer:
@@ -518,7 +529,7 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
             peer.terminal(b"verifier.py")
             attempts = len(provider.requests)
             assert not ledger.exists() and decisions == ["first", "second"]
-            if boundary == "approval-cut":
+            if boundary in ("approval-cut", "guard-approval"):
                 peer.kill()
             elif boundary == "stale":
                 (workspace / "second.txt").write_text("OWNER CHANGED\n")
@@ -538,10 +549,10 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
                     attempts = approve_repair(peer, 4)
                     peer.terminal(b"Required shell check passed")
                     peer.terminal(delivered)
-            if boundary != "approval-cut" and not exit_cut:
+            if boundary not in ("approval-cut", "guard-approval") and not exit_cut:
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
-        if boundary == "approval-cut" or exit_cut:
+        if boundary in ("approval-cut", "guard-approval") or exit_cut:
             if boundary == "post-hook-due":
                 assert not (tmp_path / "hook.jsonl").exists()
             if boundary in ("exit-cut", "job-exit"):
@@ -555,6 +566,14 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
                 (workspace / "second.txt").write_text("OWNER CHANGED BEFORE RESTART\n")
             with Peer([str(entry), *options], env, workspace, 45, tmp_path / "resumed.log") as peer:
                 peer.terminal(b"Enter sends")
+                if boundary == "guard-approval":
+                    peer.send(b"/recovery\r")
+                    peer.terminal(b"The verifier pre-tool guard allowed the call")
+                    (workspace / "second.txt").write_text("OWNER CHANGED AFTER GUARD\n")
+                    peer.send(b"/resume-turn\r")
+                    peer.terminal(b"The named edits changed after the saved verifier guard")
+                    assert not ledger.exists() and len(provider.requests) == attempts
+                    (workspace / "second.txt").write_text("READY\n")
                 if boundary == "post-hook-due":
                     peer.send(b"/recovery\r")
                     peer.terminal(b"The verifier shell finished")
@@ -564,7 +583,7 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
                     assert not ledger.exists() and len(provider.requests) == attempts
                     (workspace / "second.txt").write_text("READY\n")
                     peer.send(b"/resume-turn\r")
-                if boundary == "approval-cut":
+                if boundary in ("approval-cut", "guard-approval"):
                     peer.terminal(b"/allow 1")
                     peer.terminal(b"verifier.py")
                     assert not ledger.exists()
@@ -586,9 +605,12 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
         "repair": ["WRONG", "READY"], "failed-exit-cut": ["WRONG", "READY"],
         "approval-cut": ["READY"], "exit-cut": ["READY"], "stale": [], "denied": [],
         "queued-job": ["READY"], "queued-stale-job": ["READY"], "job-exit": ["READY"], "failed-job-exit": ["WRONG", "READY"],
-        "restored-job": ["READY"], "post-hook-due": ["READY"],
+        "restored-job": ["READY"], "post-hook-due": ["READY"], "guard-approval": ["READY"],
     }
     assert (ledger.read_text().splitlines() if ledger.exists() else []) == grades[boundary]
     if boundary == "post-hook-due":
         [observed] = [json.loads(line) for line in (tmp_path / "hook.jsonl").read_text().splitlines()]
         assert observed["success"] is True and observed["tool"] == "run_command"
+    if boundary == "guard-approval":
+        [observed] = [json.loads(line) for line in (tmp_path / "guard.jsonl").read_text().splitlines()]
+        assert observed["command"] == command

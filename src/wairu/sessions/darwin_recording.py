@@ -24,8 +24,8 @@ from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTI
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
 from wairu.sessions.darwin_verifier_job import (
-    CHECKPOINT_VERIFIER_JOB, EDIT_VERIFIER_JOB, TERMINAL_VERIFIER_JOB, VERIFIER_POST_HOOK,
-    pending_verifier_job, valid_verifier_job,
+    CHECKPOINT_VERIFIER_JOB, EDIT_VERIFIER_JOB, TERMINAL_VERIFIER_JOB, VERIFIER_POST_HOOK, VERIFIER_PRE_HOOK,
+    pending_verifier_job, valid_verifier_job, verifier_job_key,
 )
 from wairu.sessions.darwin_retry import (
     REQUEST_PIN,
@@ -508,9 +508,13 @@ class DarwinRecording:
                     if len(job_keys) != 1:
                         raise ValueError("A Darwin verifier admission must bind one job.")
                     self._validate_verifier_job(body, next(iter(job_keys)))
-                if (VERIFIER_POST_HOOK in body
-                        or "verifier_job" in (body.get("pending_tool_hook") or {})):
+                hook = body.get("pending_tool_hook") or {}
+                if VERIFIER_PRE_HOOK in body:
+                    self._validate_verifier_pre_hook(body)
+                if VERIFIER_POST_HOOK in body or ("verifier_job" in hook and hook.get("phase") == "post_tool"):
                     self._validate_verifier_post_hook(body)
+                if "verifier_job" in hook and hook.get("phase") != "post_tool" and VERIFIER_PRE_HOOK not in body:
+                    raise ValueError("A verifier pre-tool guard start requires its exact job receipt.")
                 if ("pending_native_decision" in body and body["pending_native_decision"] is None
                         and self.pending_question):
                     raise ValueError("Settle the recorded question before advancing Darwin.")
@@ -1040,6 +1044,34 @@ class DarwinRecording:
     def has_skipped_verifier_hook(self, job_id: str) -> bool:
         return any(item["effect"] == job_id for item in self.skipped_post_tool_hooks.values())
 
+    def _validate_verifier_pre_hook(self, body):
+        from wairu.sessions.hooks import valid_hook_outcome
+
+        saved = self.extra.get(VERIFIER_PRE_HOOK)
+        record = body[VERIFIER_PRE_HOOK]
+        if record is None:
+            if saved and "outcome" in saved and body.get("pending_verifier") is False and "check_report" in body:
+                return
+            raise ValueError("A saved verifier pre-tool guard can only clear with its verdict.")
+        if (not isinstance(record, dict) or record.keys() - {"outcome"} != {"job"}
+                or not isinstance(proof := record["job"], dict) or "pre_hook" not in proof):
+            raise ValueError("Invalid recorded Darwin verifier pre-tool guard.")
+        key = verifier_job_key(proof.get("iteration"), edit="candidate_sha256" in proof)
+        arguments, iteration, scope = self._verifier_job_scope(key)
+        if not valid_verifier_job(
+            proof, self.writer.id, arguments, self.opening.get("deadline"), iteration=iteration, edit_scope=scope,
+        ):
+            raise ValueError("The pre-tool guard does not match the recorded Darwin verifier.")
+        hook = {"phase": "pre_tool", "tool": "run_command", "verifier_job": proof["id"]}
+        pending = self.extra.get("pending_tool_hook")
+        if "outcome" not in record:
+            if saved is None and pending is None and body.get("pending_tool_hook") == hook:
+                return
+        elif (saved == {"job": proof} and pending == hook and "pending_tool_hook" in body
+              and body["pending_tool_hook"] is None and valid_hook_outcome("pre_tool", record["outcome"])):
+            return
+        raise ValueError("Invalid recorded Darwin verifier pre-tool guard transition.")
+
     def _validate_verifier_post_hook(self, body):
         proof = pending_verifier_job(self) or {}
         if "post_hook" not in proof:
@@ -1121,29 +1153,20 @@ class DarwinRecording:
             **({"required_check": check} if check else {}),
         }
 
-    def _validate_verifier_job(self, body, key):
+    def _verifier_job_scope(self, key):
         early = key == CHECKPOINT_VERIFIER_JOB
         edit = key == EDIT_VERIFIER_JOB
         if (self.opening.get("supervise_required_check") is not True
                 or (not edit and (key in self.extra or bool(self.extra.get("final_ready")) == early))
                 or self.extra.get("terminal_verified") or self.extra.get("pending_verifier")
-                or bool(self.opening.get("verify_after_edits")) != edit
-                or body.get("pending_verifier") is not True):
+                or bool(self.opening.get("verify_after_edits")) != edit):
             raise ValueError("The Darwin verifier job does not match its recorded check.")
         arguments = self.opening["verifier_arguments"]
-        iteration = None
+        iteration = self.extra.get("iteration", 0) if early or edit else None
         edit_scope = None
-        if early or edit:
-            iteration = self.extra.get("iteration", 0)
-            report = body.get("check_report")
-            if (type(iteration) is not int or not isinstance(report, dict)
-                    or report.get("status") != "missing"
-                    or report.get("command_sha256") != contract_digest({"command": arguments["command"]})
-                    or report.get("checkpoint") != {"iteration": iteration, "status": "unconfirmed"}):
-                raise ValueError("The Darwin verifier job does not match its recorded iteration checkpoint.")
         if early:
             after = self.opening["darwin_config"].get("headless_check_after_iterations", 0)
-            if (type(after) is not int or not 1 <= after <= iteration or report.get("checkpoint_after_iterations") != after
+            if (type(after) is not int or type(iteration) is not int or not 1 <= after <= iteration
                     or "checkpoint" in self.extra.get("check_report", {})):
                 raise ValueError("The Darwin verifier job does not match its configured checkpoint.")
         if edit:
@@ -1153,10 +1176,29 @@ class DarwinRecording:
             edit_scope = gate.verifier_scope()
             if edit_scope is None or gate.attempted(edit_scope[0]):
                 raise ValueError("The Darwin verifier job does not match a fresh approved edit candidate.")
+        return arguments, iteration, edit_scope
+
+    def _validate_verifier_job(self, body, key):
+        arguments, iteration, edit_scope = self._verifier_job_scope(key)
+        if body.get("pending_verifier") is not True or self.extra.get("pending_tool_hook"):
+            raise ValueError("The Darwin verifier job does not match its recorded check.")
+        if key != TERMINAL_VERIFIER_JOB:
+            report = body.get("check_report")
+            if (type(iteration) is not int or not isinstance(report, dict)
+                    or report.get("status") != "missing"
+                    or report.get("command_sha256") != contract_digest({"command": arguments["command"]})
+                    or report.get("checkpoint") != {"iteration": iteration, "status": "unconfirmed"}
+                    or (key == CHECKPOINT_VERIFIER_JOB and report.get("checkpoint_after_iterations")
+                        != self.opening["darwin_config"]["headless_check_after_iterations"])):
+                raise ValueError("The Darwin verifier job does not match its recorded iteration checkpoint.")
         if not valid_verifier_job(
             body[key], self.writer.id, arguments, self.opening.get("deadline"), iteration=iteration, edit_scope=edit_scope,
         ):
             raise ValueError("Invalid recorded Darwin verifier job.")
+        guard = self.extra.get(VERIFIER_PRE_HOOK)
+        if "pre_hook" in body[key] or guard is not None:
+            if not guard or guard["job"] != body[key] or guard.get("outcome", {}).get("allowed") is not True:
+                raise ValueError("The Darwin verifier needs its saved pre-tool guard approval.")
 
     def status(self):
         from wairu.sessions.darwin_dialogue import dialogue_metadata
@@ -1193,6 +1235,10 @@ class DarwinRecording:
                if self.unconfirmed_provider_attempt in self.provider_request_pins else {}),
             **({"shared_provider_retry": receipt} if (receipt := self.pending_shared_provider_retry) else {}),
             "pending_verifier": self.extra.get("pending_verifier", False),
+            **({"verifier_guard": guard["outcome"]["state"], "verifier_guard_allowed": guard["outcome"]["allowed"],
+                "verifier_guard_job_id": guard["job"]["id"]}
+               if (guard := self.extra.get(VERIFIER_PRE_HOOK)) and "outcome" in guard
+               and not self.extra.get("pending_verifier") else {}),
             **({"verifier_job_id": verifier_job["id"]} if verifier_job else {}),
             **({"verifier_hook_due": True} if (job := self.extra.get(VERIFIER_POST_HOOK))
                and not self.has_skipped_verifier_hook(job) and not self.extra.get("pending_tool_hook") else {}),

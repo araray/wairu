@@ -115,6 +115,39 @@ headless_max_model_attempts = 12
     return env, profile
 
 
+def hold_verifier_pre_guard(marker, boundary):
+    return [sys.executable, "-IB", "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+from wairu.sessions.hooks import HookRunner
+
+checkpoint_original = DarwinRecording.checkpoint
+hook_original = HookRunner.check_pre_tool
+marker = Path({str(marker)!r})
+
+async def checkpoint(self, *, extra, **kwargs):
+    await checkpoint_original(self, extra=extra, **kwargs)
+    outcome = (extra.get("verifier_pre_hook") or {{}}).get("outcome")
+    if ({boundary!r} in ("allowed", "denied") and outcome is not None
+            or {boundary!r} == "queued" and extra.get("terminal_verifier_job")):
+        marker.touch()
+        await asyncio.sleep(30)
+
+async def guard(self, name, *args):
+    outcome = await hook_original(self, name, *args)
+    if name == "run_command" and {boundary!r} == "unknown":
+        marker.touch()
+        await asyncio.sleep(30)
+    return outcome
+
+DarwinRecording.checkpoint = checkpoint
+HookRunner.check_pre_tool = guard
+main()
+"""]
+
+
 @pytest.mark.parametrize("stream_decisions", [False, True], ids=["buffered", "streamed"])
 def test_recorded_darwin_resumes_exact_structured_repair_across_process_cuts(tmp_path, stream_decisions):
     import asyncio
@@ -732,6 +765,91 @@ def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, b
         replay = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
         assert replay.returncode == resumed.returncode and json.loads(replay.stdout) == payload
     assert ledger.read_text() == "verified\n"
+
+
+@pytest.mark.parametrize("boundary", ["allowed", "denied", "unknown", "queued"])
+def test_recorded_darwin_recovers_a_verifier_pre_tool_guard(tmp_path, boundary):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    ledger, guard_log, post_log, barrier = (tmp_path / name for name in ("verification", "guard.jsonl", "post.jsonl", "checkpoint"))
+    verifier = tmp_path / "verify.py"
+    verifier.write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(ledger)!r}).open('a') as out: print('verified', file=out)\n"
+    )
+    guard = tmp_path / "guard.py"
+    guard.write_text(
+        "import json, os, sys\nfrom pathlib import Path\n"
+        "assert os.environ['WAIRU_TOOL_NAME'] == 'run_command'\n"
+        f"with Path({str(guard_log)!r}).open('a') as out: print(json.dumps(json.load(sys.stdin)), file=out)\n"
+        f"raise SystemExit({3 if boundary == 'denied' else 0})\n"
+    )
+    hook = tmp_path / "observe.py"
+    hook.write_text(
+        "import json, sys\nfrom pathlib import Path\n"
+        f"with Path({str(post_log)!r}).open('a') as out: print(json.dumps(json.load(sys.stdin)), file=out)\n"
+    )
+    command = shlex.join([sys.executable, "-B", str(verifier)])
+    script = Script()
+    script.answer = lambda body: ("1. Answer the fixture." if "strategic planning agent" in json.dumps(body)
+                                  else "Final Answer: The synthesized answer.")
+    with replacement.serve(script) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        original = profile.read_text() + (
+            "\nheadless_cycle_timeout_seconds = 140\n[wairu.hooks]\nrequire_pre_tool = true\n"
+            f"pre_tool = {json.dumps([sys.executable, str(guard)])}\n"
+        )
+        if boundary == "queued":
+            original += f"post_tool = {json.dumps([sys.executable, str(hook)])}\n"
+        profile.write_text(original)
+        turn = cut(workspace, env, profile, [
+            "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
+            "--require-check", command, "-p", "Answer the fixture.",
+        ], barrier.is_file, cli=hold_verifier_pre_guard(barrier, boundary))
+        count = len(script.requests)
+        assert not ledger.exists() and not post_log.exists()
+        resume = ("--resume-turn", turn, "--output-format", "json")
+        recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
+        assert recovery.returncode == 0, recovery.stderr
+        snapshot = json.loads(recovery.stdout)
+        if boundary == "unknown":
+            assert snapshot["recovery"]["kind"] == "inspect"
+            assert snapshot["pending_tool_hook"]["phase"] == "pre_tool"
+            refused = invoke(workspace, env, profile, *resume)
+            assert refused.returncode == 1 and "pre_tool hook for run_command has an unknown outcome" in refused.stderr
+            skipped = invoke(workspace, env, profile, "turn", "skip-hook", turn, "--at", str(snapshot["through_seq"]))
+            assert skipped.returncode != 0 and not ledger.exists()
+        else:
+            assert snapshot["recovery"]["kind"] == "resume", snapshot
+            if boundary == "queued":
+                assert snapshot["verifier_job_state"] == "queued"
+                profile.write_text(original + "timeout = 9\n")
+                refused = invoke(workspace, env, profile, *resume)
+                assert refused.returncode == 1 and "tool authority changed" in refused.stderr
+                assert not ledger.exists() and not post_log.exists()
+                profile.write_text(original)
+            else:
+                assert snapshot["verifier_guard_allowed"] is (boundary == "allowed")
+                assert "verifier_job_id" not in snapshot
+            resumed = invoke(workspace, env, profile, *resume)
+            assert resumed.returncode == (9 if boundary == "denied" else 0), resumed.stdout + resumed.stderr
+            payload = json.loads(resumed.stdout)
+            assert payload["required_check"]["status"] == ("blocked" if boundary == "denied" else "passed")
+            assert payload["usage"]["model_attempts"] == count
+            profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+            replay = invoke(workspace, env, profile, *resume)
+            assert replay.returncode == resumed.returncode and json.loads(replay.stdout) == payload
+        assert len(script.requests) == count and not script.failures
+    [observed] = [json.loads(line) for line in guard_log.read_text().splitlines()]
+    assert observed["command"] == command
+    assert (ledger.read_text().splitlines() if ledger.exists() else []) == (
+        ["verified"] if boundary in ("allowed", "queued") else []
+    )
+    if boundary == "queued":
+        [post] = [json.loads(line) for line in post_log.read_text().splitlines()]
+        assert post["success"] is True and snapshot["verifier_job_id"] in post["result"]
+    else:
+        assert not post_log.exists()
 
 
 @pytest.mark.parametrize("boundary", ["exit", "due", "started", "settled"])
@@ -2409,6 +2527,7 @@ main()
     pytest.param("vitest", "exit", id="masked-exit-before-receipt"),
     pytest.param("go_test", "queued", id="queued-checkpoint"),
     pytest.param(None, "hook-due", id="checkpoint-post-hook"),
+    pytest.param(None, "guard-ready", id="checkpoint-pre-guard"),
     pytest.param("vitest", "lost-output", id="missing-checkpoint-output"),
 ])
 def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_runner, boundary):
@@ -2463,26 +2582,44 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_
                 f"    with Path({str(hooks)!r}).open('a') as out: print(json.load(sys.stdin)['success'], file=out)\n"
             )
             profile.write_text(profile.read_text() + f"\n[wairu.hooks]\npost_tool = {json.dumps([sys.executable, str(hook)])}\n")
+        if boundary == "guard-ready":
+            guard = tmp_path / "guard.py"
+            guards = tmp_path / "guard-results"
+            guard.write_text(
+                "import os\nfrom pathlib import Path\n"
+                "if os.environ['WAIRU_TOOL_NAME'] == 'run_command':\n"
+                f"    with Path({str(guards)!r}).open('a') as out: print('guard', file=out)\n"
+            )
+            profile.write_text(
+                profile.read_text() + "\n[wairu.hooks]\nrequire_pre_tool = true\n"
+                f"pre_tool = {json.dumps([sys.executable, str(guard)])}\n"
+            )
         launcher = (hold_after_shell_exit(barrier) if boundary == "saved" else
                     hold_verifier_job_checkpoint(
                         barrier, queued=boundary == "queued", early=True, before_post_hook=boundary == "hook-due",
                     ))
+        if boundary == "guard-ready":
+            launcher = hold_verifier_pre_guard(barrier, "allowed")
         turn = cut(workspace, env, profile, [
             "--engine", "darwin", "--record-turn", "--output-format", "jsonl",
             "--allowed-tools", "read_file_lines,patch_file,run_command", "--require-check", f"{sys.executable} -B ../verify.py",
             "-p", "Repair the candidate if necessary.",
         ], barrier.is_file, cli=launcher)
-        if boundary == "queued":
+        if boundary in ("queued", "guard-ready"):
             assert not ledger.exists()
         else:
             assert ledger.read_text() == "BEFORE\n"
         if boundary == "hook-due":
             assert not hooks.exists()
         snapshot = json.loads(invoke(workspace, env, profile, "turn", "recovery", turn, "--json").stdout)
-        if boundary != "saved":
+        if boundary == "guard-ready":
+            assert snapshot["verifier_guard_allowed"] and snapshot["recovery"]["kind"] == "resume", snapshot
+            job_id = snapshot["verifier_guard_job_id"]
+        elif boundary != "saved":
             assert snapshot["pending_verifier"] and snapshot["recovery"]["kind"] == "resume", snapshot
             assert snapshot["verifier_job_state"] == ("queued" if boundary == "queued" else "exited")
-        job_id = snapshot["checkpoint_verifier_job_id"]
+        if boundary != "guard-ready":
+            job_id = snapshot["checkpoint_verifier_job_id"]
         if boundary == "queued":
             profile.write_text(profile.read_text().replace("headless_check_after_iterations = 1", "headless_check_after_iterations = 0"))
         before = len(provider.requests)
@@ -2517,3 +2654,5 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_
     assert target.read_text() == "AFTER\n" and ledger.read_text() == "BEFORE\nAFTER\n"
     if boundary == "hook-due":
         assert hooks.read_text().splitlines() == ["False", "True"]
+    if boundary == "guard-ready":
+        assert guards.read_text().splitlines() == ["guard", "guard"]

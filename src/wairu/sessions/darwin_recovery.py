@@ -66,6 +66,13 @@ def _next_boundary(recording, snapshot):
     if (deadline := recording.opening.get("deadline")) is not None and deadline <= time.time():
         return "inspect", "The recorded cycle deadline has elapsed. Review the saved work.", inspect
 
+    if "verifier_guard" in snapshot:
+        detail = (
+            "The verifier pre-tool guard allowed the call. Resume continues at tool approval."
+            if snapshot["verifier_guard_allowed"] else "The verifier pre-tool guard blocked the call. Resume records that verdict."
+        )
+        return "resume", detail, resume
+
     if "parent_budget_id" in snapshot:
         from wairu.sessions.darwin_parent_spending import parent_recovery_status
 
