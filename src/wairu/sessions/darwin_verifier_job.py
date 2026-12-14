@@ -136,24 +136,25 @@ class DarwinVerifierJob:
     def post_hook_due(self):
         return "post_hook" in self.proof and not self.recording.has_skipped_verifier_hook(self.proof["id"])
 
+    async def record_post_hook_due(self):
+        job_id = self.proof["id"]
+        if self.recording.extra.get(VERIFIER_POST_HOOK) != job_id:
+            await self.recording.checkpoint(session_id=self.recording.session_id, extra={VERIFIER_POST_HOOK: job_id})
+
     async def observe_post_hook(self, hooks, payload):
         from wairu.sessions.hooks import HookRunner, observe_post_tool_hook
         from wairu.sessions.tool_outcomes import tool_outcome_ok
 
         self.recording.check_resume_boundary()
-        job_id = self.proof["id"]
-        save = self.recording.checkpoint
-        session = self.recording.session_id
-        if self.recording.extra.get(VERIFIER_POST_HOOK) != job_id:
-            await save(session_id=session, extra={VERIFIER_POST_HOOK: job_id})
+        await self.record_post_hook_due()
         binding = self.proof["post_hook"]
         if (not isinstance(hooks, HookRunner) or not hooks.has_post_tool or hooks.has_pre_tool
                 or hooks.post_tool_scope() != binding["scope"]):
             raise ValueError("The saved Darwin verifier needs its original post-tool hook. Restore it or review skipping the hook.")
         if (deadline := self.proof.get("absolute_deadline")) is not None and deadline <= time.time():
             raise ValueError("The Darwin cycle deadline elapsed before the post-tool hook. Review skipping the unstarted hook.")
-        await save(session_id=session, extra={
-            "pending_tool_hook": {"phase": "post_tool", "tool": "run_command", "verifier_job": job_id},
+        await self.recording.checkpoint(session_id=self.recording.session_id, extra={
+            "pending_tool_hook": {"phase": "post_tool", "tool": "run_command", "verifier_job": self.proof["id"]},
         })
         execution = {"success": True, "result": payload}
         execution["success"] = tool_outcome_ok("run_command", execution)
@@ -242,8 +243,6 @@ async def restore_verifier_job(recording, *, shell=None, hooks=None):
     hook_due = job.post_hook_due
     if hook_due:
         recording.check_resume_boundary()
-        if shell is None:
-            return
     try:
         state = await asyncio.to_thread(job.status)
     except (OSError, ValueError, sqlite3.Error) as exc:
@@ -265,6 +264,9 @@ async def restore_verifier_job(recording, *, shell=None, hooks=None):
             raise ValueError("The named edits changed before the queued Darwin verifier could start.")
     payload = await job.collect(allow_launch=state == "queued")
     if hook_due:
+        if shell is None:
+            await job.record_post_hook_due()
+            return
         await job.observe_post_hook(hooks, payload)
     check = DarwinCompletionCheck(job.arguments, test_policy=recording.verifier_test_policy)
     report = {**check.report, **recording.extra.get("check_report", {})}

@@ -73,7 +73,7 @@ main()
 """]
 
 
-def hold_verifier_job_checkpoint(marker, *, queued=False, early=False):
+def hold_verifier_job_checkpoint(marker, *, queued=False, early=False, before_post_hook=False):
     return [sys.executable, "-IB", "-c", f"""
 import asyncio
 from pathlib import Path
@@ -84,6 +84,8 @@ original = DarwinRecording.checkpoint
 
 async def checkpoint(self, *, extra, **kwargs):
     settled = bool(extra.get("check_feedback")) if {early!r} else extra.get("terminal_verified")
+    if {before_post_hook!r}:
+        settled = extra.get("verifier_post_hook")
     if not {queued!r} and settled and self.extra.get("pending_verifier"):
         Path({str(marker)!r}).touch()
         await asyncio.sleep(30)
@@ -732,7 +734,7 @@ def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, b
     assert ledger.read_text() == "verified\n"
 
 
-@pytest.mark.parametrize("boundary", ["due", "started", "settled"])
+@pytest.mark.parametrize("boundary", ["exit", "due", "started", "settled"])
 def test_recorded_darwin_recovers_a_supervised_verifier_with_a_post_hook(tmp_path, boundary):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -761,6 +763,9 @@ hook_original = HookRunner.observe_post_tool
 marker = Path({str(barrier)!r})
 
 async def checkpoint(self, *, extra, **kwargs):
+    if {boundary!r} == "exit" and extra.get("verifier_post_hook"):
+        marker.touch()
+        await asyncio.sleep(30)
     await checkpoint_original(self, extra=extra, **kwargs)
     if ({boundary!r} == "due" and extra.get("verifier_post_hook")
             or {boundary!r} == "settled" and extra.get("terminal_verified")):
@@ -799,7 +804,18 @@ main()
         snapshot = json.loads(recovery.stdout)
         assert snapshot["verifier_job_id"]
         resume = ("--resume-turn", turn, "--output-format", "json")
-        if boundary == "due":
+        if boundary == "exit":
+            assert snapshot["verifier_job_state"] == "exited" and "verifier_hook_due" not in snapshot
+            profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+            refused = invoke(workspace, env, profile, *resume)
+            assert refused.returncode == 1 and not observer.exists()
+            recovered = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
+            assert recovered.returncode == 0, recovered.stderr
+            reviewed = json.loads(recovered.stdout)
+            assert reviewed["verifier_hook_due"]
+            skipped = invoke(workspace, env, profile, "turn", "skip-hook", turn, "--at", str(reviewed["through_seq"]))
+            assert skipped.returncode == 0 and json.loads(skipped.stdout)["outcome"] == "not_run"
+        elif boundary == "due":
             assert snapshot["verifier_hook_due"] and snapshot["recovery"]["kind"] == "resume"
             profile.write_text(original + "timeout = 9\n")
             refused = invoke(workspace, env, profile, *resume)
@@ -825,9 +841,12 @@ main()
         assert payload["usage"]["model_attempts"] == len(provider.requests) == count and not provider.failures
         replay = invoke(workspace, env, profile, *resume)
         assert replay.returncode == 0 and json.loads(replay.stdout) == payload
-    [observed] = [json.loads(line) for line in observer.read_text().splitlines()]
-    assert observed["success"] is True and observed["tool"] == "run_command"
-    assert snapshot["verifier_job_id"] in observed["result"]
+    if boundary == "exit":
+        assert not observer.exists()
+    else:
+        [observed] = [json.loads(line) for line in observer.read_text().splitlines()]
+        assert observed["success"] is True and observed["tool"] == "run_command"
+        assert snapshot["verifier_job_id"] in observed["result"]
     assert ledger.read_text() == "verified\n"
 
 
@@ -2389,6 +2408,7 @@ main()
     pytest.param(None, "exit", id="exit-before-receipt"),
     pytest.param("vitest", "exit", id="masked-exit-before-receipt"),
     pytest.param("go_test", "queued", id="queued-checkpoint"),
+    pytest.param(None, "hook-due", id="checkpoint-post-hook"),
     pytest.param("vitest", "lost-output", id="missing-checkpoint-output"),
 ])
 def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_runner, boundary):
@@ -2434,8 +2454,19 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         profile.write_text(profile.read_text() + "headless_check_after_iterations = 1\n")
+        if boundary == "hook-due":
+            hook = tmp_path / "observe.py"
+            hooks = tmp_path / "hook-results"
+            hook.write_text(
+                "import json, os, sys\nfrom pathlib import Path\n"
+                "if os.environ['WAIRU_TOOL_NAME'] == 'run_command':\n"
+                f"    with Path({str(hooks)!r}).open('a') as out: print(json.load(sys.stdin)['success'], file=out)\n"
+            )
+            profile.write_text(profile.read_text() + f"\n[wairu.hooks]\npost_tool = {json.dumps([sys.executable, str(hook)])}\n")
         launcher = (hold_after_shell_exit(barrier) if boundary == "saved" else
-                    hold_verifier_job_checkpoint(barrier, queued=boundary == "queued", early=True))
+                    hold_verifier_job_checkpoint(
+                        barrier, queued=boundary == "queued", early=True, before_post_hook=boundary == "hook-due",
+                    ))
         turn = cut(workspace, env, profile, [
             "--engine", "darwin", "--record-turn", "--output-format", "jsonl",
             "--allowed-tools", "read_file_lines,patch_file,run_command", "--require-check", f"{sys.executable} -B ../verify.py",
@@ -2445,6 +2476,8 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_
             assert not ledger.exists()
         else:
             assert ledger.read_text() == "BEFORE\n"
+        if boundary == "hook-due":
+            assert not hooks.exists()
         snapshot = json.loads(invoke(workspace, env, profile, "turn", "recovery", turn, "--json").stdout)
         if boundary != "saved":
             assert snapshot["pending_verifier"] and snapshot["recovery"]["kind"] == "resume", snapshot
@@ -2482,3 +2515,5 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_
     assert [row["exit_code"] for row in checks] == [failed_exit, 0]
     assert [row["ok"] for row in checks] == [False, True]
     assert target.read_text() == "AFTER\n" and ledger.read_text() == "BEFORE\nAFTER\n"
+    if boundary == "hook-due":
+        assert hooks.read_text().splitlines() == ["False", "True"]

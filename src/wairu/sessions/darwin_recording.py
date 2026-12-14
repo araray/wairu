@@ -956,10 +956,12 @@ class DarwinRecording:
         await self._append("darwin.abandoned", {})
 
     def _post_tool_hook_recovery(self) -> tuple[dict, dict] | None:
+        if not self.pending:
+            return None
         if (job := self.extra.get(VERIFIER_POST_HOOK)) is not None and not self.has_skipped_verifier_hook(job):
             return {"effect": job, "tool": "run_command", "phase": "post_tool"}, {}
         interactive = self.writer.category == INTERACTIVE_DARWIN_RECORDING
-        if not self.pending or (not interactive and self.opening.get("local_hook_recovery") is not True):
+        if not interactive and self.opening.get("local_hook_recovery") is not True:
             return None
         hook = self.extra.get("pending_tool_hook") or {}
         if not hook and (due := self._due_local_hook_status()):
