@@ -46,11 +46,21 @@ class DarwinEditGate:
         images = self._named_images()
         if images is None:
             return None
+        candidate = self._candidate(images)
         sequences = self.recording.file_edit_sequences
+        saved = self.recording.verifier_guard_edit_scope
+        if saved is not None and candidate != saved[0]:
+            return None
+        # Recovering earlier edits may project identical receipts at new
+        # sequences. A started guard keeps the sequences it already saw.
+        pinned = {row["path"]: row["result_sequence"] for row in saved[1]} if saved is not None else None
         plan = verifier_edit_plan_for_images({
-            path: (image, sequences[effect_id], size) for path, (image, effect_id, size) in images.items()
+            path: (image, pinned[path] if pinned is not None else sequences[effect_id], size)
+            for path, (image, effect_id, size) in images.items()
         })
-        return self._candidate(images), plan
+        if saved is not None and plan != saved[1]:
+            return None
+        return candidate, plan
 
     async def candidate(self) -> dict | None:
         images = self._named_images()

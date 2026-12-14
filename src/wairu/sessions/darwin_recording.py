@@ -196,6 +196,7 @@ class DarwinRecording:
         self.tool_lineage = DarwinToolLineage()
         self.file_edit_receipts: dict[str, tuple[tuple[dict, ...], str]] = {}
         self.file_edit_sequences: dict[str, int] = {}
+        self.verifier_guard_edit_scope: tuple[dict, list[dict]] | None = None
         self.reviewed_shell_commands: dict[str, str] = {}
         self.shared_review_decisions: dict[str, dict] = {}
         self.skipped_post_tool_hooks: dict[int, dict] = {}
@@ -1051,6 +1052,7 @@ class DarwinRecording:
         record = body[VERIFIER_PRE_HOOK]
         if record is None:
             if saved and "outcome" in saved and body.get("pending_verifier") is False and "check_report" in body:
+                self.verifier_guard_edit_scope = None
                 return
             raise ValueError("A saved verifier pre-tool guard can only clear with its verdict.")
         if (not isinstance(record, dict) or record.keys() - {"outcome"} != {"job"}
@@ -1066,6 +1068,7 @@ class DarwinRecording:
         pending = self.extra.get("pending_tool_hook")
         if "outcome" not in record:
             if saved is None and pending is None and body.get("pending_tool_hook") == hook:
+                self.verifier_guard_edit_scope = scope
                 return
         elif (saved == {"job": proof} and pending == hook and "pending_tool_hook" in body
               and body["pending_tool_hook"] is None and valid_hook_outcome("pre_tool", record["outcome"])):

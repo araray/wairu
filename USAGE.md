@@ -13977,8 +13977,8 @@ the tool timing and approval evidence. Add `--record-turn` to keep the
 Darwin turn in the local journal.
 
 Recorded Darwin turns supervise approved local final checks and configured
-early checkpoints when pre-tool hooks are disabled. A configured post-tool
-hook receives the original supervised result.
+early checkpoints. A configured pre-tool guard keeps its own receipt.
+A configured post-tool hook receives the original supervised result.
 If the host exits, `wairu turn recovery ID` shows the original job.
 `wairu --resume-turn ID` can adopt its observed exit or start the original
 queued job under the recorded policy. An early checkpoint restores its
@@ -13986,6 +13986,11 @@ bounded diagnostic before the next model decision. The supervisor honors
 the shell timeout and any earlier cycle deadline. The setting
 `[wairu.protocol] supervise_required_check = false` selects direct execution
 for future turns.
+
+If a pre-tool guard settled before the shell was approved, resume uses
+the saved guard decision and continues with the original moderation and
+tool approval. An interrupted guard with an unknown outcome blocks the
+shell. Review its effects before starting a new turn.
 
 If a post-tool hook was due when the host stopped, resume runs the original
 hook using the saved shell result. If the hook started and its outcome is

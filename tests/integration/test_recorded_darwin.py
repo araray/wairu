@@ -852,7 +852,7 @@ def test_recorded_darwin_recovers_a_verifier_pre_tool_guard(tmp_path, boundary):
         assert not post_log.exists()
 
 
-@pytest.mark.parametrize("boundary", ["exit", "due", "started", "settled"])
+@pytest.mark.parametrize("boundary", ["exit", "due", "started", "settled", "guarded-started"])
 def test_recorded_darwin_recovers_a_supervised_verifier_with_a_post_hook(tmp_path, boundary):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -892,7 +892,7 @@ async def checkpoint(self, *, extra, **kwargs):
 
 async def observe(self, *args):
     outcome = await hook_original(self, *args)
-    if {boundary!r} == "started":
+    if {boundary!r} in ("started", "guarded-started"):
         marker.touch()
         await asyncio.sleep(30)
     return outcome
@@ -910,6 +910,14 @@ main()
             "\nheadless_cycle_timeout_seconds = 140\n[wairu.hooks]\n"
             f"post_tool = {json.dumps([sys.executable, str(hook)])}\n"
         )
+        if boundary == "guarded-started":
+            guard = tmp_path / "guard.py"
+            guard_log = tmp_path / "guarded"
+            guard.write_text(
+                "from pathlib import Path\n"
+                f"with Path({str(guard_log)!r}).open('a') as out: print('guarded', file=out)\n"
+            )
+            original += f"require_pre_tool = true\npre_tool = {json.dumps([sys.executable, str(guard)])}\n"
         profile.write_text(original)
         turn = cut(workspace, env, profile, [
             "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
@@ -942,7 +950,7 @@ main()
             profile.write_text(original)
         else:
             assert observer.is_file()
-            if boundary == "started":
+            if boundary in ("started", "guarded-started"):
                 assert snapshot["pending_tool_hook"]["verifier_job"] == snapshot["verifier_job_id"]
                 assert snapshot["recovery"]["kind"] == "review_hook"
                 refused = invoke(workspace, env, profile, *resume)
@@ -966,6 +974,8 @@ main()
         assert observed["success"] is True and observed["tool"] == "run_command"
         assert snapshot["verifier_job_id"] in observed["result"]
     assert ledger.read_text() == "verified\n"
+    if boundary == "guarded-started":
+        assert guard_log.read_text() == "guarded\n"
 
 
 def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_path):
