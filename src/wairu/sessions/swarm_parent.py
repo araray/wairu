@@ -279,6 +279,8 @@ def _check_workflow_batch(effect, opened, request):
     ):
         raise ValueError("Swarm admission differs from the approved roster or route")
     if opened is not None:
+        if opened.get("member_engines") != review.get("member_engines"):
+            raise ValueError("Swarm admission differs from the approved reviewer engines")
         role_fields = {"member_roles", "role_bindings", "default_system", "reader_catalog"}
         roles = review.get("role_manifest")
         if ((roles and any(opened.get(key) != roles[key] for key in role_fields | {"version"}))

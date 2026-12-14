@@ -10298,6 +10298,28 @@ budget and follow the Swarm's capacity limits. A changed destination
 blocks a fresh batch. A settled report can be reopened offline with its
 original route assignments.
 
+#### Choose Lite or Darwin for workflow reviewers
+
+Use `engine: darwin` for the whole review or add `member_engines` to
+choose one engine per file. A `null` entry selects Lite. Engine, role,
+and route selections can appear together in the same step.
+
+```yaml
+arguments:
+  description: Review the parser and its tests.
+  prompt_template: Inspect {{item}} and cite the strongest finding.
+  items: [src/parser.py, tests/test_parser.py]
+  member_engines: [lite, darwin]
+```
+
+Wairu pins Darwin's hosted phase policy from `[wairu.swarm_darwin]`
+when opening the workflow. The approval shows the engines, and the
+report records the engine for each file. Darwin can use only the
+numbered reader for its assigned revision. The timeline shows its
+model phases and tool receipts. If the provider reply was saved before
+an interruption, Wairu can resume that phase under the original
+approval.
+
 #### Trace a workflow review and its recovery
 
 Pass an existing directory as `--worker-trace-dir` when running or resuming

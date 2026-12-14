@@ -4,8 +4,9 @@ import asyncio
 import json
 import sqlite3
 from base64 import b64encode
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Annotated
 
@@ -162,6 +163,7 @@ async def _prepare(
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
     from wairu.sessions.program_sandbox import program_runtime
     from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_darwin import admit_workflow_darwin_binding
     from wairu.sessions.swarm_routes import canonical_worker_route
     from wairu.sessions.tool_dispatch import _unique_json_fields
     from wairu.sessions.workflow_models import (
@@ -221,9 +223,11 @@ async def _prepare(
             )
         store = _store()
         ledger = BudgetLedger(store.journal, store.workspace)
-    if model_route:
-        instance, model_name, _ = route_parts(model_route)
-        async with _model_client(config_path, instance, model_name) as client:
+    enroll_engines = None
+    async with AsyncExitStack() as clients:
+        if model_route:
+            instance, model_name, _ = route_parts(model_route)
+            client = await clients.enter_async_context(_model_client(config_path, instance, model_name))
             default_grant = canonical_worker_route(model_route)
             default_review_route = None
             output_tokens = model_tokens or DEFAULT_OUTPUT_TOKENS
@@ -249,38 +253,40 @@ async def _prepare(
                 for grant in unique:
                     if grant not in enrolled_review_routes:
                         enrolled_review_routes[grant] = await enroll_review_route(client, grant, model["output_limit"])
-    if council_preset:
-        from wairu.sessions.council import council_effort_catalogs
-        from wairu.sessions.council_presets import council_presets_for_profile, resolve_preset
-        from wairu.sessions.workflow_councils import enroll_council
+            enroll_engines = partial(admit_workflow_darwin_binding, client, section.get("swarm_darwin", {}), runtime)
+        if council_preset:
+            from wairu.sessions.council import council_effort_catalogs
+            from wairu.sessions.council_presets import council_presets_for_profile, resolve_preset
+            from wairu.sessions.workflow_councils import enroll_council
 
-        settings = section.get("council", {})
-        presets = await asyncio.to_thread(council_presets_for_profile, config_path, settings)
-        selected = resolve_preset(presets, council_preset)
-        first = selected.seats[0]
-        async with _model_client(config_path, first.provider, first.model) as client:
-            live_efforts = await council_effort_catalogs(client, selected.seats, selected.facilitator)
-            council = await asyncio.to_thread(
-                enroll_council, client, ledger, selected, runtime, budget,
-                live_efforts=live_efforts, settings=settings, max_output_tokens=council_tokens,
-            )
-    plan = compile_workflow(
-        ritual_spec,
-        values,
-        host.tools,
-        layer=grimoire.resolve_layer(ritual, "ritual"),
-        runtime=host.digest,
-        model=model,
-        council=council,
-        swarm_review=swarm_review,
-        enroll_review_roles=lambda choices: enroll_review_roles(runtime, host, choices),
-        enrolled_review_routes=enrolled_review_routes,
-        jobs=jobs,
-        discovery_runtime=host.discovery_digest,
-        program_runtime=await program_runtime() if PROGRAM in typed_tools else None,
-    )
-    await asyncio.to_thread(host.validate_static_paths, plan)
-    return plan
+            settings = section.get("council", {})
+            presets = await asyncio.to_thread(council_presets_for_profile, config_path, settings)
+            selected = resolve_preset(presets, council_preset)
+            first = selected.seats[0]
+            async with _model_client(config_path, first.provider, first.model) as client:
+                live_efforts = await council_effort_catalogs(client, selected.seats, selected.facilitator)
+                council = await asyncio.to_thread(
+                    enroll_council, client, ledger, selected, runtime, budget,
+                    live_efforts=live_efforts, settings=settings, max_output_tokens=council_tokens,
+                )
+        plan = compile_workflow(
+            ritual_spec,
+            values,
+            host.tools,
+            layer=grimoire.resolve_layer(ritual, "ritual"),
+            runtime=host.digest,
+            model=model,
+            council=council,
+            swarm_review=swarm_review,
+            enroll_review_roles=lambda choices: enroll_review_roles(runtime, host, choices),
+            enrolled_review_routes=enrolled_review_routes,
+            enroll_review_engines=enroll_engines,
+            jobs=jobs,
+            discovery_runtime=host.discovery_digest,
+            program_runtime=await program_runtime() if PROGRAM in typed_tools else None,
+        )
+        await asyncio.to_thread(host.validate_static_paths, plan)
+        return plan
 
 
 @app.command()

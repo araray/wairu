@@ -114,6 +114,7 @@ def prepare_review(
     host, arguments: dict, authority: dict, *, discovery: dict | None = None,
     expected_revisions: dict[str, str] | None = None,
     profile: dict | None = None, review_roles: dict | None = None, review_routes: dict | None = None,
+    review_engines: dict | None = None,
 ) -> dict:
     from wairu.plugins.swarm import expand_swarm_prompts
 
@@ -142,6 +143,14 @@ def prepare_review(
         if any(grant not in review_routes for grant in grants):
             raise ValueError("The workflow has no pinned binding for a selected reviewer route")
         routes = [review_routes[grant] for grant in grants]
+    engines = [None] * len(items)
+    if review_engines is not None:
+        selected = arguments.get("member_engines", [arguments.get("engine")] * len(items))
+        if len(selected) != len(items):
+            raise ValueError("member_engines must align with the resolved review roster")
+        if any((name or "lite") not in review_engines for name in selected):
+            raise ValueError("The workflow has no pinned binding for a selected reviewer engine")
+        engines = [review_engines[name or "lite"] for name in selected]
     system = _review_system()
     packets = [None] * len(items)
     role_manifest = None
@@ -160,9 +169,12 @@ def prepare_review(
             role_manifest = {"version": version, **freeze_roles(packets, system, [(_review_reader(host), None)])}
     if profile is not None:
         minimum_report = [
-            {**_member_row(i, f"{'0' * 32}/{i}", item, True, ["0" * 64], "", packet, binding),
+            {**_member_row(i, f"{'0' * 32}/{i}", item, True, ["0" * 64], "", packet, binding, engine),
              "confirmed_reads": _READ_RECEIPT_LIMIT}
-            for i, (item, packet, binding) in enumerate(zip(items, packets, routes, strict=True), 1)
+            for i, (item, packet, binding, engine) in enumerate(zip(
+                items, packets, routes, _engine_names(engines if review_engines is not None else None, len(items)),
+                strict=True,
+            ), 1)
         ]
         if len(_report_json(minimum_report).encode()) > profile["report_bytes"]:
             raise ValueError("Increase workflow_report_bytes to include every reviewer's file and read receipt")
@@ -206,6 +218,7 @@ def prepare_review(
             **({"discovery": discovery} if discovery else {}),
             **({"role_manifest": role_manifest} if role_manifest else {}),
             **({"member_routes": routes} if review_routes is not None else {}),
+            **({"member_engines": engines} if review_engines is not None else {}),
         },
     }
 
@@ -325,7 +338,11 @@ def _report_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def _member_row(ordinal, identifier, item, ok, proofs, summary, packet, route):
+def _engine_names(engines, count):
+    return ["darwin" if binding else "lite" for binding in engines] if engines is not None else [None] * count
+
+
+def _member_row(ordinal, identifier, item, ok, proofs, summary, packet, route, engine):
     text = summary.encode()
     row = {
         "ordinal": ordinal, "id": identifier, "item": item, "ok": ok, "read_receipts": proofs,
@@ -337,6 +354,8 @@ def _member_row(ordinal, identifier, item, ok, proofs, summary, packet, route):
             row["role"]["persona"] = {key: persona[key] for key in ("id", "name", "revision", "sha256")}
     if route:
         row["route"] = {key: route[key] for key in ("grant", "provider", "instance")}
+    if engine:
+        row["engine"] = engine
     return row
 
 
@@ -369,6 +388,7 @@ def _report(journal, workspace, review, sealed, recovered):
     batch = sealed["batch_id"]
     roles = review.get("role_manifest")
     routes = review.get("member_routes")
+    engines = _engine_names(review.get("member_engines"), len(review["files"]))
     members = []
     for member in sorted(sealed.get("members", []), key=lambda row: row["ordinal"]):
         ordinal = member["ordinal"]
@@ -385,7 +405,7 @@ def _report(journal, workspace, review, sealed, recovered):
         ]
         members.append(_member_row(ordinal, member["id"], member["item"],
                                    bool(member.get("ok") and proofs), proofs, str(member.get("summary", "")), role,
-                                   routes[ordinal - 1] if routes is not None else None))
+                                   routes[ordinal - 1] if routes is not None else None, engines[ordinal - 1]))
     limit = review.get("report_bytes", DEFAULT_REPORT_BYTES)
     text = _report_json(members)
     if "report_bytes" in review and len(text.encode()) > limit:

@@ -144,6 +144,7 @@ class RecordedWorker:
     continued_draft_check: bool = False
     owner_memory: dict | None = None
     engine: dict | None = None
+    workflow_review_file: dict | None = None
     required_edit_retry_turns: int = 0
     required_edit_read_limit_turns: int = 0
     required_edit_count_uncapped_turns: bool = False

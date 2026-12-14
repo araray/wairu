@@ -45,6 +45,7 @@ SWARM_PROFILE_PLAN_VERSION = 17
 SWARM_BUDGET_WAIT_PLAN_VERSION = 18
 SWARM_ROLE_PLAN_VERSION = 19
 SWARM_ROUTE_PLAN_VERSION = 20
+SWARM_ENGINE_PLAN_VERSION = 21
 COLLECTION_OUTPUTS = {"count": int, "items": list, "text": str}
 MAX_MAPPED_ITEMS = 16
 MAX_MAPPED_CALLS = 128
@@ -90,8 +91,10 @@ REVIEW_ARGUMENTS = {
     "member_roles": {"type": "array"},
     "route": {"type": "string"},
     "member_routes": {"type": "array"},
+    "engine": {"type": "string"},
+    "member_engines": {"type": "array"},
 }
-REVIEW_SELECTORS = {"role", "member_roles", "route", "member_routes"}
+REVIEW_SELECTORS = {"role", "member_roles", "route", "member_routes", "engine", "member_engines"}
 PRESENT_ARGUMENTS = {
     "path": {"type": "string", "required": True},
     "label": {"type": "string"},
@@ -264,7 +267,7 @@ def plan_version(
     steps: list[dict], *, model: bool, jobs: int = 1,
     program_owner: dict | None = None, program_editor: str | None = None, council: dict | None = None,
     swarm_review: dict | None = None,
-    review_roles: dict | None = None, review_routes: dict | None = None,
+    review_roles: dict | None = None, review_routes: dict | None = None, review_engines: dict | None = None,
 ) -> int:
     if type(jobs) is not int or not 1 <= jobs <= MAX_WORKFLOW_JOBS:
         raise ValueError(f"Workflow concurrency must be between 1 and {MAX_WORKFLOW_JOBS}")
@@ -292,6 +295,18 @@ def plan_version(
     if route_steps or review_routes is not None:
         if REVIEW not in tools or not model or not isinstance(review_routes, dict) or not review_routes:
             raise ValueError("Workflow reviewer routes require pinned model grants")
+    engine_steps = any(step["tool"] == REVIEW and {"engine", "member_engines"} & step["arguments"].keys() for step in steps)
+    if engine_steps or review_engines is not None:
+        if (not engine_steps or not model or not isinstance(review_engines, dict)
+                or "lite" not in review_engines or review_engines["lite"] is not None
+                or review_engines.keys() - {"lite", "darwin"}
+                or ("darwin" in review_engines and (
+                    not isinstance(review_engines["darwin"], dict)
+                    or review_engines["darwin"].get("workflow_reader") is not True
+                ))):
+            raise ValueError("Workflow reviewer engines require pinned engine bindings")
+        return SWARM_ENGINE_PLAN_VERSION
+    if review_routes is not None:
         return SWARM_ROUTE_PLAN_VERSION
     if role_steps:
         return SWARM_ROLE_PLAN_VERSION
@@ -404,6 +419,7 @@ def compile_workflow(
     swarm_review: dict | None = None,
     enroll_review_roles=None,
     enrolled_review_routes: dict | None = None,
+    enroll_review_engines=None,
     jobs: int = 1,
     discovery_runtime: str | None = None,
     program_runtime: dict | None = None,
@@ -453,7 +469,7 @@ def compile_workflow(
         if "for_each" in step:
             _discovery_roster(step["for_each"], graph, dependencies)
         if step["tool"] == REVIEW:
-            for field in ("role", "route"):
+            for field in ("role", "route", "engine"):
                 choices = _review_selectors(step["arguments"], inputs, graph, dependencies, review_limit, field=field)
                 if choices is not None:
                     selectors.setdefault(field, set()).update(choices)
@@ -558,10 +574,20 @@ def compile_workflow(
             route = read_member_route(packet)
             if not isinstance(route, MemberRoute) or route.grant != grant or not route.destination_revision:
                 raise ValueError("Workflow reviewer routes require exact native destinations")
+    review_engines = None
+    if "engine" in selectors:
+        if selectors["engine"] - {"lite", "darwin"}:
+            raise ValueError("Choose lite or darwin for a workflow reviewer engine")
+        review_engines = {"lite": None}
+        if "darwin" in selectors["engine"]:
+            if enroll_review_engines is None:
+                raise ValueError("Darwin workflow reviewers require the hosted engine")
+            review_engines["darwin"] = enroll_review_engines()
     plan = {
         "version": plan_version(
             ordered, model=model is not None, jobs=jobs, program_owner=program_owner, program_editor=program_editor,
             council=council, swarm_review=swarm_review, review_roles=review_roles, review_routes=review_routes,
+            review_engines=review_engines,
         ),
         "ritual": ritual.id,
         "ritual_version": ritual.version,
@@ -574,6 +600,7 @@ def compile_workflow(
         **({"swarm_review": swarm_review} if swarm_review is not None else {}),
         **({"review_roles": review_roles} if review_roles is not None else {}),
         **({"review_routes": review_routes} if review_routes is not None else {}),
+        **({"review_engines": review_engines} if review_engines is not None else {}),
         **({"jobs": jobs} if jobs > 1 else {}),
         **({"discovery_runtime": discovery_runtime} if discovery else {}),
         **({"maximum_mapped_calls": maximum_mapped_calls} if maximum_mapped_calls else {}),

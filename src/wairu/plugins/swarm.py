@@ -1932,6 +1932,9 @@ class LocalSwarm:
                     await asyncio.to_thread(self._require_streaming_workers, routes)
                 resumed_engines = (_operator_submission.resume_engines or {}) if _operator_submission else {}
                 fresh_engines = _operator_submission.member_engines if _operator_submission else None
+                workflow_engines = workflow_review.get("member_engines") if workflow_review else None
+                if workflow_engines is not None:
+                    fresh_engines = ["darwin" if binding else None for binding in workflow_engines]
                 engine_names = [resumed_engines.get(source["agent_id"]) for source in sources]
                 engine_names.extend(fresh_engines or [None] * (len(items) - len(sources)))
                 expected = (_operator_submission.expected_destinations or {}) if _operator_submission else {}
@@ -2200,8 +2203,13 @@ class LocalSwarm:
                         pin_destination(route) if direct_window or nested_limit or engine_names[index] == "darwin" else route
                         for index, route in enumerate(routes)
                     ])
-                engines = None
-                if "darwin" in engine_names:
+                engines = workflow_engines
+                if engines is not None:
+                    from wairu.sessions.swarm_darwin import require_darwin_descriptor
+
+                    for binding in {contract_digest(binding): binding for binding in engines if binding}.values():
+                        require_darwin_descriptor(self.dispatcher._llmcore, binding)
+                elif "darwin" in engine_names:
                     from wairu.sessions.swarm_darwin import (
                         DRAFT_CHECK_FEEDBACK,
                         admit_darwin_binding,
@@ -3572,6 +3580,7 @@ class LocalSwarm:
                     draft_check=draft_checks.get(ordinal),
                     continued_draft_check=ordinal in continued_checks,
                     engine=member_engines[ordinal - 1] if member_engines else None,
+                    workflow_review_file=workflow_review["files"][ordinal - 1] if workflow_review else None,
                     generation_budget=worker_generation_budget,
                     required_edit_retry_turns=required_edit_retry_turns if ordinal in required_edits else 0,
                     required_edit_read_limit_turns=required_edit_read_limit_turns if ordinal in required_edits else 0,

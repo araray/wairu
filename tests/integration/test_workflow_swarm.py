@@ -20,6 +20,7 @@ from wairu.sessions.schedule_rules import format_due
 from wairu.sessions.trace_export import read_trace_report
 from wairu.sessions.workflow_plan import (
     SWARM_BUDGET_WAIT_PLAN_VERSION,
+    SWARM_ENGINE_PLAN_VERSION,
     SWARM_ROLE_PLAN_VERSION,
     SWARM_ROUTE_PLAN_VERSION,
 )
@@ -76,8 +77,12 @@ async def interrupt(self, command, kind, body, **kwargs):
 JournalWriter.record = interrupt
 add = RecordedWorkerTurn.add
 async def saved_reply(self, kind, key, **body):
-    if (os.getenv("SWARM_CUT") == "saved_reply" and self.worker.member == 2
-        and kind == "attempt.settled" and body.get("step") == 1):
+    cut = os.getenv("SWARM_CUT")
+    if (self.worker.member == 2 and kind == "attempt.settled"
+        and ((cut == "saved_reply" and body.get("step") == 1)
+             or (cut == "hosted_reply" and self.worker.engine is not None and body.get("calls"))
+             or (cut == "hosted_feedback" and self.worker.engine is not None
+                 and self.provider_attempt.get("observe_results")))):
         await cut_after_left(self, self.worker.workspace, self.worker.batch)
     await add(self, kind, key, **body)
 
@@ -107,6 +112,121 @@ if marker := os.getenv("BUDGET_WAITER"):
     asyncio.Event.wait = observe_wait
 main()
 """
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+def test_workflow_recovers_a_darwin_reviewer_with_the_original_engine_and_file(tmp_path):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.swarm_reads import read_receipts
+
+    pytest.importorskip("openai")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    for path, marker in (("left.txt", "LEFT_MARKER"), ("right.txt", "RIGHT_MARKER"), ("report.txt", "Pending")):
+        (workspace / path).write_text(marker + "\n")
+    overlay = tmp_path / "grimoire"
+    (overlay / "rituals").mkdir(parents=True)
+    (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (overlay / "rituals" / "review.ritual.yaml").write_text(RITUAL.replace(
+        "      exports: [batch", "        member_engines: [null, darwin]\n      exports: [batch",
+    ))
+    launcher = tmp_path / "wairu"
+    launcher.write_text(f"#!{sys.executable}\n{CLI}")
+    launcher.chmod(0o700)
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.lite_calls = self.darwin_calls = 0
+
+        def answer(self, body):
+            assert body.get("stream") and body.get("max_tokens") == 180
+            messages = body["messages"]
+            text = "\n".join(message.get("content") or "" for message in messages)
+            readers = [tool["function"]["name"] for tool in body.get("tools", [])]
+            if "left.txt" in text:
+                self.lite_calls += 1
+                assert readers == ["read_file_lines"]
+                if self.lite_calls == 1:
+                    return "lite-read", "read_file_lines", {"path": "left.txt"}
+                assert self.lite_calls == 2 and "LEFT_MARKER" in text
+                return "Lite confirmed the left file. GOAL_COMPLETE"
+            assert "right.txt" in text and "LEFT_MARKER" not in text
+            self.darwin_calls += 1
+            if self.darwin_calls == 1:
+                assert not readers
+                return "Plan:\n1. Read the assigned file.\n2. Report its marker.\nReasoning:\nUse the numbered reader."
+            if self.darwin_calls == 2:
+                assert readers == ["read_file_lines"]
+                return "darwin-read", "read_file_lines", {"path": "right.txt"}
+            assert self.darwin_calls == 3
+            evidence = [message for message in messages if "RIGHT_MARKER" in (message.get("content") or "")]
+            assert len(evidence) == 1 and evidence[0]["role"] == "tool" and evidence[0]["tool_call_id"]
+            return "Final Answer: Darwin confirmed the right file. GOAL_COMPLETE"
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = Path(flags[1])
+        config.write_text(config.read_text() + (
+            f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n"
+            '[wairu.swarm_darwin]\nplanning_mode="first"\nreflection_mode="on_failure"\n'
+            'max_tool_attempts=3\nmax_model_attempts=7\n'
+        ))
+
+        def cli(*args, fault=None, status=0):
+            child = {**env, **({"SWARM_CUT": fault} if fault else {})}
+            code, expired, stdout, stderr = fixture.invoke(launcher, [*flags[:2], *args], child, workspace, 60)
+            assert not expired and code == status and not script.failures, (stdout, stderr, script.failures)
+            return json.loads(stdout) if stdout and not fault else None
+
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "180")["budget_id"]
+        run = cli("workflow", "open", "team/review", "--budget", budget, "--model-tokens", "180",
+                  "--model-route", f"deepseek:{fixture.MODEL}?effort=none")
+        assert run["plan"]["version"] == SWARM_ENGINE_PLAN_VERSION
+        binding = run["plan"]["review_engines"]["darwin"]
+        assert binding["max_tool_attempts"] == 3 and binding["workflow_reader"]
+        config.write_text(config.read_text().replace('planning_mode="first"', 'planning_mode="always"')
+                          .replace("max_tool_attempts=3", "max_tool_attempts=1"))
+        review = cli("workflow", "run", run["id"])["steps"]["review"]
+        assert review["request"]["review"]["member_engines"] == [None, binding]
+        if importlib.util.find_spec("avui") is not None:
+            from wairu.tui.workflow_inspector import _approval_body
+
+            preview = _approval_body("review", "swarm.review", review)
+            assert "Lite · 1 reviewer" in preview and "Darwin · 1 reviewer" in preview
+        assert not script.requests
+        cli("workflow", "decide", run["id"], review["approval"], "approve")
+        cli("workflow", "run", run["id"], fault="hosted_reply", status=-signal.SIGKILL)
+        batch = review["call_id"]
+        stopped = cli("swarm", "status", batch)
+        assert [member["state"] for member in stopped["members"]] == ["completed", "started"]
+        assert [member["engine"] for member in stopped["members"]] == ["lite", "darwin"]
+        assert script.lite_calls == script.darwin_calls == 2
+        cli("workflow", "run", run["id"], fault="hosted_feedback", status=-signal.SIGKILL)
+        assert script.lite_calls == 2 and script.darwin_calls == 3
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [prepared] = read_receipts(journal, str(workspace), batch, member=2)
+        assert not prepared["confirmation"]
+        cli("workflow", "run", run["id"], fault="after_seal", status=-signal.SIGKILL)
+        assert script.lite_calls == 2 and script.darwin_calls == 3
+        [delivered] = read_receipts(journal, str(workspace), batch, member=2)
+        assert delivered["id"] == prepared["id"] and delivered["confirmation"]["recovered"]
+    resumed = cli("workflow", "run", run["id"])
+    review = resumed["steps"]["review"]
+    assert review["state"] == "succeeded" and review["recovery"] == "sealed_swarm"
+    rows = json.loads(review["outputs"]["text"])
+    assert [row["engine"] for row in rows] == ["lite", "darwin"]
+    assert all(row["ok"] and len(row["read_receipts"]) == 1 for row in rows)
+    assert resumed["steps"]["save"]["state"] == "awaiting_approval"
+    assert (workspace / "report.txt").read_text() == "Pending\n"
+    attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+    assert len(attempts) == 5 and all(row["state"] == "settled" for row in attempts)
+    timeline = cli("swarm", "timeline", batch, "--member", "2")
+    phases = [entry for entry in timeline["worker_events"] if entry["kind"] == "attempt.started"]
+    assert len(phases) == 3 and [entry["generation"] for entry in phases] == [1, 1, 2]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")

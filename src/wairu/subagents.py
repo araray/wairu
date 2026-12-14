@@ -650,14 +650,15 @@ class SubagentRunner:
         route = self._recorded_worker.route if self._recorded_worker else None
         pool = route if isinstance(route, CodingPool) else None
         protocol = (getattr(self._llmcore, "config", {}) or {}).get("wairu", {}).get("protocol", {})
+        local_tools = self._checkout or (self._recorded_worker and (self._recorded_worker.engine or {}).get("workflow_reader"))
         dispatcher = ToolDispatcher(
             self._llmcore,
             child_session_id,
             coding_loop=self._coding_loop,
             provider=None if pool else self._provider,
             model=None if pool else self._model,
-            **({"tools": [td for td, _ in self._tool_entries]} if self._checkout else {}),
-            sources=([] if self._checkout else [source]) + (
+            **({"tools": [td for td, _ in self._tool_entries]} if local_tools else {}),
+            sources=([] if local_tools else [source]) + (
                 [self._inbox.peers] if self._inbox and self._inbox.peers else []
             ) + ([self._delegation] if self._delegation else []),
             spend_guard=self._spend_guard,
