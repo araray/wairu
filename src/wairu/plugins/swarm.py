@@ -1889,6 +1889,11 @@ class LocalSwarm:
                 edit_retries = (
                     min(self.plugin.required_edit_retry_turns, policy["iterations"] - 1) if required_edits else 0
                 )
+                path_progress_policy = False
+                if required_paths and edit_retries:
+                    from wairu.sessions.swarm_required_paths import HOSTED_REQUIRED_PATH_PROGRESS
+
+                    path_progress_policy = HOSTED_REQUIRED_PATH_PROGRESS
                 read_limit_turns = self.plugin.required_edit_read_limit_turns if edit_retries else 0
                 focus_read_rounds = self.plugin.required_edit_focus_read_rounds if edit_retries else None
                 if read_limit_turns >= policy["iterations"]:
@@ -2412,7 +2417,7 @@ class LocalSwarm:
                         **({"required_edit_read_limit_turns": read_limit_turns} if read_limit_turns else {}),
                         **({"required_edit_count_uncapped_turns": True} if count_uncapped_turns else {}),
                         **({"required_edit_focus_read_rounds": focus_read_rounds} if focus_read_rounds is not None else {}),
-                        **({"required_edit_path_progress": True} if required_paths and edit_retries else {}),
+                        **({"required_edit_path_progress": path_progress_policy} if path_progress_policy else {}),
                         **({"worker_compaction": compaction, "worker_compaction_binding": contract_digest(compaction)}
                            if compaction else {}),
                         **({"member_control": 1} if controls else {}),
@@ -2491,7 +2496,7 @@ class LocalSwarm:
                     required_edit_read_limit_turns=read_limit_turns,
                     required_edit_count_uncapped_turns=count_uncapped_turns,
                     required_edit_focus_read_rounds=focus_read_rounds,
-                    required_edit_path_progress=bool(required_paths and edit_retries),
+                    required_edit_path_progress=path_progress_policy,
                     tower_plan=_operator_submission.tower_plan if tower_launch else None,
                     tower_completed=_tower_completed if tower_launch else None,
                 )
@@ -3322,7 +3327,7 @@ class LocalSwarm:
         required_edit_read_limit_turns: int = 0,
         required_edit_count_uncapped_turns: bool = False,
         required_edit_focus_read_rounds: int | None = None,
-        required_edit_path_progress: bool = False,
+        required_edit_path_progress: bool | int = False,
         workflow_review: dict | None = None,
         tower_plan: dict | None = None,
         tower_completed=None,

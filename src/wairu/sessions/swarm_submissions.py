@@ -786,11 +786,13 @@ def operator_admission(body, workspace):
         if not assignments or assignments != marker["worktrees"]:
             raise ValueError("The writable swarm differs from its admitted worktree assignments")
     validate_required_edit_policy(body, has_required_edits=bool(marker.get("require_edit") or marker.get("member_required_edits")))
-    if "required_edit_path_progress" in body and (
-        body["required_edit_path_progress"] is not True or "required_edit_retry_turns" not in body
-        or not marker.get("member_required_edit_paths")
-    ):
-        raise ValueError("Required-path progress needs named edits and an admitted writer retry")
+    if "required_edit_path_progress" in body:
+        from wairu.sessions.swarm_required_paths import HOSTED_REQUIRED_PATH_PROGRESS
+
+        progress = body["required_edit_path_progress"]
+        if ((progress is not True and not (type(progress) is int and progress == HOSTED_REQUIRED_PATH_PROGRESS))
+                or "required_edit_retry_turns" not in body or not marker.get("member_required_edit_paths")):
+            raise ValueError("Required-path progress needs a supported policy, named edits and an admitted writer retry")
     if "require_edit" in marker:
         bindings = member_worktrees(body)
         if (marker["require_edit"] is not True or marker["version"] != 4 or len(bindings) != 1

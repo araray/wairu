@@ -1046,6 +1046,145 @@ main()
     assert reasons == expected[ending]
 
 
+@pytest.mark.parametrize("boundary", ["completion", "closed-partial", "restart", "exhausted", "owner-blocked"])
+def test_darwin_retries_missing_named_files_from_recorded_edits(tmp_path, boundary):
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    required = ["source.txt", "regression test.txt"]
+    interrupted = boundary in ("closed-partial", "restart")
+    for name in (*required, "notes.txt"):
+        (origin / name).write_text("pending\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "base")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    assignment_text = "Update the source and add the named regression."
+    remaining = f"The host has no settled net edit for {json.dumps(required[1:])}"
+    cut = f"""
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = RecordedWorkerTurn.add
+
+async def add(self, kind, key, **body):
+    result = await original(self, kind, key, **body)
+    if ({boundary!r} == "restart" and kind == "turn.opened" and {remaining!r} in body["prompt"]
+            or {boundary!r} == "closed-partial" and self.iteration == 0 and kind == "turn.closed"):
+        os.kill(os.getpid(), signal.SIGKILL)
+    return result
+
+RecordedWorkerTurn.add = add
+main()
+"""
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def edit(self, call_id, path):
+            return call_id, "patch_file", {
+                "path": path, "old_string": "pending", "new_string": "done",
+                "expected_revision": byte_revision(b"pending\n"),
+            }
+
+        def answer(self, wire):
+            phase = len(self.requests)
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            assert assignment_text in text
+            if phase == 1:
+                return "Plan:\n1. Update the source.\n2. Add the named regression.\nReasoning:\nThe change is scoped."
+            if phase == 2:
+                return self.edit("source", required[0])
+            if phase == 3:
+                if boundary == "owner-blocked":
+                    return "Final Answer: Source updated.\n\nNEEDS_ESCALATION: The owner must confirm the regression behavior."
+                if boundary == "restart":
+                    return "Final Answer: The source is updated. I will add the regression next."
+                return "Final Answer: The source is updated. GOAL_COMPLETE"
+            retry = phase >= (7 if boundary == "restart" else 4)
+            if retry:
+                assert remaining in text
+                assert "Settled evidence from the preceding Darwin turn:" in text
+            if phase == 4 or (boundary == "restart" and phase == 7):
+                return "Plan:\n1. Work on the remaining file.\nReasoning:\nUse the original assignment."
+            if boundary == "restart" and phase == 5:
+                return self.edit("notes", "notes.txt")
+            if boundary == "restart" and phase == 6:
+                return "Final Answer: Notes updated. I will add the regression next."
+            if phase == (8 if boundary == "restart" else 5):
+                if boundary == "exhausted":
+                    return "Final Answer: I still intend to add the regression."
+                names = {tool["function"]["name"] for tool in wire["tools"]}
+                assert {"patch_file", "read_file_lines"} <= names
+                return self.edit("regression", required[1])
+            assert phase == (9 if boundary == "restart" else 6)
+            return "Final Answer: Both required files are updated. GOAL_COMPLETE"
+
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile = Path(flags[1])
+        with profile.open("a") as stream:
+            stream.write(
+                "\n[wairu.swarm_darwin]\nturn_history_bytes=8192\n"
+                "[wairu.subagents]\nmax_iterations_per_child=4\nrequired_edit_retry_turns=1\n"
+                "required_edit_read_limit_turns=1\nrequired_edit_count_uncapped_turns=true\n"
+                "required_edit_focus_read_rounds=0\n"
+            )
+
+        def run(*args, stopped=False):
+            launcher = (sys.executable, "-B", "-c", cut) if stopped else (entry,)
+            code, expired, out, err = fixture.invoke(launcher[0], [*launcher[1:], *flags[:2], *args], env, origin, 90)
+            assert not expired and code == (-signal.SIGKILL if stopped else 0), (
+                (out + err).decode(errors="replace"), writer.failures,
+            )
+            assert not writer.failures, writer.failures
+            return None if stopped else json.loads(out)
+
+        prepared = run("worktree", "create", str(checkout), "--target", "main", "--owns", required[0],
+                       "--owns", required[1], "--owns", "notes.txt")
+        outcome = run(
+            "swarm", "run", "--task", assignment_text, "--model", f"deepseek:{fixture.MODEL}",
+            "--worktree", f"1={prepared['assignment']}", "--member-engine", "1=darwin",
+            "--require-edit-path", f"1={required[0]}", "--require-edit-path", f"1={required[1]}",
+            stopped=interrupted,
+        )
+        if interrupted:
+            assert len(writer.requests) == (6 if boundary == "restart" else 3)
+            assert (checkout / required[1]).read_text() == "pending\n"
+            [batch] = run("swarm", "list")
+            profile.write_text(profile.read_text().replace("required_edit_retry_turns=1", "required_edit_retry_turns=0")
+                               .replace("required_edit_read_limit_turns=1", "required_edit_read_limit_turns=0")
+                               .replace("turn_history_bytes=8192", "turn_history_bytes=0"))
+            outcome = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        [member] = outcome["members"]
+        result = member["result"]
+        assert len(writer.requests) == {
+            "completion": 6, "closed-partial": 6, "restart": 9, "exhausted": 5, "owner-blocked": 3,
+        }[boundary]
+        assert (checkout / required[0]).read_text() == "done\n"
+        completed = boundary in ("completion", "closed-partial", "restart")
+        assert (checkout / required[1]).read_text() == ("done\n" if completed else "pending\n")
+        assert [edit["path"] for edit in result["required_edits"]["edits"]] == (required if completed else required[:1])
+        assert result["iterations"] == {
+            "completion": 2, "closed-partial": 2, "restart": 3, "exhausted": 2, "owner-blocked": 1,
+        }[boundary]
+        assert member["state"] == ("completed" if completed else "failed")
+        if not completed:
+            assert result["required_edits"]["missing"] == required[1:]
+            assert result["error"] == (
+                "subagent requested escalation" if boundary == "owner-blocked"
+                else "The writer did not settle every required file edit"
+            )
+
+
 @pytest.mark.parametrize(
     ("history_turns", "boundary"),
     [(1, "saved-plan"), (3, "saved-plan"), (3, "closed-interim"), (3, "closed-terminal"),

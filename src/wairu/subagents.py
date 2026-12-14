@@ -753,18 +753,18 @@ class SubagentRunner:
         repair_focus = False
         retrying_boundary_argument = False
         focus_darwin_edit = False
+        from wairu.sessions.swarm_required_paths import worker_progress_paths
+
+        lite_worker = self._recorded_worker is not None and self._recorded_worker.engine is None
+        required_paths = worker_progress_paths(self._recorded_worker) if has_worktree_editor else ()
         edit_retry_limit = (
             self._recorded_worker.required_edit_retry_turns
-            if has_worktree_editor and self._recorded_worker and self._recorded_worker.engine is None
+            if has_worktree_editor and (lite_worker or required_paths)
             else 0
         )
         edit_retries = 0
         edit_recorded = False
         require_unchanged_checkout = False
-        required_paths = (
-            self._checkout.required_edit_paths
-            if edit_retry_limit and self._checkout.required_edit_path_progress else ()
-        )
         pending_paths = list(required_paths)
         path_images = []
         best_path_count = 0
@@ -772,7 +772,7 @@ class SubagentRunner:
         read_limit = self._recorded_worker.required_edit_read_limit_turns if edit_retry_limit else 0
         count_uncapped_turns = read_limit and self._recorded_worker.required_edit_count_uncapped_turns
         read_limit_hits = 0
-        focus_reads = self._recorded_worker.required_edit_focus_read_rounds if edit_retry_limit else None
+        focus_reads = self._recorded_worker.required_edit_focus_read_rounds if lite_worker and edit_retry_limit else None
         if focus_reads is not None:
             focus_reads = min(focus_reads, self._max_tool_rounds - 1)
 
@@ -807,7 +807,8 @@ class SubagentRunner:
                         assignment=description,
                         protocol=protocol, iteration_limit=iteration_limit,
                         retrying_boundary_argument=retrying_boundary_argument,
-                        previous_edit=edit_recorded if edit_retry_limit else None,
+                        previous_edit=edit_recorded if lite_worker and edit_retry_limit else None,
+                        progress_paths=required_paths,
                         require_unchanged_checkout=require_unchanged_checkout,
                         focus_darwin_edit=focus_darwin_edit,
                         edit_focus_read_rounds=(
@@ -1207,7 +1208,8 @@ class SubagentRunner:
     async def _run_recorded_worker_turn(self, dispatcher, iteration, prompt, system, previous_output, *, prefix,
                                         iteration_limit, assignment, repair_input=None, protocol=None, edit_focus_read_rounds=None,
                                         retrying_boundary_argument=False, previous_edit: bool | None = None,
-                                        require_unchanged_checkout: bool = False, focus_darwin_edit: bool = False):
+                                        require_unchanged_checkout: bool = False, focus_darwin_edit: bool = False,
+                                        progress_paths=()):
         from wairu.sessions.coding_archive import storage_binding
         from wairu.sessions.coding_receipts import UnsettledTurn
         from wairu.sessions.swarm_draft_checks import (
@@ -1220,13 +1222,8 @@ class SubagentRunner:
         from wairu.sessions.swarm_required_paths import worker_turn_path_images
 
         receipts = self._recorded_worker.turn(iteration)
-        paths = (
-            self._checkout.required_edit_paths
-            if previous_edit is not None and self._checkout.required_edit_path_progress else ()
-        )
-
         def path_images():
-            return tuple(worker_turn_path_images(receipts, self._checkout.root, paths)) if paths else ()
+            return tuple(worker_turn_path_images(receipts, self._checkout.root, progress_paths)) if progress_paths else ()
 
         generation = self._recorded_worker.generation_budget
         receipts.cutoff = self._cutoff

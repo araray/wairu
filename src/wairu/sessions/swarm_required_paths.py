@@ -13,6 +13,7 @@ from wairu.sessions.required_edits import (
 )
 
 MISSING_REQUIRED_PATH_EDITS = "The writer did not settle every required file edit"
+HOSTED_REQUIRED_PATH_PROGRESS = 2
 
 
 def validate_required_paths(selections, count):
@@ -36,6 +37,16 @@ def validate_required_path_grants(selections, bindings, required):
 
 def assigned_required_paths(opened, ordinal):
     return opened.get("operator_submission", {}).get("member_required_edit_paths", {}).get(str(ordinal), [])
+
+
+def worker_progress_paths(worker):
+    checkout = worker.checkout if worker else None
+    if checkout is not None and worker.required_edit_retry_turns and (
+        checkout.required_edit_path_progress == HOSTED_REQUIRED_PATH_PROGRESS
+        or (checkout.required_edit_path_progress is True and worker.engine is None)
+    ):
+        return checkout.required_edit_paths
+    return ()
 
 
 def worker_turn_path_images(turn, root, paths):
