@@ -2558,9 +2558,12 @@ reviewer and press **o** for its saved finding. If launch stops before admission
 press **s** to read the job's stderr. **Esc** returns to chat while reviews continue.
 You can reopen queued or unsuccessful launches from `/swarm`.
 In either REPL, `/swarm status BATCH` also reports the original conversation's
-queued, stopped, or interrupted launch before a roster exists. The report
-includes the job ID and the `/jobs read JOB stderr` command for its diagnostics.
-An unknown outcome means Wairu lost the supervisor before it could record the exit.
+queued, stopped, or interrupted launch before a roster exists. If it says
+**Swarm launch never started**, use `/swarm relaunch BATCH` to submit the saved
+job to the supervisor again. Wairu keeps the original job, assignments, routes and
+budget and checks the launch when it runs. `/jobs stop JOB` cancels the saved launch.
+For stopped launches or unknown outcomes, follow the reported
+`/jobs read JOB stderr` command to inspect what the supervisor recorded.
 
 In AVUI, `/swarm launch` with no assignments opens a draft. Enter one
 assignment or separate distinct assignments with a blank line. Use Ctrl+J to

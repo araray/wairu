@@ -703,6 +703,9 @@ def _swarm_launch_report(batch, job):
     from wairu.sessions.process_jobs import ACTIVE_JOB_STATES
 
     state = job["state"]
+    if job.get("swarm_relaunchable"):
+        return (f"Swarm launch never started · {batch}\nJob {job['id']}\n"
+                f"Use /swarm relaunch {batch} to start the saved launch.")
     if state == "unknown":
         label = "Swarm launch outcome unknown"
     elif state in ACTIVE_JOB_STATES:

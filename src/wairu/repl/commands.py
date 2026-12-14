@@ -2638,6 +2638,7 @@ class REPLCommandHandler:
             '/swarm follow WORKER "INSTRUCTION" [--engine lite|darwin] [--require-edit] '
             '[--draft-check NAME | --verification RUN_ID [--recheck]] [--member-timeout SECONDS] [--request-id UUID]\n'
             "/swarm retry BATCH --generation G --member N [--retry-unknown]    Retry owned background workers\n"
+            "/swarm relaunch BATCH    Start an owned launch whose supervisor never began\n"
             "/swarm status [BATCH]\n"
             "/swarm list [--before BATCH]    List saved batches in this workspace\n"
             "/swarm watch [BATCH|history]    Open the active roster, a saved roster or workspace history in AVUI.\n"
@@ -2679,7 +2680,7 @@ class REPLCommandHandler:
         options=(
             "address", "assignment", "brief", "broadcast", "commit", "compare", "continue", "diff", "find", "follow",
             "launch", "lineage", "list", "off", "on", "pause", "pick", "presets", "preview-memory", "recover", "recovery",
-            "research-findings", "result", "resume", "retry", "roles",
+            "relaunch", "research-findings", "result", "resume", "retry", "roles",
             "settle", "status", "steer", "stop", "task", "timeline", "tree", "usage", "watch",
         ),
     )
@@ -2714,7 +2715,8 @@ class REPLCommandHandler:
         if fields and (
             fields[0].lower() in {
                 "assignment", "brief", "commit", "compare", "continue", "diff", "find",
-                "launch", "list", "follow", "pause", "preview-memory", "recovery", "research-findings", "retry", "result", "settle",
+                "launch", "list", "follow", "pause", "preview-memory", "recovery", "relaunch", "research-findings",
+                "retry", "result", "settle",
             }
             or (len(fields) == 2 and fields[0].lower() == "status")
         ):

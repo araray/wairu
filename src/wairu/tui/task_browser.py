@@ -364,11 +364,15 @@ class TaskBrowser(Stack):
             raise
         if not row["active"]:
             self._stop_watch()
-        state = f"Waiting for swarm admission · {row['label']}" if row["active"] else f"Swarm launch stopped · {row['label']}"
+        launch_state = "Waiting for swarm admission" if row["active"] else f"Swarm {row['state']}"
+        state = f"{launch_state} · {row['label']}"
         if row["returncode"] is not None:
             state += f" · exit {row['returncode']}"
         self._menu([{"id": batch, "label": state}], batch)
-        self._show_detail(f"Job {job}")
+        detail = f"Job {job}"
+        if row["state"] == "launch never started":
+            detail += f"\nUse /swarm relaunch {batch} from chat."
+        self._show_detail(detail)
         self.hint.set_text(self._launch_actions())
 
     def _stop_watch(self):

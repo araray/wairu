@@ -103,9 +103,29 @@ async def operator_swarm_command(session, action: str, arguments: str) -> str:
             retry_operator_swarm, arguments, owner=session.session_id, config_path=session.config_path,
             credential_session=session,
         )
+    if action == "relaunch":
+        return await asyncio.to_thread(relaunch_operator_swarm, arguments, owner=session.session_id)
     from wairu.sessions.swarm_view import swarm_batch_report
 
     return await asyncio.to_thread(swarm_batch_report, action, arguments, conversation=session.session_id)
+
+
+def relaunch_operator_swarm(arguments, *, owner):
+    from wairu.sessions.swarm_submissions import operator_manifest
+
+    try:
+        batch = UUID(arguments.strip()).hex
+    except ValueError:
+        raise ValueError("Use /swarm relaunch BATCH with the complete batch ID.") from None
+    jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
+    job = jobs.swarm_launch_job(batch)
+    if job is None:
+        raise ValueError("No matching background swarm job in this conversation.")
+    if operator_manifest(jobs.session_journal, jobs.workspace, batch) is not None:
+        return f"Swarm {batch} already has a roster. Use /swarm status {batch}."
+    if jobs.relaunch_swarm(job["id"], batch):
+        return f"Relaunched background swarm {batch} · job {job['id']}\nUse /swarm status {batch} for progress."
+    return f"Background swarm {batch} is already queued or running. Use /swarm status {batch}."
 
 
 def background_swarm_budget(session) -> str | None:

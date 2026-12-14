@@ -137,8 +137,16 @@ class ConversationTasks:
     @staticmethod
     def _launch_row(batch, job):
         active = job["state"] in ACTIVE_JOB_STATES
+        if active:
+            state = "awaiting admission"
+        elif job.get("swarm_relaunchable"):
+            state = "launch never started"
+        elif job["state"] == "unknown":
+            state = "launch outcome unknown"
+        else:
+            state = "launch stopped"
         return {
-            "kind": "swarm", "id": batch, "state": "awaiting admission" if active else "launch stopped",
+            "kind": "swarm", "id": batch, "state": state,
             "label": f"Job {job['state'].replace('_', ' ')}", "active": active, "created": job["created"],
             "job_id": job["id"], "unadmitted": True, "returncode": job["returncode"],
         }

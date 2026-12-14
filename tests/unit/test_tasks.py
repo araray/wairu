@@ -1,5 +1,6 @@
 """Conversation task discovery uses recorded scope and coordinator liveness."""
 
+import asyncio
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -7,7 +8,7 @@ import pytest
 
 from wairu.repl.commands import REPLCommandHandler
 from wairu.sessions.journal import SessionJournal, default_journal
-from wairu.sessions.process_jobs import ProcessJobs
+from wairu.sessions.process_jobs import START_GRACE, ProcessJobs
 from wairu.sessions.swarm_receipts import SwarmReceipts
 from wairu.sessions.tasks import ConversationTasks
 
@@ -72,3 +73,61 @@ async def test_repl_status_reports_only_this_conversations_unadmitted_job(tmp_pa
     monkeypatch.chdir(tmp_path / "other-workspace")
     assert await owner.handle(command)
     assert job not in capsys.readouterr().out
+
+
+async def test_repl_relaunches_only_an_unstarted_background_swarm(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    launches = []
+    monkeypatch.setattr(ProcessJobs, "_launch_supervisor", lambda _, job_id, **__: launches.append(job_id))
+    owner = REPLCommandHandler(SimpleNamespace(session_id="owner"))
+    other = REPLCommandHandler(SimpleNamespace(session_id="other"))
+    jobs = ProcessJobs(default_journal(), tmp_path, "owner")
+
+    def queue():
+        batch = uuid4().hex
+        job = jobs.start(["unused"], swarm_review={"batch": batch, "sha256": "0" * 64})["job_id"]
+        return batch, job
+
+    def expire(job):
+        with jobs.journal.transaction(write=True) as db:
+            db.execute("UPDATE local_jobs SET created=created-? WHERE id=?", (2 * START_GRACE, job))
+
+    batch, job = queue()
+    expire(job)
+    assert await owner.handle(f"/swarm status {batch}")
+    assert f"/swarm relaunch {batch}" in capsys.readouterr().out
+
+    command = f"/swarm relaunch {batch}"
+    assert await other.handle(command)
+    assert job not in capsys.readouterr().out
+    with jobs.worker_lease(job):
+        assert await owner.handle(command)
+        assert "already queued or running" in capsys.readouterr().out
+    assert launches == [job]
+    assert await owner.handle(command)
+    assert "Relaunched background swarm" in capsys.readouterr().out
+    assert await owner.handle(command)
+    assert "already queued or running" in capsys.readouterr().out
+    assert launches == [job, job]
+
+    started_batch, started = queue()
+    assert jobs.begin(started)
+    assert await owner.handle(f"/swarm relaunch {started_batch}")
+    assert "only relaunch an unstarted" in capsys.readouterr().out
+
+    stopped_batch, stopped = queue()
+    expire(stopped)
+    assert jobs.stop(stopped)["state"] == "cancelled"
+    assert await owner.handle(f"/swarm relaunch {stopped_batch}")
+    assert "only relaunch an unstarted" in capsys.readouterr().out
+    assert launches == [job, job, started, stopped]
+
+    concurrent_batch, concurrent_job = queue()
+    expire(concurrent_job)
+    results = await asyncio.gather(
+        asyncio.to_thread(jobs.relaunch_swarm, concurrent_job, concurrent_batch),
+        asyncio.to_thread(jobs.relaunch_swarm, concurrent_job, concurrent_batch),
+    )
+    assert sorted(results) == [False, True]
+    assert launches[-2:] == [concurrent_job, concurrent_job]

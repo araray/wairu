@@ -27,7 +27,7 @@ from wairu.repl.swarm_launch import (
     retry_operator_swarm,
 )
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError, ProcessJobs
+from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, START_GRACE, JobError, ProcessJobs
 from wairu.sessions.swarm_job_results import read_job_swarm_result, wait_for_swarm
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_submissions import (
@@ -1947,6 +1947,100 @@ def test_avui_launches_a_reviewed_pool_without_a_chat_model(tmp_path, monkeypatc
             [settled] = balance["attempts"]
             assert settled["state"] == "settled" and settled["quote"]["configured_instance"] == "deepseek"
             assert balance["held"] == 0
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["original-manifest", "changed-manifest"])
+def test_avui_relaunches_an_unstarted_background_swarm_after_host_exit(tmp_path, monkeypatch, changed):
+    pytest.importorskip("avui")
+    wairu = Path(sys.executable).with_name("wairu")
+    if not wairu.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from wairu.sessions.spending import BudgetLedger
+
+    class Review(Script):
+        def answer(self, body):
+            assert "Review the parser" in body["messages"][-1]["content"]
+            return "Parser reviewed. GOAL_COMPLETE"
+
+    with replacement.serve(script := Review()) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        env["TERM"] = "xterm-256color"
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().replace('default_provider="deepseek"', 'default_provider="offline-startup"'))
+        workspace = str(tmp_path.resolve())
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, workspace)
+        budget = ledger.create(1_000_000_000, 200)
+        jobs = ProcessJobs(journal, workspace, "owner")
+        manifest = tmp_path / "review.json"
+        spec = {"description": "Saved review", "prompt_template": "{{item}}", "items": ["Review the parser."],
+                "model": f"deepseek/{replacement.MODEL}"}
+        manifest.write_text(json.dumps(spec))
+        request = uuid4().hex
+        batch = OperatorSubmission.bind(workspace, request, spec, budget).batch
+
+        # Cut the submitting process after its job commit and before supervisor spawn.
+        interrupted = """
+import os
+import sys
+from pathlib import Path
+from wairu.repl.swarm_launch import launch_operator_swarm
+from wairu.sessions.process_jobs import ProcessJobs
+ProcessJobs._launch_supervisor = lambda *args, **kwargs: os._exit(91)
+launch_operator_swarm(sys.argv[2], owner="owner", config_path=Path(sys.argv[1]), inherited_budget=None)
+"""
+        launch_args = f"--manifest review.json --request-id {request} --budget {budget}"
+        cut = subprocess.run([sys.executable, "-B", "-c", interrupted, str(profile), launch_args],
+                             cwd=tmp_path, env=env, capture_output=True, timeout=45)
+        assert cut.returncode == 91, cut.stderr.decode()
+        [original] = jobs.list()
+        assert original["swarm_batch"] == batch and original["started"] is None
+        assert not script.requests and not journal.streams(workspace, "swarm")
+        with jobs.journal.transaction(write=True) as db:
+            db.execute("UPDATE local_jobs SET created=created-? WHERE id=?", (2 * START_GRACE, original["id"]))
+        if changed:
+            manifest.write_text(json.dumps({**spec, "items": ["Review the network client."]}))
+
+        command = [str(wairu), "--config", str(profile), "run", "--engine", "lite",
+                   "--tui-backend", "avui", "--session", "owner"]
+        with Peer(command, env, tmp_path, 90, tmp_path / "relaunch-terminal.log", screen=True) as peer:
+            peer.visible("No active model.")
+            peer.send(f"/swarm status {batch}\r".encode())
+            peer.visible("Swarm launch never started", f"/swarm relaunch {batch}")
+            peer.send(f"/swarm relaunch {batch}\r".encode())
+            peer.visible("Relaunched background swarm", original["id"])
+            deadline = time.monotonic() + 45
+            while (job := jobs.inspect(original["id"]))["state"] in ACTIVE_JOB_STATES:
+                assert time.monotonic() < deadline, job
+                time.sleep(.1)
+            peer.send(f"/swarm status {batch}\r".encode())
+            if changed:
+                peer.visible("Swarm launch stopped", "exit 2")
+            else:
+                peer.visible("Member 1 · completed")
+                peer.send(f"/swarm relaunch {batch}\r".encode())
+                peer.visible("already has a roster")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        assert len(jobs.list()) == 1
+        balance = ledger.status(budget, attempts=True)
+        if changed:
+            assert job["returncode"] == 2
+            assert b"manifest changed after launch" in jobs.read(job["id"], "stderr", 0, 4096)[1]
+            assert not journal.streams(workspace, "swarm") and not balance["attempts"] and not script.requests
+        else:
+            assert job["returncode"] == 0
+            roster = read_swarm(journal, workspace, batch)
+            assert roster["budget_id"] == budget and roster["state"] == "completed"
+            assert len(script.requests) == 1 and not script.failures
+            [settled] = balance["attempts"]
+            assert settled["state"] == "settled" and balance["held"] == 0
 
 
 @pytest.mark.parametrize(("backend", "retry_fails"),

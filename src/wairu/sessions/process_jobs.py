@@ -259,6 +259,8 @@ class ProcessJobs:
         if include_sample and data["state"] in {"running", "stopping"} and "process_sample" in row.keys():
             if sample := self._fresh_process_sample(row["process_sample"]):
                 data["process_sample"] = sample
+        if data["state"] == "unknown" and self._unstarted_swarm(row):
+            data["swarm_relaunchable"] = True
         return data
 
     @staticmethod
@@ -281,12 +283,17 @@ class ProcessJobs:
         return row["created"]
 
     @staticmethod
-    def _unstarted_foreground(row):
+    def _unstarted(row):
         return (
-            "foreground_turn" in row.keys() and row["foreground_turn"] is not None
-            and row["state"] in ("queued", "unknown") and row["started"] is None and row["finished"] is None
+            row["state"] in ("queued", "unknown") and row["started"] is None and row["finished"] is None
             and not row["cancel_requested"]
         )
+
+    def _unstarted_foreground(self, row):
+        return "foreground_turn" in row.keys() and row["foreground_turn"] is not None and self._unstarted(row)
+
+    def _unstarted_swarm(self, row):
+        return "swarm_review" in row.keys() and row["swarm_review"] is not None and self._unstarted(row)
 
     def _row(self, db, job_id):
         row = db.execute("SELECT * FROM local_jobs WHERE id=?", (job_id,)).fetchone()
@@ -440,14 +447,37 @@ class ProcessJobs:
                 raise JobError("Current shell policy differs from the queued command's shell")
             if before_launch is not None:
                 before_launch(db)
-            self._check_start_capacity(db, job_id)
-            db.execute(
-                "UPDATE local_jobs SET state='queued', detail=NULL, launch_retry_at=? WHERE id=?",
-                (time.time(), job_id),
-            )
+            self._requeue_supervisor(db, job_id)
         # A delayed first supervisor and this one must both acquire the job lease
         # and atomically change queued to running before they can run the command.
         self._launch_supervisor(job_id, env=env)
+
+    def relaunch_swarm(self, job_id, batch):
+        """Reissue the same scoped job only when no supervisor began execution."""
+        if not self.owner:
+            raise JobError("Relaunch the swarm from its submitting conversation.")
+        with self._db(write=True) as db:
+            row = self._row(db, job_id)
+            if row["swarm_review"] is None or json.loads(row["swarm_review"])["batch"] != batch:
+                raise JobError("The background job is bound to a different swarm.")
+            if self._view(row, refresh=False)["state"] in ACTIVE_JOB_STATES:
+                return False
+            if not self._unstarted_swarm(row):
+                raise JobError(
+                    f"You can only relaunch an unstarted, uncancelled swarm job. Use /jobs read {job_id} stderr."
+                )
+            if row["state"] == "unknown" and self._alive(job_id):
+                return False
+            self._requeue_supervisor(db, job_id)
+        self._launch_supervisor(job_id)
+        return True
+
+    def _requeue_supervisor(self, db, job_id):
+        self._check_start_capacity(db, job_id)
+        db.execute(
+            "UPDATE local_jobs SET state='queued', detail=NULL, launch_retry_at=? WHERE id=?",
+            (time.time(), job_id),
+        )
 
     @staticmethod
     def _admission(row):
@@ -738,7 +768,7 @@ class ProcessJobs:
                 if row["detached_at"] is not None:
                     return self._view(row, refresh=False)
             state = self._view(row, refresh=False)["state"]
-            if state == "queued" or self._unstarted_foreground(row):
+            if state == "queued" or self._unstarted_foreground(row) or self._unstarted_swarm(row):
                 db.execute("""UPDATE local_jobs SET state='cancelled', cancel_requested=1, finished=?,
                               detail='Stopped before launch.' WHERE id=?""", (time.time(), job_id))
             elif state == "running":
