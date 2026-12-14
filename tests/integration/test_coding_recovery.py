@@ -5801,11 +5801,15 @@ def test_resume_launches_the_original_queued_verifier_after_a_host_crash(workspa
 
     from wairu.sessions.process_jobs import ProcessJobs, START_GRACE
 
+    (workspace / "finish-after-check").write_text("passed")
     with (workspace / "fixture.toml").open("a") as config:
-        config.write("\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\n")
+        config.write("\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\n"
+                     "\n[wairu.protocol]\nfinish_after_check=true\n")
     verifier = workspace / "verify.py"
     verifier.write_text('import os\nassert "OPENAI_API_KEY" not in os.environ\n' + verifier.read_text())
-    turn = interrupted(workspace, cut)
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    flags = ["--require-check", command, "--reserve-check-round", "--max-tool-rounds", "8"]
+    turn = interrupted(workspace, cut, launch_options=flags)
     jobs = ProcessJobs(turn.journal, turn.workspace, f"headless-{turn.id}")
     [queued] = jobs.list()
     job = queued["id"]
@@ -5833,6 +5837,7 @@ def test_resume_launches_the_original_queued_verifier_after_a_host_crash(workspa
     code, payload, stderr = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 0, (payload, stderr)
     assert payload["response"] == "Verified the edit."
+    assert payload["required_check"]["status"] == "passed"
     [summary] = [row for row in payload["tool_calls"] if row["name"] == "run_command"]
     assert (summary["ok"], summary["exit_code"], summary["job_id"]) == (True, 0, job)
     [settled] = jobs.list()
