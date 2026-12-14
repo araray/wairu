@@ -819,7 +819,7 @@ main()
             assert snapshot["verifier_hook_due"] and snapshot["recovery"]["kind"] == "resume"
             profile.write_text(original + "timeout = 9\n")
             refused = invoke(workspace, env, profile, *resume)
-            assert refused.returncode == 1 and "original post-tool hook" in refused.stderr
+            assert refused.returncode == 1 and "tool authority changed" in refused.stderr
             assert not observer.exists()
             profile.write_text(original)
         else:
