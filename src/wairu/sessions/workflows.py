@@ -7,6 +7,7 @@ import os
 import re
 import time
 import uuid
+from copy import copy
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -88,7 +89,6 @@ from wairu.sessions.workflow_plan import (
     INDEX_RANKED,
     MAPPED_MODEL_TOOLS,
     MAX_MAPPED_ITEMS,
-    MAX_REVIEW_MEMBERS,
     MAX_STEPS,
     OUTPUT_TYPES,
     PATCH,
@@ -112,7 +112,13 @@ from wairu.sessions.workflow_programs import (
     require_binding,
     verify_binding_event,
 )
-from wairu.sessions.workflow_swarms import prepare_review, review_policy, run_review
+from wairu.sessions.workflow_review_policy import DEFAULT_REVIEW_MEMBERS, review_profile
+from wairu.sessions.workflow_swarms import (
+    prepare_review,
+    review_policy,
+    review_reader_allowed,
+    run_review,
+)
 
 if TYPE_CHECKING:
     from wairu.plugins.builtin.files import FilesPlugin
@@ -152,8 +158,26 @@ class WorkflowTools:
         self.has_tool_hooks = bool(
             self.hooks and (self.hooks.has_pre_tool or self.hooks.has_post_tool)
         )
-        self.discovery_limit = min(files.max_glob_results, MAX_REVIEW_MEMBERS)
-        discovery = tools.get(GLOB)
+        self._set_discovery_limit(DEFAULT_REVIEW_MEMBERS)
+        self.digest = contract_digest(
+            {
+                "version": 1,
+                "file_plugin_version": files.version,
+                "roots": files.allowed_dirs,
+                "owner_uid": os.geteuid() if hasattr(os, "geteuid") else None,
+                "max_read_chars": files.max_read_size,
+                "hooks": hooks,
+                "tools": {
+                    name: [td.parameters, td.requires_approval, td.risk_level]
+                    for name, td in tools.items()
+                    if name != GLOB
+                },
+            }
+        )
+
+    def _set_discovery_limit(self, max_members: int):
+        self.discovery_limit = min(self.files.max_glob_results, max_members)
+        discovery = self.tools.get(GLOB)
         self.discovery_digest = (
             contract_digest(
                 {
@@ -171,21 +195,14 @@ class WorkflowTools:
             if discovery and self.discovery_limit > 0
             else None
         )
-        self.digest = contract_digest(
-            {
-                "version": 1,
-                "file_plugin_version": files.version,
-                "roots": files.allowed_dirs,
-                "owner_uid": os.geteuid() if hasattr(os, "geteuid") else None,
-                "max_read_chars": files.max_read_size,
-                "hooks": hooks,
-                "tools": {
-                    name: [td.parameters, td.requires_approval, td.risk_level]
-                    for name, td in tools.items()
-                    if name != GLOB
-                },
-            }
-        )
+
+    def for_review(self, profile: dict | None) -> WorkflowTools:
+        max_members = DEFAULT_REVIEW_MEMBERS if profile is None else profile["max_members"]
+        if min(self.files.max_glob_results, max_members) == self.discovery_limit:
+            return self
+        scoped = copy(self)
+        scoped._set_discovery_limit(max_members)
+        return scoped
 
     @classmethod
     async def load(cls, root: Path, config: dict) -> WorkflowTools:
@@ -221,6 +238,15 @@ class WorkflowTools:
     @property
     def swarm_policy(self) -> dict:
         return review_policy(self._swarm_settings)
+
+    @property
+    def swarm_review_profile(self) -> dict:
+        return review_profile(self._swarm_settings)
+
+    @property
+    def swarm_reader_allowed(self) -> bool:
+        reader = self.tools.get(READ)
+        return bool(reader and not reader.requires_approval and review_reader_allowed(self._swarm_settings))
 
     def target(self, value: str) -> str:
         if not value.strip() or "\x00" in value:
@@ -346,7 +372,7 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
     editor_mode = plan.get("program_editor")
     version = plan_version(
         plan["steps"], model="model" in plan, jobs=jobs, program_owner=owner, program_editor=editor_mode,
-        council=plan.get("council"),
+        council=plan.get("council"), swarm_review=plan.get("swarm_review"),
     )
     if plan.get("version") != version or plan.get("sha256") != contract_digest(
         {k: v for k, v in plan.items() if k != "sha256"}
@@ -411,7 +437,10 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
             if validate := _ROSTER_RECEIPTS.get(spec["tool"]):
                 if record["state"] != "running" or set(body.get("outputs", ())) != set(spec["exports"]):
                     raise ValueError("Roster settlement lacks its exact request and exports")
-                validate(body.get("collection"), body["outputs"], record["request"]["arguments"], workspace)
+                validate(
+                    body.get("collection"), body["outputs"], record["request"]["arguments"], workspace,
+                    max_items=plan.get("swarm_review", {}).get("max_members", DEFAULT_REVIEW_MEMBERS),
+                )
         _apply(outcomes, body)
     last = events[-1]
     return {
@@ -701,6 +730,7 @@ class Workflows:
                     await self._yield_occurrence(writer, run["steps"])
                     return self.show(run_id)
                 return run
+            host = host.for_review(plan.get("swarm_review"))
             if plan["runtime"] != host.digest or (
                 "discovery_runtime" in plan and plan["discovery_runtime"] != host.discovery_digest
             ):
@@ -1050,6 +1080,7 @@ class Workflows:
                     search_grant = discovery.get("index", {}).get("search_id")
                 request = await asyncio.to_thread(
                     prepare_review, host, arguments, plan["model"], discovery=discovery, expected_revisions=pins,
+                    profile=plan.get("swarm_review"),
                 )
             elif tool == PRESENT:
                 request = await asyncio.to_thread(prepare_present, host, arguments)
@@ -1368,9 +1399,9 @@ class Workflows:
                 reason=(result.get("error") or payload.get("error") or "tool_failed")[:1024],
             )
             return
-        await self._settle(writer, outcomes, step, payload, recovery=recovery)
+        await self._settle(writer, outcomes, step, payload, recovery=recovery, discovery_limit=host.discovery_limit)
 
-    async def _settle(self, writer, outcomes, step, payload, *, recovery):
+    async def _settle(self, writer, outcomes, step, payload, *, recovery, discovery_limit=DEFAULT_REVIEW_MEMBERS):
         if step["tool"] == READ and "text" in step["exports"]:
             payload = {
                 **payload,
@@ -1391,7 +1422,10 @@ class Workflows:
             return
         tool = step["tool"]
         if validate := _ROSTER_RECEIPTS.get(tool):
-            validate(payload.get("collection"), outputs, outcomes[step["id"]]["request"]["arguments"], self.workspace)
+            validate(
+                payload.get("collection"), outputs, outcomes[step["id"]]["request"]["arguments"], self.workspace,
+                max_items=discovery_limit,
+            )
         await self._save(
             writer,
             outcomes,

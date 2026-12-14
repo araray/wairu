@@ -559,6 +559,11 @@ warn_usd = 0.0
 # Opt in separately for recorded swarm workers. A model summary uses one
 # pinned native destination and the explicitly selected workspace budget.
 # [wairu.subagents]
+# max_parallel = 3                       # Concurrent workers in one Swarm, including a workflow review.
+# workflow_max_members = 16              # Raise up to the native roster limit (128).
+# workflow_max_iterations_per_child = 3 # Also bound by max_iterations_per_child.
+# workflow_timeout_seconds = 180         # Deadline for each workflow review generation.
+# workflow_report_bytes = 32768          # JSON export limit. Full findings stay in the native Swarm.
 # research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read", "research_report_page", "research_claim", "research_read_claim"]
 # max_tool_rounds_per_iteration = 6
 # required_edit_retry_turns = 1  # focus Lite writers after stalled edits or output cutoffs, zero disables

@@ -10305,13 +10305,34 @@ pattern is case-sensitive and relative to `path`, which defaults to `.`.
 Use `/` between components, `*` and `?` within a component, and `**` for
 zero or more directories. Discovery skips hidden entries and symbolic
 links beneath the search directory. If there are no matches, the review
-skips. A single match creates one reviewer. If discovery exceeds its
-16-file maximum, a lower configured `max_glob_results` limit, or the
-scan bounds, use a narrower path or pattern.
+skips. A single match creates one reviewer. Discovery uses the profile's
+`workflow_max_members` limit, 16 by default, and honors a lower
+`max_glob_results` setting. A roster above either limit or the scan bounds
+fails without publishing a partial list.
 
 The workflow reuses a recorded roster after a restart. Open a new run
 to include files added since discovery. If any offered file changes
 before swarm admission, the approval cannot start that batch.
+
+To review up to 60 files with eight concurrent workers, set the capacity
+in your Wairu profile before opening the workflow.
+
+```toml
+[wairu.subagents]
+max_parallel = 8
+workflow_max_members = 60
+workflow_max_iterations_per_child = 4
+workflow_timeout_seconds = 300
+workflow_report_bytes = 24000
+```
+
+The plan retains these settings across approval and restart. The shared
+route capacity, file grants and workspace budget still apply. Each
+reviewer can read only its pinned file. The `text` export keeps one row
+per reviewer and can shorten findings to fit. The native child identified
+by `batch` retains the full findings and read receipts. When passing
+`text` to a model or Council step, leave room in that step's input for its
+own instructions and JSON encoding.
 
 #### Map native file operations over a discovered roster
 

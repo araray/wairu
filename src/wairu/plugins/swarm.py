@@ -48,7 +48,7 @@ from wairu.sessions.swarm_index import (
 )
 from wairu.sessions.swarm_source import REVIEW_SOURCE_RECEIPTS, bind_review_files, reviewed_commits
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message, withdraw_message
-from wairu.sessions.swarm_member_limits import check_member_timeout
+from wairu.sessions.swarm_member_limits import MAX_MEMBERS, check_member_timeout
 from wairu.sessions.swarm_parent import (
     board_draft_bindings,
     foreground_draft_bindings,
@@ -166,7 +166,6 @@ if TYPE_CHECKING:
     from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
-MAX_MEMBERS = 128
 GENERATION_SECONDS = 2 * 60 * 60
 ITEM = "{{item}}"
 _OMITTED = object()

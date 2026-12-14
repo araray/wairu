@@ -160,7 +160,7 @@ async def _prepare(
     from wairu.sessions.spending import BudgetLedger
     from wairu.sessions.tool_dispatch import _unique_json_fields
     from wairu.sessions.workflow_models import DEFAULT_OUTPUT_TOKENS, enroll_model, route_parts
-    from wairu.sessions.workflow_plan import MAX_DEFINITION_BYTES, PROGRAM, compile_workflow
+    from wairu.sessions.workflow_plan import MAX_DEFINITION_BYTES, PROGRAM, REVIEW, compile_workflow
     from wairu.sessions.workflows import WorkflowTools
 
     values = {}
@@ -176,11 +176,11 @@ async def _prepare(
     runtime = build_grimoire_runtime(section.get("grimoire", {}), validate=False)
     grimoire = runtime.grimoire
     ritual_spec = grimoire.get_ritual(ritual)
-    uses_program = any(
-        isinstance(block := (step.model_extra or {}).get("wairu"), dict) and block.get("tool") == PROGRAM
-        for step in ritual_spec.steps
-    )
+    typed_tools = [block.get("tool") for step in ritual_spec.steps
+                   if isinstance(block := (step.model_extra or {}).get("wairu"), dict)]
     host = await WorkflowTools.load(Path.cwd().resolve(), config)
+    swarm_review = host.swarm_review_profile if REVIEW in typed_tools else None
+    host = host.for_review(swarm_review)
     model = council = None
     if council_tokens is not None and council_preset is None:
         raise ValueError("--council-tokens needs --council-preset")
@@ -230,9 +230,10 @@ async def _prepare(
         runtime=host.digest,
         model=model,
         council=council,
+        swarm_review=swarm_review,
         jobs=jobs,
         discovery_runtime=host.discovery_digest,
-        program_runtime=await program_runtime() if uses_program else None,
+        program_runtime=await program_runtime() if PROGRAM in typed_tools else None,
     )
     await asyncio.to_thread(host.validate_static_paths, plan)
     return plan

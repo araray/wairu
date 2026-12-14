@@ -166,10 +166,13 @@ def _approval_body(step: str, tool: str, record: dict) -> str:
             f"{heading}\n\n{request['diff']}\n"
             f"{proof['path']}\nBefore {proof['before']}\nAfter {proof['after']}\n{approval}"
         )
-    discovery = request.get("review", {}).get("discovery")
-    if discovery:
-        count = len(request["review"]["files"])
-        heading += f"\n{count} discovered files from {discovery['step']}"
+    if review := request.get("review"):
+        count = len(review["files"])
+        if "max_members" in review:
+            parallel = min(count, review["policy"]["max_parallel"])
+            heading += f"\n{count} reviewers · {parallel} concurrent · {review['timeout_seconds']} s per generation"
+        if discovery := review.get("discovery"):
+            heading += f"\n{count} discovered files from {discovery['step']}"
     for seat, role in request.get("council", {}).get("roster", {}).get("voter_roles", {}).items():
         heading += f"\n{seat} · {role['name']} {role['version']}"
     if request.get("require_recommendation"):

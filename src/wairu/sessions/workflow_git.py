@@ -10,7 +10,7 @@ from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.workflow_artifacts import SOURCE_LIMIT
 from wairu.sessions.workflow_discovery import MAX_ROSTER_BYTES, MAX_SCAN_ENTRIES, is_roster_path
-from wairu.sessions.workflow_plan import MAX_REVIEW_MEMBERS
+from wairu.sessions.workflow_review_policy import DEFAULT_REVIEW_MEMBERS
 
 GIT_ROSTER_SCHEMA = "wairu.workflow.git-roster.v1"
 _RAW_DIFF_LIMIT = 2 * 1024 * 1024
@@ -149,7 +149,7 @@ def _valid_entry(entry, scope, width):
     )
 
 
-def validate_git_roster(collection, outputs, arguments, workspace):
+def validate_git_roster(collection, outputs, arguments, workspace, *, max_items=DEFAULT_REVIEW_MEMBERS):
     if not isinstance(collection, dict) or not isinstance(outputs, dict):
         raise ValueError("Invalid Git workflow roster receipt")
     scope = Path(arguments["path"]).relative_to(workspace)
@@ -160,7 +160,7 @@ def validate_git_roster(collection, outputs, arguments, workspace):
         or (collection.get("base"), collection.get("head"), collection.get("scope")) != (base, head, scope.as_posix())
         or not isinstance(omitted, dict) or set(omitted) != set(_OMISSIONS)
         or any(type(value) is not int or value < 0 for value in omitted.values())
-        or not isinstance(items, list) or len(items) > MAX_REVIEW_MEMBERS
+        or not isinstance(items, list) or len(items) > max_items
         or len(items) + sum(omitted.values()) > MAX_SCAN_ENTRIES
         or not all(_valid_entry(item, scope, len(head)) for item in items)
         or collection.get("sha256") != contract_digest({key: value for key, value in collection.items() if key != "sha256"})

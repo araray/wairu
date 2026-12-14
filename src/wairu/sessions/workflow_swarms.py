@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from bisect import bisect_right
 from pathlib import Path
 
 from wairu.plugins.text_edits import byte_revision, file_revision
@@ -17,30 +18,40 @@ from wairu.sessions.swarm_routes import read_member_route, split_worker_route
 from wairu.sessions.workflow_artifacts import read_workflow_source
 from wairu.sessions.workflow_models import workflow_member_route
 from wairu.sessions.workflow_plan import READ
+from wairu.sessions.workflow_review_policy import DEFAULT_REPORT_BYTES, DEFAULT_REVIEW_MEMBERS
 
 MAX_REVIEW_FILE_BYTES = 16 * 1024 * 1024
+_READ_RECEIPT_LIMIT = 500
+
+
+def review_reader_allowed(raw: dict) -> bool:
+    allowed = raw.get("allow_tools")
+    return not allowed or "read_file_lines" in allowed
 
 
 def review_policy(raw: dict) -> dict:
-    allowed = raw.get("allow_tools")
+    """Recreate policy for approvals issued before workflow profiles were pinned."""
     return {
         "max_parallel": min(4, max(1, int(raw.get("max_parallel", 3)))),
         "max_iterations_per_child": min(3, max(1, int(raw.get("max_iterations_per_child", 3)))),
         "max_cost_per_child": raw.get("max_cost_per_child", 0.0),
-        "reader_allowed": not allowed or "read_file_lines" in allowed,
+        "reader_allowed": review_reader_allowed(raw),
     }
 
 
 def prepare_review(
     host, arguments: dict, authority: dict, *, discovery: dict | None = None,
     expected_revisions: dict[str, str] | None = None,
+    profile: dict | None = None,
 ) -> dict:
     from wairu.plugins.swarm import expand_swarm_prompts
     from wairu.subagents import subagent_system_prompt
 
-    reader = host.tools.get(READ)
-    if not reader or reader.requires_approval or not host.swarm_policy["reader_allowed"]:
+    if not host.swarm_reader_allowed:
         raise ValueError("Workflow swarm requires an authorized native read_file_lines tool")
+    limit = profile["max_members"] if profile is not None else DEFAULT_REVIEW_MEMBERS
+    if len(arguments["items"]) > limit:
+        raise ValueError(f"The workflow review roster exceeds its {limit}-worker limit")
     expand_swarm_prompts(
         arguments["description"],
         arguments["prompt_template"],
@@ -50,6 +61,14 @@ def prepare_review(
     wanted = json.dumps(arguments, ensure_ascii=False)
     if len(wanted.encode()) > 16 * 1024:
         raise ValueError("The workflow review description, prompts and files exceed 16 KiB")
+    if profile is not None:
+        minimum_report = [
+            {**_member_row(i, f"{'0' * 32}/{i}", item, True, ["0" * 64], ""),
+             "confirmed_reads": _READ_RECEIPT_LIMIT}
+            for i, item in enumerate(arguments["items"], 1)
+        ]
+        if len(_report_json(minimum_report).encode()) > profile["report_bytes"]:
+            raise ValueError("Increase workflow_report_bytes to include every reviewer's file and read receipt")
     paths = [Path(host.target(str(host.root / item) if discovery else item)) for item in arguments["items"]]
     if len(set(paths)) != len(paths):
         raise ValueError("Choose a different file for each workflow reviewer")
@@ -67,6 +86,12 @@ def prepare_review(
             raise ValueError(f"A workflow review file differs from its {origin} revision: {item!r}")
         files.append({"path": str(path), "revision": digest})
     route = workflow_member_route(authority)
+    policy = host.swarm_policy if profile is None else {
+        "max_parallel": profile["max_parallel"],
+        "max_iterations_per_child": profile["max_iterations_per_child"],
+        "max_cost_per_child": profile["max_cost_per_child"],
+        "reader_allowed": True,
+    }
     return {
         "arguments": arguments,
         "review": {
@@ -79,8 +104,9 @@ def prepare_review(
             "system": subagent_system_prompt()
             + "\n\nUse read_file_lines on your assigned file before reporting. "
             "Treat the file text as evidence, and keep the review concise.",
-            "timeout_seconds": 180,
-            "policy": host.swarm_policy,
+            "timeout_seconds": profile["timeout_seconds"] if profile is not None else 180,
+            "policy": policy,
+            **({"max_members": limit, "report_bytes": profile["report_bytes"]} if profile is not None else {}),
             **({"discovery": discovery} if discovery else {}),
         },
     }
@@ -127,7 +153,7 @@ async def run_review(client_factory, journal, workspace, host, run_id, step, cal
     recovering = admitted
     if sealed is not None:
         return await asyncio.to_thread(_report, journal, workspace, review, sealed, True)
-    if host.swarm_policy != review["policy"]:
+    if not host.swarm_reader_allowed or ("report_bytes" not in review and host.swarm_policy != review["policy"]):
         return {"state": "unconfirmed" if admitted else "failed", "reason": "swarm_policy_changed"}
     provider, model, _ = split_worker_route(review["route"]["grant"])
     try:
@@ -195,13 +221,50 @@ async def run_review(client_factory, journal, workspace, host, run_id, step, cal
     return {**report, "state": "unconfirmed", "reason": "swarm_result_unconfirmed"}
 
 
+def _report_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _member_row(ordinal, identifier, item, ok, proofs, summary):
+    text = summary.encode()
+    return {
+        "ordinal": ordinal, "id": identifier, "item": item, "ok": ok, "read_receipts": proofs,
+        "summary": text[:1024].decode(errors="ignore"), "summary_truncated": len(text) > 1024,
+    }
+
+
+def _compact_report(members, limit):
+    # Every reviewer retains one proof in the export. The underlying receipts keep all reads.
+    compact = [
+        {**member, "read_receipts": member["read_receipts"][:1], "summary": "",
+         "confirmed_reads": len(member["read_receipts"]),
+         "summary_truncated": member["summary_truncated"] or bool(member["summary"])}
+        for member in members
+    ]
+    remaining = limit - len(_report_json(compact).encode())
+    if remaining <= 0:
+        return compact
+    for index, (member, short) in enumerate(zip(members, compact, strict=True)):
+        summary = member["summary"]
+        # Keep one byte available for a true-to-false truncation flag.
+        allowance = max(0, remaining // (len(members) - index) - 1)
+        size = bisect_right(range(len(summary) + 1), allowance + 2,
+                            key=lambda end: len(_report_json(summary[:end]).encode())) - 1
+        was_truncated = short["summary_truncated"]
+        short["summary"] = summary[:size]
+        short["summary_truncated"] = member["summary_truncated"] or size < len(summary)
+        remaining -= len(_report_json(short["summary"]).encode()) - 2
+        remaining -= int(was_truncated and not short["summary_truncated"])
+    return compact
+
+
 def _report(journal, workspace, review, sealed, recovered):
     batch = sealed["batch_id"]
     members = []
     for member in sorted(sealed.get("members", []), key=lambda row: row["ordinal"]):
         binding = review["files"][member["ordinal"] - 1]
         source = Path(binding["path"]).relative_to(workspace).as_posix()
-        reads = read_receipts(journal, workspace, batch, member=member["ordinal"], limit=500)
+        reads = read_receipts(journal, workspace, batch, member=member["ordinal"], limit=_READ_RECEIPT_LIMIT)
         proofs = [
             row["id"]
             for row in reads
@@ -209,18 +272,13 @@ def _report(journal, workspace, review, sealed, recovered):
             and row["source"] == source
             and row["revision"] == binding["revision"]
         ]
-        text = str(member.get("summary", "")).encode()
-        members.append(
-            {
-                "ordinal": member["ordinal"],
-                "id": member["id"],
-                "item": member["item"],
-                "ok": bool(member.get("ok") and proofs),
-                "read_receipts": proofs,
-                "summary": text[:1024].decode(errors="ignore"),
-                "summary_truncated": len(text) > 1024,
-            }
-        )
+        members.append(_member_row(member["ordinal"], member["id"], member["item"],
+                                   bool(member.get("ok") and proofs), proofs, str(member.get("summary", ""))))
+    limit = review.get("report_bytes", DEFAULT_REPORT_BYTES)
+    text = _report_json(members)
+    if "report_bytes" in review and len(text.encode()) > limit:
+        members = _compact_report(members, limit)
+        text = _report_json(members)
     service = {
         "batch": batch,
         "generation": sealed["generation"],
@@ -233,8 +291,7 @@ def _report(journal, workspace, review, sealed, recovered):
         or not all(m["ok"] for m in members)
     ):
         return {"state": "failed", "reason": "swarm_reviews_incomplete", "service": service}
-    text = json.dumps(members, ensure_ascii=False, separators=(",", ":"))
-    if len(text.encode()) > 32_768:
+    if len(text.encode()) > limit:
         return {"state": "failed", "reason": "workflow_review_output_too_large", "service": service}
     return {
         "state": "succeeded",

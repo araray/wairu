@@ -18,6 +18,7 @@ import wairu
 from wairu.sessions.journal import SessionJournal, contract_digest
 from wairu.sessions.schedule_rules import format_due
 from wairu.sessions.trace_export import read_trace_report
+from wairu.sessions.workflow_plan import SWARM_PROFILE_PLAN_VERSION
 
 RITUAL = """\
 id: team/review
@@ -392,6 +393,116 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+def test_workflow_swarm_pins_a_sixty_file_git_roster_and_report(tmp_path):
+    from benchmarks import replacement as fixture
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.active = self.peak = 0
+            self.full = threading.Event()
+
+        def answer(self, body):
+            messages = body["messages"]
+            assignment = next(row["content"] for row in messages if row["role"] == "user")
+            assigned_paths = [path for path in paths if path in assignment]
+            assert len(assigned_paths) == 1 and body["model"] == fixture.MODEL and body["max_tokens"] == 450
+            [path] = assigned_paths
+            assert [item["function"]["name"] for item in body["tools"]] == ["read_file_lines"]
+            if feedback := fixture.native_feedback(messages, "read"):
+                assert f"Evidence for {path}" in feedback[-1][1]
+                return f"Finding for {path}. " + 'Résumé with "quoted" evidence. ' * 50 + "GOAL_COMPLETE"
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            if self.active == 8:
+                self.full.set()
+
+            def read():
+                assert self.full.wait(45), "The approved eight workers did not reach the provider concurrently"
+                with self.lock:
+                    self.active -= 1
+                return "read", "read_file_lines", {"path": path}
+
+            return read
+
+    root = tmp_path / "workspace"
+    (root / "src").mkdir(parents=True)
+    fixture.git(root, "init", "-q", "-b", "main")
+    identity = ("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid")
+    fixture.git(root, *identity, "commit", "--allow-empty", "-qm", "base")
+    base = fixture.git(root, "rev-parse", "HEAD").strip()
+    paths = [f"src/review-{i:02d}.txt" for i in range(60)]
+    for path in paths:
+        (root / path).write_text(f"Evidence for {path}\n")
+    (root / "report.txt").write_text("Pending\n")
+    fixture.git(root, "add", ".")
+    fixture.git(root, *identity, "commit", "-qm", "review sources")
+    head = fixture.git(root, "rev-parse", "HEAD").strip()
+    inputs = tmp_path / "revisions.json"
+    inputs.write_text(json.dumps({"base": base, "head": head}))
+    overlay = tmp_path / "grimoire"
+    (overlay / "rituals").mkdir(parents=True)
+    (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    ritual = RITUAL.replace(
+        "steps:\n", "steps:\n  - id: roster\n    wairu:\n      tool: git.changed_files\n"
+        "      arguments: {path: src, base: {input: base}, head: {input: head}}\n      exports: [files, count]\n",
+    ).replace("items: [left.txt, right.txt]", "items: {step: roster, output: files}")
+    (overlay / "rituals" / "review.ritual.yaml").write_text(ritual)
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = Path(flags[1])
+        common = config.read_text() + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n"
+        config.write_text(common + "\n[wairu.subagents]\nmax_parallel=8\nworkflow_max_members=60\n"
+                          "workflow_max_iterations_per_child=4\nworkflow_timeout_seconds=260\n"
+                          "workflow_report_bytes=24000\n")
+
+        def cli(*args, cut=False, status=0):
+            prefix = ["-B", "-c", CLI] if cut else ["-B", "-m", "wairu.cli.main"]
+            code, expired, stdout, stderr = fixture.invoke(
+                Path(sys.executable), [*prefix, *flags[:2], *args],
+                {**env, **({"SWARM_CUT": "after_seal"} if cut else {})}, root, 300,
+            )
+            assert not expired and code == status and not script.failures, (stdout[-4096:], stderr, script.failures)
+            return json.loads(stdout) if stdout and not cut else None
+
+        budget = cli("budget", "create", "--usd", "5", "--max-output-tokens", "450")["budget_id"]
+        run = cli("workflow", "open", "team/review", "--inputs", str(inputs), "--model-route", f"deepseek:{fixture.MODEL}",
+                  "--model-tokens", "450", "--budget", budget)["id"]
+        pending = cli("workflow", "run", run)
+        assert pending["plan"]["version"] == SWARM_PROFILE_PLAN_VERSION
+        profile = pending["plan"]["swarm_review"]
+        assert profile == {"max_members": 60, "max_parallel": 8, "max_iterations_per_child": 4,
+                           "timeout_seconds": 260, "report_bytes": 24000, "max_cost_per_child": 0.0}
+        offer = pending["steps"]["review"]
+        assert offer["request"]["arguments"]["items"] == paths
+        assert [item["path"] for item in pending["steps"]["roster"]["collection"]["items"]] == paths
+        assert offer["request"]["review"]["policy"]["max_parallel"] == 8 and not script.requests
+        cli("workflow", "decide", run, offer["approval"], "approve")
+        smaller = common + "\n[wairu.subagents]\nmax_parallel=1\nworkflow_max_members=16\nworkflow_timeout_seconds=1\n"
+        config.write_text(smaller)
+        cli("workflow", "run", run, cut=True, status=-signal.SIGKILL)
+        assert script.peak == 8 and len(script.requests) == 120
+
+    config.write_text(smaller.replace(f"{endpoint}/v1", "http://127.0.0.1:1/v1"))
+    outcome = cli("workflow", "run", run)["steps"]
+    review = outcome["review"]
+    assert review["state"] == "succeeded" and review["recovery"] == "sealed_swarm"
+    text = review["outputs"]["text"]
+    members = json.loads(text)
+    assert len(text.encode()) <= 24000 and review["outputs"]["count"] == len(members) == 60
+    assert [row["item"] for row in members] == paths
+    assert all(row["ok"] and row["summary_truncated"] and len(row["read_receipts"]) == 1 for row in members)
+    assert all(row["summary"].startswith(f"Finding for {row['item']}.") for row in members)
+    assert outcome["save"]["state"] == "awaiting_approval" and (root / "report.txt").read_text() == "Pending\n"
+    attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+    assert len(attempts) == 120 and all(row["state"] == "settled" for row in attempts)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
 def test_workflow_discovery_freezes_roster_before_approval(tmp_path, monkeypatch):
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -459,7 +570,7 @@ def test_workflow_discovery_freezes_roster_before_approval(tmp_path, monkeypatch
             "2",
         )
         plan = cli("workflow", "plan", "team/review", *authority)
-        assert plan["version"] == 7 and plan["steps"][1]["needs"] == ["roster"]
+        assert plan["version"] == SWARM_PROFILE_PLAN_VERSION and plan["steps"][1]["needs"] == ["roster"]
         run = cli("workflow", "open", "team/review", *authority, "--expect", plan["sha256"])["id"]
         cli("workflow", "run", run, cut="after_discovery", status=-signal.SIGKILL)
         roster = cli("workflow", "show", run)["steps"]["roster"]

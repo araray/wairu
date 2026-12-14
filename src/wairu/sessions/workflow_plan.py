@@ -17,6 +17,7 @@ from wairu.sessions.coding_program_contract import (
 )
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.program_sandbox import MAX_PROGRAM_BYTES
+from wairu.sessions.workflow_review_policy import DEFAULT_REVIEW_MEMBERS, validate_review_profile
 
 MAX_STEPS = 32
 MAX_DEFINITION_BYTES = 128 * 1024
@@ -33,10 +34,10 @@ COUNCIL = "council.review"
 PROGRAM = "program.run"
 MAX_PROGRAM_CALLS = 16
 MAX_PLAN_PROGRAM_CALLS = 128
-MAX_REVIEW_MEMBERS = 16
 MAPPED_FILE_TOOLS = frozenset({READ, PATCH, PRESENT})
 MAPPED_MODEL_TOOLS = frozenset({ASK, COUNCIL})
 COUNCIL_POLICY_PLAN_VERSION = 16
+SWARM_PROFILE_PLAN_VERSION = 17
 COLLECTION_OUTPUTS = {"count": int, "items": list, "text": str}
 MAX_MAPPED_ITEMS = 16
 MAX_MAPPED_CALLS = 128
@@ -250,6 +251,7 @@ def _discovery_roster(value, graph, dependencies):
 def plan_version(
     steps: list[dict], *, model: bool, jobs: int = 1,
     program_owner: dict | None = None, program_editor: str | None = None, council: dict | None = None,
+    swarm_review: dict | None = None,
 ) -> int:
     if type(jobs) is not int or not 1 <= jobs <= MAX_WORKFLOW_JOBS:
         raise ValueError(f"Workflow concurrency must be between 1 and {MAX_WORKFLOW_JOBS}")
@@ -262,6 +264,11 @@ def plan_version(
         if program_editor == VERSIONED_PROGRAM_EDITOR:
             return ACP_VERSIONED_PROGRAM_WORKFLOW_VERSION
         return ACP_PROGRAM_WORKFLOW_VERSION if program_editor else PROGRAM_WORKFLOW_VERSION
+    if swarm_review is not None:
+        if REVIEW not in tools or not model:
+            raise ValueError("Workflow Swarm capacity requires a review step and model authority")
+        validate_review_profile(swarm_review)
+        return SWARM_PROFILE_PLAN_VERSION
     if COUNCIL in tools and (
         "generation_policy" in (council or {}).get("roster", {})
         or any(step["tool"] == COUNCIL and "require_recommendation" in step["arguments"] for step in steps)
@@ -341,6 +348,7 @@ def compile_workflow(
     runtime: str,
     model: dict | None = None,
     council: dict | None = None,
+    swarm_review: dict | None = None,
     jobs: int = 1,
     discovery_runtime: str | None = None,
     program_runtime: dict | None = None,
@@ -370,6 +378,9 @@ def compile_workflow(
     if discovery and not discovery_runtime:
         raise ValueError("File discovery requires a configured workflow search policy")
     review = any(step["tool"] == REVIEW for step in graph.values())
+    if swarm_review is not None:
+        validate_review_profile(swarm_review)
+    review_limit = DEFAULT_REVIEW_MEMBERS if swarm_review is None else swarm_review["max_members"]
     if model is not None and not (review or any(step["tool"] == ASK for step in graph.values())):
         raise ValueError("Model authority requires a model.ask or swarm.review workflow step")
     mapped_model = any("item_budget_nusd" in step for step in graph.values())
@@ -390,10 +401,10 @@ def compile_workflow(
                 continue
             if step["tool"] == REVIEW and name == "items":
                 if isinstance(value, list):
-                    if not 2 <= len(value) <= MAX_REVIEW_MEMBERS or any(
+                    if not 2 <= len(value) <= review_limit or any(
                         _value_type(item, inputs, graph, dependencies) is not str for item in value
                     ):
-                        raise ValueError("A fixed review roster needs 2 to 16 string items")
+                        raise ValueError(f"A fixed review roster needs 2 to {review_limit} string items")
                 else:
                     _discovery_roster(value, graph, dependencies)
                 continue
@@ -462,7 +473,7 @@ def compile_workflow(
     plan = {
         "version": plan_version(
             ordered, model=model is not None, jobs=jobs, program_owner=program_owner, program_editor=program_editor,
-            council=council,
+            council=council, swarm_review=swarm_review,
         ),
         "ritual": ritual.id,
         "ritual_version": ritual.version,
@@ -472,6 +483,7 @@ def compile_workflow(
         "steps": ordered,
         **({"model": model} if model is not None else {}),
         **({"council": council} if council is not None else {}),
+        **({"swarm_review": swarm_review} if swarm_review is not None else {}),
         **({"jobs": jobs} if jobs > 1 else {}),
         **({"discovery_runtime": discovery_runtime} if discovery else {}),
         **({"maximum_mapped_calls": maximum_mapped_calls} if maximum_mapped_calls else {}),

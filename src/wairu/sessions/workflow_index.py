@@ -9,6 +9,7 @@ from wairu.sessions.council_index import RegisteredIndex
 from wairu.sessions.council_search import read_search_grant
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.workflow_discovery import MAX_ROSTER_BYTES, is_roster_path
+from wairu.sessions.workflow_review_policy import DEFAULT_REVIEW_MEMBERS
 
 INDEX_ROSTER_SCHEMA = "wairu.workflow.index-roster.v1"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -123,7 +124,7 @@ def _valid_item(item, scope):
     )
 
 
-def validate_index_roster(collection, outputs, arguments, workspace):
+def validate_index_roster(collection, outputs, arguments, workspace, *, max_items=DEFAULT_REVIEW_MEMBERS):
     scope = Path(arguments["path"]).relative_to(workspace)
     if not isinstance(collection, dict) or not isinstance(outputs, dict):
         raise ValueError("Invalid ranked workflow roster receipt")
@@ -137,7 +138,7 @@ def validate_index_roster(collection, outputs, arguments, workspace):
         or not all(_matches(_DIGEST, index.get(key)) for key in ("id", "generation_sha256", "receipt_sha256"))
         or not isinstance(omitted, dict) or set(omitted) != set(_OMISSIONS)
         or any(type(value) is not int or value < 0 for value in omitted.values())
-        or not isinstance(items, list) or len(items) > arguments["limit"]
+        or not isinstance(items, list) or len(items) > min(arguments["limit"], max_items)
         or len(items) + sum(omitted.values()) > _MAX_RANKS
         or not all(_valid_item(item, scope) for item in items)
         or collection.get("sha256") != contract_digest({key: value for key, value in collection.items() if key != "sha256"})
