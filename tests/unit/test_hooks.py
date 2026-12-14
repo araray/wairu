@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Callable
 from unittest.mock import AsyncMock
 
@@ -32,6 +33,37 @@ from wairu.sessions.hooks import (
     build_post_tool_summary,
 )
 from wairu.sessions.tool_dispatch import ToolDispatcher
+
+
+@pytest.mark.asyncio
+async def test_verifier_hook_cycle_timeout_preserves_the_started_receipt(tmp_path, monkeypatch):
+    from wairu.sessions import darwin_verifier_job
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.required_check import ShellTestPolicy
+
+    async def stalled_hook(*args):
+        await asyncio.Event().wait()
+
+    hooks = HookRunner(HookSettings(post_tool="observe-check"))
+    monkeypatch.setattr(hooks, "observe_post_tool", stalled_hook)
+    monkeypatch.setattr(darwin_verifier_job, "time", SimpleNamespace(time=lambda: 9.99))
+    recording = SimpleNamespace(
+        writer=SimpleNamespace(id="turn", parent=None, workspace=tmp_path, journal=SessionJournal(tmp_path / "journal")),
+        opening={"verifier_arguments": {"command": "verify"}},
+        verifier_test_policy=ShellTestPolicy.STANDARD,
+        session_id="session", extra={}, checkpoint=AsyncMock(), check_resume_boundary=lambda: None,
+    )
+    job = darwin_verifier_job.DarwinVerifierJob(recording, {
+        "id": "job", "output_limit": 100, "pipefail": False, "absolute_deadline": 10,
+        "post_hook": {"scope": hooks.post_tool_scope(), "risk": "high"},
+    })
+
+    with pytest.raises(ValueError, match="cycle deadline elapsed during the post-tool hook"):
+        await job.observe_post_hook(hooks, {"status": "exited", "returncode": 0, "timed_out": False})
+    [due, started] = [entry.kwargs["extra"] for entry in recording.checkpoint.await_args_list]
+    assert due == {"verifier_post_hook": "job"}
+    assert started == {"pending_tool_hook": {"phase": "post_tool", "tool": "run_command", "verifier_job": "job"}}
+
 
 # =========================================================================
 # build_hook_runner

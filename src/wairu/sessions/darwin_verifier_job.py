@@ -160,8 +160,13 @@ class DarwinVerifierJob:
         execution["success"] = tool_outcome_ok("run_command", execution)
         if deadline is None:
             return await observe_post_tool_hook(hooks, "run_command", binding["risk"], execution)
-        async with asyncio.timeout(max(0, deadline - time.time())):
-            return await observe_post_tool_hook(hooks, "run_command", binding["risk"], execution)
+        try:
+            async with asyncio.timeout(max(0, deadline - time.time())):
+                return await observe_post_tool_hook(hooks, "run_command", binding["risk"], execution)
+        except TimeoutError as exc:
+            raise ValueError(
+                "The Darwin cycle deadline elapsed during the post-tool hook. Review its effects before skipping it."
+            ) from exc
 
     @property
     def post_hook_settlement(self):
