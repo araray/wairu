@@ -14342,6 +14342,11 @@ Start Darwin with `--require-check COMMAND` or set the command with
 edits to all named paths and asks for separate shell approval. A failed
 check feeds diagnostics into the remaining turn. A passing check on
 the confirmed file images completes delivery without another model call.
+For a local verifier with tool hooks disabled, the supervisor records the
+approved file images before execution and at exit. `/recovery` identifies
+the saved job. `/resume-turn` can adopt its result and deliver the edits
+offline when the current files still match the verified images. A queued
+job requires those approved images before it can start.
 
 An unconfirmed provider attempt requires
 `/resume-turn --retry-provider-at NUMBER`. An unconfirmed tool hook or
