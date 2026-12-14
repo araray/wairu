@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import sqlite3
 import subprocess
 import sys
 from functools import partial
@@ -336,6 +337,8 @@ def test_counted_responses_context_cut_recovers_without_replaying_the_old_effect
 
 
 def test_budgeted_avui_responses_keeps_effort_and_spending_across_an_approval_restart(tmp_path, monkeypatch):
+    from wairu.sessions.journal import _is_contention
+
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -383,8 +386,19 @@ def test_budgeted_avui_responses_keeps_effort_and_spending_across_an_approval_re
             peer.terminal(b"/allow 2")
             peer.send(b"/allow 2\r")
             peer.terminal(replacement.FINAL.encode())
-            while not any(event["kind"] == "turn.closed" for event in journal.events(str(workspace), "coding", turn["id"])):
+            # The terminal can render the final text while it commits the turn.
+            # Keep the external observer within the original terminal deadline.
+            while True:
                 assert peer.process.poll() is None and monotonic() < peer.deadline
+                try:
+                    wait = max(0.0, min(0.25, peer.deadline - monotonic()))
+                    with journal.transaction(timeout=wait) as db:
+                        events = journal.events_in(db, str(workspace), "coding", turn["id"])
+                    if any(event["kind"] == "turn.closed" for event in events):
+                        break
+                except sqlite3.OperationalError as exc:
+                    if not _is_contention(exc):
+                        raise
                 sleep(0.02)
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
