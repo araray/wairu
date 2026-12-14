@@ -27,9 +27,10 @@ def model_retry_number(record):
 
 
 def waiting_model_budget(record):
-    """Return the budget and observed cap for a yielded, unadmitted initial request."""
+    """Return the budget, observed cap and required funds for an initial request."""
     if record.get("reason") == MODEL_BUDGET_WAIT and record.get("recovery_pending"):
-        return record["request"]["model"]["budget"], record["service"]["budget_denial"]["limit_nusd"]
+        denial = record["service"]["budget_denial"]
+        return record["request"]["model"]["budget"], denial["limit_nusd"], denial["required_nusd"]
     return None
 
 

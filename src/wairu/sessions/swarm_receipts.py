@@ -13,6 +13,7 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import WORKER_REPEATABLE_READS
 from wairu.sessions.context_retry_evidence import saved_context_stop
 from wairu.sessions.journal import JournalConflict, JournalWriter, SessionJournal, contract_digest, drain_write
+from wairu.sessions.spending import BudgetLedger, valid_budget_denial
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, member_ref, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops, read_dispatch_control
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
@@ -63,6 +64,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_WORKER_OPENING,
     SAVED_WORKER_TURN,
     WORKER_ACCOUNTING_PENDING,
+    WORKER_BUDGET_WAIT,
     admit_retry,
     resumed_fresh_members,
     select_retry_members,
@@ -1023,7 +1025,8 @@ def _mark_saved_draft_checks(journal, workspace, batch, opened, members, source_
 def _mark_pending_guarded_replies(
     journal, workspace, batch, opened, members, routes, source_count, *, inspect_interrupted=False,
 ):
-    states = {"failed", "started"} if inspect_interrupted else {"failed"}
+    workflow_review = (opened.get("parent_effect") or {}).get("review")
+    states = {"failed", "started"} if inspect_interrupted or workflow_review else {"failed"}
     candidates = [member for member in members if member["state"] in states and not member.get("stop_requested_at")]
     if not candidates:
         return
@@ -1046,13 +1049,15 @@ def _mark_pending_guarded_replies(
                 continue
             for iteration in count() if interrupted else (iterations - 1,):
                 attempt = db.execute(
-                    """SELECT tail.kind, json_extract(tail.body,'$.state') AS state, started.seq, started.body
+                    """SELECT tail.kind, json_extract(tail.body,'$.state') AS state, started.seq, started.body,
+                              json_extract(tail.body,'$.budget_denial') AS denial,
+                              json_extract(tail.body,'$.attempt_sequence') AS blocked_attempt
                        FROM streams s JOIN events tail ON tail.stream=s.id AND tail.seq=s.tail
                        LEFT JOIN events started ON started.stream=s.id AND started.seq=(
                            SELECT max(seq) FROM events WHERE stream=s.id AND kind='attempt.started'
                        ) AND NOT EXISTS (
                            SELECT 1 FROM events WHERE stream=s.id AND seq>started.seq
-                             AND kind IN ('attempt.settled','attempt.reconciled','attempt.owner_retry',
+                             AND kind IN ('attempt.settled','attempt.reconciled','attempt.owner_retry','attempt.capacity_retry',
                                           'attempt.undispatched_retry','attempt.context_rejected','attempt.not_sent')
                        )
                        WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'""",
@@ -1060,9 +1065,13 @@ def _mark_pending_guarded_replies(
                 ).fetchone()
                 if attempt is None or attempt["kind"] != "turn.closed":
                     break
-            if attempt is None or attempt["seq"] is None or not (
-                (interrupted and attempt["kind"] in {"attempt.started", "attempt.pool_input_refused"})
+            if attempt is None or attempt["seq"] is None:
+                continue
+            waiting = workflow_review and attempt["kind"] == "recovery.blocked" and attempt["state"] == WORKER_BUDGET_WAIT
+            if not waiting and not (
+                (inspect_interrupted and interrupted and attempt["kind"] in {"attempt.started", "attempt.pool_input_refused"})
                 or (attempt["kind"] == "recovery.blocked"
+                    and (inspect_interrupted or not interrupted)
                     and attempt["state"] in ("budget_unconfirmed", "provider_outcome_unknown"))
             ):
                 continue
@@ -1074,6 +1083,14 @@ def _mark_pending_guarded_replies(
             if type(step) is not int or step < 0:
                 continue
             charge_ids = route.attempt_ids(key) if isinstance(route, CodingPool) else [key]
+            if waiting:
+                denial = json.loads(attempt["denial"]) if attempt["denial"] else None
+                if (attempt["blocked_attempt"] == attempt["seq"] and valid_budget_denial(denial)
+                        and denial["scope"] == "workspace"
+                        and not BudgetLedger(journal, workspace).has_admission(db, worker.budget, charge_ids)):
+                    member["budget_wait"] = {"turn_id": worker.turn_id(iteration), "step": step,
+                                             "attempt_sequence": attempt["seq"], "denial": denial}
+                continue
             placeholders = ",".join("?" for _ in charge_ids)
             charged = db.execute(
                 f"""SELECT 1 FROM spend_attempts WHERE budget=? AND owner=? AND state IN ('started','unknown','settled')

@@ -75,6 +75,8 @@ async def interrupt(self, command, kind, body, **kwargs):
     if cut == "after_discovery" and kind == "step.approval_requested" and body.get("step") == "review":
         os.killpg(os.getpid(), signal.SIGKILL)
     sequence = await record(self, command, kind, body, **kwargs)
+    if cut == "review_budget_refusal" and kind == "recovery.blocked" and body.get("state") == "worker_budget_wait":
+        os.killpg(os.getpid(), signal.SIGKILL)
     if cut == "budget_waiter" and kind == "member.result" and body["result"]["ok"]:
         os.killpg(os.getpid(), signal.SIGKILL)
     if (cut == "stale_result" and kind == "tool.result"
@@ -126,6 +128,150 @@ if marker := os.getenv("BUDGET_WAITER"):
     asyncio.Event.wait = observe_wait
 main()
 """
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery across a process kill")
+@pytest.mark.parametrize("engine", ["lite", "darwin"])
+def test_scheduled_review_waits_for_funds_at_saved_file_feedback(tmp_path, engine):
+    from benchmarks import replacement as fixture
+    from llmcore.routing.reservations import SpendQuote
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
+    from wairu.sessions.workflow_schedules import WorkflowSchedules
+    from wairu.sessions.workflows import Workflows
+
+    root, overlay = tmp_path / "workspace", tmp_path / "grimoire"
+    root.mkdir()
+    (root / "left.txt").write_text("LEFT_MARKER\n")
+    (root / "right.txt").write_text("RIGHT_MARKER\n")
+    report = root / "report.txt"
+    report.write_text("Pending\n")
+    (overlay / "rituals").mkdir(parents=True)
+    (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    ritual = RITUAL.replace("      exports: [batch", "        member_engines: [null, darwin]\n      exports: [batch")
+    (overlay / "rituals" / "review.ritual.yaml").write_text(ritual if engine == "darwin" else RITUAL)
+
+    class Provider:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures, self.right = [], [], []
+
+        def answer(self, body):
+            assert body["stream"]
+            messages = body["messages"]
+            content = "\n".join(row.get("content") or "" for row in messages)
+            name = "left" if "left.txt" in content else "right"
+            assert f"{name}.txt" in content
+            marker = name.upper() + "_MARKER"
+            if name == "right":
+                self.right.append(body)
+                if engine == "darwin" and len(self.right) == 1:
+                    assert not body.get("tools")
+                    return "Plan:\n1. Read the assigned file.\n2. Report its marker.\nReasoning:\nUse the scoped reader."
+            if marker in content:
+                (feedback,) = [row for row in messages if marker in (row.get("content") or "")]
+                assert feedback["role"] == "tool"
+                assert fixture.native_feedback(messages, feedback["tool_call_id"]) == [
+                    ("call", "read_file_lines"), ("reply", feedback["content"], False),
+                ]
+                return f"Final Answer: Reviewed {name}. GOAL_COMPLETE"
+            return f"{name}-read", "read_file_lines", {"path": f"{name}.txt"}
+
+    script = Provider()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n'
+                          '[wairu.swarm_darwin]\nplanning_mode="first"\nreflection_mode="on_failure"\n'
+                          'max_tool_attempts=3\nmax_model_attempts=7\n')
+
+        def cli(*args, cut=None, raw=False):
+            env_for_call = {**env, **({"SWARM_CUT": cut} if cut else {})}
+            code, expired, out, err = fixture.invoke(
+                sys.executable, ["-B", "-c", CLI, *flags[:2], *args], env_for_call, root, 120,
+            )
+            assert not expired and code == (-signal.SIGKILL if cut else 0) and not script.failures, (out, err, script.failures)
+            return out.decode() if raw else json.loads(out) if out else None
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(root))
+        budget = ledger.create(10**9, 200)
+        schedules = WorkflowSchedules(Workflows(journal, root))
+        cli("workflow", "schedule", "create", "team/review", "--budget", budget, "--model-tokens", "180",
+            "--at", format_due(int(time.time()) - 1), "--model-route", f"deepseek:{fixture.MODEL}?effort=none")
+        worker = ("workflow", "schedule", "worker", "--once")
+        offered = cli(*worker)
+        run = offered["id"]
+        offer = offered["steps"]["review"]
+        batch = offer["call_id"]
+        cli("workflow", "decide", run, offer["approval"], "approve")
+        cli(*worker, cut="saved_page")
+        original = read_swarm(journal, str(root), batch)
+        left, right = original["members"]
+        assert left["state"] == "completed" and right["state"] == "started"
+        before = len(script.requests)
+        assert before == 3 + int(engine == "darwin")
+        held = ledger.status(budget)["available"] - 1_000
+        ledger.reserve(budget, "other-work", "hold", SpendQuote("fixture", "background", "fixture", held, 1, 1, 0))
+        spending_before = ledger.status(budget, attempts=True)["attempts"]
+
+        cli(*worker, cut="review_budget_refusal")
+        parked = cli(*worker)
+        step = parked["steps"]["review"]
+        (waiting,) = step["service"]["budget_waiting"]
+        denial = waiting["denial"]
+        assert waiting["ordinal"] == 2 and denial["available_nusd"] == 1_000 and denial["held_nusd"] == held
+        assert parked["state"] == "recovery_pending" and step["reason"] == "review_budget_wait"
+        assert step["service"]["pending_reviewers"] == [] and len(script.requests) == before
+        assert parked["yielded"]["waiting_budget_extensions"] == {budget: 10**9}
+        assert parked["yielded"]["waiting_budget_funds"] == {budget: denial["required_nusd"]}
+        assert step["approval"] == offer["approval"] and parked["steps"]["save"]["state"] == "pending"
+        assert ledger.status(budget, attempts=True)["attempts"] == spending_before
+        native = swarm_watch_snapshot(journal, str(root), batch)
+        assert native["members"][1]["budget_wait"]["denial"] == denial
+        assert "waiting for budget" in format_swarm_watch(native)
+        assert schedules.due(int(time.time())) == []
+        watch = ("workflow", "watch", run, "--step", "review", "--once")
+        assert cli(*watch, "--json")["steps"][0]["budget_waiting"] == [waiting]
+        detail = cli(*watch, raw=True)
+        assert "Reviewer 2" in detail and "waiting for shared budget funds" in detail
+        if engine == "lite" and importlib.util.find_spec("avui") is not None:
+            from tests.unit.test_avui_app import run_terminal_case
+
+            run_terminal_case(
+                [sys.executable, "-B", "-m", "wairu.cli.main", *flags[:2], "workflow", "attach", run],
+                {**env, "TERM": "xterm-256color"},
+                [((b"Reviewer 2", b"Available $0.000001"), b"\x11")],
+                cwd=root, dimensions=(31, 116), line_input=False, visible=True,
+            )
+        ledger.extend(ledger.create(1_000, 200), 10**9)
+        assert schedules.due(int(time.time())) == []
+        ledger.extend(budget, 10**9 + 1_000)
+        reparked = cli(*worker)
+        (again,) = reparked["steps"]["review"]["service"]["budget_waiting"]
+        assert again["turn_id"] == waiting["turn_id"] and again["attempt_sequence"] > waiting["attempt_sequence"]
+        assert again["denial"]["available_nusd"] == 2_000 and len(script.requests) == before
+        assert schedules.due(int(time.time())) == []
+        ledger.transition_reserved(budget, "other-work", "hold", release=True)
+        assert len(schedules.due(int(time.time()))) == 1
+        recovered = cli(*worker)
+        review = recovered["steps"]["review"]
+        assert recovered["id"] == run and review["state"] == "succeeded" and review["approval"] == offer["approval"]
+        assert ledger.status(budget)["limit"] == 10**9 + 1_000
+        assert len(script.requests) == before + 1
+        assert recovered["steps"]["save"]["state"] == "awaiting_approval" and report.read_text() == "Pending\n"
+        final = read_swarm(journal, str(root), batch)
+        assert final["members"][0]["result"] == left["result"]
+        assert len(review["service"]["members"][1]["read_receipts"]) == 1
+        with journal.transaction() as db:
+            read_count = db.execute("SELECT COUNT(*) FROM events WHERE stream=? AND kind='tool.result'",
+                                    (waiting["turn_id"],)).fetchone()[0]
+        assert read_count == 1
+        attempts = ledger.status(budget, attempts=True)["attempts"]
+        assert len(attempts) == len(script.requests) + 1 and sum(row["state"] == "settled" for row in attempts) == len(script.requests)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")

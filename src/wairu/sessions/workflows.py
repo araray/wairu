@@ -126,10 +126,13 @@ from wairu.sessions.workflow_programs import (
 )
 from wairu.sessions.workflow_review_policy import DEFAULT_REVIEW_MEMBERS, review_profile
 from wairu.sessions.workflow_swarms import (
+    REVIEW_BUDGET_WAIT,
     prepare_review,
     review_policy,
     review_reader_allowed,
     run_review,
+    validate_review_budget_wait,
+    waiting_review_budget,
 )
 
 if TYPE_CHECKING:
@@ -460,6 +463,8 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
                 raise ValueError("Workflow recovery differs from its original child")
             if tool == COUNCIL:
                 validate_council_budget_wait(service, body["reason"])
+            elif tool == REVIEW:
+                validate_review_budget_wait(service, body["reason"], len(record["request"]["review"]["files"]))
             if tool == ASK:
                 number = record.get("model_attempt", {}).get("number", 1)
                 denial = service.get("budget_denial")
@@ -1014,11 +1019,12 @@ class Workflows:
             record["search_grant"] for record in outcomes.values()
             if record.get("search_grant") and (record["state"] == "awaiting_approval" or record.get("recovery_pending"))
         })
-        budgets = {}
+        budgets, required = {}, {}
         for record in outcomes.values():
-            if waiting_budget := waiting_model_budget(record) or waiting_council_budget(record):
-                budget, limit = waiting_budget
+            if waiting_budget := waiting_model_budget(record) or waiting_council_budget(record) or waiting_review_budget(record):
+                budget, limit, amount = waiting_budget
                 budgets[budget] = min(limit, budgets.get(budget, limit))
+                required[budget] = min(amount, required.get(budget, amount))
         await writer.record(
             f"yield:{writer.tail + 1}",
             YIELDED,
@@ -1026,7 +1032,7 @@ class Workflows:
                 "state": _state(outcomes),
                 "approval_expiry": min((record["approval_expires_at"] for record in waiting), default=None),
                 **({"waiting_search_grants": grants} if grants else {}),
-                **({"waiting_budget_extensions": budgets} if budgets else {}),
+                **({"waiting_budget_extensions": budgets, "waiting_budget_funds": required} if budgets else {}),
             },
         )
 
@@ -1430,7 +1436,7 @@ class Workflows:
             ):
                 await self._save(
                     writer, outcomes, sid, "finished", reason=_SEARCH_REVOKED,
-                    state="failed" if result["reason"] == COUNCIL_BUDGET_WAIT else "unconfirmed",
+                    state="failed" if result["reason"] in {COUNCIL_BUDGET_WAIT, REVIEW_BUDGET_WAIT} else "unconfirmed",
                     service=result["service"],
                 )
                 return

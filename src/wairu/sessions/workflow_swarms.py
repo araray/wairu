@@ -7,6 +7,7 @@ import json
 from bisect import bisect_right
 from dataclasses import replace
 from pathlib import Path
+from uuid import UUID
 
 from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
 from wairu.plugins.rune_catalog import PLUGIN_RUNE_PREFIX
@@ -14,7 +15,7 @@ from wairu.plugins.text_edits import byte_revision, file_revision
 from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_pool import checked_destination
 from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
-from wairu.sessions.spending import prepare_managed_coding_quote
+from wairu.sessions.spending import BudgetLedger, prepare_managed_coding_quote, valid_budget_denial
 from wairu.sessions.swarm_parent import recorded_swarm_result, workflow_swarm_effect
 from wairu.sessions.swarm_reads import read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
@@ -45,6 +46,36 @@ from wairu.sessions.workflow_review_policy import (
 
 MAX_REVIEW_FILE_BYTES = 16 * 1024 * 1024
 _READ_RECEIPT_LIMIT = 500
+REVIEW_BUDGET_WAIT = "review_budget_wait"
+
+
+def waiting_review_budget(record):
+    if (record.get("recovery_pending") and "review" in record["request"]
+            and (waiting := record["service"].get("budget_waiting"))):
+        return (record["request"]["review"]["budget"], min(row["denial"]["limit_nusd"] for row in waiting),
+                min(row["denial"]["required_nusd"] for row in waiting))
+    return None
+
+
+def validate_review_budget_wait(service, reason, count):
+    if "budget_waiting" not in service and reason != REVIEW_BUDGET_WAIT:
+        return
+    waiting = service.get("budget_waiting")
+    if not isinstance(waiting, list) or not waiting:
+        raise ValueError("Workflow Swarm budget wait requires at least one request")
+    ordinals = set()
+    for row in waiting:
+        if (not isinstance(row, dict) or row.keys() != {"ordinal", "turn_id", "step", "attempt_sequence", "denial"}
+                or type(row["ordinal"]) is not int or not 1 <= row["ordinal"] <= count or row["ordinal"] in ordinals
+                or not isinstance(row["turn_id"], str) or UUID(row["turn_id"]).hex != row["turn_id"]
+                or type(row["step"]) is not int or row["step"] < 0
+                or type(row["attempt_sequence"]) is not int or row["attempt_sequence"] < 2
+                or not valid_budget_denial(row["denial"]) or row["denial"]["scope"] != "workspace"):
+            raise ValueError("Invalid workflow Swarm budget wait")
+        ordinals.add(row["ordinal"])
+    pending = service.get("pending_reviewers", ())
+    if ordinals.intersection(row["ordinal"] for row in pending) or (reason == REVIEW_BUDGET_WAIT and pending):
+        raise ValueError("Workflow Swarm budget waiters cannot be selected for resend")
 
 
 def review_reader_allowed(raw: dict) -> bool:
@@ -310,13 +341,15 @@ async def run_review(
                     roster = await asyncio.to_thread(
                         read_swarm, journal, workspace, call_id, reconcile_stops=True
                     )
+                    balance = None
+                    if any(m.get("budget_wait") for m in roster["members"]):
+                        balance = await asyncio.to_thread(BudgetLedger(journal, workspace).status, review["budget"])
                     members = [
                         m["ordinal"]
                         for m in roster["members"]
                         if retry_candidate(m)
-                        and (
-                            m["state"] != "failed" or (m.get("result") or {}).get("recovery_state")
-                        )
+                        and (m["state"] != "failed" or (m.get("result") or {}).get("recovery_state"))
+                        and _review_can_fund(m, balance)
                     ]
                     if retry_member is not None:
                         if retry_member not in members:
@@ -359,6 +392,13 @@ async def run_review(
     )
 
 
+def _review_can_fund(member, balance):
+    if waiting := member.get("budget_wait"):
+        denial = waiting["denial"]
+        return balance["limit"] > denial["limit_nusd"] or balance["available"] >= denial["required_nusd"]
+    return True
+
+
 def _review_pending(journal, workspace, call_id, review, admitted, reason):
     if not admitted:
         return {"state": "failed", "reason": reason}
@@ -374,11 +414,19 @@ def _review_pending(journal, workspace, call_id, review, admitted, reason):
     }
     report = _report(journal, workspace, review, partial, False)
     service = report["service"]
+    waiting = [{"ordinal": member["ordinal"], **member["budget_wait"]} for member in roster["members"]
+               if member.get("budget_wait") and retry_candidate(member)]
+    waiting_ordinals = {row["ordinal"] for row in waiting}
     service["pending_reviewers"] = [
         {"ordinal": member["ordinal"], "state": (member.get("result") or {}).get("recovery_state") or member["state"]}
         for member in roster["members"]
-        if (member["state"] in {"queued", "started"} or (member.get("result") or {}).get("recovery_state"))
+        if member["ordinal"] not in waiting_ordinals
+        and (member["state"] in {"queued", "started"} or (member.get("result") or {}).get("recovery_state"))
     ]
+    if waiting:
+        service["budget_waiting"] = waiting
+        if not service["pending_reviewers"]:
+            reason = REVIEW_BUDGET_WAIT
     return {"state": "running", "reason": reason, "recovery_pending": True, "service": service}
 
 

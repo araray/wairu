@@ -36,7 +36,7 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest
 from wairu.sessions.provider_failure import buffered_retry_failure
 from wairu.sessions.signals import worker_escalation
-from wairu.sessions.spending import BudgetDispatchPaused, BudgetLedger
+from wairu.sessions.spending import BudgetDispatchPaused, BudgetLedger, budget_denial, format_budget_denial, valid_budget_denial
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch, dispatch_hold_in
 from wairu.sessions.swarm_darwin import member_engine, project_phase, validate_batch_event, validate_darwin_close
 from wairu.sessions.swarm_inbox import (
@@ -58,7 +58,7 @@ from wairu.sessions.swarm_findings import (
     valid_finding_report,
 )
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, required_read_proofs_in
-from wairu.sessions.swarm_retry import WORKER_FEEDBACK_PENDING, parent_retry_admission
+from wairu.sessions.swarm_retry import WORKER_BUDGET_WAIT, WORKER_FEEDBACK_PENDING, parent_retry_admission
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute
 from wairu.sessions.swarm_submissions import admitted_draft_check
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WorkerCheckout, _valid_checkpoint, required_edit_members
@@ -385,6 +385,15 @@ class RecordedWorker:
         return iterations
 
 
+class WorkerBudgetWait(UnsettledTurn):
+    def __init__(self, attempt_sequence, denial):
+        super().__init__(WORKER_BUDGET_WAIT, format_budget_denial(denial))
+        self.attempt_sequence, self.denial = attempt_sequence, denial
+
+    def diagnostic(self):
+        return {**super().diagnostic(), "attempt_sequence": self.attempt_sequence, "budget_denial": self.denial}
+
+
 class RecordedWorkerTurn(CodingReceipts):
     """Reuse the coding journal for a worker without exposing a user turn."""
 
@@ -439,6 +448,8 @@ class RecordedWorkerTurn(CodingReceipts):
         return BUDGETED_CODING_RECEIPT_VERSION if self.worker.guarded else CODING_RECEIPT_VERSION
 
     def _apply(self, kind, body, sequence):
+        if kind == "recovery.blocked" and body.get("state") == WORKER_BUDGET_WAIT:
+            self._budget_wait_attempt(body)
         if kind == REVIEW_SOURCE_INVALIDATED:
             latest = self._last_numbered_review_read()
             if (not self.worker.guarded or self.review_invalidation is not None or self.closed or self.inflight is not None
@@ -1339,6 +1350,10 @@ class RecordedWorkerTurn(CodingReceipts):
             self.worker.require_current(db)
             if before_insert is not None:
                 before_insert(db)
+            if kind == "recovery.blocked" and body.get("state") == WORKER_BUDGET_WAIT:
+                attempt = self._budget_wait_attempt(body)
+                if self.worker.workflow_review_file is None or self._has_charge(db, attempt):
+                    raise JournalConflict("The reviewer no longer has an unsent workflow request")
             if kind == "attempt.started" and "guarded_input" in body:
                 self._reserve_input(db, body["step"], body["guarded_input"])
             if kind in {"attempt.settled", "attempt.reconciled"} and "checked_draft_summary" in body:
@@ -1629,6 +1644,30 @@ class RecordedWorkerTurn(CodingReceipts):
     def _has_charge(self, db, attempt):
         charges = self._candidate_charges(attempt["completion"]["key"])
         return BudgetLedger(self.journal, self.workspace).has_admission(db, self.budget_id, charges)
+
+    def _budget_wait_attempt(self, body):
+        attempt = self.provider_attempt
+        denial = body.get("budget_denial")
+        if (not self.worker.guarded or not attempt or self.inflight != attempt["step"]
+                or type(body.get("attempt_sequence")) is not int or body["attempt_sequence"] != attempt["sequence"]
+                or not valid_budget_denial(denial) or denial["scope"] != "workspace"):
+            raise ValueError("Budget wait must describe the exact pending worker request")
+        return attempt
+
+    async def budget_wait_for(self, error):
+        if self.worker.workflow_review_file is None or not self.worker.guarded:
+            return None
+        denial, attempt = budget_denial(error), self.provider_attempt
+        if not denial or denial["scope"] != "workspace" or not attempt or self.inflight != attempt["step"]:
+            return None
+
+        def unsent():
+            with self.journal.transaction() as db:
+                return not self._has_charge(db, attempt)
+
+        if await asyncio.to_thread(unsent):
+            return WorkerBudgetWait(attempt["sequence"], denial)
+        return None
 
     def spend_owner(self, attempt: str) -> str:
         return self.worker.owner(self._attempt_generations[self._spend_keys[attempt]])

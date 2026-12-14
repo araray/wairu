@@ -41,6 +41,7 @@ SAVED_WORKER_TURN = "saved_worker_turn"
 WORKER_ACCOUNTING_PENDING = "budget_accounting_pending"
 WORKER_FEEDBACK_PENDING = "worker_feedback_pending"
 WORKER_REPLY_PENDING = "worker_reply_pending"
+WORKER_BUDGET_WAIT = "worker_budget_wait"
 WORKER_OPENING_OVER_BUDGET = "context_opening_over_budget"
 MIXED_CHECKPOINT_RESUME = 2
 

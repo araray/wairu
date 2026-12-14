@@ -77,6 +77,7 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
             "council_budget_denied": "The budget could not admit all Council ballots",
             "council_request_unconfirmed": "The Council has a request with an unconfirmed provider outcome.",
             "model_budget_wait": "Waiting for shared budget funds",
+            "review_budget_wait": "Waiting for shared budget funds",
             RANKED_SEARCH_REVOKED: RANKED_SEARCH_REVOKED_NOTICE,
             WORKFLOW_REVIEW_REVISION_CHANGED: WORKFLOW_REVIEW_REVISION_NOTICE,
             "swarm_result_unconfirmed": "Run the workflow again to recover saved reviewer results.",
@@ -85,9 +86,13 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
         lines.append("Recovery " + recovery.replace("_", " "))
     service = record.get("service") or {}
     for request in service.get("budget_waiting", ()):
-        participant = request["seat"] or "Facilitator"
+        if "ordinal" in request:
+            participant, sequence = f"Reviewer {request['ordinal']}", request["attempt_sequence"]
+        else:
+            participant, sequence = request["seat"] or "Facilitator", request["started_seq"]
         denial = request["denial"]
-        lines.append(f"{participant} · request #{request['started_seq']} awaiting funds")
+        budget_state = "awaiting funds" if record.get("recovery_pending") else "reservation refused"
+        lines.append(f"{participant} · request #{sequence} {budget_state}")
         lines.extend((
             f"Required {format_usd(denial['required_nusd'])}",
             f"Available {format_usd(denial['available_nusd'])}",

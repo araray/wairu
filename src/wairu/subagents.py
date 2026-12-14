@@ -68,7 +68,7 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_findings import finding_completion, finding_prompt, finding_summary, findings_pass
 from wairu.sessions.usage import WorkerSpendLimit, WorkerSpendStopped, nonnegative_usd
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
-from wairu.sessions.swarm_retry import WORKER_ACCOUNTING_PENDING, WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING
+from wairu.sessions.swarm_retry import WORKER_ACCOUNTING_PENDING, WORKER_BUDGET_WAIT, WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedWorkerSlots, WorkerRoute
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
@@ -844,7 +844,7 @@ class SubagentRunner:
                         if (
                             not self._recorded_worker.guarded
                             or self._recorded_worker.engine is not None
-                            or status in (WORKER_ACCOUNTING_PENDING, WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING,
+                            or status in (WORKER_ACCOUNTING_PENDING, WORKER_BUDGET_WAIT, WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING,
                                           "context_recovery_stopped")
                             or (self._delegation and status == "swarm_pending")
                             or (self._recorded_worker.workflow_review_file and status == "provider_outcome_unknown")

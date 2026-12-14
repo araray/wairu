@@ -6334,6 +6334,8 @@ class ToolDispatcher:
                         await asyncio.to_thread(receipts.note_budget_denied)
                     except StopBeforeDispatch:
                         raise asyncio.CancelledError(MEMBER_STOP) from None
+                if isinstance(receipts, RecordedWorkerTurn) and (waiting := await receipts.budget_wait_for(exc)):
+                    raise waiting from exc
                 if initial is not None or completion is not None:
                     from llmcore.exceptions import SessionInputChanged
 

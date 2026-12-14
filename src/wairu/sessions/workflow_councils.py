@@ -39,7 +39,8 @@ COUNCIL_BUDGET_WAIT = "council_budget_wait"
 def waiting_council_budget(record):
     if (record.get("recovery_pending") and "council" in record["request"]
             and (waiting := record["service"].get("budget_waiting"))):
-        return record["request"]["council"]["roster"]["budget_id"], min(row["denial"]["limit_nusd"] for row in waiting)
+        return (record["request"]["council"]["roster"]["budget_id"],
+                min(row["denial"]["limit_nusd"] for row in waiting), min(row["denial"]["required_nusd"] for row in waiting))
     return None
 
 

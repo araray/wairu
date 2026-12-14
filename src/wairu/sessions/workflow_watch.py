@@ -228,8 +228,12 @@ def format_workflow_watch(record):
             participant = request["seat"] or "Facilitator"
             lines.append(f"    {participant} · unconfirmed request #{request['started_seq']}")
         for request in row.get("budget_waiting", ()):
-            participant = request["seat"] or "Facilitator"
-            lines.append(f"    {participant} · request #{request['started_seq']} waiting for shared budget funds")
+            if "ordinal" in request:
+                participant, sequence = f"Reviewer {request['ordinal']}", request["attempt_sequence"]
+            else:
+                participant, sequence = request["seat"] or "Facilitator", request["started_seq"]
+            budget_state = "waiting for shared budget funds" if row.get("recovery_pending") else "reservation refused"
+            lines.append(f"    {participant} · request #{sequence} {budget_state}")
             lines.append("    " + format_budget_denial(request["denial"]))
         if recovery := row.get("model_recovery"):
             spending = recovery["spend_state"] or ("never admitted" if row.get("reason") == RANKED_SEARCH_REVOKED

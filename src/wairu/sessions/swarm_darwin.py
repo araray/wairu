@@ -17,6 +17,7 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.context_retry_evidence import record_context_rejection
 from wairu.sessions.journal import contract_bytes, contract_digest
 from wairu.sessions.spending import format_usd, valid_managed_charge_fields
+from wairu.sessions.swarm_retry import WORKER_BUDGET_WAIT
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
 from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn
@@ -1321,6 +1322,8 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
                         state = None
                 if state == "budget_denied":
                     await asyncio.to_thread(receipts.note_budget_denied)
+                    if waiting := await receipts.budget_wait_for(exc):
+                        raise waiting from exc
                 if state is not None:
                     raise AdviceModelRefused(state) from None
     reply = saved_reply if saved_reply is not None else await read_bound_saved_completion(client, completion, session)
@@ -1546,6 +1549,7 @@ async def run_darwin_worker(dispatcher, receipts):
 
     recovered_phase = False
     verifier_failure = None
+    budget_wait = None
     handoff_repair = None
 
     async def request_handoff(limit):
@@ -1567,7 +1571,7 @@ async def run_darwin_worker(dispatcher, receipts):
         return offered
 
     async def dispatch_phase(request):
-        nonlocal completed_phase, phase_usage, recovered_phase
+        nonlocal budget_wait, completed_phase, phase_usage, recovered_phase
         if workflow_reader and receipts.workflow_review_source_changed():
             raise AdviceModelRefused(WORKFLOW_REVIEW_REVISION_CHANGED)
         step = request.ordinal - 1
@@ -1699,6 +1703,8 @@ async def run_darwin_worker(dispatcher, receipts):
                 dispatcher, receipts, request, attempt, phase_input, redirect_readers, saved_reply,
             )
         except UnsettledTurn as exc:
+            if exc.state == WORKER_BUDGET_WAIT:
+                budget_wait = exc
             raise AdviceModelRefused(exc.state) from None
         except (ContextRequestRejected, RequiredContextOverflow) as exc:
             preparation = isinstance(exc, RequiredContextOverflow)
@@ -1881,6 +1887,8 @@ async def run_darwin_worker(dispatcher, receipts):
     )
     if verifier_failure is not None:
         raise verifier_failure
+    if budget_wait is not None and result.status == WORKER_BUDGET_WAIT:
+        raise budget_wait
     if workflow_reader and receipts.workflow_review_source_changed():
         return ToolTurnResult(
             response_text=WORKFLOW_REVIEW_REVISION_NOTICE, tools_executed=executed,
