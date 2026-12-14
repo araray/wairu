@@ -397,16 +397,28 @@ def run(
     trace_context: WorkflowTraceContext = False, trace_worker_http_bodies: WorkerTraceBodies = None,
     trace_council_http_bodies: CouncilTraceBodies = None,
     model_trace_dir: ModelTraceDir = None, trace_model_http_bodies: ModelTraceBodies = None,
+    retry_review: Annotated[str | None, typer.Option(
+        help="Allow a new provider request for one unconfirmed reviewer as STEP:MEMBER.",
+    )] = None,
 ) -> None:
     """Run ready steps and resume the same workflow after interruption or approval."""
 
+    retry = None
+    if retry_review is not None:
+        step, _, member = retry_review.rpartition(":")
+        if not step or not member.isascii() or not member.isdecimal() or len(member) > 3 or int(member) < 1:
+            raise typer.BadParameter("Choose a workflow step and a positive reviewer ordinal as STEP:MEMBER")
+        retry = (step, int(member))
     report = _operate(
         drive_workflow, _store(), workflow, _config(ctx), (ctx.obj or {}).get("config_path"),
+        **({"review_retry": retry} if retry else {}),
         **workflow_captures(worker_trace_dir, council_trace_dir, trace_http, trace_context, trace_worker_http_bodies,
                             trace_council_http_bodies=trace_council_http_bodies, model_dir=model_trace_dir,
                             trace_model_http_bodies=trace_model_http_bodies),
     )
-    if report["state"] in ("failed", "partial", "cancelled"):
+    if report["state"] in ("failed", "partial", "cancelled", "recovery_pending") or any(
+        step.get("recovery_pending") for step in report["steps"].values()
+    ):
         raise typer.Exit(1)
 
 

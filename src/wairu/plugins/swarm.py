@@ -2661,9 +2661,16 @@ class LocalSwarm:
                     raise ValueError("Recover this review through its original delegating worker")
                 workflow_review = (parent_effect or {}).get("review")
                 if workflow_review and (
-                    workflow_effect != parent_effect or retry_unknown or retry_request or fresh_members
+                    workflow_effect != parent_effect or retry_request or fresh_members
+                    or (retry_unknown and (not members or len(members) != 1 or retry_read_timeout is not None))
                 ):
                     raise ValueError("Resume this review through its original workflow")
+                if workflow_review and retry_unknown and not any(
+                    row["ordinal"] == members[0]
+                    and (row.get("result") or {}).get("recovery_state") == "provider_outcome_unknown"
+                    for row in roster["members"]
+                ):
+                    raise ValueError("The selected reviewer no longer has an unconfirmed provider request")
                 goal_round = (parent_effect or {}).get("goal")
                 if goal_round and (goal_effect != parent_effect or retry_unknown or retry_request or fresh_members or recover_effect):
                     raise ValueError("Resume this writer through its original goal runner")
@@ -3581,6 +3588,7 @@ class LocalSwarm:
                     continued_draft_check=ordinal in continued_checks,
                     engine=member_engines[ordinal - 1] if member_engines else None,
                     workflow_review_file=workflow_review["files"][ordinal - 1] if workflow_review else None,
+                    workflow_stream_idle_seconds=workflow_review.get("stream_idle_seconds") if workflow_review else None,
                     generation_budget=worker_generation_budget,
                     required_edit_retry_turns=required_edit_retry_turns if ordinal in required_edits else 0,
                     required_edit_read_limit_turns=required_edit_read_limit_turns if ordinal in required_edits else 0,

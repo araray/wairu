@@ -2591,6 +2591,7 @@ class ToolDispatcher:
         stream_tools: bool = False,
         stream_text: bool = True,
         stream_idle_seconds: float | None = DEFAULT_STREAM_IDLE_SECONDS,
+        guarded_stream_idle: bool = False,
         keep_coding_journal_open: bool = True,
         tool_schema_budget: int = 0,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
@@ -2731,6 +2732,7 @@ class ToolDispatcher:
         self._stream_tools = stream_tools
         self._stream_text = stream_text
         self._stream_idle_seconds = stream_idle_seconds
+        self._guarded_stream_idle = guarded_stream_idle
         # [wairu.protocol] headless_retry_idle_once: nonempty output actually
         # drained this attempt — set immediately in ``_consume_stream`` so the
         # no-visible-output fence does not depend on llmcore's batched
@@ -10242,11 +10244,12 @@ class ToolDispatcher:
             # recorded direct streams. None keeps the legacy unbounded drain.
             from wairu.sessions.stream_idle import StreamIdleExpiry, attach_stream_idle_watchdog
 
-            # Spend-guarded streams keep the legacy unbounded behavior: the
-            # watchdog is only for keyed recorded direct streams.
+            # An opted-in guarded stream starts its watchdog at adapter
+            # entry, after it has waited for budget and route admission.
+            guarded_idle = self._spend_guard is not None and self._guarded_stream_idle
             guard = (
-                attach_stream_idle_watchdog(chat, stream_args, self._stream_idle_seconds)
-                if keyed and self._spend_guard is None else None
+                attach_stream_idle_watchdog(chat, stream_args, self._stream_idle_seconds, after_admission=guarded_idle)
+                if keyed and (self._spend_guard is None or guarded_idle) else None
             )
             if _accepts_arguments(chat, stream_args):
                 # [wairu.protocol] ONE idle deadline in the original task spans

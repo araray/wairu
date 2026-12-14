@@ -127,7 +127,7 @@ if TYPE_CHECKING:
 CATEGORY = "workflow"
 YIELDED = "workflow.yielded"
 WORKER_BLOCKED = "workflow.worker_blocked"
-ACTIVE_STATES = frozenset({"ready", "awaiting_approval"})
+ACTIVE_STATES = frozenset({"ready", "awaiting_approval", "recovery_pending"})
 _OWNER = "local-operator"
 _COMPLETE = frozenset({"succeeded", "skipped", "failed", "denied", "unconfirmed"})
 _FAILED = frozenset({"failed", "denied", "unconfirmed"})
@@ -154,6 +154,7 @@ class WorkflowTools:
         self.files = files
         self.tools = tools
         self._swarm_settings = config.get("subagents", {})
+        self._protocol_settings = config.get("protocol", {})
         hooks = config.get("hooks", {})
         self.hooks = build_hook_runner(hooks, provider_config=provider_config)
         self.has_tool_hooks = bool(
@@ -242,7 +243,7 @@ class WorkflowTools:
 
     @property
     def swarm_review_profile(self) -> dict:
-        return review_profile(self._swarm_settings)
+        return review_profile(self._swarm_settings, self._protocol_settings)
 
     @property
     def swarm_reader_allowed(self) -> bool:
@@ -417,11 +418,20 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
                 raise ValueError("Unknown workflow program")
             introduce_binding(run_id, spec["id"], outcomes, body)
             continue
-        if kind not in {"step.approval_requested", "step.decided", "step.started", "step.finished", "step.evidence_started"}:
+        if kind not in {"step.approval_requested", "step.decided", "step.started", "step.finished",
+                        "step.evidence_started", "step.recovery_pending"}:
             raise ValueError("Unknown workflow receipt")
         if (record := outcomes.get(body.get("step"))) is None:
             raise ValueError("Unknown workflow step in receipt")
-        if "map_step" in record:
+        if kind == "step.recovery_pending":
+            service = body.get("service")
+            if (set(body) != {"step", "state", "reason", "recovery_pending", "service"}
+                    or specs.get(body["step"], {}).get("tool") != REVIEW or record["state"] != "running"
+                    or body.get("state") != "running" or body.get("recovery_pending") is not True
+                    or not isinstance(service, dict) or service.get("batch") != record.get("call_id")
+                    or type(service.get("generation")) is not int or service["generation"] < 1):
+                raise ValueError("Workflow recovery must refer to its original started Swarm review")
+        elif "map_step" in record:
             validate_child_event(run_id, workspace, kind, body, record)
         elif "program_step" in record and kind != "step.evidence_started":
             verify_binding_event(run_id, kind, body, record, editor_mode)
@@ -474,7 +484,9 @@ def _state(outcomes: dict) -> str:
         if states & _FAILED:
             return "partial" if "succeeded" in states else "failed"
         return "completed"
-    return "awaiting_approval" if "awaiting_approval" in states else "ready"
+    if "awaiting_approval" in states:
+        return "awaiting_approval"
+    return "recovery_pending" if any(step.get("recovery_pending") for step in outcomes.values()) else "ready"
 
 
 def _require_owner(run: dict) -> None:
@@ -488,7 +500,11 @@ def _expired(record: dict, now: int) -> bool:
 
 
 def _apply(outcomes: dict, body: dict) -> None:
-    outcomes[body["step"]].update({key: value for key, value in body.items() if key != "step"})
+    record = outcomes[body["step"]]
+    if record.get("recovery_pending") and body.get("state") in _COMPLETE:
+        record.pop("recovery_pending")
+        record.pop("reason", None)
+    record.update({key: value for key, value in body.items() if key != "step"})
 
 
 class WorkflowApprovalError(ValueError):
@@ -718,6 +734,7 @@ class Workflows:
         worker_capture=None,
         council_capture=None,
         model_capture=None,
+        review_retry: tuple[str, int] | None = None,
         program_owner=None,
         program_editor=None,
     ) -> dict:
@@ -739,6 +756,13 @@ class Workflows:
             schedule = run.get("schedule")
             if schedule and schedule["due_utc"] > int(time.time()):
                 return run
+            if review_retry:
+                sid, member = review_retry
+                record = run["steps"].get(sid, {})
+                if (run["state"] not in ACTIVE_STATES or not record.get("recovery_pending")
+                        or {"ordinal": member, "state": "provider_outcome_unknown"}
+                        not in record.get("service", {}).get("pending_reviewers", ())):
+                    raise ValueError("Select an unconfirmed provider request from a pending workflow review")
             if run["state"] not in ACTIVE_STATES:
                 if schedule and run["state"] != "cancelled" and "yielded" not in run:
                     await self._yield_occurrence(writer, run["steps"])
@@ -852,6 +876,7 @@ class Workflows:
                         record["call_id"],
                         request,
                         worker_capture=worker_capture,
+                        **({"retry_member": review_retry[1]} if review_retry and step["id"] == review_retry[0] else {}),
                     )
                 ordinal = None
                 if scheduler:
@@ -1326,11 +1351,19 @@ class Workflows:
             await self._save(writer, outcomes, sid, "finished", **collect_results(step, children))
 
     async def _execute_service(self, writer, outcomes, step, service_step, *, recovering):
-        result = await service_step(step, outcomes[step["id"]], recovering)
+        sid = step["id"]
+        record = outcomes[sid]
+        result = await service_step(step, record, recovering)
+        if result.get("recovery_pending"):
+            if any(record.get(key) != value for key, value in result.items()):
+                body = {"step": sid, **result}
+                await writer.record(f"recovery_pending:{sid}:{writer.tail + 1}", "step.recovery_pending", body)
+                _apply(outcomes, body)
+            return
         value = result.pop("value", None)
         if value is not None:
             result["outputs"] = {key: value[key] for key in step["exports"]}
-        await self._save(writer, outcomes, step["id"], "finished", **result)
+        await self._save(writer, outcomes, sid, "finished", **result)
 
     async def _recover(self, writer, host, outcomes, step, record):
         request, sid, tool = record["request"], step["id"], step["tool"]

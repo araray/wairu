@@ -147,6 +147,7 @@ class RecordedWorker:
     owner_memory: dict | None = None
     engine: dict | None = None
     workflow_review_file: dict | None = None
+    workflow_stream_idle_seconds: float | None = None
     required_edit_retry_turns: int = 0
     required_edit_read_limit_turns: int = 0
     required_edit_count_uncapped_turns: bool = False
@@ -250,8 +251,9 @@ class RecordedWorker:
             raise ValueError("The worker's engine differs from admission")
         if self.workflow_review_file is not None:
             review = manifest.get("parent_effect", {}).get("review")
-            if not review or self.workflow_review_file != review["files"][self.member - 1]:
-                raise ValueError("The worker's file differs from workflow approval")
+            if (not review or self.workflow_review_file != review["files"][self.member - 1]
+                    or self.workflow_stream_idle_seconds != review.get("stream_idle_seconds")):
+                raise ValueError("The worker's file or stream policy differs from workflow approval")
         if self.generation_budget != manifest.get("worker_generation_budget"):
             raise ValueError("The worker's generation settings differ from admission")
         if self.member in required_edit_members(manifest):

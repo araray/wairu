@@ -34,6 +34,21 @@ def _require_child(child, effect):
         raise ValueError("Native child differs from the workflow's recorded parent")
 
 
+def require_workflow_review_retry(db, child, effect, generation, ordinals):
+    """Fence an operator resend to one member of the displayed pending review."""
+    _require_child(child, effect)
+    row = db.execute(
+        """SELECT body FROM events WHERE stream=? AND kind='step.recovery_pending'
+           AND json_extract(body,'$.step')=? ORDER BY seq DESC LIMIT 1""",
+        (effect["workflow"], effect["step"]),
+    ).fetchone()
+    service = json.loads(row["body"]).get("service", {}) if row is not None else {}
+    if (len(ordinals) != 1 or service.get("batch") != child.id or service.get("generation") != generation
+            or {"ordinal": ordinals[0], "state": "provider_outcome_unknown"}
+            not in service.get("pending_reviewers", ())):
+        raise ValueError("The selected workflow review request changed. Reopen the workflow to inspect recovery.")
+
+
 def workflow_start_receipts(db, workspace, effect, *, tool, live=False):
     """Resolve an exact scoped approval and start, with or without a child stream."""
     run, step, call_id = effect["workflow"], effect["step"], effect["call_id"]

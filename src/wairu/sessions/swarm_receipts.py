@@ -286,6 +286,10 @@ class SwarmReceipts(JournalWriter):
                         raise ValueError("A resumed Tower wave requires the original peer grant")
                 if "workflow" in effect:
                     require_parent_effect(db, self, effect, opened=manifest)
+                    if kind == "batch.resumed" and body.get("retry_unknown"):
+                        from wairu.sessions.workflow_parent import require_workflow_review_retry
+
+                        require_workflow_review_retry(db, self, effect, self.generation - 1, body["ordinals"])
                 elif "darwin_invocation" in effect:
                     require_parent_effect(db, self, effect, opened=manifest)
                 elif "goal" in effect:

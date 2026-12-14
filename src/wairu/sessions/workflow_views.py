@@ -117,7 +117,7 @@ def _shared_graph(run):
         steps.append({key: step[key] for key in ("id", "tool", "needs")})
         source = run["steps"][sid]
         record = {key: source[key] for key in (
-            "state", "call_id", "approval", "map_count", "map_source",
+            "state", "call_id", "approval", "map_count", "map_source", "recovery_pending",
             "map_step", "ordinal", "path", "bound_revision", "git_roster", "index_roster", "item_budget_nusd",
             "program_step", "program_path", "program_count", "model_activity",
         ) if key in source}
@@ -130,7 +130,7 @@ def _shared_graph(run):
             )}
         if service := source.get("service"):
             public = {key: service[key] for key in (
-                "attempt", "batch", "council", "generation", "seal_seq", "status", "votes",
+                "attempt", "batch", "council", "generation", "seal_seq", "status", "votes", "pending_reviewers",
             ) if key in service}
             if "members" in service:
                 public["members"] = _members(service)

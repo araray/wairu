@@ -39,6 +39,7 @@ from wairu.sessions.workflow_review_policy import (
     DEFAULT_REPORT_BYTES,
     DEFAULT_REVIEW_MEMBERS,
     PEER_WAIT,
+    STREAM_IDLE,
 )
 
 MAX_REVIEW_FILE_BYTES = 16 * 1024 * 1024
@@ -215,6 +216,7 @@ def prepare_review(
             "policy": policy,
             **({"max_members": limit, "report_bytes": profile["report_bytes"]} if profile is not None else {}),
             **({PEER_WAIT: profile[PEER_WAIT]} if profile is not None and PEER_WAIT in profile else {}),
+            **({STREAM_IDLE: profile[STREAM_IDLE]} if profile is not None and STREAM_IDLE in profile else {}),
             **({"discovery": discovery} if discovery else {}),
             **({"role_manifest": role_manifest} if role_manifest else {}),
             **({"member_routes": routes} if review_routes is not None else {}),
@@ -272,7 +274,9 @@ async def _local_swarm(client, journal, parent, host, review, *, worker_capture=
     return swarm
 
 
-async def run_review(client_factory, journal, workspace, host, run_id, step, call_id, request, *, worker_capture=None):
+async def run_review(
+    client_factory, journal, workspace, host, run_id, step, call_id, request, *, worker_capture=None, retry_member=None,
+):
     from llmcore.exceptions import LLMCoreError
 
     review = request["review"]
@@ -287,15 +291,16 @@ async def run_review(client_factory, journal, workspace, host, run_id, step, cal
     if sealed is not None:
         return await asyncio.to_thread(_report, journal, workspace, review, sealed, True)
     if not host.swarm_reader_allowed or ("report_bytes" not in review and host.swarm_policy != review["policy"]):
-        return {"state": "unconfirmed" if admitted else "failed", "reason": "swarm_policy_changed"}
+        return await asyncio.to_thread(
+            _review_pending, journal, workspace, call_id, review, admitted, "swarm_policy_changed",
+        )
     provider, model, _ = split_worker_route(review["route"]["grant"])
     try:
         async with client_factory(provider, model) as client:
             if storage_binding(client) != review["store"]:
-                return {
-                    "state": "unconfirmed" if admitted else "failed",
-                    "reason": "swarm_store_changed",
-                }
+                return await asyncio.to_thread(
+                    _review_pending, journal, workspace, call_id, review, admitted, "swarm_store_changed",
+                )
             swarm = await _local_swarm(client, journal, parent, host, review, worker_capture=worker_capture)
             if admitted:
                 await swarm.reconcile_recorded_parent(effect)
@@ -312,13 +317,20 @@ async def run_review(client_factory, journal, workspace, host, run_id, step, cal
                             m["state"] != "failed" or (m.get("result") or {}).get("recovery_state")
                         )
                     ]
+                    if retry_member is not None:
+                        if retry_member not in members:
+                            raise ValueError("The selected workflow reviewer is no longer eligible for recovery")
+                        members = [retry_member]
                     if members:
-                        await swarm.resume(
+                        resumed = await swarm.resume(
                             call_id,
                             generation=roster["generation"],
                             members=members,
                             workflow_effect=effect,
+                            retry_unknown=retry_member is not None,
                         )
+                        if retry_member is not None and "batch_id" not in resumed:
+                            raise ValueError(resumed.get("error") or "The selected workflow reviewer could not resume")
                     _, sealed = await observe()
             else:
                 bindings = {record["grant"]: read_member_route(record) for record in workflow_review_route_records(review)}
@@ -334,13 +346,22 @@ async def run_review(client_factory, journal, workspace, host, run_id, step, cal
                         "reason": outcome.get("error", "swarm_admission_refused"),
                     }
     except (LLMCoreError, OSError, ValueError):
-        return {
-            "state": "unconfirmed" if admitted else "failed",
-            "reason": "swarm_client_unavailable",
-        }
+        if retry_member is not None:
+            raise
+        return await asyncio.to_thread(
+            _review_pending, journal, workspace, call_id, review, admitted, "swarm_client_unavailable",
+        )
     if sealed is not None:
         return await asyncio.to_thread(_report, journal, workspace, review, sealed, recovering)
-    roster = await asyncio.to_thread(read_swarm, journal, workspace, call_id)
+    return await asyncio.to_thread(
+        _review_pending, journal, workspace, call_id, review, admitted, "swarm_result_unconfirmed",
+    )
+
+
+def _review_pending(journal, workspace, call_id, review, admitted, reason):
+    if not admitted:
+        return {"state": "failed", "reason": reason}
+    roster = read_swarm(journal, workspace, call_id)
     partial = {
         "batch_id": call_id,
         "generation": roster["generation"],
@@ -350,8 +371,14 @@ async def run_review(client_factory, journal, workspace, host, run_id, step, cal
             for m in roster["members"]
         ],
     }
-    report = await asyncio.to_thread(_report, journal, workspace, review, partial, admitted)
-    return {**report, "state": "unconfirmed", "reason": "swarm_result_unconfirmed"}
+    report = _report(journal, workspace, review, partial, False)
+    service = report["service"]
+    service["pending_reviewers"] = [
+        {"ordinal": member["ordinal"], "state": (member.get("result") or {}).get("recovery_state") or member["state"]}
+        for member in roster["members"]
+        if (member["state"] in {"queued", "started"} or (member.get("result") or {}).get("recovery_state"))
+    ]
+    return {"state": "running", "reason": reason, "recovery_pending": True, "service": service}
 
 
 def _report_json(value):

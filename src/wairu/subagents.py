@@ -650,6 +650,9 @@ class SubagentRunner:
         route = self._recorded_worker.route if self._recorded_worker else None
         pool = route if isinstance(route, CodingPool) else None
         protocol = (getattr(self._llmcore, "config", {}) or {}).get("wairu", {}).get("protocol", {})
+        approved_idle = self._recorded_worker.workflow_stream_idle_seconds if self._recorded_worker else None
+        idle_seconds = (stream_idle_seconds_from_config(protocol) if approved_idle is None
+                        else stream_idle_seconds_from_config(None, override=approved_idle))
         local_tools = self._checkout or (self._recorded_worker and (self._recorded_worker.engine or {}).get("workflow_reader"))
         dispatcher = ToolDispatcher(
             self._llmcore,
@@ -673,7 +676,8 @@ class SubagentRunner:
             member_route=self._member_route,
             coding_pool=pool,
             hooks=self._hooks,
-            stream_idle_seconds=stream_idle_seconds_from_config(protocol),
+            stream_idle_seconds=idle_seconds,
+            guarded_stream_idle=approved_idle is not None,
             # Autonomous worker: no human in the loop, so any approval-gated
             # tool that slips through is denied (and never fed back).
             approval_callback=self._approve_worktree_edit if self._checkout else None,
@@ -839,6 +843,7 @@ class SubagentRunner:
                             or status in (WORKER_ACCOUNTING_PENDING, WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING,
                                           "context_recovery_stopped")
                             or (self._delegation and status == "swarm_pending")
+                            or (self._recorded_worker.workflow_review_file and status == "provider_outcome_unknown")
                             or ((self._recorded_worker.nested_parent or self._recorded_worker.attached_retry)
                                 and status in {"outcome_unknown", "provider_outcome_unknown"})
                         ):

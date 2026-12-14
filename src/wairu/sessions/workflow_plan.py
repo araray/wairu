@@ -20,6 +20,7 @@ from wairu.sessions.program_sandbox import MAX_PROGRAM_BYTES
 from wairu.sessions.workflow_review_policy import (
     DEFAULT_REVIEW_MEMBERS,
     PEER_WAIT,
+    STREAM_IDLE,
     validate_review_profile,
 )
 
@@ -47,6 +48,7 @@ SWARM_ROLE_PLAN_VERSION = 19
 SWARM_ROUTE_PLAN_VERSION = 20
 SWARM_ENGINE_PLAN_VERSION = 21
 SWARM_SOURCE_PLAN_VERSION = 22
+SWARM_STREAM_IDLE_PLAN_VERSION = 23
 COLLECTION_OUTPUTS = {"count": int, "items": list, "text": str}
 MAX_MAPPED_ITEMS = 16
 MAX_MAPPED_CALLS = 128
@@ -286,6 +288,7 @@ def plan_version(
         if REVIEW not in tools or not model:
             raise ValueError("Workflow Swarm capacity requires a review step and model authority")
         validate_review_profile(swarm_review)
+    stream_idle = swarm_review is not None and STREAM_IDLE in swarm_review
     role_steps = any(step["tool"] == REVIEW and {"role", "member_roles"} & step["arguments"].keys() for step in steps)
     if role_steps or review_roles is not None:
         if (not role_steps or not model or not isinstance(review_roles, dict)
@@ -308,7 +311,10 @@ def plan_version(
                     or review_engines["darwin"].get("workflow_reader") is not True
                 ))):
             raise ValueError("Workflow reviewer engines require pinned engine bindings")
-        return SWARM_SOURCE_PLAN_VERSION if source_steps else SWARM_ENGINE_PLAN_VERSION
+        if not stream_idle:
+            return SWARM_SOURCE_PLAN_VERSION if source_steps else SWARM_ENGINE_PLAN_VERSION
+    if stream_idle:
+        return SWARM_STREAM_IDLE_PLAN_VERSION
     if source_steps:
         return SWARM_SOURCE_PLAN_VERSION
     if review_routes is not None:

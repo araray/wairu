@@ -65,7 +65,7 @@ def _visible(text: str) -> str:
 
 
 def _step_detail(step: dict, record: dict, roster: dict | None, council: str | None = None) -> str:
-    state = record["state"].replace("_", " ")
+    state = "recovery pending" if record.get("recovery_pending") else record["state"].replace("_", " ")
     lines = [f"{step['tool']} · {state}"]
     if step["needs"]:
         lines.append("Depends on " + ", ".join(step["needs"]))
@@ -73,6 +73,7 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
         lines.append({
             "council_budget_denied": "The budget could not admit all Council ballots",
             WORKFLOW_REVIEW_REVISION_CHANGED: WORKFLOW_REVIEW_REVISION_NOTICE,
+            "swarm_result_unconfirmed": "Run the workflow again to recover saved reviewer results.",
         }.get(reason, str(reason)))
     if recovery := record.get("recovery"):
         lines.append("Recovery " + recovery.replace("_", " "))
@@ -121,6 +122,11 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
             )
         )
     service = record.get("service") or {}
+    pending_reviewers = service.get("pending_reviewers", ())
+    if unknown := [item["ordinal"] for item in pending_reviewers if item["state"] == "provider_outcome_unknown"]:
+        for member in unknown:
+            lines.append(f"Reviewer {member} · provider outcome unknown")
+        lines.append(f"Use --retry-review {step['id']}:{unknown[0]} to authorize one reviewer resend.")
     if swarm := roster or (service if "batch" in service else None):
         batch = swarm.get("batch") or swarm["batch_id"]
         lines.append(f"Swarm {batch} · generation {swarm['generation']}")
@@ -185,6 +191,9 @@ def _approval_body(step: str, tool: str, record: dict) -> str:
             heading += f"\n{count} reviewers · up to {parallel} concurrent · {review['timeout_seconds']} s per generation"
         if review.get("wait_for_peer_reservations"):
             heading += "\nWait for funds from active reviewers in this Swarm."
+        if "stream_idle_seconds" in review:
+            idle = review["stream_idle_seconds"]
+            heading += f"\nStream idle limit {idle:g} s" if idle else "\nStream idle watchdog disabled"
         if roles := review.get("role_manifest"):
             for key, seats in Counter(roles["member_roles"]).items():
                 role = roles["role_bindings"].get(key)

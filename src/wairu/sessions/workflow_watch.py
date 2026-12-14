@@ -92,6 +92,9 @@ def _snapshot(store, run_id, step, *, recorded_captures=False):
                 continue
             tool = record.get("program_tool") or tools[parent or sid]
             row = {"step": sid, "tool": tool, "state": record["state"], **times.get(sid, {})}
+            if record.get("recovery_pending"):
+                row["recovery_pending"] = True
+                row["pending_reviewers"] = record["service"].get("pending_reviewers", [])
             if parent:
                 row["parent_step"] = parent
             if row["state"] == "awaiting_approval":

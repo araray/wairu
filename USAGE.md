@@ -10355,6 +10355,29 @@ after local edits or file removals. The Git objects must
 remain available for new reads. Omitting `source` selects the
 working-tree review.
 
+#### Recover an interrupted workflow reviewer
+
+When a review shows **Recovery pending**, run `wairu workflow run RUN`
+again to recover saved model replies and continue requests that can
+safely resume. Confirmed sibling findings stay in the original Swarm.
+
+If the provider outcome is still unknown, inspect the affected member
+with `wairu swarm timeline BATCH --member 2`. To allow a resend for
+reviewer 2 of the step named `review`, run:
+
+```bash
+wairu workflow run RUN --retry-review review:2
+```
+
+The original attempt can still incur a charge. Wairu keeps its budget
+reservation while checking for the saved reply, and a resend requires
+its own reservation.
+
+Set `stream_idle_seconds` under `[wairu.protocol]` before opening the
+workflow to pin the model-progress deadline for Lite and Darwin.
+Set it to `0` to disable the watchdog. The workflow generation
+deadline still governs the whole batch.
+
 #### Trace a workflow review and its recovery
 
 Pass an existing directory as `--worker-trace-dir` when running or resuming
