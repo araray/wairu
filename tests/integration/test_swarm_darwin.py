@@ -1147,10 +1147,10 @@ main()
                 "required_edit_focus_read_rounds=0\n"
             )
 
-        def run(*args, stopped=False):
+        def run(*args, stopped=False, expected_code=0):
             launcher = (sys.executable, "-B", "-c", cut) if stopped else (entry,)
             code, expired, out, err = fixture.invoke(launcher[0], [*launcher[1:], *flags[:2], *args], env, origin, 90)
-            assert not expired and code == (-signal.SIGKILL if stopped else 0), (
+            assert not expired and code == (-signal.SIGKILL if stopped else expected_code), (
                 (out + err).decode(errors="replace"), writer.failures,
             )
             assert not writer.failures, writer.failures
@@ -1176,7 +1176,8 @@ main()
                                .replace("turn_history_bytes=8192", "turn_history_bytes=0"))
             if boundary == "drift":
                 (checkout / required[1]).write_text("operator change\n")
-            outcome = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+            outcome = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1",
+                          expected_code=1 if boundary == "drift" else 0)
         [member] = outcome["members"]
         result = member["result"]
         assert len(writer.requests) == {
