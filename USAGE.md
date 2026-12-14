@@ -4621,6 +4621,8 @@ choice across follow-up rounds and resume.
 
 Preview the configured pool with `wairu budget quote BUDGET_ID pool:review`.
 Grant it alongside an exact route if the parent should be able to mix them.
+The standalone `wairu swarm run` can open a pool with an unavailable default
+provider. Every member of the pool must still resolve and pass the budget checks.
 
 ```text
 /swarm on --budget BUDGET_ID --guarded-stream --route pool:review --route deepseek/deepseek-chat
@@ -7473,6 +7475,8 @@ wairu council run --question "Which migration should we ship?" \
 ```
 
 The preview lists the candidate prices and models shared by multiple seats.
+The standalone Council can start with an explicit pool when the default
+provider is unavailable.
 Pass the inspected digest to `--expect-roster` on the run. Recommendation
 diversity uses the models that actually replied. Two seats can both vote for
 an option after falling back to one model, and that majority can still leave

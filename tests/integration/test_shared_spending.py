@@ -2942,14 +2942,26 @@ def test_guarded_council_binds_transport_and_rejects_a_complete_ballot_without_u
     assert receipts[returned["budget_owner"]]["state"] == "settled"
 
 
-def test_pooled_council_counts_serving_models_and_keeps_dissent(pinned_routes):
+def test_pooled_council_counts_serving_models_and_keeps_dissent(pinned_routes, monkeypatch):
     from llmcore.api import LLMCore
+    from llmcore.providers.manager import ProviderManager
 
     from wairu.cli.commands.council import format_memo
 
     if not getattr(LLMCore, "supports_guarded_chat_pools", False):
         pytest.skip("requires llmcore guarded pools")
     config, calls = pinned_routes
+    config.write_text(config.read_text().replace(
+        'default_provider="deepseek"', 'default_provider="unavailable-default"', 1,
+    ))
+    register = ProviderManager._load_configured_providers
+
+    def load_fixture_providers(manager):
+        default = manager._default_provider_name
+        register(manager)
+        manager._default_provider_name = default
+
+    monkeypatch.setattr(ProviderManager, "_load_configured_providers", load_fixture_providers)
     with config.open("a") as settings:
         settings.write(
             '\n[routing.pools.left]\ntargets=["deepseek:left-fixture","kimi:kimi-fixture"]\n'

@@ -98,6 +98,8 @@ next_main()
         )
         if boundary == "exhausted":
             config += "max_attempts=1\n"
+        if input_limit == "model-window" and boundary == "restart":
+            config = config.replace('default_provider="deepseek"', 'default_provider="unavailable-default"', 1)
         profile.write_text(config)
         cutoff = workspace / "cut"
         if boundary != "live":
@@ -119,10 +121,11 @@ next_main()
             "swarm", "run", "--task", "Read report.txt and review the observation.",
             "--model", "pool:review", "--budget", budget,
         )
+        assert code == (0 if boundary == "live" else 74), (output, error, script.failures)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         [batch] = journal.streams(str(workspace), "swarm")
         if boundary != "live":
-            assert code == 74 and len(script.requests) == 1, (output, error, script.failures)
+            assert len(script.requests) == 1, (output, error, script.failures)
             code, output, error = invoke("swarm", "recovery", batch["id"])
             assert code == 0, error
             [offer] = json.loads(output)["workers"]

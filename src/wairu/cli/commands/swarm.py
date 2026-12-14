@@ -197,6 +197,7 @@ async def _coordinate_operator(
     from wairu.cli.commands.print_cmd import _create_llmcore
     from wairu.credentials import CredentialError, launch_key_destination
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+    from wairu.sessions.swarm_routes import pool_grant
     from wairu.sessions.trace_capture import operator_worker_capture
 
     options = ctx.obj or {}
@@ -220,9 +221,10 @@ async def _coordinate_operator(
         routes, _ = preset_grants(worker_profiles(preset))
     provider, model = bootstrap_route(routes)
     grants = [route if isinstance(route, str) else route.grant for route in routes]
+    pool_startup = provider is None and any(pool_grant(grant) for grant in grants)
     if key_from_dotenv is not None:
         from wairu.sessions.coding_pool import checked_destination
-        from wairu.sessions.swarm_routes import MemberRoute, pool_grant, split_worker_route
+        from wairu.sessions.swarm_routes import MemberRoute, split_worker_route
 
         if (provider is None or any(pool_grant(grant) or split_worker_route(grant)[0] != provider for grant in grants)):
             raise ValueError("--key-from-dotenv requires every selected worker to use the same direct provider instance.")
@@ -230,6 +232,7 @@ async def _coordinate_operator(
     try:
         client = await _create_llmcore(
             options.get("config_path"), provider, model, grimoire_instance=runtime.grimoire,
+            **({"require_default_provider": False} if pool_startup else {}),
             **({"key_from_dotenv": key_from_dotenv, "expected_key_destination": key_destination}
                if key_from_dotenv is not None else {}),
         )

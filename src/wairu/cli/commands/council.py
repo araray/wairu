@@ -128,6 +128,7 @@ from wairu.sessions.worktree_advice import (
 )
 
 if TYPE_CHECKING:
+    from wairu.integrations.grimoire_runtime import GrimoireRuntime
     from wairu.repl.session import REPLSession
 
 
@@ -925,7 +926,6 @@ async def appoint_workgroup(
 ):
     from llmcore.exceptions import LLMCoreError
 
-    from wairu.cli.commands.print_cmd import _create_llmcore
     from wairu.sessions.spending import BudgetLedger, council_budget_output_limit, require_guarded_chat
 
     journal, workspace = default_journal(), str(Path.cwd().resolve())
@@ -949,10 +949,7 @@ async def appoint_workgroup(
         try:
             if owned:
                 first = next((seat for seat in invited if seat.provider), invited[0])
-                startup = runtime.llmcore_options()
-                llm = await _create_llmcore(
-                    config, first.provider, first.model, startup.pop("grimoire_instance", None), **startup,
-                )
+                llm = await _create_seat_client(config, first, runtime)
             if limit is not None:
                 require_guarded_chat(llm, stream=draft["guarded_stream"])
             invited, _, preview = council_roster(
@@ -1219,17 +1216,12 @@ async def preview_roster(
 
 async def pin_worktree_review(selector: str, budget: str, ctx: dict) -> dict:
     """Preview the operator's preset and freeze the roster and prompt identities."""
-    from wairu.cli.commands.print_cmd import _create_llmcore
-
     config = ctx.get("early_config", {}).get("wairu", {})
     section = await asyncio.to_thread(council_presets_for_profile, ctx.get("config_path"), config.get("council", {}))
     selected = resolve_preset(section, selector)
     runtime = build_grimoire_runtime(config.get("grimoire", {}))
     workspace = str(Path.cwd().resolve())
-    first = selected.seats[0]
-    startup = runtime.llmcore_options()
-    llm = await _create_llmcore(ctx.get("config_path"), first.provider, first.model,
-                               startup.pop("grimoire_instance", None), **startup)
+    llm = await _create_seat_client(ctx.get("config_path"), selected.seats[0], runtime)
     try:
         preview = await preview_roster(
             llm, selected.seats, selected.facilitator, selected.rounds, budget, runtime=runtime,
@@ -1649,18 +1641,13 @@ async def consult_options(
         require_citation_sources(source_packet, (seat.name for seat in seats),
                                  max_citations=(generation_policy or {}).get("ballot_max_citations"))
     if preview_only:
-        from wairu.cli.commands.print_cmd import _create_llmcore
-
         runtime = None
         if selectors or policy or decision_method:
             runtime = session._require_grimoire_runtime() if session else build_grimoire_runtime(grimoire or {})
         if session is not None:
             client = await interactive_council_client(session, seats)
         else:
-            startup = runtime.llmcore_options() if runtime else {}
-            client = await _create_llmcore(
-                config, seats[0].provider, seats[0].model, startup.pop("grimoire_instance", None), **startup,
-            )
+            client = await _create_seat_client(config, seats[0], runtime)
         bind_destinations = policy["version"] == 2 if policy is not None else None
         if decision_method:
             bind_destinations = True
@@ -1776,6 +1763,19 @@ def review_owner(session: REPLSession | None) -> str:
     return f"session/{identifier}"
 
 
+async def _create_seat_client(config: Path | None, seat: Seat | None, runtime: GrimoireRuntime | None):
+    """Open the Council client using its first explicit route."""
+    from wairu.cli.commands.print_cmd import _create_llmcore
+
+    startup = runtime.llmcore_options() if runtime else {}
+    if seat and seat.pool_name:
+        startup["require_default_provider"] = False
+    return await _create_llmcore(
+        config, seat.provider if seat else None, seat.model if seat else None,
+        startup.pop("grimoire_instance", None), **startup,
+    )
+
+
 async def interactive_council_client(session, seats):
     """Borrow the chat client, or open a separate client when chat is unconfigured."""
     from llmcore.exceptions import InitializationError
@@ -1806,7 +1806,6 @@ async def _drive(
 ) -> dict:
     from types import SimpleNamespace
 
-    from wairu.cli.commands.print_cmd import _create_llmcore
     from wairu.credentials import ProviderStartupError, first_missing_provider_credential, format_missing_provider_credential
     from wairu.sessions.swarm_scheduling import RouteScheduler
 
@@ -1854,11 +1853,7 @@ async def _drive(
         first = needed[0] if needed else None
         if continuing:
             first = next((seat for seat in needed if seat.provider), first)
-        startup = runtime.llmcore_options() if runtime else {}
-        llm = await _create_llmcore(
-            config, first.provider if first else None, first.model if first else None,
-            startup.pop("grimoire_instance", None), **startup,
-        )
+        llm = await _create_seat_client(config, first, runtime)
     else:
         runtime = None if continuing else session._require_grimoire_runtime()
         llm = await interactive_council_client(session, needed)
