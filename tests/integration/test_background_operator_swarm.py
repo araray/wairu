@@ -1925,9 +1925,7 @@ def test_avui_launches_a_reviewed_pool_without_a_chat_model(tmp_path, monkeypatc
                 peer.visible("Swarm launch stopped", "exit 2", f"/jobs read {job['id']} stderr")
                 if drift == "policy":
                     peer.send(f"/jobs read {job['id']} stderr\r".encode())
-                    peer.visible("A reviewed pool changed")
-                    peer.send(b"\x1b")
-                    peer.visible("Swarm launch stopped")
+                    peer.visible("stderr bytes", "A reviewed pool changed")
             else:
                 peer.visible("Member 1 · completed · pool:review")
             peer.send(b"/quit\r")
