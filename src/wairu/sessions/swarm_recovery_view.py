@@ -10,7 +10,11 @@ from uuid import UUID
 from wairu.sessions.context_retry_evidence import format_context_retry_stop
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_findings import member_finding_policy
-from wairu.sessions.swarm_receipts import operator_settlement_offer, read_swarm
+from wairu.sessions.swarm_receipts import (
+    operator_settlement_command,
+    operator_settlement_offer,
+    read_swarm,
+)
 from wairu.sessions.swarm_retry import (
     SAVED_ACCOUNTING_REPLY,
     SAVED_ARGUMENT_REPAIR,
@@ -310,7 +314,7 @@ def _checked_draft_recovery(journal, workspace, batch, member, worker):
             "command": command + " --worktree <path>"}
 
 
-def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict:
+def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conversation: str | None = None) -> dict:
     try:
         batch = UUID(batch).hex
     except ValueError:
@@ -344,8 +348,16 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
     parent_turn = None
     headless_parent = False
     darwin = None
+    operator_conversation = None
     if submission == "operator":
         operation = "wairu swarm resume"
+        if conversation:
+            from wairu.sessions.operator_swarm_jobs import owned_operator_manifest
+            from wairu.sessions.process_jobs import ProcessJobs
+
+            if owned_operator_manifest(ProcessJobs(journal, workspace, conversation), batch, opening=opening):
+                operator_conversation = conversation
+                operation = "/swarm retry"
     else:
         local = foreground_retry_mode(journal, workspace, batch, owner)
         operation = f"/swarm {local}" if local else None
@@ -422,7 +434,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
                     ))
             choices.insert(0, {
                 "action": "settle", "members": recover_members, "retry_unknown": False,
-                "command": f"wairu swarm resume {batch} --generation {generation} --settle --at {cursor}",
+                "command": operator_settlement_command(batch, generation, cursor, repl=operator_conversation is not None),
             })
 
         def command_for(ordinals, fresh, unknown):
@@ -481,6 +493,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
         "choices": choices + alternate_drafts + withdrawals,
         **({"parent_turn": parent_turn} if parent_turn else {}),
         **({"parent_surface": "headless"} if headless_parent else {}),
+        **({"operator_conversation": operator_conversation} if operator_conversation else {}),
     }
 
 
@@ -541,7 +554,7 @@ def format_swarm_recovery(report: dict) -> str:
     if report["choices"] and report.get("parent_surface") == "headless":
         lines.append("Use the original configuration and allowed tools when resuming.")
     if any(choice["command"].startswith("/") for choice in report["choices"]):
-        lines.append(f"Run the slash command in conversation {report['session_id']}.")
+        lines.append(f"Run the slash command in conversation {report.get('operator_conversation', report['session_id'])}.")
         if (turn := report.get("parent_turn")) and report["choices"][0]["action"] != "resume_admission":
             lines.append(f"Reopen the recorded parent with wairu run --resume-turn {turn}.")
     return clip_swarm_text("\n".join(lines), 32_768)

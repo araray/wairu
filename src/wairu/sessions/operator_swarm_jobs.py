@@ -157,21 +157,29 @@ def queue_operator_swarm(
     return {"batch_id": batch, "job_id": job["job_id"], "state": "queued"}
 
 
+def owned_operator_manifest(jobs, batch, *, opening=None):
+    if opening is None:
+        opening = operator_manifest(jobs.session_journal, jobs.workspace, batch)
+    if (opening is not None and (marker := opening["operator_submission"])["version"] != 2
+            and jobs.owns_swarm_review(batch, marker["sha256"])):
+        return opening
+    return None
+
+
 def queue_swarm_retry(jobs, batch, generation, members, retry_unknown, request, *, config_path, cursor=None,
-                      credential_session=None):
+                      credential_session=None, fresh_members=()):
     """Queue recovery of an owned operator batch from one reviewed roster."""
     from wairu.plugins.swarm import GENERATION_SECONDS
 
     journal, workspace = jobs.session_journal, jobs.workspace
-    opening = operator_manifest(journal, workspace, batch)
-    if (opening is None or (marker := opening["operator_submission"])["version"] == 2
-            or not jobs.owns_swarm_review(batch, marker["sha256"])):
+    if (opening := owned_operator_manifest(jobs, batch)) is None:
         raise ValueError("No matching background swarm in this conversation")
     roster = read_swarm(journal, workspace, batch)
     if cursor is None:
         cursor = roster["through_seq"]
     argv = [*_swarm_argv(config_path, "resume"), batch, f"--generation={generation}", f"--at={cursor}"]
     argv.extend(f"--member={member}" for member in sorted(members))
+    argv.extend(f"--restart-member={member}" for member in sorted(fresh_members))
     if retry_unknown:
         argv.append("--retry-unknown")
     label = f"Retry swarm {batch} from generation {generation}"
@@ -188,7 +196,11 @@ def queue_swarm_retry(jobs, batch, generation, members, retry_unknown, request, 
         raise ValueError("Stale swarm cursor or generation. Inspect the current roster before retrying.")
     if not coordinator_available(journal, workspace, batch):
         raise ValueError("This swarm still has an active coordinator")
-    selected = select_retry_members(roster, members, retry_unknown)
+    selected = select_retry_members(roster, members, retry_unknown, fresh_members=fresh_members)
+    if fresh_members and (not roster.get("worker_checkpoint") or set(fresh_members) - set(members)):
+        raise ValueError("A fresh restart requires selected workers with buffered checkpoints.")
+    if any(member["ordinal"] in fresh_members and member.get("worktree") for member in selected):
+        raise ValueError("Writable members must recover their original recorded effects.")
     require_detached_credentials(credential_session, lambda: operator_recovery_routes(opening, selected))
     job = jobs.start(argv, label=label, timeout_seconds=seconds, job_id=job_id)
     return {"batch_id": batch, "job_id": job["job_id"], "state": "queued"}

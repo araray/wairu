@@ -2099,6 +2099,8 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
         env, _ = replacement.configure("wairu", tmp_path, base)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
                    TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
         profile = tmp_path / "wairu.toml"
         with profile.open("a") as config:
             config.write(f'\n[providers.review-plain]\ntype="deepseek"\napi_key="{replacement.KEY}"\n'
@@ -2187,7 +2189,15 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
                 peer.terminal(f"/swarm result {batch}".encode())
                 peer.terminal(b"--receipt")
                 peer.terminal(ready)
-                retry_command = f"/swarm retry {batch} --generation 1 --member 2"
+                retry_command = f"/swarm retry {batch} --generation 1 --at {target.cursor} --member 2"
+                peer.send(f"/swarm recovery {batch} --member 2\r".encode())
+                expected = (retry_command + " --retry-unknown").encode()
+                assert peer.terminal(expected, b"wairu swarm resume") == expected
+                peer.terminal(ready)
+                stale = retry_command.replace(f"--at {target.cursor}", f"--at {target.cursor - 1}")
+                peer.send((stale + " --retry-unknown\r").encode())
+                peer.terminal(b"Stale swarm cursor")
+                peer.terminal(ready)
                 peer.send((retry_command + "\r").encode())
                 peer.terminal(b"Ineligible swarm members")
                 peer.terminal(ready)
@@ -2551,6 +2561,88 @@ def test_inline_launch_uses_exact_tasks_and_does_not_put_them_in_process_argumen
     assert len(calls) == 2
 
 
+def test_background_retry_resumes_and_restarts_selected_members_at_one_cursor(tmp_path, monkeypatch):
+    from wairu.sessions.process_jobs import wait_for_jobs
+    from wairu.sessions.swarm_recovery_view import read_swarm_recovery
+
+    class Reviews(Script):
+        def answer(self, body):
+            messages = body["messages"]
+            if any("Review parser" in (row["content"] or "") for row in messages if row["role"] == "user"):
+                evidence = [row["content"] for row in messages if row["role"] == "tool"]
+                if not evidence:
+                    return "read-parser", "read_file_lines", {"path": "parser.txt", "offset": 1, "limit": 1}
+                assert len(evidence) == 1 and "Parser evidence" in evidence[0]
+            return "Review complete. GOAL_COMPLETE"
+
+    cut_after_read = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = RecordedWorkerTurn.add
+
+async def add(self, kind, *args, **body):
+    result = await original(self, kind, *args, **body)
+    if kind == "tool.result":
+        os._exit(74)
+    return result
+
+RecordedWorkerTurn.add = add
+main()
+"""
+    with replacement.serve(script := Reviews()) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.chdir(tmp_path)
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write("\n[wairu.subagents]\nmax_parallel=1\n")
+        (tmp_path / "parser.txt").write_text("Parser evidence\n")
+        workspace = str(tmp_path.resolve())
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        jobs = ProcessJobs(journal, workspace, "owner")
+        manifest = tmp_path / "reviews.json"
+        manifest.write_text(json.dumps({
+            "description": "Mixed recovery", "prompt_template": "Review {{item}}",
+            "items": ["parser", "formatter"], "model": f"deepseek:{replacement.MODEL}",
+        }))
+        request = uuid4().hex
+        submission = OperatorSubmission.bind(workspace, request, read_submission(manifest), None)
+        batch = submission.batch
+        original = jobs.start([
+            sys.executable, "-P", "-c", cut_after_read, *flags[:2], "swarm", "run",
+            "--manifest", str(manifest), "--request-id", request, "--expected-submission", submission.sha256,
+        ], swarm_review={"batch": batch, "sha256": submission.sha256})["job_id"]
+        assert not asyncio.run(wait_for_jobs(jobs, [original], 10))["timed_out"]
+        assert jobs.inspect(original)["returncode"] == 74 and len(script.requests) == 1
+        before = read_swarm(journal, workspace, batch)
+        assert [member["state"] for member in before["members"]] == ["started", "queued"]
+        for conversation, prefix in (("owner", "/swarm retry"), ("other", "wairu swarm resume")):
+            report = read_swarm_recovery(journal, workspace, batch, conversation=conversation)
+            [choice] = report["choices"]
+            assert choice["command"] == f"{prefix} {batch} --generation 1 --at {before['through_seq']} --member 1 --member 2"
+
+        message = retry_operator_swarm(
+            f"{batch} --generation 1 --at {before['through_seq']} --member 1 --member 2 --restart-member 2",
+            owner="owner", config_path=profile,
+        )
+        [retry] = [row["id"] for row in jobs.list() if row["id"] != original]
+        assert retry in message
+        assert not asyncio.run(wait_for_jobs(jobs, [retry], 10))["timed_out"]
+        assert jobs.inspect(retry)["returncode"] == 0, jobs.read(retry, "stderr", 0, 4096)
+        final = read_swarm(journal, workspace, batch)
+        assert final["state"] == "completed" and final["generation"] == 2
+        assert [member["stream_origin"] for member in final["members"]] == [1, 2]
+        [admission] = [event["body"] for event in journal.replay(workspace, "swarm", batch)
+                       if event["kind"] == "batch.resumed"]
+        assert admission["ordinals"] == [1, 2] and admission["restart_members"] == [2]
+        assert len(script.requests) == 3 and not script.failures
+
+
 @pytest.mark.parametrize("backend", ["classic", "avui", "native-tool", "native-cut"])
 def test_background_swarm_closes_saved_results_from_owning_chat(tmp_path, monkeypatch, backend):
     if backend == "avui":
@@ -2698,6 +2790,13 @@ main()
         ready = b"Enter sends" if backend == "avui" else b"wairu ["
         with Peer(command, env, workspace, 75, tmp_path / "settlement-terminal.log") as peer:
             peer.terminal(ready)
+            settle = f"/swarm settle {batch} --generation 1 --at {before['through_seq']}"
+            peer.send(f"/swarm status {batch}\r".encode())
+            expected = b"Swarm ready to settle"
+            assert peer.terminal(expected, b"Coordinator unavailable.") == expected
+            peer.terminal(settle.encode())
+            if backend == "classic":
+                peer.terminal(ready)
             peer.send(b"/tasks\r")
             peer.terminal(b"ready to settle")
             if backend == "avui":
@@ -2707,7 +2806,7 @@ main()
                 peer.terminal(b"Swarm settled")
                 peer.send(b"\x1b\x1b")
             else:
-                peer.send(f"/swarm settle {batch} --generation 1 --at {before['through_seq']}\r".encode())
+                peer.send((settle + "\r").encode())
                 peer.terminal(b"Swarm settled")
             peer.terminal(ready)
             peer.send(b"/quit\r")

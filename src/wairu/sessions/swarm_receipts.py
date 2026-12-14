@@ -594,6 +594,12 @@ def operator_settlement_offer(roster: dict) -> dict | None:
     return None
 
 
+def operator_settlement_command(batch, generation, cursor, *, repl=False):
+    if repl:
+        return f"/swarm settle {batch} --generation {generation} --at {cursor}"
+    return f"wairu swarm resume {batch} --generation {generation} --settle --at {cursor}"
+
+
 async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_at):
     """Close an interrupted standalone batch without constructing worker clients."""
     from wairu.sessions.swarm_offline_settlement import commit_offline_swarm_settlement

@@ -2637,7 +2637,8 @@ class REPLCommandHandler:
             '/swarm follow [--before CURSOR]    Browse saved reviewers\n'
             '/swarm follow WORKER "INSTRUCTION" [--engine lite|darwin] [--require-edit] '
             '[--draft-check NAME | --verification RUN_ID [--recheck]] [--member-timeout SECONDS] [--request-id UUID]\n'
-            "/swarm retry BATCH --generation G --member N [--retry-unknown]    Retry owned background workers\n"
+            "/swarm retry BATCH --generation G --member N [--member N ...] [--at CURSOR] [--retry-unknown]\n"
+            "    Use --restart or --restart-member N for selected background readers with buffered checkpoints.\n"
             "/swarm relaunch BATCH    Start an owned launch whose supervisor never began\n"
             "/swarm status [BATCH]\n"
             "/swarm list [--before BATCH]    List saved batches in this workspace\n"

@@ -2036,8 +2036,9 @@ Use `/swarm recovery BATCH_ID` to see which workers can resume, which need
 fresh reads, and what is blocking recovery. Repeat `--member N` to focus on
 specific workers. The report shows commands with the observed generation and
 journal cursor. `wairu swarm recovery BATCH_ID` returns the same report as JSON.
-Add `--text` for the terminal view. Inspect the report again after running a
-recovery command, since the new generation changes the roster.
+Add `--text` for the terminal view. In the conversation that submitted a
+background Swarm, the report gives `/swarm retry` and `/swarm settle` commands
+you can run there. Inspect the report again after recovery advances the roster.
 
 If local context preflight refused the latest worker request before send,
 the report shows the required and available input tokens and offers ordinary
@@ -2834,10 +2835,10 @@ In AVUI, open `/tasks`, enter the background swarm, select a settled reviewer,
 and press `f` to write a follow-up. Enter queues it from the result you selected.
 The task list opens admitted background swarms as rosters. Use `o` or `s` on
 the task to read its job's stdout or stderr.
-When a background swarm shows **ready to settle**, every member result is
-already saved. In AVUI, open the roster and press `S`. In the classic terminal,
-run the `/swarm settle` command shown by `/tasks`. Wairu closes that generation
-without contacting a provider. The job's original exit status remains available.
+When a background swarm shows **ready to settle**, the journal has each
+worker's result or a stop that proves its request was never sent. Run the
+`/swarm settle` command from `/swarm status BATCH` or open the AVUI task roster
+and press `S`. Wairu closes that generation without contacting a provider.
 Use `resume_agent_ids` in a fresh manifest to follow up with several reviewers
 or mix them with new assignments.
 
@@ -2859,12 +2860,14 @@ Wairu, select the retry job in `/tasks` and press `s` there.
 In either terminal, select one or more unfinished members by ordinal.
 
 ```text
-/swarm retry BATCH_ID --generation 1 --member 2
+/swarm retry BATCH_ID --generation 1 --at CURSOR --member 2
 ```
 
-Add `--retry-unknown` to authorize another attempt when the previous request
-may already have reached the provider. `/swarm status BATCH_ID` shows the
-current generation.
+Copy the generation and cursor from `/swarm recovery BATCH_ID` so Wairu can
+refuse a stale selection before queuing it. Add `--retry-unknown` to authorize
+another attempt when the previous request may have reached the provider.
+With buffered checkpoints, `--restart-member N` starts a fresh session for
+that selected read-only worker while the others resume their saved sessions.
 
 ### Give a previous reviewer a new assignment
 

@@ -17,7 +17,7 @@ from wairu.sessions.journal import JournalWriter, UninitializedJournal, UnknownJ
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_peer_groups import read_peer_group
 from wairu.sessions.swarm_evidence import read_evidence_summary
-from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_receipts import operator_settlement_command, operator_settlement_offer, read_swarm
 from wairu.sessions.swarm_retry import (
     SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
@@ -724,7 +724,9 @@ def swarm_batch_report(action: str, arguments: str, *, conversation: str | None 
         from wairu.sessions.swarm_recovery_view import format_swarm_recovery, parse_swarm_recovery, read_swarm_recovery
 
         batch, members = parse_swarm_recovery(arguments)
-        return format_swarm_recovery(read_swarm_recovery(default_journal(), str(Path.cwd().resolve()), batch, members))
+        return format_swarm_recovery(read_swarm_recovery(
+            default_journal(), str(Path.cwd().resolve()), batch, members, conversation=conversation,
+        ))
     if action == "list":
         fields = arguments.split()
         before = None
@@ -799,7 +801,14 @@ def swarm_batch_report(action: str, arguments: str, *, conversation: str | None 
         interrupted = roster["state"] == "open" and not JournalWriter(
             journal, workspace, roster["session_id"], "swarm", batch,
         ).claimed()
-        if interrupted:
+        if interrupted and (settlement := operator_settlement_offer(roster)):
+            from wairu.sessions.operator_swarm_jobs import owned_operator_manifest
+            from wairu.sessions.process_jobs import ProcessJobs
+
+            owned = conversation and owned_operator_manifest(ProcessJobs(journal, workspace, conversation), batch)
+            rows.append("Swarm ready to settle from saved results.")
+            rows.append(operator_settlement_command(batch, settlement["generation"], settlement["through_seq"], repl=bool(owned)))
+        elif interrupted:
             rows.append("Coordinator unavailable. Started workers may have unconfirmed outcomes.")
         if budget := roster.get("budget_id"):
             rows.append(f"Workspace budget {budget}")

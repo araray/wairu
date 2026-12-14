@@ -24,7 +24,12 @@ from wairu.sessions.swarm_continuations import WorkerAddress, member_ref
 from wairu.sessions.swarm_control import request_worker_stop
 from wairu.sessions.swarm_follow_up import can_follow_review, saved_reviewer
 from wairu.sessions.swarm_inbox import read_message
-from wairu.sessions.swarm_receipts import operator_settlement_offer, read_swarm, settle_operator_swarm
+from wairu.sessions.swarm_receipts import (
+    operator_settlement_command,
+    operator_settlement_offer,
+    read_swarm,
+    settle_operator_swarm,
+)
 from wairu.sessions.swarm_retry import request_retry
 from wairu.sessions.swarm_submissions import operator_manifest, operator_parent
 from wairu.sessions.swarm_view import (
@@ -388,5 +393,6 @@ def format_tasks(rows: list[dict]) -> str:
     for row in rows:
         lines.append(f"{row['id']}  {task_label(row)}" + (f" · job {row['job_id']}" if "job_id" in row else ""))
         if offer := row.get("settlement"):
-            lines.append(f"  /swarm settle {row['id']} --generation {offer['generation']} --at {offer['through_seq']}")
+            command = operator_settlement_command(row["id"], offer["generation"], offer["through_seq"], repl=True)
+            lines.append(f"  {command}")
     return "\n".join([*lines, "", "/jobs read ID for job output · /swarm timeline ID for worker receipts"])

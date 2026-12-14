@@ -28,7 +28,7 @@ from wairu.sessions.swarm_follow_up import (
     saved_reviewer_page,
     writer_failure_choices,
 )
-from wairu.sessions.swarm_retry import parse_retry_options
+from wairu.sessions.swarm_retry import fresh_worker_selection, parse_retry_options
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
     check_inline_template,
@@ -313,17 +313,19 @@ def _format_saved_reviewers(page):
 
 def retry_operator_swarm(arguments: str, *, owner: str, config_path, credential_session=None) -> str:
     fields = arguments.split()
-    options = parse_retry_options(fields[1:])
-    if not fields or not {"generation", "members"} <= options.keys() or options.get("restart"):
-        raise ValueError("Use /swarm retry BATCH --generation G --member N [--member N ...] [--retry-unknown].")
+    options = parse_retry_options(fields[1:], allow_cursor=True, allow_restart_members=True)
+    if not fields or not {"generation", "members"} <= options.keys():
+        raise ValueError("Use /swarm retry BATCH --generation G --member N [--at CURSOR] [--retry-unknown].")
     try:
         batch = UUID(fields[0]).hex
     except ValueError:
         raise ValueError("Use the batch ID shown in /tasks or /swarm status.") from None
     jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
+    fresh = fresh_worker_selection(options["members"], options.get("restart"), options.get("restart_members"))
     receipt = queue_swarm_retry(
         jobs, batch, options["generation"], options["members"], options.get("retry_unknown", False),
-        uuid4().hex, config_path=config_path, credential_session=credential_session,
+        uuid4().hex, config_path=config_path, cursor=options.get("reviewed_at"),
+        credential_session=credential_session, fresh_members=fresh,
     )
     job = receipt["job_id"]
     return (f"Background retry queued for swarm {batch} · job {job}\n"
