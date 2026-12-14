@@ -1,4 +1,4 @@
-"""Attach an operator's observation to an exact unanswered MCP tool call."""
+"""Recover recorded MCP tool catalogs and unanswered effects."""
 
 import asyncio
 import json
@@ -18,6 +18,35 @@ from wairu.sessions.tool_observation import unique_observation_fields
 MCP_OWNER_RESULT = "mcp_operator_observation"
 _SOURCE = "operator_observation"
 _ERROR_PREFIX = "Operator-observed MCP failure: "
+
+
+def valid_mcp_catalog_names(names):
+    return (isinstance(names, list) and bool(names)
+            and all(isinstance(name, str) and name and name.isprintable() for name in names)
+            and names == sorted(set(names)))
+
+
+def project_recorded_mcp_catalog(definitions, attempt):
+    """Exclude new tools only when the projected bindings match the saved digest."""
+    current = {
+        tool.name: binding for tool in definitions
+        if isinstance(binding := getattr(getattr(tool, "handler", None), "mcp_contract", None), str)
+    }
+    if not current or not attempt or not (expected := attempt.get("mcp_catalog_sha256")):
+        return current, set()
+    names = attempt.get("mcp_catalog_names")
+    if names is None:
+        inventory = attempt["tool_inventory"]
+        catalog = inventory["catalog"]
+        if inventory["counts"]["catalog"] != len(catalog):
+            return current, set()
+        names = [row["name"] for row in catalog if row["exposure"] in {"prepared", "withheld", "on demand"}]
+    added = current.keys() - set(names)
+    if added:
+        original = {name: binding for name, binding in current.items() if name not in added}
+        if contract_digest(original) == expected:
+            return original, added
+    return current, set()
 
 
 def _validate_observation(observation):

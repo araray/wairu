@@ -37,6 +37,11 @@ async def list_tools(request: ListToolsRequest) -> ListToolsResult:
     tools = [message]
     if updated:
         tools.append(Tool(name="summary", inputSchema={"type": "object", "properties": {}}))
+    if calls.with_suffix(".addition").exists():
+        tools.append(Tool(name="new_note", inputSchema={"type": "object", "properties": {}}))
+    if calls.with_suffix(".wide").exists():
+        tools.extend(Tool(name=f"z_aux_{index:03d}", inputSchema={"type": "object", "properties": {}})
+                     for index in range(140))
     return ListToolsResult(tools=tools)
 
 

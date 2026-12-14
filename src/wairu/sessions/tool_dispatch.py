@@ -4027,23 +4027,27 @@ class ToolDispatcher:
             # A pinned schema budget preserves the user's budgeted catalog:
             # only the implicitly added local range reader is dropped here.
             tool_entries = [(td, source) for td, source in tool_entries if not _implicit_builtin_range_reader(td)]
-        expected_runtime = saved_mcp_catalog = None
+        expected_runtime = saved_mcp_attempt = None
         if receipts:
             previous_attempt = (recovered[0] if recovered else receipts.provider_attempt) or {}
             previous_completion = previous_attempt.get("completion") or {}
             expected_runtime = (receipts.steps[max(receipts.steps)]["runtime"] if receipts.steps else
                                 previous_completion.get("runtime"))
             if expected_runtime and previous_attempt.get("tool_inventory", {}).get("runtime") == expected_runtime:
-                saved_mcp_catalog = previous_attempt.get("mcp_catalog_sha256")
+                saved_mcp_attempt = previous_attempt
         advertised = [td for td, _src in tool_entries if self._tool_is_advertisable(td) or td is plan_tool]
         mcp_catalog_sha256 = None
+        mcp_catalog_names = None
         if receipts and receipts.stream_category == "coding":
-            mcp_catalog = {
-                td.name: binding for td in advertised
-                if isinstance(binding := getattr(getattr(td, "handler", None), "mcp_contract", None), str)
-            }
+            from wairu.sessions.mcp_recovery import project_recorded_mcp_catalog
+
+            mcp_catalog, excluded = project_recorded_mcp_catalog(advertised, saved_mcp_attempt)
+            if excluded:
+                tool_entries = [(td, source) for td, source in tool_entries if td.name not in excluded]
+                advertised = [td for td in advertised if td.name not in excluded]
             if mcp_catalog:
                 mcp_catalog_sha256 = contract_digest(mcp_catalog)
+                mcp_catalog_names = sorted(mcp_catalog)
         deferred, opening_budget_error = self._plan_deferred_catalog(
             tool_entries, max_tool_rounds, schema_budget=schema_budget,
         )
@@ -4270,6 +4274,7 @@ class ToolDispatcher:
                     raise opening_budget_error
                 runtime, runtime_digest = match
             elif expected_runtime:
+                saved_mcp_catalog = (saved_mcp_attempt or {}).get("mcp_catalog_sha256")
                 if saved_mcp_catalog is not None and saved_mcp_catalog != mcp_catalog_sha256:
                     raise UnsettledTurn(
                         "contract_changed",
@@ -4704,6 +4709,7 @@ class ToolDispatcher:
                         response = await self._chat_recorded(
                             receipts, _round, request_text, system_prompt, chat_options,
                             runtime_digest=runtime_digest, tool_inventory=tool_inventory, mcp_catalog_sha256=mcp_catalog_sha256,
+                            mcp_catalog_names=mcp_catalog_names,
                             output_redraft=_round == redraft_step and not (worker_turn and worker_turn.checked_summary),
                             review_jobs=review_jobs if any(tool.name == WAIT_SWARM for tool in llmcore_tools or ()) else None,
                             **({"peer_input": peer_input} if peer_input is not None else {}),
@@ -5619,6 +5625,7 @@ class ToolDispatcher:
         self, receipts: CodingReceipts, step: int, request_text: str, system_prompt: str, options: dict[str, Any],
         *, output_reader: bool, file_reader: bool, runtime_digest: str, peer_input: dict | None = None,
         tool_inventory: list[dict] | None = None, mcp_catalog_sha256: str | None = None,
+        mcp_catalog_names: list[str] | None = None,
         review_jobs=None, mcp_reader=None, text_reader=None, output_redraft=False,
     ) -> Any:
         """Admit an exact request with its durable feedback projections."""
@@ -6155,6 +6162,7 @@ class ToolDispatcher:
                     **({"capacity_queue": True} if capacity is not None or worker_capacity is not None else {}),
                     **({"tool_inventory": inventory_receipt} if inventory_receipt is not None else {}),
                     **({"mcp_catalog_sha256": mcp_catalog_sha256} if mcp_catalog_sha256 is not None else {}),
+                    **({"mcp_catalog_names": mcp_catalog_names} if mcp_catalog_names is not None else {}),
                     **({"observe_results": list(self._observe_result_ids)} if isinstance(receipts, RecordedWorkerTurn) else {}),
                     **({"guarded_input": guarded_input} if guarded_input is not None else {}),
                     **({"feedback_guidance_bytes": feedback_guidance_bytes} if feedback_guidance_bytes else {}),

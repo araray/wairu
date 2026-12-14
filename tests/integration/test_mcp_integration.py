@@ -615,8 +615,10 @@ main()
         finally:
             await source.close()
 
-    @pytest.mark.parametrize("deferred", [False, True])
-    def test_recorded_approval_refuses_a_changed_mcp_descriptor_after_restart(self, tmp_path, monkeypatch, deferred):
+    @pytest.mark.parametrize(("deferred", "wide", "legacy"), [
+        (False, False, False), (True, False, False), (True, True, False), (False, False, True),
+    ], ids=["eager", "deferred", "wide", "legacy-inventory"])
+    def test_recorded_approval_refuses_a_changed_mcp_descriptor_after_restart(self, tmp_path, monkeypatch, deferred, wide, legacy):
         from wairu.sessions.journal import SessionJournal
 
         pytest.importorskip("avui")
@@ -628,6 +630,9 @@ main()
         workspace = tmp_path / "workspace"
         workspace.mkdir()
         calls = tmp_path / "calls.jsonl"
+        if wide:
+            calls.with_suffix(".wide").touch()
+        added_tool = "dynamic__new_note"
 
         class Script:
             def __init__(self):
@@ -639,11 +644,19 @@ main()
 
             def answer(self, body):
                 messages = body["messages"]
+                tools = {tool["function"]["name"] for tool in body.get("tools", ())}
+                if any(row.get("role") == "user" and "Check the new tool in a fresh turn." in (row.get("content") or "")
+                       for row in messages):
+                    if deferred and not fixture.native_feedback(messages, "new-tool-search"):
+                        assert added_tool not in tools and "find_tools" in tools
+                        return "new-tool-search", "find_tools", {"query": added_tool}
+                    assert added_tool in tools
+                    return "The new entry is available."
                 if fixture.TITLE in json.dumps(messages) and not body.get("tools"):
                     return "MCP catalog fixture"
+                assert added_tool not in tools
                 reply = fixture.native_feedback(messages, "mcp-note")
                 if not reply:
-                    tools = {tool["function"]["name"] for tool in body.get("tools", ())}
                     if deferred:
                         search = fixture.native_feedback(messages, "mcp-search")
                         if not search:
@@ -677,7 +690,24 @@ main()
             root = ["--config", str(config)]
             launch = [str(entry), *root, "run", "--engine", "lite", "--tui-backend", "avui",
                       "--provider", "deepseek", "--model", fixture.MODEL]
-            with Peer([*launch, "--record-turns", "--session", "owner"], env, workspace,
+            original_launch = launch
+            if legacy:
+                without_names = """
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+original = CodingReceipts.add
+
+async def add(self, kind, *args, **body):
+    if kind == "attempt.started":
+        body.pop("mcp_catalog_names", None)
+    return await original(self, kind, *args, **body)
+
+CodingReceipts.add = add
+main()
+"""
+                original_launch = [sys.executable, "-P", "-c", without_names, *launch[1:]]
+            with Peer([*original_launch, "--record-turns", "--session", "owner"], env, workspace,
                       45, tmp_path / "original.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(b"/mcp\r")
@@ -693,6 +723,8 @@ main()
             opening = json.loads(output)
             assert opening["state"] == "captured" and opening["outcome"] == "reply recorded"
             initial = opening["inventory"]
+            if wide:
+                assert initial["counts"]["catalog"] > len(initial["catalog"])
             original_tool = "dynamic__record_message"
             known = {row["name"]: row for row in initial["catalog"]}
             advertised = {row["name"] for row in initial["requested"]}
@@ -720,6 +752,7 @@ main()
             assert len(catalog_digest) == 64
             requests = len(script.requests)
             run = [*launch, "--resume-turn", turn["id"]]
+            calls.with_suffix(".addition").touch()
             calls.with_suffix(".descriptor").touch()
             with Peer(run, env, workspace, 45, tmp_path / "changed.log") as peer:
                 peer.terminal(b"contract_changed: The recorded MCP tool catalog changed")
@@ -731,9 +764,12 @@ main()
                 assert peer.process.wait(timeout=15) == 0
             calls.with_suffix(".descriptor").unlink()
             with Peer(run, env, workspace, 45, tmp_path / "restored.log") as peer:
-                peer.terminal(b"/allow 1")
+                allowed = b"/allow 1"
+                assert peer.terminal(allowed, b"contract_changed: The recorded MCP tool catalog changed") == allowed
                 peer.send(b"/allow 1\r")
                 peer.terminal(b"The original message was recorded.")
+                peer.send(b"Check the new tool in a fresh turn.\r")
+                peer.terminal(b"The new entry is available.")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=15) == 0
             assert {event["body"]["mcp_catalog_sha256"] for event in journal.events(*event_scope)
