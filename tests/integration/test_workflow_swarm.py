@@ -127,13 +127,15 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
-@pytest.mark.parametrize("right_review", ("darwin", "stale-darwin", "stale-lite", "late-darwin", "late-lite"))
+@pytest.mark.parametrize("right_review", (
+    "darwin", "stale-darwin", "stale-lite", "late-darwin", "late-lite", "delivered-darwin",
+))
 def test_workflow_recovers_a_pending_review_with_the_original_engine_and_file(tmp_path, right_review):
     from benchmarks import replacement as fixture
     from wairu.sessions.swarm_reads import read_receipts
 
     pytest.importorskip("openai")
-    stale = right_review != "darwin"
+    stale = right_review.startswith(("stale", "late"))
     saved_page = right_review.startswith("late")
     darwin = right_review.endswith("darwin")
     workspace = tmp_path / "workspace"
@@ -242,6 +244,8 @@ def test_workflow_recovers_a_pending_review_with_the_original_engine_and_file(tm
             journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
             [prepared] = read_receipts(journal, str(workspace), batch, member=2)
             assert not prepared["confirmation"]
+            if right_review == "delivered-darwin":
+                (workspace / "right.txt").write_text("UNAPPROVED_SOURCE_MARKER\n")
             cli("workflow", "run", run["id"], fault="after_seal", status=-signal.SIGKILL)
             assert script.lite_calls == 2 and script.right_calls == 3
             [delivered] = read_receipts(journal, str(workspace), batch, member=2)
@@ -296,6 +300,7 @@ def test_workflow_recovers_a_pending_review_with_the_original_engine_and_file(tm
     rows = json.loads(review["outputs"]["text"])
     assert [row["engine"] for row in rows] == ["lite", "darwin"]
     assert all(row["ok"] and len(row["read_receipts"]) == 1 for row in rows)
+    assert "UNAPPROVED_SOURCE_MARKER" not in json.dumps(script.requests)
     assert resumed["steps"]["save"]["state"] == "awaiting_approval"
     assert (workspace / "report.txt").read_text() == "Pending\n"
     attempts = cli("budget", "show", budget, "--attempts")["attempts"]
