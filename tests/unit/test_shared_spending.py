@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import pytest
 
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.spending import BudgetLedger, usd_limit
+from wairu.sessions.spending import BudgetLedger, budget_denial, usd_limit, valid_budget_denial
 
 
 @dataclass(frozen=True)
@@ -302,8 +302,18 @@ def test_budget_extension_preserves_held_attempts_and_only_records_each_increase
     store.finish(budget, "worker", "original", None, None)
     prior = store.status(budget, attempts=True, changes=True)
     assert prior["held"] == 35 and prior["changes"] == []
-    with pytest.raises(ValueError, match="insufficient"):
+    with pytest.raises(ValueError, match="insufficient") as refusal:
         store.reserve(budget, "worker", "retry", Quote(), dispatch=True)
+    wrapper = ValueError("Adapter rejected the reservation")
+    wrapper.__cause__ = refusal.value
+    denial = budget_denial(wrapper)
+    assert denial == {
+        "scope": "workspace", "required_nusd": 35, "available_nusd": 25,
+        "held_nusd": 35, "settled_nusd": 0, "limit_nusd": 60,
+    }
+    assert valid_budget_denial(denial)
+    assert not valid_budget_denial({**denial, "available_nusd": 35})
+    assert budget_denial(ValueError(str(refusal.value))) is None
 
     with ThreadPoolExecutor(2) as pool:
         extensions = list(pool.map(lambda cap: ledger(tmp_path).extend(budget, cap), [85, 85]))

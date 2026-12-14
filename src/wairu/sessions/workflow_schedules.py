@@ -14,6 +14,7 @@ from wairu.sessions.journal import CoordinatorBusy, JournalConflict, Uninitializ
 from wairu.sessions.schedule_mutations import ScheduleMutation
 from wairu.sessions.schedule_recurrence import RecurrenceCatchupLimit
 from wairu.sessions.schedule_rules import MAX_APPROVAL_TTL, ScheduleRule, local_owner_uid
+from wairu.sessions.spending import BUDGET_CHANGES
 from wairu.sessions.workflow_notifications import (
     deliver_notifications,
     enqueue_notification,
@@ -336,6 +337,13 @@ class WorkflowSchedules:
                                  AND grants.workspace=s.workspace AND grants.category=? AND grants.tail=1
                              )
                            )
+                           OR EXISTS (
+                             SELECT 1 FROM json_each(last.body,'$.waiting_budget_extensions') waiting
+                             JOIN streams changes ON changes.workspace=s.workspace AND changes.category=?
+                               AND changes.parent=waiting.key
+                             JOIN events extended ON extended.stream=changes.id AND extended.kind='budget.extended'
+                             WHERE json_extract(extended.body,'$.limit')>waiting.value
+                           )
                          )
                        ORDER BY json_extract(first.body,'$.schedule.due_utc'), s.id LIMIT ?""",
                         (
@@ -347,6 +355,7 @@ class WorkflowSchedules:
                             YIELDED,
                             now,
                             SEARCH_CATEGORY,
+                            BUDGET_CHANGES,
                             BATCH_SIZE,
                         ),
                     )

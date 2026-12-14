@@ -6,6 +6,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -194,6 +195,106 @@ def test_workflow_model_recovers_a_selected_resend_without_replacing_the_origina
         authorization["seq"], start["seq"],
     ]
     assert len(script.requests) == 2
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+def test_scheduled_model_waits_for_its_shared_budget_extension(tmp_path):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.schedule_rules import format_due
+    from wairu.sessions.spending import BudgetLedger, format_usd
+    from wairu.sessions.workflow_schedules import WorkflowSchedules
+    from wairu.sessions.workflows import Workflows
+
+    workspace, overlay = tmp_path / "workspace", tmp_path / "grimoire"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("The gate passed.\n")
+    (workspace / "note.txt").write_text("Pending\n")
+    (overlay / "rituals").mkdir(parents=True)
+    (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (overlay / "rituals" / "summarize.ritual.yaml").write_text(RITUAL)
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert body["stream"] and body["max_tokens"] == 80
+            assert any('"evidence":"The gate passed."' in (row.get("content") or "") for row in body["messages"])
+            return "Verified gate."
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = Path(flags[1])
+        config.write_text(config.read_text() + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
+        command = [sys.executable, "-B", "-m", "wairu.cli.main", *flags[:2]]
+
+        def cli(*args, status=0, raw=False):
+            code, expired, out, err = fixture.invoke(
+                command[0], [*command[1:], *args], env, workspace, 120,
+            )
+            assert not expired and code == status and not script.failures, (out, err, code, script.failures)
+            return out.decode() if raw else json.loads(out) if out else None
+
+        budget = cli("budget", "create", "--usd", "0.000001", "--max-output-tokens", "80")["budget_id"]
+        cli("workflow", "schedule", "create", "team/summarize", "--budget", budget,
+            "--at", format_due(int(time.time()) - 1), "--model-route", f"deepseek:{fixture.MODEL}")
+        worker = ("workflow", "schedule", "worker", "--once")
+        offered = cli(*worker)
+        run = offered["id"]
+        step = offered["steps"]["ask"]
+        cli("workflow", "decide", run, step["approval"], "approve")
+        parked = cli(*worker)
+        assert parked["state"] == "recovery_pending" and parked["steps"]["write"]["state"] == "pending"
+        waiting = parked["steps"]["ask"]
+        assert waiting["reason"] == "model_budget_wait"
+        assert parked["yielded"]["waiting_budget_extensions"] == {budget: 1_000}
+        denial = waiting["service"]["budget_denial"]
+        assert denial == {
+            "scope": "workspace", "limit_nusd": 1_000, "available_nusd": 1_000,
+            "required_nusd": denial["required_nusd"], "held_nusd": 0, "settled_nusd": 0,
+        }
+        assert denial["required_nusd"] > 1_000 and "retry_number" not in waiting["service"]
+        watch = ("workflow", "watch", run, "--step", "ask", "--once")
+        assert cli(*watch, "--json")["steps"][0]["budget_denial"] == denial
+        report = cli(*watch, raw=True)
+        assert f"needs {format_usd(denial['required_nusd'])} reserved" in report
+        assert "$0.000001 available" in report
+        if importlib.util.find_spec("avui") is not None:
+            from tests.unit.test_avui_app import run_terminal_case
+
+            run_terminal_case(
+                [*command, "workflow", "attach", run], {**env, "TERM": "xterm-256color"},
+                [(b"Recovery pending", b"\x1b[B"), ((b"Shared budget", b"Available $0.000001"), b"\x11")],
+                cwd=workspace, dimensions=(30, 110), line_input=False, visible=True,
+            )
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        schedules = WorkflowSchedules(Workflows(journal, workspace))
+        assert schedules.due(int(time.time())) == [] and not script.requests
+        decoy = ledger.create(1_000, 80)
+        ledger.extend(decoy, 10**9)
+        ledger.extend(budget, council_output_limit=100)
+        assert schedules.due(int(time.time())) == []
+        cli("budget", "extend", budget, "--usd", "0.000002")
+        again = cli(*worker)
+        assert again["id"] == run and again["yielded"]["waiting_budget_extensions"] == {budget: 2_000}
+        assert schedules.due(int(time.time())) == []
+        assert ledger.status(budget, attempts=True)["attempts"] == [] and not script.requests
+        cli("budget", "extend", budget, "--usd", format_usd(denial["required_nusd"]).removeprefix("$"))
+        finished = cli(*worker)
+        recovered = finished["steps"]["ask"]
+        assert finished["id"] == run and recovered["state"] == "succeeded"
+        assert recovered["approval"] == step["approval"] and recovered["service"]["attempt"] == step["call_id"]
+        assert recovered["recovery"] == "unadmitted_request_dispatched"
+        assert finished["steps"]["write"]["state"] == "awaiting_approval"
+        assert (workspace / "note.txt").read_text() == "Pending\n"
+        attempts = ledger.status(budget, attempts=True)["attempts"]
+        assert len(attempts) == len(script.requests) == 1 and attempts[0]["state"] == "settled"
+        assert schedules.due(int(time.time())) == []
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")

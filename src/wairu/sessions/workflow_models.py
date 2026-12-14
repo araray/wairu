@@ -11,7 +11,7 @@ from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_pool import checked_destination
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.recorded_provider import observe_provider_options
-from wairu.sessions.spending import BudgetLedger, require_guarded_chat
+from wairu.sessions.spending import BudgetLedger, budget_denial, require_guarded_chat
 from wairu.sessions.swarm_routes import (
     MemberRoute,
     canonical_worker_route,
@@ -226,7 +226,7 @@ async def _saved(client, pin, request, guard):
     return {"state": "succeeded", "service": service, "value": {"text": text, **service}}
 
 
-async def _send(client, pin, request, guard, schedule, observation) -> str:
+async def _send(client, pin, request, guard, schedule, observation) -> tuple[str, dict | None]:
     from llmcore.exceptions import LLMCoreError, RequiredContextOverflow
     from llmcore.routing.reservations import DestinationChanged, SpendError
 
@@ -266,16 +266,20 @@ async def _send(client, pin, request, guard, schedule, observation) -> str:
                 timeout=MODEL_TIMEOUT_SECONDS,
             )
     except DestinationChanged:
-        return "model_destination_changed"
+        return "model_destination_changed", None
     except RequiredContextOverflow:
-        return "model_context_refused"
+        return "model_context_refused", None
     except SpendError as exc:
-        return guard.failure_status(exc) or "budget_denied"
+        from wairu.sessions.council_search import SearchGrantRevoked
+
+        if isinstance(exc.__cause__, SearchGrantRevoked):
+            return "ranked_search_revoked", None
+        return guard.failure_status(exc) or "budget_denied", budget_denial(exc)
     except TimeoutError:
-        return "model_timeout"
+        return "model_timeout", None
     except (LLMCoreError, OSError, ValueError):
-        return "model_dispatch_refused"
-    return "model_reply_missing"
+        return "model_dispatch_refused", None
+    return "model_reply_missing", None
 
 
 async def run_model(
@@ -335,13 +339,16 @@ async def run_model(
             if not dispatch:
                 return {"state": "unconfirmed", "reason": "model_retry_not_dispatched"}
             # An earlier process must have a durable reservation before it can send.
-            reason = await _send(client, pin, request, guard, schedule, observation)
+            reason, denial = await _send(client, pin, request, guard, schedule, observation)
             outcome = await _saved(client, pin, request, guard)
             if outcome is not None:
                 if recovering and outcome["state"] == "succeeded":
                     return {**outcome, "recovery": "unadmitted_request_dispatched"}
                 return outcome
-            return _missing_reply(await attempt_state(), reason)
+            result = _missing_reply(await attempt_state(), reason)
+            if denial is not None:
+                result["budget_denial"] = denial
+            return result
     except (LLMCoreError, OSError, ValueError):
         return _missing_reply(await attempt_state(), "model_client_unavailable")
 

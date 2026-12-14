@@ -6,12 +6,13 @@ from functools import partial
 
 from wairu.sessions.council_search import SearchGrantRevoked, require_search_grant
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.spending import BudgetLedger, valid_budget_denial
 from wairu.sessions.workflow_models import run_model
 from wairu.sessions.workflow_parent import pending_workflow_service, workflow_effect, workflow_start_receipts
 from wairu.sessions.workflow_plan import ASK
 
 MODEL_RETRY = "step.model_retry_authorized"
+MODEL_BUDGET_WAIT = "model_budget_wait"
 _UNRESOLVED = {"started", "unknown", "settled"}
 
 
@@ -21,6 +22,13 @@ def model_attempt_id(call_id, number):
 
 def model_retry_number(record):
     return record.get("service", {}).get("retry_number") if record.get("recovery_pending") else None
+
+
+def waiting_model_budget(record):
+    """Return the budget and observed cap for a yielded, unadmitted initial request."""
+    if record.get("reason") == MODEL_BUDGET_WAIT and record.get("recovery_pending"):
+        return record["request"]["model"]["budget"], record["service"]["budget_denial"]["limit_nusd"]
+    return None
 
 
 def model_start_receipts(db, workspace, effect, sequence=None, *, live=False):
@@ -110,19 +118,32 @@ async def run_workflow_model(client_factory, writer, step, record, *, recovering
         if "service" in outcome:
             return outcome
         state = await asyncio.to_thread(ledger.attempt_state, budget, owner, active["attempt"])
-    if (outcome["state"] == "unconfirmed" and state in _UNRESOLVED) or (
+    if outcome["reason"] == "ranked_search_revoked":
+        return outcome
+    denial = outcome.get("budget_denial")
+    item = request.get("item")
+    waiting_for_budget = (
+        active["number"] == 1 and state is None and valid_budget_denial(denial)
+        and denial["scope"] == "workspace"
+        and (item is None or denial["required_nusd"] <= item["max_spend_nusd"])
+    )
+    if waiting_for_budget or (outcome["state"] == "unconfirmed" and state in _UNRESOLVED) or (
         active["number"] > 1 and state is None
     ):
         service = {"call_id": call, "attempt": active["attempt"], "attempt_number": active["number"],
                    "spend_state": state}
-        if state is None:
+        if state is None and active["number"] > 1:
             service["retry_number"] = active["number"] - 1
         elif _retryable(outcome, state):
             service["retry_number"] = active["number"]
-        reason = outcome["reason"]
+        reason = MODEL_BUDGET_WAIT if waiting_for_budget else outcome["reason"]
         previous = record.get("service", {})
-        if reason == "model_reply_missing" and previous.get("attempt") == active["attempt"]:
+        if (reason in {"model_reply_missing", "model_retry_not_dispatched"}
+                and previous.get("attempt") == active["attempt"]):
             reason = record.get("reason", reason)
+            denial = previous.get("budget_denial")
+        if valid_budget_denial(denial):
+            service["budget_denial"] = denial
         return {"state": "running", "recovery_pending": True, "reason": reason, "service": service}
     return outcome
 

@@ -8,6 +8,7 @@ from wairu.host.job_access import plain_output
 from wairu.sessions.council_trace_watch import CouncilTraceWatch
 from wairu.sessions.council_watch import format_council_watch, read_council_watch
 from wairu.sessions.journal import JournalWriter
+from wairu.sessions.spending import format_budget_denial
 from wairu.sessions.swarm_parent import workflow_parent_start
 from wairu.sessions.swarm_trace_watch import SwarmTraceWatch
 from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
@@ -92,6 +93,8 @@ def _snapshot(store, run_id, step, *, recorded_captures=False):
                 continue
             tool = record.get("program_tool") or tools[parent or sid]
             row = {"step": sid, "tool": tool, "state": record["state"], **times.get(sid, {})}
+            if denial := record.get("budget_denial") or record.get("service", {}).get("budget_denial"):
+                row["budget_denial"] = denial
             if record.get("recovery_pending"):
                 row["recovery_pending"] = True
                 for key in ("pending_reviewers", "unconfirmed"):
@@ -222,6 +225,8 @@ def format_workflow_watch(record):
             lines.append(f"    Model attempt {recovery['attempt_number']} · spend {spending}")
             if retry := recovery.get("retry_number"):
                 lines.append(f"    Use --retry-model {row['step']}:{retry} to authorize or resume a resend.")
+        if denial := row.get("budget_denial"):
+            lines.append("    " + format_budget_denial(denial))
         if activity := row.get("model_activity"):
             lines.extend("    " + line for line in format_workflow_model_activity(activity))
         if child := row.get("child"):

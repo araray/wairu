@@ -41,6 +41,7 @@ from wairu.sessions.journal import (
 from wairu.sessions.mutation_preview import MutationPreview, compute_mutation_preview
 from wairu.sessions.program_sandbox import ProgramFailure, run_program
 from wairu.sessions.schedule_rules import local_owner_uid
+from wairu.sessions.spending import valid_budget_denial
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.tool_artifacts import RETENTION_SECONDS, artifact_directory, read_artifact
 from wairu.sessions.tool_outcomes import tool_outcome_ok
@@ -80,11 +81,13 @@ from wairu.sessions.workflow_maps import (
     workflow_call_id,
 )
 from wairu.sessions.workflow_model_recovery import (
+    MODEL_BUDGET_WAIT,
     MODEL_RETRY,
     model_attempt_id,
     model_retry_number,
     run_workflow_model,
     validate_model_retry,
+    waiting_model_budget,
 )
 from wairu.sessions.workflow_models import MODEL_TIMEOUT_SECONDS, prepare_model
 from wairu.sessions.workflow_plan import (
@@ -429,6 +432,9 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
         if (record := outcomes.get(body.get("step"))) is None:
             raise ValueError("Unknown workflow step in receipt")
         tool = specs.get(record.get("map_step", body["step"]), {}).get("tool")
+        if tool == ASK and kind == "step.finished" and "budget_denial" in body:
+            if not valid_budget_denial(body["budget_denial"]):
+                raise ValueError("Invalid workflow model budget denial")
         if kind == MODEL_RETRY:
             if tool != ASK:
                 raise ValueError("Only a workflow model step can authorize a model retry")
@@ -452,12 +458,20 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
                 raise ValueError("Workflow recovery differs from its original child")
             if tool == ASK:
                 number = record.get("model_attempt", {}).get("number", 1)
+                denial = service.get("budget_denial")
                 if (service["attempt_number"] != number
                         or service.get("attempt") != model_attempt_id(record["call_id"], number)
                         or ("retry_number" in service and service["retry_number"] != (
                             number - 1 if service.get("spend_state") is None else number
                         ))):
                     raise ValueError("Workflow model recovery differs from its latest attempt")
+                if ("budget_denial" in service and not valid_budget_denial(denial)) or (
+                    body["reason"] == MODEL_BUDGET_WAIT and (
+                        number != 1 or service.get("spend_state") is not None or "retry_number" in service
+                        or not denial or denial["scope"] != "workspace"
+                    )
+                ):
+                    raise ValueError("Invalid workflow model budget wait")
         elif "map_step" in record:
             validate_child_event(run_id, workspace, kind, body, record)
         elif "program_step" in record and kind != "step.evidence_started":
@@ -993,6 +1007,11 @@ class Workflows:
     async def _yield_occurrence(writer, outcomes):
         waiting = [record for record in outcomes.values() if record["state"] == "awaiting_approval"]
         grants = sorted({record["search_grant"] for record in waiting if record.get("search_grant")})
+        budgets = {}
+        for record in outcomes.values():
+            if waiting_budget := waiting_model_budget(record):
+                budget, limit = waiting_budget
+                budgets[budget] = min(limit, budgets.get(budget, limit))
         await writer.record(
             f"yield:{writer.tail + 1}",
             YIELDED,
@@ -1000,6 +1019,7 @@ class Workflows:
                 "state": _state(outcomes),
                 "approval_expiry": min((record["approval_expires_at"] for record in waiting), default=None),
                 **({"waiting_search_grants": grants} if grants else {}),
+                **({"waiting_budget_extensions": budgets} if budgets else {}),
             },
         )
 

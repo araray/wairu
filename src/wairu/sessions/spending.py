@@ -31,7 +31,9 @@ if TYPE_CHECKING:
 _MAX = 2**63 - 1
 MAX_SETTLEMENT_WAIT_SECONDS = 900
 _HOLD_STATES = ("reserved", "started", "unknown")
-_BUDGET_CHANGES = "budget-changes"
+BUDGET_CHANGES = "budget-changes"
+_RESERVATION_SCOPES = {"workspace": "Shared budget", "item": "Workflow item budget"}
+_RESERVATION_AMOUNTS = ("required_nusd", "available_nusd", "held_nusd", "settled_nusd", "limit_nusd")
 _OPENROUTER_ACCOUNTING: ContextVar[tuple[str, Callable | None, bool] | None] = ContextVar(
     "wairu_openrouter_accounting", default=None,
 )
@@ -142,9 +144,43 @@ def require_pool_quote(actual: dict, expected: dict) -> None:
 
 
 class _ReservationFundsError(ValueError):
-    def __init__(self, message: str, shortfall: int):
-        super().__init__(message)
-        self.shortfall = shortfall
+    def __init__(self, scope, limit, totals, required):
+        available = limit - totals.held - totals.settled
+        self.shortfall = required - available
+        self.denial = {
+            "scope": scope, "required_nusd": required, "available_nusd": max(0, available),
+            "held_nusd": totals.held, "settled_nusd": totals.settled, "limit_nusd": limit,
+        }
+        super().__init__(format_budget_denial(self.denial))
+
+
+def valid_budget_denial(value):
+    if (not isinstance(value, dict) or value.keys() != {"scope", *_RESERVATION_AMOUNTS}
+            or not isinstance(value["scope"], str) or value["scope"] not in _RESERVATION_SCOPES
+            or any(type(value[key]) is not int or not 0 <= value[key] <= _MAX for key in _RESERVATION_AMOUNTS)):
+        return False
+    available = value["limit_nusd"] - value["held_nusd"] - value["settled_nusd"]
+    return value["available_nusd"] == max(0, available) and value["required_nusd"] > available
+
+
+def budget_denial(error):
+    """Recover only amounts produced by our ledger, including through an adapter error."""
+    for _ in range(6):
+        if isinstance(error, _ReservationFundsError):
+            return error.denial.copy()
+        if error is None:
+            break
+        error = error.__cause__
+    return None
+
+
+def format_budget_denial(denial):
+    scope = _RESERVATION_SCOPES[denial["scope"]]
+    required, available, held, settled, limit = (format_usd(denial[key]) for key in _RESERVATION_AMOUNTS)
+    return (
+        f"{scope} has insufficient unreserved funds. This request needs {required} reserved. "
+        f"{available} available, {held} held, {settled} settled, {limit} total limit."
+    )
 
 
 class BudgetDispatchPaused(Exception):
@@ -153,15 +189,9 @@ class BudgetDispatchPaused(Exception):
 
 def _require_reservation_funds(scope: str, cap: int, totals: _SpendTotals, ceiling: int) -> None:
     if totals.quote_breached:
-        raise ValueError(f"{scope} is blocked because an earlier charge exceeded its quote")
-    available = cap - totals.held - totals.settled
-    if ceiling > available:
-        raise _ReservationFundsError(
-            f"{scope} has insufficient unreserved funds. This request needs {format_usd(ceiling)} reserved. "
-            f"{format_usd(max(0, available))} available, {format_usd(totals.held)} held, "
-            f"{format_usd(totals.settled)} settled, {format_usd(cap)} total limit.",
-            ceiling - available,
-        )
+        raise ValueError(f"{_RESERVATION_SCOPES[scope]} is blocked because an earlier charge exceeded its quote")
+    if ceiling > cap - totals.held - totals.settled:
+        raise _ReservationFundsError(scope, cap, totals, ceiling)
 
 
 def format_budget_choice(balance: dict) -> str:
@@ -196,7 +226,7 @@ def _has_table(db, name: str) -> bool:
 
 
 def _budget_changes_stream(budget: str) -> str:
-    return contract_digest({"category": _BUDGET_CHANGES, "budget": budget})
+    return contract_digest({"category": BUDGET_CHANGES, "budget": budget})
 
 
 def require_guarded_chat(client: Any, *, stream: bool = False, scheduled: bool = False) -> None:
@@ -465,7 +495,7 @@ class BudgetLedger:
         stream = _budget_changes_stream(budget)
         head = db.execute("SELECT tail FROM streams WHERE id=?", (stream,)).fetchone()
         self.journal.append_in_transaction(
-            db, stream=stream, workspace=self.workspace, parent=budget, category=_BUDGET_CHANGES,
+            db, stream=stream, workspace=self.workspace, parent=budget, category=BUDGET_CHANGES,
             expected_tail=head["tail"] if head else 0, command=command, kind=kind, body=body,
         )
 
@@ -559,7 +589,7 @@ class BudgetLedger:
                 WHERE s.id=? AND s.workspace=? AND s.category=? AND s.parent=?
                   AND e.kind IN ('budget.extended','budget.council_output_extended')
                 ORDER BY e.seq
-            """, (stream, self.workspace, _BUDGET_CHANGES, budget))
+            """, (stream, self.workspace, BUDGET_CHANGES, budget))
             summary["changes"] = [{"seq": event["seq"], "at": event["at"], **json.loads(event["body"])} for event in history]
         if attempts:
             query = "SELECT * FROM spend_attempts WHERE budget=?"
@@ -804,10 +834,10 @@ class BudgetLedger:
                 ):
                     return
                 raise ValueError("Attempt already admitted or changed")
-            _require_reservation_funds("Shared budget", row["cap"], self._totals(db, budget), ceiling)
+            _require_reservation_funds("workspace", row["cap"], self._totals(db, budget), ceiling)
             if self.owner_limit is not None:
                 prefix, cap = self.owner_limit
-                _require_reservation_funds("Workflow item budget", cap, self._totals(db, budget, prefix), ceiling)
+                _require_reservation_funds("item", cap, self._totals(db, budget, prefix), ceiling)
             if quote.output_limit > self._output_limit(db, row, owner):
                 raise ValueError("Attempt exceeds the budget's output-token cap")
             state = "started" if dispatch else "reserved"

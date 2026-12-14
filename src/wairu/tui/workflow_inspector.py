@@ -33,6 +33,7 @@ from wairu.host.protocol import HostError
 from wairu.host.workflow_access import LocalWorkflowAccess, SocketWorkflowAccess
 from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
 from wairu.sessions.schedule_rules import format_due
+from wairu.sessions.spending import format_usd
 from wairu.sessions.tool_artifacts import ArtifactExpired
 from wairu.sessions.trace_follow import start_trace_follow
 from wairu.sessions.workflow_plan import COUNCIL, PATCH, REVIEW
@@ -73,11 +74,27 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
         lines.append({
             "council_budget_denied": "The budget could not admit all Council ballots",
             "council_request_unconfirmed": "The Council has a request with an unconfirmed provider outcome.",
+            "model_budget_wait": "Waiting for shared budget funds",
             WORKFLOW_REVIEW_REVISION_CHANGED: WORKFLOW_REVIEW_REVISION_NOTICE,
             "swarm_result_unconfirmed": "Run the workflow again to recover saved reviewer results.",
         }.get(reason, str(reason)))
     if recovery := record.get("recovery"):
         lines.append("Recovery " + recovery.replace("_", " "))
+    service = record.get("service") or {}
+    if denial := record.get("budget_denial") or service.get("budget_denial"):
+        scope = "Shared budget" if denial["scope"] == "workspace" else "Workflow item budget"
+        lines.extend((
+            f"{scope} · reservation denied",
+            f"Required {format_usd(denial['required_nusd'])}",
+            f"Available {format_usd(denial['available_nusd'])}",
+            f"Held {format_usd(denial['held_nusd'])} · settled {format_usd(denial['settled_nusd'])}",
+            f"Limit {format_usd(denial['limit_nusd'])}",
+        ))
+    if record.get("recovery_pending") and "attempt_number" in service:
+        spending = service["spend_state"] or "awaiting admission"
+        lines.append(f"Model attempt {service['attempt_number']} · spend {spending}")
+        if retry := service.get("retry_number"):
+            lines.append(f"Use --retry-model {step['id']}:{retry} to authorize or resume a resend.")
     if activity := record.get("model_activity"):
         from wairu.sessions.workflow_model_observation import format_workflow_model_activity
 
@@ -122,12 +139,6 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
                 "Press l on this step to verify and preview the stored bytes.",
             )
         )
-    service = record.get("service") or {}
-    if record.get("recovery_pending") and "attempt_number" in service:
-        spending = service["spend_state"] or "awaiting admission"
-        lines.append(f"Model attempt {service['attempt_number']} · spend {spending}")
-        if retry := service.get("retry_number"):
-            lines.append(f"Use --retry-model {step['id']}:{retry} to authorize or resume a resend.")
     pending_reviewers = service.get("pending_reviewers", ())
     if unknown := [item["ordinal"] for item in pending_reviewers if item["state"] == "provider_outcome_unknown"]:
         for member in unknown:

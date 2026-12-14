@@ -10195,6 +10195,15 @@ spending entry. If the process stops after authorizing the resend and
 before spending admission, use the same command to continue it. A saved
 verified reply takes precedence over a resend.
 
+When the shared budget cannot reserve an initial request, the model
+step keeps its approval and waits for funds. The watch and terminal
+show the required reservation, available funds, holds, settled spend
+and limit. Run the workflow again when funds are available. After a
+USD increase through `wairu budget extend BUDGET --usd NEW_TOTAL`,
+the schedule worker can resume that same occurrence. A fixed item
+cap still applies. An authorized resend that was refused before
+admission keeps its last denial and its explicit retry command.
+
 Use `wairu workflow watch "$run" --step summarize` to see the approved
 model request's route, prepared message and tool counts, estimated input
 budget, and observed HTTP exchange. Use your actual step ID. In
