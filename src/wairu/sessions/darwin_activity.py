@@ -7,6 +7,7 @@ from wairu.sessions.darwin_retry import RETRY_AUTHORIZATION, RETRY_AUTHORIZED_EV
 from wairu.sessions.darwin_recording import DARWIN_HOOK_SKIPPED, DARWIN_OPERATOR_INTERRUPTED, DARWIN_SHELL_OBSERVED
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED, approval_display_state
 from wairu.sessions.darwin_steering import STEERING_BINDING
+from wairu.sessions.darwin_verifier_job import pending_verifier_job, verifier_job_key
 from wairu.sessions.journal import format_elapsed_us
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_darwin_turn import DARWIN_SHELL_EXIT, format_darwin_shell_exit
@@ -18,6 +19,12 @@ _EFFECT_STATES = {"started", "succeeded", "failed", "unknown", "skipped", "detac
 
 def _tool_name(value):
     return value if isinstance(value, str) and value in PUBLIC_TOOLS else "other"
+
+
+def _verifier_job_fields(job):
+    if not job:
+        return {}
+    return {"job_id": job["id"], **({"iteration": job["iteration"]} if "iteration" in job else {})}
 
 
 class DarwinWatch:
@@ -145,14 +152,17 @@ class DarwinWatch:
             if prior_hook["phase"] in ("pre_tool", "post_tool"):
                 yield {"type": "darwin.hook_settled", "tool": _tool_name(prior_hook["tool"]), "phase": prior_hook["phase"]}
         if body.get("pending_verifier") is True and previous.get("pending_verifier") is not True:
-            self.verifier = {"type": "darwin.verifier", "state": "started"}
+            job = pending_verifier_job(self.recording)
+            self.verifier = {"type": "darwin.verifier", "state": "started", **_verifier_job_fields(job)}
             yield self.verifier
         settled_now = body.get("pending_verifier") is False and previous.get("pending_verifier") is True
         if (not self.recording.extra.get("pending_verifier") and (report := self.recording.extra.get("check_report"))
                 and (settled_now or report != previous.get("check_report"))):
             verdict = report.get("checkpoint", report) if report.get("status") == "missing" else report
             if verdict.get("status") in _CHECK_STATES:
+                job = previous.get(verifier_job_key(verdict.get("iteration")))
                 event = {"type": "darwin.verifier", "state": verdict["status"],
+                         **_verifier_job_fields(job),
                          **({"exit_code": code} if type(code := verdict.get("exit_code")) is int else {})}
                 if event != self.verifier:
                     self.verifier = event

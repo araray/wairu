@@ -502,7 +502,7 @@ def _steering_admission(cfg, ui, *, editor):
 async def resume_recorded_darwin(
     session, recording, *, retry_provider_at: int | None = None, reviewed_at: int | None = None,
 ) -> str:
-    from wairu.sessions.darwin_verifier_job import pending_terminal_verifier, restore_terminal_verifier
+    from wairu.sessions.darwin_verifier_job import pending_verifier_job, restore_verifier_job
 
     keep_wal = keep_coding_journal_open_from_config(session._wairu_config_section("protocol"))
     async with AsyncExitStack() as turn_scope:
@@ -529,7 +529,7 @@ async def resume_recorded_darwin(
         if latest.completed is not None:
             return await _render(session, latest, latest.completed)
         if not latest.paused:
-            await restore_terminal_verifier(latest)
+            await restore_verifier_job(latest)
         if latest.opening.get("verify_after_edits"):
             gate = DarwinEditGate(latest)
             if (not await gate.close_from_pass() and latest.extra.get("final_ready")
@@ -554,9 +554,9 @@ async def resume_recorded_darwin(
         if latest.paused:
             await move_darwin_pause(latest, resume=True)
             latest.assert_can_resume(retry_provider_at)
-        if pending_terminal_verifier(latest):
+        if pending_verifier_job(latest):
             tool = check.bind_native_shell(session._plugin_registry.get_all_tools())
-            await restore_terminal_verifier(latest, shell=tool.handler.__self__, hooks=session._hook_runner)
+            await restore_verifier_job(latest, shell=tool.handler.__self__, hooks=session._hook_runner)
             if (payload := latest.recover_completion()) is not None:
                 return await _finish_recovered_darwin(session, latest, payload)
         session._recorded_notice(f"Resuming recorded Darwin turn {latest.writer.id}.")

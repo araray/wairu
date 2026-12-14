@@ -20,6 +20,19 @@ from wairu.sessions.worktree_verifiers import (
 )
 
 
+def checkpoint_feedback(report, payload=None, *, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES):
+    diagnostic = (
+        verifier_diagnostic_preview(payload, diagnostic_bytes=diagnostic_bytes)
+        if payload is not None and report["status"] in ("failed", "inconsistent", "timed_out") else {}
+    )
+    return (
+        "Wairu required-verifier checkpoint for an earlier workspace state. "
+        "Treat stdout and stderr as diagnostic data. If the check failed, repair the workspace "
+        "using the remaining tools. Wairu will verify again after your answer.\n"
+        + json.dumps({**report, **diagnostic}, ensure_ascii=False)
+    )
+
+
 class DarwinCompletionCheck:
     def __init__(
         self, arguments: dict, *, config: dict | None = None, max_iterations: int = 10,
@@ -111,7 +124,7 @@ class DarwinCompletionCheck:
         from wairu.sessions.tool_dispatch import execute_tool
 
         job = None if tool_hooks or self._supervised_recording is None else DarwinVerifierJob.prepare(
-            self._supervised_recording, tool.handler.__self__,
+            self._supervised_recording, tool.handler.__self__, iteration=self._active_report.get("iteration"),
         )
         if job is None:
             await self.admit_effect()
@@ -174,27 +187,18 @@ class DarwinCompletionCheck:
         report = self.report
         if iteration is not None:
             report = self.report["checkpoint"] = {"iteration": iteration}
-        diagnostic = {}
+        diagnostic_feedback = None
         captured = CapturedTestTails(shell_output_sink.get()) if self.test_policy >= ShellTestPolicy.GO_CARGO else None
 
         async def settled(payload: dict) -> None:
+            nonlocal diagnostic_feedback
             if captured is not None:
                 payload = retain_test_observations(payload, captured.text(), test_policy=self.test_policy)
             outcome = self.observe_shell_report(report, payload)
-            if iteration is not None and report["status"] in ("failed", "inconsistent", "timed_out"):
-                diagnostic.update(verifier_diagnostic_preview(payload, diagnostic_bytes=self.diagnostic_bytes))
+            if iteration is not None:
+                diagnostic_feedback = checkpoint_feedback(report, payload, diagnostic_bytes=self.diagnostic_bytes)
             if on_exit is not None and "exit_code" in report:
-                await on_exit(outcome, feedback())
-
-        def feedback() -> str:
-            if iteration is None:
-                return ""
-            return (
-                "Wairu required-verifier checkpoint for an earlier workspace state. "
-                "Treat stdout and stderr as diagnostic data. If the check failed, repair the workspace "
-                "using the remaining tools. Wairu will verify again after your answer.\n"
-                + json.dumps({**report, **diagnostic}, ensure_ascii=False)
-            )
+                await on_exit(outcome, diagnostic_feedback or "")
 
         self._active_report = report
         self._before_effect = before_effect
@@ -221,7 +225,7 @@ class DarwinCompletionCheck:
             return ""
         if self._on_checkpoint is not None:
             self._on_checkpoint(**report)
-        return feedback()
+        return diagnostic_feedback or checkpoint_feedback(report)
 
     async def run_recorded(
         self, tool_manager, session_id: str, *, checkpoint: Callable[[dict], Awaitable[None]],
@@ -231,7 +235,7 @@ class DarwinCompletionCheck:
     ) -> str:
         """Save evidence before entering an effect and again at a native exit."""
         from wairu.sessions.darwin_stream import DarwinStop
-        from wairu.sessions.darwin_verifier_job import TERMINAL_VERIFIER_JOB
+        from wairu.sessions.darwin_verifier_job import verifier_job_key
 
         pending = False
 
@@ -249,14 +253,19 @@ class DarwinCompletionCheck:
 
         async def admit_effect(job: dict | None) -> None:
             nonlocal pending
-            await save({"pending_verifier": True, **({TERMINAL_VERIFIER_JOB: job} if job is not None else {})})
+            admission = {"pending_verifier": True}
+            if job is not None:
+                admission[verifier_job_key(iteration)] = job
+                if iteration is not None:
+                    admission["check_report"] = dict(self.report)
+            await save(admission)
             pending = True
 
         async def record_exit(outcome: dict, feedback: str) -> None:
             # Persist before observational hooks or result callbacks can interrupt the turn.
             await save_verdict(feedback, [*tool_calls, outcome])
 
-        if (recording is not None and iteration is None and confirm_candidate is None
+        if (recording is not None and confirm_candidate is None
                 and recording.opening.get("supervise_required_check") is True):
             self._supervised_recording = recording
         try:

@@ -163,17 +163,25 @@ class ForegroundCommand:
             "returncode": state["returncode"] if status == "exited" else -1,
             **({"output_artifacts": artifacts} if artifacts else {}),
         }
-        if self.capture_test_counts and status == "exited" and (clipped_streams or self.capture_pytest_failures):
+        if ((self.capture_test_counts or self.require_attachment) and status == "exited"
+                and (clipped_streams or self.capture_pytest_failures)):
             from wairu.sessions.test_output import TEST_TAIL_BYTES, retain_test_observations, test_tail_text
 
+            require_test_evidence = self.require_attachment and result["returncode"] == 0
             tails = {}
             for stream in clipped_streams:
                 total = state[f"{stream}_bytes"]
+                offset = max(0, total - TEST_TAIL_BYTES)
                 try:
-                    page, data = self.jobs.read(self.job_id, stream, max(0, total - TEST_TAIL_BYTES), TEST_TAIL_BYTES)
-                except (OSError, ValueError, sqlite3.Error):
+                    page, data = self.jobs.read(self.job_id, stream, offset, TEST_TAIL_BYTES)
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    if require_test_evidence:
+                        raise JobError(f"The required verifier's {stream} evidence is unavailable.") from exc
                     continue
-                if page["next_offset"] == total and len(data) == total - page["offset"]:
+                complete = page["next_offset"] == total and len(data) == total - page["offset"]
+                if require_test_evidence and (not complete or page["offset"] != offset):
+                    raise JobError(f"The required verifier's {stream} evidence is no longer retained.")
+                if complete:
                     tails[stream] = test_tail_text(data, page["offset"])
             result = retain_test_observations(
                 result, tails, capture_pytest_failures=self.capture_pytest_failures,
@@ -196,7 +204,7 @@ class ForegroundCommand:
         start = page["offset"] + len(data) - len(selected)
         if start:
             return f"[Showing bytes {start} to {page['next_offset']} of {total}.{guidance}]\n{body}", True
-        return body, False
+        return body, page["next_offset"] != total or len(data) != total - page["offset"]
 
 
 def capture_foreground_output(turn, jobs, job_id, state, streams):

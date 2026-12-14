@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shlex
+import sqlite3
 import subprocess
 import sys
 import time
@@ -72,7 +73,7 @@ main()
 """]
 
 
-def hold_terminal_verifier_checkpoint(marker, *, queued=False):
+def hold_verifier_job_checkpoint(marker, *, queued=False, early=False):
     return [sys.executable, "-IB", "-c", f"""
 import asyncio
 from pathlib import Path
@@ -82,7 +83,8 @@ from wairu.sessions.darwin_recording import DarwinRecording
 original = DarwinRecording.checkpoint
 
 async def checkpoint(self, *, extra, **kwargs):
-    if not {queued!r} and extra.get("terminal_verified") and self.extra.get("pending_verifier"):
+    settled = bool(extra.get("check_feedback")) if {early!r} else extra.get("terminal_verified")
+    if not {queued!r} and settled and self.extra.get("pending_verifier"):
         Path({str(marker)!r}).touch()
         await asyncio.sleep(30)
     await original(self, extra=extra, **kwargs)
@@ -692,7 +694,7 @@ def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, b
         env, profile = profile_for(tmp_path, endpoint)
         if boundary == "queued":
             profile.write_text(profile.read_text() + "headless_cycle_timeout_seconds = 120\n")
-        cli = CLI if boundary == "running" else hold_terminal_verifier_checkpoint(barrier, queued=boundary == "queued")
+        cli = CLI if boundary == "running" else hold_verifier_job_checkpoint(barrier, queued=boundary == "queued")
         try:
             turn = cut(workspace, env, profile, [
                 "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
@@ -2281,8 +2283,16 @@ main()
                 assert observed["tool"] == tool and observed["iteration"] == 1 and observed["bytes"] == pending["bytes"]
 
 
-@pytest.mark.parametrize("masked_runner", [None, "go_test", "vitest"], ids=["nonzero", "masked-go", "masked-vitest"])
-def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_runner):
+@pytest.mark.parametrize("masked_runner,boundary", [
+    pytest.param(None, "saved", id="nonzero"),
+    pytest.param("go_test", "saved", id="masked-go"),
+    pytest.param("vitest", "saved", id="masked-vitest"),
+    pytest.param(None, "exit", id="exit-before-receipt"),
+    pytest.param("vitest", "exit", id="masked-exit-before-receipt"),
+    pytest.param("go_test", "queued", id="queued-checkpoint"),
+    pytest.param("vitest", "lost-output", id="missing-checkpoint-output"),
+])
+def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_runner, boundary):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     target = workspace / "candidate.txt"
@@ -2325,17 +2335,43 @@ def test_recorded_darwin_resumes_with_saved_verifier_diagnosis(tmp_path, masked_
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         profile.write_text(profile.read_text() + "headless_check_after_iterations = 1\n")
+        launcher = (hold_after_shell_exit(barrier) if boundary == "saved" else
+                    hold_verifier_job_checkpoint(barrier, queued=boundary == "queued", early=True))
         turn = cut(workspace, env, profile, [
             "--engine", "darwin", "--record-turn", "--output-format", "jsonl",
             "--allowed-tools", "read_file_lines,patch_file,run_command", "--require-check", f"{sys.executable} -B ../verify.py",
             "-p", "Repair the candidate if necessary.",
-        ], barrier.is_file, cli=hold_after_shell_exit(barrier))
-        assert ledger.read_text() == "BEFORE\n"
+        ], barrier.is_file, cli=launcher)
+        if boundary == "queued":
+            assert not ledger.exists()
+        else:
+            assert ledger.read_text() == "BEFORE\n"
+        snapshot = json.loads(invoke(workspace, env, profile, "turn", "recovery", turn, "--json").stdout)
+        if boundary != "saved":
+            assert snapshot["pending_verifier"] and snapshot["recovery"]["kind"] == "resume", snapshot
+            assert snapshot["verifier_job_state"] == ("queued" if boundary == "queued" else "exited")
+        job_id = snapshot["checkpoint_verifier_job_id"]
+        if boundary == "queued":
+            profile.write_text(profile.read_text().replace("headless_check_after_iterations = 1", "headless_check_after_iterations = 0"))
         before = len(provider.requests)
+        if boundary == "lost-output":
+            jobs_path = Path(env["XDG_DATA_HOME"]) / "wairu/journal/process-jobs/sessions.sqlite3"
+            with sqlite3.connect(jobs_path) as db:
+                assert db.execute("DELETE FROM local_job_bytes WHERE job=?", (job_id,)).rowcount > 0
         recovered = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        if boundary == "lost-output":
+            assert recovered.returncode == 1 and "verifier's stdout evidence is no longer retained" in recovered.stderr
+            assert ledger.read_text() == "BEFORE\n" and len(provider.requests) == before
+            return
         assert recovered.returncode == 0, recovered.stdout + recovered.stderr
         assert not provider.failures
         assert len(provider.requests) > before and secret_marker not in json.dumps(provider.requests)
+        closed = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
+        assert closed["checkpoint_verifier_job_id"] == job_id and closed["verifier_job_id"] != job_id
+        watch = invoke(workspace, env, profile, "turn", "watch", turn, "--once", "--json")
+        [event] = [event for line in watch.stdout.splitlines() for event in json.loads(line).get("events", ())
+                   if event.get("job_id") == job_id and event.get("state") in {"failed", "inconsistent"}]
+        assert event["iteration"] == 1 and event["exit_code"] == failed_exit
 
     payload = json.loads(recovered.stdout)
     assert payload["response"] == "Repaired the candidate."

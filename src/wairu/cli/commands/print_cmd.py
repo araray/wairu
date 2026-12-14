@@ -2509,7 +2509,7 @@ async def _run_headless_darwin(
     """
     from wairu.repl.session import clean_assistant_text
     from wairu.sessions.darwin_check import DarwinCompletionCheck
-    from wairu.sessions.darwin_verifier_job import pending_terminal_verifier, restore_terminal_verifier
+    from wairu.sessions.darwin_verifier_job import pending_verifier_job, restore_verifier_job
     from wairu.sessions.darwin_headless import (
         DarwinHeadlessResult,
         DarwinUnavailable,
@@ -2557,9 +2557,9 @@ async def _run_headless_darwin(
 
     with _observe_headless_sigint() as claim_interrupt:
         try:
-            if recording is not None and pending_terminal_verifier(recording):
+            if recording is not None and pending_verifier_job(recording):
                 shell = check.bind_native_shell(tools).handler.__self__
-                await restore_terminal_verifier(recording, shell=shell, hooks=hooks)
+                await restore_verifier_job(recording, shell=shell, hooks=hooks)
                 if (saved := recording.recover_completion()) is not None:
                     await recording.complete(saved)
                     return True, _emit_headless(saved, output_format, stream)

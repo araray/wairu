@@ -1,4 +1,4 @@
-"""Bind a Darwin terminal verifier to an attached local job."""
+"""Bind an approved Darwin verifier to an attached local job."""
 
 import asyncio
 import os
@@ -13,18 +13,23 @@ from wairu.sessions.process_jobs import (
 )
 
 TERMINAL_VERIFIER_JOB = "terminal_verifier_job"
+CHECKPOINT_VERIFIER_JOB = "checkpoint_verifier_job"
 _LABEL = "Shell command"
 
 
-def terminal_verifier_job_id(turn):
-    return recorded_job_id(turn, 0, TERMINAL_VERIFIER_JOB)
+def verifier_job_key(iteration):
+    return TERMINAL_VERIFIER_JOB if iteration is None else CHECKPOINT_VERIFIER_JOB
 
 
-def valid_terminal_verifier_job(proof, turn, arguments, deadline):
+def valid_verifier_job(proof, turn, arguments, deadline, *, iteration=None):
+    fields = {"id", "timeout_seconds", "output_limit", "pipefail"}
+    if iteration is not None:
+        fields.add("iteration")
     return (
         isinstance(proof, dict)
-        and proof.keys() - {"absolute_deadline"} == {"id", "timeout_seconds", "output_limit", "pipefail"}
-        and proof["id"] == terminal_verifier_job_id(turn)
+        and proof.keys() - {"absolute_deadline"} == fields
+        and (iteration is None or (type(proof["iteration"]) is int and proof["iteration"] == iteration and iteration > 0))
+        and proof["id"] == recorded_job_id(turn, iteration or 0, verifier_job_key(iteration))
         and type(proof["output_limit"]) is int and proof["output_limit"] >= 0
         and type(proof["pipefail"]) is bool
         and type(proof["timeout_seconds"]) is int and 1 <= proof["timeout_seconds"] <= MAX_JOB_TIMEOUT_SECONDS
@@ -48,15 +53,18 @@ class DarwinVerifierJob:
         )
 
     @classmethod
-    def prepare(cls, recording, shell):
+    def prepare(cls, recording, shell, *, iteration=None):
         writer = recording.writer
         arguments = recording.opening["verifier_arguments"]
         if Path.cwd().resolve() != Path(writer.workspace):
             return None
         proof = {
-            "id": terminal_verifier_job_id(writer.id), "timeout_seconds": arguments.get("timeout", shell.timeout),
+            "id": recorded_job_id(writer.id, iteration or 0, verifier_job_key(iteration)),
+            "timeout_seconds": arguments.get("timeout", shell.timeout),
             "output_limit": shell.max_output, "pipefail": shell.pipefail,
         }
+        if iteration is not None:
+            proof["iteration"] = iteration
         if (deadline := recording.opening.get("deadline")) is not None:
             proof["absolute_deadline"] = deadline
         if not fits_supervised_shell(arguments["command"], timeout_seconds=proof["timeout_seconds"], pipefail=proof["pipefail"]):
@@ -99,15 +107,24 @@ class DarwinVerifierJob:
         return payload
 
 
-def pending_terminal_verifier(recording):
-    return recording.extra.get(TERMINAL_VERIFIER_JOB) if recording.extra.get("pending_verifier") else None
+def pending_verifier_job(recording):
+    if not recording.extra.get("pending_verifier"):
+        return None
+    if recording.extra.get("final_ready"):
+        return recording.extra.get(TERMINAL_VERIFIER_JOB)
+    proof = recording.extra.get(CHECKPOINT_VERIFIER_JOB)
+    checkpoint = recording.extra.get("check_report", {}).get("checkpoint") or {}
+    if proof and checkpoint.get("status") == "unconfirmed" and proof["iteration"] == recording.extra.get("iteration"):
+        return proof
+    return None
 
 
-async def restore_terminal_verifier(recording, *, shell=None, hooks=None):
+async def restore_verifier_job(recording, *, shell=None, hooks=None):
     """Adopt the original exit offline or start a queued job under the restored shell policy."""
-    if not (proof := pending_terminal_verifier(recording)):
+    if not (proof := pending_verifier_job(recording)):
         return
-    from wairu.sessions.darwin_check import DarwinCompletionCheck
+    from wairu.sessions.darwin_check import DarwinCompletionCheck, checkpoint_feedback
+    from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_BYTES
 
     job = DarwinVerifierJob(recording, proof)
     try:
@@ -121,14 +138,22 @@ async def restore_terminal_verifier(recording, *, shell=None, hooks=None):
             raise ValueError("The Darwin cycle deadline elapsed before the verifier started.")
         if (getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False)
                 or any(rule in job.arguments["command"] for rule in shell.blocked_commands)
-                or (current := DarwinVerifierJob.prepare(recording, shell)) is None or current.proof != proof):
+                or (current := DarwinVerifierJob.prepare(recording, shell, iteration=proof.get("iteration"))) is None
+                or current.proof != proof):
             raise ValueError("The saved Darwin verifier needs its original local shell policy to start.")
         job = current
     payload = await job.collect(allow_launch=state == "queued")
     check = DarwinCompletionCheck(job.arguments, test_policy=recording.verifier_test_policy)
     report = {**check.report, **recording.extra.get("check_report", {})}
-    outcome = check.observe_shell_report(report, payload)
+    if "iteration" in proof:
+        report["checkpoint"] = {**report["checkpoint"]}
+        outcome = check.observe_shell_report(report["checkpoint"], payload)
+        diagnostic_bytes = recording.opening["darwin_config"].get("headless_check_diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES)
+        result = {"check_feedback": checkpoint_feedback(report["checkpoint"], payload, diagnostic_bytes=diagnostic_bytes)}
+    else:
+        outcome = check.observe_shell_report(report, payload)
+        result = {"terminal_verified": True}
     await recording.checkpoint(session_id=recording.session_id, extra={
-        "pending_verifier": False, "terminal_verified": True, "check_report": report,
+        "pending_verifier": False, "check_report": report, **result,
         "tool_calls": [*recording.extra.get("tool_calls", []), outcome],
     })

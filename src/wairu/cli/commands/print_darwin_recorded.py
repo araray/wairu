@@ -5,7 +5,7 @@ import sys
 
 from wairu.sessions.darwin_headless import DarwinHeadlessLimits
 from wairu.sessions.darwin_recording import DarwinRecording, snapshot_limits
-from wairu.sessions.darwin_verifier_job import restore_terminal_verifier
+from wairu.sessions.darwin_verifier_job import restore_verifier_job
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import CoordinatorBusy
 from wairu.sessions.trace import TraceRecorder
@@ -45,7 +45,7 @@ def run_recorded_darwin(
                         stream.replayed = True
                     return _emit_headless(recording.completed, output_format, stream)
                 if retry_provider_at is None:
-                    asyncio.run(restore_terminal_verifier(recording))
+                    asyncio.run(restore_verifier_job(recording))
                 if (ready := recording.recover_completion()) is not None:
                     asyncio.run(recording.complete(ready))
                     if stream is not None:

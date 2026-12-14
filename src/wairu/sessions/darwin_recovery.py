@@ -7,7 +7,7 @@ import subprocess
 import time
 
 from wairu.sessions.required_check import required_check_summary
-from wairu.sessions.darwin_verifier_job import DarwinVerifierJob, pending_terminal_verifier
+from wairu.sessions.darwin_verifier_job import DarwinVerifierJob, pending_verifier_job
 
 
 def inspect_headless_darwin_recovery(recording, *, config_path=None):
@@ -34,13 +34,15 @@ def _next_boundary(recording, snapshot):
     if recording.completed is not None or recording.recover_completion() is not None:
         return "replay", "The saved answer can be reopened offline.", resume
 
-    if proof := pending_terminal_verifier(recording):
+    if proof := pending_verifier_job(recording):
         try:
             state = DarwinVerifierJob(recording, proof).status()
         except (OSError, ValueError, sqlite3.Error):
             state = "unknown"
         snapshot["verifier_job_state"] = state
         if state in ("queued", "running", "exited", "timed_out"):
+            if "iteration" in proof:
+                return "resume", f"The checkpoint verifier job is {state}. Resume delivers its result to Darwin's repair context.", resume
             return "resume", f"The approved verifier job is {state}. Resume uses its original command and result.", resume
         return "inspect", f"The approved verifier job has no confirmed exit ({state}).", inspect
 

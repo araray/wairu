@@ -23,7 +23,9 @@ from wairu.sessions.darwin_attempts import (
 from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
-from wairu.sessions.darwin_verifier_job import TERMINAL_VERIFIER_JOB, pending_terminal_verifier
+from wairu.sessions.darwin_verifier_job import (
+    CHECKPOINT_VERIFIER_JOB, TERMINAL_VERIFIER_JOB, pending_verifier_job, valid_verifier_job,
+)
 from wairu.sessions.darwin_retry import (
     REQUEST_PIN,
     RESEND_OF,
@@ -500,17 +502,10 @@ class DarwinRecording:
             self.opening = body
         elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
-                if TERMINAL_VERIFIER_JOB in body:
-                    from wairu.sessions.darwin_verifier_job import valid_terminal_verifier_job
-
-                    if (self.opening.get("supervise_required_check") is not True or not self.extra.get("final_ready")
-                            or self.extra.get("terminal_verified") or self.extra.get("pending_verifier")
-                            or self.opening.get("verify_after_edits") or body.get("pending_verifier") is not True
-                            or not valid_terminal_verifier_job(
-                                body[TERMINAL_VERIFIER_JOB], self.writer.id, self.opening["verifier_arguments"],
-                                self.opening.get("deadline"),
-                            )):
-                        raise ValueError("The Darwin verifier job does not match its recorded final check.")
+                if job_keys := body.keys() & {TERMINAL_VERIFIER_JOB, CHECKPOINT_VERIFIER_JOB}:
+                    if len(job_keys) != 1:
+                        raise ValueError("A Darwin verifier admission must bind one job.")
+                    self._validate_verifier_job(body, next(iter(job_keys)))
                 if ("pending_native_decision" in body and body["pending_native_decision"] is None
                         and self.pending_question):
                     raise ValueError("Settle the recorded question before advancing Darwin.")
@@ -1091,6 +1086,28 @@ class DarwinRecording:
             **({"required_check": check} if check else {}),
         }
 
+    def _validate_verifier_job(self, body, key):
+        early = key == CHECKPOINT_VERIFIER_JOB
+        if (self.opening.get("supervise_required_check") is not True or key in self.extra
+                or bool(self.extra.get("final_ready")) == early or self.extra.get("terminal_verified")
+                or self.extra.get("pending_verifier") or self.opening.get("verify_after_edits")
+                or body.get("pending_verifier") is not True):
+            raise ValueError("The Darwin verifier job does not match its recorded check.")
+        arguments = self.opening["verifier_arguments"]
+        iteration = None
+        if early:
+            iteration = self.extra.get("iteration")
+            after = self.opening["darwin_config"].get("headless_check_after_iterations", 0)
+            report = body.get("check_report")
+            if (type(iteration) is not int or type(after) is not int or not 1 <= after <= iteration
+                    or "checkpoint" in self.extra.get("check_report", {}) or not isinstance(report, dict)
+                    or report.get("status") != "missing" or report.get("checkpoint_after_iterations") != after
+                    or report.get("command_sha256") != contract_digest({"command": arguments["command"]})
+                    or report.get("checkpoint") != {"iteration": iteration, "status": "unconfirmed"}):
+                raise ValueError("The Darwin verifier job does not match its recorded iteration checkpoint.")
+        if not valid_verifier_job(body[key], self.writer.id, arguments, self.opening.get("deadline"), iteration=iteration):
+            raise ValueError("Invalid recorded Darwin verifier job.")
+
     def status(self):
         from wairu.sessions.darwin_dialogue import dialogue_metadata
 
@@ -1098,6 +1115,8 @@ class DarwinRecording:
         effect = self.extra.get("darwin_effect")
         last_shell_exit = next(reversed(self.shell_exits.values()), None)
         verifier = self.extra.get("edit_verdict") or {}
+        checkpoint_job = self.extra.get(CHECKPOINT_VERIFIER_JOB)
+        verifier_job = pending_verifier_job(self) or self.extra.get(TERMINAL_VERIFIER_JOB) or checkpoint_job
         headless = self.writer.category == DARWIN_RECORDING
         worker_scope = self.opening.get("swarm_scope", {}) if headless else {}
         stream_bytes = headless_stream_decision_limit(self.opening.get("darwin_config", {})) if headless else 0
@@ -1123,7 +1142,8 @@ class DarwinRecording:
                if self.unconfirmed_provider_attempt in self.provider_request_pins else {}),
             **({"shared_provider_retry": receipt} if (receipt := self.pending_shared_provider_retry) else {}),
             "pending_verifier": self.extra.get("pending_verifier", False),
-            **({"verifier_job_id": job["id"]} if (job := self.extra.get(TERMINAL_VERIFIER_JOB)) else {}),
+            **({"verifier_job_id": verifier_job["id"]} if verifier_job else {}),
+            **({"checkpoint_verifier_job_id": checkpoint_job["id"]} if checkpoint_job else {}),
             **({"editor_images": {"count": len(images), "bytes": sum(item["bytes"] for item in images)}}
                if (images := self.opening.get("editor_images")) else {}),
             **({"response_schema_sha256": self.response_contract.schema.digest} if self.response_contract is not None else {}),
@@ -1203,7 +1223,7 @@ class DarwinRecording:
                              "The turn keeps its original limit. Start a new turn with less input or a higher limit.")
         if self.extra.get("session_start") == "started":
             raise ValueError("Recorded Darwin startup was interrupted during session hooks. Review their effects before a new turn.")
-        if self.extra.get("pending_verifier") and not pending_terminal_verifier(self):
+        if self.extra.get("pending_verifier") and not pending_verifier_job(self):
             raise ValueError("The recorded Darwin verifier has an unknown outcome. Inspect its effects before a new turn.")
         if hook := self.extra.get("pending_tool_hook"):
             message = f"Darwin's {hook['phase']} hook for {hook['tool']} has an unknown outcome. Inspect its effects."

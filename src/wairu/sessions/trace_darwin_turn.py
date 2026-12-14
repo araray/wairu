@@ -126,6 +126,7 @@ def inspect_darwin_turn_timeline(journal, workspace, turn, captures, *, describe
         "darwin": {
             "state": status["state"], "usage": status["usage"],
             "pending_provider_at": status["pending_provider_at"], "pending_verifier": status["pending_verifier"],
+            **{key: status[key] for key in ("verifier_job_id", "checkpoint_verifier_job_id") if key in status},
             **({"pending_native_decision": saved} if (saved := status.get("pending_native_decision")) else {}),
             **({"pending_shell_observation": effect} if (effect := status.get("pending_shell_observation")) else {}),
             **({"pending_file_observation": observation}

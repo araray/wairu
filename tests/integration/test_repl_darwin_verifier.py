@@ -227,7 +227,7 @@ repl_max_iterations = 2
 
 def test_recorded_avui_adopts_the_supervised_darwin_verifier_after_exit(tmp_path, monkeypatch):
     pytest.importorskip("avui")
-    from tests.integration.test_recorded_darwin import hold_terminal_verifier_checkpoint, profile_for
+    from tests.integration.test_recorded_darwin import hold_verifier_job_checkpoint, profile_for
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
@@ -249,7 +249,7 @@ def test_recorded_avui_adopts_the_supervised_darwin_verifier_after_exit(tmp_path
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 3\n")
         options = ["--config", str(profile), "run", "--engine", "darwin", "--session", "recover-job", "--tui-backend", "avui"]
         command = shlex.join([sys.executable, "-B", "verify.py"])
-        with Peer([*hold_terminal_verifier_checkpoint(barrier), *options, "--require-check", command],
+        with Peer([*hold_verifier_job_checkpoint(barrier), *options, "--require-check", command],
                   env, workspace, 55, tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Answer the fixture and run its check.\r")
