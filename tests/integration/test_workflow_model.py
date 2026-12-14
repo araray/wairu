@@ -84,12 +84,13 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery across process cuts")
-@pytest.mark.parametrize("funded_cut", [
-    pytest.param(None, id="manual"),
-    pytest.param("after_reply", id="budget-saved-reply"),
-    pytest.param("after_admission", id="budget-unconfirmed"),
+@pytest.mark.parametrize(("funded_cut", "route_drift"), [
+    pytest.param(None, False, id="manual"),
+    pytest.param("after_reply", False, id="budget-saved-reply"),
+    pytest.param("after_admission", False, id="budget-unconfirmed"),
+    pytest.param("after_reply", True, id="budget-resend-route"),
 ])
-def test_workflow_model_recovers_a_selected_resend_without_replacing_the_original_charge(tmp_path, funded_cut):
+def test_workflow_model_recovers_a_selected_resend_without_replacing_the_original_charge(tmp_path, funded_cut, route_drift):
     from benchmarks import replacement as fixture
     from llmcore.routing.reservations import SpendQuote
     from wairu.sessions.journal import SessionJournal
@@ -222,7 +223,18 @@ def test_workflow_model_recovers_a_selected_resend_without_replacing_the_origina
             evidence.write_text("Workspace text changed after approval.\n")
             ledger.transition_reserved(budget, "background", "hold", release=True)
             assert len(schedules.due(int(time.time()))) == 1
-            cli(*worker, *tracing, cut=funded_cut, status=-signal.SIGKILL)
+            if route_drift:
+                pinned = config.read_text()
+                config.write_text(pinned.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
+                blocked = cli(*worker)
+                stopped = blocked["steps"]["ask"]
+                assert stopped["reason"] == "model_destination_changed" and stopped["recovery_pending"]
+                assert stopped["service"] == rechecked and stopped["approval"] == offer["approval"]
+                assert schedules.due(int(time.time())) == [] and cli(*worker) is None and len(script.requests) == 1
+                config.write_text(pinned)
+                cli("workflow", "run", run, *tracing, cut=funded_cut, status=-signal.SIGKILL)
+            else:
+                cli(*worker, *tracing, cut=funded_cut, status=-signal.SIGKILL)
             assert len(schedules.due(int(time.time()))) == 1
             assert len(script.requests) == (1 if funded_cut == "after_admission" else 2)
         else:
@@ -268,7 +280,8 @@ def test_workflow_model_recovers_a_selected_resend_without_replacing_the_origina
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
-def test_scheduled_model_waits_for_its_shared_budget_extension(tmp_path):
+@pytest.mark.parametrize("route_drift", [False, True], ids=["budget", "route"])
+def test_scheduled_model_waits_for_its_shared_budget_extension(tmp_path, route_drift):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.schedule_rules import format_due
@@ -355,7 +368,21 @@ def test_scheduled_model_waits_for_its_shared_budget_extension(tmp_path):
         assert schedules.due(int(time.time())) == []
         assert ledger.status(budget, attempts=True)["attempts"] == [] and not script.requests
         cli("budget", "extend", budget, "--usd", format_usd(denial["required_nusd"]).removeprefix("$"))
-        finished = cli(*worker)
+        if route_drift:
+            pinned = config.read_text()
+            config.write_text(pinned.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
+            blocked = cli(*worker)
+            stopped = blocked["steps"]["ask"]
+            assert stopped["reason"] == "model_destination_changed" and stopped["recovery_pending"]
+            assert stopped["service"] == again["steps"]["ask"]["service"]
+            assert "waiting_budget_funds" not in blocked["yielded"]
+            assert schedules.due(int(time.time())) == [] and cli(*worker) is None
+            assert ledger.status(budget, attempts=True)["attempts"] == [] and not script.requests
+            assert "Approved model destination changed" in cli(*watch, raw=True)
+            config.write_text(pinned)
+            finished = cli("workflow", "run", run)
+        else:
+            finished = cli(*worker)
         recovered = finished["steps"]["ask"]
         assert finished["id"] == run and recovered["state"] == "succeeded"
         assert recovered["approval"] == step["approval"] and recovered["service"]["attempt"] == step["call_id"]

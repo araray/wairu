@@ -48,7 +48,7 @@ from wairu.sessions.tool_artifacts import RETENTION_SECONDS, artifact_directory,
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.workflow_artifacts import artifact_state, prepare_present, run_present
 from wairu.sessions.workflow_councils import (
-    COUNCIL_BUDGET_WAIT, prepare_council, run_council, validate_council_recovery, waiting_council_budget,
+    prepare_council, run_council, validate_council_recovery, waiting_council_budget,
 )
 from wairu.sessions.workflow_discovery import (
     MAX_ROSTER_BYTES,
@@ -126,7 +126,6 @@ from wairu.sessions.workflow_programs import (
 )
 from wairu.sessions.workflow_review_policy import DEFAULT_REVIEW_MEMBERS, review_profile
 from wairu.sessions.workflow_swarms import (
-    REVIEW_BUDGET_WAIT,
     prepare_review,
     review_policy,
     review_reader_allowed,
@@ -1447,7 +1446,9 @@ class Workflows:
                 inactive_search_grants, writer.journal, writer.workspace, (grant,),
             ):
                 service = result["service"]
-                unsent = result["reason"] in {COUNCIL_BUDGET_WAIT, REVIEW_BUDGET_WAIT} and not service.get("prior_unconfirmed")
+                unsent = service.get("budget_waiting") and not (
+                    service.get("unconfirmed") or service.get("pending_reviewers") or service.get("prior_unconfirmed")
+                )
                 await self._save(
                     writer, outcomes, sid, "finished", reason=_SEARCH_REVOKED,
                     state="failed" if unsent else "unconfirmed", service=service,

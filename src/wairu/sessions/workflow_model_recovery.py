@@ -15,6 +15,9 @@ from wairu.sessions.workflow_plan import ASK
 
 MODEL_RETRY = "step.model_retry_authorized"
 MODEL_BUDGET_WAIT = "model_budget_wait"
+MODEL_RUNTIME_BLOCKS = frozenset({
+    "model_destination_changed", "model_client_unavailable", "model_policy_changed", "model_store_changed",
+})
 _UNRESOLVED = {"started", "unknown", "settled"}
 
 
@@ -126,11 +129,22 @@ async def run_workflow_model(client_factory, writer, step, record, *, recovering
             result["recovery"] = "authorized_model_retry"
         return result
 
+    previous = record.get("service", {})
+    previous_denial = previous.get("budget_denial")
+    previous_reason = record.get("reason")
+    if (not record.get("recovery_pending") or previous.get("attempt") != active["attempt"]
+            or previous.get("spend_state") is not None
+            or (previous_reason != MODEL_BUDGET_WAIT and previous_reason not in MODEL_RUNTIME_BLOCKS)
+            or not valid_budget_denial(previous_denial) or previous_denial["scope"] != "workspace"):
+        previous_denial = None
     resumed = active["number"] > 1 and retry == active["number"] - 1
-    if active["number"] > 1 and retry is None and (waiting := waiting_model_budget(record)):
-        _, limit, required = waiting
+    if active["number"] > 1 and retry is None and previous_denial:
         balance = await asyncio.to_thread(ledger.status, budget)
-        resumed = balance["limit"] > limit or balance["available"] >= required
+        resumed = (
+            previous_reason in MODEL_RUNTIME_BLOCKS
+            or balance["limit"] > previous_denial["limit_nusd"]
+            or balance["available"] >= previous_denial["required_nusd"]
+        )
     outcome = await drive(active, send=active["number"] == 1 or resumed)
     if "service" in outcome:
         return outcome
@@ -166,7 +180,9 @@ async def run_workflow_model(client_factory, writer, step, record, *, recovering
             return ledger.can_wait_unadmitted_in(db, budget, owner, denial, attempt=active["attempt"])
 
     waiting_for_budget = state is None and denial is not None and await asyncio.to_thread(may_wait)
-    if waiting_for_budget or (outcome["state"] == "unconfirmed" and state in _UNRESOLVED) or (
+    blocked_before_admission = (state is None and previous_denial is not None
+                                and previous["attempt"] == active["attempt"] and outcome["reason"] in MODEL_RUNTIME_BLOCKS)
+    if waiting_for_budget or blocked_before_admission or (outcome["state"] == "unconfirmed" and state in _UNRESOLVED) or (
         active["number"] > 1 and state is None
     ):
         service = {"call_id": call, "attempt": active["attempt"], "attempt_number": active["number"],
@@ -176,8 +192,9 @@ async def run_workflow_model(client_factory, writer, step, record, *, recovering
         elif _retryable(outcome, state):
             service["retry_number"] = active["number"]
         reason = MODEL_BUDGET_WAIT if waiting_for_budget else outcome["reason"]
-        previous = record.get("service", {})
-        if (reason in {"model_reply_missing", "model_retry_not_dispatched"}
+        if blocked_before_admission:
+            denial = previous_denial
+        elif (reason in {"model_reply_missing", "model_retry_not_dispatched"}
                 and previous.get("attempt") == active["attempt"] and previous.get("spend_state") == state):
             reason = record.get("reason", reason)
             denial = previous.get("budget_denial")

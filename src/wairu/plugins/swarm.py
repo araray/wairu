@@ -108,6 +108,7 @@ from wairu.sessions.swarm_routes import (
     SWARM_WRITER_ROLES_VERSION,
     MemberRoute,
     WorkerRoute,
+    WorkerRouteChanged,
     canonical_worker_route,
     manifest_routes,
     pinned_route,
@@ -1336,22 +1337,22 @@ class LocalSwarm:
             if isinstance(resolved, CodingPool) and route.destination_bindings() and not resolved.destination_bindings():
                 resolved = resolved.bind_destinations(self.dispatcher._llmcore)
             if route != resolved:
-                raise ValueError("The guarded worker pool membership, destinations, tariffs or routing policy changed")
+                raise WorkerRouteChanged("The guarded worker pool membership, destinations, tariffs or routing policy changed")
         elif not isinstance(resolved, MemberRoute) or resolved.provider != route.provider or (
             route.instance and resolved.instance != route.instance
         ):
-            raise ValueError(
+            raise WorkerRouteChanged(
                 "The original configured route now resolves to a different provider or instance"
             )
         if isinstance(route, MemberRoute):
             if route.openrouter_policy_scope is not None and route.openrouter_policy_scope != resolved.openrouter_policy_scope:
-                raise ValueError("The admitted OpenRouter routing policy changed")
+                raise WorkerRouteChanged("The admitted OpenRouter routing policy changed")
             if resolved.listed_effort and not route.listed_effort:
-                raise ValueError("The admitted worker effort no longer has its original parameter contract")
+                raise WorkerRouteChanged("The admitted worker effort no longer has its original parameter contract")
             if route.destination_revision:
                 destination = resolved.destination_revision or checked_destination(self.dispatcher._llmcore, route.target)
                 if destination != route.destination_revision:
-                    raise ValueError("The admitted worker destination changed")
+                    raise WorkerRouteChanged("The admitted worker destination changed")
                 return route
             if route.listed_effort:
                 return replace(resolved, listed_effort=True)
@@ -2978,7 +2979,13 @@ class LocalSwarm:
                     tower_completed=_tower_completed,
                 )
         except CoordinatorBusy as exc:
+            if workflow_effect is not None:
+                raise
             return {"ok": False, "error": str(exc), **({"retry_pending": True} if retry_request else {})}
+        except WorkerRouteChanged as exc:
+            if workflow_effect is not None:
+                raise
+            return {"ok": False, "error": str(exc)}
         except (GoalConversationBusy, GoalRevisionChanged):
             raise
         except (ValueError, OSError, sqlite3.IntegrityError) as exc:

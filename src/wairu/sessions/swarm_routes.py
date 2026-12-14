@@ -17,10 +17,16 @@ SWARM_SCOPED_ROLES_VERSION = 6
 SWARM_WRITER_ROLES_VERSION = 7
 SWARM_ROLE_VERSIONS = (4, SWARM_POOL_VERSION, SWARM_SCOPED_ROLES_VERSION, SWARM_WRITER_ROLES_VERSION)
 OPERATOR_REPLAY_SCOPE = 1
+SWARM_DESTINATION_CHANGED = "swarm_destination_changed"
 _POOL_NAME = re.compile(r"[\w.-]+")
+
 
 class RouteEvidenceError(ValueError):
     """A completion lacks the route evidence required for its tool calls and answer."""
+
+
+class WorkerRouteChanged(ValueError):
+    """The configured route no longer matches a worker's approved route."""
 
 
 def split_route(grant: str) -> tuple[str, str]:

@@ -86,8 +86,10 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
-@pytest.mark.parametrize("participant", ["seat", "facilitator"])
-def test_scheduled_council_waits_for_shared_budget(tmp_path, participant):
+@pytest.mark.parametrize(("participant", "route_drift"), [
+    ("seat", False), ("facilitator", False), ("seat", True), ("facilitator", True),
+], ids=("seat", "facilitator", "seat-route", "facilitator-route"))
+def test_scheduled_council_waits_for_shared_budget(tmp_path, participant, route_drift):
     from benchmarks import replacement as fixture
     from llmcore.routing.reservations import SpendQuote
     from wairu.sessions.council_watch import council_watch_snapshot
@@ -205,7 +207,24 @@ def test_scheduled_council_waits_for_shared_budget(tmp_path, participant):
         assert reparked["yielded"]["waiting_budget_extensions"] == {budget: 1_000_001_000}
         assert schedules.due(int(time.time())) == []
         ledger.extend(budget, 2 * 10**9)
-        recovered = cli(*worker)
+        if route_drift:
+            pinned = config.read_text()
+            config.write_text(pinned.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
+            blocked = cli(*worker)
+            step = blocked["steps"]["vote"]
+            assert step["reason"] == "council_roster_changed" and step["recovery_pending"]
+            assert step["service"]["budget_waiting"] == [latest] and step["approval"] == offer["approval"]
+            assert step["service"]["unconfirmed"] == []
+            assert "waiting_budget_funds" not in blocked["yielded"] and schedules.due(int(time.time())) == []
+            assert cli(*worker) is None and len(script.requests) == before
+            again = cli("workflow", "run", run, status=1)["steps"]["vote"]
+            assert again["reason"] == "council_roster_changed" and again["service"] == step["service"]
+            assert ledger.status(budget, attempts=True)["attempts"] == spending_before
+            assert "Approved Council roster changed" in cli(*watch, raw=True)
+            config.write_text(pinned)
+            recovered = cli("workflow", "run", run)
+        else:
+            recovered = cli(*worker)
         result = recovered["steps"]["vote"]
         assert recovered["id"] == run and result["state"] == "succeeded"
         assert result["approval"] == offer["approval"] and result["call_id"] == child

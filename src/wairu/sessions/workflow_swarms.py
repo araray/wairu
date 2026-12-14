@@ -15,6 +15,7 @@ from wairu.plugins.text_edits import byte_revision, file_revision
 from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_pool import checked_destination
 from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
+from wairu.sessions.journal import CoordinatorBusy
 from wairu.sessions.spending import BudgetLedger, prepare_managed_coding_quote, valid_budget_denial
 from wairu.sessions.swarm_parent import recorded_swarm_result, workflow_swarm_effect
 from wairu.sessions.swarm_reads import read_receipts
@@ -28,7 +29,9 @@ from wairu.sessions.swarm_roles import (
     role_packet,
 )
 from wairu.sessions.swarm_routes import (
+    SWARM_DESTINATION_CHANGED,
     SWARM_SCOPED_ROLES_VERSION,
+    WorkerRouteChanged,
     canonical_worker_route,
     read_member_route,
     split_worker_route,
@@ -47,16 +50,16 @@ from wairu.sessions.workflow_review_policy import (
 MAX_REVIEW_FILE_BYTES = 16 * 1024 * 1024
 _READ_RECEIPT_LIMIT = 500
 REVIEW_BUDGET_WAIT = "review_budget_wait"
+REVIEW_UNCONFIRMED = "swarm_result_unconfirmed"
 
 
 def waiting_review_budget(record):
-    if not record.get("recovery_pending") or "review" not in record["request"]:
+    if (not record.get("recovery_pending") or "review" not in record["request"]
+            or record.get("reason") not in {REVIEW_BUDGET_WAIT, REVIEW_UNCONFIRMED}):
         return None
     service = record["service"]
     waiting = service.get("budget_waiting", ())
     if resend := service.get("review_resend"):
-        if record["reason"] not in {REVIEW_BUDGET_WAIT, "swarm_result_unconfirmed"}:
-            return None
         waiting = [row for row in waiting if row["ordinal"] == resend["ordinal"]]
     if not waiting:
         return None
@@ -384,14 +387,18 @@ async def run_review(
                             retry_unknown=retry_member is not None and resend is None,
                             **({"workflow_resend": resend} if resend else {}),
                         )
-                        if retry_member is not None and "batch_id" not in resumed:
-                            raise ValueError(resumed.get("error") or "The selected workflow reviewer could not resume")
+                        if "batch_id" not in resumed:
+                            if retry_member is not None:
+                                raise ValueError(resumed.get("error") or "The selected workflow reviewer could not resume")
+                            return await asyncio.to_thread(
+                                _review_pending, journal, workspace, call_id, review, admitted, "swarm_recovery_blocked",
+                            )
                     _, sealed = await observe()
             else:
                 bindings = {record["grant"]: read_member_route(record) for record in workflow_review_route_records(review)}
                 if any(checked_destination(client, route.target) != route.destination_revision
                        for route in bindings.values()):
-                    return {"state": "failed", "reason": "swarm_destination_changed"}
+                    return {"state": "failed", "reason": SWARM_DESTINATION_CHANGED}
                 models = {"member_models": [record["grant"] for record in review["member_routes"]]} if "member_routes" in review else {}
                 outcome = await swarm.run(**request["arguments"], **models, _parent_effect=effect)
                 admitted, sealed = await observe()
@@ -400,6 +407,12 @@ async def run_review(
                         "state": "failed",
                         "reason": outcome.get("error", "swarm_admission_refused"),
                     }
+    except CoordinatorBusy:
+        raise
+    except WorkerRouteChanged:
+        return await asyncio.to_thread(
+            _review_pending, journal, workspace, call_id, review, admitted, SWARM_DESTINATION_CHANGED,
+        )
     except (LLMCoreError, OSError, ValueError):
         if retry_member is not None:
             raise
@@ -409,7 +422,7 @@ async def run_review(
     if sealed is not None:
         return await asyncio.to_thread(_report, journal, workspace, review, sealed, recovering)
     return await asyncio.to_thread(
-        _review_pending, journal, workspace, call_id, review, admitted, "swarm_result_unconfirmed",
+        _review_pending, journal, workspace, call_id, review, admitted, REVIEW_UNCONFIRMED,
     )
 
 
@@ -451,7 +464,7 @@ def _review_pending(journal, workspace, call_id, review, admitted, reason):
         prior = [request for member in roster["members"] for request in member.get("prior_unconfirmed", ())]
         if prior:
             service["prior_unconfirmed"] = prior
-        if not service["pending_reviewers"] and (not resend or reason == "swarm_result_unconfirmed"):
+        if not service["pending_reviewers"] and reason == REVIEW_UNCONFIRMED:
             reason = REVIEW_BUDGET_WAIT
     return {"state": "running", "reason": reason, "recovery_pending": True, "service": service}
 

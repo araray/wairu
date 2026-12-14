@@ -139,8 +139,10 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery across a process kill")
-@pytest.mark.parametrize("engine", ["lite", "darwin"])
-def test_scheduled_review_waits_for_funds_at_saved_file_feedback(tmp_path, engine):
+@pytest.mark.parametrize(("engine", "route_drift"), [
+    ("lite", False), ("darwin", False), ("lite", True), ("darwin", True),
+], ids=("lite", "darwin", "lite-route", "darwin-route"))
+def test_scheduled_review_waits_for_funds_at_saved_file_feedback(tmp_path, engine, route_drift):
     from benchmarks import replacement as fixture
     from llmcore.routing.reservations import SpendQuote
     from wairu.sessions.spending import BudgetLedger
@@ -196,12 +198,12 @@ def test_scheduled_review_waits_for_funds_at_saved_file_feedback(tmp_path, engin
                           '[wairu.swarm_darwin]\nplanning_mode="first"\nreflection_mode="on_failure"\n'
                           'max_tool_attempts=3\nmax_model_attempts=7\n')
 
-        def cli(*args, cut=None, raw=False):
+        def cli(*args, cut=None, raw=False, status=0):
             env_for_call = {**env, **({"SWARM_CUT": cut} if cut else {})}
             code, expired, out, err = fixture.invoke(
                 sys.executable, ["-B", "-c", CLI, *flags[:2], *args], env_for_call, root, 120,
             )
-            assert not expired and code == (-signal.SIGKILL if cut else 0) and not script.failures, (out, err, script.failures)
+            assert not expired and code == (-signal.SIGKILL if cut else status) and not script.failures, (out, err, script.failures)
             return out.decode() if raw else json.loads(out) if out else None
 
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
@@ -265,7 +267,33 @@ def test_scheduled_review_waits_for_funds_at_saved_file_feedback(tmp_path, engin
         assert schedules.due(int(time.time())) == []
         ledger.transition_reserved(budget, "other-work", "hold", release=True)
         assert len(schedules.due(int(time.time()))) == 1
-        recovered = cli(*worker)
+        if route_drift:
+            pinned = config.read_text()
+            history = list(journal.events(str(root), "swarm", batch))
+            spending = ledger.status(budget, attempts=True)["attempts"]
+            config.write_text(pinned.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
+            blocked = cli(*worker)
+            step = blocked["steps"]["review"]
+            assert step["reason"] == "swarm_destination_changed" and step["recovery_pending"]
+            assert step["service"]["budget_waiting"] == [again] and step["approval"] == offer["approval"]
+            assert "waiting_budget_funds" not in blocked["yielded"] and schedules.due(int(time.time())) == []
+            assert cli(*worker) is None and len(script.requests) == before
+            assert ledger.status(budget, attempts=True)["attempts"] == spending
+            assert list(journal.events(str(root), "swarm", batch)) == history
+            assert "Approved Swarm route changed" in cli(*watch, raw=True)
+            if engine == "lite" and importlib.util.find_spec("avui") is not None:
+                from tests.unit.test_avui_app import run_terminal_case
+
+                run_terminal_case(
+                    [sys.executable, "-B", "-m", "wairu.cli.main", *flags[:2], "workflow", "attach", run],
+                    {**env, "TERM": "xterm-256color"},
+                    [((b"Approved Swarm route changed", b"last reservation refused"), b"\x11")],
+                    cwd=root, dimensions=(32, 120), line_input=False, visible=True,
+                )
+            config.write_text(pinned)
+            recovered = cli("workflow", "run", run)
+        else:
+            recovered = cli(*worker)
         review = recovered["steps"]["review"]
         assert recovered["id"] == run and review["state"] == "succeeded" and review["approval"] == offer["approval"]
         assert ledger.status(budget)["limit"] == 10**9 + 1_000
@@ -609,8 +637,9 @@ def test_workflow_reviews_committed_git_head_after_checkout_changes(tmp_path):
     ("lite", False, False, None), ("darwin", False, False, None),
     ("darwin", True, False, None), ("lite", False, True, None),
     ("lite", False, True, "finish"), ("darwin", False, True, "finish"),
-    ("lite", False, True, "interrupt-on-send"),
-], ids=("lite", "darwin", "darwin-changed-source", "scheduled-lite", "lite-budget", "darwin-budget", "lite-resend-paid"))
+    ("lite", False, True, "interrupt-on-send"), ("lite", False, True, "route-drift"),
+], ids=("lite", "darwin", "darwin-changed-source", "scheduled-lite", "lite-budget", "darwin-budget",
+        "lite-resend-paid", "lite-resend-route"))
 def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
     tmp_path, engine, source_changed, scheduled, retry_budget,
 ):
@@ -635,6 +664,7 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
     release, stalled = threading.Event(), threading.Event()
     darwin = engine == "darwin"
     resend_pid = tmp_path / "swarm-resend.pid"
+    idle_seconds = 8 if retry_budget == "route-drift" else 3
 
     class Script:
         def __init__(self):
@@ -680,7 +710,7 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
         env["SWARM_RESEND_PID"] = str(resend_pid)
         config = Path(flags[1])
         config.write_text(config.read_text().replace(
-            "[wairu.protocol]\n", "[wairu.protocol]\nstream_idle_seconds=3\n",
+            "[wairu.protocol]\n", f"[wairu.protocol]\nstream_idle_seconds={idle_seconds}\n",
         ) + (
             f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n"
             '[wairu.swarm_darwin]\nplanning_mode="first"\n'
@@ -705,11 +735,11 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
                            "--at", format_due(int(time.time()) - 1))
         else:
             opened = cli("workflow", "open", *authority)
-        config.write_text(config.read_text().replace("stream_idle_seconds=3", "stream_idle_seconds=0"))
+        config.write_text(config.read_text().replace(f"stream_idle_seconds={idle_seconds}", "stream_idle_seconds=0"))
         run = cli("workflow", "schedule", "worker", "--once") if scheduled else cli("workflow", "run", opened["id"])
         assert run["plan"]["version"] == SWARM_STREAM_IDLE_PLAN_VERSION
         offer = run["steps"]["review"]
-        assert offer["request"]["review"]["stream_idle_seconds"] == 3
+        assert offer["request"]["review"]["stream_idle_seconds"] == idle_seconds
         cli("workflow", "decide", run["id"], offer["approval"], "approve")
         try:
             parked = cli("workflow", "schedule", "worker", "--once") if scheduled else cli(
@@ -802,7 +832,7 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
                 assert charges[:-1] == [row for row in spending if row["id"] != "hold"]
                 assert recovered["steps"]["save"]["state"] == "pending" and schedules.due(int(time.time())) == []
                 return
-            if not darwin and importlib.util.find_spec("avui") is not None:
+            if not darwin and retry_budget == "finish" and importlib.util.find_spec("avui") is not None:
                 from tests.unit.test_avui_app import run_terminal_case
 
                 run_terminal_case(
@@ -811,14 +841,27 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
                     [((b"Resend authorized for reviewer 2", b"Available $0.000001"), b"\x11")],
                     cwd=workspace, dimensions=(32, 120), line_input=False, visible=True,
                 )
-            ledger.extend(budget, 10**9 + 1_000)
-            (new_wait,) = cli(*worker)["steps"]["review"]["service"]["budget_waiting"]
-            assert new_wait["turn_id"] == waiter["turn_id"] and new_wait["denial"]["available_nusd"] == 2_000
-            assert ledger.status(budget, attempts=True)["attempts"] == spending and len(script.requests) == started
-            assert schedules.due(int(time.time())) == []
-            ledger.transition_reserved(budget, "other-work", "hold", release=True)
-            assert len(schedules.due(int(time.time()))) == 1
-            finished = cli(*worker)
+            if retry_budget == "route-drift":
+                ledger.transition_reserved(budget, "other-work", "hold", release=True)
+                pinned = config.read_text()
+                config.write_text(pinned.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
+                blocked = cli(*worker)
+                step = blocked["steps"]["review"]
+                assert step["reason"] == "swarm_destination_changed" and step["recovery_pending"]
+                assert step["service"]["review_resend"] == service["review_resend"]
+                assert step["service"]["budget_waiting"] == [waiter] and not schedules.due(int(time.time()))
+                assert len(script.requests) == started and cli(*worker) is None
+                config.write_text(pinned)
+                finished = cli("workflow", "run", run["id"])
+            else:
+                ledger.extend(budget, 10**9 + 1_000)
+                (new_wait,) = cli(*worker)["steps"]["review"]["service"]["budget_waiting"]
+                assert new_wait["turn_id"] == waiter["turn_id"] and new_wait["denial"]["available_nusd"] == 2_000
+                assert ledger.status(budget, attempts=True)["attempts"] == spending and len(script.requests) == started
+                assert schedules.due(int(time.time())) == []
+                ledger.transition_reserved(budget, "other-work", "hold", release=True)
+                assert len(schedules.due(int(time.time()))) == 1
+                finished = cli(*worker)
             native = journal.events(str(workspace), "swarm-turn", waiter["turn_id"])
             assert sum(row["kind"] == "attempt.owner_retry" for row in native) == 1
         else:

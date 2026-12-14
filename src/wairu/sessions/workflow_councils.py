@@ -20,7 +20,7 @@ from wairu.sessions.council import (
 )
 from wairu.sessions.council_decision import completed_recommendation, terminal_seal
 from wairu.sessions.council_presets import restore_preset
-from wairu.sessions.council_review import CouncilReview
+from wairu.sessions.council_review import QUEUE_RECOVERY, CouncilReview
 from wairu.sessions.council_roles import facilitator_system, voter_roles, voter_system
 from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
 from wairu.sessions.council_text_recovery import recover_council_replies
@@ -35,16 +35,16 @@ from wairu.sessions.workflow_parent import workflow_effect
 from wairu.sessions.worktree_advice import reviewer_prompts_digest
 
 COUNCIL_BUDGET_WAIT = "council_budget_wait"
+COUNCIL_UNCONFIRMED = "council_request_unconfirmed"
 
 
 def waiting_council_budget(record):
-    if not record.get("recovery_pending") or "council" not in record["request"]:
+    if (not record.get("recovery_pending") or "council" not in record["request"]
+            or record.get("reason") not in {COUNCIL_BUDGET_WAIT, COUNCIL_UNCONFIRMED}):
         return None
     service = record["service"]
     waiting = service.get("budget_waiting", ())
     if selection := service.get("authorized_retry"):
-        if record["reason"] != "council_request_unconfirmed":
-            return None
         # A selected resend can drive only its own replacement. Others still appear in watch.
         waiting = [row for row in waiting if row["started_seq"] == selection["replacement_seq"]]
     if not waiting:
@@ -324,21 +324,19 @@ async def run_council(
                                 if (resumed.events[-1]["kind"] != "council.closed"
                                         and not resumed.unconfirmed() and not resumed.undispatched_retry):
                                     await drive(client, None, previous=resumed, retry_unknown_at=None, retry_request=None)
-        except CouncilRosterChanged as exc:
-            if authorized or (previous and previous.unconfirmed()):
-                return _pending(previous, previous.unconfirmed(), authorized=authorized, reason="council_roster_changed")
+        except (CouncilRosterChanged, LLMCoreError) as exc:
+            changed = isinstance(exc, CouncilRosterChanged)
+            reason = "council_roster_changed" if changed else "council_client_unavailable"
+            saved = await asyncio.to_thread(_load, writer, effect)
+            if saved is not None:
+                if saved.events[-1]["kind"] == "council.closed":
+                    return _result(saved, recovered=True, require_recommendation=required)
+                authorized = await asyncio.to_thread(saved.unadmitted_workflow_retry)
+                return _pending(saved, saved.unconfirmed(), authorized=authorized, reason=reason)
             return {
-                "state": "unconfirmed" if previous else "failed",
-                "reason": "council_roster_changed",
-                "service": {"council": call_id, "error": str(exc)[:1024]},
-            }
-        except LLMCoreError as exc:
-            if authorized or (previous and previous.unconfirmed()):
-                return _pending(previous, previous.unconfirmed(), authorized=authorized, reason="council_client_unavailable")
-            return {
-                "state": "unconfirmed" if previous else "failed",
-                "reason": "council_client_unavailable",
-                "service": {"council": call_id, "error": type(exc).__name__},
+                "state": "failed",
+                "reason": reason,
+                "service": {"council": call_id, "error": str(exc)[:1024] if changed else type(exc).__name__},
             }
         return await asyncio.to_thread(
             _result, await asyncio.to_thread(_load, writer, effect), recovered=previous is not None,
@@ -346,14 +344,18 @@ async def run_council(
         )
 
 
-def _pending(saved: CouncilReview, unresolved: list[dict], *, reason="council_request_unconfirmed", authorized=None) -> dict:
+def _pending(saved: CouncilReview, unresolved: list[dict], *, reason=COUNCIL_UNCONFIRMED, authorized=None) -> dict:
     waiting = saved.waiting_for_budget(unresolved)
+    if reason != COUNCIL_UNCONFIRMED:
+        last = saved.events[-1]
+        if last["kind"] == QUEUE_RECOVERY and last["body"].get("proof") == "no_reservation":
+            waiting.extend(saved.waiting_for_budget(last["body"]["requests"]))
     if authorized:
         unresolved = [authorized["request"]]
     if waiting:
         starts = {row["started_seq"] for row in waiting}
         unresolved = [row for row in unresolved if row["started_seq"] not in starts]
-        if not unresolved:
+        if not unresolved and reason == COUNCIL_UNCONFIRMED:
             reason = COUNCIL_BUDGET_WAIT
     return {
         "state": "running",

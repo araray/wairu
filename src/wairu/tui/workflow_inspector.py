@@ -37,9 +37,9 @@ from wairu.sessions.schedule_rules import format_due
 from wairu.sessions.spending import format_usd
 from wairu.sessions.tool_artifacts import ArtifactExpired
 from wairu.sessions.trace_follow import start_trace_follow
-from wairu.sessions.workflow_model_recovery import MODEL_BUDGET_WAIT
+from wairu.sessions.workflow_model_recovery import MODEL_BUDGET_WAIT, MODEL_RUNTIME_BLOCKS
 from wairu.sessions.workflow_plan import COUNCIL, PATCH, REVIEW
-from wairu.sessions.workflow_watch import format_prior_unconfirmed
+from wairu.sessions.workflow_watch import format_prior_unconfirmed, native_budget_wait_active, workflow_runtime_notice
 from wairu.sessions.workflows import Workflows
 from wairu.tui.trace_browser import TraceBrowser
 from wairu.tui.trace_timeline_view import TraceTimelineView
@@ -74,7 +74,7 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
     if step["needs"]:
         lines.append("Depends on " + ", ".join(step["needs"]))
     if reason := record.get("reason"):
-        lines.append({
+        lines.append(workflow_runtime_notice(reason) or {
             "council_budget_wait": "Waiting for shared budget funds",
             "council_budget_denied": "The budget could not admit all Council ballots",
             "council_request_unconfirmed": "The Council has a request with an unconfirmed provider outcome.",
@@ -99,7 +99,7 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
         else:
             participant, sequence = request["seat"] or "Facilitator", request["started_seq"]
         denial = request["denial"]
-        budget_state = "awaiting funds" if record.get("recovery_pending") else "reservation refused"
+        budget_state = "awaiting funds" if native_budget_wait_active(record.get("reason")) else "last reservation refused"
         lines.append(f"{participant} · request #{sequence} {budget_state}")
         lines.extend((
             f"Required {format_usd(denial['required_nusd'])}",
@@ -121,7 +121,9 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
                                                else "awaiting admission")
         lines.append(f"Model attempt {service['attempt_number']} · spend {spending}")
         if record.get("recovery_pending") and (retry := service.get("retry_number")):
-            if record.get("reason") == MODEL_BUDGET_WAIT:
+            if record.get("reason") == MODEL_BUDGET_WAIT or (
+                record.get("reason") in MODEL_RUNTIME_BLOCKS and service.get("budget_denial")
+            ):
                 lines.append(f"Resend authorized for attempt {retry}")
             else:
                 lines.append(f"Use --retry-model {step['id']}:{retry} to authorize or resume a resend.")

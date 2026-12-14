@@ -10204,6 +10204,11 @@ scheduled workflows, a budget increase through
 `wairu budget extend BUDGET --usd NEW_TOTAL` or released funds can wake
 the worker. It resumes the exact waiting attempt.
 
+If the approved destination changes during a budget wait, Watch and
+AVUI show the destination block and the previous refusal. Restore the
+approved route and run `wairu workflow run "$run"` to resume with the
+same approval. This also applies to workflow Council and Swarm steps.
+
 Use `wairu workflow watch "$run" --step summarize` to see the approved
 model request's route, prepared message and tool counts, estimated input
 budget, and observed HTTP exchange. Use your actual step ID. In

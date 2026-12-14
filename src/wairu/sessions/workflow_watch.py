@@ -11,11 +11,13 @@ from wairu.sessions.council_watch import format_council_watch, read_council_watc
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.spending import format_budget_denial
 from wairu.sessions.swarm_parent import workflow_parent_start
+from wairu.sessions.swarm_routes import SWARM_DESTINATION_CHANGED
 from wairu.sessions.swarm_trace_watch import SwarmTraceWatch
 from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
 from wairu.sessions.trace_catalog import workflow_model_captures_in
 from wairu.sessions.workflow_council_binding import council_workflow_receipts
-from wairu.sessions.workflow_model_recovery import MODEL_BUDGET_WAIT
+from wairu.sessions.workflow_councils import COUNCIL_BUDGET_WAIT, COUNCIL_UNCONFIRMED
+from wairu.sessions.workflow_model_recovery import MODEL_BUDGET_WAIT, MODEL_RUNTIME_BLOCKS
 from wairu.sessions.workflow_model_observation import (
     format_workflow_model_activity,
     workflow_model_activity_in,
@@ -23,6 +25,7 @@ from wairu.sessions.workflow_model_observation import (
 )
 from wairu.sessions.workflow_model_trace_watch import WorkflowModelTraceWatch
 from wairu.sessions.workflow_plan import ASK, COUNCIL, REVIEW
+from wairu.sessions.workflow_swarms import REVIEW_BUDGET_WAIT, REVIEW_UNCONFIRMED
 from wairu.sessions.workflow_views import observed_workflow
 from wairu.sessions.workflows import ACTIVE_STATES
 
@@ -204,6 +207,26 @@ def format_prior_unconfirmed(attempt):
     return f"Earlier model attempt {attempt['attempt_number']} · spend {attempt['spend_state']}"
 
 
+def workflow_runtime_notice(reason):
+    return {
+        SWARM_DESTINATION_CHANGED: "Approved Swarm route changed. Restore it and run this workflow again.",
+        "council_roster_changed": "Approved Council roster changed. Restore it and run this workflow again.",
+        "swarm_client_unavailable": "The Swarm client is unavailable. Restore it and run this workflow again.",
+        "council_client_unavailable": "The Council client is unavailable. Restore it and run this workflow again.",
+        "swarm_store_changed": "Approved Swarm session storage changed. Restore it and run this workflow again.",
+        "swarm_policy_changed": "Approved Swarm policy changed. Restore it and run this workflow again.",
+        "swarm_recovery_blocked": "Swarm recovery is blocked. Check the batch status before running this workflow again.",
+        "model_destination_changed": "Approved model destination changed. Restore it and run this workflow again.",
+        "model_client_unavailable": "The model client is unavailable. Restore it and run this workflow again.",
+        "model_store_changed": "Approved model session storage changed. Restore it and run this workflow again.",
+        "model_policy_changed": "Approved model request policy changed. Restore it and run this workflow again.",
+    }.get(reason)
+
+
+def native_budget_wait_active(reason):
+    return reason in {COUNCIL_BUDGET_WAIT, COUNCIL_UNCONFIRMED, REVIEW_BUDGET_WAIT, REVIEW_UNCONFIRMED}
+
+
 def format_workflow_watch(record):
     from wairu.cli.turn_trace_watch import format_trace_watch
 
@@ -230,8 +253,11 @@ def format_workflow_watch(record):
         if row.get("child_state") == "unavailable":
             parts.append("child unavailable")
         lines.append(" · ".join(parts))
-        if row.get("reason") == RANKED_SEARCH_REVOKED:
+        reason = row.get("reason")
+        if reason == RANKED_SEARCH_REVOKED:
             lines.append(f"    {RANKED_SEARCH_REVOKED_NOTICE}")
+        if notice := workflow_runtime_notice(reason):
+            lines.append("    " + notice)
         for attempt in row.get("prior_unconfirmed", ()):
             lines.append("    " + format_prior_unconfirmed(attempt))
         for member in row.get("pending_reviewers", ()):
@@ -248,7 +274,7 @@ def format_workflow_watch(record):
                 participant, sequence = f"Reviewer {request['ordinal']}", request["attempt_sequence"]
             else:
                 participant, sequence = request["seat"] or "Facilitator", request["started_seq"]
-            budget_state = "waiting for shared budget funds" if row.get("recovery_pending") else "reservation refused"
+            budget_state = "waiting for shared budget funds" if native_budget_wait_active(reason) else "last reservation refused"
             lines.append(f"    {participant} · request #{sequence} {budget_state}")
             lines.append("    " + format_budget_denial(request["denial"]))
         if recovery := row.get("model_recovery"):
@@ -258,6 +284,8 @@ def format_workflow_watch(record):
             if retry := recovery.get("retry_number"):
                 if row.get("reason") == MODEL_BUDGET_WAIT:
                     lines.append(f"    Resend authorized for attempt {retry} · waiting for shared budget funds")
+                elif reason in MODEL_RUNTIME_BLOCKS and recovery.get("budget_denial"):
+                    lines.append(f"    Resend authorized for attempt {retry}")
                 else:
                     lines.append(f"    Use --retry-model {row['step']}:{retry} to authorize or resume a resend.")
         if denial := row.get("budget_denial"):
