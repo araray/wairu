@@ -5,9 +5,26 @@ from types import SimpleNamespace
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
+from wairu.sessions.swarm_required_paths import HOSTED_REQUIRED_PATH_PROGRESS, worker_progress_paths
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
 from wairu.sessions.swarm_read_redirect import NUMBERED_MATCHING, find_read_redirect, redirect_pages
 from wairu.sessions.swarm_worktrees import WorkerCheckout
+
+
+def test_existing_darwin_path_policy_keeps_its_original_completion_behavior(tmp_path):
+    checkout = WorkerCheckout(None, {"path": str(tmp_path), "owned_paths": ["app"]})
+    checkout.required_edit_paths = ("app/source.py", "app/test_source.py")
+    worker = SimpleNamespace(checkout=checkout, required_edit_retry_turns=1, engine={"name": "darwin"})
+
+    checkout.required_edit_path_progress = True
+    assert worker_progress_paths(worker) == ()
+    worker.engine = None
+    assert worker_progress_paths(worker) == checkout.required_edit_paths
+    worker.engine = {"name": "darwin"}
+    checkout.required_edit_path_progress = HOSTED_REQUIRED_PATH_PROGRESS
+    assert worker_progress_paths(worker) == checkout.required_edit_paths
+    worker.required_edit_retry_turns = 0
+    assert worker_progress_paths(worker) == ()
 
 
 def test_post_edit_evidence_roots_ranges_and_supersession(tmp_path):
