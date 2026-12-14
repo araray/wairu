@@ -2820,10 +2820,13 @@ class REPLSession:
         elif receipts.budget_id:
             options = opened["options"]
             if spending is None:
+                from wairu.sessions.swarm_routes import split_worker_route
+
+                _, _, effort = split_worker_route(opened["budget_route"]["grant"])
                 spending = await bind_coding_spend(
                     self._llmcore, receipts, receipts.budget_id,
                     provider=options.get("provider") or self.provider, model=options.get("model") or self.model,
-                    reactive=receipts.reactive_context,
+                    effort=effort, reactive=receipts.reactive_context,
                 )
             if spending[1].record() != opened["budget_route"]:
                 raise UnsettledTurn("contract_changed", "The configured budgeted route changed")

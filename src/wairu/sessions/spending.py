@@ -255,6 +255,13 @@ async def prepare_managed_coding_quote(provider, model, output_limit, effort):
     return await quote(model, output_limit, local_tools=True, reasoning_effort=effort)
 
 
+def supports_budgeted_coding_effort(provider, model) -> bool:
+    if getattr(provider, "requires_explicit_managed_quote", False) is True:
+        return True
+    supports = getattr(provider, "supports_guarded_stream_for_model", None)
+    return callable(supports) and supports(model or provider.default_model) is True
+
+
 async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, model=None, effort=None, reactive=False):
     from wairu.sessions.coding_receipts import UnsettledTurn
     from wairu.sessions.swarm_routes import MemberRoute, worker_grant
@@ -268,8 +275,8 @@ async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, 
     model = model or active.default_model
     target = f"{instance}:{model}#{instance}"
     managed = getattr(active, "requires_explicit_managed_quote", False) is True or receipts.managed_budget_route is not None
-    if effort is not None and not managed:
-        raise UnsettledTurn("contract_changed", "Budgeted reasoning effort requires a managed OpenRouter route")
+    if effort is not None and not supports_budgeted_coding_effort(active, model):
+        raise UnsettledTurn("contract_changed", "The selected route cannot run a budgeted reasoning effort")
 
     def check_retry_admission(db):
         # A separate no-send recovery can follow a refused admission for this
@@ -309,20 +316,25 @@ async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, 
     if not selected.instance:
         raise UnsettledTurn("contract_changed", "The budgeted model has no configured instance")
     revision = None
-    if reactive:
+    if reactive or effort is not None:
         from llmcore.exceptions import LLMCoreError
 
         from wairu.sessions.reactive_compaction import require_reactive_context
 
-        require_reactive_context(client, guarded=True)
+        if reactive:
+            require_reactive_context(client, guarded=True)
         try:
-            client.preview_context_retry_target(selected.spec(), guarded=True)
+            if reactive:
+                client.preview_context_retry_target(selected.spec(), guarded=True)
             revision = client.preview_chat_destination(selected.spec()).revision
         except (LLMCoreError, ValueError) as exc:
-            raise UnsettledTurn("context_recovery_unavailable", "The budgeted route cannot recover guarded context") from exc
+            raise UnsettledTurn("context_recovery_unavailable" if reactive else "contract_changed",
+                               "The budgeted route cannot pin its native destination") from exc
         if not revision:
-            raise UnsettledTurn("context_recovery_unavailable", "The budgeted context retry requires a pinned destination")
-    return guard, MemberRoute(f"{selected.instance}/{selected.model}", selected.provider, selected.instance, revision)
+            raise UnsettledTurn("context_recovery_unavailable" if reactive else "contract_changed",
+                               "The budgeted route requires a pinned native destination")
+    return guard, MemberRoute(worker_grant(selected.instance, selected.model, effort),
+                              selected.provider, selected.instance, revision)
 
 
 def coding_charge_options(turn, spend) -> dict:

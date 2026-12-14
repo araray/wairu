@@ -142,6 +142,78 @@ def configure_responses(root, endpoint, *, stream=False, transport="sdk"):
     return env, profile
 
 
+def test_budgeted_responses_resumes_a_saved_tool_call_at_the_original_effort(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    script = ResponsesCodingScript(workspace, stream=True, effort="high")
+    # Leave the SDK and llmcore destination checks intact. Only the test's
+    # terminal HTTP transport can rewrite the verified request to loopback.
+    bootstrap = """
+import importlib
+import os
+import runpy
+import sys
+from wairu.sessions.coding_receipts import CodingReceipts
+
+def loopback(send):
+    async def dispatch(self, request):
+        assert str(request.url) == 'https://api.openai.com/v1/responses'
+        request.url = request.url.copy_with(scheme='http', host='127.0.0.1', port=int(os.environ['FIXTURE_PORT']))
+        return await send(self, request)
+    return dispatch
+
+for name in ('httpx', 'httpx2'):
+    if importlib.util.find_spec(name) is not None:
+        transport = importlib.import_module(name).AsyncHTTPTransport
+        transport.handle_async_request = loopback(transport.handle_async_request)
+
+if os.getenv('CUT_AFTER_PROVIDER_SAVE'):
+    add = CodingReceipts.add
+    async def cut(self, kind, key, **body):
+        if kind == 'attempt.settled' and body.get('step') == 1:
+            os._exit(73)
+        return await add(self, kind, key, **body)
+    CodingReceipts.add = cut
+runpy.run_path(sys.argv.pop(1), run_name='__main__')
+"""
+    with replacement.serve(script, responses=responses_completion) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=True)
+        profile.write_text(profile.read_text().replace(f'base_url="{endpoint}/v1"\n', ""))
+        env["FIXTURE_PORT"] = endpoint.rsplit(":", 1)[1]
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        entry = Path(sys.executable).with_name("wairu")
+        base = [sys.executable, "-B", "-c", bootstrap, str(entry), "--config", str(profile)]
+
+        def cli(args, expected=0, *, cut=False):
+            child_env = {**env, **({"CUT_AFTER_PROVIDER_SAVE": "1"} if cut else {})}
+            code, expired, output, error = replacement.invoke(base[0], [*base[1:], *args], child_env, workspace, 55)
+            assert not expired and code == expected and not script.failures, (output, error, script.failures)
+            return json.loads(output) if output.strip() else None
+
+        budget = cli(["budget", "create", "--usd", "10", "--max-output-tokens", "64"])["budget_id"]
+        cli(["--record-turn", "--engine", "lite", "--model", f"openai:{MODEL}", "--effort", "high",
+             "--budget", budget, "--allowed-tools", "edit_file,run_command", "-p", replacement.PROMPT], 73, cut=True)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        assert len(script.requests) == 2 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+        charges = cli(["budget", "show", budget, "--attempts"])["attempts"]
+        assert len(charges) == 2 and {attempt["state"] for attempt in charges} == {"settled"}
+        result = cli(["--resume-turn", turn["id"], "--output-format", "json"])
+        assert result["response"] == replacement.FINAL
+        assert len(script.requests) == 4
+        assert all(request["body"]["max_output_tokens"] == 64 for request in script.requests)
+        final = cli(["budget", "show", budget, "--attempts"])["attempts"]
+        assert len(final) == 4 and {attempt["state"] for attempt in final} == {"settled"}
+        by_id = {attempt["id"]: attempt for attempt in final}
+        assert all(by_id[attempt["id"]] == attempt for attempt in charges)
+    assert (workspace / "quote.py").read_text() == replacement.EXPECTED
+    events = journal.events(str(workspace), "coding", turn["id"])
+    assert sum(event["kind"] == "effect.started" and event["body"]["step"] == 1 for event in events) == 1
+
+
 def test_responses_reports_wire_input_with_endpoint_evidence(tmp_path):
     pytest.importorskip("openai")
     entry = Path(sys.executable).with_name("wairu")

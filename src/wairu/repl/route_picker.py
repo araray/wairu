@@ -468,12 +468,14 @@ async def close_provider_draft(session, client) -> None:
             await client.close()
 
 
-def _effort_unavailable(session, instance=None) -> str | None:
+def _effort_unavailable(session, instance=None, model=None) -> str | None:
     if getattr(session, "recorded_pool_name", None):
         return "This run uses a budget-admitted pool. Select effort on a direct route."
-    if (getattr(session, "_recorded_budget", None) and instance is not None
-            and getattr(instance, "requires_explicit_managed_quote", False) is not True):
-        return "Budgeted reasoning effort requires a managed OpenRouter route."
+    if getattr(session, "_recorded_budget", None) and instance is not None:
+        from wairu.sessions.spending import supports_budgeted_coding_effort
+
+        if not supports_budgeted_coding_effort(instance, model):
+            return "The selected route cannot run a budgeted reasoning effort."
     settings = getattr(session, "_wairu_config_section", None)
     if getattr(session, "_record_coding_turns", False) and settings is not None:
         compaction = settings("compaction")
@@ -498,7 +500,7 @@ def effort_choices(session, provider: str, model: str, *, draft_client=None) -> 
     """Read canonical effort levels and narrow them with route-specific model metadata."""
     llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
     if (llm is None or provider not in llm.get_available_providers()
-            or _effort_unavailable(session, llm.get_provider(provider))):
+            or _effort_unavailable(session, llm.get_provider(provider), model)):
         return ("default",)
     return model_effort_choices(llm, provider, model, advertised=discovered_efforts(session, provider, model, llm))
 
@@ -556,7 +558,7 @@ def can_fetch_model_efforts(session, provider: str, model: str, *, draft_client=
     if llm is None or provider not in llm.get_available_providers():
         return False
     instance = llm.get_provider(provider)
-    return (worker or not _effort_unavailable(session, instance)) and _supports_catalog_efforts(instance, model)
+    return (worker or not _effort_unavailable(session, instance, model)) and _supports_catalog_efforts(instance, model)
 
 
 async def fetch_model_efforts(session, provider: str, model: str, *, draft_client=None) -> str:
@@ -814,7 +816,7 @@ def _validate_route(session, llm, previous, provider, model, effort) -> RouteCho
     elif effort == "default":
         effort = None
     if effort is not None:
-        if reason := _effort_unavailable(session, instance):
+        if reason := _effort_unavailable(session, instance, model):
             raise ValueError(reason)
         if (retaining_effort and getattr(session, "listed_effort_required", False)
                 and not has_current_catalog(session, provider, llm)):

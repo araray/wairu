@@ -141,7 +141,7 @@ from wairu.sessions.required_check import (
     verifier_prompt_command,
 )
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema
-from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule
+from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule, supports_budgeted_coding_effort
 from wairu.sessions.swarm_parent import (
     coding_swarm_effects,
     headless_swarm_scope,
@@ -1559,7 +1559,7 @@ async def _run_headless(
         route_options = {}
         opening_to_record = deferred_opening
         council_source = None
-        managed_effort = None
+        budgeted_effort = None
         preview_effort = effort
         if direct_route:
             catalog = SimpleNamespace(config_path=config, _llmcore=llmcore, _model_catalogs={})
@@ -1582,10 +1582,13 @@ async def _run_headless(
                 budgeted = bool((receipts and receipts.budget_id)
                                 or (direct_opening and direct_opening[0].get("budget_id"))
                                 or (opening_preview and opening_preview.get("budget_id")))
+                managed_effort = False
                 if budgeted and selected_effort is not None:
-                    if getattr(llmcore.get_provider(provider), "requires_explicit_managed_quote", False) is not True:
-                        raise ValueError("Budgeted reasoning effort requires a managed OpenRouter route")
-                    managed_effort = selected_effort
+                    active = llmcore.get_provider(provider)
+                    if not supports_budgeted_coding_effort(active, local_model):
+                        raise ValueError("The selected route cannot run a budgeted reasoning effort")
+                    budgeted_effort = selected_effort
+                    managed_effort = getattr(active, "requires_explicit_managed_quote", False) is True
                 choice, listed_effort = await validate_launch_route(
                     catalog, llmcore, provider, local_model, None if opening_preview or managed_effort else selected_effort,
                     scope=saved_route.scope if saved_route else None,
@@ -1607,9 +1610,9 @@ async def _run_headless(
                     raise UnsettledTurn("contract_changed", str(exc)) from None
                 raise
             provider, model = choice.provider, choice.model
-            if managed_effort is not None:
-                choice = replace(choice, effort=managed_effort)
-            else:
+            if managed_effort:
+                choice = replace(choice, effort=budgeted_effort)
+            if budgeted_effort is None:
                 route_options = {"provider": provider, "model": model, "manual_route": True,
                                  "effort": choice.effort, "listed_effort": listed_effort}
             if direct_opening is not None:
@@ -1663,7 +1666,7 @@ async def _run_headless(
         elif receipts and receipts.budget_id:
             guard, route = await bind_coding_spend(
                 llmcore, receipts, receipts.budget_id, provider=provider, model=model,
-                effort=managed_effort, reactive=receipts.headless_context,
+                effort=budgeted_effort, reactive=receipts.headless_context,
             )
             schedule = await guarded_turn_schedule(llmcore, receipts, route)
             enrollment = {"spend_guard": guard, "member_route": route, "request_schedule": schedule}

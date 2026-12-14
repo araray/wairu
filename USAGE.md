@@ -859,14 +859,16 @@ wairu goal-waiver verify waiver.json --principal "$principal" \
 
 #### Budget a recorded interactive run
 
-Choose an existing workspace budget and a priced Kimi or DeepSeek Chat
-Completions route, a [configured OpenRouter endpoint](#budget-openrouter-coding),
-or an explicit llmcore pool. The budget covers every model round in the recorded lite run,
+Choose an existing workspace budget and a priced native OpenAI Responses,
+Kimi or DeepSeek Chat Completions route, a [configured OpenRouter endpoint](#budget-openrouter-coding),
+or an explicit llmcore pool. The budget covers every model round in the recorded Lite run,
 including the reply after approved tools finish.
 
-For a managed OpenRouter route, pass `--effort LEVEL` at launch or use
-`/model INSTANCE:AUTHOR/MODEL --effort LEVEL` before a new turn. A recorded
-headless turn accepts the same launch flag. Resume loads the effort from the journal.
+For native OpenAI Responses or managed OpenRouter, pass `--effort LEVEL` at
+launch or use `/model INSTANCE:MODEL --effort LEVEL` before a new turn.
+A recorded headless turn accepts the same launch flag. Resume loads the
+effort from the journal. For native OpenAI, the budget's per-request output
+limit covers both visible and reasoning tokens.
 
 ```sh
 wairu run --engine lite --record-turns --budget BUDGET_ID \

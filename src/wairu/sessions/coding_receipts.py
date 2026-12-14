@@ -183,7 +183,7 @@ from wairu.sessions.swarm_source import REVIEW_FILE_READER
 from wairu.sessions.swarm_job_notices import notice_tip, valid_notice_selection
 from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.private_council import admission_from_scope, council_effect
-from wairu.sessions.swarm_routes import MemberRoute
+from wairu.sessions.swarm_routes import MemberRoute, split_worker_route
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
     shell_test_summary_policy,
@@ -1189,15 +1189,17 @@ class CodingReceipts(JournalWriter):
                         raise ValueError("Guarded pool context recovery requires pinned destinations")
                 else:
                     route = body.get("budget_route")
+                    if not isinstance(route, dict):
+                        raise ValueError("Invalid budgeted interactive route")
+                    _, _, selected_effort = split_worker_route(route.get("grant"))
                     fields = {"grant", "provider", "instance"}
-                    if guarded_recovery:
+                    if guarded_recovery or selected_effort is not None:
                         fields.add("destination_revision")
                     managed = isinstance(route, dict) and "openrouter_quote" in route
                     if managed:
                         fields.update(("destination_revision", "openrouter_quote"))
                     if (
-                        "budget_pool" in body or not isinstance(route, dict)
-                        or set(route) != fields or not route["instance"]
+                        "budget_pool" in body or set(route) != fields or not route["instance"]
                         or (managed and route["openrouter_quote"] is None)
                         or (guarded_recovery and not route["destination_revision"])
                     ):
