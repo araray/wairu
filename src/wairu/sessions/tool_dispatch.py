@@ -258,7 +258,7 @@ from wairu.sessions.tool_outcomes import (
     NAMED_EDIT_FIELDS_POLICIES,
     OUTPUT_LIMIT_REDRAFT_POLICIES,
     ObservedToolArguments,
-    PYTEST_COLLECTION_FAILURE_POLICY, PYTEST_FAILURE_DETAILS_POLICIES,
+    PYTEST_COLLECTION_FAILURE_POLICY, PYTEST_FAILURE_DETAILS_POLICIES, PYTEST_TARGET_FAILURE_POLICY,
     REPEATED_TOOL_FAILURE_POLICIES,
     RETAINED_PYTEST_COLLECTION_FAILURE_POLICY,
     SHELL_TEST_FEEDBACK_POLICIES,
@@ -2302,6 +2302,11 @@ def _format_result_value(tool_name: str, result: Any) -> str:
 
                 if valid_pytest_failure_details(details):
                     lines.extend(pytest_failure_detail_lines(details))
+            if tool_name == "run_command" and (target_failure := result.get("pytest_target_failure")):
+                from wairu.sessions.pytest_output import pytest_target_failure_hint
+
+                if hint := pytest_target_failure_hint(target_failure):
+                    lines.append(hint)
             if tool_name == "run_command" and "test_summary_conflicts" in result:
                 from wairu.sessions.test_output import shell_test_result_hint
 
@@ -9474,7 +9479,8 @@ class ToolDispatcher:
                 )
                 if locations:
                     payload["compiler_locations"] = locations
-        if (receipts.opened.get("repeated_tool_failure") == RETAINED_PYTEST_COLLECTION_FAILURE_POLICY
+        failure_policy = receipts.opened.get("repeated_tool_failure")
+        if (failure_policy in (RETAINED_PYTEST_COLLECTION_FAILURE_POLICY, PYTEST_TARGET_FAILURE_POLICY)
                 and payload.get("returncode") == 2 and payload.get("timed_out") is False and payload.get("output_artifacts")):
             from wairu.sessions.pytest_output import (
                 PYTEST_COLLECTION_FINGERPRINTS,
@@ -9484,6 +9490,13 @@ class ToolDispatcher:
             fingerprints = await asyncio.to_thread(retained_pytest_collection_fingerprints, receipts.output_directory, payload)
             if fingerprints:
                 payload = {**payload, PYTEST_COLLECTION_FINGERPRINTS: fingerprints}
+        if (failure_policy == PYTEST_TARGET_FAILURE_POLICY
+                and payload.get("returncode") == 4 and payload.get("timed_out") is False):
+            from wairu.sessions.pytest_output import PYTEST_TARGET_FAILURE, recorded_pytest_target_failure
+
+            target_failure = await asyncio.to_thread(recorded_pytest_target_failure, receipts.output_directory, payload)
+            if target_failure:
+                payload = {**payload, PYTEST_TARGET_FAILURE: target_failure}
         return payload
 
     async def _execute_foreground(self, tool, arguments, foreground, receipts, step, call_id, effect_at):

@@ -1,5 +1,6 @@
 """Report counts observed in retained pytest output alongside the shell exit."""
 
+import json
 import re
 
 from wairu.sessions.tool_outcomes import shell_exit_details
@@ -7,6 +8,7 @@ from wairu.sessions.tool_outcomes import shell_exit_details
 PYTEST_TAIL_CHARS = 64 * 1024
 PYTEST_FAILURE_DETAILS = "pytest_failure_details"
 PYTEST_COLLECTION_FINGERPRINTS = "pytest_collection_fingerprints"
+PYTEST_TARGET_FAILURE = "pytest_target_failure"
 _ELAPSED = "<elapsed>"
 _ARTIFACT_ID = re.compile(r"[a-f0-9]{32}\Z")
 _SHA256 = re.compile(r"[a-f0-9]{64}\Z")
@@ -18,6 +20,11 @@ _COLLECTION_END = re.compile(
     rf"[ =\t]*{_ITEM}(?:, {_ITEM})* in (?P<duration>[0-9]+(?:\.[0-9]+)?s(?: \([0-9:.]+\))?)"
     rf"[ =\t\r\n]*\Z",
 )
+_NO_TESTS_END = re.compile(
+    r"(?m)^[ =\t]*no tests ran in (?P<duration>[0-9]+(?:\.[0-9]+)?s(?: \([0-9:.]+\))?)"
+    r"[ =\t\r\n]*\Z",
+)
+_MISSING_TARGET = re.compile(r"(?m)^ERROR: file or directory not found: (?P<target>[^\r\n]{1,200})[ \t\r\n]*\Z")
 _MODULE_NAME = r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"
 _MISSING_MODULE = re.compile(
     rf"^E[ \t]+ModuleNotFoundError: No module named (?P<quote>['\"])(?P<module>{_MODULE_NAME})"
@@ -92,9 +99,17 @@ def stable_pytest_collection_output(output: str) -> str | None:
     return None
 
 
-def _normalize_collection_tail(tail: bytes) -> bytes | None:
+def stable_pytest_no_tests_output(output: str) -> str | None:
+    """Replace only the elapsed time on a terminal zero-test summary."""
+    if match := _NO_TESTS_END.search(output, max(0, len(output) - PYTEST_TAIL_CHARS)):
+        start, end = match.span("duration")
+        return output[:start] + _ELAPSED + output[end:]
+    return None
+
+
+def _normalize_pytest_tail(tail: bytes, stabilize) -> bytes | None:
     # Preserve all bytes outside the elapsed-time field, including invalid UTF-8.
-    text = stable_pytest_collection_output(tail.decode("utf-8", errors="surrogateescape"))
+    text = stabilize(tail.decode("utf-8", errors="surrogateescape"))
     return text.encode("utf-8", errors="surrogateescape") if text is not None else None
 
 
@@ -121,7 +136,10 @@ def retained_pytest_collection_fingerprints(directory, payload: dict) -> dict:
         if not counts.get("error"):
             continue
         try:
-            comparable = fingerprint_artifact_tail(directory, record, PYTEST_TAIL_CHARS, _normalize_collection_tail)
+            comparable = fingerprint_artifact_tail(
+                directory, record, PYTEST_TAIL_CHARS,
+                lambda tail: _normalize_pytest_tail(tail, stable_pytest_collection_output),
+            )
         except (OSError, ValueError):
             continue
         if comparable is not None:
@@ -129,7 +147,7 @@ def retained_pytest_collection_fingerprints(directory, payload: dict) -> dict:
     return fingerprints
 
 
-def valid_pytest_collection_fingerprints(value, artifacts) -> bool:
+def valid_pytest_output_fingerprints(value, artifacts) -> bool:
     if (not isinstance(value, dict) or not value or not value.keys() <= {"stdout", "stderr"}
             or not isinstance(artifacts, dict) or not value.keys() <= artifacts.keys()):
         return False
@@ -144,6 +162,65 @@ def valid_pytest_collection_fingerprints(value, artifacts) -> bool:
                        <= record["retained_bytes"] + len(_ELAPSED)):
             return False
     return True
+
+
+def _valid_target(target) -> bool:
+    return isinstance(target, str) and 0 < len(target) <= 200 and target.isprintable()
+
+
+def recorded_pytest_target_failure(directory, payload: dict) -> dict:
+    """Keep the rejected target and normalizable zero-test output from the native pipes."""
+    from wairu.sessions.tool_artifacts import RANGE_LIMIT, fingerprint_artifact_tail, read_artifact
+
+    artifacts = payload.get("output_artifacts", {})
+    stderr = payload.get("stderr")
+    if record := artifacts.get("stderr"):
+        if not _full_artifact(record):
+            return {}
+        size = record["retained_bytes"]
+        limit = min(PYTEST_TAIL_CHARS, RANGE_LIMIT, size)
+        try:
+            stderr = read_artifact(directory, record, size - limit, limit).decode("utf-8", errors="replace")
+        except (OSError, ValueError):
+            return {}
+    if not isinstance(stderr, str) or not (match := _MISSING_TARGET.search(_ANSI.sub("", stderr[-PYTEST_TAIL_CHARS:]))):
+        return {}
+    target = match["target"]
+    if not _valid_target(target):
+        return {}
+    if record := artifacts.get("stdout"):
+        if not _full_artifact(record):
+            return {}
+        try:
+            comparable = fingerprint_artifact_tail(
+                directory, record, PYTEST_TAIL_CHARS,
+                lambda tail: _normalize_pytest_tail(tail, stable_pytest_no_tests_output),
+            )
+        except (OSError, ValueError):
+            return {}
+        if comparable is None:
+            return {}
+        return {"target": target, "stdout_fingerprint": {"artifact_sha256": record["sha256"], **comparable}}
+    stdout = payload.get("stdout")
+    return {"target": target} if isinstance(stdout, str) and stable_pytest_no_tests_output(stdout) else {}
+
+
+def valid_pytest_target_failure(value, artifacts) -> bool:
+    if (not isinstance(value, dict) or value.keys() not in ({"target"}, {"target", "stdout_fingerprint"})
+            or not _valid_target(value["target"])):
+        return False
+    if "stdout_fingerprint" in value:
+        return valid_pytest_output_fingerprints({"stdout": value["stdout_fingerprint"]}, artifacts)
+    return not artifacts or "stdout" not in artifacts
+
+
+def pytest_target_failure_hint(value: dict) -> str | None:
+    if isinstance(value, dict) and _valid_target(target := value.get("target")):
+        return (
+            f"Pytest could not resolve the test target {json.dumps(target)}. No tests ran. "
+            "Confirm the test path in the workspace before retrying. Use -k for a test-name filter."
+        )
+    return None
 
 
 def pytest_missing_collection_imports(output: str) -> tuple[str, ...]:

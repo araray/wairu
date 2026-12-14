@@ -30,8 +30,12 @@ MIXED_TOOL_FAILURE_POLICY = 6
 CYCLE_TOOL_FAILURE_POLICY = 7
 PYTEST_COLLECTION_FAILURE_POLICY = 8
 RETAINED_PYTEST_COLLECTION_FAILURE_POLICY = 9
-REPEATED_TOOL_FAILURE_POLICY = RETAINED_PYTEST_COLLECTION_FAILURE_POLICY
-FAILURE_CYCLE_POLICIES = (CYCLE_TOOL_FAILURE_POLICY, PYTEST_COLLECTION_FAILURE_POLICY, RETAINED_PYTEST_COLLECTION_FAILURE_POLICY)
+PYTEST_TARGET_FAILURE_POLICY = 10
+REPEATED_TOOL_FAILURE_POLICY = PYTEST_TARGET_FAILURE_POLICY
+FAILURE_CYCLE_POLICIES = (
+    CYCLE_TOOL_FAILURE_POLICY, PYTEST_COLLECTION_FAILURE_POLICY, RETAINED_PYTEST_COLLECTION_FAILURE_POLICY,
+    PYTEST_TARGET_FAILURE_POLICY,
+)
 MIXED_TOOL_FAILURE_POLICIES = (MIXED_TOOL_FAILURE_POLICY, *FAILURE_CYCLE_POLICIES)
 CONTEXTUAL_READ_CYCLE_POLICIES = (ORDER_INDEPENDENT_READ_POLICY, *MIXED_TOOL_FAILURE_POLICIES)
 REPEATED_TOOL_FAILURE_POLICIES = (
@@ -648,6 +652,7 @@ def failed_tool_round(
     entries = []
     for call, result in zip(calls, results, strict=True):
         name = call["name"]
+        arguments = call["arguments"]
         if result.get("call_id") != call["id"] or tool_effect_ok(name, result) or result.get("mcp_output"):
             return None
         payload = result.get("result")
@@ -664,19 +669,34 @@ def failed_tool_round(
                 from wairu.sessions.pytest_output import (
                     PYTEST_COLLECTION_FINGERPRINTS,
                     stable_pytest_collection_output,
-                    valid_pytest_collection_fingerprints,
+                    valid_pytest_output_fingerprints,
                 )
 
                 if policy >= RETAINED_PYTEST_COLLECTION_FAILURE_POLICY and streams:
                     fingerprints = payload.pop(PYTEST_COLLECTION_FINGERPRINTS, None)
-                    if valid_pytest_collection_fingerprints(fingerprints, artifacts):
+                    if valid_pytest_output_fingerprints(fingerprints, artifacts):
                         streams.update({stream: {"sha256": item["sha256"], "bytes": item["bytes"]}
                                         for stream, item in fingerprints.items()})
                 for stream in ("stdout", "stderr"):
                     if isinstance(output := payload.get(stream), str):
                         if stable := stable_pytest_collection_output(output):
                             payload[stream] = stable
-        entry = {"name": name, "arguments": call["arguments"], "error": result.get("error"), "result": payload}
+            if policy >= PYTEST_TARGET_FAILURE_POLICY and "pytest_target_failure" in payload:
+                from wairu.sessions.pytest_output import (
+                    PYTEST_TARGET_FAILURE, stable_pytest_no_tests_output, valid_pytest_target_failure,
+                )
+
+                target_failure = payload[PYTEST_TARGET_FAILURE]
+                if (shell_exit_details(name, result) == {"exit_code": 4, "timed_out": False}
+                        and valid_pytest_target_failure(target_failure, artifacts)):
+                    # The preview length does not change the command or its retained output.
+                    arguments = {key: value for key, value in arguments.items() if key != "output_tail_lines"}
+                    payload[PYTEST_TARGET_FAILURE] = {"target": target_failure["target"]}
+                    if fingerprint := target_failure.get("stdout_fingerprint"):
+                        streams["stdout"] = {key: fingerprint[key] for key in ("sha256", "bytes")}
+                    elif isinstance(output := payload.get("stdout"), str) and (stable := stable_pytest_no_tests_output(output)):
+                        payload["stdout"] = stable
+        entry = {"name": name, "arguments": arguments, "error": result.get("error"), "result": payload}
         if streams:
             entry["shell_output"] = streams
         entries.append(entry)
