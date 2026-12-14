@@ -2151,6 +2151,84 @@ CHALLENGE = {"source": "first", "target": "second", "field": "verification",
 SEATS = ["first=p/a", "second=q/b"]
 
 
+@pytest.mark.parametrize("configured", [False, True], ids=["flag", "profile"])
+def test_council_can_require_a_recommendation(tmp_path, monkeypatch, configured):
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.trace import inspect_trace
+
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "council.toml"
+    config.write_text("[wairu.council]\nrequire_recommendation=" + str(configured).lower() + "\n")
+    trace = tmp_path / "split.jsonl"
+    gate = [] if configured else ["--require-recommendation"]
+    split, provider = run_council(
+        tmp_path, monkeypatch, SEATS, {"p:a#p": ("A", "a"), "q:b#q": ("B", "b")},
+        "--record", "--max-rounds", "2", "--trace-file", str(trace), *gate, config=config,
+    )
+    assert split.exit_code == 1, (split.output, split.exception)
+    memo = json.loads(split.stdout)
+    assert memo["status"] == "unresolved" and memo["recommendation"] is None
+    assert memo["votes"] == {"A": 1, "B": 1} and all(seat["status"] == "voted" for seat in memo["seats"])
+    assert inspect_trace(trace)["exit_code"] == 1
+    identifier = memo["council_id"]
+    journal = default_journal()
+    before = list(journal.replay(str(tmp_path), "council", identifier))
+
+    async def no_provider(*args, **kwargs):
+        raise AssertionError("Checking a closed recommendation opened a provider")
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", no_provider)
+    cli = CliRunner()
+    for command in ("show", "resume"):
+        args = ["--config", str(config), "council", command, identifier]
+        strict = cli.invoke(app, [*args, *gate])
+        assert strict.exit_code == 1 and json.loads(strict.stdout) == memo
+        report_only = cli.invoke(app, [*args, "--allow-unresolved"])
+        assert report_only.exit_code == 0 and json.loads(report_only.stdout) == memo
+    assert len(provider.calls) == 4 and list(journal.replay(str(tmp_path), "council", identifier)) == before
+
+    preview, preview_provider = run_council(
+        tmp_path, monkeypatch, SEATS, {}, "--preview-roster", *gate, config=config,
+    )
+    assert preview.exit_code == 0 and "roster_preview" in json.loads(preview.stdout) and not preview_provider.calls
+
+    decision, _ = run_council(
+        tmp_path, monkeypatch, SEATS, {"p:a#p": ("A", "a"), "q:b#q": ("A", "b")},
+        "--record", "--max-rounds", "2", *gate, config=config,
+    )
+    assert decision.exit_code == 0 and json.loads(decision.stdout)["recommendation"] == "A"
+
+
+@pytest.mark.parametrize("action", ["pass", "end"])
+def test_council_requires_a_final_recommendation_after_owner_review(tmp_path, monkeypatch, action):
+    from wairu.sessions.trace import inspect_trace
+
+    monkeypatch.chdir(tmp_path)
+    trace = tmp_path / "review.jsonl"
+    paused, provider = run_council(
+        tmp_path, monkeypatch, SEATS, {"p:a#p": ("A", "a"), "q:b#q": ("A", "b")},
+        "--max-rounds", "2", "--review-between-rounds", "--record", "--require-recommendation",
+        "--trace-file", str(trace),
+    )
+    assert paused.exit_code == 1, (paused.output, paused.exception)
+    memo = json.loads(paused.stdout)
+    assert memo["status"] == "awaiting_owner" and inspect_trace(trace)["exit_code"] == 1
+    boundary = memo["boundary"]
+    final_trace = tmp_path / "after-pass.jsonl"
+    args = ["council", "review", memo["council_id"], action, "--seal", str(boundary["seal_seq"]),
+            "--revision", str(boundary["brief_revision"]), "--require-recommendation", "--trace-file", str(final_trace)]
+    done = CliRunner().invoke(app, args)
+    if action == "end":
+        assert done.exit_code == 1, (done.output, done.exception)
+        assert "ended_by_owner" in json.loads(done.stdout)
+        assert len(provider.calls) == 2 and inspect_trace(final_trace)["exit_code"] == 1
+        return
+    assert done.exit_code == 0, (done.output, done.exception)
+    report = json.loads(done.stdout)
+    assert report["status"] == "advisory" and report["recommendation"] == "A"
+    assert len(provider.calls) == 4 and inspect_trace(final_trace)["exit_code"] == 0
+
+
 @pytest.mark.parametrize("invalid", [
     {**CHALLENGE, "target": "absent"}, {**CHALLENGE, "source": "missing"},
     {**CHALLENGE, "field": "choice"}, {**CHALLENGE, "question": " "},
@@ -2272,6 +2350,94 @@ def test_council_resume_closes_outage_without_model_client(tmp_path, monkeypatch
     report = json.loads(replay.stdout)
     assert report["status"] == "unresolved" and report["stop_reason"] == TRANSPORT_FAILURE_STOP
     assert len(report["rounds"]) == 1
+
+
+@pytest.mark.parametrize("route_unavailable", [False, True], ids=["same-command", "startup-failure"])
+@pytest.mark.parametrize("pending_peer", [False, True], ids=["all-ballots-saved", "one-ballot-saved"])
+def test_automatic_council_seals_saved_ballots_before_next_route_startup(tmp_path, monkeypatch, route_unavailable, pending_peer):
+    from wairu import credentials
+    from wairu.sessions.journal import JournalWriter, default_journal
+    from wairu.sessions.trace import inspect_trace
+
+    monkeypatch.chdir(tmp_path)
+    record = JournalWriter.record
+
+    async def interrupt(self, command, kind, body, **kwargs):
+        if (pending_peer and kind == "seat.started" and body["seat"] == "second"
+                or not pending_peer and kind == "round.sealed"):
+            raise OSError("interrupted before the first seal")
+        return await record(self, command, kind, body, **kwargs)
+
+    with monkeypatch.context() as cut:
+        cut.setattr(JournalWriter, "record", interrupt)
+        opened, provider = run_council(
+            tmp_path, cut, SEATS, {"p:a#p": ("A", "a"), "q:b#q": ("A", "b")},
+            "--max-rounds", "3", "--min-votes", "2", "--stop-after-stable-rounds", "0", "--order", "fixed", "--record",
+        )
+        assert opened.exit_code != 0 and "interrupted before the first seal" in opened.output
+
+    journal = default_journal()
+    workspace = str(tmp_path)
+    [stream] = journal.streams(workspace, "council")
+    key = stream["id"]
+
+    def events():
+        return list(journal.replay(workspace, "council", key))
+
+    before = events()
+    assert len(provider.calls) == (1 if pending_peer else 2) and before[-1]["kind"] == "seat.returned"
+    assert not any(event["kind"] == "round.sealed" for event in before)
+
+    future = Provider({"p:a#p": ("A", "a"), "q:b#q": ("A", "b")})
+    current = Provider({"q:b#q": ("A", "b")})
+    startup_boundaries = []
+    first_round_clients = []
+    credential_boundaries = []
+
+    def credential_check(*args):
+        credential_boundaries.append(events()[-1])
+        return None
+
+    monkeypatch.setattr(credentials, "first_missing_provider_credential", credential_check)
+
+    async def start_client(*args, **kwargs):
+        tail = events()[-1]
+        if tail["kind"] != "round.sealed":
+            assert pending_peer and tail == before[-1] and args[1] == "q"
+            first_round_clients.append(tail)
+            return current
+        if pending_peer:
+            assert current.closed
+        startup_boundaries.append(tail)
+        if route_unavailable and len(startup_boundaries) == 1:
+            raise credentials.ProviderStartupError("Route unavailable for the next round")
+        return future
+
+    cli = CliRunner()
+    resume = ["council", "resume", key]
+    trace = tmp_path / "resume.jsonl"
+    monkeypatch.setattr(print_cmd, "_create_llmcore", start_client)
+    finished = cli.invoke(app, [*resume, "--trace-file", str(trace)])
+    if route_unavailable:
+        assert finished.exit_code == 2 and "Route unavailable" in finished.output
+        assert "Council sealed round 1" in finished.output
+        assert len(events()) == len(before) + (3 if pending_peer else 1) and not future.calls
+        finished = cli.invoke(app, resume)
+
+    assert finished.exit_code == 0, (finished.output, finished.exception)
+    after = events()
+    assert after[:len(before)] == before
+    first_seal = after[len(before) + (2 if pending_peer else 0)]
+    assert first_seal["kind"] == "round.sealed" and first_seal["body"]["round"] == 1
+    assert startup_boundaries == [first_seal] * (2 if route_unavailable else 1)
+    assert credential_boundaries == [first_seal]
+    assert first_round_clients == ([before[-1]] if pending_peer else [])
+    memo = json.loads(finished.stdout)
+    assert memo["rounds"][0] == first_seal["body"]["decision"] and len(memo["rounds"]) == 3
+    assert len(provider.calls) + len(current.calls) == 2 and len(future.calls) == 4
+    records = []
+    inspect_trace(trace, on_record=records.append)
+    assert len([record for record in records if record["kind"] == "round.sealed"]) == (1 if route_unavailable else 3)
 
 
 @pytest.mark.parametrize("fenced", [False, True])

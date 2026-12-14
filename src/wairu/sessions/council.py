@@ -54,6 +54,7 @@ from wairu.sessions.council_decision import (
     method_calls,
     method_rounds,
     quorum_diversity,
+    ranked_dispatch_refused,
     record_method_outcome,
     stable_round_evidence,
     terminal_seal,
@@ -61,6 +62,7 @@ from wairu.sessions.council_decision import (
     voting_support,
 )
 from wairu.sessions.council_engine import darwin_ballot
+from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
 from wairu.sessions.council_evidence_requests import ASSESSMENTS, REQUEST_PROTOCOL, parse_requests
 from wairu.sessions.council_review import (
     BALLOT_RETRY_VERSION,
@@ -69,6 +71,7 @@ from wairu.sessions.council_review import (
     FACILITATOR_ORDER_VERSION,
     FINDING_COUNCIL_VERSION,
     FINDING_POOL_COUNCIL_VERSION,
+    REQUEST_BUDGET_WAIT,
     LATEST_KNOWLEDGE_VERSION,
     LIVE_VERSION,
     MANAGED_OPENROUTER_STREAM_TRANSPORT,
@@ -103,6 +106,7 @@ from wairu.sessions.council_usage import (
     CouncilUsageObservation,
     council_budget_snapshot,
     council_owner_prefix,
+    council_request_owner,
     measured_output_overrun,
 )
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
@@ -112,7 +116,7 @@ from wairu.sessions.recorded_provider import (
     DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE, batch_provider_checkpoints, observe_provider_options, record_provider_outcomes,
 )
 from wairu.sessions.spending import (
-    BudgetGuard, BudgetLedger, council_budget_output_limit, openrouter_accounting_scope, require_guarded_chat,
+    BudgetGuard, BudgetLedger, budget_denial, council_budget_output_limit, openrouter_accounting_scope, require_guarded_chat,
 )
 from wairu.sessions.swarm_routes import canonical_worker_route, pool_grant, split_worker_route, worker_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule, RouteScheduler, ScheduleDeadline, SchedulePaused
@@ -121,6 +125,7 @@ from wairu.sessions.trace_catalog import index_council_capture
 from wairu.sessions.workflow_council_binding import (
     WORKFLOW_EVIDENCE_GUIDANCE, require_council_open, require_parent,
 )
+from wairu.sessions.workflow_parent import workflow_start_receipts
 from wairu.sessions.worktree_advice import WORKTREE_REVIEW_SCHEMA, focused_review_view, reviewer_prompts_digest
 
 _DARWIN_OPTIONS = {"iterations": "darwin_max_iterations", "attempts": "darwin_max_model_attempts",
@@ -1323,6 +1328,8 @@ async def _ask(
             return {**record, "status": "pool_changed", "error": str(exc)}
     destinations = seat.destination_bindings()
     observed_usage = CouncilUsageObservation()
+    waits_before = getattr(guard, "reservation_waits", 0)
+    wait_seconds_before = getattr(guard, "reservation_wait_seconds", 0.0)
     try:
         chat = llm.chat_with_usage
         observation = trace.provider_options(
@@ -1417,8 +1424,14 @@ async def _ask(
                     _check_direct_destination(llm, target, revision)
                 answer = await submit(**_seat_output_options(llm, seat, fitted, context, rendered_window))
             finally:
+                if isinstance(guard, BudgetGuard):
+                    guard.retire_peer_reservations()
                 if diagnostics is not None and (summary := diagnostics.summary()):
                     record["provider_diagnostics"] = summary
+                if waits := getattr(guard, "reservation_waits", 0) - waits_before:
+                    record.update(budget_waits=waits, budget_wait_ms=round(
+                        (guard.reservation_wait_seconds - wait_seconds_before) * 1000,
+                    ))
     except asyncio.TimeoutError as exc:
         scope = None
         if deadline.expired():
@@ -1448,6 +1461,8 @@ async def _ask(
                 return {**record, "status": "destination_changed"}
         if guard and (status := guard.failure_status(exc)):
             _record_provider_failure(record, exc, observed_failure=False)
+            if status == "budget_denied" and (denial := budget_denial(exc)):
+                record["budget_denial"] = denial
             return {**record, "status": status, "error": str(exc)}
         if schedule is not None:
             from llmcore.routing.scheduling import RequestScheduleError
@@ -1783,7 +1798,7 @@ async def _facilitate(
     llm, facilitator, material, system, number, seat_seconds, guard, publish, *,
     sort_brief_keys, ordinals, source_seal_sequence, output_limit, generation_policy, choose_order=False,
     trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None, writer=None, blind_swarm=None, recovered=None,
-    verified_reply_limit=0, check_reply_authority=None,
+    verified_reply_limit=0, check_reply_authority=None, workflow_owned=False, park_budget=None,
 ) -> dict:
     prior = material["previous_round"]
     field_bytes = (generation_policy or {}).get("facilitator_ballot_field_bytes", 0)
@@ -1799,13 +1814,14 @@ async def _facilitate(
         if choose_order:
             receipt["voting_order"] = _voting_order(ordinals, "no_source_ballots")
         return {**receipt, "status": "no_source_ballots", "challenges": []}
-    retain_reply = bool(verified_reply_limit and writer and guard and facilitator.destination_revision
-                        and not (facilitator.pool or facilitator.openrouter_quote))
+    retain_reply = bool(verified_reply_limit and writer and guard and facilitator.destination_bindings()
+                        and not facilitator.openrouter_quote)
     if guarded_stream or facilitator.openrouter_quote or retain_reply:
         receipt["budget_owner"] = guard.owner
     opening = dict(receipt)
     if source_seal_sequence is not None:
         opening["source_seal_sequence"] = source_seal_sequence
+    started = None
     if recovered:
         reply = recovered.for_start(opening, revision, attempt)
     else:
@@ -1838,7 +1854,11 @@ async def _facilitate(
             started_at=started if writer else None,
             trace_scope={"participant": "facilitator", "round": number, "brief_revision": revision, "attempt": attempt},
         )
-    if reply["status"] in {"accounting_pending", "verified_reply_pending"}:
+    if reply["status"] in {"accounting_pending", "verified_reply_pending"} or (
+        workflow_owned and reply["status"] == "budget_unconfirmed"
+    ):
+        return None
+    if park_budget and await park_budget(started, guard, reply):
         return None
     receipt.update(reply)
     receipt["challenges"] = []
@@ -1887,6 +1907,7 @@ async def deliberate(
     workflow_effect: dict | None = None,
     finding_review: dict | None = None,
     item_budget_nusd: int | None = None,
+    wait_for_peer_reservations: bool = False,
     order: str = "concurrent",
     knowledge: str = "previous-round",
     poll: dict | None = None,
@@ -2289,6 +2310,7 @@ async def deliberate(
             writer.journal if writer else default_journal(),
             writer.workspace if writer else str(Path.cwd().resolve()),
             owner_limit=(council_owner_prefix(council_id), item_budget_nusd) if item_budget_nusd is not None else None,
+            wait_for_peer_reservations=wait_for_peer_reservations,
         )
         balance = await asyncio.to_thread(ledger.status, budget_id)
         effective = council_budget_output_limit(balance)
@@ -2544,7 +2566,8 @@ async def deliberate(
                     previous_starts[row["seat"]] = start
                 if latest and event["kind"] == "seat.returned":
                     return_sequences[row["seat"]] = event["seq"]
-            elif (latest or choose_order or blind_swarm is not None or retain_consultation_citations) and event["kind"] == "seat.started":
+            elif (latest or choose_order or blind_swarm is not None or retain_consultation_citations
+                  or workflow_owned) and event["kind"] == "seat.started":
                 previous_starts[event["body"]["seat"]] = event["body"]
             elif event["kind"] == "facilitator.returned":
                 prior_agenda = event["body"]
@@ -2625,6 +2648,8 @@ async def deliberate(
 
     retain_verified_reply = (generation_policy or {}).get("verified_reply_max_bytes", 0) if budget_id and writer else 0
     check_reply_authority = partial(private_call.require_current, workspace=writer.workspace) if private_call else None
+    if workflow_effect:
+        check_reply_authority = partial(require_parent, child=writer, effect=workflow_effect)
 
     def original_billed_vote(record):
         if not record.get("carried_from"):
@@ -2688,9 +2713,14 @@ async def deliberate(
 
                 before_insert = cleanup_verified_reply
             if (managed or retain_verified_reply) and kind == "council.closed":
-                before_insert = partial(
-                    ledger.discard_text_completions, budget=budget_id, owner=council_owner_prefix(council_id), by_prefix=True,
-                )
+                previous_check = before_insert
+
+                def cleanup_council_replies(db):
+                    if previous_check:
+                        previous_check(db)
+                    ledger.discard_text_completions(db, budget_id, council_owner_prefix(council_id), by_prefix=True)
+
+                before_insert = cleanup_council_replies
             if (pooled or managed) and kind == "round.sealed":
                 def check_seal(db):
                     for record in body["decision"]["seats"]:
@@ -2843,6 +2873,7 @@ async def deliberate(
                 **({"order": order, "base_version": base_version} if ordered and owner_review else {}),
                 **({"knowledge": knowledge} if latest else {}),
                 **({"workflow": workflow_effect} if workflow_owned else {}),
+                **({"wait_for_peer_reservations": True} if wait_for_peer_reservations else {}),
                 **({"finding_review": finding_review} if finding_owned else {}),
                 **({"transport": transport} if transport else {}),
                 **({"model_identity_policy": catalog_policy} if catalog_policy else {}),
@@ -2900,7 +2931,6 @@ async def deliberate(
     history = []
     stability_history = [event["body"]["decision"] for event in previous.seals] if stable_rounds and previous else []
     limit = asyncio.Semaphore(max_parallel)
-    owner_prefix = f"revision/{revision}/" if owner_review else ""
     if scheduler is not None:
         generation = schedule_owner.tail + 1
         # The caller holds the invocation's journal lease. This is also
@@ -2925,14 +2955,42 @@ async def deliberate(
             )
         return None
 
-    async def guard_for(owner: str, *, admission_check=None, attempt_limit=None) -> BudgetGuard | None:
+    async def guard_for(number, attempt, *, seat=None, admission_check=None, attempt_limit=None) -> BudgetGuard | None:
         if budget_id:
+            owner = council_request_owner(council_id, number, revision=revision if owner_review else None,
+                                          seat=seat, attempt=attempt)
+            check = admission_check or (check_council_admission if managed and live else None)
             return await asyncio.to_thread(
-                ledger.bind, budget_id, f"{council_owner_prefix(council_id)}{owner_prefix}{owner}",
+                ledger.bind, budget_id, owner,
                 output_limit=budget_limit, attempt_limit=attempt_limit,
-                check_admission=admission_check or (check_council_admission if managed and live else None),
+                check_admission=partial(check_model_admission, prior=check) if workflow_effect else check,
             )
         return None
+
+    def check_model_admission(db, *, prior=None):
+        if workflow_effect:
+            workflow_start_receipts(db, writer.workspace, workflow_effect, tool="council.review", for_dispatch=True)
+        if prior is not None:
+            prior(db)
+
+    async def park_budget(started, guard, reply):
+        if type(started) is not int or reply["status"] != "budget_denied" or not (denial := reply.get("budget_denial")):
+            return False
+
+        class CannotWait(Exception):
+            pass
+
+        def confirm(db):
+            require_parent(db, child=writer, effect=workflow_effect)
+            if not ledger.can_wait_unadmitted_in(db, budget_id, guard.owner, denial):
+                raise CannotWait
+
+        try:
+            await writer.record(f"budget-wait:{started}:{writer.tail}", REQUEST_BUDGET_WAIT,
+                                {"started_seq": started, "denial": denial}, before_insert=confirm)
+        except CannotWait:
+            return False
+        return True
 
     def check_voter_brief(name, brief_digest, peer_ballots=None, voting_order_sequence=None):
         if prior := previous_starts.get(name):
@@ -2961,7 +3019,6 @@ async def deliberate(
             return None
         async with limit:
             attempt = attempts.get(("seat", seat.name), 1)
-            suffix = f"/attempt/{attempt}" if attempt > 1 else ""
             http_read_timeout = retry_timeout if number == first_round and retry_target == ("seat", seat.name) else None
             hosted = seat.engine == "darwin"
             hosted_managed = hosted and bool(seat.openrouter_quote)
@@ -3002,7 +3059,7 @@ async def deliberate(
                     private_call.require_current(db, writer.workspace)
 
             guard = await guard_for(
-                f"round/{number}/seat/{seat.name}{suffix}",
+                number, attempt, seat=seat.name,
                 admission_check=admit_memory if memory else admit_darwin if hosted else None,
                 attempt_limit=seat.model_calls if hosted else None,
             )
@@ -3010,8 +3067,8 @@ async def deliberate(
             admitted = {key: source_packet["entries"][key] for key in source_ids} if source_packet else None
             role = roles.get(seat.name)
             can_assess = bool(answer_request and answer_request["seat"] == seat.name)
-            retain_reply = bool(retain_verified_reply and guard and seat.destination_revision
-                                and not (seat.pool or seat.openrouter_quote or hosted or memory))
+            retain_reply = bool(retain_verified_reply and guard and seat.destination_bindings()
+                                and not (seat.openrouter_quote or hosted or memory))
             opening = {
                 "round": number, "seat": seat.name, "requested": seat.target, "brief_sha256": brief_digest,
                 **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),
@@ -3025,6 +3082,7 @@ async def deliberate(
                 **({"prior_finding_refs": prior_finding_refs(seat_material[seat.name].get("previous_findings", ()))}
                    if record_consultation_findings else {}),
             }
+            started = None
             if recovered:
                 reply = recovered.for_start(opening, revision, attempt)
             else:
@@ -3035,7 +3093,8 @@ async def deliberate(
                     from wairu.sessions.council_text_recovery import retain_council_reply
 
                     retain_council_reply(guard, writer, started, seat.record(), retain_verified_reply,
-                                         start_kind="seat.started", check=check_reply_authority)
+                                         start_kind="seat.started", check=check_reply_authority,
+                                         catalogs=catalog_identities if catalog_policy == VLLM_IDENTITY_POLICY else None)
                 seat_system = system + "\n\n" + role["instructions"] if role else system
                 trace_inputs = None
                 if trace and not memory and trace.captures_council_inputs and type(started) is int:
@@ -3106,7 +3165,7 @@ async def deliberate(
                             )
                             if reply is None:
                                 def admit_phase(db):
-                                    (admit_memory if memory else admit_darwin)(db)
+                                    check_model_admission(db, prior=admit_memory if memory else admit_darwin)
                                     if ledger.has_owner_attempts(db, budget_id, owner):
                                         raise ValueError("This Darwin Council phase already has a spending attempt")
 
@@ -3176,6 +3235,10 @@ async def deliberate(
                 elif memory and reply["status"] == "returned" and not guard.admissions and not hosted_managed:
                     reply = {k: v for k, v in reply.items() if k != "response"} | {"status": "memory_unconfirmed"}
             if reply["status"] in {"accounting_pending", "verified_reply_pending", "reply_unconfirmed"}:
+                return None
+            if workflow_owned and reply["status"] == "budget_unconfirmed":
+                return None
+            if workflow_owned and await park_budget(started, guard, reply):
                 return None
             if (hold_read_timeouts and reply["status"] in {"failed", "timed_out"}
                     and (reply.get("provider_diagnostics") or {}).get("failure") == READ_TRANSPORT_TIMEOUT):
@@ -3374,7 +3437,6 @@ async def deliberate(
             if retry_target is not None and retry_target[0] != "facilitator" and prior_agenda is None and recovered_agenda is None:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
             moderator_attempt = attempts.get(("facilitator", None), 1)
-            suffix = f"/attempt/{moderator_attempt}" if moderator_attempt > 1 else ""
             moderator_material = blind_material(material, blind_swarm, "facilitator")
             if source_packet:
                 grants = source_packet["seats"]
@@ -3392,7 +3454,8 @@ async def deliberate(
                     moderator_material["previous_round"] = scoped_linked_ballots(
                         previous_records, blind_origins, common, moderator_material, legacy_refresh=legacy_refresh,
                     )
-            if (linked_ballots or facilitator_ballot_bytes) and (prior_agenda or prior_facilitator_start):
+            if (linked_ballots or facilitator_ballot_bytes or workflow_owned
+                    ) and (prior_agenda or prior_facilitator_start):
                 recorded = prior_agenda or prior_facilitator_start
                 projected = _facilitator_material(moderator_material, number - 1, facilitator_ballot_bytes)
                 moderator_brief = json.dumps(projected, ensure_ascii=False, sort_keys=sort_brief_keys)
@@ -3405,7 +3468,7 @@ async def deliberate(
                 facilitator_system,
                 number,
                 seat_seconds,
-                await guard_for(f"round/{number}/facilitator{suffix}"),
+                await guard_for(number, moderator_attempt),
                 publish,
                 sort_brief_keys=sort_brief_keys,
                 output_limit=output_limit or _LEGACY_OUTPUT_TOKENS, generation_policy=generation_policy,
@@ -3422,6 +3485,8 @@ async def deliberate(
                 recovered=recovered_agenda,
                 verified_reply_limit=retain_verified_reply,
                 check_reply_authority=check_reply_authority,
+                workflow_owned=workflow_owned,
+                park_budget=park_budget if workflow_owned else None,
             )
             if agenda is None:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
@@ -3577,6 +3642,8 @@ async def deliberate(
             seal["decision"] = decision
             if budget_id:
                 seal.update(await asyncio.to_thread(council_budget_snapshot, ledger, budget_id, council_id))
+            if workflow_owned and ranked_dispatch_refused(decision):
+                decision["stop_reason"] = RANKED_SEARCH_REVOKED
         if writer or trace:
             accepted = await publish(
                 f"seal-{number}",

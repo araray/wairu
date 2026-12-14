@@ -39,7 +39,26 @@ from wairu.sessions.saved_commands import (
     shell_evidence_allowed,
     valid_saved_command_roster,
 )
+from wairu.sessions.saved_text_reads import active_saved_evidence_cut
 from wairu.sessions.tool_dispatch import _validate_coding_group, format_tool_result_content
+
+
+def test_later_feedback_retry_keeps_only_its_bound_history_reader_scope():
+    earlier = {"sequence": 11, "handoff": {"source_digest": "sha256:" + "a" * 64},
+               "saved_text_reads": [{"ref": "page"}]}
+    later = {"sequence": 24, "feedback": {"call": "shorter output"}}
+    turn = SimpleNamespace(
+        opened={"worker": {}, "compaction": {"rolling_reopen_text_reads": True}},
+        provider_attempt={"context_retry_sequence": 24, "context_handoff_sequence": 11},
+        context_retry=later, context_retry_handoff=earlier, rolling_cut=None,
+    )
+
+    cut, origin = active_saved_evidence_cut(turn)
+    assert cut == {**earlier, "source_digest": earlier["handoff"]["source_digest"]}
+    assert origin == "context_retry_sequence"
+
+    turn.provider_attempt["context_handoff_sequence"] = 10
+    assert active_saved_evidence_cut(turn)[0] == {}
 
 
 def test_coordination_review_accepts_receipt_ids_and_rejects_credential_fields(monkeypatch):

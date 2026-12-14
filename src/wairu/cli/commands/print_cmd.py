@@ -75,6 +75,7 @@ from wairu.repl.startup_route import (
 )
 from wairu.sessions.approval_policy import HEADLESS_APPROVAL_CATALOG_VERSION, build_approval_callback, parse_allowed_tools
 from wairu.sessions.coding_pool import bind_coding_pool
+from wairu.sessions.pool_input import configured_pool_input_limit, require_pool_input_policy
 from wairu.sessions.coding_program_contract import (
     EXIT_PROGRAM_APPROVAL_REQUIRED,
     HEADLESS_PROGRAM_TURN_VERSION,
@@ -85,6 +86,7 @@ from wairu.sessions.coding_receipts import (
     FLAT_SEARCH_OUTPUT_READER_VERSION,
     GRIMOIRE_SKILLDOC_PROFILE,
     HEADLESS_ROUTE_TURN_VERSION,
+    HEADLESS_BOUNDED_CONTEXT_TURN_VERSION,
     HEADLESS_TASK_CONTEXT_TURN_VERSION,
     POOLED_CODING_RECEIPT_VERSION,
     SHELL_OUTPUT_EXCERPT_VERSION,
@@ -744,19 +746,28 @@ def print_command(
                 raise ValueError("The task and opening project guidance exceed the native request guidance limit")
         headless_context = None
         headless_compaction = None
-        compact_tool_annotations = (
-            record_turn and direct_route and effective_engine == "lite" and budget is None and pool is None
-            and compact_tool_annotations_from_config(protocol_section)
-        )
+        direct_input_window = False
         settings = wairu_config.get("compaction")
         if record_turn:
             from wairu.sessions.headless_compaction import headless_compaction_policy
 
             headless_compaction = headless_compaction_policy(settings)
-        if record_turn and isinstance(settings, dict) and settings.get("reactive"):
+            if ((headless_compaction or {}).get("native_tokenizer") and resume_turn is None
+                    and effective_engine == "lite" and budget is None and pool is None):
+                direct_route = True
+        compact_tool_annotations = (
+            record_turn and direct_route and effective_engine == "lite" and budget is None and pool is None
+            and compact_tool_annotations_from_config(protocol_section)
+        )
+        if (record_turn and isinstance(settings, dict)
+                and (settings.get("reactive") or "max_context_retries" in settings)):
             from wairu.sessions.automatic_compaction import compaction_policy
 
             headless_context = compaction_policy(settings)
+        if record_turn and effective_engine == "lite" and pool is None:
+            from wairu.sessions.context_retry_evidence import direct_input_window_from_config
+
+            direct_input_window = direct_input_window_from_config(protocol_section or {}, reactive=bool(headless_context))
     except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
@@ -809,7 +820,7 @@ def print_command(
     receipts = None
     saved_route = named_launch_route
     direct_opening = None
-    council_opening = None
+    deferred_opening = None
     exit_code = EXIT_FATAL
     run_engine = _resolve_headless_engine(effective_engine, resolved_prompt)
     approval_catalog = HEADLESS_APPROVAL_CATALOG_VERSION if (
@@ -1048,6 +1059,7 @@ def print_command(
                     resolved_prompt = receipts.opened["prompt"]
                     attachments = receipts.opened["attachments"]
                 else:
+                    pool_cap = configured_pool_input_limit(protocol_section or {}) if pool is not None else 0
                     version = CODING_RECEIPT_VERSION
                     if pool is not None:
                         version = POOLED_CODING_RECEIPT_VERSION
@@ -1063,8 +1075,12 @@ def print_command(
                         context_fields = {
                             "headless_context_profile_version": version,
                             "headless_context_keep_recent": headless_context["keep_recent"],
+                            **({"direct_input_window": True} if direct_input_window else {}),
                         }
                         version = HEADLESS_TASK_CONTEXT_TURN_VERSION
+                        if retry_limit := headless_context.get("max_context_retries"):
+                            context_fields["max_context_retries"] = retry_limit
+                            version = HEADLESS_BOUNDED_CONTEXT_TURN_VERSION
                     if budget is not None:
                         BudgetLedger(receipts.journal, receipts.workspace).status(budget)
                     opening = dict(
@@ -1121,8 +1137,10 @@ def print_command(
                     )
                     if direct_route:
                         direct_opening = opening, binding_fields
-                    elif council_preset is not None:
-                        council_opening = opening
+                    elif council_preset is not None or pool_cap:
+                        if pool_cap:
+                            opening["pool_input_limit"] = pool_cap
+                        deferred_opening = opening
                     else:
                         asyncio.run(_open_headless_turn(receipts, opening))
             worker_capture = (headless_worker_capture(trace_file, trace_context, trace_http, trace_worker_http_bodies)
@@ -1174,7 +1192,8 @@ def print_command(
                 **({"program_config": early_config} if program_opt_in else {}),
                 **({"swarm_retry": swarm_recovery} if swarm_recovery else {}),
                 **({"retry_timeout": (retry_provider_at, retry_read_timeout)} if retry_read_timeout is not None else {}),
-                **({"council_preset": council_preset, "council_budget": council_budget or budget, "council_opening": council_opening,
+                **({"deferred_opening": deferred_opening} if deferred_opening is not None else {}),
+                **({"council_preset": council_preset, "council_budget": council_budget or budget,
                     "council_settings": wairu_config.get("council", {}),
                     "coordination_settings": wairu_config.get("coordination", {})} if council_preset is not None else {}),
                 **({"key_from_dotenv": key_from_dotenv} if key_from_dotenv is not None else {}),
@@ -1429,7 +1448,7 @@ async def _run_headless(
     council_preset: str | None = None,
     council_capture=None,
     council_budget: str | None = None,
-    council_opening: dict | None = None,
+    deferred_opening: dict | None = None,
     council_settings: dict | None = None,
     coordination_settings: dict | None = None,
     retry_timeout: tuple[int, int] | None = None,
@@ -1526,7 +1545,7 @@ async def _run_headless(
         if answer_contract is None and engine == "darwin" and response_schema is not None:
             answer_contract = DarwinResponse.render(response_schema, runtime, native=native_response_repair)
         route_options = {}
-        opening_to_record = council_opening
+        opening_to_record = deferred_opening
         council_source = None
         managed_effort = None
         preview_effort = effort
@@ -1616,6 +1635,8 @@ async def _run_headless(
             if opening_to_record is not None:
                 opening_to_record["private_council_scope"] = council_source.recorded_scope()
         if opening_to_record is not None:
+            if input_limit := opening_to_record.get("pool_input_limit"):
+                opening_to_record["pool_input_policy"] = require_pool_input_policy(llmcore, input_limit=input_limit)
             await _open_headless_turn(receipts, opening_to_record)
         if receipts and recorder and receipts.opened:
             from wairu.sessions.trace_catalog import index_capture
@@ -1651,7 +1672,7 @@ async def _run_headless(
                 from llmcore.agents.cognitive.phases.cycle import CognitiveCycle
 
                 from wairu.sessions.darwin_approval import edit_preview_bytes
-                from wairu.sessions.darwin_attempts import native_context_receipts
+                from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
                 from wairu.sessions.darwin_read_observation import read_observation_limit
                 from wairu.sessions.darwin_recording import (
                     DARWIN_HEADLESS_COUNCIL_VERSION, DARWIN_HEADLESS_GUARDED_POOL_VERSION, DARWIN_HEADLESS_GUARDED_VERSION,
@@ -1664,6 +1685,7 @@ async def _run_headless(
 
                 recorded_config = dict(darwin_config or {})
                 recorded_config["native_context_receipts"] = native_context_receipts(recorded_config)
+                recorded_config["max_phase_input_tokens"] = phase_input_limit(recorded_config)
                 recorded_config["reviewed_edit_preview_bytes"] = edit_preview_bytes(recorded_config)
                 recorded_config["reviewed_file_undo_bytes"] = reviewed_file_undo_bytes(recorded_config)
                 recorded_config["reflect_initial_context"] = reflection_context_enabled(
@@ -2457,6 +2479,7 @@ async def _run_headless_darwin(
         DarwinUnavailable,
         run_headless_darwin_turn,
     )
+    from wairu.sessions.darwin_attempts import phase_input_limit
     from wairu.sessions.darwin_recording import snapshot_limits
     from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE, tool_argument_feedback_enabled
     from wairu.sessions.trace_darwin import HOST_STOP_MESSAGES
@@ -2471,6 +2494,7 @@ async def _run_headless_darwin(
     skip_validation = _as_bool(darwin_config.get("skip_validation"), default=True)
     try:
         argument_feedback = tool_argument_feedback_enabled(darwin_config)
+        max_phase_input_tokens = phase_input_limit(darwin_config)
         stall_synthesis = darwin_config.get("headless_synthesis_on_progress_stall", True)
         if type(stall_synthesis) is not bool:
             raise ValueError("[wairu.darwin].headless_synthesis_on_progress_stall must be a boolean.")
@@ -2513,6 +2537,7 @@ async def _run_headless_darwin(
                 persona_tool_allow=persona_tool_allow,
                 pin_route=pin_route,
                 limits=limits,
+                max_phase_input_tokens=max_phase_input_tokens,
                 tool_argument_feedback=argument_feedback,
                 synthesis_on_progress_stall=stall_synthesis,
                 **({"reflect_initial_context": darwin_config["reflect_initial_context"]}
@@ -2552,6 +2577,8 @@ async def _run_headless_darwin(
     reason = getattr(result, "termination_reason", None)
     verification = check.report if check is not None else None
     interrupted = HOST_STOP_MESSAGES.get(reason, DARWIN_INTERRUPTED_MESSAGE)
+    if reason in {"context_input_limit", "limits_unavailable"} and result.error:
+        interrupted = result.error
     if not response and recorder is not None and reason in HOST_STOP_MESSAGES:
         recorder.darwin_stop(reason)
     usage = getattr(result, "usage", None)
@@ -2563,6 +2590,7 @@ async def _run_headless_darwin(
         **({"required_check": verification} if verification is not None else {}),
         **({"turn_id": recording.writer.id, "native_effects": list(recording.native_effects.values())}
            if recording is not None else {}),
+        **({"last_context_preflight": proof} if recording is not None and (proof := recording.last_input_preflight()) else {}),
     }
     if response or structured is not None:
         if recording is not None:

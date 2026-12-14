@@ -20,6 +20,7 @@ from wairu.sessions.darwin_recording import (
 )
 from wairu.sessions.context_retry_evidence import (
     format_context_retry_stop, native_context_api, native_context_api_label, project_context_retry_stop,
+    serving_context_counts,
 )
 from wairu.sessions.darwin_retry import RETRY_AUTHORIZED_EVENT
 from wairu.sessions.deferred_tools import REQUEST_TOOL_COMPACTION, TOOL_COMPACTION_EVENTS
@@ -31,13 +32,17 @@ from wairu.sessions.council_memo import (
 from wairu.sessions.headless_compaction import (
     HEADLESS_COMPACTION_EVENT,
     HEADLESS_COMPACTION_SKIPPED,
+    HEADLESS_TOKENIZER_FALLBACK_EVENT,
     INTERACTIVE_COMPACTION_EVENT,
     INTERACTIVE_COMPACTION_SKIPPED,
+    INTERACTIVE_TOKENIZER_FALLBACK_EVENT,
     ROLLING_COMPACTION_EVENTS,
     ROLLING_SKIP_EVENTS,
+    ROLLING_TOKENIZER_FALLBACK_EVENTS,
+    ROLLING_TOKENIZER_FALLBACK_REASONS,
     WORKER_COMPACTION_EVENT,
+    WORKER_COMPACTION_SKIPPED,
     WORKER_TOKENIZER_FALLBACK_EVENT,
-    WORKER_TOKENIZER_FALLBACK_REASONS,
 )
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
 from wairu.sessions.hooks import valid_hook_outcome
@@ -121,6 +126,7 @@ _CODING_LABELS = {
     "attempt.started": "Model request started",
     "attempt.not_sent": "Model request refused before send",
     "attempt.context_rejected": "Provider rejected context",
+    "attempt.pool_input_refused": "Pool member input limit",
     "attempt.owner_retry": "Owner authorized provider retry",
     "attempt.throttled_retry": "Confirmed HTTP 429 · provider retry scheduled",
     "attempt.capacity_retry": "Recovered request that never left the quota queue",
@@ -141,7 +147,10 @@ _CODING_LABELS = {
     INTERACTIVE_COMPACTION_EVENT: "Active turn history compacted",
     INTERACTIVE_COMPACTION_SKIPPED: "Active turn history compaction skipped",
     WORKER_COMPACTION_EVENT: "Worker history compacted",
+    WORKER_COMPACTION_SKIPPED: "Worker history compaction skipped",
     WORKER_TOKENIZER_FALLBACK_EVENT: "Worker tokenizer fell back to local estimates",
+    HEADLESS_TOKENIZER_FALLBACK_EVENT: "Headless turn used local token estimates",
+    INTERACTIVE_TOKENIZER_FALLBACK_EVENT: "Interactive turn used local token estimates",
     "context.retry.prepared": "Context retry prepared",
     "context.retry.stopped": "Context retry stopped",
     "approval.requested": "Approval requested",
@@ -154,6 +163,7 @@ _CODING_LABELS = {
     "question.background.resolved": "Background question resolved",
     "effect.started": "Invocation start recorded",
     "tool.result": "Tool result recorded",
+    "review.source_invalidated": "Approved source changed before model dispatch",
     "tool_hook.started": "Tool hook started",
     "tool_hook.settled": "Tool hook settled",
     "tools.stalled": "Repeated tool failure stopped the loop",
@@ -365,6 +375,11 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
             source < tail and entries.get(source, {}).get("kind") == "tool.result"
         ):
             entry["result_sequence"] = source
+        if kind == "review.source_invalidated" and type(source := body.get("result_sequence")) is int:
+            read = entries.get(source, {})
+            if (source < tail and read.get("kind") == "tool.result" and read.get("step") == step
+                    and read.get("tool") == "read_file_lines" and read.get("outcome") == "succeeded"):
+                entry["invalidated_read_sequence"] = source
         if kind == "check.checkpoint":
             if isinstance(files := body.get("ready_files"), list):
                 entry["ready_files_observed"] = len(files)
@@ -419,18 +434,31 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                 entry["context_preflight"] = {"required_input_tokens": required, "available_input_tokens": available}
                 if (source := body.get("context_source")) in ("chat_request", "history_handoff", "request_guidance", "inline_images"):
                     entry["context_preflight"]["source"] = source
-        elif kind == "attempt.context_rejected":
-            if "step" in entry and _same_model_start(entries, source := model_starts.pop(step, None), step):
+        elif kind in {"attempt.context_rejected", "attempt.pool_input_refused"}:
+            member_refusal = kind == "attempt.pool_input_refused"
+            source = model_starts.get(step) if member_refusal else model_starts.pop(step, None)
+            if "step" in entry and _same_model_start(entries, source, step):
                 entry["original_attempt_sequence"] = source
-            if body.get("request_not_sent") is True:
+            if member_refusal or body.get("request_not_sent") is True:
                 entry["request_not_sent"] = True
             if isinstance(rejection := body.get("rejection"), dict):
+                if member_refusal:
+                    entry["context_refused_route"] = {
+                        key: value for key, field in (("provider", "provider"), ("configured_instance", "instance"), ("model", "model"))
+                        if isinstance(value := rejection.get(field), str) and 0 < len(value) <= 240 and value.isprintable()
+                    }
                 if api := native_context_api(rejection):
                     entry["context_api"] = api
+                if (preparation := rejection.get("preparation_source")) in (
+                    "chat_request", "history_handoff", "request_guidance", "tool_feedback",
+                ):
+                    entry["context_preparation_source"] = preparation
                 measured = {key: rejection[key] for key in (
                                 "input_tokens", "input_bytes", "context_window", "reserved_tokens", "input_limit",
                             )
                             if type(rejection.get(key)) is int and 0 <= rejection[key] < 2**63}
+                if not entry.get("request_not_sent") and (counts := serving_context_counts(rejection)):
+                    measured.update(serving_input_tokens=counts[0], serving_context_window=counts[1])
                 if measured:
                     entry["context_rejection"] = measured
                 for field in ("image_count", "image_encoded_bytes", "offload_count"):
@@ -452,6 +480,8 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                             entry["context_retry"]["saved_text_read_count"] = len(reads)
                         if isinstance(commands := archive.get("saved_commands"), list) and len(commands) <= MAX_SAVED_COMMANDS:
                             entry["context_retry"]["saved_command_count"] = len(commands)
+                        if isinstance(body.get("feedback"), dict):
+                            entry["context_retry"]["tool_results"] = len(body["feedback"])
                     elif isinstance(body.get("feedback"), dict):
                         entry["context_retry"] = {"projection": "feedback", "tool_results": len(body["feedback"])}
                     elif isinstance(body.get("target"), str):
@@ -534,9 +564,9 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
             entry["feedback_guidance_bytes"] = size
         if kind in ("context.pressure", *ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS):
             entry.update(context_pressure_fields(body))
-        if kind == WORKER_TOKENIZER_FALLBACK_EVENT:
+        if kind in ROLLING_TOKENIZER_FALLBACK_EVENTS:
             reason = body.get("reason")
-            if isinstance(reason, str) and reason in WORKER_TOKENIZER_FALLBACK_REASONS:
+            if isinstance(reason, str) and reason in ROLLING_TOKENIZER_FALLBACK_REASONS:
                 entry["reason"] = reason
         if kind == "attempt.started":
             if "step" in entry:
@@ -546,6 +576,12 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                 recovery = entries.get(context_retry, {})
                 if recovery.get("kind") == "context.retry.prepared" and recovery.get("step") == step and "rejection_sequence" in recovery:
                     entry["context_retry_sequence"] = context_retry
+            inherited_cut = body.get("context_handoff_sequence")
+            if "step" in entry and type(inherited_cut) is int and type(context_retry) is int and inherited_cut < context_retry:
+                history_retry = entries.get(inherited_cut, {})
+                if (history_retry.get("kind") == "context.retry.prepared" and history_retry.get("step", step) < step
+                        and history_retry.get("context_retry", {}).get("projection") == "history"):
+                    entry["context_handoff_sequence"] = inherited_cut
             schema_recovery = body.get("tool_schema_sequence")
             if "step" in entry and type(schema_recovery) is int and schema_recovery < tail:
                 recovery = entries.get(schema_recovery, {})
@@ -556,18 +592,19 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                 entry["worker_synthesis"] = body["worker_synthesis"]
             pressure = body.get("pressure_sequence")
             if type(pressure) is int and entries.get(pressure, {}).get("kind") in (
-                "context.pressure", *ROLLING_COMPACTION_EVENTS, INTERACTIVE_COMPACTION_SKIPPED,
+                "context.pressure", *ROLLING_COMPACTION_EVENTS, INTERACTIVE_COMPACTION_SKIPPED, WORKER_COMPACTION_SKIPPED,
             ):
                 entry["pressure_sequence"] = pressure
             active_cut = body.get("rolling_cut_sequence")
             if type(active_cut) is int and "step" in entry:
                 projection = entries.get(active_cut, {})
                 recovered = (projection.get("context_retry", {}).get("projection") == "active_history"
-                             and context_retry == active_cut and projection["step"] <= step)
+                             and type(context_retry) is int and active_cut <= context_retry and projection["step"] <= step)
                 if recovered or projection.get("kind") == INTERACTIVE_COMPACTION_EVENT:
                     entry["rolling_cut_sequence"] = active_cut
                 if recovered:
-                    entry["context_retry_sequence"] = context_retry
+                    if context_retry == active_cut:
+                        entry["context_retry_sequence"] = context_retry
                     if pressure == active_cut:
                         entry["pressure_sequence"] = pressure
             retry_sequence = body.get("owner_retry_sequence")
@@ -1124,6 +1161,11 @@ def format_timeline_entry(entry):
             "Estimated native input limit before send" if "input_limit" in entry.get("context_rejection", {})
             else "Native image limit before send"
         )
+    if entry.get("context_preparation_source"):
+        label = "Required input overflow during preparation"
+    if route := entry.get("context_refused_route"):
+        instance = route.get("configured_instance") or route.get("provider")
+        label += " · " + ":".join(part for part in (instance, route.get("model")) if part)
     if api_label := native_context_api_label(entry.get("context_api")):
         label += f" · {api_label}"
     if phase := entry.get("worker_synthesis"):
@@ -1186,8 +1228,11 @@ def format_timeline_entry(entry):
     if measured := entry.get("context_rejection"):
         units = (("input_bytes", "input bytes"), ("input_tokens", "estimated input tokens"),
                  ("input_limit", "estimated input token limit"),
-                 ("context_window", "window tokens"), ("reserved_tokens", "reserved tokens"))
-        lines.append("  Rejected input · " + " · ".join(f"{measured[key]:,} {label}" for key, label in units if key in measured))
+                 ("context_window", "window tokens"), ("reserved_tokens", "reserved tokens"),
+                 ("serving_input_tokens", "server-reported input tokens"),
+                 ("serving_context_window", "server-reported window tokens"))
+        context = "Required messages" if entry.get("context_preparation_source") else "Rejected input"
+        lines.append(f"  {context} · " + " · ".join(f"{measured[key]:,} {label}" for key, label in units if key in measured))
     if retry := entry.get("context_retry"):
         parts = [retry["projection"].replace("_", " ")]
         if "source_messages" in retry:
@@ -1202,7 +1247,7 @@ def format_timeline_entry(entry):
     if recall := entry.get("memory_recall"):
         detail = f" · {recall['retrieval_time_ms']:,} ms retrieval" if "retrieval_time_ms" in recall else ""
         lines.append(f"  Memory recall · {recall['status'].replace('_', ' ')} · {recall['selected_items']} items{detail}")
-    if entry["kind"] == WORKER_TOKENIZER_FALLBACK_EVENT and "reason" in entry:
+    if entry["kind"] in ROLLING_TOKENIZER_FALLBACK_EVENTS and "reason" in entry:
         lines.append(f"  Tokenizer · {entry['reason'].replace('_', ' ')}")
     if entry["kind"] in ("context.pressure", *ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS):
         if entry["kind"] in ROLLING_SKIP_EVENTS and "outcome" in entry:
@@ -1266,6 +1311,7 @@ def format_timeline_entry(entry):
     for key, label in (("proposal_sequence", "Model proposal"), ("approval_request_sequence", "Approval request"),
                        ("approval_sequence", "Approval decision"),
                        ("effect_start_sequence", "Invocation start"), ("hook_start_sequence", "Hook start"),
+                       ("invalidated_read_sequence", "Invalidated numbered read"),
                        ("original_attempt_sequence", "Original model start"),
                        ("source_seal_sequence", "Source seal"), ("pause_sequence", "Pause resolved"),
                        ("previous_resolution_sequence", "Previous pause resolution"),
@@ -1274,6 +1320,7 @@ def format_timeline_entry(entry):
                        ("queued_recovered_at", "Undispatched request recovered at"),
                        ("retry_authorized_sequence", "Retry authorized at"), ("queue_recovery_sequence", "Queue recovery"),
                        ("rejection_sequence", "Context rejection"), ("context_retry_sequence", "Context retry preparation"),
+                       ("context_handoff_sequence", "Retained history handoff"),
                        ("preflight_sequence", "Local context refusal"), ("tool_schema_sequence", "Tool description recovery"),
                        ("pressure_sequence", "History compaction decision"),
                        ("rolling_cut_sequence", "Active history handoff"),

@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
 from wairu.sessions.journal import SessionJournal, UninitializedJournal, contract_digest, drain_write
@@ -30,7 +31,9 @@ if TYPE_CHECKING:
 _MAX = 2**63 - 1
 MAX_SETTLEMENT_WAIT_SECONDS = 900
 _HOLD_STATES = ("reserved", "started", "unknown")
-_BUDGET_CHANGES = "budget-changes"
+BUDGET_CHANGES = "budget-changes"
+_RESERVATION_SCOPES = {"workspace": "Shared budget", "item": "Workflow item budget"}
+_RESERVATION_AMOUNTS = ("required_nusd", "available_nusd", "held_nusd", "settled_nusd", "limit_nusd")
 _OPENROUTER_ACCOUNTING: ContextVar[tuple[str, Callable | None, bool] | None] = ContextVar(
     "wairu_openrouter_accounting", default=None,
 )
@@ -132,16 +135,63 @@ def format_usd(nanodollars: int) -> str:
     return f"${whole}.{fraction:09d}".rstrip("0").rstrip(".")
 
 
+def require_pool_quote(actual: dict, expected: dict) -> None:
+    """Confirm the quoted pool member and tariff, allowing a lower output limit."""
+    limit = actual.get("output_limit")
+    if (type(limit) is not int or not 0 < limit <= expected["output_limit"]
+            or {**actual, "output_limit": expected["output_limit"]} != expected):
+        raise ValueError("The charge differs from the recorded pool tariff or configured instance")
+
+
+class _ReservationFundsError(ValueError):
+    def __init__(self, scope, limit, totals, required):
+        available = limit - totals.held - totals.settled
+        self.shortfall = required - available
+        self.denial = {
+            "scope": scope, "required_nusd": required, "available_nusd": max(0, available),
+            "held_nusd": totals.held, "settled_nusd": totals.settled, "limit_nusd": limit,
+        }
+        super().__init__(format_budget_denial(self.denial))
+
+
+def valid_budget_denial(value):
+    if (not isinstance(value, dict) or value.keys() != {"scope", *_RESERVATION_AMOUNTS}
+            or not isinstance(value["scope"], str) or value["scope"] not in _RESERVATION_SCOPES
+            or any(type(value[key]) is not int or not 0 <= value[key] <= _MAX for key in _RESERVATION_AMOUNTS)):
+        return False
+    available = value["limit_nusd"] - value["held_nusd"] - value["settled_nusd"]
+    return value["available_nusd"] == max(0, available) and value["required_nusd"] > available
+
+
+def budget_denial(error):
+    """Recover only amounts produced by our ledger, including through an adapter error."""
+    for _ in range(6):
+        if isinstance(error, _ReservationFundsError):
+            return error.denial.copy()
+        if error is None:
+            break
+        error = error.__cause__
+    return None
+
+
+def format_budget_denial(denial):
+    scope = _RESERVATION_SCOPES[denial["scope"]]
+    required, available, held, settled, limit = (format_usd(denial[key]) for key in _RESERVATION_AMOUNTS)
+    return (
+        f"{scope} has insufficient unreserved funds. This request needs {required} reserved. "
+        f"{available} available, {held} held, {settled} settled, {limit} total limit."
+    )
+
+
+class BudgetDispatchPaused(Exception):
+    """A Swarm request is waiting for the operator to reopen dispatch."""
+
+
 def _require_reservation_funds(scope: str, cap: int, totals: _SpendTotals, ceiling: int) -> None:
     if totals.quote_breached:
-        raise ValueError(f"{scope} is blocked because an earlier charge exceeded its quote")
-    available = cap - totals.held - totals.settled
-    if ceiling > available:
-        raise ValueError(
-            f"{scope} has insufficient unreserved funds. This request needs {format_usd(ceiling)} reserved. "
-            f"{format_usd(max(0, available))} available, {format_usd(totals.held)} held, "
-            f"{format_usd(totals.settled)} settled, {format_usd(cap)} total limit."
-        )
+        raise ValueError(f"{_RESERVATION_SCOPES[scope]} is blocked because an earlier charge exceeded its quote")
+    if ceiling > cap - totals.held - totals.settled:
+        raise _ReservationFundsError(scope, cap, totals, ceiling)
 
 
 def format_budget_choice(balance: dict) -> str:
@@ -176,7 +226,7 @@ def _has_table(db, name: str) -> bool:
 
 
 def _budget_changes_stream(budget: str) -> str:
-    return contract_digest({"category": _BUDGET_CHANGES, "budget": budget})
+    return contract_digest({"category": BUDGET_CHANGES, "budget": budget})
 
 
 def require_guarded_chat(client: Any, *, stream: bool = False, scheduled: bool = False) -> None:
@@ -343,9 +393,28 @@ async def guarded_turn_schedule(
     return await bind_turn_schedule(scheduler, receipts, scheduled=scheduled)
 
 
+class _PeerReservations:
+    """Wake admission waiters when a request in this live operation finishes."""
+
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.changed = asyncio.Event()
+        self.active: dict[tuple[str, str], int] = {}
+
+    def releasable(self, budget: str, excluding: set[str]) -> int:
+        return sum(ceiling for (owner_budget, attempt), ceiling in self.active.items()
+                   if owner_budget == budget and attempt not in excluding)
+
+    def finished(self, budget: str, attempt: str) -> None:
+        if self.active.pop((budget, attempt), None) is not None:
+            changed, self.changed = self.changed, asyncio.Event()
+            changed.set()
+
+
 class BudgetLedger:
     def __init__(
         self, journal: SessionJournal, workspace: str, *, owner_limit: tuple[str, int] | None = None,
+        wait_for_peer_reservations: bool = False,
     ) -> None:
         if owner_limit is not None:
             prefix, cap = owner_limit
@@ -354,6 +423,7 @@ class BudgetLedger:
         self.journal = journal
         self.workspace = workspace
         self.owner_limit = owner_limit
+        self._peer_reservations = _PeerReservations() if wait_for_peer_reservations else None
 
     def create(self, cap: int, output_limit: int, *, accounting_wait_seconds: int = DEFAULT_ACCOUNTING_WAIT_SECONDS,
                council_output_limit: int | None = None, settlement_wait_seconds: int | None = None) -> str:
@@ -425,7 +495,7 @@ class BudgetLedger:
         stream = _budget_changes_stream(budget)
         head = db.execute("SELECT tail FROM streams WHERE id=?", (stream,)).fetchone()
         self.journal.append_in_transaction(
-            db, stream=stream, workspace=self.workspace, parent=budget, category=_BUDGET_CHANGES,
+            db, stream=stream, workspace=self.workspace, parent=budget, category=BUDGET_CHANGES,
             expected_tail=head["tail"] if head else 0, command=command, kind=kind, body=body,
         )
 
@@ -519,7 +589,7 @@ class BudgetLedger:
                 WHERE s.id=? AND s.workspace=? AND s.category=? AND s.parent=?
                   AND e.kind IN ('budget.extended','budget.council_output_extended')
                 ORDER BY e.seq
-            """, (stream, self.workspace, _BUDGET_CHANGES, budget))
+            """, (stream, self.workspace, BUDGET_CHANGES, budget))
             summary["changes"] = [{"seq": event["seq"], "at": event["at"], **json.loads(event["body"])} for event in history]
         if attempts:
             query = "SELECT * FROM spend_attempts WHERE budget=?"
@@ -721,6 +791,30 @@ class BudgetLedger:
             (budget, len(owner_prefix), owner_prefix),
         ).fetchone() is not None
 
+    def has_request_attempts_in(self, db, budget: str, owner: str) -> bool:
+        """Check an exact request and its nested phase owners for any reservation."""
+        self._budget(db, budget)
+        descendants = owner + "/"
+        return db.execute(
+            """SELECT 1 FROM spend_attempts WHERE budget=?
+               AND (owner=? OR substr(owner,1,?)=?) LIMIT 1""",
+            (budget, owner, len(descendants), descendants),
+        ).fetchone() is not None
+
+    def can_wait_unadmitted_in(self, db, budget, owner, denial, *, attempt: str | None = None) -> bool:
+        """Check whether a workspace refusal can be revisited without resending a paid request."""
+        if not valid_budget_denial(denial) or denial["scope"] != "workspace":
+            return False
+        admitted = (self.has_request_attempts_in(db, budget, owner) if attempt is None
+                    else self.attempt_state_in(db, budget, owner, attempt) is not None)
+        if admitted:
+            return False
+        if self.owner_limit is None:
+            return True
+        prefix, cap = self.owner_limit
+        totals = self._totals(db, budget, prefix)
+        return owner.startswith(prefix) and denial["required_nusd"] <= cap - totals.held - totals.settled
+
     def reserve(self, budget, owner, attempt, quote, *, dispatch=False, check_admission=None):
         ceiling = quote.ceiling_nusd
         if type(ceiling) is not int or not 0 <= ceiling <= _MAX:
@@ -754,10 +848,10 @@ class BudgetLedger:
                 ):
                     return
                 raise ValueError("Attempt already admitted or changed")
-            _require_reservation_funds("Shared budget", row["cap"], self._totals(db, budget), ceiling)
+            _require_reservation_funds("workspace", row["cap"], self._totals(db, budget), ceiling)
             if self.owner_limit is not None:
                 prefix, cap = self.owner_limit
-                _require_reservation_funds("Workflow item budget", cap, self._totals(db, budget, prefix), ceiling)
+                _require_reservation_funds("item", cap, self._totals(db, budget, prefix), ceiling)
             if quote.output_limit > self._output_limit(db, row, owner):
                 raise ValueError("Attempt exceeds the budget's output-token cap")
             state = "started" if dispatch else "reserved"
@@ -1148,10 +1242,7 @@ class BudgetLedger:
             if actual != quote:
                 raise ValueError("The charge differs from the exact managed endpoint quote")
         elif quote is not None:
-            limit = actual.pop("output_limit", None)
-            expected = {key: value for key, value in quote.items() if key != "output_limit"}
-            if actual != expected or type(limit) is not int or not 0 < limit <= quote["output_limit"]:
-                raise ValueError("The charge differs from the recorded pool tariff or configured instance")
+            require_pool_quote(actual, quote)
         return int(row["amount"])
 
 
@@ -1165,6 +1256,9 @@ class BudgetGuard:
         self.accounting_wait_seconds = accounting_wait_seconds
         self._settlement_wait_seconds = settlement_wait_seconds
         self.admissions = 0
+        self.reservation_waits = 0
+        self.reservation_wait_seconds = 0.0
+        self._peer_attempts: set[str] = set()
         self.openrouter_completion_staged = False
         self.verified_text_reply_staged = False
         self._staged_council_attempt = None
@@ -1178,7 +1272,11 @@ class BudgetGuard:
 
         if isinstance(exc, SpendUnconfirmed):
             return "budget_unconfirmed"
-        return "budget_denied" if isinstance(exc, SpendError) else None
+        if isinstance(exc, SpendError):
+            from wairu.sessions.council_search import RANKED_SEARCH_REVOKED, SearchGrantRevoked
+
+            return RANKED_SEARCH_REVOKED if isinstance(exc.__cause__, SearchGrantRevoked) else "budget_denied"
+        return None
 
     @property
     def settlement_wait_seconds(self):
@@ -1193,13 +1291,67 @@ class BudgetGuard:
         if self.attempt_limit is not None and self._slots_taken >= self.attempt_limit:
             raise ValueError("This operation reached its spending attempt limit")
         self._slots_taken += 1
-        _, cancelled = await drain_write(self.ledger.journal.run_write(
+        reserve = partial(
             self.ledger.reserve, self.budget, self.owner, attempt, quote, dispatch=True,
-            **({"check_admission": self._check_admission} if self._check_admission is not None else {}),
-        ))
+            check_admission=self._check_admission,
+        )
+        peers = self.ledger._peer_reservations
+        if peers is None:
+            _, cancelled = await drain_write(self.ledger.journal.run_write(reserve))
+        else:
+            cancelled = await self._admit_with_peers(peers, attempt, quote.ceiling_nusd, reserve)
         self.admissions += 1
         if cancelled:
             raise cancelled
+
+    async def _admit_with_peers(self, peers: _PeerReservations, attempt: str, ceiling: int, reserve):
+        from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
+        from wairu.sessions.swarm_scheduling import POLL_SECONDS
+
+        def try_reserve():
+            try:
+                reserve()
+            except (_ReservationFundsError, BudgetDispatchPaused, StopBeforeDispatch) as denial:
+                return denial
+            return None
+
+        clock = asyncio.get_running_loop().time
+        while True:
+            # Serialize the admission and its local registration. A later peer
+            # must see peers whose hold SQLite already includes in its balance.
+            async with peers.lock:
+                changed = peers.changed
+                denial, cancelled = await drain_write(self.ledger.journal.run_write(try_reserve))
+                if denial is None:
+                    if not cancelled:
+                        peers.active[self.budget, attempt] = ceiling
+                        self._peer_attempts.add(attempt)
+                    return cancelled
+                if cancelled:
+                    raise cancelled
+                if isinstance(denial, StopBeforeDispatch):
+                    raise asyncio.CancelledError(MEMBER_STOP)
+                if isinstance(denial, _ReservationFundsError):
+                    if changed.is_set():
+                        continue
+                    if peers.releasable(self.budget, self._peer_attempts) < denial.shortfall:
+                        raise denial
+            if isinstance(denial, BudgetDispatchPaused):
+                await asyncio.sleep(POLL_SECONDS)
+                continue
+            started = clock()
+            self.reservation_waits += 1
+            try:
+                await changed.wait()
+            finally:
+                self.reservation_wait_seconds += clock() - started
+
+    def retire_peer_reservations(self) -> None:
+        """Stop counting this request's live holds when it leaves the coordinator."""
+        if peers := self.ledger._peer_reservations:
+            for attempt in self._peer_attempts:
+                peers.finished(self.budget, attempt)
+            self._peer_attempts.clear()
 
     async def bind_openrouter_generation(self, attempt, generation_id):
         generation, cancelled = await drain_write(self.ledger.journal.run_write(
@@ -1257,9 +1409,14 @@ class BudgetGuard:
         options = {"charge": charge} if charge is not None else {}
         if self._settlement_wait_seconds is not None and (usage is not None or charge is not None):
             options["write_timeout"] = self._settlement_wait_seconds
-        _, cancelled = await drain_write(self.ledger.journal.run_write(
-            self.ledger.finish, self.budget, self.owner, attempt, usage, model, **options,
-        ))
+        try:
+            _, cancelled = await drain_write(self.ledger.journal.run_write(
+                self.ledger.finish, self.budget, self.owner, attempt, usage, model, **options,
+            ))
+        finally:
+            self._peer_attempts.discard(attempt)
+            if peers := self.ledger._peer_reservations:
+                peers.finished(self.budget, attempt)
         if cancelled:
             raise cancelled
 

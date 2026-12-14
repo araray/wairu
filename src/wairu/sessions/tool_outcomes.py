@@ -4,6 +4,7 @@ import json
 import re
 from typing import Any
 
+from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
 from wairu.plugins.patch_files import DIRECTORY_BUSY, PATCH_FILES
 from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, byte_revision
 from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX
@@ -433,11 +434,16 @@ def feedback_offload_metadata(body):
             or any(not isinstance(content, str) for content in projection.values())
             or projected != sum(len(content.encode()) for content in projection.values())):
         return None
+    serving = body.get("serving")
+    measured = ("pressure_sequence", "before_tokens", "after_tokens", "context_window", "reserved_tokens")
+    counts = ({key: serving[key] for key in measured} if isinstance(serving, dict)
+              and all(type(serving.get(key)) is int and 0 <= serving[key] < 2**63 for key in measured) else None)
     return {
         "original_bytes": original, "projected_bytes": projected, "projected_results": len(projection),
         "file_results": len(files), "shell_results": len(projection) - len(files),
         **({"unchanged_file_results": count} if (count := unchanged_file_feedback_count(projection, files)) else {}),
         **({"reader": "owner"} if body.get("reader") == "owner" and not files else {}),
+        **({"serving": counts} if counts is not None else {}),
     }
 
 
@@ -446,6 +452,8 @@ def format_feedback_offload(metadata):
               for name in ("file", "shell") if (count := metadata.get(f"{name}_results", 0))]
     if unchanged := metadata.get("unchanged_file_results"):
         counts.append(f"{unchanged:,} unchanged {'reread' if unchanged == 1 else 'rereads'}")
+    if serving := metadata.get("serving"):
+        counts.append(f"{serving['before_tokens']:,} → {serving['after_tokens']:,} provider-rendered tokens")
     return f"{metadata['original_bytes']:,} → {metadata['projected_bytes']:,} bytes · " + " · ".join(counts)
 
 
@@ -573,6 +581,9 @@ def tool_error_summary(result: dict) -> dict[str, str]:
             return {"error_code": code}
         if code == WORKSPACE_PATH_PREFIX and name in ("list_dir", "grep", "glob", "read_file", "read_file_lines"):
             return {"error_code": WORKSPACE_PATH_PREFIX}
+        if (code == WORKFLOW_REVIEW_REVISION_CHANGED and name == "read_file_lines"
+                and payload["error"] == WORKFLOW_REVIEW_REVISION_NOTICE):
+            return {"error_code": code}
     return {}
 
 

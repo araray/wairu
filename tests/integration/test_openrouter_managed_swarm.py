@@ -19,6 +19,74 @@ _NEEDS_FORK = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("changed_tariff", [False, True], ids=["pinned-tariff", "changed-tariff"])
+def test_workflow_swarm_pins_the_managed_route_before_approval(coding, router_script, changed_tariff):
+    invoke, _, budget, source, wire, accounting, _ = coding
+    root = source.parent
+    (root / "second.py").write_text("answer = 2\n")
+    pack = root / "grimoire"
+    (pack / "rituals").mkdir(parents=True)
+    (pack / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    grant = f"router-fixture:{MODEL}"
+    ritual = f"""\
+id: team/review
+steps:
+  - id: review
+    wairu:
+      tool: swarm.review
+      arguments:
+        description: Read both fixture sources
+        prompt_template: Read your assigned file {{{{item}}}}.
+        items: [fixture.py, second.py]
+        route: {grant}
+      exports: [batch, count, text]
+"""
+    if changed_tariff:
+        ritual = ritual.replace(f"        route: {grant}\n", "")
+    (pack / "rituals" / "review.ritual.yaml").write_text(ritual)
+    with (root / "wairu.toml").open("a") as config:
+        config.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n")
+
+    def answer(body):
+        user = next(message["content"] for message in body["messages"] if message["role"] == "user")
+        path = "fixture.py" if "fixture.py" in user else "second.py"
+        assert {tool["function"]["name"] for tool in body["tools"]} == {"read_file_lines"}
+        if proof := [message["content"] for message in body["messages"] if message["role"] == "tool"]:
+            assert ("answer = 0" if path == "fixture.py" else "answer = 2") in proof[0]
+            return 200, [({"content": "Reviewed the assigned line. GOAL_COMPLETE"}, "stop")]
+        call = {"index": 0, "id": "read", "type": "function",
+                "function": {"name": "read_file_lines", "arguments": json.dumps({"path": path})}}
+        return 200, [({"tool_calls": [call]}, "tool_calls")]
+
+    def cli(*args, exit_code=0):
+        result = invoke(*args)
+        assert result.exit_code == exit_code, (result.output, result.exception)
+        return json.loads(result.stdout)
+
+    router_script["respond"] = answer
+    opened = cli("workflow", "open", "team/review", "--model-route", grant, "--budget", budget, "--model-tokens", "64")
+    run = opened["id"]
+    offer = cli("workflow", "run", run)["steps"]["review"]
+    [left, right] = offer["request"]["review"]["member_routes"]
+    assert left == right and left["openrouter_quote"]["endpoint"] == ENDPOINT
+    assert left["openrouter_quote"]["output_limit"] == 64 and not wire
+    cli("workflow", "decide", run, offer["approval"], "approve")
+    if changed_tariff:
+        router_script["prompt_price"] = "0.0000000456"
+    finished = cli("workflow", "run", run, exit_code=int(changed_tariff))["steps"]["review"]
+    ledger = cli("budget", "show", budget, "--attempts")
+    if changed_tariff:
+        assert finished["state"] == "failed" and not wire and not accounting
+        assert ledger["settled"] == ledger["held"] == 0 and ledger["attempts"] == []
+        status = cli("swarm", "status", offer["call_id"])
+        assert all("endpoint tariff changed" in member["result"]["error"] for member in status["members"])
+    else:
+        assert finished["state"] == "succeeded" and len(wire) == len(accounting) == 4
+        assert ledger["settled"] == 1428 and ledger["held"] == 0
+        members = json.loads(finished["outputs"]["text"])
+        assert all(row["route"]["instance"] == "router-fixture" and row["read_receipts"] for row in members)
+
+
 @pytest.mark.parametrize(("setting", "hint"), [
     ("transport", 'transport = "sdk"'),
     ("endpoint", "wairu model endpoint-profile"),

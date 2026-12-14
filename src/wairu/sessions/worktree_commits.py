@@ -81,6 +81,21 @@ class WorkerCommit:
             raise ValueError("The assignment index contains staged changes")
         return build_tree(checkout, parent, binding["owned_paths"], checkpoint["content_sha256"], preview=preview)
 
+    def _pin_pending(self, checkout, ref, head):
+        retained = self.worktrees._ref(ref)
+        if retained is None:
+            _git(checkout, "-c", f"core.hooksPath={os.devnull}", "update-ref", "--no-deref",
+                 ref, head, "0" * len(head))
+        elif retained != head:
+            raise ValueError("The pending worker commit ref changed")
+
+    @staticmethod
+    def _matches_candidate(checkout, head, parent, tree):
+        values = _git(checkout, "rev-list", "--parents", "-n", "1", head, "--").stdout.decode("ascii").split()
+        return values == [head, parent] and _exact_oid(
+            _git(checkout, "rev-parse", "--verify", f"{head}^{{tree}}").stdout
+        ) == tree
+
     def prepare(self, binding, source, message, *, stop=None, preview=None):
         tree, paths = self.candidate(binding, source)
         if preview is not None and paths != preview["paths"]:
@@ -89,12 +104,21 @@ class WorkerCommit:
             raise ValueError("Worker commit cancelled before publication")
         assignment, checkout = binding["assignment"], Path(binding["path"])
         parent = source["checkpoint"]["head"]
-        head = _exact_oid(_git(checkout, "-c", "commit.gpgSign=false", "commit-tree", tree, "-p", parent,
-                               "-F", "-", input_data=(message + "\n").encode()).stdout)
+        ref = f"refs/wairu/worktrees/{assignment}/commits/{self.stream}"
+        pending = f"{ref}-pending"
+        message_bytes = (message + "\n").encode()
+        head = self.worktrees._ref(pending)
+        if head is None:
+            head = _exact_oid(_git(checkout, "-c", "commit.gpgSign=false", "commit-tree", tree, "-p", parent,
+                                   "-F", "-", input_data=message_bytes).stdout)
+        elif (not self._matches_candidate(checkout, head, parent, tree)
+              or _git(checkout, "cat-file", "commit", head).stdout.partition(b"\n\n")[2] != message_bytes):
+            raise ValueError("The pending worker commit differs from the reviewed candidate")
+        # Retain the object before any durable receipt can refer to it.
+        self._pin_pending(checkout, pending, head)
         operation = {
             "assignment": assignment, "source": source, "checkout": str(checkout), "branch": binding["branch"],
-            "before": parent, "tree": tree, "head": head, "paths": paths,
-            "ref": f"refs/wairu/worktrees/{assignment}/commits/{self.stream}",
+            "before": parent, "tree": tree, "head": head, "paths": paths, "ref": ref,
             **({"preview": preview} if preview is not None else {}),
         }
         self.worktrees.journal.append(
@@ -120,17 +144,11 @@ class WorkerCommit:
         self._require_parent(binding, parent)
         if _checkout_content(checkout) != source["checkpoint"]["content_sha256"]:
             raise ValueError("The checkout differs from the settled worker's files")
-        values = _git(checkout, "rev-list", "--parents", "-n", "1", head, "--").stdout.decode("ascii").split()
-        tree = _exact_oid(_git(checkout, "rev-parse", "--verify", f"{head}^{{tree}}").stdout)
-        if values != [head, parent] or tree != operation["tree"]:
+        if not self._matches_candidate(checkout, head, parent, operation["tree"]):
             raise ValueError("The candidate Git object differs from the admitted worker commit")
         pending = f"{marker}-pending"
-        retained = self.worktrees._ref(pending)
-        if retained is None:
-            _git(checkout, "-c", f"core.hooksPath={os.devnull}", "update-ref", "--no-deref",
-                 pending, head, "0" * len(head))
-        elif retained != head:
-            raise ValueError("The pending worker commit ref changed")
+        # An admission from an older client may not have retained its candidate yet.
+        self._pin_pending(checkout, pending, head)
 
         with self.worktrees.journal.transaction(write=True) as db:
             check_commit_source(db, binding["assignment"], source)

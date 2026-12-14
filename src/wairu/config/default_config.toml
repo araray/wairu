@@ -136,6 +136,8 @@ resource_throttle_wait_seconds = 0.0
 [wairu.darwin]
 # Store prepared HTTP input counts alongside settled recorded Darwin phases.
 native_context_receipts = true
+# Estimated serialized input ceiling per standalone REPL or headless Darwin phase. Zero disables.
+max_phase_input_tokens = 0
 
 # Streaming cognitive loop for `wairu fly --engine darwin`: live
 # perceive → plan → act phase updates per iteration. The darwin engine is
@@ -424,6 +426,15 @@ interactive_native_response_repair = false
 # require_guarded_opening_input = true
 # Also preserve the assignment and enforce the verified window on guarded follow-ups.
 # require_guarded_feedback_input = true
+# Limit each saved Lite step in a guarded Swarm pool. Use a positive estimated
+# token cap or "model-window" for each member's resolved context and reserve.
+# Zero disables this check. Fallback uses routing.reroute_on_context_overflow.
+# worker_pool_input_limit = 0
+# Apply the same opt-in input limit to guarded foreground Lite pool turns.
+# coding_pool_input_limit = 0
+# Use the resolved native input window on recorded direct Lite turns with
+# reactive compaction. An oversized request can use the saved smaller retry.
+# direct_input_window_preflight = false
 # Keep confirmed operator corrections in guarded Lite worker follow-ups.
 # retain_delivered_worker_steering = true
 
@@ -518,11 +529,18 @@ warn_usd = 0.0
 # [wairu.compaction]
 # summary_route = "review-deepseek:deepseek-chat"
 # auto = "literal"       # or "model" to use the configured summary route
-# reactive = true        # one smaller retry after a definitive native SDK rejection
+# reactive = true        # a smaller retry after a definitive native input refusal
+# max_context_retries = 1  # higher values permit retries at different steps with local no-send evidence
 # headless_threshold_tokens = 16000  # optional rolling watermark for recorded headless turns
+# headless_tokenizer = "provider"   # count rolling text and tools on the pinned serving route
+# headless_tokenizer_timeout_ms = 5000  # total time for one rolling comparison
+# headless_tokenizer_offload_feedback = true  # use saved tool output when measured input exceeds the serving limit
 # headless_threshold_bytes = 128000  # optional replay-aware message byte watermark
 # interactive_threshold_bytes = 128000  # recorded Lite replay watermark, including opening when auto is enabled
-# interactive_threshold_tokens = 16000  # optional active-turn local token watermark
+# interactive_threshold_tokens = 16000  # optional active-turn token watermark
+# interactive_tokenizer = "provider"  # count active-turn continuations on a pinned serving route
+# interactive_tokenizer_timeout_ms = 5000  # total time for one active-turn comparison
+# interactive_tokenizer_offload_feedback = true  # use saved tool output at the serving limit
 # interactive_reopen_text_reads = true  # serve covered historical read_file results by receipt
 # interactive_reopen_partial_batches = false  # require all archived batch ranges to succeed
 # headless_reopen_partial_batches = false     # same policy for newly recorded headless turns
@@ -541,6 +559,13 @@ warn_usd = 0.0
 # Opt in separately for recorded swarm workers. A model summary uses one
 # pinned native destination and the explicitly selected workspace budget.
 # [wairu.subagents]
+# max_parallel = 3                       # Concurrent workers in one Swarm, including a workflow review.
+# wait_for_peer_reservations = true      # Wait for releasable holds from this guarded Swarm.
+# workflow_wait_for_peer_reservations = true # Optional override of the shared setting for workflow reviews.
+# workflow_max_members = 16              # Raise up to the native roster limit (128).
+# workflow_max_iterations_per_child = 3 # Also bound by max_iterations_per_child.
+# workflow_timeout_seconds = 180         # Deadline for each workflow review generation.
+# workflow_report_bytes = 32768          # JSON export limit. Full findings stay in the native Swarm.
 # research_tools = ["web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read", "research_report_page", "research_claim", "research_read_claim"]
 # max_tool_rounds_per_iteration = 6
 # required_edit_retry_turns = 1  # focus Lite writers after stalled edits or output cutoffs, zero disables
@@ -564,6 +589,9 @@ warn_usd = 0.0
 # auto = "model"         # or "literal" for a local, extractive handoff
 # threshold = 0.8
 # keep_recent = 8
+# reactive = true  # enable saved context retries for worker turns
+# max_context_retries = 1  # larger values allow retries at later steps after verified local no-send refusals
+# direct_input_window_preflight = false  # check the pinned direct Lite route before sending; requires reactive
 # rolling_threshold_tokens = 12000  # also compact settled exchanges within a recorded worker turn
 # rolling_threshold_bytes = 48000   # optional estimated serialized history threshold
 # continuation_threshold_tokens = 6000  # default for managed Lite writers with literal compaction; false uses the route watermark only
@@ -580,12 +608,14 @@ warn_usd = 0.0
 # opening_tokenizer_timeout_ms = 5000  # time allowed for each opening measurement
 # rolling_tokenizer = "provider"  # measure on a pinned route that supports native chat tokenization
 # rolling_tokenizer_timeout_ms = 5000  # total time for one provider comparison and its candidates
+# rolling_tokenizer_offload_feedback = true  # shorten retained tool feedback when the measured prompt still exceeds the window
 # summary_route = "review-deepseek:deepseek-chat"
 # summary_budget = "<workspace-budget-id>"
 
 [wairu.swarm_darwin]
 retry_history_iterations = 0  # Keep this many recent iterations in one retry after a confirmed context rejection. Zero disables.
-max_phase_input_tokens = 0  # Estimated native input cap before sending. Requires retry_history_iterations. Zero disables.
+max_phase_input_tokens = 0  # Estimated native input cap before sending. Zero disables.
+pool_input_fallback = false  # Continue a capped guarded pool after a verified local refusal.
 phase_steering = true  # Deliver an owner instruction at the next recorded phase.
 follow_history_bytes = 16384  # Cap the evidence presented to a continued Darwin worker.
 turn_history_bytes = 16384  # Carry evidence across turns within the same Darwin assignment. Zero disables.
@@ -633,11 +663,19 @@ post_edit_evidence_paths = 0  # Set a positive path limit to include recorded po
 # context_lines = 12  # Preferred Git hunk context for new assignments. Set 3 to use the minimum.
 
 [wairu.council]
+# Return a failing CLI status until a final decision has a recommendation.
+require_recommendation = false
 # Diversity floors for ad hoc votes. A preset can set its own quorum.
 minimum_serving_routes = 2
 minimum_model_identities = 2
 # Maximum voting requests in flight within a concurrent round.
 max_parallel = 3
+# Workflow Council voting roster ceiling. Concurrent rounds also use max_parallel.
+workflow_max_seats = 20
+# Seconds allowed for a voter or facilitator in a workflow Council.
+workflow_seat_seconds = 90
+# Wait inside the seat deadline for releasable holds from its own Council.
+workflow_wait_for_peer_reservations = true
 # Maximum ready live provider checkpoints per durable Council write. Set 1 to write them individually.
 provider_checkpoint_batch_size = 8
 # End automatic rounds after every seat loses its provider connection.

@@ -708,6 +708,7 @@ class TurnRecovery:
         return f"{summary} Ready for shell approval. Use /resume-turn to verify the current workspace."
 
     async def _describe_recorded_darwin(self, turn, status, owner_live, guard, *, actions) -> str:
+        from wairu.sessions.darwin_attempts import format_input_refusal
         from wairu.sessions.trace_darwin_turn import format_darwin_shell_exit
 
         lines = [
@@ -784,6 +785,9 @@ class TurnRecovery:
                 else:
                     lines.append(f"The post-tool hook for {due['tool']} has not run. Its input could not be saved.")
                 lines.append(f"/recovery skip-hook {turn.cursor} --resume continues from the saved result.")
+            elif proof := turn.blocking_input_preflight():
+                lines.append(format_input_refusal(proof["rejection"]))
+                lines.append("Start a new turn with less input or a higher limit.")
             elif budget:
                 attempt = guard
                 if attempt is not None and attempt["reply_saved"]:

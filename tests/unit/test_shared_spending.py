@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import pytest
 
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.spending import BudgetLedger, usd_limit
+from wairu.sessions.spending import BudgetLedger, budget_denial, usd_limit, valid_budget_denial
 
 
 @dataclass(frozen=True)
@@ -77,6 +77,181 @@ def test_one_winner_after_process_death(tmp_path):
             if p.is_alive():
                 p.kill()
             p.join(5)
+
+
+@pytest.mark.parametrize("outcome", ["settled", "settled-item", "reconciled", "unknown", "cancelled"])
+async def test_spend_admission_only_waits_for_live_peer_holds(tmp_path, outcome):
+    item = outcome == "settled-item"
+    store = BudgetLedger(SessionJournal(tmp_path), "workspace", owner_limit=("seat/", 40) if item else None,
+                         wait_for_peer_reservations=True)
+    budget = store.create(100 if item else 40, 5)
+    first, second = (store.bind(budget, f"seat/{name}", attempt_limit=1) for name in ("one", "two"))
+    await first.admit("first", Quote())
+    pending = asyncio.create_task(second.admit("second", Quote()))
+    try:
+        async with asyncio.timeout(5):
+            while not second.reservation_waits and not pending.done():
+                await asyncio.sleep(0.01)
+        assert second.reservation_waits == 1 and not pending.done()
+        assert store.attempt_state(budget, second.owner, "second") is None
+        assert store.status(budget)["held"] == 35
+        if outcome == "cancelled":
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        usage = None if outcome == "unknown" else {"prompt_tokens": 0, "completion_tokens": 1}
+        if outcome == "reconciled":
+            await asyncio.to_thread(store.finish, budget, first.owner, "first", usage, "example")
+            first.retire_peer_reservations()
+        else:
+            await first.finish("first", usage=usage, model="example" if usage else None)
+        if outcome == "unknown":
+            with pytest.raises(ValueError, match="insufficient unreserved funds"):
+                await asyncio.wait_for(pending, 5)
+            assert store.status(budget)["held"] == 35
+            third = store.bind(budget, "seat/three")
+            with pytest.raises(ValueError, match="insufficient unreserved funds"):
+                await asyncio.wait_for(third.admit("third", Quote()), 5)
+            assert third.reservation_waits == 0
+        elif outcome != "cancelled":
+            await asyncio.wait_for(pending, 5)
+            assert second.admissions == 1 and store.status(budget)["held"] == 35
+            await second.finish("second", usage=usage, model="example")
+        balance = store.status(budget, attempts=True)
+        states = {row["id"]: row["state"] for row in balance["attempts"]}
+        expected = {"first": "unknown" if outcome == "unknown" else "settled"}
+        if outcome not in {"unknown", "cancelled"}:
+            expected["second"] = "settled"
+        assert states == expected
+    finally:
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["pause-and-resume", "stop"])
+async def test_peer_budget_wait_rechecks_dispatch_controls_before_charging(tmp_path, stop):
+    import threading
+
+    from wairu.sessions.spending import BudgetDispatchPaused
+    from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
+
+    store = BudgetLedger(SessionJournal(tmp_path), "workspace", wait_for_peer_reservations=True)
+    budget = store.create(40, 5)
+    paused, observed = threading.Event(), threading.Event()
+
+    def check(_db):
+        if paused.is_set():
+            observed.set()
+            if stop:
+                raise StopBeforeDispatch
+            raise BudgetDispatchPaused
+
+    first = store.bind(budget, "worker/one")
+    second = store.bind(budget, "worker/two", check_admission=check)
+    await first.admit("first", Quote())
+    pending = asyncio.create_task(second.admit("second", Quote()))
+    try:
+        async with asyncio.timeout(5):
+            while second.reservation_waits == 0:
+                await asyncio.sleep(0.01)
+        paused.set()
+        usage = {"prompt_tokens": 0, "completion_tokens": 1}
+        await first.finish("first", usage=usage, model="example")
+        assert await asyncio.to_thread(observed.wait, 5)
+        assert store.attempt_state(budget, second.owner, "second") is None
+        if stop:
+            with pytest.raises(asyncio.CancelledError) as stopped:
+                await pending
+            assert stopped.value.args == (MEMBER_STOP,)
+        else:
+            assert not pending.done()
+            paused.clear()
+            await asyncio.wait_for(pending, 5)
+            await second.finish("second", usage=usage, model="example")
+        assert store.status(budget)["held"] == 0
+    finally:
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_budget_guard_cannot_wait_on_its_own_hold(tmp_path):
+    store = BudgetLedger(SessionJournal(tmp_path), "workspace", wait_for_peer_reservations=True)
+    budget = store.create(40, 5)
+    guard = store.bind(budget, "worker/one")
+    await guard.admit("first", Quote())
+    with pytest.raises(ValueError, match="insufficient unreserved funds"):
+        await asyncio.wait_for(guard.admit("second", Quote()), 5)
+    assert guard.reservation_waits == 0 and store.attempt_state(budget, guard.owner, "second") is None
+
+
+def test_request_dispatch_receipts_match_the_owner_or_its_nested_phases(tmp_path):
+    store = ledger(tmp_path)
+    budget = store.create(100, 5)
+    phase = "council/run/revision/1/round/1/seat/review-more/phase/1/"
+    store.reserve(budget, phase, "phase", Quote(), dispatch=True)
+    store.finish(budget, phase, "phase", {"prompt_tokens": 0, "completion_tokens": 1}, "example")
+    with store.journal.transaction() as db:
+        root = "council/run/revision/1/round/1/seat/"
+        assert store.has_request_attempts_in(db, budget, root + "review-more")
+        assert not store.has_request_attempts_in(db, budget, root + "review")
+        assert not store.has_request_attempts_in(db, budget, root + "review-more/attempt/2")
+
+
+def test_workspace_wait_requires_an_unsent_request_and_remaining_item_funds(tmp_path):
+    store = ledger(tmp_path)
+    budget = store.create(40, 5)
+    item = BudgetLedger(store.journal, store.workspace, owner_limit=("council/", 65))
+    store.reserve(budget, "council/first/phase/1", "paid", Quote(), dispatch=True)
+    with pytest.raises(ValueError) as refusal:
+        store.reserve(budget, "council/second", "unsent", Quote(), dispatch=True)
+    denial = budget_denial(refusal.value)
+    with store.journal.transaction() as db:
+        assert store.can_wait_unadmitted_in(db, budget, "council/second", denial)
+        assert not store.can_wait_unadmitted_in(db, budget, "council/first", denial)
+        assert not item.can_wait_unadmitted_in(db, budget, "council/second", denial)
+
+
+def test_workspace_wait_for_an_exact_model_resend_counts_the_original_hold(tmp_path):
+    store = ledger(tmp_path)
+    owner = "workflow/run/item"
+    budget = store.create(40, 5)
+    store.reserve(budget, owner, "original", Quote(), dispatch=True)
+    with pytest.raises(ValueError) as refusal:
+        store.reserve(budget, owner, "replacement", Quote(), dispatch=True)
+    denial = budget_denial(refusal.value)
+
+    fits = BudgetLedger(store.journal, store.workspace, owner_limit=(owner, 70))
+    short = BudgetLedger(store.journal, store.workspace, owner_limit=(owner, 69))
+    with store.journal.transaction() as db:
+        assert fits.can_wait_unadmitted_in(db, budget, owner, denial, attempt="replacement")
+        assert not fits.can_wait_unadmitted_in(db, budget, owner, denial, attempt="original")
+        assert not short.can_wait_unadmitted_in(db, budget, owner, denial, attempt="replacement")
+
+
+def test_saved_pool_ballot_must_match_the_charged_offer():
+    from wairu.sessions.council_text_recovery import _check_reply
+
+    def offer(instance, revision):
+        return {"provider": "deepseek", "instance": instance, "model": "example",
+                "destination_revision": revision,
+                "quote": {"provider": "deepseek", "configured_instance": instance, "model": "example",
+                          "price_revision": "published", "input_limit": 10, "output_limit": 5,
+                          "input_nusd": 2, "output_nusd": 3}}
+
+    primary, fallback = offer("primary", "a" * 64), offer("fallback", "b" * 64)
+    seat = {"pool_name": "review", "pool": {"name": "review", "policy": "fixed", "offers": [primary, fallback]}}
+    quote = {**fallback["quote"], "output_limit": 3}
+    proof = {"destination_revision": fallback["destination_revision"], "model": "example",
+             "text": "A verified ballot", "finish_reason": "stop", "prompt_tokens": 4, "completion_tokens": 2}
+    assert _check_reply(proof, quote, seat) == fallback
+    with pytest.raises(ValueError, match="destination and tariff"):
+        _check_reply(proof, primary["quote"], seat)
+    with pytest.raises(ValueError, match="recorded pool tariff"):
+        _check_reply(proof, {**quote, "price_revision": "changed"}, seat)
+    with pytest.raises(ValueError, match="recorded pool tariff"):
+        _check_reply(proof, {**quote, "output_limit": 6}, seat)
 
 
 async def test_confirmed_settlement_wait_survives_a_journal_reopen(tmp_path, monkeypatch):
@@ -158,8 +333,18 @@ def test_budget_extension_preserves_held_attempts_and_only_records_each_increase
     store.finish(budget, "worker", "original", None, None)
     prior = store.status(budget, attempts=True, changes=True)
     assert prior["held"] == 35 and prior["changes"] == []
-    with pytest.raises(ValueError, match="insufficient"):
+    with pytest.raises(ValueError, match="insufficient") as refusal:
         store.reserve(budget, "worker", "retry", Quote(), dispatch=True)
+    wrapper = ValueError("Adapter rejected the reservation")
+    wrapper.__cause__ = refusal.value
+    denial = budget_denial(wrapper)
+    assert denial == {
+        "scope": "workspace", "required_nusd": 35, "available_nusd": 25,
+        "held_nusd": 35, "settled_nusd": 0, "limit_nusd": 60,
+    }
+    assert valid_budget_denial(denial)
+    assert not valid_budget_denial({**denial, "available_nusd": 35})
+    assert budget_denial(ValueError(str(refusal.value))) is None
 
     with ThreadPoolExecutor(2) as pool:
         extensions = list(pool.map(lambda cap: ledger(tmp_path).extend(budget, cap), [85, 85]))

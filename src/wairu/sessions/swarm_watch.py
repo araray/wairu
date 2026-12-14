@@ -28,7 +28,7 @@ from wairu.sessions.recorded_provider import (
     provider_activity_in,
     read_first_stream_text_in,
 )
-from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.spending import BudgetLedger, format_budget_denial
 from wairu.sessions.swarm_evidence import check_required_reads, read_evidence_summary
 from wairu.sessions.swarm_findings import finding_progress
 from wairu.sessions.swarm_inbox import _stopped
@@ -386,6 +386,8 @@ def swarm_watch_snapshot(journal, workspace, batch, members=()):
         if members and ordinal not in members:
             continue
         row = {"member": ordinal, "generation": member.get("generation", 1), "state": member["state"]}
+        if wait := member.get("budget_wait"):
+            row["budget_wait"] = wait
         if (member.get("result") or {}).get("output_truncated") is True:
             row["output_truncated"] = True
         if member.get("dispatch_state") == SAVED_CAPACITY_REQUEST and (
@@ -575,7 +577,9 @@ def format_swarm_watch(snapshot):
     if snapshot["observation"] == "roster_advanced":
         lines.append("Roster advanced during the observation")
     for member in snapshot["members"]:
-        label = f"  Member {member['member']} · g{member['generation']} · {member['state']}"
+        waiting = member.get("budget_wait")
+        state = "waiting for budget" if waiting else member["state"]
+        label = f"  Member {member['member']} · g{member['generation']} · {state}"
         if member.get("output_truncated"):
             label += " · output limit reached"
         if member.get("deadline_scope") == "route_queue":
@@ -584,7 +588,7 @@ def format_swarm_watch(snapshot):
             label += " · " + format_read_coverage(coverage)
         if findings := member.get("finding_progress"):
             label += " · " + format_finding_progress(findings)
-        if member["state"] == "started" and snapshot["state"] != "open" and not member.get("deadline_scope"):
+        if member["state"] == "started" and snapshot["state"] != "open" and not (waiting or member.get("deadline_scope")):
             label += " · result unconfirmed"
         if "stop_requested_at" in member:
             requested = datetime.fromtimestamp(member["stop_requested_at"], timezone.utc).isoformat(timespec="milliseconds")
@@ -598,4 +602,6 @@ def format_swarm_watch(snapshot):
         elif receipts := member.get("writer_receipts"):
             label += " · " + _writer_receipt_summary(receipts)
         lines.append(label)
+        if waiting:
+            lines.append(f"    Request #{waiting['attempt_sequence']} · {format_budget_denial(waiting['denial'])}")
     return plain_output("\n".join(lines))

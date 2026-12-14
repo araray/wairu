@@ -253,6 +253,21 @@ def test_timeline_labels_mixed_feedback_and_keeps_result_content_private():
     assert "private" not in json.dumps(entries) + rendered
 
 
+@pytest.mark.parametrize("field", ["handoff", "active_handoff"])
+def test_timeline_combined_retry_reports_both_projections_without_content(field):
+    entries, _, _ = project_coding_timeline([
+        {"seq": 4, "kind": "attempt.context_rejected", "body": {"step": 2, "request_not_sent": True}},
+        {"seq": 5, "kind": "context.retry.prepared", "body": {
+            "step": 2, "rejection_sequence": 4, field: {"source_ids": ["one", "two"], "text": "private history"},
+            "feedback": {"call": "private tool feedback"},
+        }},
+    ])
+    projection = "active_history" if field == "active_handoff" else "history"
+    assert entries[5]["rejection_sequence"] == 4
+    assert entries[5]["context_retry"] == {"projection": projection, "source_messages": 2, "tool_results": 1}
+    assert "private" not in json.dumps(entries) + format_timeline_entry(entries[5])
+
+
 def test_native_timeline_measures_linked_approval_and_invocation_boundaries():
     tool = {"id": "wire", "name": "run_command"}
     call = {"step": 0, "call_id": "wire"}

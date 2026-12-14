@@ -4,8 +4,9 @@ import asyncio
 import json
 import sqlite3
 from base64 import b64encode
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Annotated
 
@@ -46,11 +47,17 @@ InputFile = Annotated[Path | None, typer.Option(help="A JSON object binding work
 ModelRoute = Annotated[
     str | None, typer.Option(help="Exact INSTANCE:MODEL[?effort=LEVEL] for model and swarm steps.")
 ]
+ReviewRoute = Annotated[
+    list[str] | None, typer.Option("--review-route", help="Grant an additional exact route to workflow reviewers.")
+]
 ModelBudget = Annotated[
     str | None, typer.Option(help="Shared workspace budget for model, swarm and council steps.")
 ]
 CouncilPreset = Annotated[
     str | None, typer.Option(help="Configured NAME or NAME@SHA256 for council steps.")
+]
+CouncilTokens = Annotated[
+    int | None, typer.Option(min=1, help="Council answer tokens per seat, further limited by the budget."),
 ]
 ModelTokens = Annotated[
     int | None,
@@ -150,13 +157,29 @@ async def _prepare(
     model_tokens: int | None,
     council_preset: str | None,
     jobs: int,
+    council_tokens: int | None = None,
+    review_route: list[str] | None = None,
 ) -> dict:
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
     from wairu.sessions.program_sandbox import program_runtime
     from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_darwin import admit_workflow_darwin_binding
+    from wairu.sessions.swarm_routes import canonical_worker_route
     from wairu.sessions.tool_dispatch import _unique_json_fields
-    from wairu.sessions.workflow_models import DEFAULT_OUTPUT_TOKENS, enroll_model, route_parts
-    from wairu.sessions.workflow_plan import MAX_DEFINITION_BYTES, PROGRAM, compile_workflow
+    from wairu.sessions.workflow_models import (
+        DEFAULT_OUTPUT_TOKENS,
+        enroll_model,
+        route_parts,
+        workflow_output_limit,
+    )
+    from wairu.sessions.workflow_plan import (
+        ASK,
+        MAX_DEFINITION_BYTES,
+        PROGRAM,
+        REVIEW,
+        compile_workflow,
+    )
+    from wairu.sessions.workflow_swarms import enroll_review_roles, enroll_review_route
     from wairu.sessions.workflows import WorkflowTools
 
     values = {}
@@ -172,12 +195,23 @@ async def _prepare(
     runtime = build_grimoire_runtime(section.get("grimoire", {}), validate=False)
     grimoire = runtime.grimoire
     ritual_spec = grimoire.get_ritual(ritual)
-    uses_program = any(
-        isinstance(block := (step.model_extra or {}).get("wairu"), dict) and block.get("tool") == PROGRAM
-        for step in ritual_spec.steps
+    typed_steps = [block for step in ritual_spec.steps
+                   if isinstance(block := (step.model_extra or {}).get("wairu"), dict)]
+    typed_tools = [block.get("tool") for block in typed_steps]
+    uses_review_routes = any(
+        block.get("tool") == REVIEW and isinstance(arguments := block.get("arguments"), dict)
+        and {"route", "member_routes"} & arguments.keys()
+        for block in typed_steps
     )
     host = await WorkflowTools.load(Path.cwd().resolve(), config)
+    swarm_review = host.swarm_review_profile if REVIEW in typed_tools else None
+    host = host.for_review(swarm_review)
     model = council = None
+    enrolled_review_routes = {}
+    if review_route and (not model_route or not uses_review_routes):
+        raise ValueError("--review-route needs --model-route and a swarm.review route or member_routes argument")
+    if council_tokens is not None and council_preset is None:
+        raise ValueError("--council-tokens needs --council-preset")
     if any(value is not None for value in (model_route, council_preset, budget, model_tokens)):
         if (
             not budget
@@ -189,44 +223,70 @@ async def _prepare(
             )
         store = _store()
         ledger = BudgetLedger(store.journal, store.workspace)
-    if model_route:
-        instance, model_name, _ = route_parts(model_route)
-        async with _model_client(config_path, instance, model_name) as client:
+    enroll_engines = None
+    async with AsyncExitStack() as clients:
+        if model_route:
+            instance, model_name, _ = route_parts(model_route)
+            client = await clients.enter_async_context(_model_client(config_path, instance, model_name))
+            default_grant = canonical_worker_route(model_route)
+            default_review_route = None
+            output_tokens = model_tokens or DEFAULT_OUTPUT_TOKENS
+            managed_review = REVIEW in typed_tools and ASK not in typed_tools and (
+                getattr(client.get_provider(instance), "requires_explicit_managed_quote", False) is True
+            )
+            if (uses_review_routes or managed_review) and ASK not in typed_tools:
+                limit = await asyncio.to_thread(workflow_output_limit, ledger, budget, output_tokens)
+                default_review_route = await enroll_review_route(client, default_grant, limit)
+                enrolled_review_routes[default_grant] = default_review_route
             model = await asyncio.to_thread(
                 enroll_model,
                 client,
                 ledger,
                 model_route,
                 budget,
-                model_tokens or DEFAULT_OUTPUT_TOKENS,
+                output_tokens,
                 scheduled=jobs > 1,
+                review_route=default_review_route,
             )
-    if council_preset:
-        from wairu.sessions.council import council_effort_catalogs
-        from wairu.sessions.council_presets import council_presets_for_profile, resolve_preset
-        from wairu.sessions.workflow_councils import enroll_council
+            if uses_review_routes:
+                unique = dict.fromkeys(canonical_worker_route(route) for route in (model_route, *(review_route or ())))
+                for grant in unique:
+                    if grant not in enrolled_review_routes:
+                        enrolled_review_routes[grant] = await enroll_review_route(client, grant, model["output_limit"])
+            enroll_engines = partial(admit_workflow_darwin_binding, client, section.get("swarm_darwin", {}), runtime)
+        if council_preset:
+            from wairu.sessions.council import council_effort_catalogs
+            from wairu.sessions.council_presets import council_presets_for_profile, resolve_preset
+            from wairu.sessions.workflow_councils import enroll_council
 
-        presets = await asyncio.to_thread(council_presets_for_profile, config_path, section.get("council", {}))
-        selected = resolve_preset(presets, council_preset)
-        first = selected.seats[0]
-        async with _model_client(config_path, first.provider, first.model) as client:
-            live_efforts = await council_effort_catalogs(client, selected.seats, selected.facilitator)
-            council = await asyncio.to_thread(enroll_council, client, ledger, selected, runtime, budget,
-                                              live_efforts=live_efforts)
-    plan = compile_workflow(
-        ritual_spec,
-        values,
-        host.tools,
-        layer=grimoire.resolve_layer(ritual, "ritual"),
-        runtime=host.digest,
-        model=model,
-        council=council,
-        jobs=jobs,
-        discovery_runtime=host.discovery_digest,
-        program_runtime=await program_runtime() if uses_program else None,
-    )
-    await asyncio.to_thread(host.validate_static_paths, plan)
-    return plan
+            settings = section.get("council", {})
+            presets = await asyncio.to_thread(council_presets_for_profile, config_path, settings)
+            selected = resolve_preset(presets, council_preset)
+            first = selected.seats[0]
+            async with _model_client(config_path, first.provider, first.model) as client:
+                live_efforts = await council_effort_catalogs(client, selected.seats, selected.facilitator)
+                council = await asyncio.to_thread(
+                    enroll_council, client, ledger, selected, runtime, budget,
+                    live_efforts=live_efforts, settings=settings, max_output_tokens=council_tokens,
+                )
+        plan = compile_workflow(
+            ritual_spec,
+            values,
+            host.tools,
+            layer=grimoire.resolve_layer(ritual, "ritual"),
+            runtime=host.digest,
+            model=model,
+            council=council,
+            swarm_review=swarm_review,
+            enroll_review_roles=lambda choices: enroll_review_roles(runtime, host, choices),
+            enrolled_review_routes=enrolled_review_routes,
+            enroll_review_engines=enroll_engines,
+            jobs=jobs,
+            discovery_runtime=host.discovery_digest,
+            program_runtime=await program_runtime() if PROGRAM in typed_tools else None,
+        )
+        await asyncio.to_thread(host.validate_static_paths, plan)
+        return plan
 
 
 @app.command()
@@ -238,10 +298,13 @@ def plan(
     budget: ModelBudget = None,
     model_tokens: ModelTokens = None,
     council_preset: CouncilPreset = None,
+    council_tokens: CouncilTokens = None,
     jobs: Jobs = 1,
+    review_route: ReviewRoute = None,
 ) -> None:
     """Validate and show the graph without creating a workflow or executing tools."""
-    _operate(_prepare, ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs)
+    _operate(_prepare, ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs,
+             council_tokens=council_tokens, review_route=review_route)
 
 
 @app.command("open")
@@ -254,13 +317,16 @@ def open_workflow(
     budget: ModelBudget = None,
     model_tokens: ModelTokens = None,
     council_preset: CouncilPreset = None,
+    council_tokens: CouncilTokens = None,
     jobs: Jobs = 1,
+    review_route: ReviewRoute = None,
 ) -> None:
     """Pin a validated plan and return its durable run ID before executing tools."""
 
     async def admit():
         definition = await _prepare(
-            ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs
+            ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs,
+            council_tokens=council_tokens, review_route=review_route,
         )
         _require_preview(definition, expect)
         return await asyncio.to_thread(_store().open, definition)
@@ -324,6 +390,16 @@ async def step_scheduled_workflow(workflows, workflow, cursor, config_path, **ca
     return await drive_workflow(workflows, workflow, config, config_path, cursor=cursor, **captures)
 
 
+def _retry_selection(value, label, syntax, *, limit=2**63 - 1):
+    if value is None:
+        return None
+    step, _, number = value.rpartition(":")
+    if (not step or not number.isascii() or not number.isdecimal()
+            or len(number) > len(str(limit)) or not 0 < int(number) <= limit):
+        raise typer.BadParameter(f"Choose a workflow step and a positive {label} as {syntax}")
+    return step, int(number)
+
+
 @app.command()
 def run(
     ctx: typer.Context, workflow: str, worker_trace_dir: WorkerTraceDir = None,
@@ -331,16 +407,35 @@ def run(
     trace_context: WorkflowTraceContext = False, trace_worker_http_bodies: WorkerTraceBodies = None,
     trace_council_http_bodies: CouncilTraceBodies = None,
     model_trace_dir: ModelTraceDir = None, trace_model_http_bodies: ModelTraceBodies = None,
+    retry_review: Annotated[str | None, typer.Option(
+        help="Allow a new provider request for one unconfirmed reviewer as STEP:MEMBER.",
+    )] = None,
+    retry_council: Annotated[str | None, typer.Option(
+        help="Allow a new attempt for one unconfirmed Council request as STEP:START.",
+    )] = None,
+    retry_model: Annotated[str | None, typer.Option(
+        help="Allow a resend of a pending model request as STEP:ATTEMPT.",
+    )] = None,
 ) -> None:
     """Run ready steps and resume the same workflow after interruption or approval."""
 
+    retry = _retry_selection(retry_review, "reviewer ordinal", "STEP:MEMBER", limit=999)
+    council = _retry_selection(retry_council, "Council start sequence", "STEP:START")
+    model = _retry_selection(retry_model, "model attempt number", "STEP:ATTEMPT")
+    if sum(choice is not None for choice in (retry, council, model)) > 1:
+        raise typer.BadParameter("Authorize one workflow provider retry at a time")
     report = _operate(
         drive_workflow, _store(), workflow, _config(ctx), (ctx.obj or {}).get("config_path"),
+        **({"review_retry": retry} if retry else {}),
+        **({"council_retry": council} if council else {}),
+        **({"model_retry": model} if model else {}),
         **workflow_captures(worker_trace_dir, council_trace_dir, trace_http, trace_context, trace_worker_http_bodies,
                             trace_council_http_bodies=trace_council_http_bodies, model_dir=model_trace_dir,
                             trace_model_http_bodies=trace_model_http_bodies),
     )
-    if report["state"] in ("failed", "partial", "cancelled"):
+    if report["state"] in ("failed", "partial", "cancelled", "recovery_pending") or any(
+        step.get("recovery_pending") for step in report["steps"].values()
+    ):
         raise typer.Exit(1)
 
 
@@ -428,7 +523,8 @@ def traces(workflow: str, step: str) -> None:
         scope, saved = workflow_model_traces(_store(), workflow, step)
         captures = []
         for capture in saved:
-            row = {"run_id": capture.binding.run_id, "at": capture.at}
+            row = {"run_id": capture.binding.run_id, "at": capture.at,
+                   "start_sequence": capture.binding.workflow_model["start_sequence"]}
             try:
                 with open_capture(capture.path, binding=capture.binding):
                     row.update(state="available", path=str(capture.path))
@@ -551,7 +647,9 @@ def create_schedule(
     budget: ModelBudget = None,
     model_tokens: ModelTokens = None,
     council_preset: CouncilPreset = None,
+    council_tokens: CouncilTokens = None,
     jobs: Jobs = 1,
+    review_route: ReviewRoute = None,
     cron: Cron = None,
     rrule: RRule = None,
     webhook_env: WebhookEnv = None,
@@ -567,7 +665,8 @@ def create_schedule(
 
         webhook = enroll_webhook(webhook_env, approvals=notify_approvals) if webhook_env is not None else None
         definition = await _prepare(
-            ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs
+            ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs,
+            council_tokens=council_tokens, review_route=review_route,
         )
         _require_preview(definition, expect)
         return await asyncio.to_thread(local_schedules().create, definition, rule, approval_ttl, webhook=webhook)

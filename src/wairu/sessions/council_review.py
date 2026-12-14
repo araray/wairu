@@ -35,6 +35,7 @@ from wairu.sessions.council_decision import (
     stable_round_evidence,
     terminal_seal,
 )
+from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
 from wairu.sessions.council_evidence_requests import REQUEST_PROTOCOL, sealed_requests
 from wairu.sessions.council_findings import has_checked_grants, has_checked_values, validate_checked_grants
 from wairu.sessions.council_research import MIXED_RESEARCH_PROTOCOL, RESEARCH_PROTOCOL
@@ -137,6 +138,7 @@ _STREAM_TRANSPORTS = {
 }
 OWNER_VERSIONS = frozenset(range(3, BALLOT_RETRY_VERSION + 1))
 QUEUE_RECOVERY = "owner.queue_recovered"
+REQUEST_BUDGET_WAIT = "request.awaiting_budget"
 
 
 def pause_council(writer, number, revision, seal, after=0, operation=None):
@@ -269,7 +271,8 @@ class CouncilReview:
         ):
             raise ValueError("Recorded council stability policy requires automatic standalone voting")
         stability_history = []
-        for seal in self.seals:
+        seals = self.seals
+        for seal in seals:
             body = seal["body"]
             if body.get("decision", {}).get("stop_reason") == TRANSPORT_FAILURE_STOP and (
                 not (generation or {}).get("stop_on_transport_failure")
@@ -277,6 +280,10 @@ class CouncilReview:
             ):
                 raise ValueError("Recorded council stop differs from its admitted policy")
             decision = body.get("decision", {})
+            if decision.get("stop_reason") == RANKED_SEARCH_REVOKED:
+                if not self.workflow_owned or seal["seq"] != seals[-1]["seq"]:
+                    raise ValueError("A ranked-search revocation ends the workflow Council")
+                terminal_seal(body, self.opened["round_limit"])
             stability_history.append(decision)
             expected = (stable_round_evidence(stability_history, stable_rounds)
                         if body["round"] < self.opened["round_limit"] else None)
@@ -285,7 +292,7 @@ class CouncilReview:
                 raise ValueError("Recorded stability stop differs from its preceding sealed rounds")
             if expected is not None:
                 terminal_seal(body, self.opened["round_limit"])
-        if any(seal["body"]["decision"].get("stop_reason") == STABLE_ROUND_STOP for seal in self.seals[:-1]):
+        if any(seal["body"]["decision"].get("stop_reason") == STABLE_ROUND_STOP for seal in seals[:-1]):
             raise ValueError("A settled council cannot continue beyond its stability stop")
         if "council_output_token_limit" in self.opened:
             limit = self.opened["council_output_token_limit"]
@@ -1052,6 +1059,10 @@ class CouncilReview:
             "unconfirmed": self.unconfirmed(),
             "events": self.events,
         }
+        if waiting := self.waiting_for_budget(report["unconfirmed"]):
+            report["budget_waiting"] = waiting
+            starts = {entry["started_seq"] for entry in waiting}
+            report["unconfirmed"] = [entry for entry in report["unconfirmed"] if entry["started_seq"] not in starts]
         if (self.writer and report["unconfirmed"]
                 and (self.opened.get("generation_policy") or {}).get("hold_read_timeouts")):
             timed_out = self.read_timeout_starts(report["unconfirmed"])
@@ -1316,6 +1327,23 @@ class CouncilReview:
                 if item["started_seq"] not in self.replayable_phase_roots
                 and (key not in self.recovered or self.recovered[key].start["seq"] != item["started_seq"])]
 
+    def waiting_for_budget(self, pending: list[dict]) -> list[dict]:
+        from wairu.sessions.spending import valid_budget_denial
+
+        starts = {item["started_seq"]: item for item in pending}
+        waiting = {}
+        for event in self.pending_events():
+            if event["kind"] != REQUEST_BUDGET_WAIT:
+                continue
+            body = event["body"]
+            if (not self.workflow_owned or body.keys() != {"started_seq", "denial"}
+                    or type(sequence := body["started_seq"]) is not int or not 1 < sequence < event["seq"]
+                    or not valid_budget_denial(body["denial"]) or body["denial"]["scope"] != "workspace"):
+                raise ValueError("Invalid Council request budget wait")
+            if sequence in starts:
+                waiting[sequence] = {**starts[sequence], "denial": body["denial"]}
+        return list(waiting.values())
+
     @property
     def undispatched_retry(self) -> dict | None:
         last = self.events[-1]
@@ -1323,6 +1351,36 @@ class CouncilReview:
         if last["kind"] == "owner.retry_authorized" and body.get("selected_request"):
             return {"through_seq": body["through_seq"], "request": body["requests"][0],
                     **({"http_read_timeout": body["http_read_timeout"]} if "http_read_timeout" in body else {})}
+        return None
+
+    def unadmitted_workflow_retry(self, *, cursor=None) -> dict | None:
+        """Recover the exact selected replacement on either side of its start receipt."""
+        if not self.workflow_owned or self.writer is None:
+            return None
+        from wairu.sessions.workflow_council_binding import require_council_open, unreserved_council_request_in
+
+        writer, opened = self.writer, self.opened
+        events = self.eligible_events()
+        pending = {(row["role"], row["seat"]): row for row in self.unconfirmed()}
+        starts = {event["seq"]: event for event in events}
+        with writer.journal.transaction() as db:
+            db.execute("BEGIN")
+            for event in reversed(events):
+                authorization = event["body"]
+                if (event["kind"] != "owner.retry_authorized" or not authorization.get("selected_request")
+                        or (cursor is not None and authorization["through_seq"] != cursor)):
+                    continue
+                [request] = authorization["requests"]
+                if event["seq"] == self.events[-1]["seq"]:
+                    return self.undispatched_retry
+                replacement = pending.get((request["role"], request["seat"]))
+                if (replacement is None or replacement["started_seq"] <= event["seq"]
+                        or replacement["attempt"] != request["attempt"] + 1):
+                    continue
+                require_council_open(db, writer, opened["workflow"], opened)
+                if unreserved_council_request_in(db, writer, opened["budget_id"],
+                                                 starts[replacement["started_seq"]], replacement):
+                    return {"through_seq": authorization["through_seq"], "request": request, "replacement": replacement}
         return None
 
     def read_timeout_starts(self, requests):
@@ -1352,7 +1410,7 @@ class CouncilReview:
                     numbers[key] = max(numbers.get(key, 1), body["attempt"] + 1)
         return numbers
 
-    async def recover_queued(self, writer: JournalWriter) -> None:
+    async def recover_queued(self, writer: JournalWriter, *, before_dispatch=None) -> None:
         """Retire proved unsent starts while the successor holds the Council lease."""
         pending = self.unconfirmed()
         if not pending:
@@ -1363,6 +1421,8 @@ class CouncilReview:
         ) for row in pending}
 
         def eligible(db):
+            if before_dispatch is not None:
+                return before_dispatch(db, pending)
             return queued_requests_before_dispatch_in(db, writer.workspace, writer.id, members)
 
         def observe():
@@ -1375,6 +1435,8 @@ class CouncilReview:
         boundary = self.active_boundary() or {"round": len(self.seals) + 1, "brief_revision": 1}
         body = {"round": boundary["round"], "brief_revision": boundary["brief_revision"], "through_seq": writer.tail,
                 "requests": [row for row in pending if row["started_seq"] in proved]}
+        if before_dispatch is not None:
+            body["proof"] = "no_reservation"
 
         def confirm(db):
             if not proved <= eligible(db):
@@ -1400,6 +1462,8 @@ class CouncilReview:
                     "A council request has an unconfirmed outcome. Inspect it, then explicitly authorize --retry-unknown-at with the current journal cursor."
                 )
             return
+        if self.workflow_owned and request is None:
+            raise ValueError("Choose one pending workflow Council request")
         if intent is not None:
             accepted = self.command_event(intent["operation"])
             if not accepted or accepted["kind"] != "owner.decided":
@@ -1415,7 +1479,9 @@ class CouncilReview:
                 if http_read_timeout is not None and event["body"].get("http_read_timeout") != http_read_timeout:
                     raise ValueError("Retry read timeout changed. Use the timeout from the recorded retry.")
                 if request is not None:
-                    if event["seq"] != writer.tail:
+                    if event["seq"] != writer.tail and not await asyncio.to_thread(
+                        self.unadmitted_workflow_retry, cursor=cursor,
+                    ):
                         raise ValueError("Stale retry cursor. Inspect the current outcome before retrying.")
                     selected = event["body"]["requests"][0]
                     return selected["role"], selected["seat"]
@@ -1434,7 +1500,9 @@ class CouncilReview:
         ):
             raise ValueError("A retry read timeout requires a selected seat with a recorded provider read timeout")
         if request is not None:
-            phase = await asyncio.to_thread(council_phase_retry, self, pending, request, cursor)
+            phase = None if self.workflow_owned else await asyncio.to_thread(
+                council_phase_retry, self, pending, request, cursor,
+            )
             if phase:
                 at = await writer.record(f"retry-phase-{cursor}", COUNCIL_PHASE_RETRY, phase)
                 self.events.append({"kind": COUNCIL_PHASE_RETRY, "body": phase, "seq": at})
@@ -1458,7 +1526,16 @@ class CouncilReview:
             body["http_read_timeout"] = http_read_timeout
         if active := self.active_boundary():
             body.update(round=active["round"], brief_revision=active["brief_revision"])
-        await writer.record(f"retry-{cursor}", "owner.retry_authorized", body)
+
+        def check_workflow_retry(db):
+            from wairu.sessions.workflow_council_binding import require_workflow_council_retry
+
+            require_workflow_council_retry(db, writer, self.opened, cursor, pending[0])
+
+        await writer.record(
+            f"retry-{cursor}", "owner.retry_authorized", body,
+            before_insert=check_workflow_retry if self.workflow_owned else None,
+        )
         self.events.append({"kind": "owner.retry_authorized", "body": body, "seq": writer.tail})
         if request is not None:
             return pending[0]["role"], pending[0]["seat"]

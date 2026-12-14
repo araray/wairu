@@ -2333,6 +2333,388 @@ main()
     }))
 
 
+@pytest.mark.parametrize(("available", "guarded"), [
+    pytest.param(True, False, id="serving-cut"),
+    pytest.param(False, False, id="saved-fallback"),
+    pytest.param(True, True, id="guarded-serving-cut"),
+])
+def test_headless_rolling_tokenizer_survives_restart(tmp_path, available, guarded):
+    from llmcore.context.native_input import measure_native_input
+
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.trace_timeline import inspect_timeline
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    marker = "VERIFIER-SOURCE-42"
+    for name, output in (("history", "early " * 2100 + marker + " tail" * 700),
+                         ("check", "latest check succeeded " + "detail " * 500)):
+        (workspace / f"{name}.py").write_text(
+            'from pathlib import Path\n'
+            f'with Path("{name}.runs").open("a") as count: count.write("once\\n")\n'
+            f'print({output!r})\n'
+        )
+    task = "Run the history and current checks, then retrieve the verifier's exact marker."
+    serving_window = 13_300
+    reserve = 500
+    tokenizer_calls = []
+
+    def count(body):
+        return measure_native_input(body)[0] + 4600
+
+    def tokenize(body):
+        tokenizer_calls.append(body)
+        assert body["model"] == fixture.MODEL
+        if not available and fixture.native_feedback(body["messages"], "check"):
+            return fixture.HttpFailure(501, {"message": "Tokenizer unavailable"})
+        return {"count": count(body), "max_model_len": serving_window}
+
+    class Script:
+        lock = Lock()
+
+        def __init__(self):
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if feedback := fixture.native_feedback(messages, "page"):
+                assert marker in json.loads(feedback[-1][1])["data"]
+                return "Recovered the exact historical verifier marker."
+            if active := fixture.native_feedback(messages, "check"):
+                assert "latest check succeeded" in active[-1][1]
+                if not available:
+                    assert marker in fixture.native_feedback(messages, "history")[-1][1]
+                    return "Kept the verifier result with local token estimates."
+                if count(body) > serving_window - reserve:
+                    return fixture.HttpFailure(400, {"code": "context_length_exceeded"})
+                quote = next(json.loads(line) for item in messages for line in (item["content"] or "").splitlines()
+                             if line.startswith("{") and '"saved_command":' in line)
+                assert quote["result_for"] == "history" and marker not in quote["head"] + quote["tail"]
+                return "page", "read_saved_command", {
+                    "ref": quote["saved_command"], "part": "feedback", "offset": self.offset, "limit": len(marker),
+                }
+            if evidence := fixture.native_feedback(messages, "history"):
+                assert count(body) < serving_window - reserve
+                self.offset = evidence[-1][1].encode().index(marker.encode())
+                return "check", "run_command", {"command": shlex.join([sys.executable, "check.py"])}
+            return "history", "run_command", {"command": shlex.join([sys.executable, "history.py"])}
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    assert entry.is_file()
+    script = Script()
+    event = "context.headless_compacted" if available else "context.headless_tokenizer_fallback"
+    cut = f"""
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+record = CodingReceipts.add
+async def stop(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == {event!r} and kwargs.get('step') == 2:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = stop
+main()
+"""
+    with fixture.serve(script, tokenize=tokenize) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        with profile.open("a") as settings:
+            settings.write('\n[providers.serving]\ntype="vllm"\ntransport="httpx"\n'
+                           f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\n'
+                           'fallback_context_length=32768\nrendered_chat_tokenizer="auto"\n'
+                           f'[context_management]\nreserved_response_tokens={reserve}\n'
+                           '[wairu.compaction]\nkeep_recent=1\nheadless_threshold_tokens=16000\n'
+                           'headless_reopen_shell_commands=true\nheadless_tokenizer="provider"\n')
+        common = [*flags[:2], "--engine", "lite", "--provider", "serving", "--model", fixture.MODEL,
+                  "--allowed-tools", "run_command,read_saved_command", "--output-format", "jsonl"]
+        admission = []
+        if guarded:
+            cards = tmp_path / "cards"
+            cards.mkdir()
+            (cards / "serving.json").write_text(json.dumps({
+                "provider": "serving", "model_id": fixture.MODEL, "model_type": "chat",
+                "context": {"max_input_tokens": 32768, "max_output_tokens": 2048},
+                "pricing": {"per_million_tokens": {"input": 1, "output": 2}},
+            }))
+            with profile.open("a") as settings:
+                settings.write('auto="literal"\nreactive=true\n'
+                               f'[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n')
+            code, expired, output, error = fixture.invoke(
+                entry, [*flags[:2], "budget", "create", "--usd", "1", "--max-output-tokens", "100"], env, workspace, 30,
+            )
+            assert code == 0 and not expired, error
+            budget = json.loads(output)["budget_id"]
+            admission = ["--budget", budget]
+        stopped = fixture.invoke(
+            sys.executable, ["-B", "-c", cut, *common, *admission, "--record-turn", "-p", task], env, workspace, 40,
+        )
+        assert stopped[:2] == (-signal.SIGKILL, False) and len(script.requests) == 2, (stopped[2:], script.failures)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        prior_counts = len(tokenizer_calls)
+        profile.write_text(profile.read_text().replace('headless_tokenizer="provider"', 'headless_tokenizer="local"'))
+        trace = tmp_path / "resume.jsonl"
+        code, expired, output, error = fixture.invoke(
+            entry, [*common, "--resume-turn", turn["id"], "--trace-file", str(trace)], env, workspace, 40,
+        )
+        if guarded and code == 0:
+            budget_code, budget_expired, budget_output, budget_error = fixture.invoke(
+                entry, [*flags[:2], "budget", "show", budget, "--attempts"], env, workspace, 30,
+            )
+            assert budget_code == 0 and not budget_expired, budget_error
+            attempts = json.loads(budget_output)["attempts"]
+            assert len(attempts) == len(script.requests) == 4 and {attempt["state"] for attempt in attempts} == {"settled"}
+    assert code == 0 and not expired and not script.failures, (output, error, script.failures)
+    assert (workspace / "history.runs").read_text() == (workspace / "check.runs").read_text() == "once\n"
+    frames = [json.loads(line) for line in output.splitlines()]
+    [decision] = [frame for frame in frames if frame["type"] == event and frame["step"] == 2]
+    assert decision["replayed"]
+    timeline = inspect_timeline([trace], journal=journal, workspace=str(workspace))["events"]
+    assert not any(row["kind"] == "attempt.context_rejected" for row in timeline)
+    [record] = [row for row in timeline if row["kind"] == event and row["step"] == 2]
+    if available:
+        assert len(script.requests) == 4
+        assert record["tokenizer_window"] == serving_window and record["tokenizer_reserve"] == reserve
+        assert record["before_tokens"] > record["watermark_tokens"] == serving_window - reserve >= record["after_tokens"]
+        projected = tokenizer_calls[prior_counts - 1]
+        assert script.requests[2]["body"]["messages"] == projected["messages"]
+        assert script.requests[2]["body"]["tools"] == projected["tools"]
+        assert sum(bool(fixture.native_feedback(body["messages"], "check")) for body in tokenizer_calls[:prior_counts]) == 2
+        assert all(fixture.native_feedback(body["messages"], "page") for body in tokenizer_calls[prior_counts:])
+    else:
+        assert record["reason"] == "unavailable" and len(tokenizer_calls) == prior_counts and len(script.requests) == 3
+
+
+@pytest.mark.parametrize(("barrier", "file_read", "guarded"), [
+    pytest.param("context.retry.prepared", False, False, id="reactive"),
+    pytest.param("context.headless_compacted", False, False, id="combined-before-offload"),
+    pytest.param("feedback.offloaded", False, False, id="active-shell"),
+    pytest.param("feedback.offloaded", True, False, id="active-file"),
+    pytest.param("feedback.offloaded", "batch", False, id="active-batch"),
+    pytest.param("feedback.offloaded", False, True, id="guarded-active-shell"),
+])
+def test_vllm_serving_count_preserves_active_evidence_after_restart(tmp_path, barrier, file_read, guarded):
+    from llmcore.context.native_input import measure_native_input
+
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.trace_timeline import inspect_timeline
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    marker = "COMPILER-FAILURE-873"
+    batched = file_read == "batch"
+    previous = barrier != "feedback.offloaded"
+    reactive = barrier == "context.retry.prepared"
+    report_text = "detail " * 780 + marker + " tail" * 980
+    if batched:
+        report_text = "detail " * 320 + marker + " tail" * 360
+        (workspace / "companion.txt").write_text("detail " * 545)
+    commands = ({"history": "earlier " * 1450} if previous else {}) | ({"check": report_text} if not file_read else {})
+    for name, output in commands.items():
+        (workspace / f"{name}.py").write_text(
+            'from pathlib import Path\n'
+            f'with Path("{name}.runs").open("a") as count: count.write("once\\n")\n'
+            f'print({output!r})\n'
+        )
+    source = workspace / "report.txt"
+    if file_read:
+        source.write_text(report_text)
+    window = 32768
+    reserve = 500
+    task = ("Read the local report and retrieve its exact compiler failure." if file_read
+            else "Run the local checks and report the exact compiler failure.")
+
+    class Script:
+        lock = Lock()
+
+        def __init__(self):
+            self.requests, self.failures = [], []
+            self.probes = []
+            self.allowance = None
+
+        @staticmethod
+        def check():
+            if batched:
+                return "check", "read_file_ranges", {"ranges": [{"path": "report.txt", "limit": 1},
+                                                                {"path": "companion.txt", "limit": 1}]}
+            if file_read:
+                return "check", "read_file", {"path": "report.txt"}
+            return "check", "run_command", {"command": shlex.join([sys.executable, "check.py"])}
+
+        def measure(self, body):
+            messages = body["messages"]
+            estimated, _ = measure_native_input(body)
+            last = next((row for row in reversed(messages) if row["role"] == "tool"), {})
+            if last.get("tool_call_id") != "check":
+                return estimated
+            if self.allowance is None:
+                without_feedback = [{**row, "content": ""} if row is last else row for row in messages]
+                allowance = measure_native_input({**body, "messages": without_feedback})[0]
+                if previous:
+                    without_history = [row for row in messages if row.get("tool_call_id") != "history"
+                                       and not any(tool.get("id") == "history" for tool in row.get("tool_calls") or [])]
+                    allowance = min(allowance, measure_native_input({**body, "messages": without_history})[0]) - 1
+                else:
+                    allowance += 1024  # Leave room for the indexed preview of the active result.
+                self.allowance = allowance
+                self.original_estimate = estimated
+                self.serving_input = estimated + window - allowance - (0 if reactive else reserve)
+                if batched:
+                    page = json.loads(last["content"])["results"][0]
+                    self.match_offset = "\n".join(page["lines"]).encode().index(marker.encode())
+                else:
+                    self.match_offset = last["content"].encode().index(marker.encode())
+            return estimated + window - self.allowance - (0 if reactive else reserve)
+
+        def tokenize(self, body):
+            self.probes.append(body)
+            return {"count": self.measure(body), "max_model_len": window}
+
+        def answer(self, body):
+            messages = body["messages"]
+            feedback = [row for row in messages if row.get("role") == "tool"]
+            if not feedback:
+                if previous:
+                    return "history", "run_command", {"command": shlex.join([sys.executable, "history.py"])}
+                return self.check()
+            latest = feedback[-1]
+            if latest["tool_call_id"] == "history":
+                return self.check()
+            if latest["tool_call_id"] == "page":
+                assert json.loads(latest["content"])["data"] == marker
+                return "Recovered the exact compiler failure."
+            assert latest["tool_call_id"] == "check"
+            measured = self.measure(body)
+            if measured > window - (0 if reactive else reserve):
+                return fixture.HttpFailure(400, {
+                    "type": "BadRequestError", "param": "input_tokens", "code": 400,
+                    "message": f"This model's maximum context length is {window} tokens. However, your prompt contains "
+                               f"{measured} input tokens, which exceeds this limit even without any output tokens.",
+                })
+            assert marker not in latest["content"]
+            if file_read:
+                excerpt = json.loads(latest["content"])
+                if batched:
+                    assert excerpt["ranges"][0]["path"] == "report.txt" and excerpt["unavailable_batch_indices"] == []
+                    coordinate = {"batch_index": 1, "batch_byte_offset": self.match_offset}
+                else:
+                    coordinate = {"offset": self.match_offset}
+                return "page", "read_saved_text", {"ref": excerpt["saved_text"], "limit": len(marker), **coordinate}
+            artifact = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", latest["content"])[1]
+            return "page", "read_tool_output", {"artifact_id": artifact, "find": marker, "limit": len(marker)}
+
+    cut = f"""
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+record = CodingReceipts.add
+async def stop(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == {barrier!r} and kwargs.get('step') == {2 if previous else 1}:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = stop
+main()
+"""
+    script = Script()
+    entry = Path(sys.executable).with_name("wairu-next")
+    assert entry.is_file()
+    with fixture.serve(script, tokenize=script.tokenize) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        with profile.open("a") as settings:
+            if batched:
+                settings.write('\n[wairu.plugins.files]\nbatch_reads=true\n')
+            settings.write('\n[providers.serving]\ntype="vllm"\ntransport="httpx"\n'
+                           f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\n'
+                           f'fallback_context_length={window}\nrendered_chat_tokenizer="auto"\n'
+                           f'[context_management]\nreserved_response_tokens={reserve}\n'
+                           '[wairu.compaction]\nauto="literal"\nkeep_recent=1\n')
+            if reactive or guarded:
+                settings.write('reactive=true\n')
+            if not reactive:
+                settings.write('headless_threshold_tokens=16000\nheadless_tokenizer="provider"\n')
+            if file_read:
+                settings.write('headless_reopen_text_reads=true\n')
+        admission = []
+        if guarded:
+            cards = tmp_path / "cards"
+            cards.mkdir()
+            (cards / "serving.json").write_text(json.dumps({
+                "provider": "serving", "model_id": fixture.MODEL, "model_type": "chat",
+                "context": {"max_input_tokens": window, "max_output_tokens": 2048},
+                "pricing": {"per_million_tokens": {"input": 1, "output": 2}},
+            }))
+            with profile.open("a") as settings:
+                settings.write(f'[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n')
+            code, expired, output, error = fixture.invoke(
+                entry, [*flags[:2], "budget", "create", "--usd", "1", "--max-output-tokens", "100"], env, workspace, 30,
+            )
+            assert code == 0 and not expired, error
+            budget = json.loads(output)["budget_id"]
+            admission = ["--budget", budget]
+        tools = ("read_file_ranges,read_saved_text" if batched else "read_file,read_saved_text" if file_read
+                 else "run_command,read_tool_output")
+        common = [*flags[:2], "--engine", "lite", "--provider", "serving", "--model", fixture.MODEL,
+                  "--allowed-tools", tools, "--output-format", "jsonl"]
+        stopped = fixture.invoke(
+            sys.executable, ["-B", "-c", cut, *common, *admission, "--record-turn", "-p", task], env, workspace, 40,
+        )
+        assert stopped[:2] == (-signal.SIGKILL, False) and len(script.requests) == 1 + previous + reactive, (stopped[2:], script.failures)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        if file_read:
+            source.write_text("Different working copy after restart.\n")
+        if not reactive:
+            with profile.open("a") as settings:
+                settings.write('headless_tokenizer_offload_feedback=false\n')
+        trace = tmp_path / "resume.jsonl"
+        code, expired, output, error = fixture.invoke(
+            entry, [*common, "--resume-turn", turn["id"], "--trace-file", str(trace)], env, workspace, 40,
+        )
+        if guarded and code == 0:
+            budget_code, budget_timeout, budget_output, budget_error = fixture.invoke(
+                entry, [*flags[:2], "budget", "show", budget, "--attempts"], env, workspace, 30,
+            )
+            assert budget_code == 0 and not budget_timeout, budget_error
+            attempts = json.loads(budget_output)["attempts"]
+            assert len(attempts) == len(script.requests) == 3 and {attempt["state"] for attempt in attempts} == {"settled"}
+    assert code == 0 and not expired and not script.failures, (output, error, script.failures)
+    assert len(script.requests) == 3 + previous + reactive
+    assert all((workspace / f"{name}.runs").read_text() == "once\n" for name in commands)
+    assert json.loads(output.splitlines()[-1])["result"]["response"] == "Recovered the exact compiler failure."
+    report = inspect_timeline([trace], journal=journal, workspace=str(workspace))
+    if reactive:
+        [rejection] = [row["context_rejection"] for row in report["events"] if row["kind"] == "attempt.context_rejected"]
+        assert rejection["input_tokens"] == script.original_estimate < window - rejection["reserved_tokens"]
+        assert rejection["serving_input_tokens"] == script.serving_input > rejection["serving_context_window"] == window
+        [retry] = [row["body"] for row in journal.replay(str(workspace), "coding", turn["id"])
+                   if row["kind"] == "context.retry.prepared"]
+        assert retry["feedback"].keys() == {"check"} and retry["handoff"]["source_ids"]
+    else:
+        assert not any(row["kind"] == "attempt.context_rejected" for row in report["events"])
+        [offload] = [row for row in report["events"] if row["kind"] == "feedback.offloaded"]
+        serving = offload["feedback_offload"]["serving"]
+        [pressure] = [row for row in report["events"] if row["sequence"] == serving["pressure_sequence"]]
+        assert pressure["kind"] == ("context.headless_compacted" if previous else "context.headless_compaction_skipped")
+        assert serving["before_tokens"] > window - reserve >= serving["after_tokens"]
+        [accepted_probe] = [body for body in script.probes if any(row.get("tool_call_id") == "check"
+                            and ("saved_text" if file_read else "Use read_tool_output") in row.get("content", "")
+                            for row in body["messages"]) and script.measure(body) == serving["after_tokens"]]
+        assert script.requests[1 + previous]["body"]["messages"] == accepted_probe["messages"]
+
+
 @pytest.mark.parametrize("watermark", ["tokens", "bytes", "both", "keep-recent"])
 def test_headless_compaction_tracks_reasoning_replay_without_losing_the_verifier(tmp_path, monkeypatch, watermark):
     from benchmarks import replacement as fixture
@@ -3035,6 +3417,148 @@ def _call(ident, name, arguments):
 
 
 @pytest.mark.parametrize("routes", ["budgeted"], indirect=True)
+@pytest.mark.parametrize("limit", [1, 2])
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
+def test_headless_retry_keeps_its_budget_and_history_after_two_refusals(routes, monkeypatch, limit):
+    from dataclasses import replace
+
+    from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch
+    from llmcore.memory import context_builder
+    from llmcore.memory.manager import MemoryManager
+
+    from wairu.sessions.journal import default_journal
+
+    config, calls = routes
+    workspace = config.parent
+    with config.open("a") as profile:
+        profile.write(
+            '\n[wairu.protocol]\ndirect_input_window_preflight=true\n'
+            '\n[wairu.compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n'
+            f'max_context_retries={limit}\n'
+        )
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=32000))
+    for name in ("earlier", "later"):
+        (workspace / f"{name}.py").write_text(
+            'from pathlib import Path\n'
+            f'with Path("{name}-runs").open("a") as f: f.write("once\\n")\n'
+            f'print("{name.upper()}-FACT", "noise " * 1170, "{name.upper()}-END")\n'
+        )
+    (workspace / "current.txt").write_text("Current local evidence.\n")
+    prompt = "Verify the local observations and keep the earlier fact."
+
+    async def reply(wire, _message):
+        messages = wire["messages"]
+        assert any(row["role"] == "user" and row["content"] == prompt for row in messages)
+        feedback = [row for row in messages if row["role"] == "tool"]
+        active = feedback[-1]["tool_call_id"] if feedback else None
+        if active is None:
+            return _call("earlier", "run_command", {"command": shlex.join([sys.executable, "earlier.py"])})
+        if active == "earlier":
+            return _call("current", "read_file_lines", {"path": "current.txt"})
+        assert not any(row["tool_call_id"] == "earlier" for row in feedback)
+        assert "EARLIER-FACT" in json.dumps(messages)
+        if active == "current":
+            return _call("later", "run_command", {"command": shlex.join([sys.executable, "later.py"])})
+        assert active == "later" and "Use read_tool_output with artifact" in feedback[-1]["content"]
+        return {"role": "assistant", "content": "Verified both observations."}
+
+    calls.scripted_reply = reply
+    calls.stream_workers = True
+    check = ContextRecoveryDispatch.check
+    window = workspace / "native-window"
+
+    def check_window(self, body, **kwargs):
+        pending = next((row.get("tool_call_id") for row in reversed(body["messages"]) if row["role"] == "tool"), None)
+        if pending == "current":
+            if not window.exists():
+                original = check(replace(self, policy=ContextRecovery()), body, **kwargs)
+                window.write_text(str(original.input_tokens + original.reserved_tokens - 1))
+            self = replace(self, context_window=int(window.read_text()))
+        return check(self, body, **kwargs)
+
+    prepare = context_builder.build_context_payload
+    preparation_window = workspace / "preparation-window"
+
+    async def prepare_window(**kwargs):
+        required = set(kwargs["required_tool_result_ids"])
+        if any(row.id in required and row.tool_call_id == "later" for row in kwargs["session"].messages):
+            if not preparation_window.exists():
+                full = await prepare(**kwargs)
+                reserve = full.max_tokens_for_model - full.available_context_tokens
+                preparation_window.write_text(str(full.mandatory_input_tokens + reserve - 1))
+            kwargs["max_model_tokens"] = int(preparation_window.read_text())
+        return await prepare(**kwargs)
+
+    monkeypatch.setattr(ContextRecoveryDispatch, "check", check_window)
+    monkeypatch.setattr(context_builder, "build_context_payload", prepare_window)
+    record = JournalWriter.record
+    ctx = multiprocessing.get_context("fork")
+    reached = ctx.Event()
+    stop_at = 2
+
+    async def stop_after_retry(self, command, kind, body, **kwargs):
+        sequence = await record(self, command, kind, body, **kwargs)
+        if kind == "context.retry.prepared" and body["step"] == stop_at:
+            reached.set()
+            await asyncio.Event().wait()
+        return sequence
+
+    def interrupt_after_retry(args):
+        reached.clear()
+        with monkeypatch.context() as cut:
+            cut.setattr(JournalWriter, "record", stop_after_retry)
+            host = ctx.Process(target=_invoke, args=(config, args))
+            host.start()
+            try:
+                assert reached.wait(45), f"Retry at step {stop_at} was not saved (host exit {host.exitcode})"
+            finally:
+                if host.is_alive():
+                    host.kill()
+                host.join(10)
+        assert host.exitcode == -9
+
+    budget = create("0.001")
+    tools = ["--allowed-tools", "run_command,read_file_lines,read_tool_output"]
+    interrupt_after_retry(["--record-turn", "-p", prompt, "--budget", budget, *tools])
+    [turn] = _command(["turn", "list"])
+    ident = turn["id"]
+    resume = ["--resume-turn", ident, *tools]
+    config.write_text(config.read_text().replace("max_context_retries=2", "max_context_retries=1"))
+    if limit == 2:
+        stop_at = 3
+        interrupt_after_retry(resume)
+    frames = _invoke(config, resume, expected=0 if limit == 2 else 1)
+    rows = default_journal().events(str(workspace), "coding", ident)
+    first, *later = [row for row in rows if row["kind"] == "context.retry.prepared"]
+    assert first["body"]["step"] == 2 and "handoff" in first["body"]
+    rejections = [row["body"] for row in rows if row["kind"] == "attempt.context_rejected"]
+    assert [row["step"] for row in rejections] == [2, 3] and all(row["request_not_sent"] for row in rejections)
+    assert rejections[-1]["rejection"]["preparation_source"] == "tool_feedback"
+    if limit == 2:
+        [second] = later
+        assert second["body"]["step"] == 3 and set(second["body"]["feedback"]) == {"later"}
+        assert "handoff" not in second["body"]
+        [attempt] = [row for row in rows if row["kind"] == "attempt.started"
+                     and row["body"].get("context_retry_sequence") == second["seq"]]
+        assert attempt["body"]["context_handoff_sequence"] == first["seq"]
+        assert frames[-1]["result"]["response"] == "Verified both observations."
+        assert _command(["turn", "show", ident])["context_retry_budget"] == {"limit": 2, "used": 2}
+    else:
+        assert not later and frames[-1]["state"] == "context_recovery_stopped"
+        [stop] = [frame for frame in frames if frame["type"] == "model.context_retry_stopped"]
+        assert stop["code"] == "retry_exhausted" and stop["request_not_sent"]
+        recovery = _command(["turn", "recovery", ident, "--json"])
+        assert recovery["phase"] == "context_stopped"
+        assert recovery["context"] == {
+            "state": "stopped", "step": 3, "sequence": stop["at"], "code": "retry_exhausted",
+            "request_not_sent": True, "retry_budget": {"limit": 1, "used": 1},
+        }
+    assert all((workspace / f"{name}-runs").read_text() == "once\n" for name in ("earlier", "later"))
+    attempts = _command(["budget", "show", budget, "--attempts"])["attempts"]
+    assert [row["state"] for row in attempts] == ["settled"] * (limit + 2)
+
+
+@pytest.mark.parametrize("routes", ["budgeted"], indirect=True)
 @pytest.mark.parametrize("reader", ["read_file_lines", "read_file_ranges"])
 def test_guarded_headless_stall_closes_without_a_third_request_or_charge(routes, reader):
     config, calls = routes
@@ -3067,6 +3591,14 @@ def test_guarded_headless_stall_closes_without_a_third_request_or_charge(routes,
 @pytest.mark.parametrize(("routes", "mode", "budgeted"), [
     ("budgeted", "history", True), ("budgeted", "history_exhausted", True),
     ("budgeted", "feedback", True), ("unbudgeted", "feedback", False),
+    ("budgeted", "local_window", True), ("unbudgeted", "local_window", False),
+    ("budgeted", "local_window_exhausted", True),
+    ("budgeted", "pool_window", True), ("budgeted", "pool_fixed", True),
+    ("budgeted", "pool_preparation", True), ("unbudgeted", "local_window_preparation", False),
+    ("budgeted", "pool_preparation_exhausted", True),
+    ("budgeted", "local_window_combined", True),
+    ("budgeted", "http_window_combined", True),
+    ("unbudgeted", "http_window_combined", False),
 ], indirect=["routes"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
 def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, monkeypatch, mode, budgeted):
@@ -3077,6 +3609,16 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
 
     config, calls = routes
     workspace = config.parent
+    local_pool = mode.startswith("pool_")
+    http_combined = mode == "http_window_combined"
+    combined = mode == "local_window_combined" or http_combined
+    preparation = "_preparation" in mode
+    fixed_cap = mode == "pool_fixed"
+    pool_setting = f'coding_pool_input_limit={json.dumps(4600 if fixed_cap else "model-window")}'
+    local_exhausted = mode in ("local_window_exhausted", "pool_preparation_exhausted")
+    local_window = local_pool or mode.startswith("local_window")
+    if local_window or http_combined:
+        mode = "feedback"
     history = mode != "feedback"
     exhausted = mode == "history_exhausted"
     scoped = not budgeted
@@ -3090,12 +3632,17 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         )
         if history:
             settings.write('[wairu.protocol]\nprogram_tools=true\n')
+        if local_pool:
+            settings.write('[routing]\nreroute_on_context_overflow=true\n[wairu.protocol]\n'
+                           f'{pool_setting}\n')
+        elif local_window:
+            settings.write('[wairu.protocol]\ndirect_input_window_preflight=true\n')
         if scoped:
             settings.write('[wairu.project]\nscoped_instructions=true\n')
             rules.write_text(rule)
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=24000))
+    calls.stream_workers = True
     if budgeted:
-        calls.stream_workers = True
         calls.usage_override = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
     budget = create("0.001") if budgeted else None
     verifier = workspace / "verifier.py"
@@ -3108,6 +3655,12 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         'with Path("checks").open("a") as record: record.write("once\\n")\n'
         f'sys.stdout.write("BEGIN\\n" + {report!r} + "END\\n")\n'
     )
+    if combined:
+        (workspace / "earlier.py").write_text(
+            'from pathlib import Path\n'
+            'with Path("earlier-checks").open("a") as record: record.write("once\\n")\n'
+            'print("EARLIER-CHECK-7", "noise " * 1200, "EARLIER-CHECK-7")\n'
+        )
     (workspace / "answer.py").write_text("value = 42\n")
     prompt = "Run the local verifier and report its result."
     rejected_id = "read-target" if history else "verifier"
@@ -3121,6 +3674,13 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
 
     def http_failure(wire):
         nonlocal reject
+        if http_combined:
+            from llmcore.context.native_input import measure_native_input
+
+            feedback = next((row.get("tool_call_id") for row in reversed(wire["messages"]) if row["role"] == "tool"), None)
+            if feedback == rejected_id and measure_native_input(wire)[0] > json.loads(preflight_path.read_text())["allowance"]:
+                return 400, "context_length_exceeded"
+            return None
         if reject and any(row.get("tool_call_id") == rejected_id for row in wire["messages"]):
             reject = False
             return 400, "context_length_exceeded"
@@ -3128,7 +3688,9 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
 
     async def reply(wire, _message):
         feedback = [row for row in wire["messages"] if row.get("role") == "tool"]
-        if not feedback:
+        if not feedback and combined:
+            return _call("earlier", "run_command", {"command": shlex.join([sys.executable, "earlier.py"])})
+        if not feedback or feedback[-1]["tool_call_id"] == "earlier":
             return _call("verifier", "run_command", {"command": shlex.join([sys.executable, "verifier.py"])})
         if history and feedback[-1]["tool_call_id"] == "verifier":
             return _call("read-target", "read_file_lines", {"path": "answer.py"})
@@ -3152,13 +3714,66 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         flags += ["--budget", budget]
     else:
         flags += ["--model", "deepseek:deepseek-fixture"]
-    if history:
+    if history or local_pool:
         flags += ["--pool", "review"]
     rejected_path = workspace / "rejected.json"
+    preflight_path = workspace / "native-preflight.json"
     record = JournalWriter.record
     context = multiprocessing.get_context("fork")
     reached = context.Event()
     build_context = context_builder.build_context_payload
+
+    if preparation:
+        async def use_preparation_window(**kwargs):
+            required = set(kwargs["required_tool_result_ids"])
+            if not any(row.id in required and row.tool_call_id == rejected_id for row in kwargs["session"].messages):
+                return await build_context(**kwargs)
+            model = kwargs["target_model"]
+            path = preflight_path.with_name(f"preparation-{model}.json")
+            if not path.exists():
+                full = await build_context(**kwargs)
+                reserved = full.max_tokens_for_model - full.available_context_tokens
+                available = 32 if local_exhausted else full.mandatory_input_tokens - 1
+                window = available + reserved
+                path.write_text(json.dumps({"window": window, "mandatory": full.mandatory_input_tokens}))
+            else:
+                window = json.loads(path.read_text())["window"]
+            return await build_context(**{**kwargs, "max_model_tokens": window})
+
+        monkeypatch.setattr(context_builder, "build_context_payload", use_preparation_window)
+    elif local_window or http_combined:
+        from dataclasses import replace
+
+        from llmcore.context.native_input import measure_native_input
+        from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch
+
+        check = ContextRecoveryDispatch.check
+
+        def use_serving_window(self, body, **kwargs):
+            messages = body["messages"]
+            pending = next((row.get("tool_call_id") for row in reversed(messages) if row["role"] == "tool"), None)
+            if pending == rejected_id:
+                path = preflight_path.with_name(f"native-preflight-{self.instance}.json") if local_pool else preflight_path
+                if not path.exists():
+                    original = check(replace(self, policy=ContextRecovery()), body, **kwargs)
+                    allowance = 128 if local_exhausted else original.input_tokens - 1
+                    if combined:
+                        no_history = [row for row in messages if row["role"] == "system" or row is messages[-1]
+                                      or (row["role"] == "user" and row["content"] == prompt)
+                                      or row.get("tool_call_id") == rejected_id
+                                      or any(call.get("id") == rejected_id for call in row.get("tool_calls", []))]
+                        no_feedback = [{**row, "content": ""} if row.get("tool_call_id") == rejected_id else row
+                                       for row in messages]
+                        allowance = min(measure_native_input({**body, "messages": rows})[0]
+                                        for rows in (no_history, no_feedback)) - 1
+                    window = self.context_window if fixed_cap else allowance + original.reserved_tokens
+                    path.write_text(json.dumps({"window": window, "wire": body, "allowance": allowance}))
+                else:
+                    window = json.loads(path.read_text())["window"]
+                self = replace(self, context_window=window)
+            return check(self, body, **kwargs)
+
+        monkeypatch.setattr(ContextRecoveryDispatch, "check", use_serving_window)
 
     async def exclude_old_exchange(**kwargs):
         # Give the rejected request a deliberately stricter history policy.
@@ -3193,7 +3808,15 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     assert host.exitcode == -9
     original_wires = json.loads(rejected_path.read_text())
     assert all(contains_task(wire) for wire in original_wires)
-    before = original_wires[-1]
+    if preparation:
+        assert len(original_wires) == 1
+        before = None
+    elif local_window:
+        assert len(original_wires) == (2 if combined else 1)
+        before_path = preflight_path.with_name("native-preflight-kimi.json") if local_pool else preflight_path
+        before = json.loads(before_path.read_text())["wire"]
+    else:
+        before = original_wires[-1]
     if exhausted:
         assert any(row.get("tool_call_id") == "verifier" for row in original_wires[-2]["messages"])
         assert not any(row.get("tool_call_id") == "verifier" for row in before["messages"])
@@ -3207,17 +3830,65 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         config.write_text(saved_config + '\n[context_management]\nreserved_response_tokens=700\n')
         refused = _invoke(config, resume, expected=1)
         assert refused[-1]["state"] == "contract_changed" and not calls
-    config.write_text(saved_config.replace("reactive=true", "reactive=false"))
+    if local_pool:
+        config.write_text(saved_config.replace(pool_setting, "coding_pool_input_limit=0"))
+    else:
+        setting = "direct_input_window_preflight" if local_window else "reactive"
+        config.write_text(saved_config.replace(f"{setting}=true", f"{setting}=false"))
     if scoped:
         rules.write_text("Review every source file.")
-    frames = _invoke(config, resume, expected=1 if exhausted else 0)
+    frames = _invoke(config, resume, expected=1 if exhausted or local_exhausted else 0)
+    if local_exhausted:
+        first, second = [frame for frame in frames if frame["type"] == "model.context_rejected"]
+        assert first["replayed"] and not second["replayed"]
+        assert first["request_not_sent"] and second["request_not_sent"]
+        assert second["input_tokens"] < first["input_tokens"]
+        assert first["input_limit"] == second["input_limit"] == (32 if preparation else 128)
+        if preparation:
+            assert first["preparation_source"] == second["preparation_source"] == "tool_feedback"
+            assert "input_bytes" not in first and "input_bytes" not in second
+        assert not calls and (workspace / "checks").read_text() == "once\n"
+        assert frames[-1]["state"] == "context_recovery_stopped"
+        [stop] = [frame for frame in frames if frame["type"] == "model.context_retry_stopped"]
+        assert stop["code"] == "retry_exhausted"
+        attempts = _command(["budget", "show", budget, "--attempts"])["attempts"]
+        assert [attempt["state"] for attempt in attempts] == ["settled"]
+        again = _invoke(config, resume, expected=1)
+        assert again[-1]["state"] == "context_recovery_stopped" and not calls
+        return
     [rejected] = [frame for frame in frames if frame["type"] == "model.context_rejected"]
     [prepared] = [frame for frame in frames if frame["type"] == "model.context_retry_prepared"]
     assert rejected["replayed"] and prepared["replayed"] and prepared["rejection_at"] == rejected["at"]
-    measured_input = {key: before[key] for key in ("messages", "tools", "response_format") if key in before}
-    assert rejected["input_bytes"] == len(json.dumps(measured_input, ensure_ascii=False, sort_keys=True,
-                                                    separators=(",", ":")).encode("utf-8"))
+    if preparation:
+        assert rejected["preparation_source"] == "tool_feedback" and "input_bytes" not in rejected
+    else:
+        measured_input = {key: before[key] for key in ("messages", "tools", "response_format") if key in before}
+        assert rejected["input_bytes"] == len(json.dumps(measured_input, ensure_ascii=False, sort_keys=True,
+                                                        separators=(",", ":")).encode("utf-8"))
     assert 0 < rejected["input_tokens"] and 0 <= rejected["reserved_tokens"] < rejected["context_window"]
+    if local_window:
+        assert rejected["request_not_sent"] is True
+        if fixed_cap:
+            assert rejected["input_tokens"] > rejected["input_limit"] == 4600
+        else:
+            assert rejected["input_limit"] == rejected["context_window"] - rejected["reserved_tokens"]
+            assert rejected["input_tokens"] > rejected["input_limit"]
+            if not combined:
+                assert rejected["input_tokens"] == rejected["input_limit"] + 1
+    if http_combined:
+        assert rejected.get("request_not_sent") is not True
+        assert rejected["input_tokens"] > rejected["context_window"] - rejected["reserved_tokens"]
+        assert len(original_wires) == 3
+    if local_pool:
+        from wairu.sessions.journal import default_journal
+
+        events = default_journal().events(str(workspace), "coding", ident)
+        refused = [event for event in events if event["kind"] == "attempt.pool_input_refused"]
+        assert [event["body"]["rejection"]["instance"] for event in refused] == ["deepseek", "kimi"]
+        assert rejected["pool_refusal_at"] == refused[-1]["seq"]
+        refusals = [frame for frame in frames if frame["type"] == "model.pool_input_refused"]
+        assert [frame["at"] for frame in refusals] == [event["seq"] for event in refused]
+        assert all(frame["replayed"] and frame["request_not_sent"] for frame in refusals)
     requests = {request["start"]["at"]: request for request in report_activity(frames)["model_requests"]}
     assert requests[rejected["attempt_at"]]["context_outcomes"] == [rejected]
     if exhausted:
@@ -3240,17 +3911,31 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         assert (workspace / "checks").read_text() == "once\n"
         return
     assert frames[-1]["result"]["response"] == "Verified the workspace."
-    assert prepared["projection"] == mode
+    assert prepared["projection"] == ("history" if combined else mode)
+    if combined:
+        assert prepared["feedback_calls"] == 1
     [(_, retry), (_, following)] = calls
-    assert all(contains_task(wire) for wire in (before, retry, following))
-    for wire in (before, retry):
-        assert wire["messages"][-2]["tool_call_id"] == rejected_id
-    assert before["messages"][-3] == retry["messages"][-3]
-    assert before["model"] == retry["model"]
-    assert len(json.dumps(retry["messages"])) < len(json.dumps(before["messages"]))
+    assert all(contains_task(wire) for wire in (retry, following))
+    assert retry["messages"][-2]["tool_call_id"] == rejected_id
+    if preparation:
+        expected_model = "kimi-fixture" if local_pool else "deepseek-fixture"
+        assert retry["model"] == expected_model
+        measurement = json.loads(preflight_path.with_name(f"preparation-{expected_model}.json").read_text())
+        assert rejected["context_window"] == measurement["window"]
+        assert rejected["input_tokens"] == measurement["mandatory"]
+    else:
+        assert contains_task(before) and before["messages"][-2]["tool_call_id"] == rejected_id
+        assert before["messages"][-3] == retry["messages"][-3]
+        assert before["model"] == retry["model"]
+        assert len(json.dumps(retry["messages"])) < len(json.dumps(before["messages"]))
     assert (workspace / "checks").read_text() == "once\n"
     status = _command(["turn", "show", ident])
-    assert status["closed"] and len(status["calls"]) == (3 if mode == "history" else 2)
+    assert status["closed"] and len(status["calls"]) == (3 if mode == "history" or combined else 2)
+    if combined:
+        assert not any(row.get("tool_call_id") == "earlier" for row in retry["messages"])
+        assert "EARLIER-CHECK-7" in json.dumps(retry["messages"])
+        assert (workspace / "earlier-checks").read_text() == "once\n"
+        assert status["context_retry"]["estimate"]["handoff_tokens"] < status["context_retry"]["estimate"]["source_tokens"]
     usage = _command(["session", "usage", "--workspace"])
     assert usage["verified_turn_kinds"] == {"interactive": 0, "headless": 1}
     assert usage["model_steps"]["steps"] == len(status["calls"]) + 1
@@ -3273,7 +3958,7 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         assert status["context_retry"]["feedback_calls"] == 1
     if budget:
         spending = _command(["budget", "show", budget, "--attempts"])
-        assert [attempt["state"] for attempt in spending["attempts"]].count("unknown") == 1
+        assert [attempt["state"] for attempt in spending["attempts"]].count("unknown") == int(not local_window)
         assert len(spending["attempts"]) == len(json.loads(rejected_path.read_text())) + 2
     again = _invoke(config, resume)
     assert again[-1]["result"] == frames[-1]["result"] and len(calls) == 2

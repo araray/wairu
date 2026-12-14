@@ -7,6 +7,7 @@ import inspect
 import json
 import sqlite3
 import unicodedata
+from collections import Counter
 from datetime import datetime, timezone
 
 from avui import Application
@@ -30,10 +31,15 @@ from avui.widgets import (
 
 from wairu.host.protocol import HostError
 from wairu.host.workflow_access import LocalWorkflowAccess, SocketWorkflowAccess
+from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
+from wairu.sessions.council_search import RANKED_SEARCH_REVOKED, RANKED_SEARCH_REVOKED_NOTICE
 from wairu.sessions.schedule_rules import format_due
+from wairu.sessions.spending import format_usd
 from wairu.sessions.tool_artifacts import ArtifactExpired
 from wairu.sessions.trace_follow import start_trace_follow
+from wairu.sessions.workflow_model_recovery import MODEL_BUDGET_WAIT
 from wairu.sessions.workflow_plan import COUNCIL, PATCH, REVIEW
+from wairu.sessions.workflow_watch import format_prior_unconfirmed
 from wairu.sessions.workflows import Workflows
 from wairu.tui.trace_browser import TraceBrowser
 from wairu.tui.trace_timeline_view import TraceTimelineView
@@ -63,14 +69,62 @@ def _visible(text: str) -> str:
 
 
 def _step_detail(step: dict, record: dict, roster: dict | None, council: str | None = None) -> str:
-    state = record["state"].replace("_", " ")
+    state = "recovery pending" if record.get("recovery_pending") else record["state"].replace("_", " ")
     lines = [f"{step['tool']} · {state}"]
     if step["needs"]:
         lines.append("Depends on " + ", ".join(step["needs"]))
     if reason := record.get("reason"):
-        lines.append(str(reason))
+        lines.append({
+            "council_budget_wait": "Waiting for shared budget funds",
+            "council_budget_denied": "The budget could not admit all Council ballots",
+            "council_request_unconfirmed": "The Council has a request with an unconfirmed provider outcome.",
+            MODEL_BUDGET_WAIT: "Waiting for shared budget funds",
+            "review_budget_wait": "Waiting for shared budget funds",
+            RANKED_SEARCH_REVOKED: RANKED_SEARCH_REVOKED_NOTICE,
+            WORKFLOW_REVIEW_REVISION_CHANGED: WORKFLOW_REVIEW_REVISION_NOTICE,
+            "swarm_result_unconfirmed": "Run the workflow again to recover saved reviewer results.",
+        }.get(reason, str(reason)))
     if recovery := record.get("recovery"):
         lines.append("Recovery " + recovery.replace("_", " "))
+    service = record.get("service") or {}
+    lines.extend(format_prior_unconfirmed(attempt) for attempt in service.get("prior_unconfirmed", ()))
+    selected_retry = service.get("authorized_retry") if record.get("recovery_pending") else None
+    if selected_retry:
+        lines.append(f"Resend authorized for request #{selected_retry['selected_seq']}")
+    if resend := service.get("review_resend"):
+        lines.append(f"Resend authorized for reviewer {resend['ordinal']} · generation {resend['generation']}")
+    for request in service.get("budget_waiting", ()):
+        if "ordinal" in request:
+            participant, sequence = f"Reviewer {request['ordinal']}", request["attempt_sequence"]
+        else:
+            participant, sequence = request["seat"] or "Facilitator", request["started_seq"]
+        denial = request["denial"]
+        budget_state = "awaiting funds" if record.get("recovery_pending") else "reservation refused"
+        lines.append(f"{participant} · request #{sequence} {budget_state}")
+        lines.extend((
+            f"Required {format_usd(denial['required_nusd'])}",
+            f"Available {format_usd(denial['available_nusd'])}",
+            f"Held {format_usd(denial['held_nusd'])} · settled {format_usd(denial['settled_nusd'])}",
+            f"Limit {format_usd(denial['limit_nusd'])}",
+        ))
+    if denial := record.get("budget_denial") or service.get("budget_denial"):
+        scope = "Shared budget" if denial["scope"] == "workspace" else "Workflow item budget"
+        lines.extend((
+            f"{scope} · reservation denied",
+            f"Required {format_usd(denial['required_nusd'])}",
+            f"Available {format_usd(denial['available_nusd'])}",
+            f"Held {format_usd(denial['held_nusd'])} · settled {format_usd(denial['settled_nusd'])}",
+            f"Limit {format_usd(denial['limit_nusd'])}",
+        ))
+    if "attempt_number" in service:
+        spending = service["spend_state"] or ("never admitted" if record.get("reason") == RANKED_SEARCH_REVOKED
+                                               else "awaiting admission")
+        lines.append(f"Model attempt {service['attempt_number']} · spend {spending}")
+        if record.get("recovery_pending") and (retry := service.get("retry_number")):
+            if record.get("reason") == MODEL_BUDGET_WAIT:
+                lines.append(f"Resend authorized for attempt {retry}")
+            else:
+                lines.append(f"Use --retry-model {step['id']}:{retry} to authorize or resume a resend.")
     if activity := record.get("model_activity"):
         from wairu.sessions.workflow_model_observation import format_workflow_model_activity
 
@@ -115,23 +169,48 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
                 "Press l on this step to verify and preview the stored bytes.",
             )
         )
-    service = record.get("service") or {}
+    pending_reviewers = service.get("pending_reviewers", ())
+    if unknown := [item["ordinal"] for item in pending_reviewers if item["state"] == "provider_outcome_unknown"]:
+        for member in unknown:
+            lines.append(f"Reviewer {member} · provider outcome unknown")
+        if record.get("recovery_pending"):
+            lines.append(f"Use --retry-review {step['id']}:{unknown[0]} to authorize one reviewer resend.")
+    if requests := service.get("unconfirmed"):
+        for request in requests:
+            participant = request["seat"] or "Facilitator"
+            lines.append(f"{participant} · unconfirmed request #{request['started_seq']}")
+        if record.get("recovery_pending"):
+            waiting = selected_retry and any(
+                row["started_seq"] == selected_retry["replacement_seq"] for row in service.get("budget_waiting", ())
+            )
+            if not waiting:
+                action = "continue this resend" if selected_retry else "authorize one resend"
+                lines.append(f"Use --retry-council {step['id']}:{requests[0]['started_seq']} to {action}.")
     if swarm := roster or (service if "batch" in service else None):
         batch = swarm.get("batch") or swarm["batch_id"]
         lines.append(f"Swarm {batch} · generation {swarm['generation']}")
         lines.append("Press l to preview the review timeline.")
+        changed = set(service.get("changed_source_members", ()))
         for member in swarm["members"]:
-            member_state = member.get("state") or ("completed" if member["ok"] else "incomplete")
+            if member["ordinal"] in changed:
+                member_state = "approved source changed"
+            else:
+                member_state = member.get("state") or ("completed" if member["ok"] else "incomplete")
             reads = member.get("confirmed_reads", len(member.get("read_receipts", []))
                                or member.get("file_reads", {}).get("confirmed", 0))
             lines.append(
                 f"Member {member['ordinal']} · {member['item']} · {member_state} · {reads} confirmed reads"
             )
+            if git := member.get("git"):
+                lines.append(f"Git head {git['head']} · blob {git['blob']}")
             result = member.get("result") or member
-            if summary := result.get("summary"):
+            if (summary := result.get("summary")) and summary != WORKFLOW_REVIEW_REVISION_NOTICE:
                 lines.append(summary[:512])
     if service.get("attempt"):
         lines.append(f"Provider attempt {service['attempt']}")
+    if waits := service.get("budget_waits"):
+        peers = "reviewers" if step["tool"] == REVIEW else "seats"
+        lines.append(f"Budget waits · {waits:,} · {service['budget_wait_ms'] / 1000:.2f}s across {peers}")
     if council:
         lines.append(f"Council {council}")
         lines.append("Press l to preview the council timeline.")
@@ -164,12 +243,39 @@ def _approval_body(step: str, tool: str, record: dict) -> str:
             f"{heading}\n\n{request['diff']}\n"
             f"{proof['path']}\nBefore {proof['before']}\nAfter {proof['after']}\n{approval}"
         )
-    discovery = request.get("review", {}).get("discovery")
-    if discovery:
-        count = len(request["review"]["files"])
-        heading += f"\n{count} discovered files from {discovery['step']}"
+    if review := request.get("review"):
+        count = len(review["files"])
+        if "max_members" in review:
+            parallel = min(count, review["policy"]["max_parallel"])
+            heading += f"\n{count} reviewers · up to {parallel} concurrent · {review['timeout_seconds']} s per generation"
+        if review.get("wait_for_peer_reservations"):
+            heading += "\nWait for funds from active reviewers in this Swarm."
+        if "stream_idle_seconds" in review:
+            idle = review["stream_idle_seconds"]
+            heading += f"\nStream idle limit {idle:g} s" if idle else "\nStream idle watchdog disabled"
+        if roles := review.get("role_manifest"):
+            for key, seats in Counter(roles["member_roles"]).items():
+                role = roles["role_bindings"].get(key)
+                if role:
+                    persona = role.get("persona")
+                    name = f"{persona['name']} r{persona['revision']}" if persona else f"{role['name']} {role['version']}"
+                else:
+                    name = "Standard reviewer"
+                heading += f"\n{name} · {seats}"
+        if routes := review.get("member_routes"):
+            for grant, seats in Counter(route["grant"] for route in routes).items():
+                heading += f"\n{grant} · {seats} {'reviewer' if seats == 1 else 'reviewers'}"
+        if engines := review.get("member_engines"):
+            for engine, seats in Counter("Darwin" if binding else "Lite" for binding in engines).items():
+                heading += f"\n{engine} · {seats} {'reviewer' if seats == 1 else 'reviewers'}"
+        if discovery := review.get("discovery"):
+            heading += f"\n{count} discovered files from {discovery['step']}"
+        if review["files"] and (git := review["files"][0].get("git")):
+            heading += f"\nCommitted Git head\n{git['head']}"
     for seat, role in request.get("council", {}).get("roster", {}).get("voter_roles", {}).items():
         heading += f"\n{seat} · {role['name']} {role['version']}"
+    if request.get("require_recommendation"):
+        heading += "\nA completed recommendation is required"
     effect = json.dumps(request, ensure_ascii=False, indent=2)
     return _visible(f"{heading}\n{approval}\n\n{effect}")
 

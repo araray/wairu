@@ -3,6 +3,7 @@
 import inspect
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +13,7 @@ from uuid import uuid4
 import pytest
 
 from tests.integration import test_interactive_handoff as conversation_fixture
+from tests.integration.test_process_jobs import until
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.headless_compaction import (
     INTERACTIVE_COMPACTION_EVENT,
@@ -21,8 +23,234 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.turn_steering import queue_steering
 
 
-@pytest.mark.parametrize("rolling", [False, True], ids=["first-cut", "after-rolling-cut"])
-def test_avui_reopens_active_sources_after_a_definitive_context_retry(tmp_path, monkeypatch, rolling):
+@pytest.mark.parametrize(("available", "guarded", "active_offload"), [
+    pytest.param(True, False, False, id="serving-cut"),
+    pytest.param(False, False, False, id="local-fallback"),
+    pytest.param(True, True, False, id="guarded-serving-cut"),
+    pytest.param(True, False, True, id="serving-active-feedback"),
+])
+def test_avui_serving_tokenizer_recovers_the_saved_decision(tmp_path, monkeypatch, available, guarded, active_offload):
+    from llmcore.context.native_input import measure_native_input
+
+    from benchmarks import replacement as fixture
+
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "archived.txt"
+    marker, active_marker = "ARCHIVED-SOURCE-147", "CURRENT-SOURCE-27"
+    source.write_text("Earlier settled evidence.\n" * 72 + marker + "\n" + "Later settled evidence.\n" * 60)
+    current_file = workspace / "current.txt"
+    current_file.write_text(("Earlier current text. " * 530 + active_marker + " Later current text." * 240) if active_offload
+                            else active_marker + "\n" + "More current evidence.\n" * 62)
+    wanted = "current" if active_offload else "archived"
+    prompt = f"Read both files and recover the exact {wanted} source marker."
+    final = f"Recovered the exact {wanted} source marker."
+    reserve = 500
+    probes = []
+
+    def count(body):
+        return measure_native_input(body)[0] + 4600
+
+    class Script(fixture.CodingScript):
+        window = None
+        refused = False
+
+        def observe_window(self, body):
+            if self.window is None:
+                self.window = count(body) + reserve + 64
+            return self.window
+
+        def answer(self, body):
+            messages = body["messages"]
+            if fixture.TITLE in json.dumps(messages) and not body.get("tools"):
+                return super().answer(body)
+            step = len(self.checks)
+            self.checks.append(step)
+            if step == 0:
+                return "archive", "read_file_ranges", {"ranges": [{"path": "archived.txt", "limit": 133}]}
+            if step == 1:
+                self.original = fixture.native_feedback(messages, "archive")[-1][1].encode()
+                self.offset = self.original.index(marker.encode())
+                assert count(body) < self.observe_window(body) - reserve
+                if active_offload:
+                    return "current", "read_file", {"path": "current.txt"}
+                return "current", "read_file_ranges", {"ranges": [{"path": "current.txt", "limit": 63}]}
+            if step == 2:
+                current = fixture.native_feedback(messages, "current")[-1][1]
+                assert sum(row["role"] == "user" and row.get("content") == prompt for row in messages) == 1
+                if not available:
+                    assert fixture.native_feedback(messages, "archive")[-1][1].encode() == self.original
+                    return final
+                if count(body) > self.window - reserve:
+                    self.refused = True
+                    return fixture.HttpFailure(400, {"code": "context_length_exceeded"})
+                assert not fixture.native_feedback(messages, "archive")
+                if active_offload:
+                    assert active_marker not in current
+                    return "saved", "read_saved_text", {"ref": json.loads(current)["saved_text"],
+                                                       "offset": self.active_offset, "limit": len(active_marker)}
+                assert active_marker in current
+                [quote] = [row for message in messages for line in (message.get("content") or "").splitlines()
+                           if line.startswith("{") and "saved_text" in (row := json.loads(line))]
+                return "saved", "read_saved_text", {"ref": quote["saved_text"], "offset": self.offset, "limit": len(marker)}
+            assert step == 3
+            page = json.loads(fixture.native_feedback(messages, "saved")[-1][1])
+            original = self.active_original if active_offload else self.original
+            assert page["data"] == (active_marker if active_offload else marker)
+            assert page["data"].encode() == original[page["start"]:page["end"]]
+            return final
+
+    script = Script("wairu", workspace)
+
+    def tokenize(body):
+        probes.append(body)
+        current = fixture.native_feedback(body["messages"], "current")
+        if not available and current:
+            return fixture.HttpFailure(501, {"message": "Tokenization is unavailable"})
+        if active_offload and current and active_marker in current[-1][1]:
+            script.active_original = current[-1][1].encode()
+            script.active_offset = script.active_original.index(active_marker.encode())
+        return {"count": count(body), "max_model_len": script.observe_window(body)}
+
+    decision_kind = ("feedback.offloaded" if active_offload else
+                     "context.interactive_compacted" if available else "context.interactive_tokenizer_fallback")
+    crash = f"""
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+record = CodingReceipts.add
+async def stop(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == {decision_kind!r} and kwargs.get('step') == 2:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = stop
+next_main()
+"""
+    with fixture.serve(script, tokenize=tokenize) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["TERM"] = "xterm-256color"
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        with profile.open("a") as settings:
+            settings.write('\n[providers.serving]\ntype="vllm"\ntransport="httpx"\n'
+                           f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\n'
+                           'fallback_context_length=32768\nrendered_chat_tokenizer="auto"\n'
+                           f'[context_management]\nreserved_response_tokens={reserve}\n'
+                           '[wairu.plugins.files]\nbatch_reads=true\n'
+                           '[wairu.compaction]\nkeep_recent=1\ninteractive_threshold_tokens=16000\n'
+                           'interactive_reopen_text_reads=true\ninteractive_tokenizer="provider"\n')
+        traces = workspace / "traces"
+        traces.mkdir()
+        command = [*flags[:2], "run", "--engine", "lite", "--tui-backend", "avui", "--trace-dir", str(traces), "--trace-context"]
+        launch = [*command, "--record-turns", "--model", f"serving:{fixture.MODEL}"]
+        if guarded:
+            cards = tmp_path / "cards"
+            cards.mkdir()
+            (cards / "serving.json").write_text(json.dumps({
+                "provider": "serving", "model_id": fixture.MODEL, "model_type": "chat",
+                "context": {"max_input_tokens": 32768, "max_output_tokens": 2048},
+                "pricing": {"per_million_tokens": {"input": 1, "output": 2}},
+            }))
+            with profile.open("a") as settings:
+                settings.write('auto="literal"\nreactive=true\n'
+                               f'[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n')
+            code, expired, output, error = fixture.invoke(
+                entry, [*flags[:2], "budget", "create", "--usd", "1", "--max-output-tokens", "100"], env, workspace, 30,
+            )
+            assert code == 0 and not expired, error
+            budget = json.loads(output)["budget_id"]
+            launch.extend(("--budget", budget))
+        with Peer([sys.executable, "-B", "-c", crash, *launch], env, workspace, 50, tmp_path / "before.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(prompt.encode() + b"\r")
+            while peer.process.poll() is None and not script.refused and not script.failures:
+                try:
+                    peer.read("the saved tokenizer decision")
+                except ValueError:
+                    break  # EOF after the process cut.
+            assert not script.refused and not script.failures, (script.refused, script.failures)
+            assert peer.process.wait(timeout=5) == -signal.SIGKILL and script.checks == [0, 1]
+        before_probes = len(probes)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        turn_id = turn["id"]
+        source.write_text("The current working copy has different evidence.\n")
+        updated = profile.read_text().replace('interactive_tokenizer="provider"', 'interactive_tokenizer="local"')
+        resume = [str(entry), *command, "--resume-turn", turn_id]
+        if active_offload:
+            current_file.write_text("The current file was also replaced before resume.\n")
+        if available and not guarded and not active_offload:
+            redirected = fixture.CodingScript("wairu", workspace)
+            redirected_probes = []
+
+            def unexpected_tokenize(body):
+                redirected_probes.append(body)
+                return {"count": 1, "max_model_len": 4096}
+
+            with fixture.serve(redirected, tokenize=unexpected_tokenize) as other:
+                profile.write_text(updated.replace(endpoint, other))
+                with Peer(resume, env, workspace, 35, tmp_path / "redirected.log") as peer:
+                    peer.terminal(b"Resume with the original configuration", b"destination changed")
+                    peer.send(b"/quit\r")
+                    assert peer.process.wait(timeout=10) == 0
+            assert not redirected.requests and not redirected_probes and script.checks == [0, 1]
+        profile.write_text(updated)
+        with Peer(resume, env, workspace, 50, tmp_path / "resumed.log") as peer:
+            peer.terminal(final.encode())
+            until(lambda: any(row["kind"] == "turn.closed" for row in journal.replay(str(workspace), "coding", turn_id)))
+            peer.send(b"/context --recovery\r")
+            evidence = (b"Serving feedback" if active_offload else
+                        b"provider-rendered tokens" if available else b"Serving tokenizer fallback")
+            peer.terminal(evidence)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        if guarded:
+            code, expired, output, error = fixture.invoke(
+                entry, [*flags[:2], "budget", "show", budget, "--attempts"], env, workspace, 30,
+            )
+            assert code == 0 and not expired, error
+            attempts = json.loads(output)["attempts"]
+            assert len(attempts) == len(script.checks) == 4 and {attempt["state"] for attempt in attempts} == {"settled"}
+    assert script.checks == (list(range(4)) if available else list(range(3))) and not script.failures
+    receipts = list(journal.replay(str(workspace), "coding", turn_id))
+    assert not any(row["kind"] == "attempt.context_rejected" for row in receipts)
+    [decision] = [row for row in receipts if row["kind"] == decision_kind and row["body"]["step"] == 2]
+    measured = decision["body"]
+    if available:
+        [start] = [row for row in receipts if row["kind"] == "attempt.started" and row["body"]["step"] == 2]
+        if active_offload:
+            measurement = measured["serving"]
+            assert start["body"]["rolling_cut_sequence"] == measurement["pressure_sequence"]
+            assert measurement["before_tokens"] > measurement["context_window"] - reserve >= measurement["after_tokens"]
+        else:
+            measurement = measured
+            assert start["body"]["rolling_cut_sequence"] == decision["seq"]
+            assert measured["before_tokens"] > measured["watermark_tokens"] >= measured["after_tokens"]
+        [measured_cut] = [probe for probe in probes[:before_probes]
+                          if fixture.native_feedback(probe["messages"], "current") and count(probe) == measurement["after_tokens"]
+                          and not fixture.native_feedback(probe["messages"], "archive")]
+        [dispatched] = [item["body"] for item in script.requests if fixture.native_feedback(item["body"]["messages"], "current")
+                        and not fixture.native_feedback(item["body"]["messages"], "saved")]
+        assert dispatched["messages"] == measured_cut["messages"] and dispatched["tools"] == measured_cut["tools"]
+    else:
+        assert measured["reason"] == "unavailable" and len(probes) == before_probes
+
+
+@pytest.mark.parametrize(("rolling", "local_window", "successive"), [
+    (False, False, False), (True, False, False), (False, True, False), (False, True, True),
+], ids=["first-cut", "after-rolling-cut", "local-window", "successive"])
+def test_avui_reopens_active_sources_after_a_definitive_context_retry(tmp_path, monkeypatch, rolling, local_window, successive):
     from benchmarks import replacement as fixture
     from wairu.sessions.coding_handoff import CATEGORY
     from wairu.sessions.trace import inspect_trace
@@ -46,6 +274,8 @@ def test_avui_reopens_active_sources_after_a_definitive_context_retry(tmp_path, 
     archived.write_text("Settled background.\n" * 70 + marker + "\n" + "More background.\n" * 70)
     (workspace / "companion.txt").write_text("The other source.\n")
     (workspace / "current.txt").write_text("Keep this active result unchanged.\n")
+    if successive:
+        (workspace / "large.txt").write_text("The next file has its own verification evidence.\n" * 140)
     prompt = "Read the two saved sources and use the current observation."
     final = "Reopened the original active source."
     scope = str(workspace)
@@ -73,7 +303,7 @@ def test_avui_reopens_active_sources_after_a_definitive_context_retry(tmp_path, 
                 self.archive = fixture.native_feedback(messages, "archive")[-1][1].encode()
                 self.offset = self.archive.index(marker.encode())
                 return "current", "read_file_lines", {"path": "current.txt", "limit": 1}
-            if step == 2:
+            if step == 2 and not local_window:
                 self.active = fixture.native_feedback(messages, "current")
                 self.before = len(json.dumps(messages).encode())
                 if rolling:
@@ -84,7 +314,7 @@ def test_avui_reopens_active_sources_after_a_definitive_context_retry(tmp_path, 
                     "message": "This model's maximum context length is 6144 tokens. However, your prompt contains "
                                "6145 input tokens, which exceeds this limit even without any output tokens.",
                 })
-            if step == 3:
+            if step == (2 if local_window else 3):
                 self.after = len(json.dumps(messages).encode())
                 assert self.after < self.before and fixture.native_feedback(messages, "current") == self.active
                 assert sum(m["role"] == "user" and m["content"] == prompt for m in messages) == 1
@@ -92,14 +322,28 @@ def test_avui_reopens_active_sources_after_a_definitive_context_retry(tmp_path, 
                 assert not rolling or quote["saved_text"] == self.ref
                 self.ref = quote["saved_text"]
                 return "saved", "read_saved_text", {"ref": self.ref, "offset": self.offset, "limit": 128}
-            assert step == 4
             assert self.ref in {quote["saved_text"] for quote in quotes(messages)}
+            if successive and step == 4:
+                later = json.loads(fixture.native_feedback(messages, "later")[-1][1])
+                assert later["path"].endswith("large.txt") and later["compacted"] and later["next_read"]["offset"] > 1
+                return "saved-again", "read_saved_text", {"ref": self.ref, "offset": self.offset, "limit": len(marker)}
+            if successive and step == 5:
+                page = json.loads(fixture.native_feedback(messages, "saved-again")[-1][1])
+                assert page["data"] == marker
+                return final
+            assert step == (3 if local_window else 4)
             page = json.loads(fixture.native_feedback(messages, "saved")[-1][1])
             assert page["data"].startswith(marker) and page["data"].encode() == self.archive[page["start"]:page["end"]]
+            if successive:
+                return "later", "read_file_lines", {"path": "large.txt", "limit": 140}
             return final
 
     crash = """
+import json
 import os
+import sys
+from dataclasses import replace
+from pathlib import Path
 from wairu.cli.main import next_main
 from wairu.sessions.coding_receipts import CodingReceipts
 
@@ -107,9 +351,45 @@ record = CodingReceipts.add
 async def stop(self, kind, *args, **kwargs):
     await record(self, kind, *args, **kwargs)
     if kind == 'context.retry.prepared':
-        os._exit(74)
+        if '--resume-turn' not in sys.argv or (os.environ.get('WAIRU_TEST_SUCCESSIVE') and kwargs['step'] == 4):
+            os._exit(74)
 
 CodingReceipts.add = stop
+if os.environ.get('WAIRU_TEST_NATIVE_INPUT_WINDOW'):
+    from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch
+
+    preflight = Path('native-preflight.json')
+    native_check = ContextRecoveryDispatch.check
+
+    def use_serving_window(self, body, **kwargs):
+        active = next((row.get('tool_call_id') for row in reversed(body['messages']) if row['role'] == 'tool'), None)
+        if active == 'current':
+            if not preflight.exists():
+                original = native_check(replace(self, policy=ContextRecovery()), body, **kwargs)
+                window = original.input_tokens + original.reserved_tokens - 1
+                preflight.write_text(json.dumps({'window': window, 'messages': body['messages']}))
+            else:
+                window = json.loads(preflight.read_text())['window']
+            self = replace(self, context_window=window)
+        return native_check(self, body, **kwargs)
+
+    ContextRecoveryDispatch.check = use_serving_window
+if os.environ.get('WAIRU_TEST_SUCCESSIVE'):
+    from llmcore.memory import context_builder
+
+    prepare = context_builder.build_context_payload
+    preparation_window = Path('later-preparation-window')
+    async def prepare_window(**kwargs):
+        required = set(kwargs['required_tool_result_ids'])
+        if any(row.id in required and row.tool_call_id == 'later' for row in kwargs['session'].messages):
+            if not preparation_window.exists():
+                full = await prepare(**kwargs)
+                reserve = full.max_tokens_for_model - full.available_context_tokens
+                preparation_window.write_text(str(full.mandatory_input_tokens + reserve - 1))
+            kwargs['max_model_tokens'] = int(preparation_window.read_text())
+        return await prepare(**kwargs)
+
+    context_builder.build_context_payload = prepare_window
 next_main()
 """
     script = Script("wairu", workspace)
@@ -121,11 +401,17 @@ next_main()
         profile = Path(flags[1])
         watermark = 6000 if rolling else 64000
         with profile.open("a") as settings:
+            if local_window:
+                settings.write('direct_input_window_preflight=true\n')
+                env["WAIRU_TEST_NATIVE_INPUT_WINDOW"] = "1"
             settings.write('\n[providers.retry-vllm]\ntype="vllm"\ntransport="httpx"\n'
                            f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\nfallback_context_length=32768\n'
                            '\n[wairu.plugins.files]\nbatch_reads=true\n'
                            '\n[wairu.compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n'
                            f'interactive_threshold_bytes={watermark}\ninteractive_reopen_text_reads=true\n')
+            if successive:
+                settings.write('max_context_retries=2\n')
+                env["WAIRU_TEST_SUCCESSIVE"] = "1"
         command = [*flags[:2], "run", "--engine", "lite", "--tui-backend", "avui",
                    "--trace-dir", str(captures), "--trace-context"]
         launch = [*command, "--record-turns", "--model", f"retry-vllm:{fixture.MODEL}"]
@@ -167,13 +453,41 @@ next_main()
         [item] = [row for row in journal.streams(scope, "coding") if row["id"] != existing]
         archived.write_text("Changed after the interrupted retry.\n")
         (workspace / "companion.txt").write_text("Changed companion source.\n")
-        profile.write_text(profile.read_text().replace(f"interactive_threshold_bytes={watermark}", "interactive_threshold_bytes=128000"))
-        with Peer([str(entry), *command, "--resume-turn", item["id"]], env, workspace, 55,
+        updated_profile = profile.read_text().replace(
+            f"interactive_threshold_bytes={watermark}", "interactive_threshold_bytes=128000",
+        )
+        if local_window:
+            before = json.loads((workspace / "native-preflight.json").read_text())["messages"]
+            script.before = len(json.dumps(before).encode())
+            script.active = fixture.native_feedback(before, "current")
+            updated_profile = updated_profile.replace("direct_input_window_preflight=true", "direct_input_window_preflight=false")
+        profile.write_text(updated_profile.replace("max_context_retries=2", "max_context_retries=1"))
+        resume_entry = [sys.executable, "-B", "-c", crash] if local_window else [str(entry)]
+        resume = [*resume_entry, *command, "--resume-turn", item["id"]]
+        prior_captures = {before_capture}
+        if successive:
+            with Peer(resume, env, workspace, 55, tmp_path / "second-refusal.log") as peer:
+                while peer.process.poll() is None:
+                    try:
+                        peer.read("the later local context retry")
+                    except ValueError:
+                        break
+                assert peer.process.wait(timeout=5) == 74, script.failures
+            prior_captures = set(captures.glob("*.jsonl"))
+        with Peer(resume, env, workspace, 55,
                   tmp_path / "resumed.log") as peer:
             peer.terminal(final.encode())
+            until(lambda: any(row["kind"] == "turn.closed"
+                              for row in journal.replay(scope, "coding", item["id"])))
             peer.send(b"/context --recovery\r")
-            peer.terminal(b"shorter active history")
-            [resumed_capture] = set(captures.glob("*.jsonl")) - {before_capture}
+            if local_window:
+                peer.terminal(b"Local mandatory input" if successive else b"Local input window")
+            if successive:
+                peer.terminal(b"2 of 2 used")
+                peer.terminal(b"shortened tool feedback")
+            else:
+                peer.terminal(b"shorter active history")
+            [resumed_capture] = set(captures.glob("*.jsonl")) - prior_captures
             peer.send(f'/trace ancestry "{resumed_capture.relative_to(workspace)}" 1\r'.encode())
             peer.terminal(b"Active-turn history")
             peer.terminal(b"matched at adapter input")
@@ -183,9 +497,26 @@ next_main()
                                                        env, workspace, 25)
         assert code == 0 and not expired, error.decode(errors="replace")
         ancestry = json.loads(output)
-    assert script.checks == [0, 1, 2, 3, 4] and not script.failures
+    assert script.checks == list(range(6 if successive else 4 if local_window else 5)) and not script.failures
     rows = list(journal.replay(scope, "coding", item["id"]))
-    [retry] = [row for row in rows if row["kind"] == "context.retry.prepared"]
+    retry, *later = [row for row in rows if row["kind"] == "context.retry.prepared"]
+    if successive:
+        [second] = later
+        assert second["body"]["step"] == 4 and set(second["body"]["feedback"]) == {"later"}
+        assert "active_handoff" not in second["body"]
+        [replacement] = [row for row in rows if row["kind"] == "attempt.started"
+                         and row["body"]["step"] == 4 and row["body"].get("context_retry_sequence") == second["seq"]]
+        assert replacement["body"]["rolling_cut_sequence"] == retry["seq"]
+    else:
+        assert not later
+    if local_window:
+        rejected, *rest = [row["body"] for row in rows if row["kind"] == "attempt.context_rejected"]
+        assert len(rest) == int(successive)
+        assert rejected["request_not_sent"] is True
+        proof = rejected["rejection"]
+        assert proof["input_limit"] == proof["context_window"] - proof["reserved_tokens"]
+        assert proof["input_tokens"] == proof["input_limit"] + 1
+        assert rows[-1]["kind"] == "turn.closed"
     decision = retry["body"]["active_handoff"]
     [entry] = decision["saved_text_reads"]
     earlier = [row for row in rows if row["kind"] == INTERACTIVE_COMPACTION_EVENT and row["seq"] < retry["seq"]]
@@ -225,13 +556,18 @@ next_main()
     [resumed] = [row for row in rows if row["kind"] == "attempt.started" and row["seq"] > retry["seq"]
                  and row["body"]["step"] == decision["step"]]
     assert timeline[resumed["seq"]]["rolling_cut_sequence"] == retry["seq"]
+    if successive:
+        assert timeline[replacement["seq"]]["rolling_cut_sequence"] == retry["seq"]
+        assert timeline[replacement["seq"]]["context_retry_sequence"] == second["seq"]
     turn = CodingReceipts(journal, scope, item["id"], parent=item["parent"])
     turn.load()
-    [page] = turn.saved_text_pages.values()
-    assert page["context_retry_sequence"] == retry["seq"] and page["source_result_sequence"] == entry["receipt"]
+    pages = list(turn.saved_text_pages.values())
+    assert len(pages) == (2 if successive else 1)
+    assert all(page["context_retry_sequence"] == retry["seq"] and page["source_result_sequence"] == entry["receipt"]
+               for page in pages)
     (tmp_path / "retry-measurements.json").write_text(json.dumps({
         "before_bytes": script.before, "after_bytes": script.after, "prior_rolling_cut": rolling,
-        "model_steps": len(script.checks), "saved_read_bytes": page["end"] - page["start"],
+        "model_steps": len(script.checks), "saved_read_bytes": sum(page["end"] - page["start"] for page in pages),
         "active_ancestry_cuts": len(active["cuts"]), "inherited_ancestry_cuts": len(ancestry["cuts"]),
     }))
 

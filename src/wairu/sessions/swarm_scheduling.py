@@ -468,19 +468,25 @@ class RouteScheduler:
     ) -> None:
         """Retire abandoned tickets under the batch lease before enqueue."""
         with self.journal.write_receipts() as db:
-            ensure_stop_table(db)
-            _ensure_scheduling(db)
-            if dispatch_control:
-                db.execute(
-                    """INSERT INTO swarm_dispatch_control(batch,generation) VALUES(?,?)
-                    ON CONFLICT(batch) DO UPDATE SET generation=excluded.generation""",
-                    (batch, generation),
-                )
+            self.start_generation_in(db, batch, generation, recover_existing=recover_existing,
+                                     dispatch_control=dispatch_control)
+
+    def start_generation_in(
+        self, db, batch: str, generation: int, *, recover_existing: bool = False, dispatch_control: bool = False,
+    ) -> None:
+        ensure_stop_table(db)
+        _ensure_scheduling(db)
+        if dispatch_control:
             db.execute(
-                """UPDATE swarm_slots SET state='abandoned', ended_at=?
-                WHERE workspace=? AND batch=? AND generation<=? AND state IN ('queued','held','active')""",
-                (self.clock(), self.workspace, batch, generation if recover_existing else generation - 1),
+                """INSERT INTO swarm_dispatch_control(batch,generation) VALUES(?,?)
+                ON CONFLICT(batch) DO UPDATE SET generation=excluded.generation""",
+                (batch, generation),
             )
+        db.execute(
+            """UPDATE swarm_slots SET state='abandoned', ended_at=?
+            WHERE workspace=? AND batch=? AND generation<=? AND state IN ('queued','held','active')""",
+            (self.clock(), self.workspace, batch, generation if recover_existing else generation - 1),
+        )
 
     def set_capacity(self, name: str, limit: int, instances: list[str], *, account: bool = False) -> dict:
         with self.journal.transaction(write=True) as db:

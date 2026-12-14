@@ -70,24 +70,30 @@ def valid_model_usage(receipt):
                  {"prompt_tokens", "completion_tokens"} <= receipt["fields"].keys()))
 
 
-def _model_step_receipts(db, turn, step_numbers):
+def model_step_receipts_in(db, turn, step_numbers):
+    """Read settled usage and verify guarded charges in the caller's snapshot."""
     from wairu.sessions.spending import BudgetLedger, coding_charge_options
 
     ledger = BudgetLedger(turn.journal, turn.workspace) if turn.budget_id else None
     charges = {}
-    if ledger is not None:
-        owner = turn.budget_owner
-        attempts = ledger.status_in(db, turn.budget_id, attempts=True, owner_prefix=owner)["attempts"]
-        charges = {row["id"]: row for row in attempts if row["owner"] == owner}
     for number in step_numbers:
         step = turn.steps[number]
         settled = None
         if spend := step.get("spend"):
             tokens = {key: spend[key] for key in ("prompt_tokens", "completion_tokens")}
-            ledger.check_settled(
-                db, turn.budget_id, owner, spend["attempt"], spend["model"], tokens, **coding_charge_options(turn, spend),
-            )
-            settled = charges[spend["attempt"]]
+            attempt = spend["attempt"]
+            if turn.stream_category == "swarm-turn":
+                owner = turn.spend_owner(attempt)
+                turn.check_spend(ledger, spend, db=db)
+            else:
+                owner = turn.budget_owner
+                ledger.check_settled(
+                    db, turn.budget_id, owner, attempt, spend["model"], tokens, **coding_charge_options(turn, spend),
+                )
+            if owner not in charges:
+                attempts = ledger.status_in(db, turn.budget_id, attempts=True, owner_prefix=owner)["attempts"]
+                charges[owner] = {row["id"]: row for row in attempts if row["owner"] == owner}
+            settled = charges[owner][attempt]
         usage = step.get("model_usage")
         if usage and (not spend or usage["source"] == "provider-reported"):
             yield number, usage, settled
@@ -108,7 +114,7 @@ def _model_step_receipts(db, turn, step_numbers):
 
 def _model_steps(db, turn, recorded_route):
     effort = (recorded_route or {}).get("effort")
-    for _, usage, _ in _model_step_receipts(db, turn, turn.steps):
+    for _, usage, _ in model_step_receipts_in(db, turn, turn.steps):
         yield {**usage, "requested_effort": effort} if effort else usage
 
 
@@ -117,7 +123,7 @@ def settled_model_tokens(db, turn):
     if not turn.steps:
         return None
     total = 0
-    for _, usage, _ in _model_step_receipts(db, turn, turn.steps):
+    for _, usage, _ in model_step_receipts_in(db, turn, turn.steps):
         fields = usage.get("fields", {})
         prompt, completion = fields.get("prompt_tokens"), fields.get("completion_tokens")
         if prompt is None or completion is None:
@@ -137,7 +143,7 @@ def add_request_usage(db, turn, page):
             settled_requests[step] = request
     if not settled_requests:
         return
-    for step, usage, settlement in _model_step_receipts(db, turn, settled_requests):
+    for step, usage, settlement in model_step_receipts_in(db, turn, settled_requests):
         if "fields" in usage:
             settled_requests[step]["usage"] = usage
         if settlement is not None:
@@ -297,7 +303,7 @@ def read_last_journaled_chat_route(journal, workspace, parent, session_id):
                     # assistant reply, so its model usage is not this row's.
                     continue
                 receipt = None
-                for _, usage, _ in _model_step_receipts(db, turn, (final_step,)):
+                for _, usage, _ in model_step_receipts_in(db, turn, (final_step,)):
                     receipt = usage
                 if not isinstance(receipt, dict) or not valid_model_usage(receipt):
                     continue
@@ -511,6 +517,8 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
             {**context_pressure_fields(decision), "step": decision["step"], "sequence": decision["sequence"]}
             for decision in (turn.rolling_cut, turn.rolling_skip) if decision
         ]
+    if turn.opened.get("interactive_compaction") and turn.rolling_tokenizer_fallback:
+        detail["interactive_tokenizer_fallback"] = turn.rolling_tokenizer_fallback
     if include_provider_latency or include_requests:
         from wairu.sessions.provider_latency import provider_latency_profile
         from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in

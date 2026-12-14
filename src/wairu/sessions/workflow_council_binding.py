@@ -2,8 +2,10 @@
 
 from functools import partial
 
+from wairu.sessions.council_usage import council_request_owner
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.workflow_parent import require_workflow_effect, workflow_effect_receipts
+from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.workflow_parent import pending_workflow_service, require_workflow_effect, workflow_effect_receipts
 from wairu.sessions.worktree_advice import reviewer_prompts_digest
 
 require_parent = partial(require_workflow_effect, tool="council.review")
@@ -15,6 +17,29 @@ WORKFLOW_EVIDENCE_GUIDANCE = (
 
 def require_council_open(db, writer, effect, opened):
     _check_council_open(opened, require_parent(db, writer, effect))
+
+
+def require_workflow_council_retry(db, writer, opened, cursor, request):
+    """Authorize one pending request against the workflow's live approval and receipt."""
+    effect = opened["workflow"]
+    require_council_open(db, writer, effect, opened)
+    service = pending_workflow_service(db, effect)
+    if (service.get("council") != writer.id or service.get("through_seq") != cursor
+            or request not in service.get("unconfirmed", ())):
+        raise ValueError("The workflow Council request changed. Reopen the workflow to inspect recovery.")
+
+
+def unreserved_council_request_in(db, writer, budget, start, request):
+    """Prove this native request and its hosted phases have never reserved funds."""
+    role = request["role"]
+    if start is None or start["kind"] != f"{role}.started" or start["seq"] != request["started_seq"]:
+        return False
+    body = start["body"]
+    number = body["round"] if role == "seat" else body["for_round"]
+    owner = council_request_owner(writer.id, number, revision=body["brief_revision"],
+                                  attempt=request["attempt"], seat=request["seat"])
+    return (body.get("budget_owner") == owner
+            and not BudgetLedger(writer.journal, writer.workspace).has_request_attempts_in(db, budget, owner))
 
 
 def council_workflow_receipts(db, writer, opened):
@@ -46,6 +71,7 @@ def _check_council_open(opened, request):
         or opened["preset"] != authority["preset"]
         # Admission records can contain tuples that JSON persists as arrays.
         or contract_digest(opened["roster_preview"]) != contract_digest(roster)
+        or ("generation_policy" in roster and opened.get("generation_policy") != roster["generation_policy"])
         or len(pins) != len(roster["seats"])
         or any(
             contract_digest({key: row.get(key) for key in pin}) != contract_digest(pin)
@@ -54,8 +80,10 @@ def _check_council_open(opened, request):
         or opened["round_limit"] != roster["rounds"]
         or opened.get("order") != roster.get("order")
         or opened.get("knowledge") != roster.get("knowledge")
+        or opened.get("max_parallel") != roster.get("max_parallel")
         or opened["budget_id"] != roster["budget_id"]
         or opened["seat_seconds"] != authority["seat_seconds"]
+        or opened.get("wait_for_peer_reservations", False) != authority.get("wait_for_peer_reservations", False)
         or reviewer_prompts_digest(opened["voter_system"], opened["facilitator_system"])
         != authority["prompts_sha256"]
     ):

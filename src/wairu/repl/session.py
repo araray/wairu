@@ -1694,6 +1694,7 @@ class REPLSession:
     def _recorded_binding(
         self, policy: str | None = None, *, managed_source: bool = False, frozen_swarm_preset: bool = False,
         frozen_interactive_compaction: bool = False,
+        frozen_context_retry_limit: bool = False,
         frozen_dialogue_policy: bool = False,
         frozen_dialogue_lookup: bool = False,
         config: dict[str, Any] | None = None,
@@ -1718,6 +1719,7 @@ class REPLSession:
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
             frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback", "stream_text",
+                           "coding_pool_input_limit", "direct_input_window_preflight",
                            "compact_tool_annotations", "interactive_native_response_repair", *RESERVED_CHECK_FIELDS}
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
@@ -1734,12 +1736,16 @@ class REPLSession:
                     config["wairu"] = wairu
                 else:
                     config.pop("wairu")
-        if (frozen_interactive_compaction and isinstance(config, dict)
+        if ((frozen_interactive_compaction or frozen_context_retry_limit) and isinstance(config, dict)
                 and isinstance(settings := config.get("wairu"), dict)
                 and isinstance(compaction := settings.get("compaction"), dict)):
             wairu = dict(settings)
-            admitted = {"interactive_threshold_tokens", "interactive_threshold_bytes",
-                        "interactive_reopen_text_reads", "interactive_reopen_shell_commands", "keep_recent"}
+            admitted = {"interactive_threshold_tokens", "interactive_threshold_bytes", "interactive_reopen_text_reads",
+                        "interactive_reopen_shell_commands", "interactive_tokenizer", "interactive_tokenizer_timeout_ms",
+                        "interactive_tokenizer_offload_feedback",
+                        "keep_recent"} if frozen_interactive_compaction else set()
+            if frozen_context_retry_limit:
+                admitted.add("max_context_retries")
             other = {key: value for key, value in compaction.items() if key not in admitted}
             if other:
                 wairu["compaction"] = other
@@ -1806,6 +1812,10 @@ class REPLSession:
         config = self._config
         wairu = config.get("wairu") if isinstance(config, dict) else None
         protocol = wairu.get("protocol") if isinstance(wairu, dict) else None
+        compaction = wairu.get("compaction") if isinstance(wairu, dict) else None
+        if (options.get("frozen_context_retry_limit") and isinstance(compaction, dict) and "max_context_retries" in compaction
+                and self._recorded_binding(policy, **{**options, "frozen_context_retry_limit": False}) == expected):
+            return True
         if not expected or not isinstance(protocol, dict):
             return False
         # Earlier interactive hosts hashed this setting before their turns could use it.
@@ -2148,7 +2158,7 @@ class REPLSession:
     ):
         from wairu.sessions.automatic_compaction import compaction_policy
         from wairu.sessions.coding_receipts import EDITOR_HANDOFF_VERSION
-        from wairu.sessions.headless_compaction import interactive_compaction_policy
+        from wairu.sessions.headless_compaction import interactive_compaction_policy, interactive_tokenizer_destination
         from wairu.sessions.headless_prompt import CHECK_SPELL, CHECKPOINT_SPELL
         from wairu.sessions.memory_recall import bind_recall
 
@@ -2228,6 +2238,9 @@ class REPLSession:
             rolling = interactive_compaction_policy(settings)
             if rolling and not self._tool_dispatcher.supports_interactive_compaction():
                 raise UnsettledTurn("context_recovery_unavailable", "Interactive compaction requires llmcore active history handoffs")
+            if rolling and rolling.get("native_tokenizer") and self._recorded_budget is None and not planning:
+                if destination := interactive_tokenizer_destination(self._llmcore, options):
+                    rolling["tokenizer_destination"] = destination
             spending = None
             budget_fields = {}
             direct_turn = not planning and self._recorded_budget is None
@@ -2252,11 +2265,20 @@ class REPLSession:
                     )
                 budget_fields["budget_id"] = self._recorded_budget
                 if self.recorded_pool_name:
+                    from wairu.sessions.pool_input import configured_pool_input_limit, require_pool_input_policy
+
+                    cap = configured_pool_input_limit(protocol)
+                    input_policy = require_pool_input_policy(self._llmcore, input_limit=cap) if cap else None
+                    admitted = self._recorded_pool
+                    if cap and admitted and not admitted.destination_bindings():
+                        admitted = admitted.bind_destinations(self._llmcore)
                     spending = await prepare_coding_pool(
                         self._llmcore, receipts, self._recorded_budget, self.recorded_pool_name,
-                        admitted=self._recorded_pool, reactive=reactive,
+                        admitted=admitted, reactive=reactive, input_policy=input_policy, input_limit=cap,
                     )
                     budget_fields.update(pool_name=self.recorded_pool_name, budget_pool=asdict(spending[1]))
+                    if cap:
+                        budget_fields.update(pool_input_limit=cap, pool_input_policy=input_policy)
                 else:
                     provider = options.get("provider") or self.provider
                     model = options.get("model") or self.model
@@ -2278,6 +2300,13 @@ class REPLSession:
             private_council_scope = council.recorded_scope() if council is not None and not planning and not restricted else None
             frozen_swarm_preset = bool(swarm_scope and swarm_scope.get("worker_preset"))
             context_options = {}
+            from wairu.sessions.context_retry_evidence import direct_input_window_from_config
+
+            direct_input_window = not self.recorded_pool_name and direct_input_window_from_config(
+                protocol, reactive=bool(compaction and compaction.get("reactive")),
+            )
+            if direct_input_window:
+                context_options["direct_input_window"] = True
             if not planning and not compact_tool_annotations_from_config(protocol):
                 context_options["compact_tool_annotations"] = False
             offload = not planning and offload_shell_feedback_from_config(protocol)
@@ -2291,7 +2320,7 @@ class REPLSession:
 
                 require_reactive_context(self._llmcore, image_limits=bool(
                     compaction.get("max_request_images") or compaction.get("max_encoded_image_bytes"),
-                ))
+                ), input_window=direct_input_window)
                 if route := compaction.get("retry_target"):
                     context_options["context_retry_target"] = pin_retry_target(self._llmcore, route)
             instruction_options = {}
@@ -2370,6 +2399,7 @@ class REPLSession:
                 **tool_limits,
                 binding=self._recorded_binding(
                     RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset,
+                    frozen_context_retry_limit=bool(compaction and compaction.get("reactive")),
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
                     offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
                     frozen_dialogue_lookup="dialogue_lookup" in instruction_options,
@@ -2733,6 +2763,7 @@ class REPLSession:
         await self._refresh_reference_dirs()
         frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
         binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
+                           "frozen_context_retry_limit": receipts.reactive_context,
                            "frozen_interactive_compaction": bool(opened.get("interactive_compaction")),
                            "frozen_dialogue_policy": "prior_dialogue" in opened,
                            "frozen_dialogue_lookup": "dialogue_lookup" in opened,
@@ -2771,6 +2802,11 @@ class REPLSession:
                     if labels := replay_change_labels(changes):
                         detail += f". The authorized resend differs in {labels}."
                 raise UnsettledTurn("contract_changed", detail, replay_changes=changes)
+        if destination := (opened.get("interactive_compaction") or {}).get("tokenizer_destination"):
+            from wairu.sessions.headless_compaction import interactive_tokenizer_destination
+
+            if interactive_tokenizer_destination(self._llmcore, opened["options"]) != destination:
+                raise UnsettledTurn("contract_changed", "The recorded serving tokenizer destination changed")
         if instructions := opened.get("workspace_instructions"):
             from wairu.workspace_instructions import instruction_scope
 
@@ -4207,7 +4243,7 @@ class REPLSession:
             The final answer, a displayable failure after cycle entry,
             or ``None`` when the cycle cannot be set up.
         """
-        from wairu.sessions.darwin_attempts import DARWIN_ATTEMPTS
+        from wairu.sessions.darwin_attempts import DARWIN_ATTEMPTS, phase_input_limit
         from wairu.sessions.darwin_stream import (
             DARWIN_INTERRUPTED_MESSAGE,
             DarwinStop,
@@ -4240,6 +4276,10 @@ class REPLSession:
         record_turn = section.get("repl_record_turns", False)
         if type(record_turn) is not bool:
             return _UnavailableReply("[wairu.darwin].repl_record_turns must be a boolean.")
+        try:
+            input_limit = phase_input_limit(section)
+        except ValueError as exc:
+            return _UnavailableReply(str(exc))
         record_turn = record_turn or self.guarded_darwin or getattr(self._ui, "requires_recorded_darwin", False) is True
         if background_reply is not None and not record_turn:
             return _UnavailableReply("Enable recorded Darwin turns to admit the queued answer.")
@@ -4340,7 +4380,7 @@ class REPLSession:
         trace = await self._open_darwin_trace()
         attempts = JournalWriter(default_journal(), str(Path.cwd().resolve()), self.session_id, DARWIN_ATTEMPTS)
         usage = DarwinUsage(self._darwin_usage_tally, trace=trace, observer_factory=self._provider_attempts.observer,
-                            attempt_writer=attempts, required_check=verifier)
+                            attempt_writer=attempts, required_check=verifier, max_phase_input_tokens=input_limit)
         self._darwin_attempts = usage.records
         trace_exit = 1
 

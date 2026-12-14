@@ -1789,6 +1789,10 @@ def _recorded_activity_rows(report) -> Rows:
         from wairu.sessions.headless_compaction import describe_rolling_compaction
 
         rows.extend(("Active-turn compaction", describe_rolling_compaction(item)) for item in decisions)
+    if fallback := report.get("interactive_tokenizer_fallback"):
+        from wairu.sessions.headless_compaction import describe_tokenizer_fallback
+
+        rows.append(("Serving tokenizer fallback", describe_tokenizer_fallback(fallback)))
     return rows
 
 

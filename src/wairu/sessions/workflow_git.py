@@ -10,7 +10,7 @@ from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.workflow_artifacts import SOURCE_LIMIT
 from wairu.sessions.workflow_discovery import MAX_ROSTER_BYTES, MAX_SCAN_ENTRIES, is_roster_path
-from wairu.sessions.workflow_plan import MAX_REVIEW_MEMBERS
+from wairu.sessions.workflow_review_policy import DEFAULT_REVIEW_MEMBERS
 
 GIT_ROSTER_SCHEMA = "wairu.workflow.git-roster.v1"
 _RAW_DIFF_LIMIT = 2 * 1024 * 1024
@@ -95,6 +95,41 @@ def _blob_revision(blob, content):
     return byte_revision(content)
 
 
+def bind_review_git_head(workspace, record):
+    """Select exact Git blobs from the succeeded workflow roster."""
+    collection = record.get("collection") or {}
+    if record.get("state") != "succeeded" or collection.get("schema") != GIT_ROSTER_SCHEMA:
+        raise ValueError("A git-head review requires a settled git.changed_files roster")
+    arguments = record["request"]["arguments"]
+    return [
+        {
+            "path": str(Path(workspace) / item["path"]), "revision": item["revision"],
+            "git": {
+                "repository": arguments["repository"], "git_dir": arguments["git_dir"],
+                "head": collection["head"], "blob": item["blob"],
+            },
+        }
+        for item in collection["items"]
+    ]
+
+
+async def read_review_git_blob(source, revision):
+    """Verify the approved object without opening any working-tree file."""
+    repo = Path(source["repository"])
+    blob = source["blob"]
+    if not _OID.fullmatch(blob):
+        raise ValueError("Invalid approved Git blob identifier")
+    try:
+        content = await read_git_output(
+            repo, "--git-dir", source["git_dir"], "cat-file", "blob", blob, limit=SOURCE_LIMIT,
+        )
+    except ValueError as exc:
+        raise ValueError("The approved Git blob is unavailable") from exc
+    if _blob_revision(blob, content) != revision:
+        raise ValueError("The numbered read differs from the approved Git blob")
+    return content
+
+
 async def discover_git_files(host, *, path, base, head, repository, git_dir):
     """Project regular head blobs and pin their full byte revisions."""
     scope, repo = Path(path), Path(repository)
@@ -149,7 +184,7 @@ def _valid_entry(entry, scope, width):
     )
 
 
-def validate_git_roster(collection, outputs, arguments, workspace):
+def validate_git_roster(collection, outputs, arguments, workspace, *, max_items=DEFAULT_REVIEW_MEMBERS):
     if not isinstance(collection, dict) or not isinstance(outputs, dict):
         raise ValueError("Invalid Git workflow roster receipt")
     scope = Path(arguments["path"]).relative_to(workspace)
@@ -160,7 +195,7 @@ def validate_git_roster(collection, outputs, arguments, workspace):
         or (collection.get("base"), collection.get("head"), collection.get("scope")) != (base, head, scope.as_posix())
         or not isinstance(omitted, dict) or set(omitted) != set(_OMISSIONS)
         or any(type(value) is not int or value < 0 for value in omitted.values())
-        or not isinstance(items, list) or len(items) > MAX_REVIEW_MEMBERS
+        or not isinstance(items, list) or len(items) > max_items
         or len(items) + sum(omitted.values()) > MAX_SCAN_ENTRIES
         or not all(_valid_entry(item, scope, len(head)) for item in items)
         or collection.get("sha256") != contract_digest({key: value for key, value in collection.items() if key != "sha256"})

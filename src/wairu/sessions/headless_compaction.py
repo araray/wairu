@@ -37,10 +37,16 @@ HEADLESS_COMPACTION_SKIPPED = "context.headless_compaction_skipped"
 INTERACTIVE_COMPACTION_EVENT = "context.interactive_compacted"
 INTERACTIVE_COMPACTION_SKIPPED = "context.interactive_compaction_skipped"
 WORKER_COMPACTION_EVENT = "context.worker_compacted"
+WORKER_COMPACTION_SKIPPED = "context.worker_compaction_skipped"
+HEADLESS_TOKENIZER_FALLBACK_EVENT = "context.headless_tokenizer_fallback"
+INTERACTIVE_TOKENIZER_FALLBACK_EVENT = "context.interactive_tokenizer_fallback"
 WORKER_TOKENIZER_FALLBACK_EVENT = "context.worker_tokenizer_fallback"
-WORKER_TOKENIZER_FALLBACK_REASONS = frozenset({"timed_out", "unavailable", "provider_error", "inconsistent_window"})
+FOREGROUND_TOKENIZER_FALLBACK_EVENTS = (HEADLESS_TOKENIZER_FALLBACK_EVENT, INTERACTIVE_TOKENIZER_FALLBACK_EVENT)
+ROLLING_TOKENIZER_FALLBACK_EVENTS = (*FOREGROUND_TOKENIZER_FALLBACK_EVENTS, WORKER_TOKENIZER_FALLBACK_EVENT)
+ROLLING_TOKENIZER_FALLBACK_REASONS = frozenset({"timed_out", "unavailable", "provider_error", "inconsistent_window"})
+DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS = 5000
 ROLLING_COMPACTION_EVENTS = (HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, WORKER_COMPACTION_EVENT)
-ROLLING_SKIP_EVENTS = (HEADLESS_COMPACTION_SKIPPED, INTERACTIVE_COMPACTION_SKIPPED)
+ROLLING_SKIP_EVENTS = (HEADLESS_COMPACTION_SKIPPED, INTERACTIVE_COMPACTION_SKIPPED, WORKER_COMPACTION_SKIPPED)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 ROLLING_READ_EVIDENCE = 1
 WORKTREE_ROLLING_READ_EVIDENCE = 2
@@ -54,11 +60,37 @@ class NativeRollingMeasurementUnavailable(Exception):
 
 
 def headless_compaction_policy(settings):
-    return _coding_compaction_policy(settings, "headless")
+    return _foreground_compaction_policy(settings, "headless")
 
 
 def interactive_compaction_policy(settings):
-    return _coding_compaction_policy(settings, "interactive")
+    return _foreground_compaction_policy(settings, "interactive")
+
+
+def _foreground_compaction_policy(settings, scope):
+    policy = _coding_compaction_policy(settings, scope)
+    if not isinstance(settings, dict):
+        return policy
+    key = f"{scope}_tokenizer"
+    timeout_key = f"{key}_timeout_ms"
+    offload_key = f"{key}_offload_feedback"
+    tokenizer = settings.get(key, "local")
+    if tokenizer not in ("local", "provider"):
+        raise ValueError(f"{key} must be 'local' or 'provider'")
+    if tokenizer == "provider":
+        if not policy or "threshold_tokens" not in policy:
+            raise ValueError(f"Provider {scope} tokenization needs {scope}_threshold_tokens")
+        timeout = settings.get(timeout_key, DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS)
+        if type(timeout) is not int or not 0 < timeout <= 2**31 - 1:
+            raise ValueError(f"{timeout_key} must be a positive millisecond limit")
+        offload = settings.get(offload_key, True)
+        if type(offload) is not bool:
+            raise ValueError(f"{offload_key} must be a boolean")
+        return {**policy, "native_tokenizer": True, "tokenizer_timeout_ms": timeout, "tokenizer_offload_feedback": offload}
+    for setting in (timeout_key, offload_key):
+        if setting in settings:
+            raise ValueError(f"{setting} requires the provider tokenizer")
+    return policy
 
 
 def _coding_compaction_policy(settings, scope):
@@ -105,10 +137,21 @@ def _coding_compaction_policy(settings, scope):
     return policy
 
 
-def valid_headless_compaction_policy(policy):
+def valid_headless_compaction_policy(policy, *, provider_tokenizer=False, interactive=False):
     if not isinstance(policy, dict):
         return False
     base = dict(policy)
+    if {"native_tokenizer", "tokenizer_timeout_ms"} & base.keys():
+        timeout = base.pop("tokenizer_timeout_ms", None)
+        if (not provider_tokenizer or base.pop("native_tokenizer", None) is not True
+                or "threshold_tokens" not in base or type(timeout) is not int or not 0 < timeout <= 2**31 - 1):
+            return False
+        if type(base.pop("tokenizer_offload_feedback", False)) is not bool:
+            return False
+        if "tokenizer_destination" in base:
+            destination = base.pop("tokenizer_destination")
+            if not interactive or not isinstance(destination, str) or not _DIGEST.fullmatch(destination):
+                return False
     version = base.pop("rolling_read_evidence", ROLLING_READ_EVIDENCE)
     if base.pop("reopen_shell_commands", True) is not True:
         return False
@@ -148,6 +191,7 @@ def worker_rolling_policy(opened, *, reactive=False):
             **({"native_tokenizer": True} if not reactive and policy.get("rolling_tokenizer") == "provider" else {}),
             **({"tokenizer_timeout_ms": policy["rolling_tokenizer_timeout_ms"]}
                if not reactive and "rolling_tokenizer_timeout_ms" in policy else {}),
+            **({"tokenizer_offload_feedback": True} if not reactive and policy.get("rolling_tokenizer_offload_feedback") else {}),
             **({"on_reported_pressure": True} if not reactive and policy.get("rolling_on_reported_pressure") else {}),
             **({"response_token_reserve": opened.get("response_token_reserve", reserves.get("reserved_response_tokens", 0))}
                if not reactive and (reserves or "response_token_reserve" in opened) else {}),
@@ -179,6 +223,26 @@ def _rendered_prompt_limit(window, policy):
     return max(1, window - policy.get("response_token_reserve", 0) - policy.get("safety_margin_tokens", 0))
 
 
+def _rolling_tokenizer_fields(body, policy, watermarks, *, worker=False):
+    """Validate a rendered measurement and resolve the admitted token watermark."""
+    if "tokenizer_window" not in body:
+        return set()
+    window = body["tokenizer_window"]
+    if not policy.get("native_tokenizer") or "tokens" not in watermarks or type(window) is not int or not 0 < window < 2**53:
+        return None
+    fields = {"tokenizer_window"}
+    if worker:
+        limit = _rendered_prompt_limit(window, policy)
+    else:
+        reserve = body.get("tokenizer_reserve")
+        if type(reserve) is not int or not 0 <= reserve < 2**53:
+            return None
+        limit = max(1, window - reserve)
+        fields.add("tokenizer_reserve")
+    watermarks["tokens"] = min(watermarks["tokens"], limit)
+    return fields
+
+
 def describe_rolling_compaction(decision):
     outcome = decision["outcome"].replace("_", " ")
     parts = [f"step {decision['step'] + 1}", outcome, f"receipt {decision['sequence']}"]
@@ -202,6 +266,11 @@ def describe_rolling_compaction(decision):
     return " · ".join(parts)
 
 
+def describe_tokenizer_fallback(fallback):
+    reason = fallback["reason"].replace("_", " ")
+    return f"step {fallback['step'] + 1} · local estimates · {reason} · receipt {fallback['sequence']}"
+
+
 def _reduces_pressure(before, after, watermarks, *, refresh=False, reported=False):
     if refresh:
         return all(after[unit] <= max(before[unit], bound - 1) for unit, bound in watermarks.items())
@@ -216,12 +285,18 @@ def _reduces_pressure(before, after, watermarks, *, refresh=False, reported=Fals
     return exceeded
 
 
-def valid_rolling_skip(body, policy, *, interactive=False):
+def valid_rolling_skip(body, policy, *, interactive=False, worker=False):
     watermarks = _rolling_watermarks(policy)
     units = _WATERMARK_UNITS if "bytes" in watermarks else ("tokens",)
-    if (not interactive and "bytes" not in watermarks) or (body.keys() != {
-        "step", "outcome", *(f"before_{unit}" for unit in units), *(f"watermark_{unit}" for unit in watermarks),
-    } or not isinstance(body["outcome"], str) or body["outcome"] not in _SKIP_OUTCOMES):
+    fields = _rolling_tokenizer_fields(body, policy, watermarks, worker=worker)
+    if worker and (not policy.get("tokenizer_offload_feedback") or "tokenizer_window" not in body
+                   or type(body.get("before_tokens")) is not int or type(body["tokenizer_window"]) is not int
+                   or body["before_tokens"] <= _rendered_prompt_limit(body["tokenizer_window"], policy)):
+        return False
+    if (fields is None or (not interactive and "bytes" not in watermarks and not policy.get("native_tokenizer"))
+            or body.keys() != fields | {
+                "step", "outcome", *(f"before_{unit}" for unit in units), *(f"watermark_{unit}" for unit in watermarks),
+            } or not isinstance(body["outcome"], str) or body["outcome"] not in _SKIP_OUTCOMES):
         return False
     return (
         all(type(body[f"before_{unit}"]) is int and 0 < body[f"before_{unit}"] < 2**53 for unit in units)
@@ -253,12 +328,10 @@ def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False
             if (type(body.get("required_read_rows")) is not int or body["required_read_rows"] != count
                     or size > policy["required_read_excerpt_bytes"]):
                 return False
-    if "tokenizer_window" in body:
-        window = body["tokenizer_window"]
-        if not (worker and policy.get("native_tokenizer") and type(window) is int and 0 < window < 2**53):
-            return False
-        fields.add("tokenizer_window")
-        watermarks["tokens"] = min(watermarks["tokens"], _rendered_prompt_limit(window, policy))
+    tokenizer_fields = _rolling_tokenizer_fields(body, policy, watermarks, worker=worker)
+    if tokenizer_fields is None:
+        return False
+    fields.update(tokenizer_fields)
     reported = "prior_provider_prompt_tokens" in body
     if reported:
         tokens, watermark = body["prior_provider_prompt_tokens"], watermarks.get("tokens")
@@ -323,7 +396,8 @@ def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False
 
 
 async def rolling_compaction_options(client, receipts, step, request, options, policy, *, worker=False, interactive=False,
-                                     assignment_pinned=False):
+                                     assignment_pinned=False, reserved_output_tokens=0, prepare_feedback=None,
+                                     project_feedback=None):
     """Bind a compacted prefix to this and later requests without rewriting saved history."""
     from llmcore.exceptions import LLMCoreError
 
@@ -333,6 +407,8 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
 
     if not step:
         return options
+    adaptive = prepare_feedback is not None and policy.get("tokenizer_offload_feedback")
+    feedback_deadline = asyncio.get_running_loop().time() + policy["tokenizer_timeout_ms"] / 1000 if adaptive else None
     current = receipts.interactive_cut(step) if interactive else receipts.rolling_cut
     store = storage_binding(client)
     if current and current["store"] != store:
@@ -342,7 +418,7 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
     should_measure = (
         options.get("required_tool_result_ids")
         and (not retry or (interactive and retry["step"] < step))
-        and not (interactive and skipped)
+        and not (skipped and (interactive or policy.get("native_tokenizer")))
         and (receipts.provider_attempt or {}).get("step", -1) < step
         and (current is None or current["step"] < step)
     )
@@ -370,37 +446,58 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         if history_receipt(session.messages)["digest"] != history:
             raise UnsettledTurn("history_changed", "The settled history changed before rolling compaction")
         checkout = receipts.worker.checkout if policy.get("preserve_worktree_reads") else None
-        diagnostic = interactive or (not worker and "threshold_bytes" in policy and not skipped)
+        candidate = None
+        if worker and adaptive:
+            timer = asyncio.timeout_at(feedback_deadline)
+            try:
+                async with timer:
+                    candidate = await asyncio.to_thread(prepare_feedback, options)
+            except TimeoutError:
+                if not timer.expired():
+                    raise
+        diagnostic = bool(candidate) or interactive or (not worker and not skipped and (
+            "threshold_bytes" in policy or policy.get("native_tokenizer")
+        ))
         prepare = dict(
             worker=worker, interactive=interactive, checkout=checkout, diagnose_skip=diagnostic, receipts=receipts,
             prior_prompt_tokens=prior_worker_prompt_tokens(receipts, receipts.steps[step - 1], policy) if worker else None,
             worker_task_id=task_id, assignment_pinned=assignment_pinned,
         )
         native = None
-        if (worker and policy.get("native_tokenizer")
-                and (receipts.worker_tokenizer_fallback or {}).get("step") != step):
-            native = worker_history_tokenizer(client, receipts, options)
+        reason = None
+        if policy.get("native_tokenizer") and (receipts.rolling_tokenizer_fallback or {}).get("step") != step:
+            if worker:
+                native = worker_history_tokenizer(client, receipts, options)
+            else:
+                native = foreground_history_tokenizer(client, receipts, options)
+                if native is None:
+                    reason = "unavailable"
         cut_args = (session, policy, current, task, request, options)
+        decision = None
         if native is not None:
             timeout_ms = policy.get("tokenizer_timeout_ms")
-            deadline = asyncio.timeout(timeout_ms / 1000 if timeout_ms is not None else None)
+            deadline = (asyncio.timeout_at(feedback_deadline) if adaptive else
+                        asyncio.timeout(timeout_ms / 1000 if timeout_ms is not None else None))
+            reserve = None if worker else foreground_tokenizer_reserve(client, receipts, options, reserved_output_tokens)
             try:
                 async with deadline:
-                    decision = await _prepare_cut(*cut_args, native_tokenizer=native, **prepare)
+                    decision = await _prepare_cut(*cut_args, native_tokenizer=native, tokenizer_reserve=reserve, **prepare)
             except NativeRollingMeasurementUnavailable as exc:
                 reason = str(exc)
             except TimeoutError:
                 if not deadline.expired():
                     raise
                 reason = "timed_out"
-            else:
-                reason = None
-            if reason is not None:
-                if timeout_ms is not None:
-                    await receipts.add(WORKER_TOKENIZER_FALLBACK_EVENT, str(step), step=step, reason=reason)
-                decision = await _prepare_cut(*cut_args, **prepare)
-        else:
+        if reason is not None and policy.get("tokenizer_timeout_ms") is not None:
+            event = (WORKER_TOKENIZER_FALLBACK_EVENT if worker else
+                     INTERACTIVE_TOKENIZER_FALLBACK_EVENT if interactive else HEADLESS_TOKENIZER_FALLBACK_EVENT)
+            await receipts.add(event, str(step), step=step, reason=reason)
+        if native is None or reason is not None:
+            if worker:
+                prepare["diagnose_skip"] = False
             decision = await _prepare_cut(*cut_args, **prepare)
+        skip_event = (WORKER_COMPACTION_SKIPPED if worker else INTERACTIVE_COMPACTION_SKIPPED if interactive
+                      else HEADLESS_COMPACTION_SKIPPED)
         if decision and decision["outcome"] == "compacted":
             kind = (INTERACTIVE_COMPACTION_EVENT if interactive else
                     WORKER_COMPACTION_EVENT if worker else HEADLESS_COMPACTION_EVENT)
@@ -410,26 +507,103 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
             except RejectedRollingCut as exc:
                 if decision.get("retired_read_sources"):
                     raise UnsettledTurn("context_compaction_rejected", "Could not retire stale worktree source quotes") from exc
-                if diagnostic:
-                    observation = {key: value for key, value in decision.items() if key.startswith(("before_", "watermark_"))}
-                    skipped_kind = INTERACTIVE_COMPACTION_SKIPPED if interactive else HEADLESS_COMPACTION_SKIPPED
-                    await receipts.add(skipped_kind, str(step), step=step, outcome="compaction_unavailable", **observation)
+                if diagnostic and (not worker or worker_feedback_pressure(policy, decision, before_cut=True)):
+                    observation = {key: value for key, value in decision.items()
+                                   if key.startswith(("before_", "watermark_", "tokenizer_"))}
+                    await receipts.add(skip_event, str(step), step=step, outcome="compaction_unavailable", **observation)
             else:
                 current = receipts.rolling_cut
-        elif decision:
-            origin = INTERACTIVE_COMPACTION_SKIPPED if interactive else HEADLESS_COMPACTION_SKIPPED
-            await receipts.add(origin, str(step), step=step, **decision)
-    if current is None:
-        return options
+        elif decision and (not worker or worker_feedback_pressure(policy, decision)):
+            await receipts.add(skip_event, str(step), step=step, **decision)
     key = "active_history_handoff" if interactive else "history_handoff"
-    prepared = {**options, key: _handoff(current)}
-    if current.get("retain_assignment") and not assignment_pinned:
+    prepared = {**options, key: _handoff(current)} if current is not None else options
+    if current and current.get("retain_assignment") and not assignment_pinned:
         from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
         guidance = worker_assignment_guidance(options.get("request_guidance"), task)
         if len(guidance.encode()) > MAX_GUIDANCE_BYTES:
             raise UnsettledTurn("context_instructions_overflow", "The pinned worker assignment and guidance exceed the native limit")
         prepared["request_guidance"] = guidance
+    if adaptive:
+        prepared = await _fit_serving_feedback(client, receipts, step, request, prepared, prepare_feedback,
+                                               project_feedback, deadline=feedback_deadline, worker=worker,
+                                               candidate=candidate if worker and should_measure else None)
+    return prepared
+
+
+def worker_feedback_pressure(policy, decision, *, before_cut=False):
+    window = decision.get("tokenizer_window")
+    count = decision["before_tokens"] if before_cut else decision.get("after_tokens", decision["before_tokens"])
+    return window is not None and count > _rendered_prompt_limit(window, policy)
+
+
+def serving_feedback_pressure(turn, step):
+    """Find the same-step history decision that still exceeds the measured window."""
+    worker = turn.stream_category == "swarm-turn"
+    policy = worker_rolling_policy(turn.opened) if worker else turn.coding_rolling_policy
+    if not (policy or {}).get("tokenizer_offload_feedback"):
+        return None
+    for decision in (turn.rolling_cut, turn.rolling_skip):
+        if decision and decision["step"] == step and "tokenizer_window" in decision:
+            window = decision["tokenizer_window"]
+            reserve = (window - _rendered_prompt_limit(window, policy) if worker else decision["tokenizer_reserve"])
+            tokens = decision.get("after_tokens", decision["before_tokens"])
+            if tokens > max(0, window - reserve):
+                return {"pressure_sequence": decision["sequence"], "before_tokens": tokens,
+                        "context_window": window, "reserved_tokens": reserve}
+    return None
+
+
+def valid_serving_feedback(turn, step, evidence):
+    if not isinstance(evidence, dict) or not (pressure := serving_feedback_pressure(turn, step)):
+        return False
+    count = evidence.get("after_tokens")
+    return (type(count) is int and 0 < count <= pressure["context_window"] - pressure["reserved_tokens"]
+            and all(type(value) is int for value in evidence.values())
+            and evidence == {**pressure, "after_tokens": count})
+
+
+async def _fit_serving_feedback(client, receipts, step, request, options, prepare_feedback, project_feedback, *, deadline,
+                                worker=False, candidate=None):
+    from llmcore.context.history_handoff import resolve_history_handoffs
+    from llmcore.exceptions import ContextError
+
+    from wairu.sessions.coding_receipts import UnsettledTurn, history_receipt
+
+    if saved := receipts.offloaded_feedback.get(step):
+        return project_feedback(options, saved["feedback"])
+    tokenizer_for = worker_history_tokenizer if worker else foreground_history_tokenizer
+    if ((receipts.provider_attempt or {}).get("step", -1) >= step or not options.get("required_tool_result_ids")
+            or not (pressure := serving_feedback_pressure(receipts, step))
+            or not (tokenizer := tokenizer_for(client, receipts, options))):
+        return options
+    timer = asyncio.timeout_at(deadline)
+    try:
+        async with timer:
+            if candidate is None:
+                candidate = await asyncio.to_thread(prepare_feedback, options)
+            if not candidate:
+                return options
+            prepared = project_feedback(options, candidate["feedback"])
+            session = await client.get_session(receipts.opened["llmcore_session_id"])
+            if history_receipt(session.messages)["digest"] != receipts.steps[step - 1]["history"]:
+                raise UnsettledTurn("history_changed", "The settled history changed before serving feedback measurement")
+            prior, active = resolve_history_handoffs(session, options.get("history_handoff"), options.get("active_history_handoff"))
+            inputs = _rolling_request_messages(_project_replay(session.messages, prior, active),
+                                               prepared["extra_messages"][1:], request, options.get("request_guidance"))
+            count = await count_worker_projection(tokenizer, inputs)
+    except NativeRollingMeasurementUnavailable:
+        return options
+    except ContextError as exc:
+        raise UnsettledTurn("handoff_changed", "The measured history projection no longer matches the session") from exc
+    except TimeoutError:
+        if not timer.expired():
+            raise
+        return options
+    evidence = {**pressure, "after_tokens": count.input_tokens}
+    if count.context_window != pressure["context_window"] or not valid_serving_feedback(receipts, step, evidence):
+        return options
+    await receipts.add("feedback.offloaded", str(step), step=step, serving=evidence, **candidate)
     return prepared
 
 
@@ -443,8 +617,6 @@ def worker_assignment_guidance(guidance: str | None, task: str, *, steered=False
 
 
 def worker_history_tokenizer(client, receipts, options):
-    from functools import partial
-
     from llmcore.exceptions import ConfigError
 
     from wairu.sessions.coding_pool import checked_destination
@@ -465,8 +637,78 @@ def worker_history_tokenizer(client, receipts, options):
     if destination != route.destination_revision:
         raise UnsettledTurn("contract_changed", "The worker tokenizer destination changed")
     _, _, effort = split_worker_route(route.grant)
+    return _history_tokenizer(count, route.model, effort, options)
+
+
+def interactive_tokenizer_destination(client, options):
+    """Bind a manual turn's native destination without using credential-store policy."""
+    from llmcore.exceptions import ConfigError
+
+    provider, model = options.get("provider"), options.get("model")
+    if not (options.get("manual_route") is True and provider and model):
+        return None
+    preview = getattr(client, "preview_chat_destination", None)
+    if not callable(preview):
+        return None
+    try:
+        destination = preview(f"{provider}:{model}#{provider}")
+    except (ConfigError, ValueError):
+        return None
+    if (destination.status == "resolved" and (destination.instance, destination.model) == (provider, model)
+            and isinstance(destination.revision, str) and _DIGEST.fullmatch(destination.revision)):
+        return destination.revision
+    return None
+
+
+def foreground_history_tokenizer(client, receipts, options):
+    from llmcore.exceptions import ConfigError
+
+    from wairu.repl.model_catalog import provider_config_scope
+    from wairu.repl.startup_route import read_route_record
+    from wairu.sessions.coding_pool import checked_destination
+    from wairu.sessions.coding_receipts import UnsettledTurn
+    from wairu.sessions.swarm_routes import MemberRoute, split_worker_route
+
+    if receipts.pool or receipts.pool_name:
+        return None
+    try:
+        if saved := receipts.opened.get("headless_route"):
+            route = read_route_record(saved)
+            instance, model, effort = route.choice.provider, route.choice.model, route.choice.effort
+            if provider_config_scope(client, instance) != route.scope:
+                raise ValueError("The tokenizer provider configuration changed")
+        elif destination := (receipts.opened.get("interactive_compaction") or {}).get("tokenizer_destination"):
+            choice = receipts.opened["options"]
+            if interactive_tokenizer_destination(client, choice) != destination:
+                raise ValueError("The tokenizer destination changed")
+            instance, model, effort = choice["provider"], choice["model"], choice.get("effort")
+        elif saved := (receipts.headless_context_binding or receipts.opened).get("budget_route"):
+            member = MemberRoute(**saved)
+            if not member.instance or not member.destination_revision:
+                return None
+            if checked_destination(client, member.target) != member.destination_revision:
+                raise ValueError("The tokenizer destination changed")
+            instance, model = member.instance, member.model
+            _, _, effort = split_worker_route(member.grant)
+        else:
+            return None
+        count = getattr(client.get_provider(instance), "count_rendered_chat_tokens", None)
+    except (ConfigError, ValueError) as exc:
+        raise UnsettledTurn("contract_changed", "Could not verify the tokenizer route") from exc
+    return _history_tokenizer(count, model, effort, options) if callable(count) else None
+
+
+def foreground_tokenizer_reserve(client, receipts, options, reserved_output_tokens):
+    reserve = client.default_context_reserves
+    explicit = (options.get("route_options") or {}).get("response_token_reserve", reserve.reserved_response_tokens)
+    return max(explicit, receipts.opened.get("max_output_tokens", 0), reserved_output_tokens) + reserve.safety_margin_tokens
+
+
+def _history_tokenizer(count, model, effort, options):
+    from functools import partial
+
     parameters = inspect.signature(count).parameters
-    request = {"model": route.model, "tools": options.get("tools"), "reasoning_effort": effort}
+    request = {"model": model, "tools": options.get("tools"), "reasoning_effort": effort}
     if "near_limit" in parameters:
         # An eligible cut under the explicitly selected provider policy calls
         # for measuring even when the local estimate is below the watermark.
@@ -509,14 +751,14 @@ def _replay_bytes(messages):
 
 async def _prepare_cut(session, policy, current, task, request, options, *, worker=False, interactive=False,
                        checkout=None, diagnose_skip=False, receipts=None, reactive_step=None, native_tokenizer=None,
-                       prior_prompt_tokens=None, worker_task_id=None, assignment_pinned=False):
+                       prior_prompt_tokens=None, worker_task_id=None, assignment_pinned=False, tokenizer_reserve=None):
     from llmcore.context.history_handoff import (
         MAX_HANDOFF_BYTES,
         history_handoff_digest,
         resolve_history_handoff,
     )
     from llmcore.exceptions import ContextError
-    from llmcore.models import Message, Role
+    from llmcore.models import Role
     from llmcore.tokens import LocalMessageCounter
 
     from wairu.sessions.coding_handoff import (
@@ -538,7 +780,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     base = options.get("history_handoff") if worker else None
     prior = None
     if interactive:
-        if recovered := (receipts.context_retry or {}).get("handoff"):
+        if recovered := (receipts.context_retry_handoff or {}).get("handoff"):
             prior = _handoff(recovered)
         else:
             prior = options.get("history_handoff")
@@ -602,8 +844,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
 
     async def measures(history, request_guidance):
         nonlocal tokenizer_window
-        query = f"{request_guidance}\n\n{request}" if request_guidance else request
-        inputs = [*history, *feedback, Message(role=Role.USER, content=query)]
+        inputs = _rolling_request_messages(history, feedback, request, request_guidance)
         if native_tokenizer is not None:
             native = await count_worker_projection(native_tokenizer, inputs)
             if tokenizer_window is not None and tokenizer_window != native.context_window:
@@ -619,7 +860,8 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     before = await measures(projected, before_guidance)
     prompt_limit = None
     if tokenizer_window is not None:
-        prompt_limit = _rendered_prompt_limit(tokenizer_window, policy)
+        prompt_limit = (_rendered_prompt_limit(tokenizer_window, policy) if tokenizer_reserve is None
+                        else max(1, tokenizer_window - tokenizer_reserve))
         watermarks["tokens"] = min(watermarks["tokens"], prompt_limit)
         if emergency_cut is not None and before["tokens"] >= prompt_limit:
             covered, ids = emergency_cut
@@ -633,6 +875,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     observation = {**{f"watermark_{unit}": bound for unit, bound in watermarks.items()},
                    **{f"before_{unit}": count for unit, count in before.items()},
                    **({"tokenizer_window": tokenizer_window} if tokenizer_window is not None else {}),
+                   **({"tokenizer_reserve": tokenizer_reserve} if tokenizer_window is not None and tokenizer_reserve is not None else {}),
                    **({"prior_provider_prompt_tokens": prior_prompt_tokens} if reported else {})}
     if not eligible:
         return {"outcome": "no_eligible_cut", **observation} if diagnose_skip else None
@@ -697,7 +940,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     if "rolling_read_evidence" in policy:
         # Byte pressure must keep the coordinates workers use to reopen large pages.
         line_formats = (True,) if worker and byte_policy else (True, False)
-    excerpt_sizes = ((96, 192), (32, 64), (8, 16), (0, 0)) if retrying or byte_policy else ((96, 192),)
+    excerpt_sizes = ((96, 192), (32, 64), (8, 16), (0, 0)) if retrying or byte_policy or tokenizer_reserve is not None else ((96, 192),)
     alias_repeats = not worker and byte_policy
     candidate_measurements = {}
     footer_bytes = len(research_footer.encode())
@@ -851,6 +1094,13 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     if decision is not None:
         return decision
     return {"outcome": declined, **observation} if diagnose_skip else None
+
+
+def _rolling_request_messages(history, feedback, request, guidance):
+    from llmcore.models import Message, Role
+
+    query = f"{guidance}\n\n{request}" if guidance else request
+    return [*history, *feedback, Message(role=Role.USER, content=query)]
 
 
 def _project_replay(messages, prior, active):

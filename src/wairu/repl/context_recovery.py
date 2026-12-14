@@ -39,7 +39,7 @@ _TURN_SCOPE = f"""
 _RECOVERY_EVENTS = """
     (e.kind IN ('attempt.not_sent', 'attempt.context_rejected', 'context.retry.prepared',
                 'context.retry.stopped', 'feedback.compacted', 'context.interactive_compacted',
-                'context.interactive_compaction_skipped')
+                'context.interactive_compaction_skipped', 'context.interactive_tokenizer_fallback')
      OR (e.kind='context.pressure' AND json_extract(e.body,'$.outcome')='compacted'))
 """
 
@@ -98,6 +98,7 @@ def inspect_context_recovery(journal, workspace: str, parent: str, session_id: s
 
 
 def _darwin_recovery(db, journal, workspace, parent, turn_id):
+    from wairu.sessions.darwin_attempts import format_input_refusal
     from wairu.sessions.darwin_recording import DarwinRecording
     from wairu.sessions.recorded_provider import format_native_input
 
@@ -119,6 +120,9 @@ def _darwin_recovery(db, journal, workspace, parent, turn_id):
             rows.append(format_native_input(peak["estimate"]))
     else:
         rows.append("No prepared wire input is recorded for this turn.")
+    if proof := turn.last_input_preflight():
+        rows.append(f"Request #{proof['attempt']} · {proof['phase'].replace('_', ' ')} · receipt {proof['sequence']}")
+        rows.append(format_input_refusal(proof["rejection"]))
     if pending := turn.unconfirmed_provider_attempt:
         rows.append(f"Request #{pending} is awaiting a verified model result.")
     rows.append(f"Full receipt status · wairu turn show {turn_id}")
@@ -169,10 +173,17 @@ def _turn_rows(turn):
                             ("watermark_bytes", "watermark")):
             yield f"Local byte estimates · {counts}"
     if turn.opened.get("interactive_compaction"):
-        from wairu.sessions.headless_compaction import describe_rolling_compaction
+        from wairu.sessions.headless_compaction import describe_rolling_compaction, describe_tokenizer_fallback
 
         yield from (f"Active-turn compaction · {describe_rolling_compaction(decision)}"
                     for decision in (turn.rolling_cut, turn.rolling_skip) if decision)
+        if fallback := turn.rolling_tokenizer_fallback:
+            yield f"Serving tokenizer fallback · {describe_tokenizer_fallback(fallback)}"
+        if offload := next((item for item in reversed(turn.offloaded_feedback.values()) if item.get("serving")), None):
+            from wairu.sessions.tool_outcomes import feedback_offload_metadata, format_feedback_offload
+
+            if metadata := feedback_offload_metadata(offload):
+                yield f"Serving feedback · step {offload['step'] + 1} · {format_feedback_offload(metadata)} · receipt {offload['sequence']}"
     if preflight := turn.last_preflight:
         source = _SOURCES.get(preflight.get("context_source"), "required native tool feedback")
         yield (f"Local preflight · step {preflight['step'] + 1} · {source} · request not sent"
@@ -183,28 +194,38 @@ def _turn_rows(turn):
             yield f"Shortened tool feedback recorded · receipt {sequence}"
     if rejected := turn.last_context_rejection:
         proof = rejected["rejection"]
-        label = "Local image limit · request not sent" if rejected.get("request_not_sent") else "Provider rejected context"
+        if rejected.get("request_not_sent"):
+            limit = ("mandatory input" if "preparation_source" in proof else
+                     "input window" if "input_limit" in proof else "image limit")
+            label = f"Local {limit} · request not sent"
+        else:
+            label = "Provider rejected context"
         route = f"{_text(proof.get('instance'))}:{_text(proof.get('model'))}"
         api_label = native_context_api_label(native_context_api(proof))
         api = f" · {api_label}" if api_label else ""
         yield f"{label} · {route}{api} · step {rejected['step'] + 1} · receipt {rejected['sequence']}"
-        counts = _counts(proof, ("input_tokens", "estimated input tokens"), ("context_window", "window"),
+        token_label = "mandatory message tokens" if "preparation_source" in proof else "estimated input tokens"
+        counts = _counts(proof, ("input_tokens", token_label), ("context_window", "window"),
+                         ("input_limit", "available input tokens"),
                          ("input_bytes", "input bytes"), ("image_count", "images"), ("image_encoded_bytes", "image bytes"))
         if counts:
             yield "Prepared input · " + counts
+    if turn.max_context_retries > 1:
+        yield f"Context retry allowance · {turn.context_retry_count} of {turn.max_context_retries} used"
     if retry := turn.context_retry:
         settled = "settled" if retry["step"] in turn.steps else "prepared"
+        changes = []
         if "target" in retry:
-            change = _text(retry["target"])
-        elif "feedback" in retry:
-            count = len(retry["feedback"])
-            change = f"shortened tool feedback · {count:,} {'result' if count == 1 else 'results'}"
+            changes.append(_text(retry["target"]))
         elif "active_handoff" in retry:
             counts = _counts(retry["active_handoff"], ("after_bytes", "projected bytes"), ("after_tokens", "estimated tokens"))
-            change = f"shorter active history · {counts}"
-        else:
-            change = "shorter history · " + _estimate(retry["handoff"].get("estimate", {}))
-        yield (f"Context retry · {settled} · {change} · receipt {retry['sequence']}"
+            changes.append(f"shorter active history · {counts}")
+        elif "handoff" in retry:
+            changes.append("shorter history · " + _estimate(retry["handoff"].get("estimate", {})))
+        if "feedback" in retry:
+            count = len(retry["feedback"])
+            changes.append(f"shortened tool feedback · {count:,} {'result' if count == 1 else 'results'}")
+        yield (f"Context retry · {settled} · {' · '.join(changes)} · receipt {retry['sequence']}"
                f" · from rejection {retry['rejection_sequence']}")
     if stop := turn.context_retry_stop:
         boundary = " · retry request not sent" if stop.get("not_sent") else ""
@@ -231,7 +252,7 @@ def _format_recovery(turn, sequence, handoff):
         if estimate := _estimate(handoff.get("estimate", {})):
             parts.append("local estimate · " + estimate)
         pin = turn.active_handoff if turn else None
-        if turn and (turn.context_retry or {}).get("handoff") == handoff:
+        if turn and (turn.context_retry_handoff or {}).get("handoff") == handoff:
             parts.append("published from this retry")
         elif pin and pin["proposal"] == contract_digest(handoff):
             parts.append("bound to this turn")

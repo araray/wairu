@@ -110,6 +110,17 @@ def _route(fields: dict) -> dict:
             if (value := _label(fields.get(key)))}
 
 
+def _pool_input_refusal(body):
+    rejection = body["rejection"]
+    preparation = rejection.get("preparation_source")
+    return {
+        "provider": rejection["provider"], "configured_instance": rejection["instance"],
+        "model": rejection["model"],
+        "reason": "phase_preparation_limit" if preparation else "phase_input_limit",
+        **({"preparation_source": preparation} if preparation else {}),
+    }
+
+
 def _ledger_rows(db, receipt, budget, starts):
     prefix = f"swarm/{receipt.id}/"
     ledger = BudgetLedger(receipt.journal, receipt.workspace)
@@ -163,11 +174,13 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
         observations = provider_outcomes_for_turn_in(db, stream) if compare_input or provider_requests is not None else {}
         start = None
         phase_charges = {}
+        pool_refused = False
         candidates = []
         for event in journal.replay_in(db, workspace, "swarm-turn", stream):
             kind, body = event["kind"], event["body"]
             if kind == "attempt.started":
                 start = event
+                pool_refused = False
                 observation = observations.get(event["seq"])
                 generation = body.get("worker_generation")
                 admission = starts.get((ordinal, generation)) if type(generation) is int else None
@@ -188,32 +201,38 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                             raise ValueError("Worker provider observation has no matching admission")
                     else:
                         provider_requests.append(_worker_request(observation, ordinal, admission, stream, event))
-            elif worker.engine is not None and kind in {
-                "attempt.capacity_retry", "attempt.undispatched_retry", "attempt.owner_retry", "attempt.context_rejected",
-                "context.retry.stopped",
-            }:
+            elif (
+                kind == "attempt.pool_input_refused"
+                or (kind == "attempt.context_rejected" and body.get("request_not_sent") is True
+                    and "input_limit" in body.get("rejection", {}) and "pool_refusal_sequence" not in body)
+                or (worker.engine is not None and kind in {
+                    "attempt.capacity_retry", "attempt.undispatched_retry", "attempt.owner_retry",
+                    "attempt.context_rejected", "context.retry.stopped",
+                })
+            ):
                 opening = start["body"] if start else {}
                 generation = opening.get("worker_generation")
                 admission = starts.get((ordinal, generation)) if type(generation) is int else None
                 if (not start or body["attempt_sequence"] != start["seq"] or body["step"] != opening.get("step")
                         or admission is None or admission.get("origin") != origin):
-                    raise ValueError("Darwin retry has no matching worker phase")
-                state = "not_sent" if kind == "context.retry.stopped" else _BUFFERED_END[kind]
-                if phase_charges:
+                    raise ValueError("The native refusal or retry has no matching worker request")
+                member_refusal = kind == "attempt.pool_input_refused"
+                state = "not_sent" if member_refusal or kind == "context.retry.stopped" else _BUFFERED_END[kind]
+                if phase_charges and not member_refusal:
                     for charge in phase_charges.values():
                         charge.update(phase_state=state, end_sequence=event["seq"])
-                local_context = kind == "attempt.context_rejected" and body.get("request_not_sent") is True
-                if local_context or (state == "not_sent" and not phase_charges):
+                local_context = member_refusal or (kind == "attempt.context_rejected" and body.get("request_not_sent") is True
+                                                   and "pool_refusal_sequence" not in body)
+                pool_refused = pool_refused or member_refusal
+                if local_context or (state == "not_sent" and not phase_charges and not pool_refused):
                     row = {
                         "member": ordinal, "generation": generation, "source": "stream_step", "turn_id": stream,
                         "step": body["step"], "start_sequence": start["seq"], "end_sequence": event["seq"],
                         "batch_start_sequence": admission["sequence"], "state": "not_sent", "usage": None,
-                        "darwin_phase": opening["darwin_input"]["operation"],
+                        **({"darwin_phase": opening["darwin_input"]["operation"]} if worker.engine is not None else {}),
                     }
                     if local_context:
-                        rejection = body["rejection"]
-                        row.update(provider=rejection["provider"], configured_instance=rejection["instance"],
-                                   model=rejection["model"], reason="phase_input_limit")
+                        row.update(_pool_input_refusal(body))
                     else:
                         _admitted_route_fallback(row, worker.route)
                     unsent_phases.append(row)
@@ -229,6 +248,8 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                 opening = start["body"] if start else {}
                 generation = charge.get("generation")
                 key = opening.get("completion", {}).get("key")
+                offer = pool.offer(spend) if pool and worker.engine is not None else None
+                serving_provider = offer["provider"] if offer else charge.get("provider")
                 if (not start or body.get("attempt_sequence", start["seq"]) != start["seq"]
                         or body["step"] != opening.get("step") or generation != opening.get("worker_generation")
                         or starts.get((ordinal, generation), {}).get("origin") != origin
@@ -238,7 +259,8 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                         or _token_pair(spend, "prompt_tokens", "completion_tokens") != charge["usage"]
                         or (usage is not None and (
                             _token_pair(usage, "prompt_tokens", "completion_tokens") != charge["usage"]
-                            or any(usage.get(key) != charge[key] for key in ("provider", "configured_instance", "model")
+                            or (serving_provider is not None and usage.get("provider") != serving_provider)
+                            or any(usage.get(key) != charge[key] for key in ("configured_instance", "model")
                                    if key in charge)
                         )) or (("start_sequence" in charge) if worker.engine is None else (
                             phase_charges.get(spend["attempt"]) is not charge or "end_sequence" in charge
@@ -252,12 +274,14 @@ def _guarded_rows(db, receipt, manifest, starts, turns, *, provider_requests=Non
                     )
                     if usage.get("reported_cost_usd") != float(spend["reported_fee_usd"]):
                         raise ValueError("Worker reported fee differs from its managed OpenRouter settlement")
-                if pool and worker.engine is not None:
+                if offer:
                     pool.require_spend(spend, key)
                     spending.check_settled(
                         db, manifest["budget_id"], worker.owner(generation), spend["attempt"], spend["model"],
-                        {key: spend[key] for key in ("prompt_tokens", "completion_tokens")}, quote=pool.quote(spend),
+                        {key: spend[key] for key in ("prompt_tokens", "completion_tokens")}, quote=offer["quote"],
                     )
+                    if charge.get("provider") != serving_provider:
+                        charge.update(provider=serving_provider, tariff_provider=offer["quote"]["provider"])
                 charge.update(turn_id=stream, start_sequence=start["seq"], step=body["step"])
                 if worker.engine is not None:
                     charge.update(phase_state=_BUFFERED_END[kind], end_sequence=event["seq"])
@@ -304,13 +328,17 @@ def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_d
                 observation = observations.get(seq)
                 if provider_requests is not None and (observation is not None or include_unobserved):
                     provider_requests.append(_worker_request(observation, ordinal, start, stream, event))
+                darwin_phase = body.get("darwin_input") if worker.engine is not None else None
+                streamed = body["completion"]["stream"] if darwin_phase else worker.native_stream
                 pending = {
                     "member": ordinal, "generation": generation,
-                    "source": "stream_step" if worker.native_stream else "buffered_step",
+                    "source": "stream_step" if streamed else "buffered_step",
                     "origin": origin, "iteration": iteration, "turn_id": stream, "step": step,
                     "start_sequence": seq, "batch_start_sequence": start["sequence"],
                     "state": "unconfirmed", "usage": None,
                 }
+                if darwin_phase:
+                    pending["darwin_phase"] = darwin_phase["operation"]
                 deadline = None
                 if body.get("capacity_queue") is True:
                     deadline = member_deadlines.get((ordinal, generation)) or generation_deadlines.get(generation)
@@ -322,6 +350,10 @@ def _worker_step_rows(db, receipt, starts, turns, member_deadlines, generation_d
                 state = _BUFFERED_END[kind]
                 if kind in {"attempt.context_rejected", "context.retry.stopped"} and body.get("request_not_sent", body.get("not_sent")) is True:
                     state = "not_sent"
+                    if kind == "attempt.context_rejected" and (
+                        worker.engine is not None or "input_limit" in body.get("rejection", {})
+                    ):
+                        pending.update(_pool_input_refusal(body))
                 pending.update(state=state, end_sequence=seq)
                 if kind == "attempt.capacity_retry" and deadline:
                     pending.update(deadline_scope="route_queue", batch_deadline_sequence=deadline)

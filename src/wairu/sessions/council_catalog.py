@@ -55,9 +55,13 @@ def attach_vllm_identity(reply, seat, catalogs):
         return
     instance = reply.get("configured_instance")
     adapter, _, model = reply["resolved"].partition(":")
-    if instance not in catalogs and (seat.instance or seat.provider) not in catalogs and adapter != "vllm":
-        return
+    reply.update(vllm_identity_fields(instance, adapter, model, reply.get("reported_model"), catalogs,
+                                      requested_instance=seat.instance or seat.provider))
+
+
+def vllm_identity_fields(instance, adapter, model, reported, catalogs, *, requested_instance=None):
+    if instance not in catalogs and requested_instance not in catalogs and adapter != "vllm":
+        return {}
     aliases = catalogs.get(instance, {})
     identity = aliases.get(model)
-    reported = reply.get("reported_model")
-    reply[VLLM_IDENTITY] = identity if reported and aliases.get(reported) == identity else None
+    return {VLLM_IDENTITY: identity if reported and aliases.get(reported) == identity else None}

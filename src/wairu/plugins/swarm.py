@@ -48,7 +48,7 @@ from wairu.sessions.swarm_index import (
 )
 from wairu.sessions.swarm_source import REVIEW_SOURCE_RECEIPTS, bind_review_files, reviewed_commits
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message, withdraw_message
-from wairu.sessions.swarm_member_limits import check_member_timeout
+from wairu.sessions.swarm_member_limits import MAX_MEMBERS, check_member_timeout
 from wairu.sessions.swarm_parent import (
     board_draft_bindings,
     foreground_draft_bindings,
@@ -117,6 +117,7 @@ from wairu.sessions.swarm_routes import (
     swarm_route_digest,
     verify_worker_efforts,
     worker_grant,
+    workflow_review_route_records,
 )
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import (
@@ -166,7 +167,6 @@ if TYPE_CHECKING:
     from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
-MAX_MEMBERS = 128
 GENERATION_SECONDS = 2 * 60 * 60
 ITEM = "{{item}}"
 _OMITTED = object()
@@ -1729,6 +1729,10 @@ class LocalSwarm:
             return {"ok": False, "error": self._history_error}
         budget_id = self.budget_id
         guarded = self.guarded_streams
+        wait_for_peer_reservations = bool(guarded and budget_id and (
+            workflow_review.get("wait_for_peer_reservations", False) if workflow_review else
+            getattr(self.plugin, "wait_for_peer_reservations", False)
+        ))
         if guarded and items and not fork and not choices:
             return {"ok": False, "error": "Choose a granted route for every fresh guarded worker"}
         self._running = True
@@ -1766,14 +1770,15 @@ class LocalSwarm:
                         routes = [replace(route, destination_revision=checked_destination(self.dispatcher._llmcore, route.target))
                                   for route in routes]
                     if workflow_review:
-                        bound = read_member_route(workflow_review["route"])
-                        if not isinstance(bound, MemberRoute) or any(
-                            not isinstance(route, MemberRoute) or route.record() != {
-                                key: value for key, value in bound.record().items() if key != "destination_revision"
-                            } for route in routes
+                        pinned = [read_member_route(record) for record in workflow_review_route_records(workflow_review)]
+                        if len(pinned) != len(routes) or any(
+                            not isinstance(route, MemberRoute) or not isinstance(bound, MemberRoute)
+                            or replace(bound, destination_revision=route.destination_revision, openrouter_quote=None) != route
+                            or (route.destination_revision and route.destination_revision != bound.destination_revision)
+                            for route, bound in zip(routes, pinned, strict=True)
                         ):
                             raise ValueError("The workflow review route changed")
-                        routes = [bound] * len(routes)
+                        routes = pinned
                 elif items and (_parent_tool_step is not None or (
                     _parent_effect is None and _operator_submission is None and not _wake_request
                     and provider_tool_active()
@@ -1927,15 +1932,20 @@ class LocalSwarm:
                     await asyncio.to_thread(self._require_streaming_workers, routes)
                 resumed_engines = (_operator_submission.resume_engines or {}) if _operator_submission else {}
                 fresh_engines = _operator_submission.member_engines if _operator_submission else None
+                workflow_engines = workflow_review.get("member_engines") if workflow_review else None
+                if workflow_engines is not None:
+                    fresh_engines = ["darwin" if binding else None for binding in workflow_engines]
                 engine_names = [resumed_engines.get(source["agent_id"]) for source in sources]
                 engine_names.extend(fresh_engines or [None] * (len(items) - len(sources)))
                 expected = (_operator_submission.expected_destinations or {}) if _operator_submission else {}
                 if any(isinstance(route, CodingPool) for route in routes):
                     client = self.dispatcher._llmcore
+                    protocol = client.config.get("wairu", {}).get("protocol", {})
+                    capped_lite = bool(protocol.get("worker_pool_input_limit", 0))
                     routes = await asyncio.to_thread(lambda: [
                         route.bind_destinations(client)
                         if isinstance(route, CodingPool) and not route.destination_bindings()
-                        and (engine_names[index] == "darwin" or route.grant in expected)
+                        and (engine_names[index] == "darwin" or route.grant in expected or capped_lite)
                         else route for index, route in enumerate(routes)
                     ])
                 if expected:
@@ -2054,7 +2064,16 @@ class LocalSwarm:
                             workspace=receipt.workspace,
                         )
                 role_manifest = {}
-                if any(packets) or any(selected_roles):
+                if workflow_review and (approved_roles := workflow_review.get("role_manifest")):
+                    scoped = freeze_readers(scoped)
+                    if reader_catalog(scoped) != approved_roles["reader_catalog"]:
+                        raise ValueError("Worker reader schemas differ from the approved workflow catalog")
+                    packets = [
+                        admit_member_role(packet, scoped, ordinal) if packet else None
+                        for ordinal, packet in enumerate(manifest_roles({**approved_roles, "items": items}), 1)
+                    ]
+                    role_manifest = freeze_roles(packets, workflow_review["system"], scoped)
+                elif any(packets) or any(selected_roles):
                     from wairu.subagents import subagent_system_prompt
 
                     base = subagent_system_prompt()
@@ -2168,7 +2187,8 @@ class LocalSwarm:
                     )
                 if guarded and (not routes or not all(pinned_route(route) for route in routes)):
                     raise ValueError("Guarded workers require a configured route or pool for every member")
-                if nested_limit or "darwin" in engine_names:
+                direct_window = (compaction or {}).get("policy", {}).get("direct_input_window_preflight") is True
+                if direct_window or nested_limit or "darwin" in engine_names:
                     def pin_destination(route):
                         if not isinstance(route, MemberRoute) or route.destination_revision:
                             return route
@@ -2180,11 +2200,16 @@ class LocalSwarm:
                         return replace(route, destination_revision=preview.revision)
 
                     routes = await asyncio.to_thread(lambda: [
-                        pin_destination(route) if nested_limit or engine_names[index] == "darwin" else route
+                        pin_destination(route) if direct_window or nested_limit or engine_names[index] == "darwin" else route
                         for index, route in enumerate(routes)
                     ])
-                engines = None
-                if "darwin" in engine_names:
+                engines = workflow_engines
+                if engines is not None:
+                    from wairu.sessions.swarm_darwin import require_darwin_descriptor
+
+                    for binding in {contract_digest(binding): binding for binding in engines if binding}.values():
+                        require_darwin_descriptor(self.dispatcher._llmcore, binding)
+                elif "darwin" in engine_names:
                     from wairu.sessions.swarm_darwin import (
                         DRAFT_CHECK_FEEDBACK,
                         admit_darwin_binding,
@@ -2195,8 +2220,11 @@ class LocalSwarm:
                     if not (guarded or worker_checkpoint):
                         raise ValueError("Darwin workers require recorded model phases")
                     client = self.dispatcher._llmcore
+                    fresh_pooled_darwin = any(isinstance(route, CodingPool) and engine_names[index] == "darwin"
+                                              for index, route in enumerate(routes) if index >= len(sources))
                     fresh_binding = (
-                        admit_darwin_binding(client, self._worker_darwin_config, self.runtime, guarded=guarded)
+                        admit_darwin_binding(client, self._worker_darwin_config, self.runtime,
+                                             guarded=guarded, pooled=fresh_pooled_darwin)
                         if "darwin" in engine_names[len(sources):] else None
                     )
                     engines = [None] * len(items)
@@ -2219,6 +2247,8 @@ class LocalSwarm:
                                 ),
                             }
                         engine = dict(engine)
+                        if "pool_input_fallback" in engine and not isinstance(routes[ordinal - 1], CodingPool):
+                            engine.pop("pool_input_fallback")
                         engine.pop("apply_edit_tool_reserve", None)
                         repair_turns = min(engine.pop("max_draft_repair_turns", 0), policy["iterations"] - 1)
                         position = str(ordinal)
@@ -2388,6 +2418,7 @@ class LocalSwarm:
                         "prompt_template": prompt_template,
                         "policy": policy,
                         **({"budget_id": budget_id} if budget_id else {}),
+                        **({"wait_for_peer_reservations": True} if wait_for_peer_reservations else {}),
                         **({"fork": history} if history else {}),
                     },
                 )
@@ -2416,6 +2447,7 @@ class LocalSwarm:
                     inboxes=inboxes,
                     schedule=schedule,
                     budget_id=budget_id,
+                    wait_for_peer_reservations=wait_for_peer_reservations,
                     stream_origins=dict.fromkeys(ordinals, receipt.generation) if guarded or worker_checkpoint else None,
                     buffered_checkpoint=bool(worker_checkpoint),
                     native_stream=native_stream,
@@ -2512,6 +2544,7 @@ class LocalSwarm:
         restart: bool = False,
         restart_members: list[int] | None = None,
         workflow_effect: dict | None = None,
+        workflow_resend: dict | None = None,
         nested_effect: dict | None = None,
         recover_effect: dict | None = None,
         owner_recovery_effect: dict | None = None,
@@ -2554,6 +2587,19 @@ class LocalSwarm:
                         return {"ok": False}
                     generation = attached["generation"]
                     retry_unknown = attached["retry_unknown"]
+                if workflow_resend is not None:
+                    if (attached is not None or not workflow_effect or retry_request or retry_unknown
+                            or workflow_resend != roster.get("review_resend")
+                            or members != [workflow_resend["ordinal"]]):
+                        raise ValueError("The workflow reviewer resend changed before recovery")
+                    attached = await asyncio.to_thread(
+                        self._open_parent_retry, receipt, manifest, workflow_effect, workflow_member=members[0],
+                    )
+                    if attached is None or attached["generation"] != roster["generation"]:
+                        raise ValueError("The workflow reviewer resend has no matching authorization")
+                    if generation is None:
+                        generation = attached["generation"]
+                    retry_unknown = True
                 if generation is not None and (
                     type(generation) is not int or generation != roster["generation"]
                 ):
@@ -2629,9 +2675,16 @@ class LocalSwarm:
                     raise ValueError("Recover this review through its original delegating worker")
                 workflow_review = (parent_effect or {}).get("review")
                 if workflow_review and (
-                    workflow_effect != parent_effect or retry_unknown or retry_request or fresh_members
+                    workflow_effect != parent_effect or retry_request or fresh_members
+                    or (retry_unknown and (not members or len(members) != 1 or retry_read_timeout is not None))
                 ):
                     raise ValueError("Resume this review through its original workflow")
+                if workflow_review and retry_unknown and not attached and not any(
+                    row["ordinal"] == members[0]
+                    and (row.get("result") or {}).get("recovery_state") == "provider_outcome_unknown"
+                    for row in roster["members"]
+                ):
+                    raise ValueError("The selected reviewer no longer has an unconfirmed provider request")
                 goal_round = (parent_effect or {}).get("goal")
                 if goal_round and (goal_effect != parent_effect or retry_unknown or retry_request or fresh_members or recover_effect):
                     raise ValueError("Resume this writer through its original goal runner")
@@ -2880,6 +2933,7 @@ class LocalSwarm:
                     routes=routes,
                     schedule=schedule == 1,
                     budget_id=budget_id,
+                    wait_for_peer_reservations=manifest.get("wait_for_peer_reservations", False),
                     stream_origins={
                         m["ordinal"]: receipt.generation if m["ordinal"] in fresh_members else m.get("stream_origin", receipt.generation)
                         for m in selected
@@ -2933,14 +2987,16 @@ class LocalSwarm:
             self._running = False
 
     @staticmethod
-    def _open_parent_retry(receipt, manifest, effect):
+    def _open_parent_retry(receipt, manifest, effect, *, workflow_member=None):
         with receipt.journal.transaction() as db:
             db.execute("BEGIN")
-            admission = parent_retry_admission(db, receipt.workspace, receipt.parent, receipt.id)
+            admission = parent_retry_admission(
+                db, receipt.workspace, receipt.parent, receipt.id, workflow_member=workflow_member,
+            )
             if admission is None:
                 return None
             if manifest.get("parent_effect") != effect:
-                raise ValueError("The admitted retry belongs to a different coding effect")
+                raise ValueError("The admitted retry belongs to a different parent effect")
             require_parent_effect(db, receipt, effect, opened=manifest)
             return admission[0]
 
@@ -3212,6 +3268,7 @@ class LocalSwarm:
         schedule: bool = False,
         history: dict[str, Any] | None = None,
         budget_id: str | None = None,
+        wait_for_peer_reservations: bool = False,
         stream_origins: dict[int, int] | None = None,
         buffered_checkpoint: bool = False,
         native_stream: bool = False,
@@ -3546,6 +3603,8 @@ class LocalSwarm:
                     draft_check=draft_checks.get(ordinal),
                     continued_draft_check=ordinal in continued_checks,
                     engine=member_engines[ordinal - 1] if member_engines else None,
+                    workflow_review_file=workflow_review["files"][ordinal - 1] if workflow_review else None,
+                    workflow_stream_idle_seconds=workflow_review.get("stream_idle_seconds") if workflow_review else None,
                     generation_budget=worker_generation_budget,
                     required_edit_retry_turns=required_edit_retry_turns if ordinal in required_edits else 0,
                     required_edit_read_limit_turns=required_edit_read_limit_turns if ordinal in required_edits else 0,
@@ -3558,19 +3617,30 @@ class LocalSwarm:
             ] if stream_origins else None
             guards = None
             if budget_id:
-                ledger = BudgetLedger(self.journal, receipt.workspace)
+                from wairu.sessions.council_search import require_search_grant
+
+                grant = (workflow_review or {}).get("discovery", {}).get("index", {}).get("search_id")
+
+                def check_ranked_dispatch(db, *, prior):
+                    require_search_grant(db, receipt.workspace, grant)
+                    if prior is not None:
+                        prior(db)
+
+                ledger = BudgetLedger(self.journal, receipt.workspace, wait_for_peer_reservations=wait_for_peer_reservations)
                 guards = []
                 for index, ordinal in enumerate(ordinals):
                     worker = recorded_workers[index] if recorded_workers else None
                     route = worker.route if worker else None
                     check = None
-                    if worker and worker.owner_memory is not None:
+                    if worker and wait_for_peer_reservations:
+                        check = partial(worker.require_budget_dispatch, scheduled=schedule)
+                    elif worker and worker.owner_memory is not None:
                         check = worker.require_memory_dispatch
                     elif isinstance(route, MemberRoute) and route.openrouter_quote:
                         check = worker.require_current
                     guard = await asyncio.to_thread(
                         ledger.bind, budget_id, f"swarm/{receipt.id}/generation/{receipt.generation}/member/{ordinal}",
-                        check_admission=check,
+                        check_admission=partial(check_ranked_dispatch, prior=check) if grant else check,
                     )
                     if workflow_review:
                         guard.output_limit = min(guard.output_limit, workflow_review["output_limit"])
@@ -3596,7 +3666,9 @@ class LocalSwarm:
                     for index, ordinal in enumerate(ordinals)
                 ]
             systems = []
-            for pos, packet in enumerate(packets or ([None] * len(items) if checkouts else [])):
+            if workflow_review:
+                default_system = workflow_review["system"]
+            for pos, packet in enumerate(packets or ([None] * len(items) if checkouts or workflow_review else [])):
                 if packet:
                     systems.append(packet["system"])
                 elif histories and histories[pos]:
@@ -3606,8 +3678,6 @@ class LocalSwarm:
                     systems.append(worktree_instructions(worktree_system, checkout.binding))
                 else:
                     systems.append(default_system)
-            if workflow_review:
-                systems = [workflow_review["system"]] * len(items)
             result = await asyncio.wait_for(
                 self.plugin.review_items(
                     description,

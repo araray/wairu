@@ -1,5 +1,6 @@
-"""Bounds for operator-selected swarm reviewer time limits."""
+"""Shared bounds for native Swarm rosters and worker time limits."""
 
+MAX_MEMBERS = 128
 MAX_MEMBER_SECONDS = 7200
 
 

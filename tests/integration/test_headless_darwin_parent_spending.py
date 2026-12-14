@@ -15,6 +15,76 @@ from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_scheduling import RouteScheduler
 
 
+@pytest.mark.parametrize(("guarded", "interrupted"), [(False, False), (True, False), (True, True)],
+                         ids=["direct-alias", "budgeted", "budgeted-process-cut"])
+def test_recorded_darwin_input_preflight_blocks_transport_and_resend(tmp_path, guarded, interrupted):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    provider = Script()
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        original = profile.read_text()
+        if not guarded:
+            original = original.replace('default_provider="deepseek"', 'default_provider="lan_deepseek"').replace(
+                '[providers.deepseek]\n', '[providers.lan_deepseek]\ntype="deepseek"\n',
+            )
+        profile.write_text(original + "max_phase_input_tokens = 1\nnative_context_receipts = false\n")
+        ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
+        budget = ledger.create(500_000_000, 256) if guarded else None
+        output_format = "jsonl" if interrupted else "json"
+        args = ["--engine", "darwin", "--record-turn", "--output-format", output_format, "--allowed-tools", "write_file",
+                *(("--budget", budget) if budget else ()), "-p", "Write a result only after planning."]
+        result = None
+        if interrupted:
+            marker = tmp_path / "preflight-saved"
+            launcher = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_attempts import FlyDarwinAttempts
+
+finish = FlyDarwinAttempts.finish
+async def stop_after_preflight(self, number, record, **kwargs):
+    await finish(self, number, record, **kwargs)
+    if 'input_refusal' in record:
+        Path({str(marker)!r}).touch()
+        await asyncio.sleep(90)
+
+FlyDarwinAttempts.finish = stop_after_preflight
+main()
+"""]
+            turn = cut(workspace, env, profile, args, marker.is_file, cli=launcher, timeout=85)
+        else:
+            initial = invoke(workspace, env, profile, *args, timeout=85)
+            assert initial.returncode != 0
+            result = json.loads(initial.stdout)
+            assert result["termination_reason"] == "context_input_limit", initial.stderr
+            turn = result["turn_id"]
+        profile.write_text(original + "max_phase_input_tokens = 20000\n")
+        review = invoke(workspace, env, profile, "turn", "recovery", turn, "--json", timeout=85)
+        assert review.returncode == 0, review.stderr
+        recovery = json.loads(review.stdout)
+        receipt = recovery["last_context_preflight"]
+        assert receipt["request_not_sent"] is True
+        assert receipt["rejection"]["input_tokens"] > receipt["rejection"]["input_limit"] == 1
+        assert receipt["rejection"]["provider"] == "deepseek"
+        assert receipt["rejection"]["instance"] == ("deepseek" if guarded else "lan_deepseek")
+        if result:
+            assert result["last_context_preflight"] == receipt
+        assert recovery["usage"]["input_refusals"] == 1
+        assert recovery["usage"]["unmetered_attempts"] == 0
+        assert recovery["usage"]["total_tokens"] == 0
+        assert recovery["pending_provider_at"] is None
+        assert recovery["recovery"]["kind"] == "inspect"
+        resumed = invoke(workspace, env, profile, "--resume-turn", turn, timeout=85)
+        assert resumed.returncode != 0
+        assert "The turn keeps its original limit" in resumed.stderr
+        assert provider.requests == []
+        if budget:
+            assert receipt["rejection"]["reserved_tokens"] == 256
+            assert ledger.status(budget, attempts=True)["attempts"] == []
+
+
 @pytest.mark.parametrize(("boundary", "capture"), [
     pytest.param("before-admission", True, id="before-admission"),
     pytest.param("plan", True, id="plan"),

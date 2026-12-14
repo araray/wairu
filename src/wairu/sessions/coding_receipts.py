@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from wairu.plugins.base import ToolDefinition
+from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
 from wairu.sessions.approval_policy import HEADLESS_APPROVAL_CATALOG_VERSION
 from wairu.sessions.coding_program_contract import (
     ACP_PROGRAM_TURN_VERSION,
@@ -27,7 +28,7 @@ from wairu.sessions.coding_program_contract import (
     valid_profile,
 )
 from wairu.sessions.context_observation import valid_context_observation
-from wairu.sessions.context_retry_evidence import native_context_api
+from wairu.sessions.context_retry_evidence import measured_native_context_excess, native_context_api
 from wairu.sessions.deferred_tools import REQUEST_TOOL_COMPACTION, TOOL_COMPACTION_EVENTS
 from wairu.sessions.trace_context import context_pressure_fields
 from wairu.sessions.conversation_index import conversation_positions, pending_interactive_darwin_in
@@ -37,15 +38,19 @@ from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR
 from wairu.sessions.headless_compaction import (
     INTERACTIVE_COMPACTION_EVENT,
     INTERACTIVE_COMPACTION_SKIPPED,
+    INTERACTIVE_TOKENIZER_FALLBACK_EVENT,
     ROLLING_COMPACTION_EVENTS,
     ROLLING_SKIP_EVENTS,
+    ROLLING_TOKENIZER_FALLBACK_EVENTS,
+    ROLLING_TOKENIZER_FALLBACK_REASONS,
     WORKER_COMPACTION_EVENT,
+    WORKER_COMPACTION_SKIPPED,
     WORKER_TOKENIZER_FALLBACK_EVENT,
-    WORKER_TOKENIZER_FALLBACK_REASONS,
     prior_worker_prompt_tokens,
     valid_headless_compaction_policy,
     valid_rolling_cut,
     valid_rolling_skip,
+    valid_serving_feedback,
     worker_rolling_policy,
 )
 from wairu.sessions.saved_text_reads import (
@@ -207,6 +212,14 @@ from wairu.sessions.tool_outcomes import (
 )
 from wairu.sessions.tool_routes import ToolRoute
 from wairu.sessions.turn_pausing import PAUSE_FENCED, require_no_pause
+from wairu.sessions.pool_input import (
+    CAPPED_CODING_POOL_TURN_VERSION,
+    DIRECT_INPUT_WINDOW_TURN_VERSION,
+    MODEL_WINDOW_INPUT_LIMIT,
+    coding_opening_version,
+    local_input_proof,
+    valid_pool_input_limit,
+)
 from wairu.sessions.turn_usage import valid_model_usage
 
 CODING_RECEIPT_VERSION = 2
@@ -234,17 +247,30 @@ HEADLESS_CONTEXT_TURN_VERSION = 24
 HEADLESS_ROUTE_TURN_VERSION = 25
 STRUCTURED_INTERACTIVE_TURN_VERSION = 26
 HEADLESS_TASK_CONTEXT_TURN_VERSION = 33
+HEADLESS_BOUNDED_CONTEXT_TURN_VERSION = 55
 GUARDED_WORKER_CONTEXT_TURN_VERSION = 48
 GUARDED_WORKER_FEEDBACK_TURN_VERSION = 49
 GUARDED_WORKER_STEERING_TURN_VERSION = 50
 GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION = 51
+GUARDED_WORKER_CAPPED_POOL_TURN_VERSION = 52
 GUARDED_WORKER_STEERING_VERSIONS = (
     GUARDED_WORKER_STEERING_TURN_VERSION, GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION,
 )
 GUARDED_WORKER_CONTEXT_VERSIONS = (
     GUARDED_WORKER_CONTEXT_TURN_VERSION, GUARDED_WORKER_FEEDBACK_TURN_VERSION, *GUARDED_WORKER_STEERING_VERSIONS,
 )
-_HEADLESS_CONTEXT_VERSIONS = (HEADLESS_CONTEXT_TURN_VERSION, HEADLESS_TASK_CONTEXT_TURN_VERSION)
+
+
+def guarded_worker_context_version(opening):
+    version = opening.get("version")
+    if version == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION:
+        return opening.get("guarded_worker_context_version")
+    return version
+
+
+_HEADLESS_CONTEXT_VERSIONS = (
+    HEADLESS_CONTEXT_TURN_VERSION, HEADLESS_TASK_CONTEXT_TURN_VERSION, HEADLESS_BOUNDED_CONTEXT_TURN_VERSION,
+)
 # Older readers must refuse these profiles before resuming a turn with an output contract.
 STRUCTURED_CODING_VERSIONS = {
     CODING_RECEIPT_VERSION: 15,
@@ -705,6 +731,7 @@ class CodingReceipts(JournalWriter):
         self.provider_retries: dict[int, dict[str, Any]] = {}
         self.retry_transport_reviews: dict[int, int] = {}
         self.pending_provider_retry: dict[str, Any] | None = None
+        self.lite_pool_input_refusals: dict[tuple[str, str], dict] = {}
         self.reconciled_attempts: dict[int, dict[str, Any]] = {}
         self.initial_input: dict[str, Any] | None = None
         self.input_refusals: dict[int, int] = {}
@@ -733,14 +760,63 @@ class CodingReceipts(JournalWriter):
         self.context_rejections: dict[int, int] = {}
         self.last_context_rejection: dict[str, Any] | None = None
         self.context_retry: dict[str, Any] | None = None
+        self.context_retry_handoff: dict[str, Any] | None = None
+        self.context_retry_active_handoff: dict[str, Any] | None = None
+        self.context_retry_count = 0
         self.context_retry_stop: dict[str, Any] | None = None
         self.headless_context_binding: dict[str, Any] | None = None
         self.rolling_cut: dict[str, Any] | None = None
         self.rolling_skip: dict[str, Any] | None = None
-        self.worker_tokenizer_fallback: dict[str, Any] | None = None
+        self.rolling_tokenizer_fallback: dict[str, Any] | None = None
         self.saved_command_refs: dict[str, int] = {}
         self.saved_text_pages: dict[str, dict[str, int]] = {}
         self.restored_saved_text_reads: dict[int, int] = {}
+
+    def _lite_pool_refusal(self, body):
+        current = self.provider_attempt or {}
+        if (body.keys() != {"step", "attempt_sequence", "rejection"} or self.pool is None
+                or self.inflight is None or self.inflight != body["step"]
+                or current.get("sequence") != body["attempt_sequence"] or not current.get("replay_pin")
+                or not (current.get("completion") or {}).get("spend")):
+            raise ValueError("A Lite pool input refusal requires its original guarded request")
+        proof = local_input_proof(body["rejection"], self.opened.get("pool_input_limit"))
+        self.pool.offer({"provider": proof.provider, "instance": proof.instance, "model": proof.model})
+        member = (proof.instance, proof.model)
+        if member in self.lite_pool_input_refusals:
+            raise ValueError("A Lite pool member already refused this request")
+        return member
+
+    def _validate_lite_pool_stop(self, body):
+        refusal = next(reversed(self.lite_pool_input_refusals.values()), None)
+        if (refusal is None or type(body["pool_refusal_sequence"]) is not int
+                or body["pool_refusal_sequence"] != refusal["sequence"]
+                or body["step"] != refusal["step"]
+                or body["required_input_tokens"] != refusal["rejection"]["input_tokens"]
+                or body["available_input_tokens"] != refusal["rejection"]["input_limit"]):
+            raise ValueError("The Lite pool stop differs from the last retained input refusal")
+
+    def _validate_reactive_input_refusal(self, body):
+        step = body.get("step")
+        rejection = body["rejection"]
+        limit = MODEL_WINDOW_INPUT_LIMIT if self.direct_input_window else self.opened.get("pool_input_limit")
+        if (not limit or not self.reactive_context or type(step) is not int or step != self.inflight
+                or type(body.get("attempt_sequence")) is not int
+                or body["attempt_sequence"] != (self.provider_attempt or {}).get("sequence")
+                or not _valid_digest(body.get("request"))
+                or body.get("request_not_sent") is not True or "limits" in rejection):
+            raise ValueError("Invalid recorded local input window refusal")
+        if "preparation_source" in rejection and self.image_limits is not None:
+            raise ValueError("A preparation retry cannot change a recorded native image policy")
+        proof = local_input_proof(rejection, limit)
+        if self.pool and (not self.context_retry or self.context_retry["step"] != step):
+            retained = self.lite_pool_input_refusals.get((proof.instance, proof.model))
+            if (retained is None or type(body.get("pool_refusal_sequence")) is not int
+                    or body["pool_refusal_sequence"] != retained["sequence"] or retained["rejection"] != rejection):
+                raise ValueError("The context retry did not bind a retained pool member refusal")
+        elif "pool_refusal_sequence" in body:
+            raise ValueError("The native refusal cannot cite an earlier pool walk")
+        elif self.pool:
+            self.require_context_retry_member(rejection, step)
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
         reviewed_decision = kind == "approval.decided" and self.opened.get("headless_review") and "request_id" in body
@@ -777,7 +853,7 @@ class CodingReceipts(JournalWriter):
                 from wairu.sessions.participant_guidance import validate_participant_guidance
 
                 if (self.stream_category != "coding" or not body.get("parent_session")
-                        or body.get("version") not in _INTERACTIVE_VERSIONS
+                        or coding_opening_version(body) not in _INTERACTIVE_VERSIONS
                         or {"spec_workflow_scope", "swarm_scope", "private_council_scope", "program_profile",
                             "task_policy", "required_check"} & body.keys()):
                     raise ValueError("Participant guidance requires a recorded Lite conversation turn.")
@@ -815,7 +891,32 @@ class CodingReceipts(JournalWriter):
                 or body["host_tool_validation"] not in HOST_TOOL_VALIDATION_POLICIES
             ):
                 raise ValueError("Unsupported host tool validation policy")
-            version = body.get("version")
+            version = coding_opening_version(body)
+            if body.get("version") == DIRECT_INPUT_WINDOW_TURN_VERSION:
+                if (self.category != "coding" or body.get("direct_input_window") is not True or "pool_name" in body
+                        or ("headless_context_profile_version" not in body
+                            and body.get("compaction", {}).get("reactive") is not True)):
+                    raise ValueError("Invalid recorded native input window policy")
+            elif {"direct_input_window", "direct_input_window_profile_version"} & body.keys():
+                raise ValueError("Unsupported recorded native input window policy")
+            if body.get("version") == CAPPED_CODING_POOL_TURN_VERSION:
+                if (self.category != "coding" or not _valid_digest(body.get("pool_input_policy"))
+                        or not valid_pool_input_limit(body.get("pool_input_limit"))
+                        or not body.get("pool_name") or not body.get("budget_id")):
+                    raise ValueError("Invalid capped coding pool opening")
+            elif self.category == "coding" and any(
+                key in body for key in ("pool_input_limit", "pool_input_policy", "coding_pool_profile_version")
+            ):
+                raise ValueError("Unsupported coding pool input cap")
+            if self.category == "swarm-turn":
+                version = guarded_worker_context_version(body)
+            if body.get("version") == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION and (
+                version not in GUARDED_WORKER_CONTEXT_VERSIONS or not valid_pool_input_limit(body.get("pool_input_limit"))
+                or body.get("guarded_worker_profile_version") != POOLED_CODING_RECEIPT_VERSION
+                or not isinstance(pool_policy := body.get("pool_input_policy"), str)
+                or not re.fullmatch("[a-f0-9]{64}", pool_policy)
+            ):
+                raise ValueError("Invalid guarded worker pool input cap")
             if version in GUARDED_WORKER_CONTEXT_VERSIONS:
                 version = body.get("guarded_worker_profile_version")
                 if (self.stream_category != "swarm-turn"
@@ -933,6 +1034,12 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("A budgeted direct route must pin its selected effort")
             elif {"headless_route", "headless_route_profile_version"} & body.keys():
                 raise ValueError("Unsupported headless direct route profile")
+            if version == HEADLESS_BOUNDED_CONTEXT_TURN_VERSION:
+                retry_limit = body.get("max_context_retries")
+                if type(retry_limit) is not int or retry_limit < 2:
+                    raise ValueError("Invalid recorded headless context retry limit")
+            elif "max_context_retries" in body:
+                raise ValueError("Unsupported recorded headless context retry limit")
             if version in _HEADLESS_CONTEXT_VERSIONS:
                 version = body.get("headless_context_profile_version")
                 keep = body.get("headless_context_keep_recent")
@@ -1028,15 +1135,17 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid headless prompt profile")
             if body.get("headless_prompt_version") in HEADLESS_COMPACT_PROMPT_VERSIONS:
                 if (body.get("llmcore_session_id") != f"headless-{self.id}"
-                        or not valid_headless_compaction_policy(body.get("headless_compaction"))):
+                        or not valid_headless_compaction_policy(body.get("headless_compaction"), provider_tokenizer=True)):
                     raise ValueError("Invalid recorded headless compaction policy")
             elif "headless_compaction" in body:
                 raise ValueError("Unsupported headless compaction profile")
-            if "interactive_compaction" in body and (
-                self.stream_category != "coding" or not body.get("parent_session") or version not in _INTERACTIVE_VERSIONS
-                or not valid_headless_compaction_policy(body["interactive_compaction"])
-            ):
-                raise ValueError("Invalid interactive rolling compaction policy")
+            if "interactive_compaction" in body:
+                policy, route = body["interactive_compaction"], body.get("options", {})
+                if (self.stream_category != "coding" or not body.get("parent_session") or version not in _INTERACTIVE_VERSIONS
+                        or not valid_headless_compaction_policy(policy, provider_tokenizer=True, interactive=True)
+                        or ("tokenizer_destination" in policy and ("budget_id" in body or not isinstance(route, dict)
+                            or route.get("manual_route") is not True or not route.get("provider") or not route.get("model")))):
+                    raise ValueError("Invalid interactive rolling compaction policy")
             if structured_interactive or version in STRUCTURED_CODING_VERSIONS.values():
                 self.response_schema = ResponseSchema.from_record(body.get("response_schema"))
             elif "response_schema" in body:
@@ -1076,7 +1185,7 @@ class CodingReceipts(JournalWriter):
                     ):
                         raise ValueError("Invalid pooled interactive route")
                     self.pool = CodingPool.from_record(body["pool_name"], body.get("budget_pool"))
-                    if guarded_recovery and not self.pool.destination_bindings():
+                    if (guarded_recovery or body.get("pool_input_limit")) and not self.pool.destination_bindings():
                         raise ValueError("Guarded pool context recovery requires pinned destinations")
                 else:
                     route = body.get("budget_route")
@@ -1448,8 +1557,11 @@ class CodingReceipts(JournalWriter):
             if not self.pool_name or self.pool is not None or self.provider_attempt or self.steps:
                 raise ValueError("Unexpected guarded pool admission")
             self.pool = CodingPool.from_record(self.pool_name, body.get("pool"))
-            if self.headless_context and not self.pool.destination_bindings():
-                raise ValueError("Headless pool context recovery requires pinned destinations")
+            if (self.headless_context or self.opened.get("pool_input_limit")) and not self.pool.destination_bindings():
+                raise ValueError("Guarded pool context recovery requires pinned destinations")
+        elif kind == "attempt.pool_input_refused":
+            member = self._lite_pool_refusal(body)
+            self.lite_pool_input_refusals[member] = {**body, "sequence": sequence}
         elif kind == "turn.managed_route_admitted":
             if (not self.budget_id or self.pool_name or self.interactive or self.headless_context or self.closed
                     or self.managed_budget_route or self.provider_attempt or self.steps or body.keys() != {"budget_route"}):
@@ -1550,7 +1662,7 @@ class CodingReceipts(JournalWriter):
                 and all(self.call_key(previous["step"], call["id"]) in self.results for call in after_calls)
             )
             if (
-                self.opened.get("version") not in CHECK_REMINDER_VERSIONS or body != expected
+                coding_opening_version(self.opened) not in CHECK_REMINDER_VERSIONS or body != expected
                 or self.check_reminder_step is not None or self.inflight is not None or self.closed
                 or (self.tool_stall and (not after_stall or type(body.get("tool_stall_at")) is not int))
                 or type(step) is not int or not 1 <= step < self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
@@ -1750,10 +1862,13 @@ class CodingReceipts(JournalWriter):
             if self.reactive_context and (
                 self.context_retry_stop
                 or body.get("context_retry_sequence") != (self.context_retry or {}).get("sequence")
+                or body.get("context_handoff_sequence") != self.retained_context_handoff_sequence
             ):
                 raise ValueError("The model step did not bind the recorded context retry")
             self.inflight = body["step"]
             self.provider_attempt = {**body, "sequence": sequence}
+            if not retry or retry.get("source") != "spend_ledger":
+                self.lite_pool_input_refusals.clear()
             self.pending_provider_retry = None
         elif kind == "attempt.retry_transport":
             retry = self.pending_provider_retry
@@ -1788,7 +1903,8 @@ class CodingReceipts(JournalWriter):
                 or (kind == "attempt.capacity_retry" and (not attempt.get("capacity_queue")
                     or attempt.get("http_read_timeout") != body.get("http_read_timeout")))
                 or (kind == "attempt.undispatched_retry" and (
-                    self.category != "coding" or not self.budget_id or not (attempt.get("completion") or {}).get("spend")
+                    (self.category != "coding" and not self.lite_pool_input_refusals)
+                    or not self.budget_id or not (attempt.get("completion") or {}).get("spend")
                 ))
                 or (kind == "attempt.throttled_retry" and (
                     self.category != "coding" or not attempt.get("completion")
@@ -1851,7 +1967,9 @@ class CodingReceipts(JournalWriter):
                     route.provider, route.instance, route.model,
                 ):
                     raise ValueError("The context rejection differs from the recorded budgeted route")
-            if "limits" in rejection or "request_not_sent" in body:
+            if "input_limit" in rejection:
+                self._validate_reactive_input_refusal(body)
+            elif "limits" in rejection or "request_not_sent" in body:
                 if (body.get("request_not_sent") is not True or not self.image_limits
                         or rejection.get("limits") != self.image_limits):
                     raise ValueError("The image rejection changed the recorded request limits")
@@ -1859,38 +1977,14 @@ class CodingReceipts(JournalWriter):
             self.last_context_rejection = {**body, "sequence": sequence}
             self.inflight = None
         elif kind == "context.retry.prepared" and self.reactive_context:
-            rejected = self.last_context_rejection
-            proposal = body.get("handoff")
-            authorized = self.opened.get("context_retry_target")
-            if authorized and not (rejected and rejected.get("request_not_sent")):
-                valid = body.get("target") == authorized and not {"handoff", "active_handoff", "feedback"} & body.keys()
-            elif "active_handoff" in body:
-                valid = self._valid_active_context_retry(body)
-            elif "feedback" in body:
-                valid = (
-                    self.feedback_context_retry and not {"target", "handoff"} & body.keys()
-                    and not (rejected or {}).get("request_not_sent")
-                    and self._has_compact_feedback_sources(body.get("step"), body["feedback"])
-                )
-            else:
-                valid = ("target" not in body and isinstance(proposal, dict)
-                         and proposal.get("source_session") == self.opened["llmcore_session_id"])
-                worker = self.stream_category == "swarm-turn"
-                if valid and (worker or {"saved_text_reads", "saved_commands"} & body.keys()):
-                    active = self.active_handoff or {}
-                    valid = (proposal.get("source_turn") == self.id
-                             and proposal.get("through_seq") == (rejected or {}).get("sequence")
-                             and proposal.get("storage") == (self.provider_attempt or {}).get("completion", {}).get("store")
-                             and proposal.get("previous") == active.get("proposal")
-                             and proposal.get("previous_sequence") == active.get("sequence", 0)
-                             and (not worker or type(proposal.get("retain_assignment")) is bool))
-            if (
-                self.inflight is not None or not rejected or self.context_retry or self.context_retry_stop
-                or body.get("rejection_sequence") != rejected["sequence"] or body.get("step") != rejected["step"]
-                or not valid or not valid_retry_saved_text_roster(self, body) or not valid_retry_saved_command_roster(self, body)
-            ):
+            if not self._valid_context_retry(body):
                 raise ValueError("Invalid recorded context retry")
             self.context_retry = {**body, "sequence": sequence}
+            self.context_retry_count += 1
+            if "handoff" in body:
+                self.context_retry_handoff = self.context_retry
+            if "active_handoff" in body:
+                self.context_retry_active_handoff = self.context_retry
             archive = body.get("active_handoff", body)
             self.saved_command_refs.update({entry["ref"]: entry["receipt"] for entry in archive.get("saved_commands", ())})
         elif kind == "context.retry.stopped" and self.reactive_context:
@@ -1920,6 +2014,8 @@ class CodingReceipts(JournalWriter):
             self.context_retry_stop = {**body, "sequence": sequence}
             self.inflight = None
         elif kind == "attempt.not_sent":
+            if "pool_refusal_sequence" in body:
+                self._validate_lite_pool_stop(body)
             step = body.get("step")
             required, available = body.get("required_input_tokens"), body.get("available_input_tokens")
             source = body.get("context_source")
@@ -1937,7 +2033,7 @@ class CodingReceipts(JournalWriter):
                 ))
                 or (source == "request_guidance" and (
                     self.opened.get("workspace_instructions")
-                    or (self.guarded_feedback_context and type(step) is int and step > 0)
+                    or ((self.guarded_feedback_context or self.direct_input_window) and type(step) is int and step > 0)
                     or (attempt.get("review_notices") or {}).get("records")
                     or (self.opened.get("interactive_compaction") and type(step) is int and (
                         attempt.get("steering") or any(self.steering_steps.get(i) for i in self.steps if i < step)
@@ -2018,7 +2114,7 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded automatic compaction decision")
             self.context_pressure = {**body, "sequence": sequence}
-        elif kind in (*ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS, WORKER_TOKENIZER_FALLBACK_EVENT):
+        elif kind in (*ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS, *ROLLING_TOKENIZER_FALLBACK_EVENTS):
             if error := self._rolling_event_error(kind, body):
                 raise ValueError(error)
             skipped = kind in ROLLING_SKIP_EVENTS
@@ -2026,8 +2122,8 @@ class CodingReceipts(JournalWriter):
             interactive = kind in (INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED)
             policy = (worker_rolling_policy(self.opened) if worker else
                       self.opened.get("interactive_compaction" if interactive else "headless_compaction"))
-            if kind == WORKER_TOKENIZER_FALLBACK_EVENT:
-                self.worker_tokenizer_fallback = {**body, "sequence": sequence}
+            if kind in ROLLING_TOKENIZER_FALLBACK_EVENTS:
+                self.rolling_tokenizer_fallback = {**body, "sequence": sequence}
             elif skipped:
                 self.rolling_skip = {**body, "sequence": sequence}
             else:
@@ -2038,50 +2134,8 @@ class CodingReceipts(JournalWriter):
                     self.saved_command_refs.update({entry["ref"]: entry["receipt"]
                                                     for entry in body["saved_commands"]})
         elif kind == "feedback.offloaded":
-            step, projected = body.get("step"), body.get("feedback")
-            original_bytes, projected_bytes = body.get("original_bytes"), body.get("projected_bytes")
-            owner = body.get("reader") == "owner"
-            files = body.get("saved_text_calls", [])
-            if (
-                self.inflight is not None or self.closed
-                or self.cancelled or self.archived or self.archive_request
-                or not self._has_compact_feedback_sources(step, projected, file_offload=bool(files))
-                or step in self.offloaded_feedback
-                or (self.provider_attempt or {}).get("step") == step
-                or type(original_bytes) is not int or type(projected_bytes) is not int
-                or not 0 < projected_bytes < original_bytes
-                or "file_original_bytes" in body
-                or sum(len(content.encode()) for content in projected.values()) != projected_bytes
-                or ("reader" in body and (
-                    not owner or not self.final_shell_offload_allowed(step)
-                    or not all(successful_shell_feedback(self.results[self.call_key(step - 1, call_id)]["result"])
-                               for call_id in projected)
-                ))
-            ):
-                raise ValueError("Invalid recorded feedback offload")
-            if "saved_text_calls" in body and (
-                not self.opened.get("offload_file_feedback") or owner or not isinstance(files, list)
-                or not 1 <= len(files) <= MAX_SAVED_TEXT_READS
-                or any(not isinstance(call_id, str) for call_id in files) or len(set(files)) != len(files)
-                or not set(files) <= projected.keys()
-            ):
-                raise ValueError("Invalid recorded file feedback offload")
-            file_original_bytes = 0
-            for call_id in files:
-                candidate = offloaded_file_feedback(self, step, call_id)
-                if candidate is None or candidate[1] != projected[call_id]:
-                    raise ValueError("Invalid recorded file feedback offload")
-                file_original_bytes += len(candidate[0].encode())
-            shell_calls = projected.keys() - set(files)
-            if shell_calls and (not self.opened.get("offload_shell_feedback") or not all(
-                self._has_complete_shell_output(step - 1, call_id, all_streams=owner) for call_id in shell_calls
-            )):
-                raise ValueError("Invalid recorded shell feedback offload")
-            shell_original_bytes = original_bytes - file_original_bytes
-            if files and (shell_original_bytes < 0 or bool(shell_original_bytes) != bool(shell_calls)):
-                raise ValueError("Invalid original file feedback byte count")
-            self.offloaded_feedback[step] = {**body, "sequence": sequence,
-                                            **({"file_original_bytes": file_original_bytes} if files else {})}
+            record = self._feedback_offload_record(body)
+            self.offloaded_feedback[record["step"]] = {**record, "sequence": sequence}
         elif kind == "feedback.compacted":
             step = body.get("step")
             projected = body.get("feedback")
@@ -3009,6 +3063,10 @@ class CodingReceipts(JournalWriter):
                 self.tool_stall.get("reason", TOOL_STALLED) if self.tool_stall
                 else TOOL_REJECTED if last or post_rejection_check else None
             )
+            if self.workflow_review_source_changed():
+                expected_stop = WORKFLOW_REVIEW_REVISION_CHANGED
+                if body.get("response") != WORKFLOW_REVIEW_REVISION_NOTICE:
+                    raise ValueError("The closed response differs from the approved source diagnostic")
             empty = empty_tool_synthesis(final_step, self.empty_synthesis_limit, recognize_cutoff=self.recognizes_empty_cutoff)
             if not expected_stop and empty:
                 redraft = self.final_redraft
@@ -3403,9 +3461,9 @@ class CodingReceipts(JournalWriter):
 
     def _rolling_event_error(self, kind: str, body: dict[str, Any]) -> str | None:
         """Pure structural validation shared by append-time checks and replay."""
-        fallback = kind == WORKER_TOKENIZER_FALLBACK_EVENT
-        worker = kind == WORKER_COMPACTION_EVENT or fallback
-        interactive = kind in (INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED)
+        fallback = kind in ROLLING_TOKENIZER_FALLBACK_EVENTS
+        worker = kind in (WORKER_COMPACTION_EVENT, WORKER_COMPACTION_SKIPPED, WORKER_TOKENIZER_FALLBACK_EVENT)
+        interactive = kind in (INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED, INTERACTIVE_TOKENIZER_FALLBACK_EVENT)
         skipped = kind in ROLLING_SKIP_EVENTS
         policy = (worker_rolling_policy(self.opened) if worker else
                   self.opened.get("interactive_compaction" if interactive else "headless_compaction"))
@@ -3422,25 +3480,26 @@ class CodingReceipts(JournalWriter):
             or not prior["calls"] or any(self.call_key(step - 1, call["id"]) not in self.results for call in prior["calls"])
         ):
             return "Invalid rolling context compaction receipt"
+        tokenizer_fallback = self.rolling_tokenizer_fallback or {}
+        measured_after_fallback = "tokenizer_window" in body and tokenizer_fallback.get("step") == step
         if skipped:
-            if not valid_rolling_skip(body, policy, interactive=interactive):
+            if measured_after_fallback or not valid_rolling_skip(body, policy, interactive=interactive, worker=worker):
                 return "Invalid rolling context skip receipt"
             return None
-        tokenizer_fallback = self.worker_tokenizer_fallback or {}
         if fallback:
             from wairu.sessions.swarm_routes import MemberRoute
 
-            route = self.worker.route
+            route = self.worker.route if worker else None
             reason = body.get("reason")
             if (body.keys() != {"step", "reason"} or not isinstance(reason, str)
-                    or reason not in WORKER_TOKENIZER_FALLBACK_REASONS or not policy.get("tokenizer_timeout_ms")
+                    or reason not in ROLLING_TOKENIZER_FALLBACK_REASONS or not policy.get("tokenizer_timeout_ms")
                     or tokenizer_fallback.get("step", -1) >= step
-                    or not isinstance(route, MemberRoute) or not route.instance or not route.destination_revision):
-                return "Invalid worker tokenizer fallback receipt"
+                    or (worker and (not isinstance(route, MemberRoute) or not route.instance or not route.destination_revision))):
+                return "Invalid rolling tokenizer fallback receipt"
             return None
         previous = self.interactive_cut(step) if interactive else self.rolling_cut
         if (not valid_rolling_cut(body, policy, previous, worker=worker, interactive=interactive)
-                or ("tokenizer_window" in body and tokenizer_fallback.get("step") == step)
+                or measured_after_fallback
                 or ("prior_provider_prompt_tokens" in body
                     and body["prior_provider_prompt_tokens"] != prior_worker_prompt_tokens(self, prior, policy))
                 or (interactive and (not prior.get("history") or body["history"] != prior["history"]
@@ -3450,6 +3509,48 @@ class CodingReceipts(JournalWriter):
             return "Invalid rolling context compaction receipt"
         return None
 
+    def _valid_context_retry(self, body):
+        rejected = self.last_context_rejection
+        if (self.inflight is not None or not rejected or self.context_retry_stop
+                or type(body.get("step")) is not int or body["step"] != rejected["step"]
+                or not self.can_prepare_context_retry(body["step"])
+                or body.get("rejection_sequence") != rejected["sequence"]
+                or not valid_retry_saved_text_roster(self, body) or not valid_retry_saved_command_roster(self, body)):
+            return False
+        authorized = self.opened.get("context_retry_target")
+        if authorized and not rejected.get("request_not_sent"):
+            return body.get("target") == authorized and not {"handoff", "active_handoff", "feedback"} & body.keys()
+        if "target" in body:
+            return False
+        if "feedback" in body:
+            if (not (self.feedback_context_retry or self.worker_local_feedback_retry)
+                    or "limits" in rejected["rejection"]
+                    or not self._has_compact_feedback_sources(body["step"], body["feedback"])):
+                return False
+            if not {"handoff", "active_handoff"} & body.keys():
+                return True
+            if not measured_native_context_excess(rejected):
+                return False
+        if "active_handoff" in body:
+            return self._valid_active_context_retry(body)
+        proposal = body.get("handoff")
+        if not isinstance(proposal, dict) or proposal.get("source_session") != self.opened["llmcore_session_id"]:
+            return False
+        worker = self.stream_category == "swarm-turn"
+        if not (worker or self.max_context_retries > 1 or {"saved_text_reads", "saved_commands"} & body.keys()):
+            return True
+        active = self.active_handoff or {}
+        prior = (self.context_retry_handoff or {}).get("handoff")
+        sources = proposal.get("source_ids")
+        if prior and (not isinstance(sources, list) or sources[:len(prior["source_ids"])] != prior["source_ids"]):
+            return False
+        return (proposal.get("source_turn") == self.id
+                and proposal.get("through_seq") == rejected["sequence"]
+                and proposal.get("storage") == (self.provider_attempt or {}).get("completion", {}).get("store")
+                and proposal.get("previous") == active.get("proposal")
+                and proposal.get("previous_sequence") == active.get("sequence", 0)
+                and (not worker or type(proposal.get("retain_assignment")) is bool))
+
     def _valid_active_context_retry(self, body):
         decision = body["active_handoff"]
         step = body.get("step")
@@ -3457,13 +3558,13 @@ class CodingReceipts(JournalWriter):
         rejected = self.last_context_rejection or {}
         prior = self.steps.get(step - 1) if type(step) is int else None
         return (
-            bool(policy and prior and rejected.get("step") == step and not rejected.get("request_not_sent"))
-            and body.keys() == {"step", "rejection_sequence", "active_handoff"}
+            bool(policy and prior and rejected.get("step") == step and "limits" not in rejected.get("rejection", {}))
+            and body.keys() - {"feedback"} == {"step", "rejection_sequence", "active_handoff"}
             and body["rejection_sequence"] == rejected["sequence"]
             and isinstance(decision, dict) and decision.get("step") == step
             and decision.get("store") == (self.provider_attempt or {}).get("completion", {}).get("store")
             and decision.get("history") == prior.get("history")
-            and valid_rolling_cut(decision, policy, self.rolling_cut, interactive=True, reactive=True)
+            and valid_rolling_cut(decision, policy, self.interactive_cut(step), interactive=True, reactive=True)
             and decision["task_id"] not in decision["source_ids"]
             and (not saved_text_reads_enabled(policy) or valid_saved_text_roster(self, decision))
             and (not saved_commands_enabled(policy) or valid_saved_command_roster(self, decision))
@@ -3472,17 +3573,56 @@ class CodingReceipts(JournalWriter):
     async def add(self, kind: str, key: str, *, before_insert=None, **body: Any) -> None:
         from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, require_no_cancel
 
+        if self.category == "coding":
+            if (kind == "turn.opened" and "pool_input_limit" in body
+                    and body["version"] != CAPPED_CODING_POOL_TURN_VERSION):
+                body["coding_pool_profile_version"] = body["version"]
+                body["version"] = CAPPED_CODING_POOL_TURN_VERSION
+            elif (kind == "turn.opened" and body.get("direct_input_window")
+                    and body["version"] != DIRECT_INPUT_WINDOW_TURN_VERSION):
+                body["direct_input_window_profile_version"] = body["version"]
+                body["version"] = DIRECT_INPUT_WINDOW_TURN_VERSION
+            elif kind == "attempt.pool_input_refused":
+                self._lite_pool_refusal(body)
+        if (kind == "attempt.context_rejected" and "input_limit" in body.get("rejection", {})
+                and (self.category == "coding" or (self.category == "swarm-turn" and self.worker.engine is None))):
+            self._validate_reactive_input_refusal(body)
+            if self.budget_id:
+                from wairu.sessions.spending import BudgetLedger
+
+                completion = (self.provider_attempt or {}).get("completion", {})
+                if not completion.get("spend"):
+                    raise ValueError("A guarded input refusal requires the saved spending request")
+                key = completion["key"]
+                attempts = self.pool.attempt_ids(key) if self.pool else [key]
+                ledger = BudgetLedger(self.journal, self.workspace)
+                prior_refusal_check = before_insert
+
+                def before_insert(db):
+                    if prior_refusal_check is not None:
+                        prior_refusal_check(db)
+                    if ledger.has_admission(db, self.budget_id, attempts):
+                        raise UnsettledTurn("provider_outcome_unknown", "The native input refusal lacks a no-send ledger check")
+        if kind == "attempt.not_sent" and "pool_refusal_sequence" in body:
+            self._validate_lite_pool_stop(body)
+            prior_stop_check = before_insert
+
+            def before_insert(db):
+                if prior_stop_check is not None:
+                    prior_stop_check(db)
+                if self.provider_no_send_source(db) not in ("spend_ledger", "pool_input_refusal"):
+                    raise JournalConflict("A stopped Lite pool requires verified no-send evidence")
+
         if observes_verifier_edits(self, kind, body):
             body["required_edit_inputs"] = await asyncio.to_thread(observe_verifier_edits, self)
         if kind in ROLLING_COMPACTION_EVENTS and (error := self._rolling_event_error(kind, body)):
             raise RejectedRollingCut(error)
-        if kind == "context.retry.prepared" and (
-            not valid_retry_saved_text_roster(self, body) or not valid_retry_saved_command_roster(self, body)
-            or ("active_handoff" in body and not self._valid_active_context_retry(body))
-        ):
+        if kind == "context.retry.prepared" and not self._valid_context_retry(body):
             raise UnsettledTurn("context_recovery_stopped", "The prepared retry has invalid saved-evidence bindings")
-        if kind == WORKER_TOKENIZER_FALLBACK_EVENT and (error := self._rolling_event_error(kind, body)):
+        if kind in ROLLING_TOKENIZER_FALLBACK_EVENTS and (error := self._rolling_event_error(kind, body)):
             raise ValueError(error)
+        if kind == "feedback.offloaded" and "serving" in body:
+            self._feedback_offload_record(body)
 
         if kind == "turn.closed" and self.response_schema is not None:
             self._check_structured_result(body)
@@ -3761,18 +3901,22 @@ class CodingReceipts(JournalWriter):
     def version(self) -> int | None:
         for key in ("swarm_profile", "program_profile_version", "plan_profile_version", "task_profile_version",
                     "headless_context_profile_version", "headless_route_profile_version", "response_schema_profile_version",
-                    "required_check_profile_version", "guarded_worker_profile_version", "version"):
+                    "required_check_profile_version", "guarded_worker_profile_version"):
             if key in self.opened:
                 return self.opened[key]
-        return None
+        return coding_opening_version(self.opened)
 
     @property
     def guarded_feedback_context(self) -> bool:
-        return self.opened.get("version") in (GUARDED_WORKER_FEEDBACK_TURN_VERSION, *GUARDED_WORKER_STEERING_VERSIONS)
+        return guarded_worker_context_version(self.opened) in (
+            GUARDED_WORKER_FEEDBACK_TURN_VERSION, *GUARDED_WORKER_STEERING_VERSIONS,
+        )
 
     def requires_guarded_context(self, step: int) -> bool:
-        return self.guarded_feedback_context or (
-            step == 0 and self.opened.get("version") == GUARDED_WORKER_CONTEXT_TURN_VERSION
+        return (
+            (self.category == "coding" and bool(self.opened.get("pool_input_limit")))
+            or self.guarded_feedback_context
+            or (step == 0 and guarded_worker_context_version(self.opened) == GUARDED_WORKER_CONTEXT_TURN_VERSION)
         )
 
     @property
@@ -3782,7 +3926,7 @@ class CodingReceipts(JournalWriter):
     @property
     def session_profile(self) -> int | None:
         return self.opened.get("response_schema_profile_version",
-                               self.opened.get("required_check_profile_version", self.opened.get("version")))
+                               self.opened.get("required_check_profile_version", coding_opening_version(self.opened)))
 
     @property
     def interactive(self) -> bool:
@@ -3795,7 +3939,7 @@ class CodingReceipts(JournalWriter):
     def interactive_cut(self, step, *, apply_retry=False):
         """Bind a retry cut only after checking the original attempt's request."""
         current = self.rolling_cut
-        retry = self.context_retry or {}
+        retry = self.context_retry_active_handoff or {}
         if ((decision := retry.get("active_handoff")) and (step > retry["step"] or (apply_retry and step == retry["step"]))
                 and (not current or current["sequence"] < retry["sequence"])):
             return {**decision, "sequence": retry["sequence"]}
@@ -3803,7 +3947,7 @@ class CodingReceipts(JournalWriter):
 
     def pressure_sequence(self, step):
         skipped = self.rolling_skip or {}
-        if self.opened.get("interactive_compaction") and skipped.get("step") == step:
+        if (self.opened.get("interactive_compaction") or self.stream_category == "swarm-turn") and skipped.get("step") == step:
             return skipped["sequence"]
         return (self.interactive_cut(step, apply_retry=True) or self.context_pressure or {}).get("sequence")
 
@@ -3818,7 +3962,9 @@ class CodingReceipts(JournalWriter):
 
     @property
     def headless_task_context(self) -> bool:
-        return self.opened.get("pin_task") is True or self._headless_profile == HEADLESS_TASK_CONTEXT_TURN_VERSION
+        return self.opened.get("pin_task") is True or self._headless_profile in (
+            HEADLESS_TASK_CONTEXT_TURN_VERSION, HEADLESS_BOUNDED_CONTEXT_TURN_VERSION,
+        )
 
     @property
     def local_stall_at(self) -> int | None:
@@ -3838,7 +3984,7 @@ class CodingReceipts(JournalWriter):
     @property
     def _headless_profile(self) -> int | None:
         return self.opened.get("headless_route_profile_version",
-                               self.opened.get("required_check_profile_version", self.opened.get("version")))
+                               self.opened.get("required_check_profile_version", coding_opening_version(self.opened)))
 
     @property
     def program_profile(self) -> dict | None:
@@ -3915,7 +4061,7 @@ class CodingReceipts(JournalWriter):
 
     @property
     def check_round_reserved(self) -> bool:
-        return self.opened.get("version") in RESERVED_CHECK_TURN_VERSIONS
+        return coding_opening_version(self.opened) in RESERVED_CHECK_TURN_VERSIONS
 
     @property
     def ordinary_tool_round_limit(self) -> int:
@@ -4069,6 +4215,20 @@ class CodingReceipts(JournalWriter):
             and result.get("pending") is None for call in calls
         ))
 
+    def workflow_review_source_changed(self) -> bool:
+        """Recognize a scoped reader's confirmed failure at the model boundary."""
+        if self.category != "swarm-turn" or self.inflight is not None:
+            return False
+        step = max(self.steps, default=-1)
+        if not self._settled_tool_group(step):
+            return False
+        for call in self.steps[step]["calls"]:
+            saved = self.results[self.call_key(step, call["id"])]
+            code = tool_error_summary(saved["result"]).get("error_code")
+            if saved["executed"] and code == WORKFLOW_REVIEW_REVISION_CHANGED:
+                return True
+        return False
+
     def check_finish_candidate(self, step: object) -> dict[str, int] | None:
         if (self.opened.get("finish_after_check") is not True or self.check_finish is not None
                 or self.inflight is not None or self.closed or self.cancelled or self.tool_stall
@@ -4196,8 +4356,46 @@ class CodingReceipts(JournalWriter):
                 or (self.stream_category == "swarm-turn" and self.opened.get("compaction", {}).get("reactive") is True))
 
     @property
+    def direct_input_window(self) -> bool:
+        return self.opened.get("direct_input_window") is True
+
+    @property
+    def max_context_retries(self) -> int:
+        if self.stream_category == "coding":
+            if self.headless_context:
+                return self.opened.get("max_context_retries", 1)
+            return self.opened.get("compaction", {}).get("max_context_retries", 1)
+        if self.stream_category == "swarm-turn" and self.worker.engine is None:
+            return self.opened.get("compaction", {}).get("max_context_retries", 1)
+        return 1
+
+    @property
+    def retained_context_handoff_sequence(self) -> int | None:
+        handoff = self.context_retry_handoff
+        if handoff and handoff["sequence"] != (self.context_retry or {}).get("sequence"):
+            return handoff["sequence"]
+        return None
+
+    def can_prepare_context_retry(self, step: int) -> bool:
+        previous = self.context_retry
+        if previous is None:
+            return True
+        refusal = self.last_context_rejection or {}
+        return (self.context_retry_count < self.max_context_retries and not previous.get("target") and previous["step"] < step
+                and previous["step"] in self.steps and refusal.get("request_not_sent") is True
+                and "input_limit" in refusal.get("rejection", {}))
+
+    @property
     def feedback_context_retry(self) -> bool:
         return self.headless_context or self.opened.get("compaction", {}).get("feedback_retry") == 1
+
+    @property
+    def worker_local_feedback_retry(self) -> bool:
+        refusal = self.last_context_rejection or {}
+        proof = refusal.get("rejection", {})
+        return (self.stream_category == "swarm-turn" and self.worker.engine is None
+                and refusal.get("request_not_sent") is True and "input_limit" in proof
+                and proof.get("preparation_source") in (None, "tool_feedback"))
 
     def _has_compact_feedback_sources(self, step, projection, *, file_offload=False):
         if type(step) is not int or step < 1 or not isinstance(projection, dict) or not projection:
@@ -4207,12 +4405,62 @@ class CodingReceipts(JournalWriter):
             result = saved.get("result", {})
             if not isinstance(content, str) or not saved.get("executed") or not (
                 result.get("output_artifacts") or result.get("file_page") is True
-                or (file_offload and result.get("local_text_read") is True)
+                or (file_offload and (result.get("local_text_read") is True or result.get("compact_range_feedback") is True))
                 or content == compact_mcp_feedback(result)
                 or content == compact_search_feedback(result)
             ):
                 return False
         return True
+
+    def _feedback_offload_record(self, body):
+        step, projected = body.get("step"), body.get("feedback")
+        original_bytes, projected_bytes = body.get("original_bytes"), body.get("projected_bytes")
+        owner = body.get("reader") == "owner"
+        files = body.get("saved_text_calls", [])
+        measured = "serving" in body
+        if (
+            self.inflight is not None or self.closed
+            or self.cancelled or self.archived or self.archive_request
+            or not self._has_compact_feedback_sources(step, projected, file_offload=bool(files))
+            or step in self.offloaded_feedback
+            or (self.provider_attempt or {}).get("step") == step
+            or (measured and ("reader" in body or not valid_serving_feedback(self, step, body["serving"])))
+            or type(original_bytes) is not int or type(projected_bytes) is not int
+            or not 0 < projected_bytes < original_bytes
+            or "file_original_bytes" in body
+            or sum(len(content.encode()) for content in projected.values()) != projected_bytes
+            or ("reader" in body and (
+                not owner or not self.final_shell_offload_allowed(step)
+                or not all(successful_shell_feedback(self.results[self.call_key(step - 1, call_id)]["result"])
+                           for call_id in projected)
+            ))
+        ):
+            raise ValueError("Invalid recorded feedback offload")
+        if "saved_text_calls" in body and (
+            not (self.opened.get("offload_file_feedback") or (measured and (
+                saved_text_reads_enabled(self.coding_rolling_policy) or worker_saved_text_enabled(self)
+            )))
+            or owner or not isinstance(files, list)
+            or not 1 <= len(files) <= MAX_SAVED_TEXT_READS
+            or any(not isinstance(call_id, str) for call_id in files) or len(set(files)) != len(files)
+            or not set(files) <= projected.keys()
+        ):
+            raise ValueError("Invalid recorded file feedback offload")
+        file_original_bytes = 0
+        for call_id in files:
+            candidate = offloaded_file_feedback(self, step, call_id, serving=measured)
+            if candidate is None or candidate[1] != projected[call_id]:
+                raise ValueError("Invalid recorded file feedback offload")
+            file_original_bytes += len(candidate[0].encode())
+        shell_calls = projected.keys() - set(files)
+        if shell_calls and (not (self.opened.get("offload_shell_feedback") or measured) or not all(
+            self._has_complete_shell_output(step - 1, call_id, all_streams=owner) for call_id in shell_calls
+        )):
+            raise ValueError("Invalid recorded shell feedback offload")
+        shell_original_bytes = original_bytes - file_original_bytes
+        if files and (shell_original_bytes < 0 or bool(shell_original_bytes) != bool(shell_calls)):
+            raise ValueError("Invalid original file feedback byte count")
+        return {**body, **({"file_original_bytes": file_original_bytes} if files else {})}
 
     def can_compact_tool_annotations(self, step: int, kind: str) -> bool:
         preflight = self.last_preflight or {}
@@ -4827,6 +5075,11 @@ class CodingReceipts(JournalWriter):
                             "retry_eligible": self.provider_retry_eligible and source is None,
                             **({"http_read_timeout": self.provider_attempt["http_read_timeout"]}
                                if "http_read_timeout" in self.provider_attempt else {})}
+        if recovery and self.lite_pool_input_refusals:
+            from wairu.sessions.pool_input import input_refusal_status
+
+            refusal = next(reversed(self.lite_pool_input_refusals.values()))
+            recovery["pool_input_preflight"] = input_refusal_status(refusal)
         return {"turn_id": self.id, "through_seq": self.tail, "recovery": recovery}
 
     def attempt_key(self, step: int) -> str:
@@ -5068,6 +5321,7 @@ class CodingReceipts(JournalWriter):
             **({"tool_schema_recovery": self.tool_schema_recovery} if self.tool_schema_recovery else {}),
             **({"history_handoff": self.active_handoff} if self.active_handoff else {}),
             **({"context_pressure": self.context_pressure} if self.context_pressure else {}),
+            **({"direct_input_window": True} if self.direct_input_window else {}),
             **({"context_retry_target": self.opened["context_retry_target"]}
                if "context_retry_target" in self.opened else {}),
             **({"last_context_rejection": {
@@ -5077,13 +5331,15 @@ class CodingReceipts(JournalWriter):
             }} if self.last_context_rejection else {}),
             **({"context_retry": {
                 **{key: self.context_retry[key] for key in ("step", "sequence", "rejection_sequence")},
+                **({"feedback_calls": len(self.context_retry["feedback"])} if "feedback" in self.context_retry else {}),
                 **({"target": self.context_retry["target"]} if "target" in self.context_retry else
-                   {"feedback_calls": len(self.context_retry["feedback"])} if "feedback" in self.context_retry else
                    {"projection": "active_history", **context_pressure_fields(self.context_retry["active_handoff"])}
                    if "active_handoff" in self.context_retry else
-                   {"estimate": self.context_retry["handoff"]["estimate"]}),
+                   {"estimate": self.context_retry["handoff"]["estimate"]} if "handoff" in self.context_retry else {}),
             }} if self.context_retry else {}),
             **({"context_retry_stop": self.context_retry_stop} if self.context_retry_stop else {}),
+            **({"context_retry_budget": {"limit": self.max_context_retries, "used": self.context_retry_count}}
+               if self.max_context_retries > 1 else {}),
             **({"workspace_instructions": {key: instructions[key] for key in ("scope", "sources")}}
                if instructions else {}),
             **({"file_instruction_scopes": scoped, "instruction_sequence": self.instruction_sequence}

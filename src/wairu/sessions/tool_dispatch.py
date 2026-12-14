@@ -49,6 +49,7 @@ from contextlib import aclosing, contextmanager, nullcontext
 
 from wairu.sessions.stream_idle import DEFAULT_STREAM_IDLE_SECONDS
 from wairu.sessions.context_retry_evidence import record_context_rejection
+from wairu.sessions.pool_input import coding_opening_version, configured_pool_input_limit, native_input_limit_options
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial, wraps
@@ -71,7 +72,7 @@ from wairu.agent_skills import SKILL_TOOL, AgentSkills
 from wairu.credentials import DetachedReviewCredentialsError
 from wairu.plugins.council_consult import COUNCIL_CONSULT_TOOL, LocalCouncilConsult
 from wairu.sessions.private_council import council_effect, recorded_council_result
-from wairu.plugins.line_reader import compact_line_page
+from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE, compact_line_page
 from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, MCPToolUnavailable, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
 from wairu.plugins.patch_files import (
@@ -2590,6 +2591,7 @@ class ToolDispatcher:
         stream_tools: bool = False,
         stream_text: bool = True,
         stream_idle_seconds: float | None = DEFAULT_STREAM_IDLE_SECONDS,
+        guarded_stream_idle: bool = False,
         keep_coding_journal_open: bool = True,
         tool_schema_budget: int = 0,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
@@ -2730,6 +2732,7 @@ class ToolDispatcher:
         self._stream_tools = stream_tools
         self._stream_text = stream_text
         self._stream_idle_seconds = stream_idle_seconds
+        self._guarded_stream_idle = guarded_stream_idle
         # [wairu.protocol] headless_retry_idle_once: nonempty output actually
         # drained this attempt — set immediately in ``_consume_stream`` so the
         # no-visible-output fence does not depend on llmcore's batched
@@ -3633,7 +3636,7 @@ class ToolDispatcher:
         )
 
         check_reminder_enabled = bool(
-            self.coding_loop and receipts and receipts.opened.get("version") in CHECK_REMINDER_VERSIONS
+            self.coding_loop and receipts and coding_opening_version(receipts.opened) in CHECK_REMINDER_VERSIONS
         )
         edit_paths = receipts.opened.get("required_edit_paths") if receipts else None
         if edit_paths:
@@ -4604,6 +4607,11 @@ class ToolDispatcher:
             if saved:
                 response_text = self._activate_saved_reply(recovered)
             elif cached is None:
+                if worker_turn and not await worker_turn.verify_workflow_review_before_dispatch():
+                    return ToolTurnResult(
+                        response_text=WORKFLOW_REVIEW_REVISION_NOTICE, tools_executed=tools_executed,
+                        tool_stop=WORKFLOW_REVIEW_REVISION_CHANGED,
+                    )
                 if receipts and receipts.tracks_file_instructions:
                     guidance = await self._prepare_file_guidance(receipts, _round, tool_entries)
                     if prior_dialogue:
@@ -5253,6 +5261,11 @@ class ToolDispatcher:
                     question_prompt=question_prompt, native_read_advice_version=native_read_advice_version,
                     verifier_preflight=verifier_preflight, **round_options,
                 )
+            if worker_turn and worker_turn.workflow_review_source_changed():
+                return ToolTurnResult(
+                    response_text=WORKFLOW_REVIEW_REVISION_NOTICE, tools_executed=tools_executed,
+                    tool_stop=WORKFLOW_REVIEW_REVISION_CHANGED,
+                )
             if legacy_searches:
                 # Retain the saved schema's model-facing follow-up affordances.
                 for index, result in enumerate(round_results):
@@ -5404,7 +5417,7 @@ class ToolDispatcher:
                             worker_turn, _round, tool_entries, read_calls, read_results, guarded=guarded_worker,
                             checkout=checkout,
                         )
-                else:
+                elif not worker_turn.worker.workflow_review_file:
                     await self._verify_worker_read_feedback(
                         worker_turn, _round, tool_entries, tool_calls, round_results, guarded=guarded_worker,
                     )
@@ -5603,7 +5616,7 @@ class ToolDispatcher:
             raise SavedAnswerNeedsReview
         if receipts.requires_guarded_context(step):
             if self._spend_guard is None or not self._supports_chat_field("require_guarded_context"):
-                raise UnsettledTurn("contract_changed", "The worker cannot enforce its recorded guarded context")
+                raise UnsettledTurn("contract_changed", "The recorded turn cannot enforce its guarded context")
             options = {**options, "route_options": {**(options.get("route_options") or {}), "require_guarded_context": True}}
         from wairu.sessions.provider_failure import (
             buffered_retry_failure, format_provider_failure, provider_failure_metadata, unconfirmed_buffered_failure,
@@ -5617,9 +5630,10 @@ class ToolDispatcher:
         )
         from wairu.sessions.participant_inbox import ParticipantInputAdvanced, bind_participant_input, pending_participant_attempt
 
-        guarded_assignment = None
-        if step and receipts.guarded_feedback_context:
-            task = receipts.opened["guarded_feedback_assignment"]
+        pinned_assignment = None
+        if step and (receipts.guarded_feedback_context
+                     or (isinstance(receipts, RecordedWorkerTurn) and receipts.direct_input_window)):
+            task = receipts.opened.get("guarded_feedback_assignment", receipts.opened["prompt"])
             steered = not task
             if steered:
                 from wairu.sessions.swarm_history_inputs import steered_opening_message
@@ -5627,9 +5641,9 @@ class ToolDispatcher:
                 session = await self._llmcore.get_session(receipts.opened["llmcore_session_id"])
                 opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages, required=True)
                 task = opening.content
-            guarded_assignment = worker_assignment_guidance(None, task, steered=steered)
+            pinned_assignment = worker_assignment_guidance(None, task, steered=steered)
         if isinstance(receipts, RecordedWorkerTurn) and (
-            guarded_assignment is not None or receipts.opened.get("inherited_operator_instructions")
+            pinned_assignment is not None or receipts.opened.get("inherited_operator_instructions")
         ):
             prior_instructions = await asyncio.to_thread(receipts.prior_operator_instructions, step)
             if prior_instructions:
@@ -5643,7 +5657,7 @@ class ToolDispatcher:
                     "Previously delivered operator instructions for this assignment, in delivery order. "
                     + precedence + json.dumps(prior_instructions, ensure_ascii=False)
                 )
-                guarded_assignment = f"{guarded_assignment}\n\n{guidance}" if guarded_assignment else guidance
+                pinned_assignment = f"{pinned_assignment}\n\n{guidance}" if pinned_assignment else guidance
 
         if receipts.headless_task_context:
             if not supports_request_guidance(self._llmcore):
@@ -5675,33 +5689,25 @@ class ToolDispatcher:
             not offloaded and (shell_offload or file_offload)
             and options.get("required_tool_result_ids") and (receipts.provider_attempt or {}).get("step") != step
         ):
-            feedback = (await asyncio.to_thread(
-                self._compact_recorded_feedback, receipts, step, options,
-                output_reader=model_reader, file_reader=False, complete_shell_only=True, shell_success_only=owner_excerpt,
-            )) if shell_offload else {}
-            files = {}
-            if file_offload:
-                files = await asyncio.to_thread(self._offload_file_results, receipts, step, options, text_reader)
-                feedback.update(files)
-            if feedback:
-                original_bytes = sum(len(message.content.encode()) for message in options["extra_messages"][1:]
-                                     if message.tool_call_id in feedback)
-                await receipts.add("feedback.offloaded", str(step), step=step, feedback=feedback,
-                                   original_bytes=original_bytes,
-                                   projected_bytes=sum(len(content.encode()) for content in feedback.values()),
-                                   **({"saved_text_calls": list(files)} if files else {}),
-                                   **({"reader": "owner"} if owner_excerpt else {}))
+            if packet := await asyncio.to_thread(
+                self._feedback_offload_packet, receipts, step, options, shell=shell_offload,
+                model_reader=model_reader, text_reader=text_reader if file_offload else None, owner=owner_excerpt,
+            ):
+                await receipts.add("feedback.offloaded", str(step), step=step, **packet)
                 offloaded = receipts.offloaded_feedback[step]
         if offloaded:
             options = self._project_feedback(options, offloaded["feedback"])
             if self._recorder:
                 self._recorder.receipt("feedback.offloaded", offloaded["sequence"])
-        if policy := receipts.opened.get("headless_compaction"):
+        headless_rolling = receipts.opened.get("headless_compaction")
+        if headless_rolling:
             from wairu.sessions.coding_handoff import supports_handoff
 
             if not self.supports_planning() or not supports_handoff(self._llmcore):
                 raise UnsettledTurn("context_recovery_unavailable", "Headless compaction needs native tool feedback and handoffs")
-            options = await rolling_compaction_options(self._llmcore, receipts, step, request_text, options, policy)
+            if not headless_rolling.get("native_tokenizer"):
+                options = await rolling_compaction_options(self._llmcore, receipts, step, request_text, options, headless_rolling)
+                headless_rolling = None
         interactive_compaction = receipts.opened.get("interactive_compaction")
         if interactive_compaction and not self.supports_interactive_compaction():
             raise UnsettledTurn("context_recovery_unavailable", "Interactive compaction requires llmcore active history handoffs")
@@ -5718,8 +5724,20 @@ class ToolDispatcher:
             and self._member_route == worker_turn.worker.route
         )
         worker_compaction = worker_rolling_policy(receipts.opened) if worker_turn else None
+        adaptive_feedback = {}
+        if (headless_rolling or interactive_compaction or worker_compaction or {}).get("tokenizer_offload_feedback"):
+            adaptive_feedback = dict(prepare_feedback=partial(self._pressure_feedback_packet, receipts, step,
+                                     output_reader=output_reader, text_reader=text_reader), project_feedback=self._project_feedback)
         refusal = None
         reactive = receipts.reactive_context
+        pool_input_limit = receipts.opened.get("pool_input_limit")
+        if pool_input_limit:
+            from llmcore.context.recovery import ContextRecovery, LocalInputLimitRejection
+
+            self._require_pool_input_policy(receipts.opened["pool_input_policy"], input_limit=pool_input_limit)
+        if reactive or pool_input_limit:
+            from llmcore.context import ContextRequestRejected, ContextRetryRefused
+
         if reactive:
             from wairu.sessions.reactive_compaction import (
                 recovery_options, require_reactive_context, require_worker_context_recovery, stop_context_retry,
@@ -5730,10 +5748,8 @@ class ToolDispatcher:
             else:
                 require_reactive_context(
                     self._llmcore, targeted="context_retry_target" in receipts.opened, guarded=bool(receipts.budget_id),
-                    pooled=bool(receipts.pool),
+                    pooled=bool(receipts.pool), input_window=receipts.direct_input_window,
                 )
-            from llmcore.context import ContextRequestRejected, ContextRetryRefused
-
         while True:
             retry_at_ms = (receipts.pending_provider_retry or {}).get("retry_at_ms")
             if retry_at_ms is not None:
@@ -5819,7 +5835,7 @@ class ToolDispatcher:
                     if len(combined.encode()) > MAX_GUIDANCE_BYTES:
                         raise UnsettledTurn("context_instructions_overflow", "Swarm memory exceeds the request guidance limit.")
                     prepared_options = {**prepared_options, "request_guidance": combined}
-            if worker_turn and guarded_assignment is None and prepared_options.get("required_tool_result_ids"):
+            if worker_turn and pinned_assignment is None and prepared_options.get("required_tool_result_ids"):
                 task = receipts.opened["prompt"]
                 allowance = receipts.opened.get("feedback_assignment_bytes", 0)
                 if allowance and len(task.encode("utf-8")) <= allowance:
@@ -5878,49 +5894,71 @@ class ToolDispatcher:
                         attempt_text = self._continuation + attempt_text[len(request_text):]
                         prepared_options = {**prepared_options, "request_guidance": guidance}
                         feedback_guidance_bytes = len(suffix.encode())
-            if guarded_assignment is not None:
+            if pinned_assignment is not None:
                 prior = prepared_options.get("request_guidance")
-                guidance = f"{prior}\n\n{guarded_assignment}" if prior else guarded_assignment
+                guidance = f"{prior}\n\n{pinned_assignment}" if prior else pinned_assignment
                 if len(guidance.encode()) <= MAX_GUIDANCE_BYTES and supports_request_guidance(self._llmcore):
                     prepared_options = {**prepared_options, "request_guidance": guidance}
                 else:
-                    attempt_text = f"{guarded_assignment}\n\n{attempt_text}"
+                    attempt_text = f"{pinned_assignment}\n\n{attempt_text}"
             worker_options = prepared_options if worker_turn and reactive else None
+            if headless_rolling:
+                prepared_options = await rolling_compaction_options(
+                    self._llmcore, receipts, step, attempt_text, prepared_options, headless_rolling,
+                    reserved_output_tokens=self._spend_guard.output_limit if self._spend_guard else 0,
+                    **adaptive_feedback,
+                )
             if worker_compaction:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, worker_compaction, worker=True,
-                    assignment_pinned=guarded_assignment is not None,
+                    assignment_pinned=pinned_assignment is not None,
+                    **adaptive_feedback,
                 )
             if interactive_compaction:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, interactive_compaction, interactive=True,
+                    reserved_output_tokens=self._spend_guard.output_limit if self._spend_guard else 0,
+                    **adaptive_feedback,
                 )
+            if self._recorder and not offloaded and (measured_offload := receipts.offloaded_feedback.get(step)):
+                self._recorder.receipt("feedback.offloaded", measured_offload["sequence"])
+                offloaded = measured_offload
             if reactive:
                 input_options = (prepared_options if receipts.steering_enabled or reviews is not None or selection
-                                 or interactive_compaction or worker_turn else options)
+                                 or headless_rolling or interactive_compaction or worker_turn else options)
                 request = request_fingerprint(
-                    attempt_text if guarded_assignment is not None else request_text, runtime_digest, input_options,
+                    attempt_text if pinned_assignment is not None else request_text, runtime_digest, input_options,
                 )
                 if worker_turn and (handoff := input_options.get("history_handoff")):
                     request = contract_digest({"request": request, "source_digest": handoff.source_digest,
                                                "text": handoff.text})
                 compact_feedback = None
-                if receipts.feedback_context_retry and input_options.get("required_tool_result_ids"):
+                worker_feedback = receipts.worker_local_feedback_retry
+                if (receipts.feedback_context_retry or worker_feedback) and input_options.get("required_tool_result_ids"):
                     compact_feedback = partial(
                         self._compact_recorded_feedback, receipts, step, input_options,
                         output_reader=output_reader, file_reader=file_reader, mcp_reader=mcp_reader,
+                        require_shell_reader=worker_feedback,
                     )
                 prepared_options = await recovery_options(
                     self._llmcore, receipts, step, request, input_options, compact_feedback=compact_feedback,
                     worker_options=worker_options, request_text=attempt_text,
-                    assignment_pinned=guarded_assignment is not None,
+                    assignment_pinned=pinned_assignment is not None,
                 )
+            pool_walk = False
+            if pool_input_limit:
+                policy = prepared_options.get("context_recovery")
+                if policy is None:
+                    policy = ContextRecovery(**native_input_limit_options(pool_input_limit))
+                    prepared_options = {**prepared_options, "context_recovery": policy}
+                pool_walk = not (policy.retry_after or policy.target or policy.image_limits)
             retry = receipts.context_retry
             if retry and retry["step"] == step and (feedback := retry.get("feedback")):
                 prepared_options = self._project_feedback(prepared_options, feedback)
             original_handoff = prepared_options.get("history_handoff")
             feedback_reuse = None
             if (worker_turn and step and worker_turn.worker.checkout and original_handoff
+                    and not receipts.offloaded_feedback.get(step, {}).get("serving")
                     and (receipts.opened.get("compaction") or {}).get("reuse_required_source_feedback")
                     and prepared_options.get("required_tool_result_ids")
                     and any(call["name"] in {"read_file_lines", "read_file_ranges"}
@@ -5935,7 +5973,7 @@ class ToolDispatcher:
             retry_sequence = retry["sequence"] if retry else None
             attempt = receipts.attempt_key(step)
             interactive_cut = receipts.interactive_cut(step, apply_retry=True) if interactive_compaction else None
-            pressure_sequence = (receipts.pressure_sequence(step) if interactive_compaction else
+            pressure_sequence = (receipts.pressure_sequence(step) if interactive_compaction or worker_turn else
                                  (receipts.rolling_cut or receipts.context_pressure or {}).get("sequence"))
             initial = await self._initial_provider_input(receipts) if step == 0 else None
             retired = (receipts.provider_attempt or {}).get("completion") if owner_retry else None
@@ -5974,6 +6012,10 @@ class ToolDispatcher:
             )
             if replay_basis is not None and feedback_reuse:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "feedback_reuse": feedback_reuse})
+            if pool_input_limit:
+                if replay_basis is None:
+                    raise UnsettledTurn("contract_changed", "Pool input fallback requires replayable native input")
+                replay_basis["input"] = contract_digest({"input": replay_basis["input"], "pool_input_limit": pool_input_limit})
             replay_pin = contract_digest(replay_basis) if replay_basis is not None else None
             parts = replay_parts(replay_basis) if replay_basis is not None else None
             if owner_retry and (step != owner_retry["step"] or replay_pin != owner_retry["replay_pin"]):
@@ -6035,7 +6077,7 @@ class ToolDispatcher:
             if self._recorder and self._recorder.captures_ancestry and original_handoff:
                 local_cut = None
                 if worker_turn or receipts.headless_context or receipts.opened.get("headless_compaction"):
-                    local_cut = retry if retry and retry.get("handoff") else receipts.rolling_cut
+                    local_cut = receipts.context_retry_handoff or receipts.rolling_cut
                 if local_cut:
                     local_ancestry = await asyncio.to_thread(
                         self._recorder.capture_local_ancestry, receipts, local_cut, original_handoff,
@@ -6094,6 +6136,8 @@ class ToolDispatcher:
                     **({"pressure_sequence": pressure_sequence} if pressure_sequence else {}),
                     **({"rolling_cut_sequence": interactive_cut["sequence"]} if interactive_cut else {}),
                     **({"context_retry_sequence": retry_sequence} if retry_sequence else {}),
+                    **({"context_handoff_sequence": inherited_cut}
+                       if (inherited_cut := receipts.retained_context_handoff_sequence) else {}),
                     **({"handoff_feedback_reuse": feedback_reuse} if feedback_reuse else {}),
                     **({"replay_pin": replay_pin, "replay_parts": parts} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),
@@ -6190,6 +6234,16 @@ class ToolDispatcher:
                                 dispatch_options = {**prepared_options, **timeout_route, "route_options": {
                                     **(prepared_options.get("route_options") or {}), "http_read_timeout": read_timeout,
                                 }}
+                            if pool_walk:
+                                from wairu.sessions.pool_input import pool_input_recovery
+
+                                dispatch_options = {**dispatch_options, "route_options": {
+                                    **(dispatch_options.get("route_options") or {}),
+                                    "guarded_pool_input_recovery": pool_input_recovery(
+                                        receipts, receipts.provider_attempt, receipts.lite_pool_input_refusals,
+                                        pool_input_limit, client=self._llmcore,
+                                    ),
+                                }}
                             answer = await self._chat(
                                 attempt_text, system_prompt,
                                 **dispatch_options,
@@ -6213,10 +6267,24 @@ class ToolDispatcher:
             except RequiredContextOverflow as exc:
                 if not exc.request_not_sent:
                     raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
-                feedback = isinstance(exc, RequiredFeedbackOverflow)
+                feedback = isinstance(exc, RequiredFeedbackOverflow) or exc.source == "tool_feedback"
                 source = exc.source if exc.source in ("request_guidance", "inline_images", "chat_request") else "history_handoff"
                 defer_reviews = bool(reviews and reviews["records"] and not owner_retry and not retry)
                 refusal_details = {}
+                proof = getattr(exc, "receipt", None)
+                if pool_walk and proof is not None:
+                    saved_refusal = receipts.lite_pool_input_refusals.get((proof.instance, proof.model))
+                    if saved_refusal is None or saved_refusal["rejection"] != proof.record():
+                        raise UnsettledTurn("contract_changed", "The stopped pool lacks its preparation refusal receipt") from exc
+                    refusal_details["pool_refusal_sequence"] = saved_refusal["sequence"]
+                if (proof is not None and reactive and (pool_input_limit or receipts.direct_input_window)
+                        and not defer_reviews and receipts.image_limits is None
+                        and getattr(self._llmcore, "supports_preparation_input_retry", False) is True):
+                    await receipts.add(
+                        "attempt.context_rejected", attempt, step=step, request=request, rejection=proof.record(),
+                        attempt_sequence=receipts.provider_attempt["sequence"], request_not_sent=True, **refusal_details,
+                    )
+                    continue
                 if defer_reviews:
                     refusal_details["deferred_review_notices"] = True
                 elif not feedback:
@@ -6266,6 +6334,8 @@ class ToolDispatcher:
                         await asyncio.to_thread(receipts.note_budget_denied)
                     except StopBeforeDispatch:
                         raise asyncio.CancelledError(MEMBER_STOP) from None
+                if isinstance(receipts, RecordedWorkerTurn) and (waiting := await receipts.budget_wait_for(exc)):
+                    raise waiting from exc
                 if initial is not None or completion is not None:
                     from llmcore.exceptions import SessionInputChanged
 
@@ -6273,10 +6343,27 @@ class ToolDispatcher:
                         kind = "attempt.input_changed" if step == 0 else "attempt.feedback_input_changed"
                         await receipts.add(kind, attempt, step=step)
                         raise UnsettledTurn("history_changed", str(exc)) from exc
+                saved_refusal = None
+                if pool_input_limit and isinstance(exc, ContextRequestRejected) and isinstance(exc.receipt, LocalInputLimitRejection):
+                    proof = exc.receipt
+                    if pool_walk:
+                        saved_refusal = receipts.lite_pool_input_refusals.get((proof.instance, proof.model))
+                        if saved_refusal is None or saved_refusal["rejection"] != proof.record():
+                            raise UnsettledTurn("contract_changed", "The stopped pool lacks its native refusal receipt") from exc
+                    if not reactive:
+                        await receipts.add(
+                            "attempt.not_sent", attempt, step=step,
+                            required_input_tokens=proof.input_tokens, available_input_tokens=proof.input_limit,
+                            **({"pool_refusal_sequence": saved_refusal["sequence"]} if saved_refusal else {}),
+                        )
+                        raise UnsettledTurn("context_request_overflow", str(exc)) from exc
                 if reactive and isinstance(exc, ContextRequestRejected):
+                    rejection = record_context_rejection(exc.receipt)
                     await receipts.add(
                         "attempt.context_rejected", attempt, step=step, request=request,
-                        rejection=record_context_rejection(exc.receipt),
+                        rejection=rejection,
+                        **({"pool_refusal_sequence": saved_refusal["sequence"]} if saved_refusal else {}),
+                        **({"attempt_sequence": receipts.provider_attempt["sequence"]} if "input_limit" in rejection else {}),
                         **({"request_not_sent": True} if getattr(exc, "request_not_sent", False) else {}),
                     )
                     continue
@@ -6724,28 +6811,59 @@ class ToolDispatcher:
         }
 
     @staticmethod
-    def _offload_file_results(receipts, step, options, reader):
+    def _offload_file_results(receipts, step, options, reader, *, serving):
         projections = {}
         for message in options["extra_messages"][1:]:
             call_id = message.tool_call_id
             saved = receipts.results[receipts.call_key(step - 1, call_id)]["result"]
-            if (path := saved.get("local_text_source")) and reader.allowed("read_file", path):
-                candidate = offloaded_file_feedback(receipts, step, call_id)
-                if candidate is not None and candidate[0] == message.content:
-                    projections[call_id] = candidate[1]
-                    if len(projections) == MAX_SAVED_TEXT_READS:
-                        break
+            candidate = offloaded_file_feedback(receipts, step, call_id, serving=serving)
+            if candidate is None:
+                continue
+            original, excerpt, paths = candidate
+            if original == message.content and all(reader.allowed(saved["tool_name"], path) for path in paths):
+                projections[call_id] = excerpt
+                if len(projections) == MAX_SAVED_TEXT_READS:
+                    break
         return projections
+
+    def _feedback_offload_packet(self, receipts, step, options, *, shell, model_reader, text_reader, owner=False, serving=False):
+        feedback = self._compact_recorded_feedback(
+            receipts, step, options, output_reader=model_reader, file_reader=False,
+            complete_shell_only=True, shell_success_only=owner,
+        ) if shell else {}
+        files = self._offload_file_results(receipts, step, options, text_reader, serving=serving) if text_reader else {}
+        feedback.update(files)
+        if not feedback:
+            return None
+        return {
+            "feedback": feedback,
+            "original_bytes": sum(len(message.content.encode()) for message in options["extra_messages"][1:]
+                                  if message.tool_call_id in feedback),
+            "projected_bytes": sum(len(content.encode()) for content in feedback.values()),
+            **({"saved_text_calls": list(files)} if files else {}),
+            **({"reader": "owner"} if owner else {}),
+        }
+
+    def _pressure_feedback_packet(self, receipts, step, options, *, output_reader, text_reader):
+        names = {tool.name for tool in options.get("tools") or ()}
+        shell = output_reader and OUTPUT_READER_TOOL in names
+        return self._feedback_offload_packet(
+            receipts, step, options, shell=shell, model_reader=shell,
+            text_reader=text_reader if SAVED_TEXT_READ_TOOL in names else None, serving=True,
+        )
 
     def _compact_recorded_feedback(
         self, receipts: CodingReceipts, step: int, options: dict[str, Any],
         *, output_reader: bool, file_reader: bool, mcp_reader=None, complete_shell_only=False, shell_success_only=False,
+        require_shell_reader=False,
     ) -> dict[str, str]:
         projected = {}
         for message in options["extra_messages"][1:]:
             saved = receipts.results[receipts.call_key(step - 1, message.tool_call_id)]["result"]
             compact = None
             if saved.get("output_artifacts"):
+                if require_shell_reader and not output_reader:
+                    continue
                 if shell_success_only and not successful_shell_feedback(saved):
                     continue
                 compact = self._compact_shell_result(receipts, saved, output_reader=output_reader,
@@ -9708,7 +9826,17 @@ class ToolDispatcher:
             return max(output_limit, default)
         return None
 
-    def worker_guarded_context_policy(self, protocol) -> dict[str, bool]:
+    def _require_pool_input_policy(self, expected=None, *, input_limit=None) -> str:
+        from wairu.sessions.pool_input import require_pool_input_policy
+
+        pool = self._coding_pool
+        if (pool is None or self._spend_guard is None or not pool.destination_bindings()
+                or not _accepts_kwarg(self._llmcore.chat, "guarded_pool_input_recovery")
+                or not self._supports_chat_field("require_guarded_context")):
+            raise UnsettledTurn("contract_changed", "Pool input fallback requires pinned destinations and native recovery")
+        return require_pool_input_policy(self._llmcore, expected, input_limit=input_limit)
+
+    def worker_guarded_context_policy(self, protocol) -> dict[str, bool | int | str]:
         opening = protocol.get("require_guarded_opening_input", True)
         feedback = protocol.get("require_guarded_feedback_input", True)
         steering = protocol.get("retain_delivered_worker_steering", True)
@@ -9718,9 +9846,16 @@ class ToolDispatcher:
             raise ValueError("wairu.protocol.require_guarded_feedback_input must be a boolean")
         if type(steering) is not bool:
             raise ValueError("wairu.protocol.retain_delivered_worker_steering must be a boolean")
+        cap = configured_pool_input_limit(protocol, "worker_pool_input_limit") if self._coding_pool is not None else 0
+        if cap:
+            if not opening:
+                raise ValueError("A capped worker pool requires wairu.protocol.require_guarded_opening_input")
+            policy = {"pool_input_limit": cap, "pool_input_policy": self._require_pool_input_policy(input_limit=cap)}
+        else:
+            policy = {}
         if opening and self._supports_chat_field("require_guarded_context"):
             return {"require_guarded_opening_input": True, "require_guarded_feedback_input": feedback,
-                    "retain_delivered_worker_steering": steering}
+                    "retain_delivered_worker_steering": steering, **policy}
         return {}
 
     def _extra_messages_supported(self) -> bool:
@@ -10111,11 +10246,12 @@ class ToolDispatcher:
             # recorded direct streams. None keeps the legacy unbounded drain.
             from wairu.sessions.stream_idle import StreamIdleExpiry, attach_stream_idle_watchdog
 
-            # Spend-guarded streams keep the legacy unbounded behavior: the
-            # watchdog is only for keyed recorded direct streams.
+            # An opted-in guarded stream starts its watchdog at adapter
+            # entry, after it has waited for budget and route admission.
+            guarded_idle = self._spend_guard is not None and self._guarded_stream_idle
             guard = (
-                attach_stream_idle_watchdog(chat, stream_args, self._stream_idle_seconds)
-                if keyed and self._spend_guard is None else None
+                attach_stream_idle_watchdog(chat, stream_args, self._stream_idle_seconds, after_admission=guarded_idle)
+                if keyed and (self._spend_guard is None or guarded_idle) else None
             )
             if _accepts_arguments(chat, stream_args):
                 # [wairu.protocol] ONE idle deadline in the original task spans

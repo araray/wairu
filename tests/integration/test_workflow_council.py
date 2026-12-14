@@ -39,6 +39,7 @@ steps:
 """
 
 CLI = """\
+import json
 import os
 import signal
 from wairu.cli.main import main
@@ -52,13 +53,781 @@ async def interrupt(self, command, kind, body, **kwargs):
         or (cut == "before_memo" and kind == "council.closed")
         or (cut == "after_memo" and kind == "step.finished" and body.get("step") == "vote")
         or (cut == "seat_unknown" and kind == "seat.returned")
+        or (cut == "pool_winner" and kind == "seat.returned" and body["record"]["seat"] == "review")
     ):
         os.killpg(os.getpid(), signal.SIGKILL)
-    return await record(self, command, kind, body, **kwargs)
+    sequence = await record(self, command, kind, body, **kwargs)
+    if cut == "after_retry_authorized" and kind == "owner.retry_authorized":
+        os.killpg(os.getpid(), signal.SIGKILL)
+    if (cut == "after_retry_started" and kind in {"seat.started", "facilitator.started"}
+        and body.get("attempt") == 2):
+        os.killpg(os.getpid(), signal.SIGKILL)
+    if ((cut == "after_first_ballot" and kind == "seat.returned")
+        or (cut == "after_first_round" and kind == "round.sealed")
+        or (cut == "after_budget_wait" and kind == "request.awaiting_budget")):
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return sequence
 
 JournalWriter.record = interrupt
+if os.getenv("COUNCIL_MODEL_CATALOG"):
+    from wairu.sessions import council
+
+    async def catalog(*args, **kwargs):
+        return json.loads(os.environ["COUNCIL_MODEL_CATALOG"])
+
+    council.vllm_council_catalogs = catalog
+if os.getenv("COUNCIL_CUT") == "seat_unknown":
+    from wairu.sessions import council_text_recovery
+
+    # Simulate a transport that settled usage without retaining verified text.
+    council_text_recovery.retain_council_reply = lambda *args, **kwargs: None
 main()
 """
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+@pytest.mark.parametrize("participant", ["seat", "facilitator"])
+def test_scheduled_council_waits_for_shared_budget(tmp_path, participant):
+    from benchmarks import replacement as fixture
+    from llmcore.routing.reservations import SpendQuote
+    from wairu.sessions.council_watch import council_watch_snapshot
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.schedule_rules import format_due
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.workflow_schedules import WorkflowSchedules
+    from wairu.sessions.workflows import Workflows
+
+    class Provider:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert body["stream"] and not body.get("tools")
+            brief = json.loads(next(row["content"] for row in body["messages"] if row["role"] == "user"))
+            if "source_round" in brief:
+                assert participant == "facilitator" and brief["source_round"] == 1
+                return '{"challenges":[]}'
+            return json.dumps({"choice": "accept", "rationale": "The check passed.",
+                               "strongest_objection": "Verify the boundary.", "verification": "Repeat the check."})
+
+    script = Provider()
+    workspace, grimoire = tmp_path / "workspace", tmp_path / "grimoire"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Recorded check passed.\n")
+    decision = workspace / "decision.txt"
+    decision.write_text("Pending\n")
+    (grimoire / "rituals").mkdir(parents=True)
+    (grimoire / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (grimoire / "rituals" / "decide.ritual.yaml").write_text(RITUAL)
+    harness = tmp_path / "wairu"
+    harness.write_text(f"#!{sys.executable}\n" + CLI)
+    harness.chmod(0o700)
+    rounds = 1 if participant == "seat" else 2
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n'
+                          '[wairu.council.presets.release]\nrevision=1\norder="fixed"\n'
+                          f'max_rounds={rounds}\nseats=["first=deepseek:{fixture.MODEL}", "second=deepseek:{fixture.MODEL}"]\n')
+            if participant == "facilitator":
+                profile.write(f'facilitator="deepseek:{fixture.MODEL}"\n')
+            profile.write('[wairu.council.presets.release.quorum]\nminimum_serving_routes=1\nminimum_model_identities=1\n')
+
+        def cli(*args, status=0, cut=None, raw=False):
+            child = {**env, **({"COUNCIL_CUT": cut} if cut else {})}
+            code, expired, out, err = fixture.invoke(harness, [*flags[:2], *args], child, workspace, 120)
+            assert not expired and code == status and not script.failures, (out, err, code, script.failures)
+            return out.decode() if raw else json.loads(out) if out else None
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        budget = ledger.create(10**9, 200)
+        schedules = WorkflowSchedules(Workflows(journal, workspace))
+        cli("workflow", "schedule", "create", "team/decide", "--budget", budget, "--council-preset", "release",
+            "--at", format_due(int(time.time()) - 1))
+        worker = ("workflow", "schedule", "worker", "--once")
+        offered = cli(*worker)
+        run = offered["id"]
+        offer = offered["steps"]["vote"]
+        child = offer["call_id"]
+        cli("workflow", "decide", run, offer["approval"], "approve")
+        cli(*worker, status=-signal.SIGKILL, cut="after_first_ballot" if participant == "seat" else "after_first_round")
+        before = len(script.requests)
+        assert before == rounds
+
+        council_ballots = [event for event in journal.replay(str(workspace), "council", child)
+                           if event["kind"] == "seat.returned"]
+        assert len(council_ballots) == before
+        held = ledger.status(budget)["available"] - 1_000
+        unrelated = SpendQuote("fixture", "other-work", "fixture", held, 1, 1, 0)
+        ledger.reserve(budget, "other-work", "hold", unrelated)
+        spending_before = ledger.status(budget, attempts=True)["attempts"]
+
+        cli(*worker, status=-signal.SIGKILL, cut="after_budget_wait")
+        parked = cli(*worker)
+        waiting = parked["steps"]["vote"]
+        (request,) = waiting["service"]["budget_waiting"]
+        denial = request["denial"]
+        assert parked["state"] == "recovery_pending" and waiting["reason"] == "council_budget_wait"
+        assert request["role"] == participant and request["seat"] == ("second" if participant == "seat" else None)
+        assert waiting["approval"] == offer["approval"] and waiting["service"]["unconfirmed"] == []
+        assert denial["scope"] == "workspace" and denial["available_nusd"] == 1_000 and denial["held_nusd"] == held
+        assert parked["yielded"]["waiting_budget_extensions"] == {budget: 10**9}
+        assert ledger.status(budget, attempts=True)["attempts"] == spending_before and len(script.requests) == before
+        assert parked["steps"]["record"]["state"] == "pending"
+        assert schedules.due(int(time.time())) == []
+        native = council_watch_snapshot(journal, str(workspace), child)
+        blocked = native["seats"][1] if participant == "seat" else native["facilitator"]
+        assert blocked["state"] == "waiting_for_budget" and blocked["budget_denial"] == denial
+        watch = ("workflow", "watch", run, "--step", "vote", "--once")
+        assert cli(*watch, "--json")["steps"][0]["budget_waiting"] == [request]
+        detail = cli(*watch, raw=True)
+        assert "waiting for shared budget funds" in detail and "$0.000001 available" in detail
+        if participant == "seat" and importlib.util.find_spec("avui") is not None:
+            from tests.unit.test_avui_app import run_terminal_case
+
+            run_terminal_case(
+                [str(harness), *flags[:2], "workflow", "attach", run], {**env, "TERM": "xterm-256color"},
+                [(b"Recovery pending", b"\x1b[B"), ((b"Waiting for shared budget funds", b"Available $0.000001"), b"\x11")],
+                cwd=workspace, dimensions=(31, 116), line_input=False, visible=True,
+            )
+        ledger.extend(ledger.create(1_000, 200), 10**9)
+        ledger.extend(budget, council_output_limit=201)
+        assert schedules.due(int(time.time())) == []
+        ledger.extend(budget, 10**9 + 1_000)
+        reparked = cli(*worker)
+        (latest,) = reparked["steps"]["vote"]["service"]["budget_waiting"]
+        assert latest["attempt"] == request["attempt"] + 1 and latest["started_seq"] != request["started_seq"]
+        assert latest["denial"]["available_nusd"] == 2_000 and len(script.requests) == before
+        assert reparked["yielded"]["waiting_budget_extensions"] == {budget: 1_000_001_000}
+        assert schedules.due(int(time.time())) == []
+        ledger.extend(budget, 2 * 10**9)
+        recovered = cli(*worker)
+        result = recovered["steps"]["vote"]
+        assert recovered["id"] == run and result["state"] == "succeeded"
+        assert result["approval"] == offer["approval"] and result["call_id"] == child
+        assert result["outputs"]["rounds"] == rounds and result["outputs"]["recommendation"] == "accept"
+        assert len(script.requests) == 2 * rounds + int(participant == "facilitator")
+        assert [event for event in journal.replay(str(workspace), "council", child)
+                if event["kind"] == "seat.returned"][:before] == council_ballots
+        attempts = ledger.status(budget, attempts=True)["attempts"]
+        assert len(attempts) == 1 + len(script.requests) and sum(row["state"] == "settled" for row in attempts) == len(script.requests)
+        assert recovered["steps"]["record"]["state"] == "awaiting_approval" and decision.read_text() == "Pending\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a process kill")
+@pytest.mark.parametrize("same_catalog_model", [False, True], ids=["pool-charge", "catalog-alias"])
+def test_workflow_council_recovers_the_winning_pool_ballot_offline(tmp_path, same_catalog_model):
+    from benchmarks import replacement as fixture
+
+    ballot = json.dumps({"choice": "accept", "rationale": "The check passed.",
+                         "strongest_objection": "Verify the boundary.", "verification": "Repeat the check."})
+
+    class Provider:
+        def __init__(self, *, primary=False):
+            self.primary = primary
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert body["stream"]
+            if self.primary and body["model"] == fixture.MODEL:
+                return fixture.HttpFailure(429, {"error": {"message": "Fixture rate limit", "type": "rate_limit_error"}},
+                                           headers={"Retry-After": "0"})
+            return ballot
+
+    workspace, grimoire = tmp_path / "workspace", tmp_path / "grimoire"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Recorded check passed.\n")
+    decision = workspace / "decision.txt"
+    decision.write_text("Pending\n")
+    (grimoire / "rituals").mkdir(parents=True)
+    (grimoire / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (grimoire / "rituals" / "decide.ritual.yaml").write_text(RITUAL)
+    harness = tmp_path / "cut"
+    harness.write_text(f"#!{sys.executable}\n" + CLI)
+    harness.chmod(0o700)
+    primary, fallback = Provider(primary=True), Provider()
+
+    with fixture.serve(primary) as first, fixture.serve(fallback) as second:
+        env, flags = fixture.configure("wairu", tmp_path, first)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        identity = "4" * 64
+        if same_catalog_model:
+            env["COUNCIL_MODEL_CATALOG"] = json.dumps({
+                "deepseek": {"deepseek-chat": identity, fixture.MODEL: identity},
+                "fallback": {fixture.MODEL: identity},
+            })
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            profile.write(f'\n[providers.fallback]\ntype="deepseek"\napi_key="{fixture.KEY}"\nbase_url="{second}/v1"\n'
+                          f'default_model="{fixture.MODEL}"\nthinking="disabled"\n'
+                          '[routing.pools.review]\nstrategy="priority"\n'
+                          f'targets=["deepseek:{fixture.MODEL}", "fallback:{fixture.MODEL}"]\n'
+                          f'[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n'
+                          '[wairu.council.presets.release]\nrevision=1\norder="fixed"\n'
+                          'seats=["check=deepseek:deepseek-chat", "review=pool:review"]\n')
+
+        def cli(*args, launch="wairu", status=0):
+            cut = launch == "cut"
+            entry = harness if cut else Path(sys.executable).with_name(launch)
+            child_env = {**env, **({"COUNCIL_CUT": "pool_winner"} if cut else {})}
+            code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], child_env, workspace, 60)
+            assert not expired and code == status, (code, out, err, primary.failures, fallback.failures)
+            return json.loads(out) if out and code == 0 else None
+
+        budget = cli("budget", "create", "--usd", "2", "--max-output-tokens", "18000")["budget_id"]
+        options = ("team/decide", "--budget", budget, "--council-preset", "release", "--council-tokens", "6000")
+        plan = cli("workflow", "plan", *options)
+        run = cli("workflow", "open", *options, "--expect", plan["sha256"])["id"]
+        offer = cli("workflow", "run", run)["steps"]["vote"]
+        cli("workflow", "decide", run, offer["approval"], "approve")
+        cli("workflow", "run", run, launch="cut", status=-signal.SIGKILL)
+        assert [row["body"]["model"] for row in primary.requests] == ["deepseek-chat", fixture.MODEL]
+        assert [row["body"]["model"] for row in fallback.requests] == [fixture.MODEL]
+        assert not primary.failures and not fallback.failures
+        captured = cli("budget", "show", budget, "--attempts")["attempts"]
+        original, rejected, winner = captured
+        assert (original["state"], rejected["state"], winner["state"]) == ("settled", "unknown", "settled")
+        assert (rejected["quote"]["configured_instance"], winner["quote"]["configured_instance"]) == ("deepseek", "fallback")
+        config.write_text(config.read_text().replace(f"{second}/v1", f"{second}/moved/v1"))
+
+    result = cli("workflow", "run", run, launch="wairu-next")
+    assert result["steps"]["vote"]["outputs"]["recommendation"] == ("" if same_catalog_model else "accept")
+    assert result["steps"]["record"]["state"] == ("skipped" if same_catalog_model else "awaiting_approval")
+    assert decision.read_text() == "Pending\n"
+    memo = cli("council", "show", offer["call_id"])
+    [row] = [seat for seat in memo["seats"] if seat["seat"] == "review"]
+    [pinned] = [candidate for seat in plan["council"]["roster"]["seats"] if seat["name"] == "review"
+                for candidate in seat["pool"]["offers"] if candidate["instance"] == "fallback"]
+    assert winner["completion_saved"] and memo["votes"] == {"accept": 2, "reject": 0}
+    assert row["configured_instance"] == "fallback" and row["destination_revision"] == pinned["destination_revision"]
+    assert row["pool_spend"] == {"attempt": winner["id"], "price_revision": pinned["quote"]["price_revision"]}
+    assert row["completion_recovered"] is True
+    if same_catalog_model:
+        assert memo["support"]["accept"]["distinct_model_identities"] == 1
+        assert {item["vllm_model_identity_sha256"] for item in memo["seats"]} == {identity}
+    attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+    assert attempts == [{key: value for key, value in record.items() if key != "completion_saved"} for record in captured]
+    events = cli("workflow", "timeline", run, "vote")["report"]["events"]
+    assert sum(event.get("completion_recovered") is True for event in events) == 1
+    assert not any(event["kind"] == "owner.queue_recovered" for event in events)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a process kill")
+@pytest.mark.parametrize("keep_reply", [True, False], ids=["saved-reply", "charged-without-reply"])
+def test_workflow_council_recovers_a_saved_vote_and_an_unsent_budget_waiter(tmp_path, keep_reply):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert body["stream"] and body["model"] == fixture.MODEL
+            if len(self.requests) == 1:
+                waiting.with_suffix(".wire").touch()
+                return self.after_peer_waits
+            return ballot
+
+        def after_peer_waits(self):
+            deadline = time.monotonic() + 20
+            while not waiting.exists():
+                if time.monotonic() >= deadline:
+                    raise ValueError("The sibling never entered the budget wait")
+                time.sleep(0.02)
+            return ballot
+
+    waiting = tmp_path / "peer-waiting"
+    ballot = json.dumps({"choice": "accept", "rationale": "The check passed.",
+                         "strongest_objection": "Verify the boundary.", "verification": "Repeat the check."})
+    workspace, grimoire = tmp_path / "workspace", tmp_path / "grimoire"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Recorded check passed.\n")
+    (workspace / "decision.txt").write_text("Pending\n")
+    (grimoire / "rituals").mkdir(parents=True)
+    (grimoire / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (grimoire / "rituals" / "decide.ritual.yaml").write_text(RITUAL)
+    harness = tmp_path / "cut"
+    harness.write_text(f"#!{sys.executable}\n" + '''\
+import asyncio
+import os
+import signal
+from pathlib import Path
+from wairu.sessions.spending import BudgetGuard
+from wairu.cli.main import main
+
+original_admit = BudgetGuard._admit_with_peers
+original_finish = BudgetGuard.finish
+
+async def observe_wait(self, *args):
+    marker = Path(os.environ["BUDGET_WAIT_MARKER"])
+    if self.owner.endswith("/seat/review"):
+        while not marker.with_suffix(".wire").exists():
+            await asyncio.sleep(0.01)
+    admission = asyncio.create_task(original_admit(self, *args))
+    try:
+        while not admission.done() and self.reservation_waits == 0:
+            await asyncio.sleep(0.01)
+        if self.reservation_waits:
+            marker.touch()
+        return await admission
+    finally:
+        if not admission.done():
+            admission.cancel()
+            await asyncio.gather(admission, return_exceptions=True)
+
+async def stop_after_settlement(self, *args, **kwargs):
+    await original_finish(self, *args, **kwargs)
+    if kwargs.get("usage") is not None:
+        os.killpg(os.getpid(), signal.SIGKILL)
+
+BudgetGuard._admit_with_peers = observe_wait
+BudgetGuard.finish = stop_after_settlement
+main()
+''')
+    harness.chmod(0o700)
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        env["BUDGET_WAIT_MARKER"] = str(waiting)
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n')
+            if not keep_reply:
+                profile.write('[wairu.council]\nverified_reply_max_bytes=0\n')
+            profile.write('[wairu.council.presets.release]\nrevision=1\n'
+                          f'seats=["review=deepseek:{fixture.MODEL}", "review-more=deepseek:{fixture.MODEL}"]\n'
+                          '[wairu.council.presets.release.quorum]\nminimum_serving_routes=1\nminimum_model_identities=1\n')
+
+        def cli(*args, entry="wairu", status=0):
+            binary = harness if entry == "cut" else Path(sys.executable).with_name(entry)
+            code, expired, out, err = fixture.invoke(binary, [*flags[:2], *args], env, workspace, 60)
+            assert not expired and code == status, (out, err, code, script.failures)
+            return json.loads(out) if out and code in (0, 1) else None
+
+        budget = cli("budget", "create", "--usd", "0.4", "--max-output-tokens", "18000")["budget_id"]
+        options = ("team/decide", "--budget", budget, "--council-preset", "release", "--council-tokens", "6000")
+        plan = cli("workflow", "plan", *options)
+        run = cli("workflow", "open", *options, "--expect", plan["sha256"])["id"]
+        offered = cli("workflow", "run", run)["steps"]["vote"]
+        child = offered["call_id"]
+        cli("workflow", "decide", run, offered["approval"], "approve")
+        cli("workflow", "run", run, entry="cut", status=-signal.SIGKILL)
+        assert waiting.exists() and len(script.requests) == 1 and not script.failures
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        events = list(journal.replay(str(workspace), "council", child))
+        starts = {event["body"]["budget_owner"]: event for event in events if event["kind"] == "seat.started"}
+        assert len(starts) == 2 and not any(event["kind"] == "seat.returned" for event in events)
+        [settled] = cli("budget", "show", budget, "--attempts")["attempts"]
+        assert settled["state"] == "settled" and bool(settled.get("completion_saved")) is keep_reply
+        paid = starts.pop(settled["owner"])
+        [unsent] = starts.values()
+        assert (paid["body"]["seat"], unsent["body"]["seat"]) == ("review-more", "review")
+        resumed = cli("workflow", "run", run, status=int(not keep_reply))
+        vote = resumed["steps"]["vote"]
+        if keep_reply:
+            assert vote["outputs"]["recommendation"] == "accept"
+            assert resumed["steps"]["record"]["state"] == "awaiting_approval"
+        else:
+            assert vote["reason"] == "council_request_unconfirmed"
+            assert [item["started_seq"] for item in vote["service"]["unconfirmed"]] == [paid["seq"]]
+            assert resumed["state"] == "recovery_pending"
+            assert resumed["steps"]["record"]["state"] == "pending"
+        assert len(script.requests) == 1 + int(keep_reply) and not script.failures
+
+    assert cli("workflow", "run", run, entry="wairu-next", status=int(not keep_reply)) == resumed
+    events = list(journal.replay(str(workspace), "council", child))
+    [recovery] = [event for event in events if event["kind"] == "owner.queue_recovered"]
+    assert [item["started_seq"] for item in recovery["body"]["requests"]] == [unsent["seq"]]
+    attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+    if not keep_reply:
+        assert attempts == [settled]
+        return
+    memo = cli("council", "show", child)
+    assert memo["votes"] == {"accept": 2, "reject": 0}
+    records = {seat["seat"]: seat for seat in memo["seats"]}
+    assert records[paid["body"]["seat"]]["completion_recovered"] is True
+    assert records[unsent["body"]["seat"]]["attempt"] == 2
+    [replayed] = [event for event in events if event["kind"] == "seat.started" and event["body"]["attempt"] == 2]
+    assert replayed["body"]["brief_sha256"] == unsent["body"]["brief_sha256"]
+    assert {attempt["owner"] for attempt in attempts} == {settled["owner"], replayed["body"]["budget_owner"]}
+    assert all(attempt["state"] == "settled" for attempt in attempts)
+    assert all(not attempt.get("completion_saved") for attempt in attempts)
+    timeline = cli("workflow", "timeline", run, "vote")["report"]["events"]
+    [reused_reply] = [row for row in timeline if row.get("completion_recovered")]
+    assert reused_reply["start_sequence"] == paid["seq"]
+    [proof] = [row for row in timeline if row["kind"] == "owner.queue_recovered"]
+    assert proof["proof"] == "no_reservation" and proof["recovered_starts"] == [unsent["seq"]]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a process kill")
+@pytest.mark.parametrize(("participant", "retry_budget"), [
+    ("seat", False), ("facilitator", False), ("seat", True), ("facilitator", True),
+], ids=("seat", "facilitator", "seat-funds", "facilitator-funds"))
+def test_workflow_council_resends_one_parked_request(tmp_path, participant, retry_budget):
+    from benchmarks import replacement as fixture
+    from llmcore.routing.reservations import SpendQuote
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.schedule_rules import format_due
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.workflow_schedules import WorkflowSchedules
+    from wairu.sessions.workflows import Workflows
+
+    ballot = json.dumps({"choice": "accept", "rationale": "The check passed.",
+                         "strongest_objection": "Verify the boundary.", "verification": "Repeat the check."})
+    workspace, grimoire = tmp_path / "workspace", tmp_path / "grimoire"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Recorded check passed.\n")
+    decision = workspace / "decision.txt"
+    decision.write_text("Pending\n")
+    (grimoire / "rituals").mkdir(parents=True)
+    (grimoire / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (grimoire / "rituals" / "decide.ritual.yaml").write_text(RITUAL)
+    harness = tmp_path / "wairu"
+    harness.write_text(f"#!{sys.executable}\n" + CLI)
+    harness.chmod(0o700)
+    release = threading.Event()
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures, self.targeted = [], [], []
+
+        def answer(self, body):
+            assert body["stream"] and not body.get("tools")
+            brief = json.loads(next(row["content"] for row in body["messages"] if row["role"] == "user"))
+            facilitator = "source_round" in brief
+            selected = facilitator if participant == "facilitator" else body["model"] == "deepseek-chat"
+            reply = '{"challenges":[]}' if facilitator else ballot
+            if selected:
+                self.targeted.append(body["messages"])
+                if len(self.targeted) == 1:
+                    def stall():
+                        assert release.wait(100)
+                        return None
+
+                    return stall
+                assert self.targeted[0] == self.targeted[1] and len(self.targeted) == 2
+            return reply
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = Path(flags[1])
+        rounds = 2 if participant == "facilitator" else 1
+        with config.open("a") as profile:
+            profile.write(
+                f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n"
+                "[wairu.council]\nworkflow_seat_seconds=18\n"
+                f"[wairu.council.presets.release]\nrevision=1\nmax_rounds={rounds}\n"
+                f'seats=["first=deepseek:{fixture.MODEL}", "second=deepseek:deepseek-chat"]\n'
+            )
+            if participant == "facilitator":
+                profile.write(f'facilitator="deepseek:{fixture.MODEL}"\n')
+
+        def cli(*args, status=0, cut=None):
+            child = {**env, **({"COUNCIL_CUT": cut} if cut else {})}
+            code, expired, out, err = fixture.invoke(harness, [*flags[:2], *args], child, workspace, 120)
+            assert not expired and code == status and not script.failures, (out, err, code, script.failures)
+            return json.loads(out) if out and status in {0, 1} else None
+
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
+        choices = ("team/decide", "--budget", budget, "--council-preset", "release")
+        worker = ("workflow", "schedule", "worker", "--once")
+        if retry_budget:
+            cli("workflow", "schedule", "create", *choices, "--at", format_due(int(time.time()) - 1))
+            opened = cli(*worker)
+            run, vote = opened["id"], opened["steps"]["vote"]
+        else:
+            run = cli("workflow", "open", *choices)["id"]
+            vote = cli("workflow", "run", run)["steps"]["vote"]
+        cli("workflow", "decide", run, vote["approval"], "approve")
+        try:
+            parked = cli("workflow", "run", run, status=1)
+        finally:
+            release.set()
+        assert parked["state"] == "recovery_pending" and parked["steps"]["record"]["state"] == "pending"
+        [selected] = parked["steps"]["vote"]["service"]["unconfirmed"]
+        assert selected["role"] == participant
+        before = len(script.requests)
+        assert before == (3 if participant == "facilitator" else 2)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        child = vote["call_id"]
+        preserved = [event for event in journal.replay(str(workspace), "council", child)
+                     if event["kind"] == "seat.returned"]
+        assert len(preserved) == before - 1
+        watched = cli("workflow", "watch", run, "--step", "vote", "--once", "--json")["steps"][0]
+        assert watched["recovery_pending"] and watched["unconfirmed"] == [selected]
+        sequence = selected["started_seq"]
+        retry = ("--retry-council", f"vote:{sequence}")
+        if participant == "seat" and not retry_budget and importlib.util.find_spec("avui") is not None:
+            from tests.unit.test_avui_app import run_terminal_case
+
+            run_terminal_case(
+                [str(harness), *flags[:2], "workflow", "attach", run],
+                {**env, "TERM": "xterm-256color"},
+                [(b"Recovery pending", b"\x1b[B"), (f"--retry-council vote:{sequence}".encode(), b"\x11")],
+                cwd=workspace, dimensions=(28, 100), line_input=False, visible=True,
+            )
+        cli("workflow", "run", run, "--retry-council", f"vote:{preserved[0]['seq']}", status=2)
+        cli("workflow", "run", run, status=1)
+        assert len(script.requests) == before
+        if retry_budget:
+            ledger = BudgetLedger(journal, str(workspace))
+            schedules = WorkflowSchedules(Workflows(journal, workspace))
+            held = ledger.status(budget)["available"] - 1_000
+            ledger.reserve(budget, "background", "hold", SpendQuote("fixture", "background", "fixture", held, 1, 1, 0))
+            spending = ledger.status(budget, attempts=True)["attempts"]
+            cli("workflow", "run", run, *retry, cut="after_retry_started", status=-signal.SIGKILL)
+            assert len(schedules.due(int(time.time()))) == 1
+            waiting_for_operator = cli(*worker)
+            assert waiting_for_operator["steps"]["vote"]["service"]["unconfirmed"] == [selected]
+            assert schedules.due(int(time.time())) == [] and len(script.requests) == before
+
+            cli("workflow", "run", run, *retry, cut="after_budget_wait", status=-signal.SIGKILL)
+            assert len(schedules.due(int(time.time()))) == 1
+            waiting_for_funds = cli(*worker)
+            service = waiting_for_funds["steps"]["vote"]["service"]
+            (waiter,) = service["budget_waiting"]
+            denial = waiter["denial"]
+            assert service["unconfirmed"] == [selected] and waiter["attempt"] == 2 and waiter["role"] == participant
+            assert service["authorized_retry"] == {"selected_seq": sequence, "replacement_seq": waiter["started_seq"]}
+            assert denial["available_nusd"] == 1_000 and denial["held_nusd"] == ledger.status(budget)["held"]
+            assert waiting_for_funds["yielded"]["waiting_budget_funds"] == {budget: denial["required_nusd"]}
+            assert ledger.status(budget, attempts=True)["attempts"] == spending and len(script.requests) == before
+            assert schedules.due(int(time.time())) == []
+            if participant == "seat" and importlib.util.find_spec("avui") is not None:
+                from tests.unit.test_avui_app import run_terminal_case
+
+                run_terminal_case(
+                    [str(harness), *flags[:2], "workflow", "attach", run], {**env, "TERM": "xterm-256color"},
+                    [(b"Recovery pending", b"\x1b[B"),
+                     ((f"Resend authorized for request #{sequence}".encode(), b"Available $0.000001"), b"\x11")],
+                    cwd=workspace, dimensions=(32, 122), line_input=False, visible=True,
+                )
+
+            ledger.extend(budget, 10**9 + 1_000)
+            rechecked = cli(*worker)
+            (new_wait,) = rechecked["steps"]["vote"]["service"]["budget_waiting"]
+            assert new_wait["started_seq"] == waiter["started_seq"] and new_wait["denial"]["available_nusd"] == 2_000
+            assert ledger.status(budget, attempts=True)["attempts"] == spending and len(script.requests) == before
+            assert schedules.due(int(time.time())) == []
+            ledger.transition_reserved(budget, "background", "hold", release=True)
+            assert len(schedules.due(int(time.time()))) == 1
+        elif participant == "seat":
+            cli("workflow", "run", run, *retry, cut="after_retry_authorized", status=-signal.SIGKILL)
+            cli("workflow", "run", run, status=1)
+            assert len(script.requests) == before
+            cli("workflow", "run", run, *retry, cut="after_retry_started", status=-signal.SIGKILL)
+            after_start = cli("workflow", "run", run, status=1)["steps"]["vote"]
+            assert after_start["service"]["unconfirmed"] == [selected] and len(script.requests) == before
+        else:
+            original = config.read_text()
+            config.write_text(original.replace(f"{endpoint}/v1", f"{endpoint}/changed/v1"))
+            refused = cli("workflow", "run", run, *retry, status=1)
+            assert refused["state"] == "recovery_pending"
+            assert refused["steps"]["vote"]["reason"] == "council_roster_changed"
+            assert len(script.requests) == before
+            config.write_text(original)
+        finished = cli(*worker) if retry_budget else cli("workflow", "run", run, *retry)
+        assert finished["steps"]["vote"]["state"] == "succeeded"
+        assert finished["steps"]["vote"]["outputs"]["rounds"] == rounds
+        assert finished["steps"]["record"]["state"] == "awaiting_approval"
+        assert decision.read_text() == "Pending\n"
+        assert len(script.requests) == (6 if participant == "facilitator" else 3)
+        events = list(journal.replay(str(workspace), "council", child))
+        assert all(event in events for event in preserved)
+        [authorization] = [event["body"] for event in events if event["kind"] == "owner.retry_authorized"]
+        assert authorization["requests"] == [selected] and authorization["selected_request"] == sequence
+        [attempt] = [event["body"] for event in events
+                     if event["kind"] == f"{participant}.started" and event["body"]["attempt"] == 2]
+        assert attempt["brief_sha256"] == events[sequence - 1]["body"]["brief_sha256"]
+        attempts = [row for row in cli("budget", "show", budget, "--attempts")["attempts"]
+                    if row["id"] != "hold"]
+        assert len(attempts) == len(script.requests)
+        assert sum(row["state"] == "unknown" for row in attempts) == 1
+        assert sum(row["state"] == "settled" for row in attempts) == len(attempts) - 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a process kill")
+@pytest.mark.parametrize(("required", "agrees", "requested", "seat_count", "usd"), [
+    pytest.param(False, False, None, 2, "1", id="legacy-split"),
+    pytest.param(True, False, None, 2, "1", id="strict-split"),
+    pytest.param(True, True, 6000, 2, "1", id="strict-agreement-with-override"),
+    pytest.param(True, True, 6000, 20, "5", id="strict-wide-roster"),
+    pytest.param(True, True, 6000, 8, "0.4", id="strict-tight-budget"),
+    pytest.param(True, True, 6000, 2, "0.000001", id="strict-exhausted-budget"),
+])
+def test_workflow_council_keeps_the_approved_decision_and_output_policy(
+    tmp_path, required, agrees, requested, seat_count, usd,
+):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+
+    wide = seat_count > 2
+    tight = usd == "0.4"
+    exhausted = usd == "0.000001"
+    expected_parallel = 5 if wide else 3
+    expected_timeout = 125 if wide else 90
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.barrier = threading.Barrier(expected_parallel)
+            self.active = self.peak = 0
+
+        def answer(self, body):
+            assert body.get("stream") and not body.get("tools")
+            ballot = json.dumps({
+                "choice": "accept" if agrees or body["model"] == fixture.MODEL else "reject",
+                "rationale": "Review the recorded check.",
+                "strongest_objection": "The test may omit a case.",
+                "verification": "Exercise the original procedure.",
+            })
+            if not wide:
+                return ballot
+            first_group = len(self.requests) <= expected_parallel
+
+            def respond():
+                with self.lock:
+                    self.active += 1
+                    self.peak = max(self.peak, self.active)
+                try:
+                    if tight:
+                        time.sleep(0.65)
+                    elif first_group:
+                        self.barrier.wait(15)
+                    return ballot
+                except threading.BrokenBarrierError as exc:
+                    raise ValueError("The approved Council concurrency was not reached") from exc
+                finally:
+                    with self.lock:
+                        self.active -= 1
+
+            return respond
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Recorded check passed.\n")
+    decision = workspace / "decision.txt"
+    decision.write_text("Pending\n")
+    grimoire = tmp_path / "grimoire"
+    (grimoire / "rituals").mkdir(parents=True)
+    (grimoire / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    ritual = RITUAL.replace(
+        'new_string: {step: vote, output: recommendation}', 'new_string: {step: vote, output: status}',
+    ).replace("      when: {value: {step: vote, output: status}, equals: advisory}\n", "")
+    if required:
+        ritual = ritual.replace("        options: [accept, reject]\n",
+                                "        options: [accept, reject]\n        require_recommendation: true\n")
+    (grimoire / "rituals" / "decide.ritual.yaml").write_text(ritual)
+    entry = Path(sys.executable).with_name("wairu")
+    harness = tmp_path / "cut"
+    harness.write_text(f"#!{sys.executable}\n" + CLI)
+    harness.chmod(0o700)
+    script = Script()
+
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n')
+            if requested is not None:
+                profile.write('[wairu.council]\nmax_output_tokens=9000\n')
+            if wide:
+                profile.write('workflow_max_seats=19\nworkflow_seat_seconds=125\nmax_parallel=5\n')
+            models = (fixture.MODEL, "deepseek-chat")
+            seats = [f"reader-{index}=deepseek:{models[index % len(models)]}" for index in range(seat_count)]
+            profile.write(f'[wairu.council.presets.release]\nrevision=1\nseats={json.dumps(seats)}\n')
+
+        def cli(*args, binary=entry, expected=0, cut=None):
+            child_env = {**env, **({"COUNCIL_CUT": cut} if cut else {})}
+            code, expired, out, err = fixture.invoke(binary, [*flags[:2], *args], child_env, workspace, 60)
+            assert code == expected and not expired, (out, err, script.failures)
+            return json.loads(out) if out and code in (0, 1) else err.decode(errors="replace")
+
+        budget = cli("budget", "create", "--usd", usd, "--max-output-tokens", "18000")["budget_id"]
+        options = ["team/decide", "--council-preset", "release", "--budget", budget]
+        if requested is not None:
+            options.extend(["--council-tokens", str(requested)])
+        if seat_count == 20:
+            assert "allows up to 19 workflow voting seats" in cli("workflow", "plan", *options, expected=2)
+            config.write_text(config.read_text().replace("workflow_max_seats=19\n", "workflow_max_seats=20\n"))
+        plan = cli("workflow", "plan", *options)
+        roster = plan["council"]["roster"]
+        assert roster["output_token_limit"] == (requested or 15000)
+        assert roster["generation_policy"]["count_reasoning_tokens"] is False
+        assert plan["council"]["seat_seconds"] == expected_timeout
+        assert roster.get("max_parallel", 3) == expected_parallel
+        assert roster["max_model_calls"] == seat_count
+        run = cli("workflow", "open", *options, "--expect", plan["sha256"])["id"]
+        offered = cli("workflow", "run", run)["steps"]["vote"]
+        assert offered["state"] == "awaiting_approval"
+        assert offered["request"].get("require_recommendation", False) is required
+        cli("workflow", "decide", run, offered["approval"], "approve")
+        profile = config.read_text()
+        settings = "[wairu.council]\nmax_output_tokens=9000\n"
+        if wide:
+            settings += (f"workflow_max_seats={20 if seat_count == 20 else 19}\n"
+                         "workflow_seat_seconds=125\nmax_parallel=5\n")
+        config.write_text(profile.replace(settings, "") + "\n[wairu.council]\nmax_output_tokens=1111\n"
+                          "count_reasoning_tokens=true\nworkflow_max_seats=2\nworkflow_seat_seconds=1\n"
+                          "max_parallel=1\nworkflow_wait_for_peer_reservations=false\n")
+        cli("workflow", "run", run, binary=harness, expected=-signal.SIGKILL, cut="after_memo")
+        assert len(script.requests) == (0 if exhausted else seat_count) and not script.failures
+        if wide and not tight:
+            assert script.peak == expected_parallel
+        seat_limits = {seat["model"]: seat["generation"]["max_output_tokens"] for seat in roster["seats"]}
+        for call in script.requests:
+            body = call["body"]
+            assert body["max_tokens"] == seat_limits[body["model"]]
+
+    failed = exhausted or (required and not agrees)
+    recovered = cli("workflow", "run", run, expected=int(failed))
+    vote = recovered["steps"]["vote"]
+    memo = cli("council", "show", offered["call_id"])
+    assert memo["recommendation"] == ("accept" if agrees and not exhausted else None)
+    assert memo["generation_policy"]["max_output_tokens"] == (requested or 15000)
+    assert memo["generation_policy"]["count_reasoning_tokens"] is False
+    assert memo.get("max_parallel", 3) == expected_parallel
+    assert vote["service"]["council"] == offered["call_id"]
+    if tight:
+        assert plan["council"]["wait_for_peer_reservations"] is True
+        assert vote["service"]["budget_waits"] > 0
+        assert vote["service"]["budget_wait_ms"] > 0
+        attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+        assert len(attempts) == seat_count and all(item["state"] == "settled" for item in attempts)
+    if failed:
+        assert recovered["state"] == "partial"
+        assert vote["state"] == "failed"
+        assert vote["reason"] == ("council_budget_denied" if exhausted else "council_recommendation_required")
+        assert recovered["steps"]["record"]["state"] == "skipped"
+        assert recovered["steps"]["record"]["reason"] == "dependency_unsatisfied"
+        assert "approval" not in recovered["steps"]["record"]
+    else:
+        assert vote["state"] == "succeeded"
+        assert vote["outputs"]["recommendation"] == ("accept" if agrees else "")
+        assert recovered["steps"]["record"]["state"] == "awaiting_approval"
+    assert decision.read_text() == "Pending\n"
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+    events = list(journal.replay(str(workspace), "council", offered["call_id"]))
+    assert events[0]["body"]["seat_seconds"] == expected_timeout
+    if tight:
+        assert events[0]["body"]["wait_for_peer_reservations"] is True
+    assert sum(event["kind"] == "council.closed" for event in events) == 1
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
@@ -200,8 +969,9 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
         options = ("team/decide", "--council-preset", "release", "--budget", budget)
         plan = cli("workflow", "plan", *options)
-        assert plan["version"] == 5
+        assert plan["version"] == 16
         assert plan["council"]["roster"]["max_model_calls"] == 5
+        assert plan["council"]["roster"]["output_token_limit"] == 200
 
         def approve(*, terminal=False, scheduled=False):
             if scheduled:
@@ -414,8 +1184,9 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         traces = set(trace_dir.glob("*.jsonl"))
         before = len(script.requests)
         unknown = cli("workflow", "run", held, *tracing, status=1)
+        assert unknown["state"] == "recovery_pending"
         assert unknown["steps"]["vote"]["reason"] == "council_request_unconfirmed"
-        assert unknown["steps"]["record"]["reason"] == "dependency_unsatisfied"
+        assert unknown["steps"]["record"]["state"] == "pending"
         assert cli("council", "show", held_council)["unconfirmed"] and len(script.requests) == before
         assert traces == set(trace_dir.glob("*.jsonl"))
 

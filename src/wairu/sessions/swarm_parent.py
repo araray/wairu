@@ -259,13 +259,17 @@ def workflow_parent_start(db, receipt, effect, opened):
 
 
 def _check_workflow_batch(effect, opened, request):
+    from wairu.sessions.swarm_routes import workflow_review_route_records
+
     run, step, call_id = effect["workflow"], effect["step"], effect["call_id"]
     if effect != workflow_swarm_effect(run, step, call_id, request):
         raise ValueError("Swarm batch differs from the approved workflow request")
+    review = request["review"]
     if opened is not None and (
         any(opened.get(key) != value for key, value in request["arguments"].items())
-        or opened.get("budget_id") != request["review"]["budget"]
-        or opened.get("member_routes") != [request["review"]["route"]] * len(opened["items"])
+        or opened.get("budget_id") != review["budget"]
+        or opened.get("wait_for_peer_reservations", False) != review.get("wait_for_peer_reservations", False)
+        or opened.get("member_routes") != workflow_review_route_records(review)
         or any(
             key in opened for key in (
                 "steering", "peer_messages", "peer_group", "worktree_binding", "fork", "continuations", "worker_compaction",
@@ -274,6 +278,23 @@ def _check_workflow_batch(effect, opened, request):
         )
     ):
         raise ValueError("Swarm admission differs from the approved roster or route")
+    if opened is not None:
+        if opened.get("member_engines") != review.get("member_engines"):
+            raise ValueError("Swarm admission differs from the approved reviewer engines")
+        role_fields = {"member_roles", "role_bindings", "default_system", "reader_catalog"}
+        roles = review.get("role_manifest")
+        if ((roles and any(opened.get(key) != roles[key] for key in role_fields | {"version"}))
+                or (not roles and role_fields.intersection(opened))):
+            raise ValueError("Swarm admission differs from the approved workflow reviewer roles")
+    if opened is not None and "report_bytes" in review:
+        admitted = opened["policy"]
+        approved = review["policy"]
+        if (
+            len(opened["items"]) > review["max_members"]
+            or (admitted["parallel"], admitted["iterations"], admitted["cost_limit"])
+            != (approved["max_parallel"], approved["max_iterations_per_child"], approved["max_cost_per_child"] or None)
+        ):
+            raise ValueError("Swarm admission differs from the approved workflow capacity")
 
 
 def require_parent_effect(db, receipt, effect, *, opened=None):

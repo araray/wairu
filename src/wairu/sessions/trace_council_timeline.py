@@ -21,7 +21,7 @@ COUNCIL_LABELS = {
     "owner.pause_resolved": "Owner resolved pause",
     "owner.retry_authorized": "Owner authorized retry",
     "owner.phase_retry_authorized": "Owner authorized phase retry",
-    "owner.queue_recovered": "Recovered queued requests",
+    "owner.queue_recovered": "Recovered unsent requests",
     "seat.started": "Seat request started",
     "seat.returned": "Seat result recorded",
     "seat.phase_started": "Seat model phase started",
@@ -172,6 +172,8 @@ class CouncilTimeline:
             entry["start_sequence"] = start
             self.entries[start]["return_sequence"] = sequence
         if phase == "returned":
+            if record.get("completion_recovered") is True:
+                entry["completion_recovered"] = True
             if rejection := recorded_context_rejection(record):
                 entry["preflight_context_rejection"] = rejection
             if refit := recorded_context_refit(record):
@@ -280,6 +282,8 @@ class CouncilTimeline:
         if kind in {"owner.decided", "owner.pause_resolved"}:
             self.owner_boundaries[(entry.get("round"), entry.get("brief_revision"))] = sequence
         if kind in {"owner.retry_authorized", "owner.pause_resolved", "owner.queue_recovered"}:
+            if kind == "owner.queue_recovered" and body.get("proof") == "no_reservation":
+                entry["proof"] = "no_reservation"
             if kind == "owner.retry_authorized" and _positive(timeout := body.get("http_read_timeout")):
                 entry["http_read_timeout"] = timeout
             for pending in body.get("requests", ()):

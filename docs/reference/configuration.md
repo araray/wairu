@@ -77,6 +77,11 @@ tool_loop = "coding"                    # "legacy" = single tool round
 [wairu.council]
 max_output_tokens = 15000
 reasoning_tokens = 4096
+max_parallel = 3
+workflow_max_seats = 20
+workflow_seat_seconds = 90
+workflow_wait_for_peer_reservations = true
+verified_reply_max_bytes = 262144
 structured_ballots = false
 line_citations = false
 ```
@@ -86,6 +91,21 @@ Provider endpoints and their default models live under
 `ollama` (local, keyless). See [Providers and secrets](../guides/providers-and-secrets.md).
 
 ## Section index
+
+`[wairu.council] workflow_max_seats` limits the voting roster admitted by
+`workflow plan`, `open`, or `schedule create`. `workflow_seat_seconds`
+sets the deadline for each voter and facilitator in the workflow. Both
+accept positive integers. Concurrent voting uses the shared
+`max_parallel` limit. The approved plan records the effective deadline,
+roster, and concurrency so an existing run can resume after profile changes.
+`workflow_wait_for_peer_reservations` allows a seat to wait within its
+deadline when active seats in the same Council could release enough of
+the shared budget. Set it to `false` to decline immediately on a budget
+shortfall. Workflow approvals record this setting.
+`verified_reply_max_bytes` controls the temporary private receipt for
+supported direct Council replies and pools with pinned destinations.
+This includes workflow-owned Councils. Use `0` to disable it. The
+workflow approval pins the limit.
 
 `[wairu.swarm_darwin]` sets `max_iterations`, `max_model_attempts`,
 `max_tool_attempts`, and `planning_mode` for managed workers selected with
@@ -235,6 +255,16 @@ to three ranked candidates per writer, with a range of 1 to 20.
 `opening_query_lines` defaults to 24 lines per selected window, with
 a range of 1 to 160. The opening source byte limits also apply.
 
+In `[wairu.compaction]`, set `reactive = true` and `max_context_retries`
+to a positive integer to give a recorded foreground Lite turn a retry
+budget. The default is one. Each later retry requires a new model step,
+a settled previous retry and proof of a local input refusal before
+dispatch. To detect these refusals on a direct route, set
+`[wairu.protocol] direct_input_window_preflight = true`. Capped guarded
+pools use their admitted pool input limit. An already-open turn retains
+its budget. Inspect usage with `/context --recovery` or
+`wairu turn show TURN_ID`.
+
 Recorded Lite Swarm workers add nested JSON shapes to schema
 rejection feedback. Set
 `wairu.protocol.native_argument_nested_repair_hint = false`
@@ -262,6 +292,14 @@ sets `continuation_threshold_tokens` to a positive integer or to
 `false`. Set it to `false` to use the route's relative opening
 threshold. Rolling thresholds still govern compaction within a turn.
 A resumed worker uses the policy already saved with its assignment.
+
+Set `[wairu.swarm_compaction] reactive = true` and `max_context_retries`
+to a positive integer to configure the retry limit for recorded Lite
+workers. The default is one per turn. A higher limit allows another
+retry at a later model step after a settled retry and a verified local
+input refusal. The batch keeps its original limit through restarts.
+Use `wairu swarm timeline BATCH --member N --tree` to inspect the
+refusal, the smaller request and its saved history handoff.
 
 Set `wairu.protocol.worker_feedback_guidance_after_bytes` to control
 when a recorded Lite worktree worker moves appended native

@@ -6,7 +6,9 @@ import re
 from collections.abc import Mapping
 
 from wairu.sessions.automatic_compaction import compaction_policy
-from wairu.sessions.headless_compaction import ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE
+from wairu.sessions.headless_compaction import (
+    DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS, ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE,
+)
 from wairu.sessions.worktree_read_context import (
     BATCHED_WORKTREE_HISTORY,
     COALESCED_WORKTREE_HISTORY,
@@ -19,14 +21,18 @@ DEFAULT_CONTINUATION_TOKENS = 6000
 DEFAULT_WORKTREE_ROLLING_TOKENS = 24000
 DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES = 8192
 DEFAULT_WORKTREE_CONTINUATION_HANDOFF_BYTES = 16384
-DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS = 5000
 DEFAULT_OPENING_FIT_ATTEMPTS = 3
 MAX_OPENING_FIT_ATTEMPTS = 8
 _ROLLING_WATERMARKS = {"rolling_threshold_tokens", "rolling_threshold_bytes"}
 
 
 def _base_policy(settings):
-    policy = compaction_policy(settings)
+    policy = compaction_policy(settings, section="swarm_compaction")
+    direct_window = settings.get("direct_input_window_preflight", False)
+    if type(direct_window) is not bool or (direct_window and not (policy and policy.get("reactive"))):
+        raise ValueError("wairu.swarm_compaction.direct_input_window_preflight requires a boolean and reactive compaction")
+    if direct_window:
+        policy["direct_input_window_preflight"] = True
     for setting, unit in (("rolling_threshold_tokens", "token"), ("rolling_threshold_bytes", "byte"),
                           ("continuation_threshold_tokens", "token")):
         if setting in settings:
@@ -104,6 +110,11 @@ def _base_policy(settings):
                     or type(timeout) is not int or not 0 < timeout <= 2**31 - 1):
                 raise ValueError(f"{timeout_key} needs a provider tokenizer and a positive millisecond limit")
             policy[timeout_key] = timeout
+    if "rolling_tokenizer_offload_feedback" in settings:
+        offload = settings["rolling_tokenizer_offload_feedback"]
+        if type(offload) is not bool or policy is None or policy.get("rolling_tokenizer") != "provider":
+            raise ValueError("rolling_tokenizer_offload_feedback needs a boolean and a provider rolling tokenizer")
+        policy["rolling_tokenizer_offload_feedback"] = offload
     if "rolling_on_reported_pressure" in settings:
         reported = settings["rolling_on_reported_pressure"]
         if type(reported) is not bool or policy is None or "rolling_threshold_tokens" not in policy:
@@ -170,6 +181,7 @@ def worker_compaction_policy(settings):
         return None
     if policy.get("rolling_tokenizer") == "provider":
         policy.setdefault("rolling_tokenizer_timeout_ms", DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS)
+        policy.setdefault("rolling_tokenizer_offload_feedback", True)
     if policy.get("opening_tokenizer") == "provider":
         policy.setdefault("opening_tokenizer_timeout_ms", DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS)
     if _ROLLING_WATERMARKS & policy.keys() or policy.get("reactive"):
@@ -233,7 +245,7 @@ def validate_worker_compaction_policy(policy):
             raise ValueError("Invalid recorded source feedback reuse version")
     if "context_reserves" in base:
         reserves = base.pop("context_reserves")
-        if (not _uses_provider_measurement(base) or not isinstance(reserves, dict)
+        if (not _pins_context_reserves(base) or not isinstance(reserves, dict)
                 or reserves.keys() != {"reserved_response_tokens", "safety_margin_tokens"}
                 or any(type(value) is not int or not 0 <= value < 2**53 for value in reserves.values())):
             raise ValueError("Invalid recorded worker context reserves")
@@ -256,8 +268,10 @@ def validate_worker_compaction_policy(policy):
     return policy
 
 
-def _uses_provider_measurement(policy):
-    return "provider" in (policy.get("opening_tokenizer"), policy.get("rolling_tokenizer"))
+def _pins_context_reserves(policy):
+    return policy.get("direct_input_window_preflight") is True or "provider" in (
+        policy.get("opening_tokenizer"), policy.get("rolling_tokenizer"),
+    )
 
 
 def admit_worker_compaction(client, receipt, policy):
@@ -268,7 +282,7 @@ def admit_worker_compaction(client, receipt, policy):
 
     if not supports_handoff(client):
         raise ValueError("Swarm compaction requires native llmcore history preparation")
-    if _uses_provider_measurement(policy) and "context_reserves" not in policy:
+    if _pins_context_reserves(policy) and "context_reserves" not in policy:
         defaults = getattr(client, "default_context_reserves", None)
         if defaults is not None:
             policy = {**policy, "context_reserves": defaults.to_record()}

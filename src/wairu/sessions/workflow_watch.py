@@ -5,14 +5,17 @@ from datetime import datetime, timedelta
 from time import sleep
 
 from wairu.host.job_access import plain_output
+from wairu.sessions.council_search import RANKED_SEARCH_REVOKED, RANKED_SEARCH_REVOKED_NOTICE
 from wairu.sessions.council_trace_watch import CouncilTraceWatch
 from wairu.sessions.council_watch import format_council_watch, read_council_watch
 from wairu.sessions.journal import JournalWriter
+from wairu.sessions.spending import format_budget_denial
 from wairu.sessions.swarm_parent import workflow_parent_start
 from wairu.sessions.swarm_trace_watch import SwarmTraceWatch
 from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
 from wairu.sessions.trace_catalog import workflow_model_captures_in
 from wairu.sessions.workflow_council_binding import council_workflow_receipts
+from wairu.sessions.workflow_model_recovery import MODEL_BUDGET_WAIT
 from wairu.sessions.workflow_model_observation import (
     format_workflow_model_activity,
     workflow_model_activity_in,
@@ -92,6 +95,22 @@ def _snapshot(store, run_id, step, *, recorded_captures=False):
                 continue
             tool = record.get("program_tool") or tools[parent or sid]
             row = {"step": sid, "tool": tool, "state": record["state"], **times.get(sid, {})}
+            if reason := record.get("reason"):
+                row["reason"] = reason
+            if denial := record.get("budget_denial") or record.get("service", {}).get("budget_denial"):
+                row["budget_denial"] = denial
+            if record.get("recovery_pending"):
+                row["recovery_pending"] = True
+            if row.get("recovery_pending") or row.get("reason") == RANKED_SEARCH_REVOKED:
+                service = record.get("service", {})
+                for key in (
+                    "pending_reviewers", "unconfirmed", "budget_waiting", "authorized_retry", "review_resend",
+                    "prior_unconfirmed",
+                ):
+                    if key in service:
+                        row[key] = service[key]
+                if "attempt_number" in service:
+                    row["model_recovery"] = service
             if parent:
                 row["parent_step"] = parent
             if row["state"] == "awaiting_approval":
@@ -179,6 +198,12 @@ def watch_workflow(store, run_id, emit, *, step=None, once=False, recorded_captu
         sleep(1)
 
 
+def format_prior_unconfirmed(attempt):
+    if "ordinal" in attempt:
+        return f"Reviewer {attempt['ordinal']} · earlier unconfirmed request #{attempt['attempt_sequence']}"
+    return f"Earlier model attempt {attempt['attempt_number']} · spend {attempt['spend_state']}"
+
+
 def format_workflow_watch(record):
     from wairu.cli.turn_trace_watch import format_trace_watch
 
@@ -197,13 +222,46 @@ def format_workflow_watch(record):
     lines = [f"Workflow {record['workflow_id']} · {record['state'].replace('_', ' ')} · {coordinator}"
              f" · through #{record['through_seq']}"]
     for row in record["steps"]:
-        parts = [f"  {row['step']}", row["tool"], row["state"].replace("_", " ")]
+        state = "recovery pending" if row.get("recovery_pending") else row["state"].replace("_", " ")
+        parts = [f"  {row['step']}", row["tool"], state]
         for key, label in (("approval_wait_ms", "approval wait"), ("step_wall_ms", "step wall time")):
             if key in row:
                 parts.append(f"{label} {row[key]:,} ms")
         if row.get("child_state") == "unavailable":
             parts.append("child unavailable")
         lines.append(" · ".join(parts))
+        if row.get("reason") == RANKED_SEARCH_REVOKED:
+            lines.append(f"    {RANKED_SEARCH_REVOKED_NOTICE}")
+        for attempt in row.get("prior_unconfirmed", ()):
+            lines.append("    " + format_prior_unconfirmed(attempt))
+        for member in row.get("pending_reviewers", ()):
+            lines.append(f"    Reviewer {member['ordinal']} · {member['state'].replace('_', ' ')}")
+        for request in row.get("unconfirmed", ()):
+            participant = request["seat"] or "Facilitator"
+            lines.append(f"    {participant} · unconfirmed request #{request['started_seq']}")
+        if (selected := row.get("authorized_retry")) and row.get("recovery_pending"):
+            lines.append(f"    Resend authorized for request #{selected['selected_seq']}")
+        if resend := row.get("review_resend"):
+            lines.append(f"    Resend authorized for reviewer {resend['ordinal']} · generation {resend['generation']}")
+        for request in row.get("budget_waiting", ()):
+            if "ordinal" in request:
+                participant, sequence = f"Reviewer {request['ordinal']}", request["attempt_sequence"]
+            else:
+                participant, sequence = request["seat"] or "Facilitator", request["started_seq"]
+            budget_state = "waiting for shared budget funds" if row.get("recovery_pending") else "reservation refused"
+            lines.append(f"    {participant} · request #{sequence} {budget_state}")
+            lines.append("    " + format_budget_denial(request["denial"]))
+        if recovery := row.get("model_recovery"):
+            spending = recovery["spend_state"] or ("never admitted" if row.get("reason") == RANKED_SEARCH_REVOKED
+                                                     else "awaiting admission")
+            lines.append(f"    Model attempt {recovery['attempt_number']} · spend {spending}")
+            if retry := recovery.get("retry_number"):
+                if row.get("reason") == MODEL_BUDGET_WAIT:
+                    lines.append(f"    Resend authorized for attempt {retry} · waiting for shared budget funds")
+                else:
+                    lines.append(f"    Use --retry-model {row['step']}:{retry} to authorize or resume a resend.")
+        if denial := row.get("budget_denial"):
+            lines.append("    " + format_budget_denial(denial))
         if activity := row.get("model_activity"):
             lines.extend("    " + line for line in format_workflow_model_activity(activity))
         if child := row.get("child"):

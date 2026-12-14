@@ -10,12 +10,14 @@ from contextlib import ExitStack, aclosing, nullcontext
 from dataclasses import asdict
 from uuid import NAMESPACE_URL, uuid5
 
+from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
 from wairu.sessions.batch_patch import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.context_retry_evidence import record_context_rejection
-from wairu.sessions.journal import contract_digest
+from wairu.sessions.journal import contract_bytes, contract_digest
 from wairu.sessions.spending import format_usd, valid_managed_charge_fields
+from wairu.sessions.swarm_retry import WORKER_BUDGET_WAIT
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
 from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn
@@ -30,7 +32,9 @@ from wairu.sessions.swarm_read_redirect import (
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
 from wairu.sessions.swarm_routes import pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_TOOLS, required_edit_members
-from wairu.sessions.tool_outcomes import format_tool_proposal_issue, tool_outcome_ok, valid_tool_proposal_issue
+from wairu.sessions.tool_outcomes import (
+    format_tool_proposal_issue, tool_error_summary, tool_outcome_ok, valid_tool_proposal_issue,
+)
 from wairu.sessions.turn_steering import SteeringAdvanced
 from wairu.sessions.turn_usage import valid_model_usage
 from wairu.sessions.usage import (
@@ -59,6 +63,9 @@ _DESCRIPTOR_OPTIONS = (
 )
 _LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
 _ENGINE_ARGS = ("descriptor", "planning_mode", *_LIMITS)
+_REVIEW_BINDING_FIELDS = set(_ENGINE_ARGS) | {
+    "workflow_reader", "show_spend_availability", "max_phase_input_tokens", "tool_budget_guidance",
+}
 _TOOLS = WORKTREE_TOOLS | {PATCH_FILES}
 _WRITE_TOOLS = WORKTREE_EDITS | {PATCH_FILES}
 _EDIT_EVIDENCE_SPELL = "wairu/subagents/post_edit_evidence"
@@ -137,7 +144,8 @@ def read_darwin_binding(binding):
         "post_edit_evidence", "draft_check_feedback", "revision_context", "read_redirect", "phase_steering",
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
         "edit_correction_evidence", "scope_reserved_edit_decisions", "max_draft_repair_turns", "show_spend_availability",
-        "max_phase_input_tokens", "turn_history", "continue_after_limit", "scope_limit_continuation",
+        "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
+        "workflow_reader",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -168,10 +176,15 @@ def read_darwin_binding(binding):
         ))
         or ("max_phase_input_tokens" in binding and (
             type(binding["max_phase_input_tokens"]) is not int or binding["max_phase_input_tokens"] < 1
-            or not descriptor.get("retry_history_iterations")
         ))
+        or ("pool_input_fallback" in binding and ("max_phase_input_tokens" not in binding
+            or not isinstance(binding["pool_input_fallback"], str) or not re.fullmatch("[a-f0-9]{64}", binding["pool_input_fallback"])))
         or binding["planning_mode"] not in ("always", "first", "complex_only", "on_failure")
         or any(type(binding[key]) is not int or binding[key] < 1 for key in _LIMITS)
+        or ("workflow_reader" in binding and (
+            binding["workflow_reader"] is not True or binding.keys() - _REVIEW_BINDING_FIELDS
+            or descriptor.get("allow_host_handoff")
+        ))
         or ("max_draft_repair_turns" in binding and (
             type(binding["max_draft_repair_turns"]) is not int or binding["max_draft_repair_turns"] < 1
         ))
@@ -248,7 +261,7 @@ def _supports_darwin_workers(client):
     )
 
 
-def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
+def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=False):
     if not _supports_darwin_workers(client):
         raise ValueError("Darwin workers require llmcore with hosted tool replay and saved native responses")
 
@@ -342,8 +355,18 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
     if input_limit:
         from llmcore.context.recovery import ContextRecovery
 
-        if not retry_history or not hasattr(ContextRecovery, "max_input_tokens"):
-            raise ValueError("Darwin input limits require shorter history retries and native llmcore input limits")
+        if not hasattr(ContextRecovery, "max_input_tokens"):
+            raise ValueError("Darwin input limits require native llmcore input limits")
+    pool_input_fallback = config.get("pool_input_fallback", False)
+    if type(pool_input_fallback) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.pool_input_fallback to a boolean")
+    pool_input_policy = None
+    if pool_input_fallback and pooled:
+        settings = client.routing.settings()
+        if (not guarded or not input_limit or not settings.get("reroute_on_context_overflow")
+                or not getattr(client, "supports_guarded_pool_input_recovery", False)):
+            raise ValueError("Darwin pool input fallback requires a guarded cap, context rerouting and supporting llmcore")
+        pool_input_policy = contract_digest(settings)
     turn_history_bytes = config.get("turn_history_bytes", 0)
     if not _valid_turn_history_bytes(turn_history_bytes):
         raise ValueError("Set wairu.swarm_darwin.turn_history_bytes within the llmcore handoff byte limit")
@@ -426,6 +449,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
         **({"max_phase_input_tokens": input_limit} if input_limit else {}),
+        **({"pool_input_fallback": pool_input_policy} if pool_input_policy else {}),
         **({"continue_after_limit": True} if continue_after_limit else {}),
         **({"scope_limit_continuation": True} if scope_limit_continuation else {}),
         **({"phase_steering": True} if phase_steering else {}),
@@ -436,6 +460,39 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False):
     })
 
 
+def admit_workflow_darwin_binding(client, config, runtime):
+    options = set(_LIMITS) | set(_DESCRIPTOR_OPTIONS) | {
+        "planning_mode", "max_calls_per_reply", "max_phase_input_tokens", "show_spend_availability", "show_tool_budget",
+    }
+    settings = {key: value for key, value in config.items() if key in options}
+    settings["phase_steering"] = False
+    binding = admit_darwin_binding(client, settings, runtime, guarded=True)
+    binding = read_darwin_binding({**binding, "workflow_reader": True})
+    require_darwin_descriptor(client, binding)
+    return binding
+
+
+def require_darwin_descriptor(client, binding):
+    if not _supports_darwin_workers(client):
+        raise ValueError("The installed llmcore cannot reopen this Darwin worker")
+    if binding.get("workflow_reader") and (
+        getattr(client, "supports_saved_guarded_streams", False) is not True
+        or "observe_tool_results" not in inspect.signature(client.chat).parameters
+    ):
+        raise ValueError("Darwin workflow reviews require saved native tool-result observations")
+    descriptor = binding["descriptor"]
+    policy = {key: descriptor[key] for key in _DESCRIPTOR_OPTIONS if key in descriptor}
+    if descriptor["native_calls_per_reply"] > 1:
+        policy["max_calls_per_reply"] = descriptor["native_calls_per_reply"]
+    try:
+        current = client.describe_hosted_tool_engine("darwin", replayable=True, **policy)
+    except (AttributeError, TypeError) as exc:
+        raise ValueError("The installed llmcore cannot reopen this Darwin worker policy") from exc
+    if current != descriptor:
+        raise ValueError("The admitted Darwin prompts changed")
+    return policy
+
+
 def validate_member_engines(opened, worktrees, routes):
     if "member_engines" not in opened:
         return
@@ -443,14 +500,24 @@ def validate_member_engines(opened, worktrees, routes):
     from wairu.sessions.swarm_submissions import admitted_draft_check
 
     sources = continuation_records(opened)
+    effect = opened.get("parent_effect") or {}
     for ordinal in range(1, len(opened["items"]) + 1):
         if (engine := member_engine(opened, ordinal)) is None:
             continue
         route = routes[ordinal - 1] if routes else None
-        if (not worktrees or not worktrees[ordinal - 1]
-                or not pinned_route(route) or not route.destination_bindings()
+        checkout = worktrees and worktrees[ordinal - 1]
+        if engine.get("workflow_reader"):
+            review = effect.get("review") or {}
+            if (checkout or "workflow" not in effect or sources or isinstance(route, CodingPool)
+                    or not opened.get("worker_transport")
+                    or opened["member_engines"] != review.get("member_engines")
+                    or len(review.get("files", ())) != len(opened["items"])):
+                raise ValueError("A Darwin reader requires its approved workflow file scope")
+        elif not checkout:
+            raise ValueError("A Darwin writer requires its approved worktree")
+        if (not pinned_route(route) or not route.destination_bindings()
                 or not (opened.get("worker_checkpoint") or opened.get("worker_transport"))):
-            raise ValueError("Darwin requires a worktree, a pinned route and recorded model phases")
+            raise ValueError("Darwin requires a pinned route and recorded model phases")
         if isinstance(route, CodingPool) and not (opened.get("budget_id") and opened.get("worker_transport")):
             raise ValueError("Darwin pools require an admitted guarded budget")
         if engine.get("show_spend_availability") and not opened.get("budget_id"):
@@ -577,6 +644,62 @@ def _phase_input(
         system = "\n\n".join((system, render_edit_evidence(guidance, evidence["files"])))
     inputs = [message for message in messages if message.role != "system"]
     return prompt, system, inputs
+
+
+def _read_message_id(receipts, step, call_id):
+    return uuid5(NAMESPACE_URL, f"wairu:{receipts.id}:{step}:{call_id}").hex
+
+
+def _workflow_read_results(receipts, step):
+    for source, reply in receipts.steps.items():
+        if source >= step:
+            continue
+        results = []
+        for call in reply["calls"]:
+            saved = receipts.results.get(receipts.call_key(source, call["id"]))
+            result = saved["result"] if saved else None
+            if (call["name"] == "read_file_lines" and result and result.get("success")
+                    and isinstance(page := result.get("result"), dict) and page.get("lines")):
+                results.append((call, result))
+        if results:
+            yield source, results
+
+
+def _workflow_read_inputs(receipts, step, phase_input, retained):
+    from llmcore.models import Message
+
+    from wairu.sessions.tool_dispatch import format_tool_result_content
+
+    prompt, system, inputs = phase_input
+    context = "\n".join([prompt, *(message.content for message in inputs)])
+    native, observed = [], []
+    for source, results in _workflow_read_results(receipts, step):
+        selected = []
+        for call, result in results:
+            identifier = _read_message_id(receipts, source, call["id"])
+            keep = identifier in retained if retained is not None else f"wairu-read:{identifier}" in context
+            if keep:
+                selected.append((call, result, identifier))
+        if not selected:
+            continue
+        request_id = uuid5(NAMESPACE_URL, f"wairu:{receipts.id}:{source}:read-proposal").hex
+        proposed = Message(
+            id=request_id, role="assistant", content="",
+            tool_calls=[{"id": call["id"], "type": "function", "function": {
+                "name": call["name"], "arguments": json.dumps(call["arguments"], sort_keys=True),
+            }} for call, _, _ in selected],
+        )
+        feedback = [Message(
+            id=identifier, role="tool", tool_call_id=call["id"],
+            content=format_tool_result_content(json.loads(contract_bytes(result)), include_error_code=True),
+        ) for call, result, identifier in selected]
+        messages, pending = receipts.feedback(
+            source, request_id, [result for _, result, _ in selected], [proposed, *feedback],
+            observe=("read_file_lines",),
+        )
+        native.extend(messages)
+        observed.extend(pending)
+    return (prompt, system, [*inputs, *native]), observed
 
 
 def _redirect_context(receipts, step):
@@ -711,6 +834,7 @@ def project_phase(receipts, kind, body, sequence=None):
     from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt
 
     from wairu.plugins.builtin.files import READ_FILE_RANGES_LIMIT
+    from wairu.sessions.pool_input import local_input_proof
 
     step = body["step"]
     prior = receipts.provider_attempt
@@ -718,6 +842,20 @@ def project_phase(receipts, kind, body, sequence=None):
     pool = route if isinstance(route, CodingPool) else None
     if pool and receipts.pool != pool:
         raise ValueError("Darwin phase requires its admitted pool")
+    if kind == "attempt.pool_input_refused":
+        engine = receipts.worker.engine
+        if (body.keys() != {"step", "attempt_sequence", "rejection"} or pool is None or not engine.get("pool_input_fallback")
+                or prior is None or receipts.inflight != step or body["attempt_sequence"] != prior["sequence"]
+                or prior.get("darwin_context_retry")):
+            raise ValueError("A Darwin pool input refusal requires its original capped phase")
+        proof = local_input_proof(body["rejection"], engine.get("max_phase_input_tokens"))
+        pool.offer({"provider": proof.provider, "instance": proof.instance, "model": proof.model})
+        member = (proof.instance, proof.model)
+        if member in receipts.darwin_pool_input_refusals:
+            raise ValueError("A Darwin pool member already refused this phase")
+        if sequence is not None:
+            receipts.darwin_pool_input_refusals[member] = {**body, "sequence": sequence}
+        return
     if kind == "context.retry.stopped":
         rejection = receipts.darwin_context_rejection
         if (not prior or not rejection or not rejection["retry_history"] or receipts.inflight != step
@@ -733,15 +871,23 @@ def project_phase(receipts, kind, body, sequence=None):
     if kind == "attempt.context_rejected":
         from llmcore.context.recovery import ChatInputRejection
 
+        engine = receipts.worker.engine
+        cap = engine.get("max_phase_input_tokens")
+        retry_enabled = engine["descriptor"].get("retry_history_iterations")
         fields = {"step", "attempt_sequence", "rejection", "retry_history"}
         if body.get("request_not_sent") is True:
-            from llmcore.context.recovery import LocalInputLimitRejection
-
             fields.add("request_not_sent")
-            rejected = LocalInputLimitRejection(**body["rejection"])
-            cap = receipts.worker.engine.get("max_phase_input_tokens")
-            if not cap or rejected.input_limit != min(cap, max(0, rejected.context_window - rejected.reserved_tokens)):
-                raise ValueError("Darwin input rejection differs from its admitted limit")
+            rejected = local_input_proof(body["rejection"], cap)
+            if "preparation_source" in body["rejection"] and (
+                "pool_refusal_sequence" not in body or body["retry_history"] is not False
+            ):
+                raise ValueError("A Darwin preparation stop requires the retained pool refusal")
+            if "pool_refusal_sequence" in body:
+                fields.add("pool_refusal_sequence")
+                refusal = receipts.darwin_pool_input_refusals.get((rejected.instance, rejected.model), {})
+                if (type(body["pool_refusal_sequence"]) is not int or body["pool_refusal_sequence"] != refusal.get("sequence")
+                        or body["rejection"] != refusal.get("rejection")):
+                    raise ValueError("Darwin pool stop refers to a different input refusal")
         else:
             rejected = ChatInputRejection(**body["rejection"])
         if pool:
@@ -749,10 +895,10 @@ def project_phase(receipts, kind, body, sequence=None):
         elif (rejected.provider, rejected.instance, rejected.model) != (route.provider, route.instance, route.model):
             raise ValueError("Darwin context rejection names a different route")
         if (set(body) != fields
-                or not receipts.worker.engine["descriptor"].get("retry_history_iterations")
+                or not (retry_enabled or cap)
                 or not prior or receipts.inflight != step or body["attempt_sequence"] != prior["sequence"]
                 or type(body["retry_history"]) is not bool
-                or (body["retry_history"] and receipts.darwin_context_rejection is not None)):
+                or (body["retry_history"] and (not retry_enabled or receipts.darwin_context_rejection is not None))):
             raise ValueError("Invalid Darwin context rejection")
         if sequence is not None:
             record = {**body, "sequence": sequence}
@@ -830,6 +976,12 @@ def project_phase(receipts, kind, body, sequence=None):
             or completion["runtime"] != contract_digest(receipts.worker.route.record())
         ):
             raise ValueError("Darwin cannot open a phase before the previous operation settles")
+        if observed := body.get("observe_results"):
+            if not binding.get("workflow_reader") or not set(observed) <= {
+                _read_message_id(receipts, source, call["id"])
+                for source, results in _workflow_read_results(receipts, step) for call, _ in results
+            }:
+                raise ValueError("Darwin read observations must identify an earlier recorded workflow read")
         digest = body.get("darwin_dispatch_sha256")
         if "darwin_dispatch_sha256" in body and (not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)):
             raise ValueError("Invalid Darwin dispatch input digest")
@@ -901,6 +1053,8 @@ def project_phase(receipts, kind, body, sequence=None):
             raise ValueError("Darwin phase context or evidence is invalid")
         if sequence is not None:
             receipts.inflight = step
+            if retry is None or retry.get("source") != "spend_ledger":
+                receipts.darwin_pool_input_refusals.clear()
             receipts.provider_attempt = {**body, "sequence": sequence}
             receipts.pending_provider_retry = None
             if steering:
@@ -996,6 +1150,7 @@ def project_phase(receipts, kind, body, sequence=None):
         receipts.inflight = None
         receipts.blocked = None
         receipts.darwin_context_rejection = None
+        receipts.darwin_pool_input_refusals.clear()
 
 
 def validate_darwin_close(receipts, body):
@@ -1003,6 +1158,13 @@ def validate_darwin_close(receipts, body):
     latest = receipts.steps.get(step, {})
     phase = latest.get("darwin_input", {}).get("operation")
     binding = receipts.worker.engine
+    if receipts.workflow_review_source_changed():
+        if (not binding.get("workflow_reader") or (phase != "cognitive.think" and receipts.review_invalidation is None)
+                or body.get("tool_stop") != WORKFLOW_REVIEW_REVISION_CHANGED
+                or body.get("response") != WORKFLOW_REVIEW_REVISION_NOTICE
+                or "darwin_limit_reason" in body or "darwin_host_handoff" in body):
+            raise ValueError("Darwin revision stop requires a settled, approved workflow read")
+        return
     if "darwin_limit_reason" in body:
         reason = body["darwin_limit_reason"]
         if (not binding.get("continue_after_limit") or phase != "cognitive.finalize" or not valid_darwin_limit_reason(reason)
@@ -1094,17 +1256,23 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
             if attempt.get("capacity_queue"):
                 schedule = schedule.for_request(receipts.id, attempt["sequence"])
             options.update(request_schedule=schedule, expected_destinations=route.destination_bindings())
-        if receipts.worker.engine["descriptor"].get("retry_history_iterations"):
+        input_limit = receipts.worker.engine.get("max_phase_input_tokens")
+        if input_limit or receipts.worker.engine["descriptor"].get("retry_history_iterations"):
             rejection = receipts.darwin_context_rejection if attempt.get("darwin_context_retry") else None
             receipt_type = ChatInputRejection
             if rejection and rejection.get("request_not_sent") is True:
                 from llmcore.context.recovery import LocalInputLimitRejection
 
                 receipt_type = LocalInputLimitRejection
-            input_limit = receipts.worker.engine.get("max_phase_input_tokens")
             options["context_recovery"] = ContextRecovery(
                 retry_after=receipt_type(**rejection["rejection"]) if rejection else None,
                 **({"max_input_tokens": input_limit} if input_limit else {}),
+            )
+        if pool is not None and receipts.worker.engine.get("pool_input_fallback") and not attempt.get("darwin_context_retry"):
+            from wairu.sessions.pool_input import pool_input_recovery
+
+            options["guarded_pool_input_recovery"] = pool_input_recovery(
+                receipts, attempt, receipts.darwin_pool_input_refusals, input_limit, client=client,
             )
         with ExitStack() as trace:
             if recorder := dispatcher._recorder:
@@ -1134,6 +1302,8 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
                             session_input_pin=SessionInputPin(**completion["session"]), completion_key=completion["key"],
                             tools=list(request.tools) or None, retain_tool_requests=managed or bool(request.tools),
                             enable_rag=False, stream=completion["stream"], **route_options, **options, **observation,
+                            **({"observe_tool_results": tuple(attempt["observe_results"])}
+                               if attempt.get("observe_results") else {}),
                         )
                         if completion["stream"]:
                             async with aclosing(request_result):
@@ -1152,6 +1322,8 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
                         state = None
                 if state == "budget_denied":
                     await asyncio.to_thread(receipts.note_budget_denied)
+                    if waiting := await receipts.budget_wait_for(exc):
+                        raise waiting from exc
                 if state is not None:
                     raise AdviceModelRefused(state) from None
     reply = saved_reply if saved_reply is not None else await read_bound_saved_completion(client, completion, session)
@@ -1261,7 +1433,7 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
         reply.assistant.content if rejection is None else "", prompt_count or 0, completion_count or 0,
         tuple(ToolCall.model_validate(call) for call in calls),
         **({"proposal_rejection": rejection} if rejection is not None else {}),
-    ), fields
+    ), fields, reply
 
 
 async def run_darwin_worker(dispatcher, receipts):
@@ -1273,6 +1445,7 @@ async def run_darwin_worker(dispatcher, receipts):
     from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt, HostedProposalRejection, HostedReplay
     from llmcore.agents.cognitive.hosted_tools import HostedToolDeferred
     from llmcore.context.recovery import ContextRequestRejected, ContextRetryRefused
+    from llmcore.exceptions import RequiredContextOverflow
     from llmcore.models import ToolResult
     from llmcore.usage import ChatUsage
 
@@ -1289,21 +1462,36 @@ async def run_darwin_worker(dispatcher, receipts):
     binding = read_darwin_binding(worker.engine)
     route = worker.route
     if (
-        not pinned_route(route) or not route.destination_bindings() or not worker.checkout or worker.compaction
+        not pinned_route(route) or not route.destination_bindings() or worker.compaction
         or (isinstance(route, CodingPool) and (not worker.guarded or receipts.pool != route))
     ):
-        raise UnsettledTurn("contract_changed", "Darwin requires a pinned worktree route and recorded model phases")
+        raise UnsettledTurn("contract_changed", "Darwin requires a pinned route and recorded model phases")
+    workflow_reader = binding.get("workflow_reader")
+    if workflow_reader:
+        if worker.checkout or not worker.workflow_review_file or not worker.guarded or isinstance(route, CodingPool):
+            raise UnsettledTurn("contract_changed", "Darwin requires its approved workflow file scope")
+    elif not worker.checkout:
+        raise UnsettledTurn("contract_changed", "Darwin requires its approved worktree")
     if worker.guarded:
         guard = dispatcher._spend_guard
         if (guard is None or guard.budget != worker.budget
                 or guard.owner != worker.owner(worker.generation) or dispatcher._request_schedule is None):
             raise UnsettledTurn("contract_changed", "Darwin requires its admitted shared budget and guarded stream")
     descriptor = binding["descriptor"]
-    if descriptor.get("retry_history_iterations"):
+    input_limit = binding.get("max_phase_input_tokens")
+    retry_enabled = descriptor.get("retry_history_iterations")
+    if binding.get("pool_input_fallback"):
+        client = dispatcher._llmcore
+        if (receipts.pool is None or not getattr(client, "supports_guarded_pool_input_recovery", False)
+                or binding["pool_input_fallback"] != contract_digest(client.routing.settings())):
+            raise UnsettledTurn("contract_changed", "The admitted Darwin pool input fallback is unavailable or changed")
+    if retry_enabled or input_limit:
         from wairu.sessions.reactive_compaction import require_worker_context_recovery
 
-        require_worker_context_recovery(dispatcher._llmcore, receipts)
-        if binding.get("max_phase_input_tokens"):
+        require_worker_context_recovery(
+            dispatcher._llmcore, receipts, stream=dispatcher._request_schedule is not None,
+        )
+        if input_limit:
             from llmcore.context.recovery import ContextRecovery
 
             if not hasattr(ContextRecovery, "max_input_tokens"):
@@ -1316,20 +1504,26 @@ async def run_darwin_worker(dispatcher, receipts):
     scope_edits = scope_limit or binding.get("scope_reserved_edit_decisions")
     if scope_edits and not _supports_reserved_edit_scope():
         raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen scoped Darwin edit decisions")
-    policy = {
-        key: descriptor[key] for key in _DESCRIPTOR_OPTIONS
-        if key in descriptor
-    }
-    if descriptor["native_calls_per_reply"] > 1:
-        policy["max_calls_per_reply"] = descriptor["native_calls_per_reply"]
     try:
-        current = dispatcher._llmcore.describe_hosted_tool_engine("darwin", replayable=True, **policy)
-    except (AttributeError, TypeError) as exc:
-        raise UnsettledTurn("engine_changed", "The installed llmcore cannot reopen this Darwin worker policy") from exc
-    if current != descriptor:
-        raise UnsettledTurn("engine_changed", "The admitted Darwin prompts changed")
+        policy = require_darwin_descriptor(dispatcher._llmcore, binding)
+    except ValueError as exc:
+        raise UnsettledTurn("engine_changed", str(exc)) from exc
 
     entries = dispatcher._aggregate_tools(local_only=True)
+    if workflow_reader:
+        from wairu.plugins.builtin.subagents import _ReviewFile
+
+        if len(entries) != 1:
+            raise UnsettledTurn("tool_denied", "Darwin workflow reviews require a single numbered reader")
+        [(definition, source)] = entries
+        scope = getattr(getattr(definition.handler, "__self__", None), "worker_checkout", None)
+        expected = worker.workflow_review_file
+        if (source is not None or definition.name != "read_file_lines"
+                or not _is_builtin_file_reader(definition) or definition.requires_approval
+                or not isinstance(scope, _ReviewFile)
+                or str(scope.path) != expected["path"] or scope.read_revision != expected["revision"]
+                or scope.git_source != expected.get("git")):
+            raise UnsettledTurn("tool_denied", "The approved Darwin review reader or file revision changed")
     tools = convert_tools_to_llmcore([
         td for td, _ in entries if td.name in _TOOLS and dispatcher._is_tool_allowed(td.name)
     ])
@@ -1350,10 +1544,12 @@ async def run_darwin_worker(dispatcher, receipts):
     )
     executed = []
     phase_usage = {}
+    completed_phase = None
     await dispatcher.restore_worker_usage(receipts)
 
     recovered_phase = False
     verifier_failure = None
+    budget_wait = None
     handoff_repair = None
 
     async def request_handoff(limit):
@@ -1375,7 +1571,9 @@ async def run_darwin_worker(dispatcher, receipts):
         return offered
 
     async def dispatch_phase(request):
-        nonlocal phase_usage, recovered_phase
+        nonlocal budget_wait, completed_phase, phase_usage, recovered_phase
+        if workflow_reader and receipts.workflow_review_source_changed():
+            raise AdviceModelRefused(WORKFLOW_REVIEW_REVISION_CHANGED)
         step = request.ordinal - 1
         rejection = receipts.darwin_context_rejection
         if rejection and not rejection["retry_history"]:
@@ -1409,6 +1607,13 @@ async def run_darwin_worker(dispatcher, receipts):
             retry = receipts.pending_provider_retry
             if retry and (retry["step"] != step or attempt["darwin_input"] != identity):
                 raise AdviceModelRefused("replay_changed")
+            if workflow_reader:
+                try:
+                    current = await receipts.verify_workflow_review_before_dispatch()
+                except UnsettledTurn as exc:
+                    raise AdviceModelRefused(exc.state) from None
+                if not current:
+                    raise AdviceModelRefused(WORKFLOW_REVIEW_REVISION_CHANGED)
             context_retry = attempt.get("darwin_context_retry") if retry else None
             if retry and retry.get("source") == "darwin_context":
                 context_retry = rejection["sequence"]
@@ -1448,6 +1653,11 @@ async def run_darwin_worker(dispatcher, receipts):
                     available = balance["available"]
             original = _phase_input(request, evidence, revisions, binding, redirected, budget, unreserved, edit_page,
                                     available=available, reduced_history=context_retry is not None)
+            reads = []
+            if workflow_reader:
+                original, reads = await asyncio.to_thread(
+                    _workflow_read_inputs, receipts, step, original, attempt["observe_results"] if retry else None,
+                )
             repair_of = getattr(request, "repair_of", None)
             while True:
                 phase_input = original
@@ -1472,6 +1682,7 @@ async def run_darwin_worker(dispatcher, receipts):
                         "attempt.started", f"{step}-after-{retry['sequence']}" if retry else str(step),
                         step=step, darwin_input=identity, completion=completion,
                         darwin_context=_phase_context(phase_input, request.tools),
+                        **({"observe_results": reads} if workflow_reader else {}),
                         **({"darwin_repair_of": repair_of} if repair_of is not None else {}),
                         **({"darwin_edit_evidence": evidence} if evidence else {}),
                         **({"darwin_revision_context": revisions} if revisions else {}),
@@ -1488,24 +1699,34 @@ async def run_darwin_worker(dispatcher, receipts):
                 break
             attempt = receipts.provider_attempt
         try:
-            reply, phase_usage = await _complete_phase(
+            reply, phase_usage, completed_phase = await _complete_phase(
                 dispatcher, receipts, request, attempt, phase_input, redirect_readers, saved_reply,
             )
         except UnsettledTurn as exc:
+            if exc.state == WORKER_BUDGET_WAIT:
+                budget_wait = exc
             raise AdviceModelRefused(exc.state) from None
-        except ContextRequestRejected as exc:
+        except (ContextRequestRejected, RequiredContextOverflow) as exc:
+            preparation = isinstance(exc, RequiredContextOverflow)
+            proof = getattr(exc, "receipt", None)
+            if proof is None:
+                raise
             if exc.request_not_sent:
                 from llmcore.context.recovery import LocalInputLimitRejection
 
-                if not binding.get("max_phase_input_tokens") or not isinstance(exc.receipt, LocalInputLimitRejection):
+                if not input_limit or not (preparation or isinstance(proof, LocalInputLimitRejection)):
                     raise AdviceModelRefused("context_recovery_stopped") from None
-            if not descriptor.get("retry_history_iterations"):
+            if not (retry_enabled or input_limit):
                 raise AdviceModelRefused("context_recovery_stopped") from None
-            can_retry = bool(request.reduced_history_prompt) and rejection is None
+            can_retry = not preparation and bool(retry_enabled and request.reduced_history_prompt) and rejection is None
+            saved_refusal = receipts.darwin_pool_input_refusals.get((proof.instance, proof.model))
+            recorded = record_context_rejection(proof)
             await receipts.add(
                 "attempt.context_rejected", str(attempt["sequence"]), step=step, attempt_sequence=attempt["sequence"],
-                rejection=record_context_rejection(exc.receipt), retry_history=can_retry,
+                rejection=recorded, retry_history=can_retry,
                 **({"request_not_sent": True} if exc.request_not_sent else {}),
+                **({"pool_refusal_sequence": saved_refusal["sequence"]}
+                   if exc.request_not_sent and saved_refusal and saved_refusal["rejection"] == recorded else {}),
             )
             if not can_retry:
                 raise AdviceModelRefused("context_recovery_stopped") from None
@@ -1533,6 +1754,13 @@ async def run_darwin_worker(dispatcher, receipts):
             if "spend" in phase_usage:
                 receipts.check_spend(dispatcher._spend_guard.ledger, phase_usage["spend"], db=db)
             receipts._confirm_input(db, start, None)
+            if workflow_reader and start["observe_results"]:
+                from wairu.sessions.swarm_reads import confirm_recorded_reads
+
+                confirm_recorded_reads(
+                    db, worker, start["observe_results"], completed_phase, phase_usage["spend"]["attempt"], (),
+                    request_generation=start["worker_generation"], recovered=recovered_phase,
+                )
 
         await receipts.add(
             "attempt.settled", str(step), step=step, darwin_input=phase_identity(phase),
@@ -1559,13 +1787,17 @@ async def run_darwin_worker(dispatcher, receipts):
                 return step, proposal
         raise HostedToolDeferred("effect_unconfirmed")
 
-    def feedback(call, result, *, batch=False):
+    def feedback(step, call, result, *, batch=False):
         # The journal restores object keys in canonical order.
         ordered = json.loads(json.dumps(result, sort_keys=True, allow_nan=False))
-        return ToolResult(
-            tool_call_id=call["id"], content=format_tool_result_content(ordered, include_error_code=True),
-            is_error=not tool_outcome_ok(call["name"], result) if batch else result.get("success") is not True,
-        )
+        if (workflow_reader and result.get("success") and isinstance(page := result.get("result"), dict)
+                and page.get("lines")):
+            content = f"Saved numbered source lines · wairu-read:{_read_message_id(receipts, step, call['id'])}"
+        else:
+            content = format_tool_result_content(ordered, include_error_code=True)
+        is_error = not tool_outcome_ok(call["name"], result) if batch else result.get("success") is not True
+        revision_changed = tool_error_summary(result).get("error_code") == WORKFLOW_REVIEW_REVISION_CHANGED
+        return ToolResult(tool_call_id=call["id"], content=content, is_error=is_error or revision_changed)
 
     async def checked_feedback(step, calls, results):
         nonlocal verifier_failure
@@ -1596,7 +1828,7 @@ async def run_darwin_worker(dispatcher, receipts):
         )
         if checked and not batched:
             [result] = await checked_feedback(step, proposals, [result])
-        return feedback(proposal, result, batch=batched)
+        return feedback(step, proposal, result, batch=batched)
 
     async def record_skipped(request, blocker):
         step, proposal = matches_request(request)
@@ -1614,7 +1846,7 @@ async def run_darwin_worker(dispatcher, receipts):
         sources = [receipts.results[receipts.call_key(step, proposal["id"])]["result"] for proposal in proposals]
         results = await checked_feedback(step, proposals, sources)
         return tuple(
-            feedback(proposal, result, batch=True) if outcome is not None else None
+            feedback(step, proposal, result, batch=True) if outcome is not None else None
             for proposal, result, outcome in zip(proposals, results, outcomes, strict=True)
         )
 
@@ -1655,6 +1887,13 @@ async def run_darwin_worker(dispatcher, receipts):
     )
     if verifier_failure is not None:
         raise verifier_failure
+    if budget_wait is not None and result.status == WORKER_BUDGET_WAIT:
+        raise budget_wait
+    if workflow_reader and receipts.workflow_review_source_changed():
+        return ToolTurnResult(
+            response_text=WORKFLOW_REVIEW_REVISION_NOTICE, tools_executed=executed,
+            tool_stop=WORKFLOW_REVIEW_REVISION_CHANGED,
+        )
     if result.status == "host_handoff" and result.host_handoff is not None and handoff_repair is not None:
         return ToolTurnResult(tools_executed=executed, draft_repair=handoff_repair, darwin_host_handoff=True)
     if result.status != "returned":

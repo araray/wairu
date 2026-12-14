@@ -117,11 +117,13 @@ def test_saved_swarm_retry_remains_untouched_until_its_key_is_restored(tmp_path)
 
 @pytest.mark.parametrize("boundary", [
     "final-round", "owner-review", "automatic-followup", "automatic-settled", "automatic-stable", "facilitator",
+    "automatic-moved-route", "automatic-moved-route-pending-peer",
 ])
 def test_council_resume_uses_saved_ballot_when_its_provider_is_unavailable(tmp_path, boundary):
     workspace = tmp_path / "work"
     workspace.mkdir()
     lead_model = "deepseek-lead"
+    moved_route = boundary in {"automatic-moved-route", "automatic-moved-route-pending-peer"}
     host = """
 import os
 import signal
@@ -165,7 +167,7 @@ main()
         observed_round = {"facilitator": 0, "final-round": 2, "automatic-stable": 2}.get(boundary, 1)
         rounds = "3" if boundary == "automatic-stable" else "2"
         active_env = {**env, "FIXTURE_LEAD_KEY": replacement.KEY, "FIXTURE_COUNCIL_CUT_ROUND": str(observed_round)}
-        if boundary == "automatic-settled":
+        if boundary in {"automatic-settled", "automatic-moved-route"}:
             active_env["FIXTURE_COUNCIL_CUT_SEAT"] = "peer"
         lead = "deepseek:deepseek-critic" if boundary == "facilitator" else f"saved:{lead_model}"
         opening = [*flags[:2], "council", "run", "--question", "Which option?", "--option", "A", "--option", "B",
@@ -177,10 +179,17 @@ main()
             opening.extend(("--facilitator", f"saved:{lead_model}"))
         if boundary == "automatic-stable":
             opening.extend(("--stop-after-stable-rounds", "2"))
+        entry = Path(sys.executable).with_name("wairu")
+        if moved_route:
+            code, expired, out, err = replacement.invoke(entry, [*opening, "--preview-roster"], active_env, workspace, 40)
+            assert code == 0 and not expired and not script.requests, (err, script.failures)
+            opening.extend(("--expect-roster", json.loads(out)["roster_preview"]["sha256"]))
         code, expired, _, err = replacement.invoke(sys.executable, ["-B", "-c", host, *opening], active_env, workspace, 45)
         assert code == -signal.SIGKILL and not expired and not script.failures, (err, script.failures)
         count = len(script.requests)
-        assert count == {"facilitator": 3, "automatic-settled": 2}.get(boundary, 2 * observed_round - 1)
+        assert count == {"facilitator": 3, "automatic-settled": 2, "automatic-moved-route": 2}.get(
+            boundary, 2 * observed_round - 1,
+        )
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         [council] = journal.streams(str(workspace), "council")
         identifier = council["id"]
@@ -191,8 +200,43 @@ main()
         else:
             assert original["kind"] == "seat.returned" and original["body"]["record"]["status"] == "voted"
 
-        entry = Path(sys.executable).with_name("wairu")
         resume = [*flags[:2], "council", "resume", identifier]
+        if moved_route:
+            original_profile = profile.read_text()
+            later_moved = original_profile.replace("/lead/v1", "/moved/v1")
+            route_env = {**env, "FIXTURE_LEAD_KEY": replacement.KEY}
+            pending_first_round = [replacement.MODEL] if boundary == "automatic-moved-route-pending-peer" else []
+            if pending_first_round:
+                profile.write_text(later_moved.replace(f"{endpoint}/v1", f"{endpoint}/pending-moved/v1"))
+                code, expired, out, err = replacement.invoke(entry, resume, route_env, workspace, 40)
+                assert code == 2 and not expired and not out, err
+                assert b"Configured council routes changed" in b" ".join(err.split())
+                assert list(journal.replay(str(workspace), "council", identifier)) == before and len(script.requests) == count
+            profile.write_text(later_moved)
+            first_seal = None
+            for launcher in (entry, entry.with_name("wairu-next")):
+                code, expired, out, err = replacement.invoke(launcher, resume, route_env, workspace, 40)
+                assert code == 2 and not expired and not out, err
+                assert b"Configured council routes changed" in b" ".join(err.split())
+                after = list(journal.replay(str(workspace), "council", identifier))
+                assert after[:len(before)] == before and after[-1]["kind"] == "round.sealed"
+                assert after[-1]["body"]["round"] == 1 and after[-1]["body"]["decision"]["votes"] == {"A": 2, "B": 0}
+                assert [request["body"]["model"] for request in script.requests[count:]] == pending_first_round
+                new_starts = [event["body"]["seat"] for event in after[len(before):] if event["kind"] == "seat.started"]
+                assert new_starts == (["peer"] if pending_first_round else [])
+                if first_seal is None:
+                    first_seal = after
+                else:
+                    assert first_seal == after
+            profile.write_text(original_profile)
+            code, expired, out, err = replacement.invoke(entry, resume, route_env, workspace, 40)
+            assert code == 0 and not expired and not script.failures, (err, script.failures)
+            memo = json.loads(out)
+            assert memo["rounds"][0] == after[-1]["body"]["decision"] and len(memo["rounds"]) == 2
+            assert [request["body"]["model"] for request in script.requests[count:]] == [
+                *pending_first_round, lead_model, replacement.MODEL,
+            ]
+            return
         if boundary == "automatic-followup":
             blocked = {key: value for key, value in env.items() if key != "FIXTURE_PEER_KEY"}
             code, expired, out, err = replacement.invoke(entry, resume, blocked, workspace, 40)

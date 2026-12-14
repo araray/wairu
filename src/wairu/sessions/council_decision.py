@@ -6,6 +6,7 @@ from collections import Counter
 
 from wairu.config import load_default_config
 from wairu.sessions.council_catalog import VLLM_IDENTITY, VLLM_IDENTITY_POLICY
+from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
 from wairu.sessions.provider_failure import valid_provider_failure
 
 MAX_COUNCIL_ROUNDS = load_default_config()["wairu"]["council"]["max_rounds"]
@@ -322,6 +323,7 @@ STABLE_ROUND_STOP = "stable_round_evidence"
 COUNCIL_STOP_TEXT = {
     TRANSPORT_FAILURE_STOP: TRANSPORT_FAILURE_STOP_TEXT,
     STABLE_ROUND_STOP: "Automatic rounds stopped after the configured number of matching sealed rounds.",
+    RANKED_SEARCH_REVOKED: "The ranked search grant was revoked before a provider request. Automatic rounds stopped.",
 }
 
 
@@ -385,8 +387,26 @@ def stable_round_evidence(decisions, threshold):
     return {"round_count": threshold, "state_sha256": digest}
 
 
+def completed_recommendation(report: dict) -> bool:
+    return (
+        report["status"] == "advisory" and bool(report.get("recommendation"))
+        and (report.get("decision_stage") or {}).get("state", "complete") == "complete"
+        and not (report.get("ended_by_owner") or report.get("ended_by_pause"))
+    )
+
+
+def ranked_dispatch_refused(decision: dict) -> bool:
+    return (decision.get("facilitation") or {}).get("status") == RANKED_SEARCH_REVOKED or any(
+        row["status"] == RANKED_SEARCH_REVOKED for row in decision.get("seats", ())
+    )
+
+
 def terminal_seal(body: dict, rounds: int) -> bool:
     decision = body.get("decision", {})
+    if decision.get("stop_reason") == RANKED_SEARCH_REVOKED:
+        if not ranked_dispatch_refused(decision):
+            raise ValueError("The Council revocation stop differs from its sealed request outcomes")
+        return True
     if decision.get("stop_reason") == TRANSPORT_FAILURE_STOP:
         if (body["round"] >= rounds or decision.get("status") != "unresolved"
                 or not all_seat_connections_failed(decision.get("seats"))):

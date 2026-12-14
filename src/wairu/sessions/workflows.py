@@ -7,6 +7,7 @@ import os
 import re
 import time
 import uuid
+from copy import copy
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -24,6 +25,7 @@ from wairu.sessions.coding_program_contract import (
 )
 from wairu.sessions.coding_receipts import UnsettledTurn, reconcile_edit
 from wairu.sessions.council_search import (
+    RANKED_SEARCH_REVOKED as _SEARCH_REVOKED,
     SearchGrantRevoked,
     inactive_search_grants,
     require_search_grant,
@@ -40,12 +42,14 @@ from wairu.sessions.journal import (
 from wairu.sessions.mutation_preview import MutationPreview, compute_mutation_preview
 from wairu.sessions.program_sandbox import ProgramFailure, run_program
 from wairu.sessions.schedule_rules import local_owner_uid
-from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.spending import valid_budget_denial
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.tool_artifacts import RETENTION_SECONDS, artifact_directory, read_artifact
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.workflow_artifacts import artifact_state, prepare_present, run_present
-from wairu.sessions.workflow_councils import prepare_council, run_council
+from wairu.sessions.workflow_councils import (
+    COUNCIL_BUDGET_WAIT, prepare_council, run_council, validate_council_recovery, waiting_council_budget,
+)
 from wairu.sessions.workflow_discovery import (
     MAX_ROSTER_BYTES,
     MAX_SCAN_ENTRIES,
@@ -55,6 +59,7 @@ from wairu.sessions.workflow_discovery import (
     roster_revisions,
 )
 from wairu.sessions.workflow_git import (
+    bind_review_git_head,
     discover_git_files,
     git_arguments,
     prepare_git_roster,
@@ -78,8 +83,16 @@ from wairu.sessions.workflow_maps import (
     validate_child_event,
     workflow_call_id,
 )
-from wairu.sessions.workflow_model_observation import record_workflow_model
-from wairu.sessions.workflow_models import MODEL_TIMEOUT_SECONDS, prepare_model, run_model
+from wairu.sessions.workflow_model_recovery import (
+    MODEL_BUDGET_WAIT,
+    MODEL_RETRY,
+    model_attempt_id,
+    model_retry_number,
+    run_workflow_model,
+    validate_model_retry,
+    waiting_model_budget,
+)
+from wairu.sessions.workflow_models import MODEL_TIMEOUT_SECONDS, prepare_model
 from wairu.sessions.workflow_plan import (
     ASK,
     COUNCIL,
@@ -88,7 +101,6 @@ from wairu.sessions.workflow_plan import (
     INDEX_RANKED,
     MAPPED_MODEL_TOOLS,
     MAX_MAPPED_ITEMS,
-    MAX_REVIEW_MEMBERS,
     MAX_STEPS,
     OUTPUT_TYPES,
     PATCH,
@@ -112,21 +124,30 @@ from wairu.sessions.workflow_programs import (
     require_binding,
     verify_binding_event,
 )
-from wairu.sessions.workflow_swarms import prepare_review, review_policy, run_review
+from wairu.sessions.workflow_review_policy import DEFAULT_REVIEW_MEMBERS, review_profile
+from wairu.sessions.workflow_swarms import (
+    REVIEW_BUDGET_WAIT,
+    prepare_review,
+    review_policy,
+    review_reader_allowed,
+    run_review,
+    validate_review_recovery,
+    waiting_review_budget,
+)
 
 if TYPE_CHECKING:
     from wairu.plugins.builtin.files import FilesPlugin
 
 CATEGORY = "workflow"
 YIELDED = "workflow.yielded"
+WORKER_RESUMED = "workflow.resumed"
 WORKER_BLOCKED = "workflow.worker_blocked"
-ACTIVE_STATES = frozenset({"ready", "awaiting_approval"})
+ACTIVE_STATES = frozenset({"ready", "awaiting_approval", "recovery_pending"})
 _OWNER = "local-operator"
 _COMPLETE = frozenset({"succeeded", "skipped", "failed", "denied", "unconfirmed"})
 _FAILED = frozenset({"failed", "denied", "unconfirmed"})
 _SERVICE_STEPS = frozenset({ASK, COUNCIL, REVIEW, PRESENT, PROGRAM})
 _ROSTER_RECEIPTS = {GIT_CHANGED: validate_git_roster, INDEX_RANKED: validate_index_roster}
-_SEARCH_REVOKED = "ranked_search_revoked"
 _MAX_READ_CHARS = 8192
 _MAX_DIFF_BYTES = 64 * 1024
 _MAX_SOURCE_BYTES = 16 * 1024 * 1024
@@ -147,13 +168,32 @@ class WorkflowTools:
         self.files = files
         self.tools = tools
         self._swarm_settings = config.get("subagents", {})
+        self._protocol_settings = config.get("protocol", {})
         hooks = config.get("hooks", {})
         self.hooks = build_hook_runner(hooks, provider_config=provider_config)
         self.has_tool_hooks = bool(
             self.hooks and (self.hooks.has_pre_tool or self.hooks.has_post_tool)
         )
-        self.discovery_limit = min(files.max_glob_results, MAX_REVIEW_MEMBERS)
-        discovery = tools.get(GLOB)
+        self._set_discovery_limit(DEFAULT_REVIEW_MEMBERS)
+        self.digest = contract_digest(
+            {
+                "version": 1,
+                "file_plugin_version": files.version,
+                "roots": files.allowed_dirs,
+                "owner_uid": os.geteuid() if hasattr(os, "geteuid") else None,
+                "max_read_chars": files.max_read_size,
+                "hooks": hooks,
+                "tools": {
+                    name: [td.parameters, td.requires_approval, td.risk_level]
+                    for name, td in tools.items()
+                    if name != GLOB
+                },
+            }
+        )
+
+    def _set_discovery_limit(self, max_members: int):
+        self.discovery_limit = min(self.files.max_glob_results, max_members)
+        discovery = self.tools.get(GLOB)
         self.discovery_digest = (
             contract_digest(
                 {
@@ -171,21 +211,14 @@ class WorkflowTools:
             if discovery and self.discovery_limit > 0
             else None
         )
-        self.digest = contract_digest(
-            {
-                "version": 1,
-                "file_plugin_version": files.version,
-                "roots": files.allowed_dirs,
-                "owner_uid": os.geteuid() if hasattr(os, "geteuid") else None,
-                "max_read_chars": files.max_read_size,
-                "hooks": hooks,
-                "tools": {
-                    name: [td.parameters, td.requires_approval, td.risk_level]
-                    for name, td in tools.items()
-                    if name != GLOB
-                },
-            }
-        )
+
+    def for_review(self, profile: dict | None) -> WorkflowTools:
+        max_members = DEFAULT_REVIEW_MEMBERS if profile is None else profile["max_members"]
+        if min(self.files.max_glob_results, max_members) == self.discovery_limit:
+            return self
+        scoped = copy(self)
+        scoped._set_discovery_limit(max_members)
+        return scoped
 
     @classmethod
     async def load(cls, root: Path, config: dict) -> WorkflowTools:
@@ -221,6 +254,15 @@ class WorkflowTools:
     @property
     def swarm_policy(self) -> dict:
         return review_policy(self._swarm_settings)
+
+    @property
+    def swarm_review_profile(self) -> dict:
+        return review_profile(self._swarm_settings, self._protocol_settings)
+
+    @property
+    def swarm_reader_allowed(self) -> bool:
+        reader = self.tools.get(READ)
+        return bool(reader and not reader.requires_approval and review_reader_allowed(self._swarm_settings))
 
     def target(self, value: str) -> str:
         if not value.strip() or "\x00" in value:
@@ -346,6 +388,9 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
     editor_mode = plan.get("program_editor")
     version = plan_version(
         plan["steps"], model="model" in plan, jobs=jobs, program_owner=owner, program_editor=editor_mode,
+        council=plan.get("council"), swarm_review=plan.get("swarm_review"), review_roles=plan.get("review_roles"),
+        review_routes=plan.get("review_routes"),
+        review_engines=plan.get("review_engines"),
     )
     if plan.get("version") != version or plan.get("sha256") != contract_digest(
         {k: v for k, v in plan.items() if k != "sha256"}
@@ -353,7 +398,7 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
         raise ValueError("Unknown or inconsistent workflow definition")
     if version >= 8 and plan.get("maximum_mapped_calls", 0) != mapped_call_limit(plan["steps"]):
         raise ValueError("Inconsistent mapped workflow call limit")
-    if version >= 12 and (
+    if any(step["tool"] == PROGRAM for step in plan["steps"]) and (
         not plan.get("program_runtime") or plan.get("maximum_program_calls") != program_call_limit(plan["steps"])
     ):
         raise ValueError("Inconsistent workflow program limits")
@@ -373,6 +418,11 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
         if schedule and kind == "workflow.claimed":
             claimed = True
             continue
+        if schedule and kind == WORKER_RESUMED:
+            prior = events[event["seq"] - 2]
+            if not claimed or cancelled or prior["kind"] != YIELDED or body != {"yield_seq": prior["seq"]}:
+                raise ValueError("A scheduled workflow must resume from its exact yield receipt")
+            continue
         if schedule and kind in {YIELDED, WORKER_BLOCKED}:
             continue
         if kind == "step.expanded":
@@ -387,16 +437,73 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
                 raise ValueError("Unknown workflow program")
             introduce_binding(run_id, spec["id"], outcomes, body)
             continue
-        if kind not in {"step.approval_requested", "step.decided", "step.started", "step.finished", "step.evidence_started"}:
+        if kind not in {"step.approval_requested", "step.decided", "step.started", "step.finished",
+                        "step.evidence_started", "step.recovery_pending", MODEL_RETRY}:
             raise ValueError("Unknown workflow receipt")
         if (record := outcomes.get(body.get("step"))) is None:
             raise ValueError("Unknown workflow step in receipt")
-        if "map_step" in record:
+        tool = specs.get(record.get("map_step", body["step"]), {}).get("tool")
+        if tool == ASK and kind == "step.finished" and "budget_denial" in body:
+            if not valid_budget_denial(body["budget_denial"]):
+                raise ValueError("Invalid workflow model budget denial")
+        if kind == MODEL_RETRY:
+            if tool != ASK:
+                raise ValueError("Only a workflow model step can authorize a model retry")
+            validate_model_retry(record["call_id"], record, body)
+            record["model_attempt"] = {
+                "number": body["number"], "attempt": body["attempt"], "sequence": event["seq"],
+            }
+            continue
+        if kind == "step.recovery_pending":
+            service = body.get("service")
+            if (set(body) != {"step", "state", "reason", "recovery_pending", "service"}
+                    or tool not in {REVIEW, COUNCIL, ASK} or record["state"] != "running"
+                    or body.get("state") != "running" or body.get("recovery_pending") is not True
+                    or not isinstance(service, dict)):
+                raise ValueError("Workflow recovery must refer to its original started service")
+            child, sequence = {
+                REVIEW: ("batch", "generation"), COUNCIL: ("council", "through_seq"), ASK: ("call_id", "attempt_number"),
+            }[tool]
+            if (service.get(child) != record.get("call_id") or type(service.get(sequence)) is not int
+                    or service[sequence] < 1):
+                raise ValueError("Workflow recovery differs from its original child")
+            if tool == COUNCIL:
+                validate_council_recovery(service, body["reason"])
+            elif tool == REVIEW:
+                validate_review_recovery(service, body["reason"], len(record["request"]["review"]["files"]))
+            if tool == ASK:
+                number = record.get("model_attempt", {}).get("number", 1)
+                denial = service.get("budget_denial")
+                if (service["attempt_number"] != number
+                        or service.get("attempt") != model_attempt_id(record["call_id"], number)
+                        or ("retry_number" in service and service["retry_number"] != (
+                            number - 1 if service.get("spend_state") is None else number
+                        ))):
+                    raise ValueError("Workflow model recovery differs from its latest attempt")
+                if ("budget_denial" in service and not valid_budget_denial(denial)) or (
+                    body["reason"] == MODEL_BUDGET_WAIT and (
+                        service.get("spend_state") is not None or ("retry_number" in service) != (number > 1)
+                        or not denial or denial["scope"] != "workspace"
+                    )
+                ):
+                    raise ValueError("Invalid workflow model budget wait")
+        elif "map_step" in record:
             validate_child_event(run_id, workspace, kind, body, record)
         elif "program_step" in record and kind != "step.evidence_started":
             verify_binding_event(run_id, kind, body, record, editor_mode)
         elif kind == "step.evidence_started":
             raise ValueError("Evidence admission requires a mapped child")
+        elif (kind in {"step.approval_requested", "step.started"} and body["step"] in specs
+              and specs[body["step"]]["tool"] == REVIEW):
+            spec = specs[body["step"]]
+            mode = bound_value(spec["arguments"].get("source", "worktree"), plan["inputs"], {})
+            files = body["request"]["review"]["files"]
+            if mode == "git-head":
+                upstream = spec["arguments"]["items"]["step"]
+                if files != bind_review_git_head(workspace, outcomes[upstream]):
+                    raise ValueError("Workflow review differs from the approved Git roster")
+            elif any("git" in binding for binding in files):
+                raise ValueError("A working-tree review cannot use a committed source")
         elif kind == "step.finished" and body.get("state") == "succeeded":
             spec = specs[body["step"]]
             if spec["tool"] == PROGRAM:
@@ -410,7 +517,10 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
             if validate := _ROSTER_RECEIPTS.get(spec["tool"]):
                 if record["state"] != "running" or set(body.get("outputs", ())) != set(spec["exports"]):
                     raise ValueError("Roster settlement lacks its exact request and exports")
-                validate(body.get("collection"), body["outputs"], record["request"]["arguments"], workspace)
+                validate(
+                    body.get("collection"), body["outputs"], record["request"]["arguments"], workspace,
+                    max_items=plan.get("swarm_review", {}).get("max_members", DEFAULT_REVIEW_MEMBERS),
+                )
         _apply(outcomes, body)
     last = events[-1]
     return {
@@ -421,6 +531,7 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
         **({"schedule": schedule, "claimed": claimed} if schedule else {}),
         **({"worker": last["body"]} if last["kind"] == WORKER_BLOCKED else {}),
         **({"yielded": last["body"]} if last["kind"] == YIELDED else {}),
+        **({"resumed": last["body"]} if last["kind"] == WORKER_RESUMED else {}),
     }
 
 
@@ -430,7 +541,9 @@ def _state(outcomes: dict) -> str:
         if states & _FAILED:
             return "partial" if "succeeded" in states else "failed"
         return "completed"
-    return "awaiting_approval" if "awaiting_approval" in states else "ready"
+    if "awaiting_approval" in states:
+        return "awaiting_approval"
+    return "recovery_pending" if any(step.get("recovery_pending") for step in outcomes.values()) else "ready"
 
 
 def _require_owner(run: dict) -> None:
@@ -444,7 +557,11 @@ def _expired(record: dict, now: int) -> bool:
 
 
 def _apply(outcomes: dict, body: dict) -> None:
-    outcomes[body["step"]].update({key: value for key, value in body.items() if key != "step"})
+    record = outcomes[body["step"]]
+    if record.get("recovery_pending") and body.get("state") in _COMPLETE:
+        record.pop("recovery_pending")
+        record.pop("reason", None)
+    record.update({key: value for key, value in body.items() if key != "step"})
 
 
 class WorkflowApprovalError(ValueError):
@@ -674,6 +791,9 @@ class Workflows:
         worker_capture=None,
         council_capture=None,
         model_capture=None,
+        review_retry: tuple[str, int] | None = None,
+        council_retry: tuple[str, int] | None = None,
+        model_retry: tuple[str, int] | None = None,
         program_owner=None,
         program_editor=None,
     ) -> dict:
@@ -695,11 +815,30 @@ class Workflows:
             schedule = run.get("schedule")
             if schedule and schedule["due_utc"] > int(time.time()):
                 return run
+            if review_retry:
+                sid, member = review_retry
+                record = run["steps"].get(sid, {})
+                if (run["state"] not in ACTIVE_STATES or not record.get("recovery_pending")
+                        or {"ordinal": member, "state": "provider_outcome_unknown"}
+                        not in record.get("service", {}).get("pending_reviewers", ())):
+                    raise ValueError("Select an unconfirmed provider request from a pending workflow review")
+            if council_retry:
+                sid, sequence = council_retry
+                record = run["steps"].get(sid, {})
+                if (run["state"] not in ACTIVE_STATES or not record.get("recovery_pending")
+                        or not any(item["started_seq"] == sequence
+                                   for item in record.get("service", {}).get("unconfirmed", ()))):
+                    raise ValueError("Select an unconfirmed provider request from a pending workflow Council")
+            if model_retry:
+                sid, number = model_retry
+                if run["state"] not in ACTIVE_STATES or model_retry_number(run["steps"].get(sid, {})) != number:
+                    raise ValueError("Select the displayed retry number from a pending workflow model step")
             if run["state"] not in ACTIVE_STATES:
                 if schedule and run["state"] != "cancelled" and "yielded" not in run:
                     await self._yield_occurrence(writer, run["steps"])
                     return self.show(run_id)
                 return run
+            host = host.for_review(plan.get("swarm_review"))
             if plan["runtime"] != host.digest or (
                 "discovery_runtime" in plan and plan["discovery_runtime"] != host.discovery_digest
             ):
@@ -714,14 +853,19 @@ class Workflows:
                 )
 
             if schedule:
-                if not run["claimed"]:
-                    try:
+                try:
+                    if not run["claimed"]:
                         await writer.record("claim", "workflow.claimed", {})
-                    except JournalConflict:
-                        current = self.show(run_id)
-                        if current["state"] == "cancelled":
-                            return current
-                        raise
+                    elif "yielded" in run:
+                        # The admitted request may consume the funds that made the old yield due.
+                        # Leave a runnable parent receipt before driving native requests.
+                        cursor = run["through_seq"]
+                        await writer.record(f"resume:{cursor}", WORKER_RESUMED, {"yield_seq": cursor})
+                except JournalConflict:
+                    current = self.show(run_id)
+                    if current["state"] == "cancelled":
+                        return current
+                    raise
                 now = int(time.time())
                 for sid, record in outcomes.items():
                     if _expired(record, now):
@@ -795,6 +939,7 @@ class Workflows:
                         record["call_id"],
                         request,
                         capture=council_capture,
+                        **({"retry_request": council_retry[1]} if council_retry and step["id"] == council_retry[0] else {}),
                     )
                 if step["tool"] == REVIEW:
                     return await run_review(
@@ -807,6 +952,7 @@ class Workflows:
                         record["call_id"],
                         request,
                         worker_capture=worker_capture,
+                        **({"retry_member": review_retry[1]} if review_retry and step["id"] == review_retry[0] else {}),
                     )
                 ordinal = None
                 if scheduler:
@@ -814,13 +960,14 @@ class Workflows:
                         ordinal = MAX_STEPS + (ordinals[parent] - 1) * MAX_MAPPED_ITEMS + record["ordinal"]
                     else:
                         ordinal = ordinals[step["id"]]
-                return await run_model(
+                return await run_workflow_model(
                     model_client,
-                    BudgetLedger(self.journal, self.workspace),
-                    run_id,
-                    request,
+                    writer,
+                    step["id"],
+                    record,
                     recovering=recovering,
-                    observation=partial(record_workflow_model, writer, step["id"], record, capture=model_capture),
+                    capture=model_capture,
+                    retry=model_retry[1] if model_retry and step["id"] == model_retry[0] else None,
                     schedule=scheduler.bind(
                         run_id,
                         generation,
@@ -862,10 +1009,10 @@ class Workflows:
             _require_owner(run)
             if (
                 run.get("schedule")
-                and run["through_seq"] == cursor
+                and (run["through_seq"] == cursor or run.get("resumed", {}).get("yield_seq") == cursor)
                 and run["state"] in ACTIVE_STATES
             ):
-                writer.tail = cursor
+                writer.tail = run["through_seq"]
                 try:
                     await writer.record(
                         f"blocked:{cursor}",
@@ -880,7 +1027,16 @@ class Workflows:
     @staticmethod
     async def _yield_occurrence(writer, outcomes):
         waiting = [record for record in outcomes.values() if record["state"] == "awaiting_approval"]
-        grants = sorted({record["search_grant"] for record in waiting if record.get("search_grant")})
+        grants = sorted({
+            record["search_grant"] for record in outcomes.values()
+            if record.get("search_grant") and (record["state"] == "awaiting_approval" or record.get("recovery_pending"))
+        })
+        budgets, required = {}, {}
+        for record in outcomes.values():
+            if waiting_budget := waiting_model_budget(record) or waiting_council_budget(record) or waiting_review_budget(record):
+                budget, limit, amount = waiting_budget
+                budgets[budget] = min(limit, budgets.get(budget, limit))
+                required[budget] = min(amount, required.get(budget, amount))
         await writer.record(
             f"yield:{writer.tail + 1}",
             YIELDED,
@@ -888,6 +1044,7 @@ class Workflows:
                 "state": _state(outcomes),
                 "approval_expiry": min((record["approval_expires_at"] for record in waiting), default=None),
                 **({"waiting_search_grants": grants} if grants else {}),
+                **({"waiting_budget_extensions": budgets, "waiting_budget_funds": required} if budgets else {}),
             },
         )
 
@@ -1026,6 +1183,7 @@ class Workflows:
             elif tool == REVIEW:
                 discovery = None
                 pins = None
+                git_files = None
                 if isinstance(source := step["arguments"]["items"], dict):
                     upstream = source["step"]
                     if not arguments["items"]:
@@ -1047,8 +1205,14 @@ class Workflows:
                     pins = roster_revisions(upstream_record)
                     discovery.update(roster_provenance(upstream_record))
                     search_grant = discovery.get("index", {}).get("search_id")
+                    if arguments.get("source") == "git-head":
+                        git_files = bind_review_git_head(self.workspace, upstream_record)
                 request = await asyncio.to_thread(
                     prepare_review, host, arguments, plan["model"], discovery=discovery, expected_revisions=pins,
+                    profile=plan.get("swarm_review"), review_roles=plan.get("review_roles"),
+                    review_routes=plan.get("review_routes"),
+                    review_engines=plan.get("review_engines"),
+                    git_files=git_files,
                 )
             elif tool == PRESENT:
                 request = await asyncio.to_thread(prepare_present, host, arguments)
@@ -1274,11 +1438,34 @@ class Workflows:
             await self._save(writer, outcomes, sid, "finished", **collect_results(step, children))
 
     async def _execute_service(self, writer, outcomes, step, service_step, *, recovering):
-        result = await service_step(step, outcomes[step["id"]], recovering)
+        sid = step["id"]
+        record = outcomes[sid]
+        result = await service_step(step, record, recovering)
+        if result.get("recovery_pending"):
+            grant = record.get("search_grant")
+            if step["tool"] in {COUNCIL, REVIEW} and grant and await asyncio.to_thread(
+                inactive_search_grants, writer.journal, writer.workspace, (grant,),
+            ):
+                service = result["service"]
+                unsent = result["reason"] in {COUNCIL_BUDGET_WAIT, REVIEW_BUDGET_WAIT} and not service.get("prior_unconfirmed")
+                await self._save(
+                    writer, outcomes, sid, "finished", reason=_SEARCH_REVOKED,
+                    state="failed" if unsent else "unconfirmed", service=service,
+                )
+                return
+            if any(record.get(key) != value for key, value in result.items()):
+                body = {"step": sid, **result}
+                await writer.record(f"recovery_pending:{sid}:{writer.tail + 1}", "step.recovery_pending", body)
+                _apply(outcomes, body)
+            return
+        if step["tool"] == REVIEW and result.get("reason") == _SEARCH_REVOKED:
+            if prior := record.get("service", {}).get("prior_unconfirmed"):
+                result["state"] = "unconfirmed"
+                result["service"]["prior_unconfirmed"] = prior
         value = result.pop("value", None)
         if value is not None:
             result["outputs"] = {key: value[key] for key in step["exports"]}
-        await self._save(writer, outcomes, step["id"], "finished", **result)
+        await self._save(writer, outcomes, sid, "finished", **result)
 
     async def _recover(self, writer, host, outcomes, step, record):
         request, sid, tool = record["request"], step["id"], step["tool"]
@@ -1367,9 +1554,9 @@ class Workflows:
                 reason=(result.get("error") or payload.get("error") or "tool_failed")[:1024],
             )
             return
-        await self._settle(writer, outcomes, step, payload, recovery=recovery)
+        await self._settle(writer, outcomes, step, payload, recovery=recovery, discovery_limit=host.discovery_limit)
 
-    async def _settle(self, writer, outcomes, step, payload, *, recovery):
+    async def _settle(self, writer, outcomes, step, payload, *, recovery, discovery_limit=DEFAULT_REVIEW_MEMBERS):
         if step["tool"] == READ and "text" in step["exports"]:
             payload = {
                 **payload,
@@ -1390,7 +1577,10 @@ class Workflows:
             return
         tool = step["tool"]
         if validate := _ROSTER_RECEIPTS.get(tool):
-            validate(payload.get("collection"), outputs, outcomes[step["id"]]["request"]["arguments"], self.workspace)
+            validate(
+                payload.get("collection"), outputs, outcomes[step["id"]]["request"]["arguments"], self.workspace,
+                max_items=discovery_limit,
+            )
         await self._save(
             writer,
             outcomes,

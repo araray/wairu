@@ -10,7 +10,7 @@ from importlib.util import find_spec
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.coding_pool import CodingPool
-from wairu.sessions.darwin_attempts import native_context_receipts
+from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
 from wairu.sessions.darwin_retry import provider_request_digest
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.spending import BudgetLedger, _has_table
@@ -19,6 +19,7 @@ from wairu.sessions.trace_provider import valid_native_input
 PARENT_SPEND = "darwin_parent_spend"
 PARENT_ATTEMPT = "darwin_parent_attempt"
 PARENT_REJECTION = "darwin_parent_rejection"
+POOL_INPUT_EXHAUSTED = "darwin_pool_input_exhausted"
 _PROOFS = "darwin_guarded_replies"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
@@ -33,7 +34,7 @@ def guarded_reply_limit(config):
 def validate_parent_spend(scope, route, config):
     common = {"budget", "adapter", "destination", "quote", "max_bytes"}
     pooled = {"pool", "pool_output_limit", "pool_provider_scopes", "routing_settings"}
-    if (not isinstance(scope, dict) or scope.keys() not in (common, common | pooled)
+    if (not isinstance(scope, dict) or scope.keys() not in (common, common | pooled, common | pooled | {"input_limit_failover"})
             or not isinstance(scope["budget"], str) or not re.fullmatch(r"[0-9a-f]{32}", scope["budget"])
             or not isinstance(scope["adapter"], str) or not scope["adapter"]
             or not isinstance(scope["destination"], str) or not _DIGEST.fullmatch(scope["destination"])
@@ -49,6 +50,8 @@ def validate_parent_spend(scope, route, config):
             or not quote["input_limit"] or not quote["output_limit"]):
         raise ValueError("Invalid recorded Darwin parent spending tariff.")
     if "pool" in scope:
+        if "input_limit_failover" in scope and (scope["input_limit_failover"] is not True or not phase_input_limit(config)):
+            raise ValueError("Guarded Darwin input fallback requires a recorded input cap.")
         pool = _pool(scope)
         scopes = scope["pool_provider_scopes"]
         if (not pool.destination_bindings() or not isinstance(scopes, dict)
@@ -137,7 +140,9 @@ def parent_recovery_status(recording):
     return {"number": binding["number"], "phase": binding["phase"], "charge_state": state, "reply_saved": saved,
             "model": route["quote"]["model"], "instance": route["quote"]["configured_instance"],
             **({"offer": binding["offer"], "rejected_before_reply": binding["number"] in recording.parent_rejections}
-               if "pool" in scope else {})}
+               if "pool" in scope else {}),
+            **({"local_input_refused": True} if scope.get("input_limit_failover") and binding["number"] in recording.input_preflights
+               else {})}
 
 
 def _quote_route(client, provider, model, cap, stream):
@@ -184,10 +189,14 @@ def prepare_parent_pool(client, recording, route, budget, config, *, stream, nam
         raise ValueError("The installed llmcore cannot recover a guarded pool over prepared Darwin phases.")
     guard = _ledger(recording).bind(budget, _owner(recording))
     pool = CodingPool.preview(client, name, guard.output_limit, bind_destinations=True, stream=stream)
+    settings = client.routing.settings()
     scope = {"budget": budget, **_offer_scope(pool.offers[0]), "pool": asdict(pool),
              "max_bytes": guarded_reply_limit(config), "pool_output_limit": guard.output_limit,
              "pool_provider_scopes": _provider_scopes(client, pool),
-             "routing_settings": contract_digest(client.routing.settings())}
+             "routing_settings": contract_digest(settings)}
+    if (phase_input_limit(config) and settings.get("reroute_on_context_overflow")
+            and getattr(client.routing, "supports_prepared_input_failover", False)):
+        scope["input_limit_failover"] = True
     validate_parent_spend(scope, route, config)
     return scope
 
@@ -209,11 +218,14 @@ class DarwinParentSpending:
         self._writer = recording.writer
         self._quote = SpendQuote(**self._scope["quote"])
         self.pool = _pool(self._scope) if "pool" in self._scope else None
+        self.input_limit_failover = self._scope.get("input_limit_failover", False)
         cap = self._scope.get("pool_output_limit", self._quote.output_limit)
         self._guard = self._ledger.bind(self._scope["budget"], _owner(recording), output_limit=cap)
         if self.pool is not None:
             if not callable(getattr(client.routing, "execute_prepared_guarded_pool", None)):
                 raise ValueError("The installed llmcore cannot recover the recorded Darwin parent pool.")
+            if self.input_limit_failover and not getattr(client.routing, "supports_prepared_input_failover", False):
+                raise ValueError("The installed llmcore cannot recover the recorded Darwin input fallback.")
             self.pool.require_current(client, cap, stream=stream)
             if (self._scope["pool_provider_scopes"] != _provider_scopes(client, self.pool)
                     or self._scope["routing_settings"] != contract_digest(client.routing.settings())):
@@ -225,6 +237,7 @@ class DarwinParentSpending:
             self._replay = deque(binding for number, binding in recording.parent_attempts.items()
                                  if number > recording.parent_phase_anchor and (
                                      recording.attempts[number]["outcome"] in ("started", "unconfirmed", "completed")
+                                     or (self.input_limit_failover and number in recording.input_preflights)
                                      or self._ledger.attempt_state_in(db, self._scope["budget"], self._guard.owner, binding["key"])
                                      is not None
                                  ))
@@ -267,6 +280,22 @@ class DarwinParentSpending:
     def provider(self, instance):
         return self._client.get_provider(instance)
 
+    def output_limit(self, binding):
+        return _route_scope(self._scope, binding)["quote"]["output_limit"]
+
+    def check_input_refusal(self, binding, db):
+        if self._ledger.attempt_state_in(db, self._scope["budget"], self._guard.owner, binding["key"]) is not None:
+            raise ValueError("A local Darwin input refusal cannot have a spending admission.")
+
+    async def stop_input_fallback(self, refusal):
+        proof = self._recording.last_input_preflight()
+        if proof is None or proof["rejection"] != refusal:
+            raise ValueError("The Darwin input fallback did not end at its saved refusal.")
+        latest = self._recording.require_pool_input_exhaustion(proof["attempt"])
+        await self._recording.checkpoint(session_id=self._recording.session_id,
+                                         extra={POOL_INPUT_EXHAUSTED: proof["attempt"]},
+                                         before_insert=partial(self.check_input_refusal, latest))
+
     def already_completed(self, binding):
         return self._recording.attempts[binding["number"]]["outcome"] == "completed"
 
@@ -301,7 +330,7 @@ class DarwinParentSpending:
             wire = {**receipt(), **wire}
         return {**options, **wire}
 
-    async def dispatch_pool(self, wire, runner, *, rejected):
+    async def dispatch_pool(self, wire, runner, *, rejected, input_rejections):
         from llmcore.providers.base import adapter_name
         from llmcore.routing.models import RoutingRequest
         from llmcore.routing.reservations import SpendError
@@ -329,6 +358,7 @@ class DarwinParentSpending:
 
         result = await self._client.routing.execute_prepared_guarded_pool(
             self.pool.name, request, select, rejected_members=tuple(rejected), served_member=self._last_served,
+            **({"input_limit_failover": True, "input_rejections": tuple(input_rejections)} if self.input_limit_failover else {}),
         )
         return result.value
 
@@ -439,9 +469,12 @@ class DarwinParentSpending:
             raise DarwinStop("guarded_reply_unconfirmed", str(exc)) from None
 
     async def recover(self, adapter, instance, model, phase, wire, iteration, *, steering=None):
+        from llmcore.context.recovery import LocalInputLimitRejection
+
         from wairu.sessions.darwin_stream import DarwinStop
 
         rejected = []
+        input_rejections = []
         while self._replay:
             binding = self._replay[0]
             number = binding["number"]
@@ -450,15 +483,22 @@ class DarwinParentSpending:
             if binding != self.binding(number, adapter, instance, model, phase, wire, iteration,
                                        offer=binding.get("offer"), options=binding.get("options")):
                 raise DarwinStop("guarded_parent_changed", "The rebuilt Darwin phase differs from its recorded input.")
+            if self.input_limit_failover and (proof := self._recording.input_preflights.get(number)):
+                state, reply, _ = await asyncio.to_thread(self._read, binding)
+                if state is not None or reply is not None:
+                    raise DarwinStop("guarded_parent_changed", "A local input refusal has an unexpected provider admission.")
+                input_rejections.append(LocalInputLimitRejection(**proof["rejection"]))
+                self._replay.popleft()
+                continue
             if number not in self._recording.parent_rejections:
                 response, native_input = await self.confirmed(binding, recover=True)
                 self._replay.popleft()
                 # A phase that already wrote its outcome cannot record a second input sample.
                 if self._recording.attempts[number]["outcome"] != "started":
                     native_input = None
-                return binding, response, native_input, rejected
+                return binding, response, native_input, rejected, input_rejections
             await asyncio.to_thread(self._verify_rejection, binding)
             _, selected_instance, selected_model = self.route(binding)
             rejected.append((selected_instance, selected_model))
             self._replay.popleft()
-        return None, None, None, rejected
+        return None, None, None, rejected, input_rejections

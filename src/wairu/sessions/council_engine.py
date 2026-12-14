@@ -38,10 +38,13 @@ async def darwin_ballot(client, seat, question, brief, system, seat_seconds, gua
     phases = []
     latest = {"requested": seat.target, "resolved": None}
     managed = bool(seat.openrouter_quote)
+    budget_waits = budget_wait_ms = 0
 
     async def send(prompt, instructions, started, response_format=None):
-        nonlocal latest
+        nonlocal latest, budget_waits, budget_wait_ms
         latest = await request(prompt, instructions, started, response_format)
+        budget_waits += latest.get("budget_waits", 0)
+        budget_wait_ms += latest.get("budget_wait_ms", 0)
         return latest
 
     async def observe(kind, body):
@@ -97,4 +100,5 @@ async def darwin_ballot(client, seat, question, brief, system, seat_seconds, gua
         latest.pop("phase_attempt", None)
         latest["budget_owner"] = guard.owner
     return {**latest, "status": status, "usage": _model_usage([row["usage"] for row in phases]),
-            "engine": "darwin", "engine_phases": phases}
+            "engine": "darwin", "engine_phases": phases,
+            **({"budget_waits": budget_waits, "budget_wait_ms": budget_wait_ms} if budget_waits else {})}

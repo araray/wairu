@@ -17,6 +17,12 @@ from wairu.sessions.coding_program_contract import (
 )
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.program_sandbox import MAX_PROGRAM_BYTES
+from wairu.sessions.workflow_review_policy import (
+    DEFAULT_REVIEW_MEMBERS,
+    PEER_WAIT,
+    STREAM_IDLE,
+    validate_review_profile,
+)
 
 MAX_STEPS = 32
 MAX_DEFINITION_BYTES = 128 * 1024
@@ -33,9 +39,16 @@ COUNCIL = "council.review"
 PROGRAM = "program.run"
 MAX_PROGRAM_CALLS = 16
 MAX_PLAN_PROGRAM_CALLS = 128
-MAX_REVIEW_MEMBERS = 16
 MAPPED_FILE_TOOLS = frozenset({READ, PATCH, PRESENT})
 MAPPED_MODEL_TOOLS = frozenset({ASK, COUNCIL})
+COUNCIL_POLICY_PLAN_VERSION = 16
+SWARM_PROFILE_PLAN_VERSION = 17
+SWARM_BUDGET_WAIT_PLAN_VERSION = 18
+SWARM_ROLE_PLAN_VERSION = 19
+SWARM_ROUTE_PLAN_VERSION = 20
+SWARM_ENGINE_PLAN_VERSION = 21
+SWARM_SOURCE_PLAN_VERSION = 22
+SWARM_STREAM_IDLE_PLAN_VERSION = 23
 COLLECTION_OUTPUTS = {"count": int, "items": list, "text": str}
 MAX_MAPPED_ITEMS = 16
 MAX_MAPPED_CALLS = 128
@@ -77,7 +90,15 @@ REVIEW_ARGUMENTS = {
     "description": {"type": "string", "required": True},
     "prompt_template": {"type": "string", "required": True},
     "items": {"type": "array", "required": True},
+    "role": {"type": "string"},
+    "member_roles": {"type": "array"},
+    "route": {"type": "string"},
+    "member_routes": {"type": "array"},
+    "engine": {"type": "string"},
+    "member_engines": {"type": "array"},
+    "source": {"type": "string"},
 }
+REVIEW_SELECTORS = {"role", "member_roles", "route", "member_routes", "engine", "member_engines", "source"}
 PRESENT_ARGUMENTS = {
     "path": {"type": "string", "required": True},
     "label": {"type": "string"},
@@ -87,6 +108,7 @@ COUNCIL_ARGUMENTS = {
     "question": {"type": "string", "required": True},
     "options": {"type": "array", "required": True},
     "evidence": {"type": "string"},
+    "require_recommendation": {"type": "boolean"},
 }
 PROGRAM_ARGUMENTS = {
     "path": {"type": "string", "required": True},
@@ -247,7 +269,9 @@ def _discovery_roster(value, graph, dependencies):
 
 def plan_version(
     steps: list[dict], *, model: bool, jobs: int = 1,
-    program_owner: dict | None = None, program_editor: str | None = None,
+    program_owner: dict | None = None, program_editor: str | None = None, council: dict | None = None,
+    swarm_review: dict | None = None,
+    review_roles: dict | None = None, review_routes: dict | None = None, review_engines: dict | None = None,
 ) -> int:
     if type(jobs) is not int or not 1 <= jobs <= MAX_WORKFLOW_JOBS:
         raise ValueError(f"Workflow concurrency must be between 1 and {MAX_WORKFLOW_JOBS}")
@@ -260,6 +284,50 @@ def plan_version(
         if program_editor == VERSIONED_PROGRAM_EDITOR:
             return ACP_VERSIONED_PROGRAM_WORKFLOW_VERSION
         return ACP_PROGRAM_WORKFLOW_VERSION if program_editor else PROGRAM_WORKFLOW_VERSION
+    if swarm_review is not None:
+        if REVIEW not in tools or not model:
+            raise ValueError("Workflow Swarm capacity requires a review step and model authority")
+        validate_review_profile(swarm_review)
+    stream_idle = swarm_review is not None and STREAM_IDLE in swarm_review
+    role_steps = any(step["tool"] == REVIEW and {"role", "member_roles"} & step["arguments"].keys() for step in steps)
+    if role_steps or review_roles is not None:
+        if (not role_steps or not model or not isinstance(review_roles, dict)
+                or review_roles.keys() != {"system", "bindings"}
+                or not isinstance(review_roles["system"], str) or not review_roles["system"].strip()
+                or not isinstance(review_roles["bindings"], dict)):
+            raise ValueError("Workflow review roles require a pinned Grimoire catalog")
+    route_steps = any(step["tool"] == REVIEW and {"route", "member_routes"} & step["arguments"].keys() for step in steps)
+    if route_steps or review_routes is not None:
+        if REVIEW not in tools or not model or not isinstance(review_routes, dict) or not review_routes:
+            raise ValueError("Workflow reviewer routes require pinned model grants")
+    engine_steps = any(step["tool"] == REVIEW and {"engine", "member_engines"} & step["arguments"].keys() for step in steps)
+    source_steps = any(step["tool"] == REVIEW and "source" in step["arguments"] for step in steps)
+    if engine_steps or review_engines is not None:
+        if (not engine_steps or not model or not isinstance(review_engines, dict)
+                or "lite" not in review_engines or review_engines["lite"] is not None
+                or review_engines.keys() - {"lite", "darwin"}
+                or ("darwin" in review_engines and (
+                    not isinstance(review_engines["darwin"], dict)
+                    or review_engines["darwin"].get("workflow_reader") is not True
+                ))):
+            raise ValueError("Workflow reviewer engines require pinned engine bindings")
+        if not stream_idle:
+            return SWARM_SOURCE_PLAN_VERSION if source_steps else SWARM_ENGINE_PLAN_VERSION
+    if stream_idle:
+        return SWARM_STREAM_IDLE_PLAN_VERSION
+    if source_steps:
+        return SWARM_SOURCE_PLAN_VERSION
+    if review_routes is not None:
+        return SWARM_ROUTE_PLAN_VERSION
+    if role_steps:
+        return SWARM_ROLE_PLAN_VERSION
+    if swarm_review is not None:
+        return SWARM_BUDGET_WAIT_PLAN_VERSION if PEER_WAIT in swarm_review else SWARM_PROFILE_PLAN_VERSION
+    if COUNCIL in tools and (
+        "generation_policy" in (council or {}).get("roster", {})
+        or any(step["tool"] == COUNCIL and "require_recommendation" in step["arguments"] for step in steps)
+    ):
+        return COUNCIL_POLICY_PLAN_VERSION
     if PROGRAM in tools:
         return 12
     if any("for_each" in step and step["tool"] in MAPPED_MODEL_TOOLS for step in steps):
@@ -295,6 +363,31 @@ def program_call_limit(steps):
     if limit > MAX_PLAN_PROGRAM_CALLS:
         raise ValueError(f"A workflow can reserve at most {MAX_PLAN_PROGRAM_CALLS} program calls")
     return limit
+
+
+def _review_selectors(arguments, inputs, graph, dependencies, limit, *, field):
+    member_field = f"member_{field}s"
+    if field in arguments:
+        if member_field in arguments:
+            raise ValueError(f"Use either {field} or {member_field} in a workflow review")
+        selectors = [arguments[field]]
+    elif member_field in arguments:
+        selectors = arguments[member_field]
+        items = arguments["items"]
+        if (not isinstance(selectors, list) or not 1 <= len(selectors) <= limit
+                or (isinstance(items, list) and len(selectors) != len(items))):
+            raise ValueError(f"{member_field} requires one {field} or null per reviewed file")
+    else:
+        return None
+    selected = []
+    for value in selectors:
+        if value is None and member_field in arguments:
+            continue
+        if ((isinstance(value, dict) and "step" in value)
+                or _value_type(value, inputs, graph, dependencies) is not str):
+            raise ValueError(f"Workflow reviewer {field}s must come from the ritual or operator inputs")
+        selected.append(bound_value(value, inputs, {}))
+    return selected
 
 
 def _program_arguments(step, tools, inputs, graph, dependencies):
@@ -334,6 +427,10 @@ def compile_workflow(
     runtime: str,
     model: dict | None = None,
     council: dict | None = None,
+    swarm_review: dict | None = None,
+    enroll_review_roles=None,
+    enrolled_review_routes: dict | None = None,
+    enroll_review_engines=None,
     jobs: int = 1,
     discovery_runtime: str | None = None,
     program_runtime: dict | None = None,
@@ -363,6 +460,9 @@ def compile_workflow(
     if discovery and not discovery_runtime:
         raise ValueError("File discovery requires a configured workflow search policy")
     review = any(step["tool"] == REVIEW for step in graph.values())
+    if swarm_review is not None:
+        validate_review_profile(swarm_review)
+    review_limit = DEFAULT_REVIEW_MEMBERS if swarm_review is None else swarm_review["max_members"]
     if model is not None and not (review or any(step["tool"] == ASK for step in graph.values())):
         raise ValueError("Model authority requires a model.ask or swarm.review workflow step")
     mapped_model = any("item_budget_nusd" in step for step in graph.values())
@@ -371,6 +471,7 @@ def compile_workflow(
     if council is not None and not any(step["tool"] == COUNCIL for step in graph.values()):
         raise ValueError("Council authority requires a council.review workflow step")
     ranks = {name: index for index, name in enumerate(graph)}
+    selectors = {}
     for step in graph.values():
         dependencies = set(step["needs"])
         schema = schemas[step["tool"]]
@@ -378,15 +479,34 @@ def compile_workflow(
             _program_arguments(step, tools, inputs, graph, dependencies)
         if "for_each" in step:
             _discovery_roster(step["for_each"], graph, dependencies)
+        if step["tool"] == REVIEW:
+            if "source" in step["arguments"]:
+                mode = step["arguments"]["source"]
+                if isinstance(mode, dict) and set(mode) == {"input"}:
+                    _value_type(mode, inputs, graph, dependencies)
+                    mode = bound_value(mode, inputs, {})
+                if mode not in ("worktree", "git-head"):
+                    raise ValueError("A workflow review source must be worktree or git-head")
+                roster = step["arguments"]["items"]
+                if mode == "git-head":
+                    _discovery_roster(roster, graph, dependencies)
+                    if graph[roster["step"]]["tool"] != GIT_CHANGED:
+                        raise ValueError("A git-head review requires a git.changed_files roster")
+            for field in ("role", "route", "engine"):
+                choices = _review_selectors(step["arguments"], inputs, graph, dependencies, review_limit, field=field)
+                if choices is not None:
+                    selectors.setdefault(field, set()).update(choices)
         for name, value in (() if step["tool"] == PROGRAM else step["arguments"].items()):
             if "for_each" in step and name == map_argument(step["tool"]):
                 continue
+            if step["tool"] == REVIEW and name in REVIEW_SELECTORS:
+                continue
             if step["tool"] == REVIEW and name == "items":
                 if isinstance(value, list):
-                    if not 2 <= len(value) <= MAX_REVIEW_MEMBERS or any(
+                    if not 2 <= len(value) <= review_limit or any(
                         _value_type(item, inputs, graph, dependencies) is not str for item in value
                     ):
-                        raise ValueError("A fixed review roster needs 2 to 16 string items")
+                        raise ValueError(f"A fixed review roster needs 2 to {review_limit} string items")
                 else:
                     _discovery_roster(value, graph, dependencies)
                 continue
@@ -431,11 +551,11 @@ def compile_workflow(
                 )
             if (
                 step["tool"] == COUNCIL
-                and name == "question"
+                and name in {"question", "require_recommendation"}
                 and isinstance(value, dict)
                 and "step" in value
             ):
-                raise ValueError("A council question must come from the ritual or operator inputs")
+                raise ValueError(f"Council {name} must come from the ritual or operator inputs")
         _condition(step["when"], inputs, graph, dependencies)
         if not dependencies <= graph.keys():
             raise ValueError(f"Step {step['id']} has an unknown dependency")
@@ -452,9 +572,45 @@ def compile_workflow(
         ordered.extend(graph[name] for name in ready)
         sorter.done(*ready)
     maximum_program_calls = program_call_limit(ordered)
+    review_roles = None
+    if "role" in selectors:
+        if enroll_review_roles is None:
+            raise ValueError("Workflow review roles require the configured Grimoire catalog")
+        review_roles = enroll_review_roles(sorted(selectors["role"]))
+    review_routes = None
+    if "route" in selectors or enrolled_review_routes:
+        from wairu.sessions.swarm_routes import (
+            MemberRoute,
+            canonical_worker_route,
+            read_member_route,
+        )
+        from wairu.sessions.workflow_models import workflow_member_route
+
+        default = workflow_member_route(model).grant
+        wanted = {canonical_worker_route(route) for route in selectors.get("route", ())}
+        wanted.add(default)
+        candidates = enrolled_review_routes or {}
+        if missing := wanted - candidates.keys():
+            raise ValueError(f"Enroll each additional reviewer route with --review-route ({', '.join(sorted(missing))})")
+        review_routes = {grant: candidates[grant] for grant in sorted(wanted)}
+        for grant, packet in review_routes.items():
+            route = read_member_route(packet)
+            if not isinstance(route, MemberRoute) or route.grant != grant or not route.destination_revision:
+                raise ValueError("Workflow reviewer routes require exact native destinations")
+    review_engines = None
+    if "engine" in selectors:
+        if selectors["engine"] - {"lite", "darwin"}:
+            raise ValueError("Choose lite or darwin for a workflow reviewer engine")
+        review_engines = {"lite": None}
+        if "darwin" in selectors["engine"]:
+            if enroll_review_engines is None:
+                raise ValueError("Darwin workflow reviewers require the hosted engine")
+            review_engines["darwin"] = enroll_review_engines()
     plan = {
         "version": plan_version(
             ordered, model=model is not None, jobs=jobs, program_owner=program_owner, program_editor=program_editor,
+            council=council, swarm_review=swarm_review, review_roles=review_roles, review_routes=review_routes,
+            review_engines=review_engines,
         ),
         "ritual": ritual.id,
         "ritual_version": ritual.version,
@@ -464,6 +620,10 @@ def compile_workflow(
         "steps": ordered,
         **({"model": model} if model is not None else {}),
         **({"council": council} if council is not None else {}),
+        **({"swarm_review": swarm_review} if swarm_review is not None else {}),
+        **({"review_roles": review_roles} if review_roles is not None else {}),
+        **({"review_routes": review_routes} if review_routes is not None else {}),
+        **({"review_engines": review_engines} if review_engines is not None else {}),
         **({"jobs": jobs} if jobs > 1 else {}),
         **({"discovery_runtime": discovery_runtime} if discovery else {}),
         **({"maximum_mapped_calls": maximum_mapped_calls} if maximum_mapped_calls else {}),

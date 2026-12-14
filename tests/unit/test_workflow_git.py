@@ -7,6 +7,7 @@ from tests.unit.test_workflows import plan, step
 from wairu.git_environment import repository_environment
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.workflow_git import prepare_git_roster, read_review_git_blob
 from wairu.sessions.workflow_plan import GIT_CHANGED, READ, REVIEW
 from wairu.sessions.workflows import Workflows, WorkflowTools
 
@@ -46,6 +47,19 @@ def repo_history(repo, *, object_format="sha1"):
 def compare(base, head, **extra):
     return step("changes", GIT_CHANGED, {"base": base, "head": head, **extra},
                 exports=["files", "count", "base", "head", "omitted"])
+
+
+async def test_workflow_git_reader_uses_the_approved_linked_worktree_git_directory(tmp_path):
+    repo = tmp_path / "project"
+    _, base, head = repo_history(repo)
+    checkout = tmp_path / "review-checkout"
+    git(repo, "worktree", "add", "--detach", str(checkout), head)
+    host = await WorkflowTools.load(checkout, {})
+    plan = await prepare_git_roster(host, {"base": base, "head": head})
+    source = {key: plan["arguments"][key] for key in ("repository", "git_dir")}
+    source.update(head=head, blob=git(repo, "rev-parse", f"{head}:src/b.txt"))
+    (checkout / "src" / "b.txt").unlink()
+    assert await read_review_git_blob(source, byte_revision(b"head B\n")) == b"head B\n"
 
 
 @pytest.mark.parametrize("object_format", ["sha1", "sha256"])

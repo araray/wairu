@@ -20,45 +20,45 @@ from wairu.sessions.recorded_provider import (
 from wairu.sessions.trace_catalog import workflow_model_captures_in
 from wairu.sessions.trace_context import context_packing_rows
 from wairu.sessions.workflow_maps import workflow_call_id
-from wairu.sessions.workflow_parent import workflow_effect, workflow_start_receipts
-from wairu.sessions.workflow_plan import ASK
+from wairu.sessions.workflow_model_recovery import MODEL_RETRY, model_start_receipts
+from wairu.sessions.workflow_parent import workflow_effect
 
 logger = logging.getLogger(__name__)
 _REQUEST_POSITION = 0  # Each model.ask invocation has one pinned logical request.
 
 
-def _receipts(db, workspace, run, step, record, *, live=False):
+def _receipts(db, workspace, run, step, record, sequence=None, *, live=False):
     call_id, request = record["call_id"], record["request"]
     if call_id != workflow_call_id(run, step) or call_id != request["completion_key"]:
         raise ValueError("Model observation differs from the workflow call")
-    _, start, approval = workflow_start_receipts(
-        db, workspace, workflow_effect(run, step, call_id, request), tool=ASK, live=live,
+    return model_start_receipts(
+        db, workspace, workflow_effect(run, step, call_id, request), sequence, live=live,
     )
-    return start, approval
 
 
-async def _workflow_start(writer, step, record):
+async def _workflow_start(writer, step, record, sequence):
     def read():
         with writer.journal.transaction(timeout=0.25) as db:
             db.execute("BEGIN")
-            return _receipts(db, writer.workspace, writer.id, step, record, live=True)
+            return _receipts(db, writer.workspace, writer.id, step, record, sequence, live=True)
 
     return await asyncio.to_thread(read)
 
 
 @asynccontextmanager
-async def record_workflow_model(writer, step, record, *, capture=None):
+async def record_workflow_model(writer, step, record, *, capture=None, sequence=None):
     """Observe a new dispatch. Local adoption never creates another observation."""
     try:
-        start, approval = await _workflow_start(writer, step, record)
+        start, approval = await _workflow_start(writer, step, record, sequence)
     except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
         logger.debug("Workflow model observation unavailable (%s)", type(exc).__name__)
         yield None, None
         return
     scope = _scope(writer.id, step, record, start, approval)
     target = capture(writer, scope, workflow_effect(writer.id, step, record["call_id"], record["request"])) if capture else nullcontext()
+    kind = MODEL_RETRY if sequence is not None else "step.started"
     async with (
-        record_provider_outcomes(writer, _REQUEST_POSITION, start, start_kind="step.started", prepared_counts=True) as observer,
+        record_provider_outcomes(writer, _REQUEST_POSITION, start, start_kind=kind, prepared_counts=True) as observer,
         target as trace,
     ):
         yield observer, trace
@@ -73,7 +73,7 @@ def workflow_model_scope_in(db, workspace, run, step, record, through):
     if record["state"] in {"pending", "awaiting_approval", "approved", "denied", "skipped"} or "call_id" not in record:
         return None
     try:
-        start, approval = _receipts(db, workspace, run, step, record)
+        start, approval = _receipts(db, workspace, run, step, record, record.get("model_attempt", {}).get("sequence"))
     except (KeyError, TypeError, ValueError):
         return None
     return _scope(run, step, record, start, approval) if start <= through else None
@@ -85,7 +85,8 @@ def workflow_model_activity_in(db, scope, record):
     )
     service = record.get("service", {})
     usage = {}
-    if isinstance(service, dict) and service.get("attempt") == record["call_id"]:
+    attempt = record.get("model_attempt", {}).get("attempt", record["call_id"])
+    if isinstance(service, dict) and service.get("attempt") == attempt:
         usage = {key: value for key in ("prompt_tokens", "completion_tokens")
                  if type(value := service.get(key)) is int and 0 <= value < 2**63}
     if observed is None and not usage:

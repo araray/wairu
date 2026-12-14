@@ -14,6 +14,121 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 
 
+@pytest.mark.parametrize("fallback_policy", ["recover", "ceiling", "disabled"])
+def test_guarded_darwin_pool_preserves_an_unsent_input_refusal(tmp_path, fallback_policy):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "artifact.txt"
+    primary, alternate = Script(), Script()
+    calls = []
+
+    def respond(body, member):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            calls.append((member, "plan"))
+            return "1. Write the artifact.\n2. Report the outcome."
+        assert member == "alternate"
+        if not target.exists():
+            calls.append((member, "write"))
+            return "pool-write", "write_file", {"path": target.name, "content": "Verified output\n"}
+        if "You are a reflective AI agent" in messages:
+            calls.append((member, "reflect"))
+            return "STEP_COMPLETED: yes\nPROGRESS: 0.90"
+        calls.append((member, "answer"))
+        return "Final Answer: The artifact is ready."
+
+    primary.answer = lambda body: respond(body, "primary")
+    alternate.answer = lambda body: respond(body, "alternate")
+    marker = tmp_path / "preflight-on-disk"
+    launcher = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_attempts import FlyDarwinAttempts
+
+finish = FlyDarwinAttempts.finish
+async def checkpoint(self, number, record, **kwargs):
+    await finish(self, number, record, **kwargs)
+    if 'input_refusal' in record:
+        Path({str(marker)!r}).touch()
+        await asyncio.Event().wait()
+
+FlyDarwinAttempts.finish = checkpoint
+main()
+"""]
+    with replacement.serve(primary) as first, replacement.serve(alternate) as second:
+        env, profile = profile_for(tmp_path, first)
+        with profile.open("a") as config:
+            config.write(f"""
+max_phase_input_tokens=20000
+headless_stream_decision_bytes=4096
+[providers.primary]
+type="kimi"
+base_url="{first}/v1"
+default_model="moonshot-v1-8k"
+responses_api="never"
+api_key="{replacement.KEY}"
+[providers.alternate]
+type="deepseek"
+base_url="{second}/v1"
+default_model="{replacement.MODEL}"
+thinking="disabled"
+api_key="{replacement.KEY}"
+[routing]
+reroute_on_context_overflow={str(fallback_policy != "disabled").lower()}
+[routing.pools.parent]
+strategy="priority"
+affinity="session"
+max_attempts={1 if fallback_policy == "ceiling" else 2}
+targets=["primary:moonshot-v1-8k", "alternate:{replacement.MODEL}"]
+""")
+        ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
+        budget = ledger.create(1_000_000_000, 256)
+        prompt = "Write the original artifact once. " + "Preserve every existing property of the result. " * 350
+        common = ["--engine", "darwin", "--record-turn", "--budget", budget, "--pool", "parent",
+                  "--allowed-tools", "write_file", "-p", prompt]
+
+        def run(*args):
+            return invoke(workspace, env, profile, *args, timeout=90)
+
+        if fallback_policy == "recover":
+            turn = cut(workspace, env, profile, [*common, "--output-format", "jsonl"], marker.is_file, cli=launcher, timeout=90)
+        else:
+            stopped = run(*common, "--output-format", "json")
+            assert stopped.returncode != 0, stopped.stdout
+            result = json.loads(stopped.stdout)
+            assert result["termination_reason"] == "context_input_limit", stopped.stderr
+            turn = result["turn_id"]
+        assert calls == [("primary", "plan")] and not target.exists()
+        before = ledger.status(budget, attempts=True)["attempts"]
+        assert len(before) == 1 and before[0]["state"] == "settled"
+        status = run("turn", "recovery", turn, "--json")
+        assert status.returncode == 0, status.stderr
+        report = json.loads(status.stdout)
+        refusal = report["last_context_preflight"]
+        assert refusal["request_not_sent"] and refusal["attempt"] == 2
+        assert refusal["phase"] == "think" and refusal["rejection"]["instance"] == "primary"
+        assert refusal["rejection"]["input_tokens"] > refusal["rejection"]["input_limit"] == 8192 - 256
+        if fallback_policy != "recover":
+            assert report["recovery"]["kind"] == "inspect"
+            assert (report.get("pool_input_exhausted_at") == 2) is (fallback_policy == "ceiling")
+            assert run("--resume-turn", turn).returncode != 0 and not alternate.requests
+            return
+        assert report["recovery"]["kind"] == "recover_pool_fallback"
+        assert report["parent_phase"]["local_input_refused"] is True
+        resumed = run("--resume-turn", turn, "--output-format", "json")
+        assert resumed.returncode == 0, (resumed.stdout, resumed.stderr)
+        result = json.loads(resumed.stdout)
+        assert result["last_context_preflight"] == refusal
+        assert result["response"] == "The artifact is ready." and target.read_text() == "Verified output\n"
+        assert calls.count(("primary", "plan")) == calls.count(("alternate", "write")) == 1
+        assert len(primary.requests) == 1 and not primary.failures and not alternate.failures
+        charges = ledger.status(budget, attempts=True)["attempts"]
+        assert len(charges) == len(calls) and all(row["state"] == "settled" for row in charges)
+        assert charges[0]["id"] == before[0]["id"]
+        assert all(row["quote"]["configured_instance"] == "alternate" for row in charges[1:])
+
+
 @pytest.mark.parametrize("boundary", ["rejection", "retained", "ambiguous", "limit"])
 def test_guarded_parent_pool_spends_and_recovers_the_original_offer(tmp_path, boundary):
     workspace = tmp_path / "checkout"

@@ -14,6 +14,7 @@ from wairu.sessions.journal import CoordinatorBusy, JournalConflict, Uninitializ
 from wairu.sessions.schedule_mutations import ScheduleMutation
 from wairu.sessions.schedule_recurrence import RecurrenceCatchupLimit
 from wairu.sessions.schedule_rules import MAX_APPROVAL_TTL, ScheduleRule, local_owner_uid
+from wairu.sessions.spending import BUDGET_CHANGES, BudgetLedger
 from wairu.sessions.workflow_notifications import (
     deliver_notifications,
     enqueue_notification,
@@ -313,9 +314,33 @@ class WorkflowSchedules:
             enqueue_notification(db, self.workspace, schedule, run, due, definition["owner_uid"], webhook)
         return "delivered"
 
+    def _available_for_waiting_budgets(self, db, owner, now):
+        waiting = db.execute(
+            """SELECT DISTINCT waiting.key FROM streams s
+               JOIN events first ON first.stream=s.id AND first.seq=1
+               JOIN events last ON last.stream=s.id AND last.seq=s.tail AND last.kind=?
+               JOIN json_each(last.body,'$.waiting_budget_funds') waiting
+               WHERE s.workspace=? AND s.category=?
+                 AND json_extract(first.body,'$.schedule.owner_uid') IS ?
+                 AND json_extract(first.body,'$.schedule.due_utc')<=?""",
+            (YIELDED, self.workspace, WORKFLOW, owner, now),
+        ).fetchall()
+        ledger = BudgetLedger(self.journal, self.workspace)
+        amounts = {}
+        for row in waiting:
+            try:
+                amounts[row["key"]] = ledger.status_in(db, row["key"])["available"]
+            except ValueError:
+                # A missing or out-of-scope budget cannot wake this occurrence.
+                continue
+        return json.dumps(amounts)
+
     def due(self, now: int) -> list[tuple[str, int]]:
         try:
             with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                owner = local_owner_uid()
+                available = self._available_for_waiting_budgets(db, owner, now)
                 return [
                     (row["id"], row["tail"])
                     for row in db.execute(
@@ -336,17 +361,30 @@ class WorkflowSchedules:
                                  AND grants.workspace=s.workspace AND grants.category=? AND grants.tail=1
                              )
                            )
+                           OR EXISTS (
+                             SELECT 1 FROM json_each(last.body,'$.waiting_budget_extensions') waiting
+                             JOIN streams changes ON changes.workspace=s.workspace AND changes.category=?
+                               AND changes.parent=waiting.key
+                             JOIN events extended ON extended.stream=changes.id AND extended.kind='budget.extended'
+                             WHERE json_extract(extended.body,'$.limit')>waiting.value
+                           )
+                           OR EXISTS (
+                             SELECT 1 FROM json_each(last.body,'$.waiting_budget_funds') waiting
+                             JOIN json_each(?) available ON available.key=waiting.key AND available.value>=waiting.value
+                           )
                          )
                        ORDER BY json_extract(first.body,'$.schedule.due_utc'), s.id LIMIT ?""",
                         (
                             self.workspace,
                             WORKFLOW,
-                            local_owner_uid(),
+                            owner,
                             now,
                             WORKER_BLOCKED,
                             YIELDED,
                             now,
                             SEARCH_CATEGORY,
+                            BUDGET_CHANGES,
+                            available,
                             BATCH_SIZE,
                         ),
                     )

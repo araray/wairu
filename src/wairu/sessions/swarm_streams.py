@@ -16,10 +16,12 @@ from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.plugins.patch_files import PATCH_FILES
+from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import (
     BUDGETED_CODING_RECEIPT_VERSION,
     CODING_RECEIPT_VERSION,
+    GUARDED_WORKER_CAPPED_POOL_TURN_VERSION,
     GUARDED_WORKER_CONTEXT_VERSIONS,
     GUARDED_WORKER_CONTEXT_TURN_VERSION,
     GUARDED_WORKER_FEEDBACK_TURN_VERSION,
@@ -29,12 +31,13 @@ from wairu.sessions.coding_receipts import (
     POOLED_CODING_RECEIPT_VERSION,
     CodingReceipts,
     UnsettledTurn,
+    guarded_worker_context_version,
 )
 from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest
 from wairu.sessions.provider_failure import buffered_retry_failure
 from wairu.sessions.signals import worker_escalation
-from wairu.sessions.spending import BudgetLedger
-from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
+from wairu.sessions.spending import BudgetDispatchPaused, BudgetLedger, budget_denial, format_budget_denial, valid_budget_denial
+from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch, dispatch_hold_in
 from wairu.sessions.swarm_darwin import member_engine, project_phase, validate_batch_event, validate_darwin_close
 from wairu.sessions.swarm_inbox import (
     QueuedInstructionWithdrawn,
@@ -55,7 +58,7 @@ from wairu.sessions.swarm_findings import (
     valid_finding_report,
 )
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, required_read_proofs_in
-from wairu.sessions.swarm_retry import WORKER_FEEDBACK_PENDING, parent_retry_admission
+from wairu.sessions.swarm_retry import WORKER_BUDGET_WAIT, WORKER_FEEDBACK_PENDING, parent_retry_admission
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute
 from wairu.sessions.swarm_submissions import admitted_draft_check
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WorkerCheckout, _valid_checkpoint, required_edit_members
@@ -80,6 +83,7 @@ if TYPE_CHECKING:
 
 GUARDED_WORKER_TRANSPORT = "guarded-native-v1"
 OPERATOR_WORKER_STREAM = "native-stream-v1"
+REVIEW_SOURCE_INVALIDATED = "review.source_invalidated"
 BUFFERED_WORKER_CHECKPOINT = 1
 GUARDED_WORKER_INPUTS = 1
 GUARDED_PEER_EFFECTS = 1
@@ -142,6 +146,8 @@ class RecordedWorker:
     continued_draft_check: bool = False
     owner_memory: dict | None = None
     engine: dict | None = None
+    workflow_review_file: dict | None = None
+    workflow_stream_idle_seconds: float | None = None
     required_edit_retry_turns: int = 0
     required_edit_read_limit_turns: int = 0
     required_edit_count_uncapped_turns: bool = False
@@ -193,6 +199,14 @@ class RecordedWorker:
         self.require_current(db)
         resolve_worker_memory(db, self.workspace, self.owner_memory)
 
+    def require_budget_dispatch(self, db, *, scheduled: bool) -> None:
+        if self.owner_memory is None:
+            self.require_current(db)
+        else:
+            self.require_memory_dispatch(db)
+        if scheduled and dispatch_hold_in(db, self.batch) is not None:
+            raise BudgetDispatchPaused
+
     def check_worktree_input(self) -> None:
         if self.checkout:
             self.checkout.check_before_dispatch(self.workspace, self.parent, self.batch, self.member, self.origin)
@@ -235,6 +249,11 @@ class RecordedWorker:
         manifest = json.loads(opened["body"])
         if self.engine != member_engine(manifest, self.member):
             raise ValueError("The worker's engine differs from admission")
+        if self.workflow_review_file is not None:
+            review = manifest.get("parent_effect", {}).get("review")
+            if (not review or self.workflow_review_file != review["files"][self.member - 1]
+                    or self.workflow_stream_idle_seconds != review.get("stream_idle_seconds")):
+                raise ValueError("The worker's file or stream policy differs from workflow approval")
         if self.generation_budget != manifest.get("worker_generation_budget"):
             raise ValueError("The worker's generation settings differ from admission")
         if self.member in required_edit_members(manifest):
@@ -366,6 +385,15 @@ class RecordedWorker:
         return iterations
 
 
+class WorkerBudgetWait(UnsettledTurn):
+    def __init__(self, attempt_sequence, denial):
+        super().__init__(WORKER_BUDGET_WAIT, format_budget_denial(denial))
+        self.attempt_sequence, self.denial = attempt_sequence, denial
+
+    def diagnostic(self):
+        return {**super().diagnostic(), "attempt_sequence": self.attempt_sequence, "budget_denial": self.denial}
+
+
 class RecordedWorkerTurn(CodingReceipts):
     """Reuse the coding journal for a worker without exposing a user turn."""
 
@@ -393,6 +421,7 @@ class RecordedWorkerTurn(CodingReceipts):
 
     def _reset_projection(self) -> None:
         super()._reset_projection()
+        self.review_invalidation: dict[str, str] | None = None
         route = self.worker.route
         if isinstance(route, MemberRoute) and route.openrouter_quote:
             self.managed_budget_route = route
@@ -402,6 +431,16 @@ class RecordedWorkerTurn(CodingReceipts):
         self._peer_inputs: dict[int, dict] = {}
         self.checked_summary: tuple[int, dict] | None = None
         self.darwin_context_rejection: dict | None = None
+        self.darwin_pool_input_refusals: dict[tuple[str, str], dict] = {}
+
+    @property
+    def pool_input_refusals(self):
+        return self.darwin_pool_input_refusals if self.worker.engine is not None else self.lite_pool_input_refusals
+
+    @property
+    def direct_input_window(self) -> bool:
+        return (isinstance(self.worker.route, MemberRoute) and self.worker.engine is None
+                and self.opened.get("compaction", {}).get("direct_input_window_preflight") is True)
 
     def _receipt_version(self):
         if isinstance(self.worker.route, CodingPool):
@@ -409,11 +448,23 @@ class RecordedWorkerTurn(CodingReceipts):
         return BUDGETED_CODING_RECEIPT_VERSION if self.worker.guarded else CODING_RECEIPT_VERSION
 
     def _apply(self, kind, body, sequence):
+        if kind == "recovery.blocked" and body.get("state") == WORKER_BUDGET_WAIT:
+            self._budget_wait_attempt(body)
+        if kind == REVIEW_SOURCE_INVALIDATED:
+            latest = self._last_numbered_review_read()
+            if (not self.worker.guarded or self.review_invalidation is not None or self.closed or self.inflight is not None
+                    or latest is None or latest[0] != body or type(body.get("step")) is not int
+                    or type(body.get("result_sequence")) is not int):
+                raise ValueError("A review invalidation requires its exact settled numbered read")
+            self.review_invalidation = latest[1]
+            return
+        if kind == "attempt.started" and self.review_invalidation is not None:
+            raise ValueError("A reviewer cannot dispatch after its approved read was invalidated")
         route = self.worker.route
         pool = route if isinstance(route, CodingPool) else None
         if kind in {
             "attempt.capacity_retry", "attempt.owner_retry", "attempt.undispatched_retry", "attempt.context_rejected",
-            "context.retry.stopped",
+            "attempt.pool_input_refused", "context.retry.stopped",
         } and self.worker.engine is not None:
             project_phase(self, kind, body, sequence)
             return
@@ -442,7 +493,13 @@ class RecordedWorkerTurn(CodingReceipts):
         if kind == "attempt.buffered_retry" and not self.buffered_retry_scope(body.get("failure")):
             raise ValueError("Invalid buffered worker retry authorization")
         if kind == "turn.opened":
-            version = body.get("version")
+            version = guarded_worker_context_version(body)
+            capped = body.get("version") == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION
+            cap_fields = ("pool_input_limit", "pool_input_policy", "guarded_worker_context_version")
+            if any((key in body) != capped for key in cap_fields) or (capped and (
+                pool is None or not pool.destination_bindings() or self.worker.engine is not None
+            )):
+                raise ValueError("A native input cap requires a guarded Lite worker with pinned pool destinations")
             if version in GUARDED_WORKER_CONTEXT_VERSIONS:
                 if not self.worker.guarded or self.worker.engine is not None:
                     raise ValueError("Mandatory worker context requires a guarded Lite worker")
@@ -464,7 +521,8 @@ class RecordedWorkerTurn(CodingReceipts):
                             raise ValueError("Invalid inherited worker instruction")
                         last = item["sequence"]
                 version = body.get("guarded_worker_profile_version")
-            if "inherited_operator_instructions" in body and body.get("version") != GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION:
+            if ("inherited_operator_instructions" in body
+                    and guarded_worker_context_version(body) != GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION):
                 raise ValueError("Unsupported inherited worker steering policy")
             if (
                 version != self._receipt_version() or body.get("pool_name") != (pool.name if pool else None)
@@ -698,11 +756,73 @@ class RecordedWorkerTurn(CodingReceipts):
                 body.get("tool_stop") or not self.can_repair_output_cutoff()
             ):
                 raise ValueError("The draft repair lacks a verified cutoff and continuation policy")
-        super()._apply("attempt.owner_retry" if kind == "attempt.undispatched_retry" else kind, body, sequence)
+        legacy_retry = kind == "attempt.undispatched_retry" and not self.lite_pool_input_refusals
+        super()._apply("attempt.owner_retry" if legacy_retry else kind, body, sequence)
         if kind in {"attempt.settled", "attempt.reconciled"} and "checked_draft_summary" in body:
             self.checked_summary = (body["step"] + 1, body["checked_draft_summary"])
         if kind == "attempt.started" and self.worker.guarded:
             self._record_budget_attempt(body)
+
+    def load_in(self, db, *, through=None):
+        super().load_in(db, through=through)
+        if self.review_invalidation is None:
+            return
+        row = db.execute(
+            """SELECT e.body FROM events e JOIN streams s ON s.id=e.stream
+            WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm'
+            AND e.seq=1 AND e.kind='batch.opened'""",
+            (self.worker.batch, self.workspace, self.parent),
+        ).fetchone()
+        review = json.loads(row["body"]).get("parent_effect", {}).get("review") if row else None
+        if not review or self.review_invalidation != review["files"][self.worker.member - 1]:
+            raise ValueError("The invalidated read differs from the original workflow approval")
+
+    def _last_numbered_review_read(self):
+        for step, proposal in reversed(self.steps.items()):
+            for call in reversed(proposal["calls"]):
+                if call["name"] != "read_file_lines":
+                    continue
+                key = self.call_key(step, call["id"])
+                saved = self.results.get(key)
+                if not saved or not saved["executed"] or not tool_outcome_ok(call["name"], saved["result"]):
+                    continue
+                page = saved["result"]["result"]
+                if (not isinstance(page, dict) or not isinstance(page.get("path"), str)
+                        or not isinstance(page.get("revision"), str)):
+                    continue
+                return (
+                    {"step": step, "call_id": call["id"], "result_sequence": self.result_sequences[key]},
+                    {"path": page["path"], "revision": page["revision"]},
+                )
+        return None
+
+    def workflow_review_source_changed(self) -> bool:
+        return self.review_invalidation is not None or super().workflow_review_source_changed()
+
+    async def verify_workflow_review_before_dispatch(self) -> bool:
+        """Revalidate an approved read before admitting a fresh model request."""
+        if self.review_invalidation is not None:
+            return False
+        approved = self.worker.workflow_review_file
+        if (approved is None or "git" in approved or self.inflight is not None
+                or (latest := self._last_numbered_review_read()) is None):
+            return True
+        proof, source = latest
+        if source != approved:
+            raise UnsettledTurn("worker_read_unverifiable", "The numbered read differs from the workflow approval")
+        from wairu.sessions.workflow_artifacts import read_workflow_source
+
+        try:
+            payload = await asyncio.to_thread(read_workflow_source, Path(approved["path"]))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            raise UnsettledTurn("worker_read_unverifiable", "The approved source could not be verified") from exc
+        else:
+            if byte_revision(payload) == approved["revision"]:
+                return True
+        await self.add(REVIEW_SOURCE_INVALIDATED, str(proof["result_sequence"]), **proof)
+        return False
 
     def _record_budget_attempt(self, body):
         logical = body["completion"]["key"]
@@ -814,6 +934,18 @@ class RecordedWorkerTurn(CodingReceipts):
         if exists:
             self.load()
         return bool(exists)
+
+    def executed_tool_results(self) -> list[dict]:
+        return [entry["result"] for entry in self.results.values() if entry["executed"]]
+
+    def read_executed_tools(self) -> list[dict]:
+        """Read confirmed executions even after this worker's dispatch was stopped."""
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            if not self._exists(db):
+                return []
+            self.load_in(db)
+            return self.executed_tool_results()
 
     def boundary_argument_issue(self) -> dict | None:
         """Return a settled diagnostic eligible for a correction in the next iteration."""
@@ -1027,7 +1159,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    feedback_assignment_bytes=0, feedback_guidance_after_bytes=0,
                    compact_tool_annotations=None, require_guarded_opening_input=False,
                    require_guarded_feedback_input=False, retain_delivered_worker_steering=False,
-                   feedback_assignment="") -> None:
+                   feedback_assignment="", pool_input_limit=0, pool_input_policy=None) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         guarded_context = require_guarded_opening_input and self.worker.guarded and self.worker.engine is None
         version = GUARDED_WORKER_FEEDBACK_TURN_VERSION if require_guarded_feedback_input else GUARDED_WORKER_CONTEXT_TURN_VERSION
@@ -1102,6 +1234,12 @@ class RecordedWorkerTurn(CodingReceipts):
             if inherited:
                 version = GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION
                 context["inherited_operator_instructions"] = inherited
+        if pool_input_limit:
+            if not guarded_context or pool is None or not pool.destination_bindings():
+                raise ValueError("A native input cap requires a guarded Lite pool with pinned destinations")
+            context.update(guarded_worker_context_version=version, pool_input_limit=pool_input_limit,
+                           pool_input_policy=pool_input_policy)
+            version = GUARDED_WORKER_CAPPED_POOL_TURN_VERSION
         await self.add(
             "turn.opened", "", version=version if guarded_context else self._receipt_version(),
             **({"guarded_worker_profile_version": self._receipt_version()} if guarded_context else {}),
@@ -1190,6 +1328,8 @@ class RecordedWorkerTurn(CodingReceipts):
         return await super().record(command, kind, body, before_insert=before_insert)
 
     async def add(self, kind, key, *, before_insert=None, **body):
+        if kind == "attempt.started" and self.review_invalidation is not None:
+            raise ValueError("A reviewer cannot dispatch after its approved read was invalidated")
         cutoff = self.cutoff
         if cutoff is not None and kind in {"turn.opened", "attempt.started", "effect.started"}:
             cutoff.admit()
@@ -1199,15 +1339,21 @@ class RecordedWorkerTurn(CodingReceipts):
                 body["worker_synthesis"] = phase
         if self.worker.engine is not None:
             if kind in {"attempt.started", "attempt.settled", "attempt.capacity_retry", "attempt.owner_retry",
-                        "attempt.undispatched_retry", "attempt.context_rejected", "context.retry.stopped"}:
+                        "attempt.undispatched_retry", "attempt.context_rejected", "attempt.pool_input_refused",
+                        "context.retry.stopped"}:
                 project_phase(self, kind, body)
             elif kind == "turn.closed":
                 validate_darwin_close(self, body)
-
+        elif kind == "attempt.pool_input_refused":
+            self._lite_pool_refusal(body)
         def authorize(db):
             self.worker.require_current(db)
             if before_insert is not None:
                 before_insert(db)
+            if kind == "recovery.blocked" and body.get("state") == WORKER_BUDGET_WAIT:
+                attempt = self._budget_wait_attempt(body)
+                if self.worker.workflow_review_file is None or self._has_charge(db, attempt):
+                    raise JournalConflict("The reviewer no longer has an unsent workflow request")
             if kind == "attempt.started" and "guarded_input" in body:
                 self._reserve_input(db, body["step"], body["guarded_input"])
             if kind in {"attempt.settled", "attempt.reconciled"} and "checked_draft_summary" in body:
@@ -1250,7 +1396,7 @@ class RecordedWorkerTurn(CodingReceipts):
 
     def prior_operator_instructions(self, step):
         """Return admitted historical instructions and the current turn's confirmed corrections."""
-        if self.opened.get("version") not in GUARDED_WORKER_STEERING_VERSIONS:
+        if guarded_worker_context_version(self.opened) not in GUARDED_WORKER_STEERING_VERSIONS:
             return []
         retained = list(self.opened.get("inherited_operator_instructions", ()))
         if not step:
@@ -1473,28 +1619,55 @@ class RecordedWorkerTurn(CodingReceipts):
 
     def provider_no_send_source(self, db=None) -> str | None:
         attempt = self.provider_attempt
-        if not attempt or not attempt.get("capacity_queue") or attempt["step"] != self.inflight:
+        if not attempt or attempt["step"] != self.inflight:
             return None
         from wairu.sessions.swarm_scheduling import worker_request_waited_without_dispatch
 
         worker = self.worker
 
         def check(reader):
-            return worker_request_waited_without_dispatch(
+            if self.pool_input_refusals and worker.guarded and not self._has_charge(reader, attempt):
+                return "pool_input_refusal"
+            if not attempt.get("capacity_queue"):
+                return None
+            waited = worker_request_waited_without_dispatch(
                 reader, self.workspace, worker.batch, attempt["worker_generation"], worker.member,
                 self.id, attempt["sequence"],
             )
+            return "capacity_queue" if waited else None
 
         if db is None:
             with self.journal.transaction() as reader:
-                proved = check(reader)
-        else:
-            proved = check(db)
-        return "capacity_queue" if proved else None
+                return check(reader)
+        return check(db)
 
     def _has_charge(self, db, attempt):
         charges = self._candidate_charges(attempt["completion"]["key"])
         return BudgetLedger(self.journal, self.workspace).has_admission(db, self.budget_id, charges)
+
+    def _budget_wait_attempt(self, body):
+        attempt = self.provider_attempt
+        denial = body.get("budget_denial")
+        if (not self.worker.guarded or not attempt or self.inflight != attempt["step"]
+                or type(body.get("attempt_sequence")) is not int or body["attempt_sequence"] != attempt["sequence"]
+                or not valid_budget_denial(denial) or denial["scope"] != "workspace"):
+            raise ValueError("Budget wait must describe the exact pending worker request")
+        return attempt
+
+    async def budget_wait_for(self, error):
+        if self.worker.workflow_review_file is None or not self.worker.guarded:
+            return None
+        denial, attempt = budget_denial(error), self.provider_attempt
+        if not denial or denial["scope"] != "workspace" or not attempt or self.inflight != attempt["step"]:
+            return None
+
+        def unsent():
+            with self.journal.transaction() as db:
+                return not self._has_charge(db, attempt)
+
+        if await asyncio.to_thread(unsent):
+            return WorkerBudgetWait(attempt["sequence"], denial)
+        return None
 
     def spend_owner(self, attempt: str) -> str:
         return self.worker.owner(self._attempt_generations[self._spend_keys[attempt]])
@@ -1504,13 +1677,14 @@ class RecordedWorkerTurn(CodingReceipts):
         if not worker.retry_unknown:
             return False
         root = worker.nested_parent["root_batch"] if worker.nested_parent else worker.batch
-        recovered = parent_retry_admission(db, worker.workspace, worker.parent, root)
+        workflow_member = worker.member if worker.workflow_review_file is not None else None
+        recovered = parent_retry_admission(db, worker.workspace, worker.parent, root, workflow_member=workflow_member)
         if recovered is None:
-            if worker.attached_retry:
+            if worker.attached_retry or workflow_member is not None:
                 raise JournalConflict("The original parent retry is unavailable")
             return True
         admission, cutoff = recovered
-        if "owner_recovery" in admission and (
+        if (workflow_member is not None or "owner_recovery" in admission) and (
             worker.batch != root or worker.generation != admission["generation"] or worker.member not in admission["ordinals"]
         ):
             return False
@@ -1549,7 +1723,10 @@ class RecordedWorkerTurn(CodingReceipts):
         def authority(db):
             if self.pending_openrouter_reply_in(db):
                 return None
-            if self.provider_no_send_source(db) == "capacity_queue":
+            source = self.provider_no_send_source(db)
+            if source == "pool_input_refusal":
+                return "attempt.undispatched_retry"
+            if source == "capacity_queue":
                 return "attempt.capacity_retry"
             worker = self.worker
             if worker.guarded and not self._has_charge(db, attempt):
@@ -1620,9 +1797,12 @@ class RecordedWorkerTurn(CodingReceipts):
         def retry_kind():
             with self.journal.transaction() as db:
                 db.execute("BEGIN")
+                no_charge = self.worker.guarded and not self._has_charge(db, attempt)
+                if self.lite_pool_input_refusals and no_charge:
+                    return "attempt.undispatched_retry", None
                 if self._may_retry_unknown(db, attempt):
                     return "attempt.owner_retry", self._admitted_retry_timeout(db, attempt)
-                if self.worker.guarded and not self._has_charge(db, attempt):
+                if no_charge:
                     return "attempt.undispatched_retry", None
             return None, None
 

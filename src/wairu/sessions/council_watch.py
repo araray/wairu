@@ -27,6 +27,7 @@ from wairu.sessions.recorded_provider import (
     provider_activity_fields,
     provider_outcomes_for_turn_in,
 )
+from wairu.sessions.spending import format_budget_denial
 from wairu.sessions.swarm_scheduling import live_route_slots_in
 from wairu.sessions.trace_council_timeline import COUNCIL_LABELS, CouncilTimeline
 
@@ -271,6 +272,11 @@ def read_council_watch(journal, workspace, stream, *, history=None):
     if state == "running" and not active:
         state = "idle"
     activity = _participant_activity(timeline.entries, providers, history.times, number, revision, active)
+    if review and review.workflow_owned and state in {"running", "idle"}:
+        for waiting in review.waiting_for_budget(review.unconfirmed()):
+            entry = activity.get((waiting["role"], timeline.roster.get(waiting["seat"])))
+            if entry is not None and entry.get("start_sequence") == waiting["started_seq"]:
+                entry.update(state="waiting_for_budget", budget_denial=waiting["denial"])
     for (role, ordinal), participant in activity.items():
         member = len(timeline.roster) + 1 if role == "facilitator" else ordinal
         if participant["state"] == "in_progress" and (slot := slots.get(member)):
@@ -397,6 +403,8 @@ def format_council_watch(snapshot):
         if corrections := row.get("citation_offsets_corrected"):
             details.append(f"Citation offsets corrected · {corrections}")
         lines.append(" · ".join(details))
+        if denial := row.get("budget_denial"):
+            lines.append("  " + format_budget_denial(denial))
         lines.extend(f"  {line}" for line in context_rejection_lines(row.get("context_rejection")))
         if refit := row.get("context_refit"):
             lines.append(f"  {context_refit_line(refit)}")

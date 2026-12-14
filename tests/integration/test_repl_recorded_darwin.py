@@ -43,6 +43,38 @@ def _recorded_darwin_status(workspace, env, profile):
     return json.loads(invoke(workspace, env, profile, "turn", "show", turn["id"]).stdout)
 
 
+def test_avui_recovers_darwin_input_preflight_without_resend(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    provider = Script()
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1")
+        with profile.open("a") as settings:
+            settings.write("repl_record_turns = true\nmax_phase_input_tokens = 1\n")
+        command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "--config", str(profile),
+                   "run", "--engine", "darwin", "--tui-backend", "avui", "--session", "context-limit"]
+        with Peer(command, env, workspace, 85, tmp_path / "terminal.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Plan the next edit.\r")
+            peer.terminal(b"The model request was not sent.")
+            peer.send(b"/context --recovery\r")
+            peer.terminal(b"Context recovery")
+            peer.terminal(b"The model request was not sent.")
+            peer.send(b"/resume-turn\r")
+            peer.terminal(b"The turn keeps its original")
+            saved = _recorded_darwin_status(workspace, env, profile)
+            assert saved["last_context_preflight"]["request_not_sent"] is True
+            assert saved["pending_provider_at"] is None
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+        assert provider.requests == []
+
+
 def test_avui_resumes_recorded_darwin_schema_on_the_original_route(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     from wairu.host.client import HostConnectionError, connect_host

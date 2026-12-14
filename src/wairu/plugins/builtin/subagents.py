@@ -73,8 +73,14 @@ class _ReviewFile:
     def __init__(self, binding: dict) -> None:
         self.path = Path(binding["path"])
         self.read_revision = binding["revision"]
+        self.git_source = binding.get("git")
 
     def resolve(self, path: str, allowed_dirs: list[str], *, write: bool = False) -> Path:
+        if self.git_source is not None:
+            candidate = Path(path).expanduser().absolute()
+            if write or candidate != self.path or not any(candidate.is_relative_to(root) for root in allowed_dirs):
+                raise PermissionError("The worker can read only its assigned file from the approved Git commit")
+            return candidate
         candidate = resolve_workspace_path(path, allowed_dirs)
         if write or candidate != self.path or not candidate.is_file() or candidate.stat().st_size > 16 * 1024 * 1024:
             raise PermissionError("The worker can read only its assigned regular file up to 16 MiB")
@@ -100,6 +106,9 @@ class SubagentsPlugin(WairuPlugin):
         self._max_iterations: int = self._as_positive_int(
             self.config.get("max_iterations_per_child"), _DEFAULT_MAX_ITERATIONS
         )
+        self.wait_for_peer_reservations = self.config.get("wait_for_peer_reservations", True)
+        if type(self.wait_for_peer_reservations) is not bool:
+            raise ValueError("Set wairu.subagents.wait_for_peer_reservations to true or false")
         self._max_tool_rounds: int = self._as_positive_int(
             self.config.get("max_tool_rounds_per_iteration"), DEFAULT_CHILD_TOOL_ROUNDS,
         )

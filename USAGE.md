@@ -759,13 +759,27 @@ the exact read pages kept by each cut. `swarm receipt` can still open the
 original tool result. [Worker compaction options](#compact-recorded-swarm-worker-history)
 
 Set `reactive = true` in `[wairu.swarm_compaction]` to let a native streaming
-worker recover once per recorded turn after a definitive provider context
+worker recover once per recorded turn by default after a definitive provider context
 rejection. Wairu keeps the admitted route, current assignment, and tool
 feedback. It journals the smaller history cut before retrying. A second
 rejection or an unavailable cut stops the worker. `goal status` and
 `goal watch` show the rejection and saved retry, including after a restart.
 `swarm timeline` links the rejected request and the retry. Goal history shows
 how many requests were rejected, prepared for retry, and stopped.
+
+With reactive compaction enabled, set `direct_input_window_preflight = true`
+in `[wairu.swarm_compaction]` to check each recorded direct Lite worker request
+against the serving model window before sending. The batch pins the route and
+policy. A retry can shorten saved history or page the current tool output. Use
+`swarm usage BATCH --attempts` to see local preparation and native input
+refusals in the worker's attempt history.
+
+Set `max_context_retries` in `[wairu.swarm_compaction]` to allow a Lite worker
+to recover at more than one step in a recorded turn. The default is one. Each
+additional retry needs a later step, a settled earlier retry, and a verified local
+refusal before transport. `swarm status` shows the admitted limit when it exceeds
+one. `swarm timeline` links a later retry to any earlier history handoff it still
+uses.
 
 Fresh verified goal workers can use `glob` and `grep` in their assigned
 checkout when the workspace and persona permit them. A grep hit carries
@@ -884,9 +898,44 @@ pool, the transaction also checks the serving instance and its recorded tariff.
 The guarded route accepts text input and supports proactive compaction. If
 the run uses a pool, proactive compaction measures against its smallest
 admitted input limit. If model-assisted compaction has no summary budget
-configured, it uses the run’s budget. Reactive compaction is incompatible with
-the guarded native stream.
-Separate model-using tools have their own enrollment.
+configured, it uses the run’s budget. Reactive compaction can retry a
+supported guarded stream on the member that refused the input. Separate
+model-using tools have their own enrollment.
+
+#### Recover a budgeted Lite pool input refusal
+
+Set `wairu.protocol.coding_pool_input_limit` for new foreground Lite turns
+with `--record-turns` or `--record-turn`, `--budget`, and `--pool`. Use a
+positive estimated-token cap or set it to `"model-window"` to use each
+member's resolved window after reserving space for its response. The same
+option is available as `wairu.protocol.worker_pool_input_limit` for guarded
+Lite Swarm workers. Set either value to `0` to disable the check for new
+turns. Use a pool whose routing enables `reroute_on_context_overflow`.
+
+Wairu records the input limit policy at the turn's start and can move the
+same step to another admitted member after a proved input refusal before
+transport.
+
+Inspect the rejected member, measured tokens and attempt position with
+`wairu turn recovery TURN_ID`. Resume the saved turn in AVUI or with
+`--resume-turn TURN_ID` for a headless invocation. Wairu preserves saved
+tool results, the recorded input policy and the pool's attempt ceiling. It skips
+a refused member on recovery only when the original input still matches
+and the interrupted request has no spending admission.
+
+With reactive compaction enabled, Wairu can use its one saved context
+retry when a pool walk ends in a local input refusal and no member
+has a spending admission for that step. The retry keeps the member whose
+refusal ended the walk and its original input limit. If required tool
+feedback is too large during preparation, Wairu can shorten it and give
+the model a way to page the saved result. Headless JSONL reports
+the individual refusals and links the reactive rejection to its source
+receipt. Earlier settled charges are kept.
+
+When a native input check still needs room after a history cut, Wairu can
+also shorten pageable tool feedback in the same saved retry. The trace
+shows both changes. The original tool result is available at its saved
+receipt or through its permitted reader.
 
 #### Load nested workspace instructions
 
@@ -1090,7 +1139,19 @@ interactive_threshold_bytes = 128000
 keep_recent = 8
 ```
 
-Use `interactive_threshold_tokens` for an additional local token watermark.
+Use `interactive_threshold_tokens` for an additional token watermark.
+Set `interactive_tokenizer = "provider"` to use that route's tokenizer for
+active-turn continuations. Select an exact route with `/model INSTANCE:MODEL`
+or launch with `--model INSTANCE:MODEL`. For vLLM, set
+`rendered_chat_tokenizer = "auto"` on the provider. A pinned guarded route
+also works. Set `interactive_tokenizer_timeout_ms` to change the 5,000 ms
+comparison deadline. The active turn keeps the measured cut or a recorded
+fallback to local estimates through restart.
+When a measured projection still exceeds the serving limit, Wairu can use an
+excerpt of current shell output or a saved local file read and measure again.
+The matching `read_tool_output` or `read_saved_text` grant keeps the original
+bytes available. Set `interactive_tokenizer_offload_feedback = false` to keep
+full current feedback in this comparison.
 With `auto = "literal"` or `auto = "model"`, the byte watermark also applies
 to the opening request. Wairu measures replay of completed-turn history
 before sending the new prompt. A cut can trigger on bytes while the
@@ -1125,6 +1186,15 @@ rejection. This requires an llmcore build with native context recovery. Wairu
 preserves the active tool exchange and uses the rejected route. The provider
 adapter sends the retry only when the prepared native input is smaller.
 `turn show` lists the rejection, the saved comparison, and any stop reason.
+
+For a recorded direct Lite route, set `direct_input_window_preflight = true`
+under `[wairu.protocol]` while reactive compaction is enabled. llmcore checks
+the serialized input against the resolved model window after reserving room
+for the response. Wairu can use its one saved context retry after this local
+refusal. The retry keeps the original route, tool call and result receipt.
+`/context --recovery` and headless JSONL show the available tokens and whether
+the refusal measured mandatory messages during preparation or estimated
+tokens after native serialization.
 
 Unbudgeted direct `openai` SDK routes also support reactive recovery.
 Profiles using the Responses API keep that API on retry. Profiles with
@@ -1584,6 +1654,8 @@ before the provider starts a response can move the request to another member.
 The earlier hold remains in the budget. Resume with the same configuration
 and approval settings using `--resume-turn TURN_ID`. The journal supplies the
 pool. `turn show` lists its possible charge IDs while the model reply is pending.
+The [Lite pool input cap](#recover-a-budgeted-lite-pool-input-refusal)
+also applies to this entry point.
 
 With a compatible llmcore, the current native assistant request and its tool
 results must fit together on the serving route. If a recorded turn reports
@@ -2151,8 +2223,14 @@ native recovery.
 If the coordinator stopped after saving every member result, run
 `wairu swarm recovery BATCH_ID --text` and use its `resume --settle`
 command. It closes the original generation from the journal and works
-with the provider offline or its key removed. To continue work that
-still needs a worker, use the separate selective resume command.
+with the provider offline or its key removed. If dispatch is paused,
+run `wairu swarm continue BATCH_ID --generation N` and inspect recovery
+again before settling. To continue work that still needs a worker, use
+the separate selective resume command.
+An interrupted batch can also settle this way from a Lite worker's saved
+local context stop, including when the host exited before writing the
+member result. Every worker in the batch needs a terminal result or a saved
+stop that proves its last request was unsent.
 
 Add `--stream` to a fresh standalone read-only batch to receive live output
 while keeping saved replies and file-read evidence. A JSON manifest can set
@@ -3922,6 +4000,19 @@ Set `rolling_tokenizer_timeout_ms` to change the 5,000 ms default for the
 whole comparison, including any extra candidates. Swarm records a fallback
 in the worker timeline. A resumed step uses local estimates if its fallback
 was already recorded, even if the tokenizer deadline changed.
+If measured input still exceeds the serving allowance, a worker can send
+an excerpt for a large result with an active saved reader. Enable
+`rolling_reopen_text_reads = true` to make archived numbered pages
+available through `read_saved_text`. Wairu measures the excerpt before
+saving it and keeps the original page available after restart. Set
+`rolling_tokenizer_offload_feedback = false` to disable this for new
+batches. `wairu swarm timeline BATCH` links the before and after counts
+to the worker's saved history decision.
+With indexed saved batch reads enabled, an excerpt for a
+`read_file_ranges` result lists the original `batch_index`, path,
+revision and line bounds of each verified range. An unavailable range
+keeps its position. Pass `batch_index` to reopen one range, using
+`line`, `match` or the admitted `batch_byte_offset` option.
 Mid-turn cuts use local extracts in both modes. In `wairu swarm timeline BATCH`, find **Worker
 history compacted** and follow its cursor from each affected model request.
 Use `wairu swarm receipt BATCH TURN RECEIPT --output` to page the saved result.
@@ -4093,10 +4184,14 @@ Keep the edited files in their recorded state until export completes.
 Use the ordinary `swarm diff` report to inspect receipts when the
 live files have moved on.
 
-After a Darwin context stop or an operator Swarm writer failure, run
-`wairu swarm recovery BATCH_ID --text`. When Wairu verifies a retained
-check for the latest edit, the report can offer its verdict and the exact
-`recover-draft` command alongside the original resume. Supply a new
+After a context stop or an operator Swarm writer failure, run
+`wairu swarm recovery BATCH_ID --text`. A recorded Lite stop shows the
+step, receipt and used retry allowance. `resume --settle` can publish a
+stop whose member result is still pending when the whole standalone batch
+can close offline. After that result is saved, inspect the
+recorded work and start a new assignment when more work is needed.
+When Wairu verifies a retained check for the latest edit, the report
+offers its verdict and the exact `recover-draft` command. Supply a new
 worktree path to recover the checked revision. This reuses the recorded
 check and leaves the original checkout available.
 
@@ -6278,6 +6373,16 @@ memo and count as one model identity. The per-option support record lists seats
 whose identity comes only from the resolved route. Ties remain unresolved.
 The default requests one advisory round. `--max-rounds 2` or `3` gives every seat
 the same sealed ballots from the preceding round. Provider charges apply per call.
+
+For scripts, add `--require-recommendation` to `council run`. The command
+prints its memo and exits 1 when the outcome is unresolved, incomplete,
+or still awaiting an owner decision. A completed recommendation exits 0.
+Roster previews also exit 0. Apply the same check to an existing Council
+with `council show ID --require-recommendation`, which reads the saved result
+offline. `resume`, `review` and `retry-ballots` accept the same option.
+Set `require_recommendation = true` under `[wairu.council]` for these commands
+to use the check by default. `--allow-unresolved` selects their standard
+status for one invocation.
 
 Concurrent rounds allow three voting requests in flight by default. Set
 `max_parallel` under `[wairu.council]` in your profile, or pass
@@ -10076,8 +10181,28 @@ waiting, the next run retires its old ticket and uses the same approval.
 
 A resumed run verifies the saved response against its original provider
 destination and spending receipt. An admitted attempt with no matching
-reply stays unconfirmed and keeps its hold or charge. A request interrupted
+reply parks the step and keeps its hold or charge. A request interrupted
 before spending admission can resume with the original approval.
+When the pending step shows a retry number, use it to authorize a resend.
+
+```sh
+wairu workflow run "$run" --retry-model summarize:1
+```
+
+The resend keeps the original instruction, evidence, route, output cap,
+and workspace or item budget. It creates a separate completion and
+spending entry. If the process stops after authorizing the resend and
+before recording a budget refusal or admitting the request, use the same
+command to continue it. A saved verified reply takes precedence.
+
+When the shared budget refuses an initial request or an authorized
+resend before admission, the model step keeps its approval and waits
+for funds if the request fits any remaining item cap. Watch and AVUI
+show the required reservation, available funds, holds, settled spend
+and limit. Run the workflow again once funds are available. For
+scheduled workflows, a budget increase through
+`wairu budget extend BUDGET --usd NEW_TOTAL` or released funds can wake
+the worker. It resumes the exact waiting attempt.
 
 Use `wairu workflow watch "$run" --step summarize` to see the approved
 model request's route, prepared message and tool counts, estimated input
@@ -10099,7 +10224,8 @@ wairu trace prompt "$capture" "$attempt" "$exchange" --tree
 ```
 
 The watch shows a request selector when the adapter observed the buffered
-request. `workflow traces` lists the registered paths for that step.
+request. `workflow traces` lists the registered paths and request start
+sequences for the original send and authorized resends.
 In local AVUI, press **l** on the model step to open its latest available
 trace, then **F9** for retained request text. Read the request from the
 original workspace while the retention window is open. The same capture
@@ -10137,6 +10263,148 @@ step's `call_id` or exported `batch`. After interruption, use
 An incomplete batch retains its member receipts for inspection. Dependent
 steps require a complete batch with a confirmed read of every assigned
 revision. A proposed edit still has its own diff approval.
+
+#### Assign specialist roles to workflow reviewers
+
+Add `role` to apply one Grimoire role to every file. Use `member_roles`
+for a positional assignment, with `null` for a standard reviewer.
+For a discovered roster, `role` works with any number of matches.
+A positional list must match the final roster count and order.
+
+```yaml
+arguments:
+  description: Review the parser and its tests.
+  prompt_template: Inspect {{item}} and summarize the highest-priority finding.
+  items: [src/parser.py, tests/test_parser.py]
+  member_roles: [wairu/subagents/roles/explore, wairu/subagents/roles/regression]
+```
+
+Choose a qualified role from `wairu swarm roles`, a published persona
+with a `swarm_worker` mode, or a pinned selector such as
+`persona:ID@SHA256`. Each selector can come from the ritual or a string
+input supplied when opening the workflow. Wairu saves the exact role
+instructions at open. Approval shows who reviews each file, and the
+export identifies each specialist and its revision. Every reviewer has
+only the numbered reader for its assigned revision. Roles that require
+another tool or a managed worktree are rejected during planning.
+
+#### Choose model routes for workflow reviewers
+
+Use a common `route` for the review step or a `member_routes` list for
+individual files. A `null` entry uses `--model-route`. Each explicit
+route accepts the same `INSTANCE:MODEL?effort=LEVEL` syntax as
+`--model-route`, including slash-qualified model names.
+
+```yaml
+arguments:
+  description: Review the parser and its tests.
+  prompt_template: Inspect {{item}} and cite the strongest finding.
+  items: [src/parser.py, tests/test_parser.py]
+  member_routes: [null, "openrouter:thinkingmachines/inkling-2-mini"]
+```
+
+Grant each additional route when you preview, open, or schedule the
+workflow. Use model IDs and configured instances that support guarded
+tool calls in your profile.
+
+```sh
+wairu workflow open team/review \
+  --model-route 'deepseek:deepseek-chat?effort=none' \
+  --review-route 'openrouter:thinkingmachines/inkling-2-mini' \
+  --budget "$budget"
+```
+
+The offer shows the route for each file. All reviewers draw from the same
+budget and follow the Swarm's capacity limits. A changed destination
+blocks a fresh batch. A settled report can be reopened offline with its
+original route assignments.
+
+#### Choose Lite or Darwin for workflow reviewers
+
+Use `engine: darwin` for the whole review or add `member_engines` to
+choose one engine per file. A `null` entry selects Lite. Engine, role,
+and route selections can appear together in the same step.
+
+```yaml
+arguments:
+  description: Review the parser and its tests.
+  prompt_template: Inspect {{item}} and cite the strongest finding.
+  items: [src/parser.py, tests/test_parser.py]
+  member_engines: [lite, darwin]
+```
+
+Wairu pins Darwin's hosted phase policy from `[wairu.swarm_darwin]`
+when opening the workflow. The approval shows the engines, and the
+report records the engine for each file. Darwin can use only the
+numbered reader for its assigned revision. The timeline shows its
+model phases and tool receipts. If the provider reply was saved before
+an interruption, Wairu can resume that phase under the original
+approval.
+
+If the numbered reader finds that its approved file has changed, Wairu
+stops that reviewer and keeps the confirmed findings from its siblings.
+The failed step identifies each affected reviewer. Open a new workflow
+and approve the updated source to review the new revision.
+
+#### Review an approved Git commit with a Swarm
+
+Export `files` from `git.changed_files` and choose `source: git-head`
+on its review step. This works with Lite, Darwin, or a mixed roster.
+
+```yaml
+steps:
+  - id: changed
+    wairu:
+      tool: git.changed_files
+      arguments: {base: {input: base}, head: {input: head}}
+      exports: [files]
+  - id: review
+    wairu:
+      tool: swarm.review
+      arguments:
+        description: Review the committed changes.
+        prompt_template: Inspect {{item}} and cite its strongest finding.
+        items: {step: changed, output: files}
+        source: git-head
+      exports: [batch, count, text]
+```
+
+Use full commit IDs for `base` and `head`. The approval shows the
+selected head. Each finding and numbered-read receipt identifies the
+commit and blob it used. The review keeps using the approved inputs
+after local edits or file removals. The Git objects must
+remain available for new reads. Omitting `source` selects the
+working-tree review.
+
+#### Recover an interrupted workflow reviewer
+
+When a review shows **Recovery pending**, run `wairu workflow run RUN`
+again to recover saved model replies and continue requests that can
+safely resume. Confirmed sibling findings stay in the original Swarm.
+
+If the provider outcome is still unknown, inspect the affected member
+with `wairu swarm timeline BATCH --member 2`. To allow a resend for
+reviewer 2 of the step named `review`, run:
+
+```bash
+wairu workflow run RUN --retry-review review:2
+```
+
+The original attempt can still incur a charge. Wairu keeps its budget
+reservation while checking for the saved reply, and a resend requires
+its own reservation.
+
+If Wairu exits after authorizing a resend, run the workflow again.
+Wairu resumes the exact reviewer in the recorded generation while
+its deadline is current and the replacement has never reserved funds.
+If shared funds are short, the worker waits with its recorded file
+feedback. A scheduled occurrence wakes when enough funds return.
+Watch and AVUI identify the authorized reviewer and the budget wait.
+
+Set `stream_idle_seconds` under `[wairu.protocol]` before opening the
+workflow to pin the model-progress deadline for Lite and Darwin.
+Set it to `0` to disable the watchdog. The workflow generation
+deadline still governs the whole batch.
 
 #### Trace a workflow review and its recovery
 
@@ -10200,13 +10468,49 @@ pattern is case-sensitive and relative to `path`, which defaults to `.`.
 Use `/` between components, `*` and `?` within a component, and `**` for
 zero or more directories. Discovery skips hidden entries and symbolic
 links beneath the search directory. If there are no matches, the review
-skips. A single match creates one reviewer. If discovery exceeds its
-16-file maximum, a lower configured `max_glob_results` limit, or the
-scan bounds, use a narrower path or pattern.
+skips. A single match creates one reviewer. Discovery uses the profile's
+`workflow_max_members` limit, 16 by default, and honors a lower
+`max_glob_results` setting. A roster above either limit or the scan bounds
+fails without publishing a partial list.
 
 The workflow reuses a recorded roster after a restart. Open a new run
 to include files added since discovery. If any offered file changes
 before swarm admission, the approval cannot start that batch.
+
+To review up to 60 files with eight concurrent workers, set the capacity
+in your Wairu profile before opening the workflow.
+
+```toml
+[wairu.subagents]
+max_parallel = 8
+workflow_max_members = 60
+workflow_max_iterations_per_child = 4
+workflow_timeout_seconds = 300
+workflow_report_bytes = 24000
+```
+
+Set the exact workspace route ceiling to eight as well, using the route
+you pass to `workflow open`. The default route ceiling is three.
+
+```bash
+wairu swarm capacity set-route INSTANCE:MODEL --limit 8
+```
+
+The plan retains its settings across approval and restart. Active route
+capacity, file grants and the workspace budget govern dispatch. Each
+reviewer can read only its pinned file. The `text` export keeps one row
+per reviewer and can shorten findings to fit. The native child identified
+by `batch` retains the full findings and read receipts. When passing
+`text` to a model or Council step, leave room in that step's input for its
+own instructions and JSON encoding.
+
+Guarded Swarms wait when active sibling requests can free enough funds
+for a new reservation. The generation deadline and operator controls
+apply during the wait. Set `wait_for_peer_reservations = false` in
+`[wairu.subagents]` for immediate budget denials, or use
+`workflow_wait_for_peer_reservations` to choose separately for new
+workflow runs. The approved plan records the setting and the result
+reports observed wait time.
 
 #### Map native file operations over a discovered roster
 
@@ -10628,11 +10932,52 @@ wairu council show "$council"
 
 The approval binds the question, choices, evidence and exact roster.
 The preset controls the round count, roles and optional facilitator.
+Workflow Council steps use `[wairu.council]` for the answer allowance and
+reasoning accounting. Pass `--council-tokens N` to `workflow plan`, `open`
+or `schedule create` to override the requested answer allowance. The
+workspace budget and model ceilings still apply. Approved runs keep
+their limits after a profile change.
+
+`[wairu.council] workflow_max_seats` defaults to 20 voters.
+`workflow_seat_seconds` defaults to 90 seconds per voter or facilitator.
+Concurrent rounds use `max_parallel`, which defaults to three. The
+approved roster and seat deadline stay fixed through recovery.
+
+When active seats temporarily hold the funds another seat needs, the
+waiting seat uses its existing deadline and retries budget admission as
+peers finish. The workflow report shows the accumulated wait. A shortfall
+that these live requests cannot cover fails with `council_budget_denied`.
+Set `[wairu.council] workflow_wait_for_peer_reservations = false` to
+decline immediately instead. Each approval records its budget wait policy.
+
 Each vote spends from the same ledger. Use `workflow run` to recover
-the original council. The native memo keeps every round, including
+the original council. Recovery reuses verified replies and restarts
+requests with proof that they reached no provider. If an unconfirmed
+request is still blocking the Council, the step shows `recovery_pending`
+and keeps dependent steps waiting. Use `workflow watch` or
+`workflow attach` to find the unconfirmed voter's or facilitator's
+request sequence. Pass that sequence to the retry command.
+
+```sh
+wairu workflow run "$run" --retry-council review:14
+```
+
+The retry uses the same brief, roster, route and budget. The original
+spending entry stays in the ledger. A saved reply takes precedence
+over any resend. The native memo keeps every round, including
 minority opinions. A completed split exports `status: unresolved` and an
-empty recommendation. Use a `when` condition on `status` to act only on
-advisory outcomes. A later edit still needs its own approval.
+empty recommendation. Add `require_recommendation: true` under the
+step's `arguments` to fail that step and skip dependent steps when the
+council seals without a recommendation. Use a `when` condition on
+`status` when the workflow should keep an unresolved advisory result.
+A later edit still needs its own approval.
+
+`[wairu.council] verified_reply_max_bytes` controls the private recovery
+record for supported direct routes and pools with pinned destinations.
+The default is 262,144 bytes. Set it to `0` to disable retention for new
+approvals. A recovered pool ballot keeps the member that served it and
+its original charge. The Council removes the temporary reply record
+when it commits the ballot.
 
 #### Trace a council launched by a workflow
 
@@ -13006,6 +13351,22 @@ estimate includes replayed reasoning and tool data in the projected messages.
 It can cross its watermark before the token estimate does. The saved cut
 and watermarks survive `--resume-turn`. Check `wairu turn watch ID --once`
 or the private trace timeline for before and after estimates.
+
+Set `headless_tokenizer = "provider"` with `headless_threshold_tokens` to
+compare the original prompt and proposed cut using the serving tokenizer.
+For vLLM, set `rendered_chat_tokenizer = "auto"` on the selected provider.
+Wairu uses the saved route and reduces the token watermark when the serving
+window minus the response reserve is smaller. Set
+`headless_tokenizer_timeout_ms` to change the 5,000 ms comparison deadline.
+The JSONL stream and private timeline show provider counts and any fallback
+to local estimates. A saved cut or fallback applies to the same step after
+restart. Set `headless_tokenizer = "local"` for local estimates.
+
+If the measured prompt still exceeds the serving limit, Wairu can shorten
+current shell output or a saved local file read when its historical reader
+is available. It saves the excerpt only when the serving tokenizer confirms
+the smaller input fits. Set `headless_tokenizer_offload_feedback = false` to
+keep full current feedback in this comparison.
 
 When the byte policy reaches a watermark and cannot use a cut, the same
 watch shows `context.headless_compaction_skipped` with its reason and size

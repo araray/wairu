@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections import deque
 from functools import partial
 from itertools import count
@@ -11,7 +12,9 @@ from typing import TYPE_CHECKING, Any
 
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import WORKER_REPEATABLE_READS
+from wairu.sessions.context_retry_evidence import saved_context_stop
 from wairu.sessions.journal import JournalConflict, JournalWriter, SessionJournal, contract_digest, drain_write
+from wairu.sessions.spending import BudgetLedger, valid_budget_denial
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, member_ref, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops, read_dispatch_control
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
@@ -47,6 +50,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
     SAVED_CONTEXT_PREFLIGHT,
+    SAVED_CONTEXT_STOP,
     SAVED_DARWIN_PHASE,
     SAVED_DARWIN_TURN,
     SAVED_PROVIDER_RETRY,
@@ -61,6 +65,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_WORKER_OPENING,
     SAVED_WORKER_TURN,
     WORKER_ACCOUNTING_PENDING,
+    WORKER_BUDGET_WAIT,
     admit_retry,
     resumed_fresh_members,
     select_retry_members,
@@ -284,6 +289,10 @@ class SwarmReceipts(JournalWriter):
                         raise ValueError("A resumed Tower wave requires the original peer grant")
                 if "workflow" in effect:
                     require_parent_effect(db, self, effect, opened=manifest)
+                    if kind == "batch.resumed" and body.get("retry_unknown"):
+                        from wairu.sessions.workflow_parent import require_workflow_review_retry
+
+                        require_workflow_review_retry(db, self, effect, self.generation - 1, body["ordinals"])
                 elif "darwin_invocation" in effect:
                     require_parent_effect(db, self, effect, opened=manifest)
                 elif "goal" in effect:
@@ -554,15 +563,23 @@ def _install_checkpoint_resume_guard(db):
     db.execute("DROP TRIGGER IF EXISTS require_buffered_worker_checkpoint")
 
 
+def _can_settle_saved_stop(member, generation):
+    return (member["state"] == "started" and member.get("generation", 1) == generation and "stop_requested_at" not in member
+            and (member.get("context_stop") or {}).get("request_not_sent") is True)
+
+
 def operator_settlement_state(roster: dict) -> str | None:
-    """Determine the terminal state using only already published member results."""
+    """Determine the terminal state from member results and proved no-send stops."""
     if roster.get("submission") != "operator" or "dispatch_paused_at" in roster:
         return None
     members = roster["members"]
     if any(
         member["state"] not in {"completed", "failed", "cancelled"} or not (result := member.get("result"))
-        or result.get("recovery_state") or result.get("timed_out")
-        for member in members
+        or ((recovery := result.get("recovery_state")) and (
+            recovery != "context_recovery_stopped" or not (member.get("context_stop") or {}).get("request_not_sent")
+        ))
+        or result.get("timed_out")
+        for member in members if not _can_settle_saved_stop(member, roster["generation"])
     ):
         return None
     return "completed" if all(member["state"] == "completed" for member in members) else "partial"
@@ -571,12 +588,15 @@ def operator_settlement_state(roster: dict) -> str | None:
 def operator_settlement_offer(roster: dict) -> dict | None:
     """Describe the exact roster that a successor can close under the lease."""
     if roster["state"] == "open" and (state := operator_settlement_state(roster)) is not None:
-        return {"generation": roster["generation"], "through_seq": roster["through_seq"], "state": state}
+        recovered = [member["ordinal"] for member in roster["members"] if _can_settle_saved_stop(member, roster["generation"])]
+        return {"generation": roster["generation"], "through_seq": roster["through_seq"], "state": state,
+                **({"recover_members": recovered} if recovered else {})}
     return None
 
 
 async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_at):
-    """Close an interrupted standalone batch without constructing any worker clients."""
+    """Close an interrupted standalone batch without constructing worker clients."""
+    from wairu.sessions.swarm_offline_settlement import commit_offline_swarm_settlement
     from wairu.sessions.swarm_submissions import operator_manifest
 
     opening = await asyncio.to_thread(operator_manifest, journal, workspace, batch)
@@ -589,17 +609,19 @@ async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_
             raise JournalConflict(f"Stale generation {generation}. This swarm is on generation {roster['generation']}")
         cursor = roster["through_seq"]
         state = operator_settlement_state(roster)
-        if state is not None and roster["state"] == state and reviewed_at in {None, cursor, cursor - 1}:
-            return roster  # The final append may have committed before the caller saw it.
+        if state is not None and roster["state"] == state:
+            if reviewed_at in {None, cursor, cursor - 1}:
+                return roster  # The final append may have committed before the caller saw it.
+            [last] = await asyncio.to_thread(journal.events, workspace, "swarm", batch, after=cursor - 1, limit=1)
+            if last["kind"] == "batch.closed" and last["body"].get("settled_from") == reviewed_at:
+                return roster
         if reviewed_at is not None and reviewed_at != cursor:
             raise JournalConflict("The reviewed roster has changed")
         if state is None or roster["state"] != "open":
             raise ValueError("Swarm has unfinished results or cannot settle in its current state. Inspect swarm recovery.")
         receipt.generation, receipt.tail = generation, cursor
-        if opening.get("route_schedule") == 1:
-            scheduler = RouteScheduler(journal, workspace)
-            await journal.run_write(scheduler.start_generation, batch, generation, recover_existing=True)
-        await receipt.record("close", "batch.closed", {"state": state})
+        saved_stops = [member for member in roster["members"] if _can_settle_saved_stop(member, generation)]
+        await journal.run_write(commit_offline_swarm_settlement, receipt, state, saved_stops)
         return await asyncio.to_thread(read_swarm, journal, workspace, batch)
 
 
@@ -754,18 +776,26 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                         )):
                     pending = SAVED_DARWIN_PHASE
             continue
-        if preflight_only:
+        if preflight_only and (worker.engine is not None or last["kind"] != "context.retry.stopped"):
             # Check the request boundary before replaying a guarded worker's journal.
             latest = db.execute(
-                """SELECT kind FROM events WHERE stream=? AND kind IN ('attempt.started','attempt.not_sent')
+                """SELECT kind, EXISTS(SELECT 1 FROM events refusal
+                           WHERE refusal.stream=events.stream AND refusal.kind='attempt.pool_input_refused') AS pool_refused
+                   FROM events WHERE stream=? AND kind IN ('attempt.started','attempt.not_sent')
                    ORDER BY seq DESC LIMIT 1""", (turn.id,),
             ).fetchone()
-            if latest is None or latest["kind"] != "attempt.not_sent":
+            if latest is None or (latest["kind"] != "attempt.not_sent" and not latest["pool_refused"]):
                 return None
         try:
             turn.load_in(db)
         except (KeyError, TypeError, ValueError):
             return None
+        if (worker.engine is None and turn.inflight is None and not (turn.cancelled or turn.closed or turn.archive_request)
+                and not (turn.effects.keys() - turn.results.keys())
+                and (stop := saved_context_stop(turn))):
+            return {"dispatch_state": SAVED_CONTEXT_STOP, "context_stop": {
+                **stop, "turn_id": turn.id, "turn_through_seq": turn.tail,
+            }}
         attempt = turn.provider_attempt
         preflight = turn.last_preflight
         if (worker.engine is None and attempt and preflight and turn.inflight is None
@@ -776,13 +806,24 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             return {"dispatch_state": SAVED_CONTEXT_PREFLIGHT, "context_preflight": {
                 "at": turn.last_preflight_sequence, **preflight,
             }}
+        if not preflight_only and turn.pending_openrouter_reply_in(db):
+            return {"dispatch_state": SAVED_ACCOUNTING_REPLY}
+        no_send = (turn.provider_no_send_source(db)
+                   if turn.provider_retry_eligible or (worker.engine and turn.inflight is not None) else None)
+        resumed_pool = (
+            attempt and turn.pool_input_refusals
+            and (turn.pending_provider_retry or {}).get("source") == "spend_ledger"
+            and not turn._has_charge(db, attempt)
+        )
+        if no_send == "pool_input_refusal" or resumed_pool:
+            from wairu.sessions.pool_input import input_refusal_status
+
+            refusal = next(reversed(turn.pool_input_refusals.values()))
+            return {"dispatch_state": SAVED_PROVIDER_RETRY, "pool_input_preflight": input_refusal_status(refusal)}
         if preflight_only:
             return None
-        if turn.pending_openrouter_reply_in(db):
-            return {"dispatch_state": SAVED_ACCOUNTING_REPLY}
         if (
-            ((turn.provider_retry_eligible or (worker.engine and turn.inflight is not None))
-             and turn.provider_no_send_source(db) == "capacity_queue")
+            no_send == "capacity_queue"
             or (turn.pending_provider_retry or {}).get("source") == "capacity_queue"
         ):
             return {"dispatch_state": SAVED_CAPACITY_REQUEST}
@@ -802,6 +843,10 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
         ):
             if pending == SAVED_ARGUMENT_REPAIR or worker.checkout:
                 return {"dispatch_state": SAVED_WORKER_OPENING}
+        if (last["kind"] == "feedback.offloaded" and turn.inflight is None
+                and not (turn.closed or turn.cancelled or turn.pending_provider_retry)
+                and any(row["sequence"] == turn.tail and row.get("serving") for row in turn.offloaded_feedback.values())):
+            return {"dispatch_state": SAVED_WORKER_COMPACTION}
         if worker.checkout:
             step = max(turn.steps, default=-1)
             if (worker.engine and last["kind"] == "attempt.settled" and turn.inflight is None
@@ -866,6 +911,8 @@ def _mark_saved_worker_requests(
                               buffered or member["result"].get("timed_out") is True
                               or (opened.get("budget_id") and member["result"].get("recovery_state") in accounting_states)
                               or member["result"].get("recovery_state") in context_states
+                              or member["result"].get("recovery_state") == "context_recovery_stopped"
+                              or (member["result"].get("error") or "").startswith("context_recovery_stopped:")
                           ))
                   )]
     if not candidates:
@@ -914,15 +961,15 @@ def _mark_saved_worker_requests(
                 boundary = projection.get("dispatch_state")
                 if guarded_lite and boundary not in {
                     SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_WORKER_TURN,
-                    SAVED_CONTEXT_PREFLIGHT,
-                }:
+                    SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP,
+                } and "pool_input_preflight" not in projection:
                     continue
                 settled_at_cutoff = result.get("timed_out") is True and boundary in {
                     SAVED_DARWIN_TURN, SAVED_WORKER_TURN,
                 }
                 if "pending_buffered_reply" in projection or member["state"] == "started" or boundary in {
                     SAVED_ACCOUNTING_REPLY, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,
-                    SAVED_CONTEXT_PREFLIGHT,
+                    SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP,
                 } or settled_at_cutoff:
                     member.update(projection)
 
@@ -976,10 +1023,45 @@ def _mark_saved_draft_checks(journal, workspace, batch, opened, members, source_
                 member["dispatch_state"] = SAVED_DRAFT_CHECK
 
 
+def _unconfirmed_worker_charge(db, worker, generation, charge_ids):
+    placeholders = ",".join("?" for _ in charge_ids)
+    return db.execute(
+        f"""SELECT 1 FROM spend_attempts WHERE budget=? AND owner=? AND state IN ('started','unknown','settled')
+            AND attempt IN ({placeholders}) LIMIT 1""",
+        (worker.budget, worker.owner(generation), *charge_ids),
+    ).fetchone() is not None
+
+
+def _unconfirmed_worker_retry_inputs(db, worker, iteration, step, replacement):
+    """Read charged unanswered requests explicitly replaced at this logical step."""
+    turn = worker.turn_id(iteration)
+    rows = db.execute(
+        """SELECT original.seq, original.body
+           FROM events retry JOIN events original ON original.stream=retry.stream
+             AND original.seq=json_extract(retry.body,'$.attempt_sequence') AND original.kind='attempt.started'
+           WHERE retry.stream=? AND retry.kind='attempt.owner_retry' AND retry.seq<?
+             AND json_extract(retry.body,'$.step')=? AND json_extract(original.body,'$.step')=?
+           ORDER BY original.seq""",
+        (turn, replacement, step, step),
+    )
+    prior = []
+    for row in rows:
+        body = json.loads(row["body"])
+        key = (body.get("completion") or {}).get("key")
+        generation = body.get("worker_generation")
+        if not key or type(generation) is not int or not worker.origin <= generation <= worker.generation:
+            continue
+        charges = worker.route.attempt_ids(key) if isinstance(worker.route, CodingPool) else [key]
+        if _unconfirmed_worker_charge(db, worker, generation, charges):
+            prior.append({"ordinal": worker.member, "turn_id": turn, "attempt_sequence": row["seq"]})
+    return prior
+
+
 def _mark_pending_guarded_replies(
     journal, workspace, batch, opened, members, routes, source_count, *, inspect_interrupted=False,
 ):
-    states = {"failed", "started"} if inspect_interrupted else {"failed"}
+    workflow_review = (opened.get("parent_effect") or {}).get("review")
+    states = {"failed", "started"} if inspect_interrupted or workflow_review else {"failed"}
     candidates = [member for member in members if member["state"] in states and not member.get("stop_requested_at")]
     if not candidates:
         return
@@ -1002,13 +1084,15 @@ def _mark_pending_guarded_replies(
                 continue
             for iteration in count() if interrupted else (iterations - 1,):
                 attempt = db.execute(
-                    """SELECT tail.kind, json_extract(tail.body,'$.state') AS state, started.seq, started.body
+                    """SELECT tail.kind, json_extract(tail.body,'$.state') AS state, started.seq, started.body,
+                              json_extract(tail.body,'$.budget_denial') AS denial,
+                              json_extract(tail.body,'$.attempt_sequence') AS blocked_attempt
                        FROM streams s JOIN events tail ON tail.stream=s.id AND tail.seq=s.tail
                        LEFT JOIN events started ON started.stream=s.id AND started.seq=(
                            SELECT max(seq) FROM events WHERE stream=s.id AND kind='attempt.started'
                        ) AND NOT EXISTS (
                            SELECT 1 FROM events WHERE stream=s.id AND seq>started.seq
-                             AND kind IN ('attempt.settled','attempt.reconciled','attempt.owner_retry',
+                             AND kind IN ('attempt.settled','attempt.reconciled','attempt.owner_retry','attempt.capacity_retry',
                                           'attempt.undispatched_retry','attempt.context_rejected','attempt.not_sent')
                        )
                        WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'""",
@@ -1016,9 +1100,13 @@ def _mark_pending_guarded_replies(
                 ).fetchone()
                 if attempt is None or attempt["kind"] != "turn.closed":
                     break
-            if attempt is None or attempt["seq"] is None or not (
-                (interrupted and attempt["kind"] == "attempt.started")
+            if attempt is None or attempt["seq"] is None:
+                continue
+            waiting = workflow_review and attempt["kind"] == "recovery.blocked" and attempt["state"] == WORKER_BUDGET_WAIT
+            if not waiting and not (
+                (inspect_interrupted and interrupted and attempt["kind"] in {"attempt.started", "attempt.pool_input_refused"})
                 or (attempt["kind"] == "recovery.blocked"
+                    and (inspect_interrupted or not interrupted)
                     and attempt["state"] in ("budget_unconfirmed", "provider_outcome_unknown"))
             ):
                 continue
@@ -1030,13 +1118,18 @@ def _mark_pending_guarded_replies(
             if type(step) is not int or step < 0:
                 continue
             charge_ids = route.attempt_ids(key) if isinstance(route, CodingPool) else [key]
-            placeholders = ",".join("?" for _ in charge_ids)
-            charged = db.execute(
-                f"""SELECT 1 FROM spend_attempts WHERE budget=? AND owner=? AND state IN ('started','unknown','settled')
-                    AND attempt IN ({placeholders}) LIMIT 1""",
-                (worker.budget, worker.owner(generation), *charge_ids),
-            ).fetchone()
-            if charged:
+            if waiting:
+                denial = json.loads(attempt["denial"]) if attempt["denial"] else None
+                if (attempt["blocked_attempt"] == attempt["seq"] and valid_budget_denial(denial)
+                        and denial["scope"] == "workspace"
+                        and not BudgetLedger(journal, workspace).has_admission(db, worker.budget, charge_ids)):
+                    member["budget_wait"] = {"turn_id": worker.turn_id(iteration), "step": step,
+                                             "attempt_sequence": attempt["seq"], "denial": denial}
+                    prior = _unconfirmed_worker_retry_inputs(db, worker, iteration, step, attempt["seq"])
+                    if prior:
+                        member["prior_unconfirmed"] = prior
+                continue
+            if _unconfirmed_worker_charge(db, worker, generation, charge_ids):
                 member["pending_guarded_reply"] = {"generation": generation, "attempt_sequence": attempt["seq"], "step": step}
 
 
@@ -1102,6 +1195,27 @@ def _pool_attempts(journal, budget, batch, members, routes):
         }
 
 
+def _unadmitted_review_resend(journal, workspace, batch, budget, event, members):
+    if event is None or event["body"].get("retry_unknown") is not True:
+        return None
+    body = event["body"]
+    if len(body["ordinals"]) != 1:
+        return None
+    [ordinal] = body["ordinals"]
+    member = members[ordinal - 1]
+    generation = body["generation"]
+    deadline = member.get("deadline", body.get("generation_deadline"))
+    if (member["state"] not in {"queued", "started"} or member["generation"] != generation
+            or "stop_requested_at" in member or member.get("continued_as")
+            or deadline is None or deadline <= time.time()):
+        return None
+    with journal.transaction() as db:
+        owner = f"swarm/{batch}/generation/{generation}/member/{ordinal}"
+        if BudgetLedger(journal, workspace).has_request_attempts_in(db, budget, owner):
+            return None
+    return {"ordinal": ordinal, "generation": generation, "sequence": event["seq"]}
+
+
 def read_swarm(
     journal: SessionJournal, workspace: str, batch: str, *, reconcile_stops: bool = False,
     include_result_sequences: bool = False, inspect_interrupted: bool = False,
@@ -1128,6 +1242,10 @@ def read_swarm(
     board = opened.get("task_board")
     if transport is not None and transport != GUARDED_WORKER_TRANSPORT:
         raise ValueError("Unsupported swarm worker transport")
+    if "wait_for_peer_reservations" in opened and (
+        opened["wait_for_peer_reservations"] is not True or not transport or not opened.get("budget_id")
+    ):
+        raise ValueError("Swarm budget waits require an admitted guarded worker budget")
     if guarded_inputs is not None and (guarded_inputs != GUARDED_WORKER_INPUTS or not transport):
         raise ValueError("Unsupported guarded worker input binding")
     routes = manifest_routes(opened)
@@ -1230,10 +1348,12 @@ def read_swarm(
     coding_result_sealed = False
     controls = opened.get("member_control")
     deadline = opened.get("generation_deadline")
+    last_resume = None
     for event in events[1:]:
         kind, body = event["kind"], event["body"]
         if kind == "batch.resumed":
             worker_retry_timeout(body, opened)
+            last_resume = event
             owner_recovery = "owner_recovery" in body
             if owner_recovery:
                 validate_owner_recovery(body, opened)
@@ -1439,6 +1559,9 @@ def read_swarm(
                 )
     effect = opened.get("parent_effect") or {}
     workflow = effect.get("workflow")
+    resend = _unadmitted_review_resend(
+        journal, workspace, batch, opened["budget_id"], last_resume, members,
+    ) if state == "open" and transport and workflow and effect.get("review") else None
     dispatch = read_dispatch_control(journal, batch) if opened.get("route_schedule") == 1 else None
     if dispatch is not None and dispatch["generation"] != generation:
         dispatch = None
@@ -1453,6 +1576,7 @@ def read_swarm(
         **({"draft_failure_feedback": operator["draft_failure"]["failure"]} if operator and "draft_failure" in operator else {}),
         **({"worker_preset": opened["worker_preset"]} if profiles else {}),
         **({"workflow": {"run": workflow, "step": opened["parent_effect"]["step"]}} if workflow else {}),
+        **({"review_resend": resend} if resend else {}),
         **({"goal": {"id": effect["goal"], "round": effect["ordinal"], "at": effect["at"]}} if "goal" in effect else {}),
         **({"coding_result_sealed": True} if coding_result_sealed else {}),
         **({"peer_messages": opened["peer_messages"]} if "peer_messages" in opened else {}),
@@ -1461,11 +1585,14 @@ def read_swarm(
         )} if "peer_messages" in opened or (opened.get("nested_peers") and "root_batch" not in effect) else {}),
         **({"steering": 1} if opened.get("steering") == 1 else {}),
         **({"worker_transport": transport} if transport else {}),
+        **({"wait_for_peer_reservations": True} if opened.get("wait_for_peer_reservations") else {}),
         **({"worker_checkpoint": checkpoint["version"]} if checkpoint else {}),
         **({"worker_stream": checkpoint["transport"]} if checkpoint and "transport" in checkpoint else {}),
         **({"worker_generation_budget": opened["worker_generation_budget"]} if "worker_generation_budget" in opened else {}),
         **({"owner_recovery": True} if owner_recovery and state == "open" else {}),
         **({"worker_compaction": compaction["policy"]["auto"]} if compaction else {}),
+        **({"max_context_retries": compaction["policy"]["max_context_retries"]}
+           if compaction and "max_context_retries" in compaction["policy"] else {}),
         **({"nested_reviewers": opened["nested_reviewers"]} if "nested_reviewers" in opened else {}),
         **({"nested_depth": opened["nested_depth"]} if "nested_depth" in opened else {}),
         **({"peer_tree_root": effect.get("root_batch", batch)} if opened.get("nested_peer_group") else {}),

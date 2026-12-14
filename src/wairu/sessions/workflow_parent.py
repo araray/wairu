@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from wairu.sessions.council_search import require_search_grant
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.workflow_maps import model_item, workflow_call_id
 
@@ -34,8 +35,28 @@ def _require_child(child, effect):
         raise ValueError("Native child differs from the workflow's recorded parent")
 
 
-def workflow_start_receipts(db, workspace, effect, *, tool, live=False):
+def pending_workflow_service(db, effect):
+    row = db.execute(
+        """SELECT body FROM events WHERE stream=? AND kind='step.recovery_pending'
+           AND json_extract(body,'$.step')=? ORDER BY seq DESC LIMIT 1""",
+        (effect["workflow"], effect["step"]),
+    ).fetchone()
+    return json.loads(row["body"])["service"] if row is not None else {}
+
+
+def require_workflow_review_retry(db, child, effect, generation, ordinals):
+    """Fence an operator resend to one member of the displayed pending review."""
+    _require_child(child, effect)
+    service = pending_workflow_service(db, effect)
+    if (len(ordinals) != 1 or service.get("batch") != child.id or service.get("generation") != generation
+            or {"ordinal": ordinals[0], "state": "provider_outcome_unknown"}
+            not in service.get("pending_reviewers", ())):
+        raise ValueError("The selected workflow review request changed. Reopen the workflow to inspect recovery.")
+
+
+def workflow_start_receipts(db, workspace, effect, *, tool, live=False, for_dispatch=False):
     """Resolve an exact scoped approval and start, with or without a child stream."""
+    live = live or for_dispatch
     run, step, call_id = effect["workflow"], effect["step"], effect["call_id"]
     row = db.execute(
         """SELECT opening.body AS opening, started.body AS started, decision.body AS decision,
@@ -68,6 +89,8 @@ def workflow_start_receipts(db, workspace, effect, *, tool, live=False):
         or effect["request_sha256"] != contract_digest(request)
     ):
         raise ValueError("Native child differs from the approved workflow request")
+    if for_dispatch and (grant := started.get("search_grant")):
+        require_search_grant(db, workspace, grant)
     return request, row["started_seq"], row["decision_seq"]
 
 

@@ -11,10 +11,11 @@ from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_pool import checked_destination
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.recorded_provider import observe_provider_options
-from wairu.sessions.spending import BudgetLedger, require_guarded_chat
+from wairu.sessions.spending import BudgetLedger, budget_denial, require_guarded_chat
 from wairu.sessions.swarm_routes import (
     MemberRoute,
     canonical_worker_route,
+    read_member_route,
     split_worker_route,
     worker_grant,
 )
@@ -84,6 +85,13 @@ def _check_effort(client, instance, model, effort):
         raise ValueError(f"Choose an effort supported by {instance}:{model} ({', '.join(choices)}).")
 
 
+def workflow_output_limit(ledger, budget, output_tokens):
+    limit = min(output_tokens, ledger.status(budget)["output_token_limit"])
+    if type(limit) is not int or not 1 <= limit <= MAX_OUTPUT_TOKENS:
+        raise ValueError("Choose a supported workflow output-token cap")
+    return limit
+
+
 def enroll_model(
     client,
     ledger: BudgetLedger,
@@ -92,26 +100,35 @@ def enroll_model(
     output_tokens: int,
     *,
     scheduled: bool = False,
+    review_route: dict | None = None,
 ) -> dict:
     from llmcore.exceptions import LLMCoreError
+    from llmcore.routing.models import Target
 
     _require_client(client)
     if scheduled:
         require_guarded_chat(client, stream=True, scheduled=True)
     instance, model, effort = route_parts(route)
-    output_limit = min(output_tokens, ledger.status(budget)["output_token_limit"])
-    if type(output_limit) is not int or not 1 <= output_limit <= MAX_OUTPUT_TOKENS:
-        raise ValueError("Choose a supported workflow output-token cap")
+    output_limit = workflow_output_limit(ledger, budget, output_tokens)
     try:
-        selected = client.preview_chat_target(
-            f"{instance}:{model}#{instance}",
-            guarded_output_tokens=output_limit,
-            guarded_stream=True,
-        )
-        if selected.instance != instance or selected.model != model or not selected.provider:
-            raise ValueError("The selected workflow route cannot be pinned")
-        destination = checked_destination(client, selected.spec())
-        _check_effort(client, instance, model, effort)
+        if review_route is not None:
+            pinned = read_member_route(review_route)
+            if (not isinstance(pinned, MemberRoute) or pinned.grant != worker_grant(instance, model, effort)
+                    or pinned.instance != instance or not pinned.destination_revision
+                    or (pinned.openrouter_quote and pinned.openrouter_quote["output_limit"] != output_limit)):
+                raise ValueError("The workflow review default differs from its pinned route or output cap")
+            selected = Target(provider=pinned.provider, instance=instance, model=model)
+            destination = pinned.destination_revision
+        else:
+            selected = client.preview_chat_target(
+                f"{instance}:{model}#{instance}",
+                guarded_output_tokens=output_limit,
+                guarded_stream=True,
+            )
+            if selected.instance != instance or selected.model != model or not selected.provider:
+                raise ValueError("The selected workflow route cannot be pinned")
+            destination = checked_destination(client, selected.spec())
+            _check_effort(client, instance, model, effort)
         if effort is not None:
             selected = selected.with_params(effort=effort)
     except LLMCoreError as exc:
@@ -209,7 +226,7 @@ async def _saved(client, pin, request, guard):
     return {"state": "succeeded", "service": service, "value": {"text": text, **service}}
 
 
-async def _send(client, pin, request, guard, schedule, observation) -> str:
+async def _send(client, pin, request, guard, schedule, observation) -> tuple[str, dict | None]:
     from llmcore.exceptions import LLMCoreError, RequiredContextOverflow
     from llmcore.routing.reservations import DestinationChanged, SpendError
 
@@ -249,16 +266,16 @@ async def _send(client, pin, request, guard, schedule, observation) -> str:
                 timeout=MODEL_TIMEOUT_SECONDS,
             )
     except DestinationChanged:
-        return "model_destination_changed"
+        return "model_destination_changed", None
     except RequiredContextOverflow:
-        return "model_context_refused"
+        return "model_context_refused", None
     except SpendError as exc:
-        return guard.failure_status(exc) or "budget_denied"
+        return guard.failure_status(exc) or "budget_denied", budget_denial(exc)
     except TimeoutError:
-        return "model_timeout"
+        return "model_timeout", None
     except (LLMCoreError, OSError, ValueError):
-        return "model_dispatch_refused"
-    return "model_reply_missing"
+        return "model_dispatch_refused", None
+    return "model_reply_missing", None
 
 
 async def run_model(
@@ -271,15 +288,20 @@ async def run_model(
     schedule=None,
     owner_scope: str = "workflow",
     observation=None,
+    owner_key: str | None = None,
+    dispatch: bool = True,
+    check_admission=None,
 ) -> dict:
     from llmcore.exceptions import LLMCoreError
     from llmcore.sessions import SessionInputPin
 
     model, key = request["model"], request["completion_key"]
-    owner = f"{owner_scope}/{run_id}/{key}"
+    owner = f"{owner_scope}/{run_id}/{owner_key or key}"
     if item := request.get("item"):
         ledger = BudgetLedger(ledger.journal, ledger.workspace, owner_limit=(owner, item["max_spend_nusd"]))
-    guard = await asyncio.to_thread(ledger.bind, model["budget"], owner, attempt_limit=1)
+    guard = await asyncio.to_thread(
+        ledger.bind, model["budget"], owner, attempt_limit=1, check_admission=check_admission,
+    )
 
     async def attempt_state():
         return await asyncio.to_thread(ledger.attempt_state, guard.budget, owner, key)
@@ -310,14 +332,19 @@ async def run_model(
                     )
                 if previous is not None:
                     return _missing_reply(previous, "model_reply_missing")
+            if not dispatch:
+                return {"state": "unconfirmed", "reason": "model_retry_not_dispatched"}
             # An earlier process must have a durable reservation before it can send.
-            reason = await _send(client, pin, request, guard, schedule, observation)
+            reason, denial = await _send(client, pin, request, guard, schedule, observation)
             outcome = await _saved(client, pin, request, guard)
             if outcome is not None:
                 if recovering and outcome["state"] == "succeeded":
                     return {**outcome, "recovery": "unadmitted_request_dispatched"}
                 return outcome
-            return _missing_reply(await attempt_state(), reason)
+            result = _missing_reply(await attempt_state(), reason)
+            if denial is not None:
+                result["budget_denial"] = denial
+            return result
     except (LLMCoreError, OSError, ValueError):
         return _missing_reply(await attempt_state(), "model_client_unavailable")
 

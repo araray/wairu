@@ -77,6 +77,7 @@ def test_workflow_attach_reviews_exact_requests_and_previews_verified_bytes(tmp_
             cwd=workspace,
             dimensions=(28, width),
             line_input=False,
+            visible=True,
         )
 
     run = cli("open", "team/terminal")["id"]

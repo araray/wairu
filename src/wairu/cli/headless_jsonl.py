@@ -15,8 +15,8 @@ from functools import partial
 from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
 from wairu.sessions.context_retry_evidence import project_context_retry_stop
 from wairu.sessions.headless_compaction import (
-    HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, ROLLING_SKIP_EVENTS, WORKER_COMPACTION_EVENT,
-    WORKER_TOKENIZER_FALLBACK_EVENT, WORKER_TOKENIZER_FALLBACK_REASONS,
+    FOREGROUND_TOKENIZER_FALLBACK_EVENTS, HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT,
+    ROLLING_SKIP_EVENTS, ROLLING_TOKENIZER_FALLBACK_REASONS, WORKER_COMPACTION_EVENT, WORKER_TOKENIZER_FALLBACK_EVENT,
 )
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
 from wairu.sessions.live_response import VisibleResponse
@@ -378,7 +378,7 @@ class HeadlessJsonl:
             self.emit(f"swarm.{kind}", step=step, **origin, **context_pressure_fields(body))
         elif kind == WORKER_TOKENIZER_FALLBACK_EVENT:
             reason = body.get("reason")
-            if isinstance(reason, str) and reason in WORKER_TOKENIZER_FALLBACK_REASONS:
+            if isinstance(reason, str) and reason in ROLLING_TOKENIZER_FALLBACK_REASONS:
                 self.emit(f"swarm.{kind}", step=step, **origin, reason=reason)
         elif kind == "attempt.started":
             self._worker_requests[key] = at
@@ -436,6 +436,7 @@ def _observations(body, context_field):
 
 def _context_links(body):
     return {field: body[field] for field in ("pressure_sequence", "rolling_cut_sequence", "instruction_sequence", "context_retry_sequence",
+                                            "context_handoff_sequence",
                                             "headless_prompt_sequence", "worker_synthesis")
             if body.get(field) is not None}
 
@@ -503,6 +504,10 @@ class CodingFrames:
         elif kind in ("context.pressure", HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, *ROLLING_SKIP_EVENTS):
             self.emit(kind, **origin, **context_pressure_fields(body),
                       **({"step": body["step"]} if kind != "context.pressure" else {}))
+        elif kind in FOREGROUND_TOKENIZER_FALLBACK_EVENTS:
+            reason = body.get("reason")
+            if isinstance(reason, str) and reason in ROLLING_TOKENIZER_FALLBACK_REASONS:
+                self.emit(kind, **origin, step=body["step"], reason=reason)
         elif kind == HEADLESS_PROMPT_EVENT and (recall := headless_recall_summary(body)) is not None:
             self.emit("context.memory_recall", **origin, **recall)
         elif kind == "attempt.not_sent":
@@ -521,19 +526,26 @@ class CodingFrames:
         elif kind == "attempt.idle_retry":
             self.emit("model.retry_scheduled", step=body["step"], reason="stream_idle",
                       previous_attempt=body["attempt_sequence"], possible_additional_charge=True, **origin)
+        elif kind == "attempt.pool_input_refused":
+            proof = body["rejection"]
+            fields = ("provider", "instance", "model", "input_tokens", "input_limit", "preparation_source")
+            self.emit("model.pool_input_refused", step=body["step"], **origin, **self._request_link(body),
+                      request_not_sent=True, **{key: proof[key] for key in fields if key in proof})
         elif kind == "attempt.context_rejected":
             proof = body["rejection"]
-            measures = ("input_tokens", "input_bytes", "context_window", "reserved_tokens", "api",
-                        "image_count", "image_encoded_bytes", "offload_count")
+            measures = ("input_tokens", "input_bytes", "context_window", "reserved_tokens", "input_limit", "api",
+                        "image_count", "image_encoded_bytes", "offload_count", "preparation_source")
             self.emit("model.context_rejected", step=body["step"], **origin, **self._request_link(body),
                       **{key: proof[key] for key in measures if key in proof},
+                      **({"pool_refusal_at": body["pool_refusal_sequence"]} if "pool_refusal_sequence" in body else {}),
                       **({"request_not_sent": True} if body.get("request_not_sent") else {}))
         elif kind == "context.retry.prepared":
-            projection = ("target" if "target" in body else "feedback" if "feedback" in body else
-                          "active_history" if "active_handoff" in body else "history")
+            projection = ("target" if "target" in body else "active_history" if "active_handoff" in body else
+                          "history" if "handoff" in body else "feedback")
             self.emit("model.context_retry_prepared", step=body["step"],
                       rejection_at=body["rejection_sequence"],
-                      projection=projection, **origin, **context_pressure_fields(body.get("active_handoff", body)))
+                      projection=projection, **origin, **context_pressure_fields(body.get("active_handoff", body)),
+                      **({"feedback_calls": len(body["feedback"])} if projection != "feedback" and "feedback" in body else {}))
         elif kind == "context.retry.stopped":
             self.emit("model.context_retry_stopped", step=body["step"],
                       **project_context_retry_stop(body.get("code"), body.get("reason"), not_sent=body.get("not_sent")),

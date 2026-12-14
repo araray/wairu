@@ -47,6 +47,7 @@ from typing import Any, Callable, Optional
 
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.correlation import correlation_scope, current_correlation_id
+from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
 from wairu.sessions.resilience import ErrorClass, classify
 from wairu.sessions.signals import (
     GOAL_COMPLETE as _COMPLETE_MARKER,
@@ -67,7 +68,7 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_findings import finding_completion, finding_prompt, finding_summary, findings_pass
 from wairu.sessions.usage import WorkerSpendLimit, WorkerSpendStopped, nonnegative_usd
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
-from wairu.sessions.swarm_retry import WORKER_ACCOUNTING_PENDING, WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING
+from wairu.sessions.swarm_retry import WORKER_ACCOUNTING_PENDING, WORKER_BUDGET_WAIT, WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedWorkerSlots, WorkerRoute
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
@@ -194,6 +195,8 @@ class SubagentResult:
     priced_calls: int = 0
     reported_fees_usd: float = 0.0
     fee_calls: int = 0
+    budget_waits: int = 0
+    budget_wait_ms: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Render as the JSON-friendly tool-result payload."""
@@ -229,6 +232,8 @@ class SubagentResult:
             payload["timed_out"] = True
         if self.output_truncated:
             payload["output_truncated"] = True
+        if self.budget_waits:
+            payload.update(budget_waits=self.budget_waits, budget_wait_ms=self.budget_wait_ms)
         if self.error:
             payload["error"] = self.error
         if self.recovery_state:
@@ -584,6 +589,10 @@ class SubagentRunner:
                 result.error = f"subagent crashed: {e}"
             finally:
                 self._cutoff = None
+                if guard := self._spend_guard:
+                    guard.retire_peer_reservations()
+                    result.budget_waits = guard.reservation_waits
+                    result.budget_wait_ms = round(guard.reservation_wait_seconds * 1000)
         await self._maybe_escalate(result)
         return result
 
@@ -642,14 +651,18 @@ class SubagentRunner:
         route = self._recorded_worker.route if self._recorded_worker else None
         pool = route if isinstance(route, CodingPool) else None
         protocol = (getattr(self._llmcore, "config", {}) or {}).get("wairu", {}).get("protocol", {})
+        approved_idle = self._recorded_worker.workflow_stream_idle_seconds if self._recorded_worker else None
+        idle_seconds = (stream_idle_seconds_from_config(protocol) if approved_idle is None
+                        else stream_idle_seconds_from_config(None, override=approved_idle))
+        local_tools = self._checkout or (self._recorded_worker and (self._recorded_worker.engine or {}).get("workflow_reader"))
         dispatcher = ToolDispatcher(
             self._llmcore,
             child_session_id,
             coding_loop=self._coding_loop,
             provider=None if pool else self._provider,
             model=None if pool else self._model,
-            **({"tools": [td for td, _ in self._tool_entries]} if self._checkout else {}),
-            sources=([] if self._checkout else [source]) + (
+            **({"tools": [td for td, _ in self._tool_entries]} if local_tools else {}),
+            sources=([] if local_tools else [source]) + (
                 [self._inbox.peers] if self._inbox and self._inbox.peers else []
             ) + ([self._delegation] if self._delegation else []),
             spend_guard=self._spend_guard,
@@ -664,7 +677,8 @@ class SubagentRunner:
             member_route=self._member_route,
             coding_pool=pool,
             hooks=self._hooks,
-            stream_idle_seconds=stream_idle_seconds_from_config(protocol),
+            stream_idle_seconds=idle_seconds,
+            guarded_stream_idle=approved_idle is not None,
             # Autonomous worker: no human in the loop, so any approval-gated
             # tool that slips through is denied (and never fed back).
             approval_callback=self._approve_worktree_edit if self._checkout else None,
@@ -804,6 +818,8 @@ class SubagentRunner:
                     )
                 checkpoint = None
             except asyncio.CancelledError:
+                if self._recorded_worker:
+                    await self._retain_interrupted_tools(result, turns)
                 result.iterations = turns
                 self._fold_usage(dispatcher, result)
                 raise
@@ -817,15 +833,21 @@ class SubagentRunner:
                 pending_error = str(e)
                 result.error = str(e)
                 if self._recorded_worker:
+                    await self._retain_interrupted_tools(result, turns - 1)
                     if status := getattr(e, "state", None):
+                        if status == RANKED_SEARCH_REVOKED:
+                            result.error = status
+                            break
                         result.error = f"{status}: {e}"
                         if status == "provider_retry_changed":
                             result.replay_changes = getattr(e, "replay_changes", ())
                         if (
                             not self._recorded_worker.guarded
                             or self._recorded_worker.engine is not None
-                            or status in (WORKER_ACCOUNTING_PENDING, WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING)
+                            or status in (WORKER_ACCOUNTING_PENDING, WORKER_BUDGET_WAIT, WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING,
+                                          "context_recovery_stopped")
                             or (self._delegation and status == "swarm_pending")
+                            or (self._recorded_worker.workflow_review_file and status == "provider_outcome_unknown")
                             or ((self._recorded_worker.nested_parent or self._recorded_worker.attached_retry)
                                 and status in {"outcome_unknown", "provider_outcome_unknown"})
                         ):
@@ -1195,7 +1217,7 @@ class SubagentRunner:
                     issue = final_step.get("tool_rejection", {}).get("issue") or {}
                     return (ToolTurnResult(
                         response_text=receipts.closed["response"],
-                        tools_executed=[entry["result"] for entry in receipts.results.values() if entry["executed"]],
+                        tools_executed=receipts.executed_tool_results(),
                         tool_stop=receipts.closed.get("tool_stop"),
                         tool_rejection_code=issue.get("code"),
                         boundary_argument_issue=receipts.boundary_argument_issue(),
@@ -1390,6 +1412,15 @@ class SubagentRunner:
         if self._fork_history is not None:
             return f"The preceding conversation is reference material from your parent. Work independently on this assignment.\n\n{task}"
         return task
+
+    async def _retain_interrupted_tools(self, result: SubagentResult, iteration: int) -> None:
+        turn = self._recorded_worker.turn(iteration)
+        try:
+            executed = await asyncio.to_thread(turn.read_executed_tools)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            logger.debug("Interrupted worker tool receipts unavailable (%s)", type(exc).__name__)
+            return
+        result.tools_used.extend(tool["tool_name"] for tool in executed)
 
     def _fold_usage(self, dispatcher: ToolDispatcher, result: SubagentResult) -> None:
         """Record the worker's usage on the result and into the parent tally."""

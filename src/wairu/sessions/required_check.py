@@ -12,6 +12,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 from wairu.sessions.local_process import MAX_OUTPUT_TAIL_LINES, valid_output_tail_lines
+from wairu.sessions.pool_input import coding_opening_version
 
 EXIT_REQUIRED_CHECK_FAILED = 9
 
@@ -246,11 +247,12 @@ def valid_required_check_evidence(opening: dict) -> bool:
     raw = opening.get("required_check_evidence")
     if type(raw) is not int:
         return False
-    if raw in _TIMEOUT_RECHECK_POLICIES and opening.get("version") not in _TIMEOUT_RECHECK_TURN_VERSIONS:
+    version = coding_opening_version(opening)
+    if raw in _TIMEOUT_RECHECK_POLICIES and version not in _TIMEOUT_RECHECK_TURN_VERSIONS:
         return False
     raw = _previous_runner_policy(raw)
     if raw in _BEFORE_COMPLETION_EVIDENCE_VERSIONS and (
-        opening.get("version") not in HEADLESS_BEFORE_COMPLETION_TURN_VERSIONS
+        version not in HEADLESS_BEFORE_COMPLETION_TURN_VERSIONS
         or opening.get("finish_after_check") is not True
     ):
         return False
@@ -262,19 +264,19 @@ def valid_required_check_evidence(opening: dict) -> bool:
     if timeout_membership != ("required_check_timeout" in opening):
         return False
     if raw in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS and (
-            "required_check_tail_lines" in opening or opening.get("version") not in PINNED_TIMEOUT_CHECK_TURN_VERSIONS):
+            "required_check_tail_lines" in opening or version not in PINNED_TIMEOUT_CHECK_TURN_VERSIONS):
         return False
     policy = base_check_evidence_policy(opening)
     if policy is None:
         return False
     if policy in (GATED_CHECKPOINT_EVIDENCE_VERSION, INDEPENDENT_CHECKPOINT_EVIDENCE_VERSION):
-        return opening.get("version") in READY_CHECKPOINTS_TURN_VERSIONS
+        return version in READY_CHECKPOINTS_TURN_VERSIONS
     if policy in POST_REJECTION_CHECK_EVIDENCE_VERSIONS:
-        return opening.get("version") in RESERVED_CHECK_TURN_VERSIONS
+        return version in RESERVED_CHECK_TURN_VERSIONS
     if policy == DEFERRED_CHECKPOINT_EVIDENCE_VERSION:
-        return opening.get("version") in EARLY_CHECK_TURN_VERSIONS
+        return version in EARLY_CHECK_TURN_VERSIONS
     if policy == REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION:
-        return opening.get("version") in CHECK_REMINDER_VERSIONS
+        return version in CHECK_REMINDER_VERSIONS
     expected = REQUIRED_CHECK_TAIL_EVIDENCE_VERSION if "required_check_tail_lines" in opening else REQUIRED_CHECK_EVIDENCE_VERSION
     return policy == expected
 
@@ -525,7 +527,7 @@ def check_collection_guidance(turn, report: dict) -> str | None:
 
 
 def _later_effect(turn, sequence: int) -> bool:
-    allow_local_reads = turn.opened.get("version") in (29, 30, *CHECK_REMINDER_VERSIONS)
+    allow_local_reads = coding_opening_version(turn.opened) in (29, 30, *CHECK_REMINDER_VERSIONS)
     allow_text_reads = base_check_evidence_policy(turn.opened) in (
         REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION, *DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS,
     )
@@ -556,7 +558,7 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     timeout = turn.opened.get("required_check_timeout")
     if timeout is not None:
         report["timeout_seconds"] = timeout
-    if turn.opened.get("version") in RESERVED_CHECK_TURN_VERSIONS:
+    if coding_opening_version(turn.opened) in RESERVED_CHECK_TURN_VERSIONS:
         report["ordinary_round_limit"] = turn.ordinary_tool_round_limit
     if turn.opened.get("verifier_only_run_command") is True:
         report["verifier_only_run_command"] = True
@@ -794,7 +796,7 @@ def check_follows_tool_stall(turn, step: int | None) -> bool:
 def checkpoint_repair_prompt(turn, step: int) -> str | None:
     if step >= turn.ordinary_tool_round_limit:
         return None
-    checkpoint = turn.opened.get("version") in CHECKPOINT_REPAIR_VERSIONS and any(
+    checkpoint = coding_opening_version(turn.opened) in CHECKPOINT_REPAIR_VERSIONS and any(
         checkpoint < step for checkpoint in turn.checkpoints
     )
     scoped = turn.opened.get("verifier_only_run_command") is True

@@ -12,10 +12,17 @@ from uuid import UUID
 
 from wairu.sessions.compiler_feedback import valid_compiler_locations
 from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING, pending_interactive_darwin_in
+from wairu.sessions.darwin_attempts import (
+    INPUT_PREFLIGHT,
+    NATIVE_INPUT,
+    format_input_refusal,
+    native_context_receipts,
+    phase_input_limit,
+    read_fly_attempts,
+)
+from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
-from wairu.sessions.darwin_attempts import NATIVE_INPUT, native_context_receipts, read_fly_attempts
-from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND
 from wairu.sessions.darwin_retry import (
     REQUEST_PIN,
     RESEND_OF,
@@ -58,6 +65,7 @@ _HEADLESS_STREAM_VERSIONS = (DARWIN_HEADLESS_STREAM_VERSION, DARWIN_HEADLESS_STR
                              DARWIN_HEADLESS_SWARM_STREAM_VERSION)
 _DARWIN_TEST_OUTPUT_OFFSET = 16
 _DARWIN_VITEST_OUTPUT_OFFSET = 32
+_DARWIN_INPUT_LIMIT_OFFSET = 128
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
 DARWIN_HOOK_SKIPPED = "darwin.hook.skipped"
@@ -79,13 +87,16 @@ _SKIPPED_UNSTARTED_HOOK_GUIDANCE = (
 
 
 def _base_recording_version(version: int | None) -> int | None:
-    if type(version) is int:
-        for guarded in _EXTENDED_GUARDED_VERSIONS:
-            if version in (guarded, guarded + _DARWIN_VITEST_OUTPUT_OFFSET):
-                return guarded
-    if type(version) is int and version > _DARWIN_VITEST_OUTPUT_OFFSET:
+    if type(version) is not int:
+        return version
+    if version >= _DARWIN_INPUT_LIMIT_OFFSET:
+        version -= _DARWIN_INPUT_LIMIT_OFFSET
+    for guarded in _EXTENDED_GUARDED_VERSIONS:
+        if version in (guarded, guarded + _DARWIN_VITEST_OUTPUT_OFFSET):
+            return guarded
+    if version > _DARWIN_VITEST_OUTPUT_OFFSET:
         return version - _DARWIN_VITEST_OUTPUT_OFFSET
-    if type(version) is int and version > _DARWIN_TEST_OUTPUT_OFFSET:
+    if version > _DARWIN_TEST_OUTPUT_OFFSET:
         return version - _DARWIN_TEST_OUTPUT_OFFSET
     return version
 
@@ -165,6 +176,8 @@ class DarwinRecording:
         self.attempts: dict[int, dict] = {}
         self.attempt_sequences: dict[int, int] = {}
         self.native_inputs: dict[int, dict] = {}
+        self.input_preflights: dict[int, dict] = {}
+        self.input_pool_exhausted: int | None = None
         self.parent_attempts: dict[int, dict] = {}
         self.parent_rejections: dict[int, dict] = {}
         self.parent_steering: dict[int, dict] = {}
@@ -242,6 +255,8 @@ class DarwinRecording:
         from wairu.sessions.required_check import ShellTestPolicy
 
         version = self.opening.get("version", 0)
+        if version >= _DARWIN_INPUT_LIMIT_OFFSET:
+            version -= _DARWIN_INPUT_LIMIT_OFFSET
         if version in _EXTENDED_GUARDED_VERSIONS:
             return ShellTestPolicy.STANDARD
         if version > _DARWIN_VITEST_OUTPUT_OFFSET:
@@ -358,6 +373,9 @@ class DarwinRecording:
                 elif {"private_council_scope", "private_council_deadline"} & body.keys():
                     raise ValueError("Unexpected Council authority in this headless Darwin recording.")
             config = body.get("darwin_config", {})
+            limited_input = body["version"] >= _DARWIN_INPUT_LIMIT_OFFSET
+            if bool(phase_input_limit(config)) != limited_input:
+                raise ValueError("The Darwin recording version and native input limit disagree.")
             if "reviewed_edit_preview_bytes" in config:
                 from wairu.sessions.darwin_approval import edit_preview_bytes
 
@@ -375,7 +393,7 @@ class DarwinRecording:
                 or config.get("repl_observe_file_edits") is not True
             ):
                 raise ValueError("Invalid recorded terminal Darwin grouped patch policy.")
-            if version != body["version"]:
+            if version != body["version"] - (_DARWIN_INPUT_LIMIT_OFFSET if limited_input else 0):
                 from wairu.sessions.required_check import valid_check_command
 
                 if (not isinstance(arguments := body.get("verifier_arguments"), dict)
@@ -515,6 +533,15 @@ class DarwinRecording:
                     if "structured_outcome" in body:
                         self.response_contract.check_outcome(body["structured_outcome"])
                 saved = read_fly_attempts(body, self.writer.workspace, self.session_id)
+                if INPUT_PREFLIGHT in body:
+                    self._save_input_preflight(body, saved, sequence)
+                if POOL_INPUT_EXHAUSTED in body:
+                    number = body[POOL_INPUT_EXHAUSTED]
+                    if body.keys() != {POOL_INPUT_EXHAUSTED}:
+                        raise ValueError("Invalid recorded Darwin pool input exhaustion.")
+                    self.require_pool_input_exhaustion(number)
+                    self.input_pool_exhausted = number
+                    return
                 if NATIVE_INPUT in body:
                     context = body[NATIVE_INPUT]
                     latest = saved["recent"][-1] if saved and saved["recent"] else {}
@@ -843,6 +870,9 @@ class DarwinRecording:
 
         if body.get("verifier_arguments") is not None:
             version += _DARWIN_VITEST_OUTPUT_OFFSET
+        if phase_input_limit(body.get("darwin_config", {})):
+            # Older readers must fail closed instead of resuming without the pinned limit.
+            version += _DARWIN_INPUT_LIMIT_OFFSET
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,
@@ -1063,6 +1093,8 @@ class DarwinRecording:
             "provider": route.provider, "model": route.model, "through_seq": self.writer.tail,
             "iterations": self.extra.get("iteration", 0), "usage": self.usage_summary(),
             **({"last_native_input": context} if (context := self.last_native_input()) else {}),
+            **({"last_context_preflight": preflight} if (preflight := self.last_input_preflight()) else {}),
+            **({"pool_input_exhausted_at": self.input_pool_exhausted} if self.input_pool_exhausted is not None else {}),
             **({"native_input_summary": totals} if (totals := self.native_input_summary()) else {}),
             "pending_provider_at": self.unconfirmed_provider_attempt,
             **({"parent_budget_id": scope["budget"], **({"parent_pool": scope["pool"]["name"]} if "pool" in scope else {})}
@@ -1148,6 +1180,10 @@ class DarwinRecording:
         return None
 
     def check_resume_boundary(self):
+        if preflight := self.blocking_input_preflight():
+            exhausted = "The recorded pool has no remaining eligible route. " if self.input_pool_exhausted else ""
+            raise ValueError(f"{format_input_refusal(preflight['rejection'])} {exhausted}"
+                             "The turn keeps its original limit. Start a new turn with less input or a higher limit.")
         if self.extra.get("session_start") == "started":
             raise ValueError("Recorded Darwin startup was interrupted during session hooks. Review their effects before a new turn.")
         if self.extra.get("pending_verifier"):
@@ -1195,6 +1231,58 @@ class DarwinRecording:
 
         return FlyDarwinAttempts(self, Path(self.writer.workspace), self.session_id, self.extra)
 
+    def _save_input_preflight(self, body, saved, sequence):
+        from llmcore.context.recovery import LocalInputLimitRejection
+
+        proof = body[INPUT_PREFLIGHT]
+        latest = saved["recent"][-1] if saved and saved["recent"] else {}
+        cap = phase_input_limit(self.opening["darwin_config"])
+        if (
+            not cap or not isinstance(proof, dict) or proof.keys() != {"attempt", "rejection"}
+            or type(number := proof["attempt"]) is not int or number != latest.get("number")
+            or self.attempts.get(number, {}).get("outcome") != "started" or number in self.input_preflights
+            or latest.get("outcome") != "failed" or NATIVE_INPUT in body
+            or not isinstance(proof["rejection"], dict)
+        ):
+            raise ValueError("Invalid native input preflight for a Darwin phase.")
+        try:
+            receipt = LocalInputLimitRejection(**proof["rejection"])
+        except TypeError as exc:
+            raise ValueError("Invalid native input preflight for a Darwin phase.") from exc
+        route = tuple(latest.get(field) for field in ("provider", "configured_instance", "model"))
+        if (route != (receipt.provider, receipt.instance, receipt.model)
+                or receipt.input_limit != min(cap, max(0, receipt.context_window - receipt.reserved_tokens))
+                or any(key in latest for key in ("failure", "prompt_tokens", "completion_tokens", "cost", "reported_cost_usd"))):
+            raise ValueError("Native input preflight does not match the Darwin phase or its limit.")
+        self.input_preflights[number] = {
+            **proof, "phase": latest.get("phase", "model"), "sequence": sequence, "request_not_sent": True,
+        }
+
+    def last_input_preflight(self) -> dict | None:
+        return next(reversed(self.input_preflights.values()), None)
+
+    @property
+    def pool_input_limit_failover(self) -> bool:
+        return self.opening.get(PARENT_SPEND, {}).get("input_limit_failover") is True
+
+    def blocking_input_preflight(self) -> dict | None:
+        if self.pool_input_limit_failover:
+            return self.input_preflights.get(self.input_pool_exhausted)
+        return self.last_input_preflight()
+
+    def require_pool_input_exhaustion(self, number: int) -> dict:
+        latest_number = len(self.parent_attempts)
+        if (not self.pending or not self.pool_input_limit_failover or self.input_pool_exhausted is not None
+                or type(number) is not int or number <= self.parent_phase_anchor or number not in self.input_preflights
+                or self.attempts.get(latest_number, {}).get("outcome") != "failed"):
+            raise ValueError("Invalid recorded Darwin pool input exhaustion.")
+        origin = self.parent_attempts[number]
+        latest = self.parent_attempts[latest_number]
+        phase_fields = ("phase", "iteration", "phase_input")
+        if any(origin[field] != latest[field] for field in phase_fields):
+            raise ValueError("The Darwin pool exhaustion belongs to a different phase.")
+        return latest
+
     def last_native_input(self) -> dict | None:
         context = next(reversed(self.native_inputs.values()), None)
         return self._with_input_attempt(context) if context is not None else None
@@ -1223,5 +1311,7 @@ class DarwinRecording:
         from wairu.sessions.darwin_stream import DarwinUsage
 
         usage = DarwinUsage()
-        usage.records = list(self.attempts.values())
+        for number, attempt in self.attempts.items():
+            proof = self.input_preflights.get(number)
+            usage.records.append({**attempt, "input_refusal": proof["rejection"]} if proof else attempt)
         return usage.summary()

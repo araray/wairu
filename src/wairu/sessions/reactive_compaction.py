@@ -1,4 +1,4 @@
-"""Prepare one recorded history retry from a definitive provider rejection."""
+"""Prepare a recorded context retry from a definitive input refusal."""
 
 from __future__ import annotations
 
@@ -19,16 +19,17 @@ from wairu.sessions.coding_handoff import (
     supports_handoff,
 )
 from wairu.sessions.coding_receipts import UnsettledTurn, pending_interactive_in
-from wairu.sessions.context_retry_evidence import REQUEST_CHANGED, RETRY_EXHAUSTED
+from wairu.sessions.context_retry_evidence import REQUEST_CHANGED, RETRY_EXHAUSTED, measured_native_context_excess
 from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE, render_images
 from wairu.sessions.handoff_recovery import capture_footer, render_footer, require_footer_revision
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
+from wairu.sessions.pool_input import MODEL_WINDOW_INPUT_LIMIT, native_input_limit_options
 from wairu.sessions.saved_commands import saved_commands_enabled
 from wairu.sessions.saved_text_reads import saved_text_prefix, saved_text_reads_enabled
 from wairu.sessions.swarm_history_inputs import steered_opening_message
 
 
-def require_reactive_context(client, *, targeted=False, image_limits=False, guarded=False, pooled=False):
+def require_reactive_context(client, *, targeted=False, image_limits=False, input_window=False, guarded=False, pooled=False):
     try:
         from llmcore.context import ContextRecovery
 
@@ -36,6 +37,7 @@ def require_reactive_context(client, *, targeted=False, image_limits=False, guar
             all("context_recovery" in inspect.signature(getattr(client, name)).parameters
                 for name in ("chat", "chat_with_usage"))
             and (not image_limits or hasattr(ContextRecovery, "image_limits"))
+            and (not input_window or hasattr(ContextRecovery, "enforce_input_window"))
             and (not guarded or getattr(client, "supports_guarded_context_recovery", False) is True)
             and (not pooled or getattr(client, "supports_guarded_pool_context_recovery", False) is True)
             and (not targeted or (hasattr(ContextRecovery, "target")
@@ -48,22 +50,26 @@ def require_reactive_context(client, *, targeted=False, image_limits=False, guar
     raise UnsettledTurn("context_recovery_unavailable", f"Reactive compaction requires llmcore {mode} context recovery")
 
 
-def require_worker_context_recovery(client, turn):
-    require_reactive_context(client, guarded=turn.worker.guarded, pooled=bool(turn.pool))
+def require_worker_context_recovery(client, turn, *, stream=None):
+    require_reactive_context(client, guarded=turn.worker.guarded, pooled=bool(turn.pool),
+                             input_window=turn.direct_input_window)
     route = turn.worker.route
     if route is None:
         raise UnsettledTurn("context_recovery_unavailable", "Worker context recovery needs an exact admitted route")
+    if turn.direct_input_window and not route.destination_revision:
+        raise UnsettledTurn("context_recovery_unavailable", "Worker input-window recovery requires a pinned native destination")
+    stream = turn.worker.native_stream if stream is None else stream
     if turn.worker.guarded:
         instances = {offer["instance"] for offer in turn.pool.offers} if turn.pool else {route.instance}
         supported = all(getattr(client.get_provider(instance), "supports_guarded_context_recovery", False) is True
                         for instance in instances)
-    elif turn.worker.native_stream and callable(preview := getattr(client, "can_record_context_stream", None)):
+    elif stream and callable(preview := getattr(client, "can_record_context_stream", None)):
         supported = preview(target=route.target)
     else:
         from llmcore.context.recovery import supports_recovery_dispatch
 
         supported = route.instance is not None and supports_recovery_dispatch(
-            client.get_provider(route.instance), route.model, stream=turn.worker.native_stream,
+            client.get_provider(route.instance), route.model, stream=stream,
         )
     if not supported:
         raise UnsettledTurn("context_recovery_unavailable", "An admitted worker route cannot report a definitive context rejection")
@@ -80,7 +86,8 @@ def pin_retry_target(client, target):
 
 
 async def bind_headless_context(client, receipts, budget_route):
-    require_reactive_context(client, guarded=bool(receipts.budget_id), pooled=bool(receipts.pool_name))
+    require_reactive_context(client, guarded=bool(receipts.budget_id), pooled=bool(receipts.pool_name),
+                             input_window=receipts.direct_input_window)
     if not supports_handoff(client):
         raise UnsettledTurn("context_recovery_unavailable", "Headless recovery requires llmcore verified handoffs")
     binding = {
@@ -204,8 +211,17 @@ async def _settled_candidate(client, receipts, step, request_text, options, *, w
     if worker and step and not task:
         opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages, required=True)
         task, task_id = opening.content, opening.id
+    current = receipts.rolling_cut
+    if prior_retry := receipts.context_retry_handoff:
+        current = {**prior_retry["handoff"], **{
+            key: prior_retry[key] for key in ("saved_text_reads", "saved_commands") if key in prior_retry
+        }}
+        if policy.get("preserve_worktree_reads"):
+            from wairu.sessions.worktree_read_context import quoted_worktree_reads
+
+            current["exact_read_pages"] = len(quoted_worktree_reads(current["text"]))
     decision = await _prepare_cut(
-        session, policy, receipts.rolling_cut, task, request_text, options,
+        session, policy, current, task, request_text, options,
         worker=worker, checkout=receipts.worker.checkout if policy.get("preserve_worktree_reads") else None,
         receipts=receipts, reactive_step=step, worker_task_id=task_id, assignment_pinned=assignment_pinned,
     )
@@ -229,7 +245,7 @@ async def _settled_candidate(client, receipts, step, request_text, options, *, w
         published = saved_text_prefix(handoff["text"], {})
         estimate = await _local_estimate((), published, source_tokens=handoff["estimate"]["source_tokens"])
         projection["published_handoff_tokens"] = estimate["handoff_tokens"]
-    return projection
+    return projection, decision["before_tokens"] - decision["after_tokens"]
 
 
 async def _interactive_candidate(client, receipts, step, request_text, options):
@@ -238,7 +254,7 @@ async def _interactive_candidate(client, receipts, step, request_text, options):
     session = await client.get_session(receipts.opened["llmcore_session_id"])
     _require_rejected_history(client, receipts, session)
     decision = await _prepare_cut(
-        session, receipts.opened["interactive_compaction"], receipts.rolling_cut, receipts.opened["prompt"],
+        session, receipts.opened["interactive_compaction"], receipts.interactive_cut(step), receipts.opened["prompt"],
         request_text, options, interactive=True, receipts=receipts, reactive_step=step,
     )
     if decision is None:
@@ -248,14 +264,61 @@ async def _interactive_candidate(client, receipts, step, request_text, options):
     }}
 
 
+async def _fit_native_retry(projection, options, compact_feedback, *, history_savings, excess):
+    """Use local savings estimates to select projections for one native preflight."""
+    if history_savings >= excess:
+        return projection
+    feedback = await asyncio.to_thread(compact_feedback)
+    if not feedback:
+        return projection
+
+    from llmcore.context.native_input import measure_native_input
+
+    # The unchanged tool names, call IDs and message structure cancel in the comparison.
+    original = [message for message in options["extra_messages"][1:] if message.tool_call_id in feedback]
+    before = {"messages": [{"content": message.content} for message in original]}
+    after = {"messages": [{"content": feedback[message.tool_call_id]} for message in original]}
+    feedback_savings = measure_native_input(before)[0] - measure_native_input(after)[0]
+    if feedback_savings <= 0:
+        return projection
+    if feedback_savings >= excess:
+        return {"feedback": feedback}
+    return {**projection, "feedback": feedback}
+
+
+async def _bind_retry_handoff(client, receipts, handoff, options, *, worker_options, assignment_pinned):
+    if handoff["storage"] != storage_binding(client):
+        raise UnsettledTurn("handoff_changed", "The context retry's saved conversation store changed")
+    prepared = {**options, "history_handoff": _handoff(handoff)}
+    if worker_options is not None and handoff.get("retain_assignment") and not assignment_pinned:
+        from wairu.sessions.headless_compaction import worker_assignment_guidance
+        from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
+
+        task = receipts.opened["prompt"]
+        steered = not task
+        if steered:
+            session = await client.get_session(receipts.opened["llmcore_session_id"])
+            opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages, required=True)
+            if opening.id not in handoff["source_ids"]:
+                raise UnsettledTurn("worker_input_changed", "The retry handoff differs from the saved opening instruction")
+            task = opening.content
+        guidance = worker_assignment_guidance(worker_options.get("request_guidance"), task, steered=steered)
+        if len(guidance.encode()) > MAX_GUIDANCE_BYTES:
+            raise UnsettledTurn("context_instructions_overflow", "The pinned worker assignment and guidance exceed the native limit")
+        prepared["request_guidance"] = guidance
+    return prepared
+
+
 async def recovery_options(client, receipts, step, request, options, *, compact_feedback=None,
                            worker_options=None, request_text=None, assignment_pinned=False):
     from llmcore.context import ChatInputRejection
 
     authorized = receipts.opened.get("context_retry_target")
     limits = receipts.image_limits
-    policy = require_reactive_context(client, targeted=bool(authorized), image_limits=limits is not None)
-    policy_options = {}
+    policy = require_reactive_context(client, targeted=bool(authorized), image_limits=limits is not None,
+                                      input_window=receipts.direct_input_window)
+    limit = MODEL_WINDOW_INPUT_LIMIT if receipts.direct_input_window else receipts.opened.get("pool_input_limit")
+    policy_options = native_input_limit_options(limit)
     if limits is not None:
         from llmcore.context import ImageRequestLimits
 
@@ -264,38 +327,68 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
     retry = receipts.context_retry
     proof = None
     if rejected and rejected["step"] == step:
-        image_rejection = "limits" in rejected["rejection"]
-        if retry and retry["rejection_sequence"] != rejected["sequence"]:
-            await stop_context_retry(receipts, step, RETRY_EXHAUSTED, code="retry_exhausted")
+        fields = rejected["rejection"]
+        image_rejection = "limits" in fields
+        preparation = fields.get("preparation_source")
+        saved_retry = retry if retry and retry["step"] == step else None
+        if (saved_retry and saved_retry["rejection_sequence"] != rejected["sequence"]
+                or not saved_retry and not receipts.can_prepare_context_retry(step)):
+            await stop_context_retry(receipts, step, RETRY_EXHAUSTED, code="retry_exhausted",
+                                     not_sent=rejected.get("request_not_sent") is True)
         if request != rejected["request"]:
             await stop_context_retry(receipts, step, REQUEST_CHANGED, code="request_changed")
-        if not retry:
-            if authorized and not image_rejection:
+        if preparation and getattr(client, "supports_preparation_input_retry", False) is not True:
+            raise UnsettledTurn("contract_changed", "This llmcore build cannot recheck a recorded preparation refusal")
+        if not saved_retry:
+            feedback = await asyncio.to_thread(compact_feedback) if preparation == "tool_feedback" and compact_feedback else None
+            if authorized and not rejected.get("request_not_sent"):
                 projection = {"target": authorized}
+            elif feedback:
+                projection = {"feedback": feedback}
             else:
+                history_savings = None
                 headless = receipts.opened.get("headless_compaction") if receipts.headless_context else None
                 try:
                     if worker_options is not None:
-                        projection = await _settled_candidate(
-                            client, receipts, step, request_text, worker_options, worker=True, assignment_pinned=assignment_pinned,
+                        selection = worker_options
+                        if prior := receipts.context_retry_handoff:
+                            selection = await _bind_retry_handoff(
+                                client, receipts, prior["handoff"], worker_options,
+                                worker_options=worker_options, assignment_pinned=assignment_pinned,
+                            )
+                        projection, history_savings = await _settled_candidate(
+                            client, receipts, step, request_text, selection, worker=True, assignment_pinned=assignment_pinned,
                         )
                     elif step and headless and not image_rejection and (
                         saved_text_reads_enabled(headless) or saved_commands_enabled(headless)
                     ):
-                        projection = await _settled_candidate(client, receipts, step, request_text, options)
+                        projection, history_savings = await _settled_candidate(client, receipts, step, request_text, options)
                     else:
                         projection = None
                         if step and receipts.opened.get("interactive_compaction") and not image_rejection:
                             projection = await _interactive_candidate(client, receipts, step, request_text, options)
                         if projection is None:
-                            projection = {"handoff": await _candidate(client, receipts, rejected, options.get("history_handoff"))}
+                            prior = receipts.context_retry_handoff
+                            active = _handoff(prior["handoff"]) if prior else options.get("history_handoff")
+                            handoff = await _candidate(client, receipts, rejected, active)
+                            projection = {"handoff": handoff}
+                            estimate = handoff["estimate"]
+                            history_savings = estimate["source_tokens"] - estimate["handoff_tokens"]
+                        else:
+                            active = projection["active_handoff"]
+                            history_savings = active["before_tokens"] - active["after_tokens"]
                 except UnsettledTurn:
                     raise
                 except ValueError as exc:
-                    feedback = await asyncio.to_thread(compact_feedback) if compact_feedback and not image_rejection else None
+                    if compact_feedback and not image_rejection and preparation != "tool_feedback":
+                        feedback = await asyncio.to_thread(compact_feedback)
                     if not feedback:
                         await stop_context_retry(receipts, step, str(exc), code="projection_unavailable")
                     projection = {"feedback": feedback}
+                if history_savings is not None and compact_feedback and (excess := measured_native_context_excess(rejected)):
+                    projection = await _fit_native_retry(
+                        projection, options, compact_feedback, history_savings=history_savings, excess=excess,
+                    )
             handoff = projection.get("handoff")
             await receipts.add(
                 "context.retry.prepared", str(step), step=step, rejection_sequence=rejected["sequence"],
@@ -306,33 +399,19 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
         if image_rejection:
             from llmcore.context import ImageLimitRejection, ImageRequestLimits
 
-            fields = rejected["rejection"]
             proof = ImageLimitRejection(**{
                 **fields, "limits": ImageRequestLimits(**fields["limits"]),
                 "image_source_ids": tuple(fields["image_source_ids"]),
             })
-        else:
-            proof = ChatInputRejection(**rejected["rejection"])
-    if retry and (handoff := retry.get("handoff")):
-        if handoff["storage"] != storage_binding(client):
-            raise UnsettledTurn("handoff_changed", "The context retry's saved conversation store changed")
-        if worker_options is not None and handoff.get("retain_assignment") and not assignment_pinned:
-            from wairu.sessions.headless_compaction import worker_assignment_guidance
-            from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
+        elif "input_limit" in fields:
+            from wairu.sessions.pool_input import local_input_proof
 
-            task = receipts.opened["prompt"]
-            steered = not task
-            if steered:
-                session = await client.get_session(receipts.opened["llmcore_session_id"])
-                opening = await asyncio.to_thread(steered_opening_message, receipts, session.messages, required=True)
-                if opening.id not in handoff["source_ids"]:
-                    raise UnsettledTurn("worker_input_changed", "The retry handoff differs from the saved opening instruction")
-                task = opening.content
-            guidance = worker_assignment_guidance(worker_options.get("request_guidance"), task, steered=steered)
-            if len(guidance.encode()) > MAX_GUIDANCE_BYTES:
-                raise UnsettledTurn("context_instructions_overflow", "The pinned worker assignment and guidance exceed the native limit")
-            options = {**options, "request_guidance": guidance}
-        options = {**options, "history_handoff": _handoff(handoff)}
+            proof = local_input_proof(fields, limit)
+        else:
+            proof = ChatInputRejection(**fields)
+    if history_retry := receipts.context_retry_handoff:
+        options = await _bind_retry_handoff(client, receipts, history_retry["handoff"], options,
+                                            worker_options=worker_options, assignment_pinned=assignment_pinned)
     if retry and step == retry["step"] and (active := retry.get("active_handoff")):
         if active["store"] != storage_binding(client):
             raise UnsettledTurn("handoff_changed", "The active context retry's saved conversation store changed")
@@ -346,8 +425,8 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
 async def publish_recovered_handoff(client, receipts):
     from llmcore.context.history_handoff import resolve_history_handoff
 
-    retry = receipts.context_retry
-    if "handoff" not in retry or retry["step"] not in receipts.steps:
+    retry = receipts.context_retry_handoff
+    if not retry or retry["step"] not in receipts.steps:
         return
     body = retry["handoff"]
     source = body["source_session"]

@@ -1,0 +1,108 @@
+"""Close a proved terminal batch without reopening a model session."""
+
+from wairu.plugins.patch_files import PATCH_FILES
+from wairu.sessions.context_retry_evidence import format_context_retry_stop, saved_context_stop
+from wairu.sessions.journal import JournalConflict
+from wairu.sessions.swarm_control import dispatch_hold_in, ensure_dispatch_control, member_stops_in
+from wairu.sessions.swarm_evidence import verify_member_read_result
+from wairu.sessions.swarm_retry import supersede_queued_retries
+from wairu.sessions.swarm_scheduling import RouteScheduler
+from wairu.sessions.swarm_timeline import (
+    replay_worker_turn,
+    require_worker_result_admission,
+    swarm_batch_events,
+    swarm_worker_turns,
+)
+from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, member_worktrees, validate_required_edit_result
+from wairu.sessions.turn_usage import model_step_receipts_in
+from wairu.sessions.usage import UsageTally
+
+
+def _stopped_member_result(db, receipt, manifest, starts, member):
+    from wairu.subagents import SubagentResult
+
+    ordinal, origin = member["ordinal"], member["stream_origin"]
+    if starts.get((ordinal, receipt.generation), {}).get("origin") != origin:
+        raise JournalConflict("The stopped worker's generation changed")
+    turns = [row for row in swarm_worker_turns(receipt.journal, db, receipt, manifest, starts, ordinal, {})
+             if row[1] == origin]
+    if not turns or [row[2] for row in turns] != list(range(len(turns))):
+        raise ValueError("The stopped worker has incomplete iteration receipts")
+    usage = UsageTally()
+    tools_used = []
+    writes = 0
+    for _, _, iteration, _, _, worker in turns:
+        turn = replay_worker_turn(worker, iteration, manifest, receipt.generation)
+        turn.load_in(db)
+        require_worker_result_admission(db, turn, starts, turn.tail)
+        if (worker.engine is not None or turn.inflight is not None or turn.pending_provider_retry
+                or turn.cancelled or turn.archive_request or turn.session_hook == "session_hook.started"
+                or (turn.effects.keys() - turn.results.keys())
+                or any(turn.call_key(step, call["id"]) not in turn.results
+                       for step, reply in turn.steps.items() for call in reply["calls"])):
+            raise ValueError("The stopped worker still has an unresolved request or tool result")
+        if iteration < len(turns) - 1 and (not turn.closed or turn.context_retry_stop):
+            raise ValueError("An earlier worker turn is still open")
+        for result in turn.executed_tool_results():
+            name = result["tool_name"]
+            tools_used.append(name)
+            if name in WORKTREE_EDITS | {PATCH_FILES} and result.get("success") is True:
+                writes += 1
+        for step, observed, _ in model_step_receipts_in(db, turn, turn.steps):
+            fields = observed.get("fields") or turn.steps[step].get("worker_usage", {})
+            prompt, completion = fields.get("prompt_tokens"), fields.get("completion_tokens")
+            usage.record_reported_fee(fields.get("reported_cost_usd"))
+            if prompt is None and completion is None:
+                usage.record_unmetered()
+            else:
+                usage.record_call(prompt or 0, completion or 0, complete=prompt is not None and completion is not None,
+                                  cost_usd=turn.steps[step].get("worker_estimated_cost_usd"))
+
+    stop = saved_context_stop(turn)
+    if (turn.closed or not stop or not turn.context_retry_stop.get("not_sent")
+            or {**stop, "turn_id": turn.id, "turn_through_seq": turn.tail} != member["context_stop"]):
+        raise JournalConflict("The worker's recorded no-send stop changed")
+    result = SubagentResult(
+        iterations=len(turns), tools_used=tools_used, error=f"context_recovery_stopped: {format_context_retry_stop(stop)}",
+        session_id=turn.worker.session, recovery_state="context_recovery_stopped",
+        worktree_writes=writes if turn.worker.checkout else None,
+        input_tokens=usage.input_tokens, output_tokens=usage.output_tokens, cost_usd=usage.cost_usd,
+        metered_calls=usage.calls, unmetered_calls=usage.unmetered_calls, priced_calls=usage.priced_calls,
+        reported_fees_usd=usage.reported_fees_usd, fee_calls=usage.fee_calls,
+    ).to_dict()
+    return {"ordinal": ordinal, "generation": receipt.generation, "result": result,
+            "recovered_context_stop": {"turn_id": turn.id, "sequence": stop["sequence"]}}
+
+
+def commit_offline_swarm_settlement(receipt, state, members):
+    """Check the dispatch hold, publish recovered results and close atomically."""
+    journal, batch, generation = receipt.journal, receipt.id, receipt.generation
+    with journal.write_receipts() as db:
+        _, manifest, roster, starts = swarm_batch_events(db, receipt, None)
+        tail = roster[-1]
+        if tail["sequence"] != receipt.tail or tail["generation"] != generation or tail["kind"] == "batch.closed":
+            raise JournalConflict("The reviewed roster has changed")
+        ensure_dispatch_control(db)
+        if dispatch_hold_in(db, batch) is not None:
+            raise JournalConflict("The swarm dispatch hold changed. Inspect swarm recovery before settling.")
+        stops = member_stops_in(db, receipt.workspace, batch)
+        if any((generation, member["ordinal"]) in stops for member in members):
+            raise JournalConflict("A stopped worker has a newer owner decision")
+        results = [_stopped_member_result(db, receipt, manifest, starts, member) for member in members]
+        scope = {"stream": batch, "workspace": receipt.workspace, "parent": receipt.parent, "category": receipt.category}
+        bindings = member_worktrees(manifest)
+        cursor = receipt.tail
+        for body in results:
+            ordinal = body["ordinal"]
+            verify_member_read_result(db, receipt, body)
+            validate_required_edit_result(manifest, ordinal, bindings[ordinal - 1] if bindings else None, body["result"])
+            cursor = journal.append_in_transaction(db, **scope, expected_tail=cursor, command=f"{generation}:result-{ordinal}",
+                                                   kind="member.result", body=body)
+        if manifest.get("route_schedule") == 1:
+            RouteScheduler(journal, receipt.workspace).start_generation_in(db, batch, generation, recover_existing=True)
+        supersede_queued_retries(db, batch)
+        body = {"generation": generation, "state": state}
+        if results:
+            body["settled_from"] = receipt.tail
+        journal.append_in_transaction(db, **scope, expected_tail=cursor, command=f"{generation}:close", kind="batch.closed",
+                                      body=body)

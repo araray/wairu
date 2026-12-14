@@ -12,7 +12,7 @@ from collections.abc import Callable
 from contextlib import AsyncExitStack, nullcontext
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 
@@ -40,6 +40,7 @@ from wairu.sessions.council_blind import (
 from wairu.sessions.council_decision import (
     COUNCIL_STOP_TEXT,
     READ_TRANSPORT_TIMEOUT,
+    completed_recommendation,
     DIVERSITY_MINIMA, MAX_COUNCIL_ROUNDS, configured_quorum_diversity, council_quorum, format_quorum, method_rounds,
     quorum_diversity, terminal_seal, validate_council_rounds, validate_method_inputs,
 )
@@ -131,6 +132,22 @@ if TYPE_CHECKING:
 
 
 app = typer.Typer(help="Consult an operator-selected council of model routes.")
+RecommendationRequirement = Annotated[
+    bool | None,
+    typer.Option("--require-recommendation/--allow-unresolved",
+                 help="Require a completed recommendation for a successful exit."),
+]
+
+
+def _recommendation_requirement(ctx: typer.Context, override: bool | None) -> bool:
+    if override is not None:
+        return override
+    value = (ctx.obj or {}).get("early_config", {}).get("wairu", {}).get("council", {}).get(
+        "require_recommendation", False,
+    )
+    if type(value) is not bool:
+        raise ValueError("[wairu.council] require_recommendation must be a boolean")
+    return value
 SWARM_EVIDENCE_BYTES = 64 * 1024
 
 
@@ -452,12 +469,16 @@ def list_councils(
 
 
 @app.command("show")
-def show(council_id: str) -> None:
+def show(ctx: typer.Context, council_id: str, require_recommendation: RecommendationRequirement = None) -> None:
     """Read a completed memo or partial seat receipts without consulting a model."""
     try:
-        typer.echo(json.dumps(recorded_memo(council_id), ensure_ascii=False, indent=2))
+        required = _recommendation_requirement(ctx, require_recommendation)
+        report = recorded_memo(council_id)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    if required:
+        raise typer.Exit(council_exit_code(report, require_recommendation=True))
 
 
 @app.command("timeline")
@@ -1313,6 +1334,7 @@ async def consult_options(
     consultation: dict | None = None,
     private_source_packet: dict | None = None,
     private_generation_policy: dict | None = None,
+    require_recommendation: bool = False,
 ) -> dict:
     from wairu.sessions.council import council_generation_policy
 
@@ -1727,11 +1749,13 @@ async def consult_options(
         elif not policy or not await asyncio.to_thread(_has_council, writer):
             return await _drive(
                 session, config, grimoire, seats, writer, trace_file,
-                trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies, **options_for_run,
+                trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
+                require_recommendation=require_recommendation, **options_for_run,
             )
     return await _continue_council(
         writer.id, None, None, trace_file, session, config, pinned_writer=writer,
         trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
+        require_recommendation=require_recommendation,
     )
 
 
@@ -1777,7 +1801,8 @@ async def interactive_council_client(session, seats):
 
 async def _drive(
     session, config, grimoire, seats, writer, trace_file, *,
-    trace_context=False, trace_http=False, trace_http_bodies=None, **round_options,
+    trace_context=False, trace_http=False, trace_http_bodies=None, recorder: TraceRecorder | None = None,
+    require_recommendation=False, **round_options,
 ) -> dict:
     from types import SimpleNamespace
 
@@ -1800,18 +1825,28 @@ async def _drive(
     if continuing and facilitator and not refresh and not facilitator_settled:
         needed.append(facilitator)
     replay_only = continuing and (previous.needs_no_provider() or not active)
+    resume_current_round = False
+    future = []
     deferred = None
     if continuing and previous.automatic and not replay_only and round_options.get("retry_request") is None:
         settled_now, facilitator_done = previous.settled_routes(current_round_only=True)
         pending = [seat for seat in needed if not (facilitator_done if seat is facilitator else seat.name in settled_now)]
         pending_providers = {seat.provider for seat in pending}
         future = [seat.provider for seat in needed if seat.provider and seat.provider not in pending_providers]
-        if future:
+        ready = previous.ready_to_seal()
+        resume_current_round = (
+            (ready or pending != needed)
+            and round_options.get("intent") is None and round_options.get("retry_unknown_at") is None
+        )
+        if resume_current_round:
+            needed = pending
+            replay_only = ready
+        elif future:
             credential_context = session if session is not None else SimpleNamespace(config_path=config)
             if deferred := await asyncio.to_thread(first_missing_provider_credential, credential_context, future):
                 needed = pending
                 round_options["stop_after_current_round"] = True
-                replay_only = previous.ready_to_seal()
+                replay_only = ready
     if replay_only:
         runtime = llm = None
     elif session is None:
@@ -1827,7 +1862,7 @@ async def _drive(
     else:
         runtime = None if continuing else session._require_grimoire_runtime()
         llm = await interactive_council_client(session, needed)
-    trace = None
+    trace = recorder
     exit_code = 1
     try:
         capacity_owner = None
@@ -1837,42 +1872,67 @@ async def _drive(
             if await asyncio.to_thread(scheduler.has_configured_limits):
                 capacity_owner = JournalWriter(journal, workspace, "", "council")
         owner = writer or capacity_owner
-        if trace_file is not None:
+        if trace_file is not None and trace is None:
             trace = TraceRecorder(
                 trace_file, council_id=owner.id if owner else uuid.uuid4().hex, provider_attempts=True,
                 trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
             )
+        phase_options = {**round_options, "stop_after_current_round": True} if resume_current_round else round_options
         async with AsyncExitStack() as resources:
             if capacity_owner:
                 resources.enter_context(capacity_owner.claim())
             report = await deliberate(
                 llm, runtime, seats, writer=writer, trace=trace, capacity_owner=capacity_owner,
-                journal_lifetime=resources, **round_options,
+                journal_lifetime=resources, **phase_options,
             )
-        if (deferred and report.get("status") == "incomplete" and (events := report.get("events"))
+        if ((deferred or resume_current_round) and report.get("status") == "incomplete" and (events := report.get("events"))
                 and events[-1]["kind"] == "round.sealed" and events[-1]["seq"] > previous.events[-1]["seq"]):
-            sealed = events[-1]["body"]["round"]
-            exit_code = 2
-            raise ProviderStartupError(
-                f"The Council sealed round {sealed}. Restore the credential before resuming round {sealed + 1}. "
-                f"{format_missing_provider_credential(deferred)}",
-                requirement=deferred,
-            )
-        exit_code = council_exit_code(report)
+            round_number = events[-1]["body"]["round"]
+            if resume_current_round and future:
+                credential_context = session if session is not None else SimpleNamespace(config_path=config)
+                deferred = await asyncio.to_thread(first_missing_provider_credential, credential_context, future)
+            if deferred:
+                exit_code = 2
+                raise ProviderStartupError(
+                    f"The Council sealed round {round_number}. Restore the credential before resuming round {round_number + 1}. "
+                    f"{format_missing_provider_credential(deferred)}",
+                    requirement=deferred,
+                )
+            snapshot = await asyncio.to_thread(CouncilReview.read, writer)
+            if snapshot.events[-1]["seq"] == events[-1]["seq"]:
+                if llm is not None and (session is None or llm is not session._llmcore):
+                    finished_client, llm = llm, None
+                    await finished_client.close()
+                try:
+                    report = await _drive(
+                        session, config, grimoire, seats, writer, None, recorder=trace,
+                        require_recommendation=require_recommendation,
+                        **{**round_options, "previous": snapshot},
+                    )
+                except ProviderStartupError as exc:
+                    exit_code = 2
+                    raise ProviderStartupError(
+                        f"The Council sealed round {round_number}. {exc}",
+                        requirement=exc.requirement,
+                        dependency=exc.dependency,
+                    ) from exc
+        exit_code = council_exit_code(report, require_recommendation=require_recommendation)
         return report
     except asyncio.CancelledError:
         exit_code = 130
         raise
     finally:
-        if trace:
+        if trace and recorder is None:
             await trace.aclose(exit_code)
         if llm is not None and (session is None or llm is not session._llmcore):
             await llm.close()
 
 
-def council_exit_code(report: dict) -> int:
+def council_exit_code(report: dict, *, require_recommendation: bool = False) -> int:
     if "roster_preview" in report and "status" not in report:
         return 0
+    if require_recommendation:
+        return 0 if completed_recommendation(report) else 1
     if report["status"] == "incomplete" or report.get("decision_stage", {}).get("state") == "incomplete":
         return 1
     return (
@@ -1904,6 +1964,7 @@ async def review_options(
     allow_source: list[str] | None = None,
     replace: list[str] | None = None,
     pause_seq: int | None = None,
+    require_recommendation: bool = False,
     session=None,
     config=None,
 ) -> dict:
@@ -1918,6 +1979,7 @@ async def review_options(
         return await _continue_council(
             council_id, None, None, trace_file, session, config, control,
             trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
+            require_recommendation=require_recommendation,
         )
     if seal is None or revision is None:
         raise ValueError("Review requires --seal and --revision")
@@ -1939,6 +2001,7 @@ async def review_options(
     return await _continue_council(
         council_id, intent, retry_unknown_at, trace_file, session, config,
         trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
+        require_recommendation=require_recommendation,
     )
 
 
@@ -1956,6 +2019,7 @@ async def resume_options(
     retry_read_timeout: int | None = None,
     review_unknown: bool = False,
     parent_turn: str | None = None,
+    require_recommendation: bool = False,
     session=None,
     config=None,
     grimoire=None,
@@ -1984,7 +2048,9 @@ async def resume_options(
                 raise ValueError("This Council has no seat or pause cursor yet. Resume it by ID and parent turn.")
             from wairu.cli.commands.print_council import resume_unopened_print_council
 
-            report = await resume_unopened_print_council(writer, pending, config, grimoire, trace_file, **trace_options)
+            report = await resume_unopened_print_council(
+                writer, pending, config, grimoire, trace_file, require_recommendation=require_recommendation, **trace_options,
+            )
             if report is not None:
                 return report
     if (owner := getattr(session, "session_id", None)) and (pending := await asyncio.to_thread(
@@ -2004,12 +2070,13 @@ async def resume_options(
         **trace_options, pinned_writer=writer, retry_request=retry_request,
         retry_read_timeout=retry_read_timeout, review_unknown=review_unknown,
         headless_parent_turn=parent_turn,
+        require_recommendation=require_recommendation,
     )
 
 
 async def _close_council(
     writer, report, trace_file, *, trace_context=False, trace_http=False, trace_http_bodies=None, completion_budget=None,
-    private_call: PrivateCouncilCall | None = None, deliver=True,
+    private_call: PrivateCouncilCall | None = None, deliver=True, require_recommendation=False,
 ):
     trace = TraceRecorder(
         trace_file, council_id=writer.id, provider_attempts=True,
@@ -2032,7 +2099,7 @@ async def _close_council(
             await private_call.seal(writer, report, before_insert=before_insert, deliver=deliver)
         else:
             await writer.record("memo", "council.closed", report, **({"before_insert": before_insert} if before_insert else {}))
-        code = council_exit_code(report)
+        code = council_exit_code(report, require_recommendation=require_recommendation)
         if trace:
             trace.council_event(
                 "council.closed",
@@ -2049,7 +2116,7 @@ async def _close_council(
 async def _continue_council(
     council_id, intent, retry_unknown_at, trace_file, session, config, control=None, *,
     trace_context=False, trace_http=False, trace_http_bodies=None, pinned_writer=None, retry_request=None,
-    retry_read_timeout=None, review_unknown=False, headless_parent_turn=None,
+    retry_read_timeout=None, review_unknown=False, headless_parent_turn=None, require_recommendation=False,
 ):
     if trace_context and trace_file is None:
         raise ValueError("--trace-context requires --trace-file")
@@ -2155,7 +2222,7 @@ async def _continue_council(
                             writer, replay, trace_file,
                             trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
                             completion_budget=completion_budget,
-                            private_call=private_call, deliver=False,
+                            private_call=private_call, deliver=False, require_recommendation=require_recommendation,
                         )
                     return replay
                 accepted = next(
@@ -2175,7 +2242,7 @@ async def _continue_council(
                     writer, report, trace_file, trace_context=trace_context,
                     trace_http=trace_http, trace_http_bodies=trace_http_bodies,
                     completion_budget=completion_budget,
-                    private_call=private_call, deliver=not ending,
+                    private_call=private_call, deliver=not ending, require_recommendation=require_recommendation,
                 )
             if control is None and retry_unknown_at is None and continuing_brief and not saved.undispatched_retry:
                 await saved.recover_queued(writer)
@@ -2246,6 +2313,7 @@ async def _continue_council(
                 writer,
                 trace_file,
                 trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
+                require_recommendation=require_recommendation,
                 question=redirect["body"]["request"]["question"] if redirect
                 else intent.get("question", last["decision"]["question"])
                 if intent
@@ -2349,18 +2417,20 @@ def resume(
                                         help="Continue the brief interrupted by this pause."),
     reuse_late_ballots: bool = typer.Option(False, "--reuse-late-ballots",
                                           help="Keep valid ballots that settled during this pause for the same brief."),
+    require_recommendation: RecommendationRequirement = None,
 ) -> None:
     """Finish an interrupted owner-reviewed round or display its existing decision boundary."""
     try:
         cfg = ctx.obj or {}
+        required = _recommendation_requirement(ctx, require_recommendation)
         report = asyncio.run(
-            resume_options(**ctx.params, config=cfg.get("config_path"),
+            resume_options(**{**ctx.params, "require_recommendation": required}, config=cfg.get("config_path"),
                            grimoire=cfg.get("early_config", {}).get("wairu", {}).get("grimoire", {}))
         )
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
-    raise typer.Exit(council_exit_code(report))
+    raise typer.Exit(council_exit_code(report, require_recommendation=required))
 
 
 @app.command("retry-ballots")
@@ -2377,6 +2447,7 @@ def retry_ballots(
     seat_timeout: int | None = typer.Option(None, "--seat-timeout", min=1),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
     preview: bool = typer.Option(False, "--preview", help="Show the frozen retry plan without contacting providers."),
+    require_recommendation: RecommendationRequirement = None,
 ) -> None:
     """Replace failed seats in a closed unresolved first round and keep its other ballots."""
     from wairu.sessions.council import council_generation_policy
@@ -2416,17 +2487,21 @@ def retry_ballots(
                     evidence=opened.get("review_evidence"), source_packet=opened.get("source_packet"),
                     require_citations=original.require_citations, quorum=opened.get("quorum"),
                     max_parallel=opened.get("max_parallel", LEGACY_COUNCIL_PARALLEL), ballot_retry=plan,
+                    require_recommendation=required,
                     **{"fit_model_output": False, **generation},
                 )
-        return await _continue_council(writer.id, None, None, trace_file, None, config, pinned_writer=writer)
+        return await _continue_council(
+            writer.id, None, None, trace_file, None, config, pinned_writer=writer, require_recommendation=required,
+        )
 
     try:
+        required = _recommendation_requirement(ctx, require_recommendation)
         report = asyncio.run(run_retry())
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
     if not preview:
-        raise typer.Exit(council_exit_code(report))
+        raise typer.Exit(council_exit_code(report, require_recommendation=required))
 
 
 @app.command("review")
@@ -2469,16 +2544,18 @@ def review(
         None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
         help="Retain private HTTP bodies from supported providers for this many minutes.",
     ),
+    require_recommendation: RecommendationRequirement = None,
 ) -> None:
     """Pass, redirect or end a recorded council at its displayed seal and revision."""
     try:
+        required = _recommendation_requirement(ctx, require_recommendation)
         report = asyncio.run(
-            review_options(**ctx.params, config=(ctx.obj or {}).get("config_path"))
+            review_options(**{**ctx.params, "require_recommendation": required}, config=(ctx.obj or {}).get("config_path"))
         )
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
-    raise typer.Exit(council_exit_code(report))
+    raise typer.Exit(council_exit_code(report, require_recommendation=required))
 
 
 @app.command("index-register")
@@ -2862,13 +2939,15 @@ def run(
         [], "--worktree-focus", help="Repeat SEAT=PATH for advisory review of exact file patches.",
     ),
     verification: list[int] = typer.Option([], "--verification", help="Include a verifier receipt sequence. Repeat as needed."),
+    require_recommendation: RecommendationRequirement = None,
 ) -> None:
     """Consult the selected seats and print the decision memo, including dissent."""
     try:
         cfg = ctx.obj or {}
+        required = _recommendation_requirement(ctx, require_recommendation)
         report = asyncio.run(
             consult_options(
-                **ctx.params,
+                **{**ctx.params, "require_recommendation": required},
                 config=cfg.get("config_path"),
                 grimoire=cfg.get("early_config", {}).get("wairu", {}).get("grimoire", {}),
                 council_config=cfg.get("early_config", {}).get("wairu", {}).get("council", {}),
@@ -2877,7 +2956,7 @@ def run(
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
-    raise typer.Exit(council_exit_code(report))
+    raise typer.Exit(council_exit_code(report, require_recommendation=required))
 
 
 def _format_voting_order(plan: dict) -> str:
