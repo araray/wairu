@@ -44,12 +44,17 @@ from wairu.cli.main import main
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_scheduling import RouteScheduler
+from pathlib import Path
 
 record = JournalWriter.record
 async def cut_reply(self, command, kind, body, **kwargs):
-    if os.getenv("MODEL_CUT") == "after_reply" and kind == "step.finished" and body.get("step") == "ask":
+    cut = os.getenv("MODEL_CUT")
+    if cut == "after_reply" and kind == "step.finished" and body.get("step") == "ask":
         os.killpg(os.getpid(), signal.SIGKILL)
-    await record(self, command, kind, body, **kwargs)
+    sequence = await record(self, command, kind, body, **kwargs)
+    if cut == "after_retry" and kind == "step.model_retry_authorized":
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return sequence
 
 poll = RouteScheduler.poll
 def cut_while_queued(self, token, owner, provider, model):
@@ -67,8 +72,128 @@ async def cut_after_admission(self, attempt, quote):
 JournalWriter.record = cut_reply
 RouteScheduler.poll = cut_while_queued
 BudgetGuard.admit = cut_after_admission
+if marker := os.getenv("MODEL_WIRE_PID"):
+    Path(marker).write_text(str(os.getpid()))
 main()
 """
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery across process cuts")
+def test_workflow_model_recovers_a_selected_resend_without_replacing_the_original_charge(tmp_path):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+
+    workspace, grimoire = tmp_path / "workspace", tmp_path / "grimoire"
+    workspace.mkdir()
+    evidence = workspace / "evidence.txt"
+    evidence.write_text("The gate passed.\n")
+    note = workspace / "note.txt"
+    note.write_text("Pending\n")
+    (grimoire / "rituals").mkdir(parents=True)
+    (grimoire / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (grimoire / "rituals" / "summarize.ritual.yaml").write_text(RITUAL)
+    harness = tmp_path / "wairu"
+    harness.write_text(f"#!{sys.executable}\n" + CLI)
+    harness.chmod(0o700)
+    pid = tmp_path / "provider-workflow.pid"
+    trace_dir = tmp_path / "model traces"
+    trace_dir.mkdir()
+    tracing = ("--model-trace-dir", str(trace_dir), "--trace-http", "--trace-context")
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures, self.bodies = [], [], []
+
+        def answer(self, body):
+            assert body["stream"] and not body.get("tools") and body["max_tokens"] == 80
+            assert any('"evidence":"The gate passed."' in (row.get("content") or "") for row in body["messages"])
+            self.bodies.append(body)
+            if len(self.bodies) == 1:
+                os.killpg(int(pid.read_text()), signal.SIGKILL)
+                return None
+            assert self.bodies == [body, body]
+            return "Verified gate."
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = Path(flags[1])
+        config.write_text(config.read_text() + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n")
+
+        def cli(*args, status=0, cut=None, wire=False):
+            child = {**env}
+            if cut:
+                child["MODEL_CUT"] = cut
+            if wire:
+                child["MODEL_WIRE_PID"] = str(pid)
+            code, expired, out, err = fixture.invoke(harness, [*flags[:2], *args], child, workspace, 120)
+            assert not expired and code == status and not script.failures, (out, err, code, script.failures)
+            return json.loads(out) if out and status in {0, 1} else None
+
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "80")["budget_id"]
+        run = cli("workflow", "open", "team/summarize", "--budget", budget,
+                  "--model-route", f"deepseek:{fixture.MODEL}?effort=high")["id"]
+        offer = cli("workflow", "run", run)["steps"]["ask"]
+        cli("workflow", "decide", run, offer["approval"], "approve")
+        cli("workflow", "run", run, *tracing, wire=True, status=-signal.SIGKILL)
+        parked = cli("workflow", "run", run, status=1)
+        assert parked["state"] == "recovery_pending"
+        assert parked["steps"]["write"]["state"] == "pending"
+        original = parked["steps"]["ask"]["service"]
+        assert original["attempt"] == offer["call_id"]
+        assert original["retry_number"] == 1 and original["spend_state"] == "started"
+        snapshot = cli("workflow", "watch", run, "--step", "ask", "--once", "--json")["steps"][0]
+        assert snapshot["model_recovery"] == original
+        if importlib.util.find_spec("avui") is not None:
+            from tests.unit.test_avui_app import run_terminal_case
+
+            run_terminal_case(
+                [str(harness), *flags[:2], "workflow", "attach", run],
+                {**env, "TERM": "xterm-256color"},
+                [(b"Recovery pending", b"\x1b[B"), (b"--retry-model ask:1", b"\x11")],
+                cwd=workspace, dimensions=(28, 104), line_input=False, visible=True,
+            )
+        [held] = cli("budget", "show", budget, "--attempts")["attempts"]
+        assert held["state"] == "started" and len(script.requests) == 1
+        cli("workflow", "run", run, "--retry-model", "ask:2", status=2)
+        retry = ("--retry-model", "ask:1")
+        cli("workflow", "run", run, *retry, *tracing, cut="after_retry", status=-signal.SIGKILL)
+        authorized = cli("workflow", "run", run, status=1)["steps"]["ask"]["service"]
+        assert authorized["attempt_number"] == 2 and authorized["retry_number"] == 1
+        assert authorized["spend_state"] is None and len(script.requests) == 1
+
+        enrolled = config.read_text()
+        config.write_text(enrolled.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
+        refused = cli("workflow", "run", run, *retry, status=1)["steps"]["ask"]
+        assert refused["reason"] == "model_destination_changed"
+        assert len(script.requests) == 1
+        config.write_text(enrolled)
+        evidence.write_text("Workspace text changed after approval.\n")
+        cli("workflow", "run", run, *retry, *tracing, cut="after_reply", status=-signal.SIGKILL)
+        assert len(script.requests) == 2
+
+    finished = cli("workflow", "run", run)
+    result = finished["steps"]["ask"]
+    assert result["state"] == "succeeded" and result["recovery"] == "saved_completion"
+    assert result["service"]["attempt"] == authorized["attempt"]
+    assert result["outputs"]["text"] == "Verified gate."
+    assert finished["steps"]["write"]["state"] == "awaiting_approval" and note.read_text() == "Pending\n"
+    attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+    assert attempts[0] == held and len(attempts) == 2 and attempts[1]["state"] == "settled"
+    assert attempts[1]["owner"] == held["owner"]
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    events = list(journal.replay(str(workspace), "workflow", run))
+    [authorization] = [row for row in events if row["kind"] == "step.model_retry_authorized"]
+    [start] = [row for row in events if row["kind"] == "step.started" and row["body"]["step"] == "ask"]
+    assert result["model_attempt"]["sequence"] == authorization["seq"]
+    traces = cli("workflow", "traces", run, "ask")["captures"]
+    assert len(traces) == 2 and all(entry["state"] == "available" for entry in traces)
+    assert [entry["start_sequence"] for entry in traces] == [
+        authorization["seq"], start["seq"],
+    ]
+    assert len(script.requests) == 2
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
@@ -360,8 +485,9 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
         cli("swarm", "capacity", "remove", "team")
         blocked = cli("workflow", "run", held, status=1)
         assert tickets(held) == ["abandoned"]
-        assert blocked["steps"]["ask"]["state"] == "unconfirmed"
-        assert blocked["steps"]["write"]["reason"] == "dependency_unsatisfied"
+        assert blocked["state"] == "recovery_pending"
+        assert blocked["steps"]["ask"]["service"]["spend_state"] == "started"
+        assert blocked["steps"]["write"]["state"] == "pending"
         _, ask = watch(held)
         assert "settled_usage" not in ask.get("model_activity", {})
         attempts = cli("budget", "show", budget, "--attempts")["attempts"]

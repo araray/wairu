@@ -10181,8 +10181,19 @@ waiting, the next run retires its old ticket and uses the same approval.
 
 A resumed run verifies the saved response against its original provider
 destination and spending receipt. An admitted attempt with no matching
-reply stays unconfirmed and keeps its hold or charge. A request interrupted
+reply parks the step and keeps its hold or charge. A request interrupted
 before spending admission can resume with the original approval.
+When the pending step shows a retry number, use it to authorize a resend.
+
+```sh
+wairu workflow run "$run" --retry-model summarize:1
+```
+
+The resend keeps the original instruction, evidence, route, output cap,
+and workspace or item budget. It creates a separate completion and
+spending entry. If the process stops after authorizing the resend and
+before spending admission, use the same command to continue it. A saved
+verified reply takes precedence over a resend.
 
 Use `wairu workflow watch "$run" --step summarize` to see the approved
 model request's route, prepared message and tool counts, estimated input
@@ -10204,7 +10215,8 @@ wairu trace prompt "$capture" "$attempt" "$exchange" --tree
 ```
 
 The watch shows a request selector when the adapter observed the buffered
-request. `workflow traces` lists the registered paths for that step.
+request. `workflow traces` lists the registered paths and request start
+sequences for the original send and authorized resends.
 In local AVUI, press **l** on the model step to open its latest available
 trace, then **F9** for retained request text. Read the request from the
 original workspace while the retention window is open. The same capture

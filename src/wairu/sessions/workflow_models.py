@@ -288,15 +288,20 @@ async def run_model(
     schedule=None,
     owner_scope: str = "workflow",
     observation=None,
+    owner_key: str | None = None,
+    dispatch: bool = True,
+    check_admission=None,
 ) -> dict:
     from llmcore.exceptions import LLMCoreError
     from llmcore.sessions import SessionInputPin
 
     model, key = request["model"], request["completion_key"]
-    owner = f"{owner_scope}/{run_id}/{key}"
+    owner = f"{owner_scope}/{run_id}/{owner_key or key}"
     if item := request.get("item"):
         ledger = BudgetLedger(ledger.journal, ledger.workspace, owner_limit=(owner, item["max_spend_nusd"]))
-    guard = await asyncio.to_thread(ledger.bind, model["budget"], owner, attempt_limit=1)
+    guard = await asyncio.to_thread(
+        ledger.bind, model["budget"], owner, attempt_limit=1, check_admission=check_admission,
+    )
 
     async def attempt_state():
         return await asyncio.to_thread(ledger.attempt_state, guard.budget, owner, key)
@@ -327,6 +332,8 @@ async def run_model(
                     )
                 if previous is not None:
                     return _missing_reply(previous, "model_reply_missing")
+            if not dispatch:
+                return {"state": "unconfirmed", "reason": "model_retry_not_dispatched"}
             # An earlier process must have a durable reservation before it can send.
             reason = await _send(client, pin, request, guard, schedule, observation)
             outcome = await _saved(client, pin, request, guard)

@@ -132,6 +132,7 @@ def _shared_graph(run):
             public = {key: service[key] for key in (
                 "attempt", "batch", "council", "generation", "seal_seq", "status", "votes", "pending_reviewers",
                 "unconfirmed",
+                "attempt_number", "retry_number", "spend_state",
             ) if key in service}
             if "members" in service:
                 public["members"] = _members(service)

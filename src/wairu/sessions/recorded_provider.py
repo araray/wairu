@@ -722,7 +722,7 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
         if activity is not None:
             activity.finish()
         if task is not None:
-            if writer.category == "council" or (start_kind == "step.started" and writer.category == "workflow"):
+            if writer.category in {"council", "workflow"}:
                 # Finish this write before cancellation releases the producer lease.
                 _, cancelled = await drain_write(task)
                 if cancelled:
@@ -795,7 +795,7 @@ def _write_outcome_in(db, workspace, turn_id, sequence, result, *, category, sta
     failure = result.get("failure")
     # A workflow can reuse its step start after an interrupted, unadmitted send.
     # The coordinator holds its workflow lease through observation publication.
-    reusable = category == "workflow" and start_kind == "step.started"
+    reusable = category == "workflow" and start_kind in {"step.started", "step.model_retry_authorized"}
     if first_text_ns is not None:
         _write_first_stream_text(db, workspace, turn_id, sequence, first_text_ns, category)
     db.execute("""

@@ -41,7 +41,6 @@ from wairu.sessions.journal import (
 from wairu.sessions.mutation_preview import MutationPreview, compute_mutation_preview
 from wairu.sessions.program_sandbox import ProgramFailure, run_program
 from wairu.sessions.schedule_rules import local_owner_uid
-from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.tool_artifacts import RETENTION_SECONDS, artifact_directory, read_artifact
 from wairu.sessions.tool_outcomes import tool_outcome_ok
@@ -80,8 +79,14 @@ from wairu.sessions.workflow_maps import (
     validate_child_event,
     workflow_call_id,
 )
-from wairu.sessions.workflow_model_observation import record_workflow_model
-from wairu.sessions.workflow_models import MODEL_TIMEOUT_SECONDS, prepare_model, run_model
+from wairu.sessions.workflow_model_recovery import (
+    MODEL_RETRY,
+    model_attempt_id,
+    model_retry_number,
+    run_workflow_model,
+    validate_model_retry,
+)
+from wairu.sessions.workflow_models import MODEL_TIMEOUT_SECONDS, prepare_model
 from wairu.sessions.workflow_plan import (
     ASK,
     COUNCIL,
@@ -419,22 +424,40 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
             introduce_binding(run_id, spec["id"], outcomes, body)
             continue
         if kind not in {"step.approval_requested", "step.decided", "step.started", "step.finished",
-                        "step.evidence_started", "step.recovery_pending"}:
+                        "step.evidence_started", "step.recovery_pending", MODEL_RETRY}:
             raise ValueError("Unknown workflow receipt")
         if (record := outcomes.get(body.get("step"))) is None:
             raise ValueError("Unknown workflow step in receipt")
+        tool = specs.get(record.get("map_step", body["step"]), {}).get("tool")
+        if kind == MODEL_RETRY:
+            if tool != ASK:
+                raise ValueError("Only a workflow model step can authorize a model retry")
+            validate_model_retry(record["call_id"], record, body)
+            record["model_attempt"] = {
+                "number": body["number"], "attempt": body["attempt"], "sequence": event["seq"],
+            }
+            continue
         if kind == "step.recovery_pending":
             service = body.get("service")
-            tool = specs.get(record.get("map_step", body["step"]), {}).get("tool")
             if (set(body) != {"step", "state", "reason", "recovery_pending", "service"}
-                    or tool not in {REVIEW, COUNCIL} or record["state"] != "running"
+                    or tool not in {REVIEW, COUNCIL, ASK} or record["state"] != "running"
                     or body.get("state") != "running" or body.get("recovery_pending") is not True
                     or not isinstance(service, dict)):
                 raise ValueError("Workflow recovery must refer to its original started service")
-            child, sequence = ("batch", "generation") if tool == REVIEW else ("council", "through_seq")
+            child, sequence = {
+                REVIEW: ("batch", "generation"), COUNCIL: ("council", "through_seq"), ASK: ("call_id", "attempt_number"),
+            }[tool]
             if (service.get(child) != record.get("call_id") or type(service.get(sequence)) is not int
                     or service[sequence] < 1):
                 raise ValueError("Workflow recovery differs from its original child")
+            if tool == ASK:
+                number = record.get("model_attempt", {}).get("number", 1)
+                if (service["attempt_number"] != number
+                        or service.get("attempt") != model_attempt_id(record["call_id"], number)
+                        or ("retry_number" in service and service["retry_number"] != (
+                            number - 1 if service.get("spend_state") is None else number
+                        ))):
+                    raise ValueError("Workflow model recovery differs from its latest attempt")
         elif "map_step" in record:
             validate_child_event(run_id, workspace, kind, body, record)
         elif "program_step" in record and kind != "step.evidence_started":
@@ -740,6 +763,7 @@ class Workflows:
         model_capture=None,
         review_retry: tuple[str, int] | None = None,
         council_retry: tuple[str, int] | None = None,
+        model_retry: tuple[str, int] | None = None,
         program_owner=None,
         program_editor=None,
     ) -> dict:
@@ -775,6 +799,10 @@ class Workflows:
                         or not any(item["started_seq"] == sequence
                                    for item in record.get("service", {}).get("unconfirmed", ()))):
                     raise ValueError("Select an unconfirmed provider request from a pending workflow Council")
+            if model_retry:
+                sid, number = model_retry
+                if run["state"] not in ACTIVE_STATES or model_retry_number(run["steps"].get(sid, {})) != number:
+                    raise ValueError("Select the displayed retry number from a pending workflow model step")
             if run["state"] not in ACTIVE_STATES:
                 if schedule and run["state"] != "cancelled" and "yielded" not in run:
                     await self._yield_occurrence(writer, run["steps"])
@@ -897,13 +925,14 @@ class Workflows:
                         ordinal = MAX_STEPS + (ordinals[parent] - 1) * MAX_MAPPED_ITEMS + record["ordinal"]
                     else:
                         ordinal = ordinals[step["id"]]
-                return await run_model(
+                return await run_workflow_model(
                     model_client,
-                    BudgetLedger(self.journal, self.workspace),
-                    run_id,
-                    request,
+                    writer,
+                    step["id"],
+                    record,
                     recovering=recovering,
-                    observation=partial(record_workflow_model, writer, step["id"], record, capture=model_capture),
+                    capture=model_capture,
+                    retry=model_retry[1] if model_retry and step["id"] == model_retry[0] else None,
                     schedule=scheduler.bind(
                         run_id,
                         generation,

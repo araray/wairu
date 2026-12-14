@@ -130,12 +130,13 @@ def index_workflow_council_capture(writer, effect, recorder):
 
 def index_workflow_model_capture(writer, effect, recorder):
     """Bind the opened file to the original live workflow approval and start."""
-    from wairu.sessions.workflow_parent import workflow_start_receipts
-    from wairu.sessions.workflow_plan import ASK
+    from wairu.sessions.workflow_model_recovery import model_start_receipts
 
     try:
         with writer.journal.transaction(write=True, timeout=0.25) as db:
-            _, start, approval = workflow_start_receipts(db, writer.workspace, effect, tool=ASK, live=True)
+            start, approval = model_start_receipts(
+                db, writer.workspace, effect, recorder.workflow_model["start_sequence"], live=True,
+            )
             scope = {key: effect[key] for key in ("workflow", "step", "call_id")}
             scope.update(start_sequence=start, approval_sequence=approval)
             if writer.category != "workflow" or scope["workflow"] != writer.id or recorder.workflow_model != scope:
@@ -324,8 +325,19 @@ def registered_model_capture_in(db, workspace, report):
 
 
 def workflow_model_captures_in(db, workspace, scope, *, limit=16):
+    from wairu.sessions.workflow_model_recovery import MODEL_RETRY
+
+    allowed = {row["seq"] for row in db.execute(
+        """SELECT seq FROM events WHERE stream=? AND seq<=?
+           AND ((kind='step.started' AND command=?) OR (kind=? AND
+                json_extract(body,'$.step')=? AND json_extract(body,'$.call_id')=?))""",
+        (scope["workflow"], scope["start_sequence"], f"started:{scope['step']}", MODEL_RETRY,
+         scope["step"], scope["call_id"]),
+    )}
     candidates = _catalog(db, workspace, scope["workflow"], step=scope["step"], limit=limit, category=_MODEL_CATEGORY)
-    return [item for item in candidates if item.binding.workflow_model == scope]
+    return [item for item in candidates
+            if (start := item.binding.workflow_model["start_sequence"]) in allowed
+            and item.binding.workflow_model == {**scope, "start_sequence": start}]
 
 
 def _catalog(db, workspace, parent, *, run=None, turn=None, step=None, limit, category=_CATEGORY, members=()):

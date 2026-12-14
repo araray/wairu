@@ -123,6 +123,11 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
             )
         )
     service = record.get("service") or {}
+    if record.get("recovery_pending") and "attempt_number" in service:
+        spending = service["spend_state"] or "awaiting admission"
+        lines.append(f"Model attempt {service['attempt_number']} · spend {spending}")
+        if retry := service.get("retry_number"):
+            lines.append(f"Use --retry-model {step['id']}:{retry} to authorize or resume a resend.")
     pending_reviewers = service.get("pending_reviewers", ())
     if unknown := [item["ordinal"] for item in pending_reviewers if item["state"] == "provider_outcome_unknown"]:
         for member in unknown:

@@ -97,6 +97,8 @@ def _snapshot(store, run_id, step, *, recorded_captures=False):
                 for key in ("pending_reviewers", "unconfirmed"):
                     if key in record["service"]:
                         row[key] = record["service"][key]
+                if "attempt_number" in record["service"]:
+                    row["model_recovery"] = record["service"]
             if parent:
                 row["parent_step"] = parent
             if row["state"] == "awaiting_approval":
@@ -215,6 +217,11 @@ def format_workflow_watch(record):
         for request in row.get("unconfirmed", ()):
             participant = request["seat"] or "Facilitator"
             lines.append(f"    {participant} · unconfirmed request #{request['started_seq']}")
+        if recovery := row.get("model_recovery"):
+            spending = recovery["spend_state"] or "awaiting admission"
+            lines.append(f"    Model attempt {recovery['attempt_number']} · spend {spending}")
+            if retry := recovery.get("retry_number"):
+                lines.append(f"    Use --retry-model {row['step']}:{retry} to authorize or resume a resend.")
         if activity := row.get("model_activity"):
             lines.extend("    " + line for line in format_workflow_model_activity(activity))
         if child := row.get("child"):
