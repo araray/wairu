@@ -6,11 +6,13 @@ from uuid import uuid4
 import pytest
 
 from tests.unit.test_workflows import plan, step
+from tests.unit.test_shared_spending import Quote
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.schedule_access import PAGE_SIZE, ScheduleAccess
 from wairu.sessions.schedule_rules import ScheduleRule, scheduled_time
+from wairu.sessions.spending import BudgetLedger, budget_denial
 from wairu.sessions.workflow_notifications import enroll_webhook
-from wairu.sessions.workflow_plan import PATCH, READ
+from wairu.sessions.workflow_plan import ASK, PATCH, READ
 from wairu.sessions.workflow_schedules import WorkflowSchedules
 from wairu.sessions.workflows import Workflows, WorkflowTools
 
@@ -219,3 +221,54 @@ async def test_schedule_policy_drift_parks_without_reissuing(schedules):
     recovered = await schedules.workflows.run(blocked["id"], host)
     assert recovered["state"] == "completed" and recovered["claimed"]
     assert schedules.show(spec["id"])["last_run"] == recovered["id"]
+
+
+async def test_budget_wake_survives_consuming_the_funds_before_worker_loss(schedules, monkeypatch):
+    host = await WorkflowTools.load(Path(schedules.workspace), {})
+    ledger = BudgetLedger(schedules.journal, schedules.workspace)
+    quote = Quote()
+    budget = ledger.create(quote.ceiling_nusd, quote.output_limit)
+    ledger.reserve(budget, "peer", "hold", quote)
+    route = {"instance": "fixture", "provider": "fixture", "model": "example", "target": "fixture:example#fixture",
+             "store": "fixture", "destination_revision": "a" * 64, "budget": budget, "output_limit": quote.output_limit}
+    definition = plan(host, [step("ask", ASK, {"instruction": "Review the evidence."})], model=route)
+    schedules.create(definition, ScheduleRule(anchor_utc=100), 120, now=100)
+    clock = SimpleNamespace(time=lambda: 100)
+    monkeypatch.setattr("wairu.sessions.workflows.time", clock)
+    monkeypatch.setattr("wairu.sessions.workflow_schedules.time", clock)
+
+    async def provider(_client, writer, _step, record, **_options):
+        attempt = record["call_id"]
+        owner = f"workflow/{writer.id}/{attempt}"
+        if ledger.attempt_state(budget, owner, attempt) == "started":
+            ledger.finish(budget, owner, attempt, {"prompt_tokens": 1, "completion_tokens": 1}, quote.model)
+            return {"state": "succeeded", "value": {}}
+        try:
+            ledger.reserve(budget, owner, attempt, quote, dispatch=True)
+        except ValueError as exc:
+            return {"state": "running", "recovery_pending": True, "reason": "model_budget_wait",
+                    "service": {"call_id": attempt, "attempt": attempt, "attempt_number": 1, "spend_state": None,
+                                "budget_denial": budget_denial(exc)}}
+        # Admission consumed the same-cap balance that woke the occurrence.
+        raise RuntimeError("lost worker after reservation")
+
+    monkeypatch.setattr("wairu.sessions.workflows.run_workflow_model", provider)
+
+    async def drive(run, cursor):
+        return await schedules.workflows.run(run, host, model_client=object(), worker_cursor=cursor)
+
+    (offer,) = [result async for result in schedules.run_due(drive)]
+    run = offer["id"]
+    await schedules.workflows.decide(run, offer["steps"]["ask"]["approval"], True)
+    (waiting,) = [result async for result in schedules.run_due(drive)]
+    assert schedules.due(100) == [] and waiting["yielded"]["waiting_budget_funds"] == {budget: quote.ceiling_nusd}
+    ledger.transition_reserved(budget, "peer", "hold", release=True)
+    assert schedules.due(100) == [(run, waiting["through_seq"])]
+    with pytest.raises(RuntimeError, match="lost worker after reservation"):
+        _ = [result async for result in schedules.run_due(drive)]
+    interrupted = schedules.workflows.show(run)
+    assert interrupted["resumed"]["yield_seq"] == waiting["through_seq"]
+    assert ledger.status(budget)["available"] == 0 and schedules.due(100) == [(run, interrupted["through_seq"])]
+    (finished,) = [result async for result in schedules.run_due(drive)]
+    assert finished["state"] == "completed" and schedules.due(100) == []
+    assert [row["state"] for row in ledger.status(budget, attempts=True)["attempts"]] == ["released", "settled"]

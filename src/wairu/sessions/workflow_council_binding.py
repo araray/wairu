@@ -2,7 +2,9 @@
 
 from functools import partial
 
+from wairu.sessions.council_usage import council_request_owner
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.workflow_parent import pending_workflow_service, require_workflow_effect, workflow_effect_receipts
 from wairu.sessions.worktree_advice import reviewer_prompts_digest
 
@@ -25,6 +27,19 @@ def require_workflow_council_retry(db, writer, opened, cursor, request):
     if (service.get("council") != writer.id or service.get("through_seq") != cursor
             or request not in service.get("unconfirmed", ())):
         raise ValueError("The workflow Council request changed. Reopen the workflow to inspect recovery.")
+
+
+def unreserved_council_request_in(db, writer, budget, start, request):
+    """Prove this native request and its hosted phases have never reserved funds."""
+    role = request["role"]
+    if start is None or start["kind"] != f"{role}.started" or start["seq"] != request["started_seq"]:
+        return False
+    body = start["body"]
+    number = body["round"] if role == "seat" else body["for_round"]
+    owner = council_request_owner(writer.id, number, revision=body["brief_revision"],
+                                  attempt=request["attempt"], seat=request["seat"])
+    return (body.get("budget_owner") == owner
+            and not BudgetLedger(writer.journal, writer.workspace).has_request_attempts_in(db, budget, owner))
 
 
 def council_workflow_receipts(db, writer, opened):

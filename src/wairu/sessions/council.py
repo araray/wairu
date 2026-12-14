@@ -2986,7 +2986,7 @@ async def deliberate(
                 raise CannotWait
 
         try:
-            await writer.record(f"budget-wait:{started}", REQUEST_BUDGET_WAIT,
+            await writer.record(f"budget-wait:{started}:{writer.tail}", REQUEST_BUDGET_WAIT,
                                 {"started_seq": started, "denial": denial}, before_insert=confirm)
         except CannotWait:
             return False
@@ -3238,7 +3238,7 @@ async def deliberate(
                 return None
             if workflow_owned and reply["status"] == "budget_unconfirmed":
                 return None
-            if workflow_owned and retry_target is None and await park_budget(started, guard, reply):
+            if workflow_owned and await park_budget(started, guard, reply):
                 return None
             if (hold_read_timeouts and reply["status"] in {"failed", "timed_out"}
                     and (reply.get("provider_diagnostics") or {}).get("failure") == READ_TRANSPORT_TIMEOUT):
@@ -3486,7 +3486,7 @@ async def deliberate(
                 verified_reply_limit=retain_verified_reply,
                 check_reply_authority=check_reply_authority,
                 workflow_owned=workflow_owned,
-                park_budget=park_budget if workflow_owned and retry_target is None else None,
+                park_budget=park_budget if workflow_owned else None,
             )
             if agenda is None:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()

@@ -59,6 +59,9 @@ async def interrupt(self, command, kind, body, **kwargs):
     sequence = await record(self, command, kind, body, **kwargs)
     if cut == "after_retry_authorized" and kind == "owner.retry_authorized":
         os.killpg(os.getpid(), signal.SIGKILL)
+    if (cut == "after_retry_started" and kind in {"seat.started", "facilitator.started"}
+        and body.get("attempt") == 2):
+        os.killpg(os.getpid(), signal.SIGKILL)
     if ((cut == "after_first_ballot" and kind == "seat.returned")
         or (cut == "after_first_round" and kind == "round.sealed")
         or (cut == "after_budget_wait" and kind == "request.awaiting_budget")):
@@ -467,10 +470,17 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a process kill")
-@pytest.mark.parametrize("participant", ["seat", "facilitator"])
-def test_workflow_council_resends_one_parked_request(tmp_path, participant):
+@pytest.mark.parametrize(("participant", "retry_budget"), [
+    ("seat", False), ("facilitator", False), ("seat", True), ("facilitator", True),
+], ids=("seat", "facilitator", "seat-funds", "facilitator-funds"))
+def test_workflow_council_resends_one_parked_request(tmp_path, participant, retry_budget):
     from benchmarks import replacement as fixture
+    from llmcore.routing.reservations import SpendQuote
     from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.schedule_rules import format_due
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.workflow_schedules import WorkflowSchedules
+    from wairu.sessions.workflows import Workflows
 
     ballot = json.dumps({"choice": "accept", "rationale": "The check passed.",
                          "strongest_objection": "Verify the boundary.", "verification": "Repeat the check."})
@@ -533,8 +543,14 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant):
 
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
         choices = ("team/decide", "--budget", budget, "--council-preset", "release")
-        run = cli("workflow", "open", *choices)["id"]
-        vote = cli("workflow", "run", run)["steps"]["vote"]
+        worker = ("workflow", "schedule", "worker", "--once")
+        if retry_budget:
+            cli("workflow", "schedule", "create", *choices, "--at", format_due(int(time.time()) - 1))
+            opened = cli(*worker)
+            run, vote = opened["id"], opened["steps"]["vote"]
+        else:
+            run = cli("workflow", "open", *choices)["id"]
+            vote = cli("workflow", "run", run)["steps"]["vote"]
         cli("workflow", "decide", run, vote["approval"], "approve")
         try:
             parked = cli("workflow", "run", run, status=1)
@@ -554,7 +570,7 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant):
         assert watched["recovery_pending"] and watched["unconfirmed"] == [selected]
         sequence = selected["started_seq"]
         retry = ("--retry-council", f"vote:{sequence}")
-        if participant == "seat" and importlib.util.find_spec("avui") is not None:
+        if participant == "seat" and not retry_budget and importlib.util.find_spec("avui") is not None:
             from tests.unit.test_avui_app import run_terminal_case
 
             run_terminal_case(
@@ -566,10 +582,55 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant):
         cli("workflow", "run", run, "--retry-council", f"vote:{preserved[0]['seq']}", status=2)
         cli("workflow", "run", run, status=1)
         assert len(script.requests) == before
-        if participant == "seat":
+        if retry_budget:
+            ledger = BudgetLedger(journal, str(workspace))
+            schedules = WorkflowSchedules(Workflows(journal, workspace))
+            held = ledger.status(budget)["available"] - 1_000
+            ledger.reserve(budget, "background", "hold", SpendQuote("fixture", "background", "fixture", held, 1, 1, 0))
+            spending = ledger.status(budget, attempts=True)["attempts"]
+            cli("workflow", "run", run, *retry, cut="after_retry_started", status=-signal.SIGKILL)
+            assert len(schedules.due(int(time.time()))) == 1
+            waiting_for_operator = cli(*worker)
+            assert waiting_for_operator["steps"]["vote"]["service"]["unconfirmed"] == [selected]
+            assert schedules.due(int(time.time())) == [] and len(script.requests) == before
+
+            cli("workflow", "run", run, *retry, cut="after_budget_wait", status=-signal.SIGKILL)
+            assert len(schedules.due(int(time.time()))) == 1
+            waiting_for_funds = cli(*worker)
+            service = waiting_for_funds["steps"]["vote"]["service"]
+            (waiter,) = service["budget_waiting"]
+            denial = waiter["denial"]
+            assert service["unconfirmed"] == [selected] and waiter["attempt"] == 2 and waiter["role"] == participant
+            assert service["authorized_retry"] == {"selected_seq": sequence, "replacement_seq": waiter["started_seq"]}
+            assert denial["available_nusd"] == 1_000 and denial["held_nusd"] == ledger.status(budget)["held"]
+            assert waiting_for_funds["yielded"]["waiting_budget_funds"] == {budget: denial["required_nusd"]}
+            assert ledger.status(budget, attempts=True)["attempts"] == spending and len(script.requests) == before
+            assert schedules.due(int(time.time())) == []
+            if participant == "seat" and importlib.util.find_spec("avui") is not None:
+                from tests.unit.test_avui_app import run_terminal_case
+
+                run_terminal_case(
+                    [str(harness), *flags[:2], "workflow", "attach", run], {**env, "TERM": "xterm-256color"},
+                    [(b"Recovery pending", b"\x1b[B"),
+                     ((f"Resend authorized for request #{sequence}".encode(), b"Available $0.000001"), b"\x11")],
+                    cwd=workspace, dimensions=(32, 122), line_input=False, visible=True,
+                )
+
+            ledger.extend(budget, 10**9 + 1_000)
+            rechecked = cli(*worker)
+            (new_wait,) = rechecked["steps"]["vote"]["service"]["budget_waiting"]
+            assert new_wait["started_seq"] == waiter["started_seq"] and new_wait["denial"]["available_nusd"] == 2_000
+            assert ledger.status(budget, attempts=True)["attempts"] == spending and len(script.requests) == before
+            assert schedules.due(int(time.time())) == []
+            ledger.transition_reserved(budget, "background", "hold", release=True)
+            assert len(schedules.due(int(time.time()))) == 1
+        elif participant == "seat":
             cli("workflow", "run", run, *retry, cut="after_retry_authorized", status=-signal.SIGKILL)
             cli("workflow", "run", run, status=1)
             assert len(script.requests) == before
+            cli("workflow", "run", run, *retry, cut="after_retry_started", status=-signal.SIGKILL)
+            after_start = cli("workflow", "run", run, status=1)["steps"]["vote"]
+            assert after_start["service"]["unconfirmed"] == [selected] and len(script.requests) == before
         else:
             original = config.read_text()
             config.write_text(original.replace(f"{endpoint}/v1", f"{endpoint}/changed/v1"))
@@ -578,7 +639,7 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant):
             assert refused["steps"]["vote"]["reason"] == "council_roster_changed"
             assert len(script.requests) == before
             config.write_text(original)
-        finished = cli("workflow", "run", run, *retry)
+        finished = cli(*worker) if retry_budget else cli("workflow", "run", run, *retry)
         assert finished["steps"]["vote"]["state"] == "succeeded"
         assert finished["steps"]["vote"]["outputs"]["rounds"] == rounds
         assert finished["steps"]["record"]["state"] == "awaiting_approval"
@@ -588,10 +649,11 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant):
         assert all(event in events for event in preserved)
         [authorization] = [event["body"] for event in events if event["kind"] == "owner.retry_authorized"]
         assert authorization["requests"] == [selected] and authorization["selected_request"] == sequence
-        attempt = next(event["body"] for event in events
-                       if event["kind"] == f"{participant}.started" and event["body"]["attempt"] == 2)
+        [attempt] = [event["body"] for event in events
+                     if event["kind"] == f"{participant}.started" and event["body"]["attempt"] == 2]
         assert attempt["brief_sha256"] == events[sequence - 1]["body"]["brief_sha256"]
-        attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+        attempts = [row for row in cli("budget", "show", budget, "--attempts")["attempts"]
+                    if row["id"] != "hold"]
         assert len(attempts) == len(script.requests)
         assert sum(row["state"] == "unknown" for row in attempts) == 1
         assert sum(row["state"] == "settled" for row in attempts) == len(attempts) - 1

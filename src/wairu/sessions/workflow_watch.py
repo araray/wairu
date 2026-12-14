@@ -102,7 +102,7 @@ def _snapshot(store, run_id, step, *, recorded_captures=False):
                 row["recovery_pending"] = True
             if row.get("recovery_pending") or row.get("reason") == RANKED_SEARCH_REVOKED:
                 service = record.get("service", {})
-                for key in ("pending_reviewers", "unconfirmed", "budget_waiting"):
+                for key in ("pending_reviewers", "unconfirmed", "budget_waiting", "authorized_retry"):
                     if key in service:
                         row[key] = service[key]
                 if "attempt_number" in service:
@@ -227,6 +227,8 @@ def format_workflow_watch(record):
         for request in row.get("unconfirmed", ()):
             participant = request["seat"] or "Facilitator"
             lines.append(f"    {participant} · unconfirmed request #{request['started_seq']}")
+        if (selected := row.get("authorized_retry")) and row.get("recovery_pending"):
+            lines.append(f"    Resend authorized for request #{selected['selected_seq']}")
         for request in row.get("budget_waiting", ()):
             if "ordinal" in request:
                 participant, sequence = f"Reviewer {request['ordinal']}", request["attempt_sequence"]

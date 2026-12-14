@@ -48,7 +48,7 @@ from wairu.sessions.tool_artifacts import RETENTION_SECONDS, artifact_directory,
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.workflow_artifacts import artifact_state, prepare_present, run_present
 from wairu.sessions.workflow_councils import (
-    COUNCIL_BUDGET_WAIT, prepare_council, run_council, validate_council_budget_wait, waiting_council_budget,
+    COUNCIL_BUDGET_WAIT, prepare_council, run_council, validate_council_recovery, waiting_council_budget,
 )
 from wairu.sessions.workflow_discovery import (
     MAX_ROSTER_BYTES,
@@ -140,6 +140,7 @@ if TYPE_CHECKING:
 
 CATEGORY = "workflow"
 YIELDED = "workflow.yielded"
+WORKER_RESUMED = "workflow.resumed"
 WORKER_BLOCKED = "workflow.worker_blocked"
 ACTIVE_STATES = frozenset({"ready", "awaiting_approval", "recovery_pending"})
 _OWNER = "local-operator"
@@ -417,6 +418,11 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
         if schedule and kind == "workflow.claimed":
             claimed = True
             continue
+        if schedule and kind == WORKER_RESUMED:
+            prior = events[event["seq"] - 2]
+            if not claimed or cancelled or prior["kind"] != YIELDED or body != {"yield_seq": prior["seq"]}:
+                raise ValueError("A scheduled workflow must resume from its exact yield receipt")
+            continue
         if schedule and kind in {YIELDED, WORKER_BLOCKED}:
             continue
         if kind == "step.expanded":
@@ -462,7 +468,7 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
                     or service[sequence] < 1):
                 raise ValueError("Workflow recovery differs from its original child")
             if tool == COUNCIL:
-                validate_council_budget_wait(service, body["reason"])
+                validate_council_recovery(service, body["reason"])
             elif tool == REVIEW:
                 validate_review_budget_wait(service, body["reason"], len(record["request"]["review"]["files"]))
             if tool == ASK:
@@ -525,6 +531,7 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
         **({"schedule": schedule, "claimed": claimed} if schedule else {}),
         **({"worker": last["body"]} if last["kind"] == WORKER_BLOCKED else {}),
         **({"yielded": last["body"]} if last["kind"] == YIELDED else {}),
+        **({"resumed": last["body"]} if last["kind"] == WORKER_RESUMED else {}),
     }
 
 
@@ -846,14 +853,19 @@ class Workflows:
                 )
 
             if schedule:
-                if not run["claimed"]:
-                    try:
+                try:
+                    if not run["claimed"]:
                         await writer.record("claim", "workflow.claimed", {})
-                    except JournalConflict:
-                        current = self.show(run_id)
-                        if current["state"] == "cancelled":
-                            return current
-                        raise
+                    elif "yielded" in run:
+                        # The admitted request may consume the funds that made the old yield due.
+                        # Leave a runnable parent receipt before driving native requests.
+                        cursor = run["through_seq"]
+                        await writer.record(f"resume:{cursor}", WORKER_RESUMED, {"yield_seq": cursor})
+                except JournalConflict:
+                    current = self.show(run_id)
+                    if current["state"] == "cancelled":
+                        return current
+                    raise
                 now = int(time.time())
                 for sid, record in outcomes.items():
                     if _expired(record, now):
@@ -997,10 +1009,10 @@ class Workflows:
             _require_owner(run)
             if (
                 run.get("schedule")
-                and run["through_seq"] == cursor
+                and (run["through_seq"] == cursor or run.get("resumed", {}).get("yield_seq") == cursor)
                 and run["state"] in ACTIVE_STATES
             ):
-                writer.tail = cursor
+                writer.tail = run["through_seq"]
                 try:
                     await writer.record(
                         f"blocked:{cursor}",

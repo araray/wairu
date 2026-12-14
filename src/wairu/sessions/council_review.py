@@ -1341,8 +1341,6 @@ class CouncilReview:
                     or not valid_budget_denial(body["denial"]) or body["denial"]["scope"] != "workspace"):
                 raise ValueError("Invalid Council request budget wait")
             if sequence in starts:
-                if sequence in waiting:
-                    raise ValueError("Duplicate Council request budget wait")
                 waiting[sequence] = {**starts[sequence], "denial": body["denial"]}
         return list(waiting.values())
 
@@ -1353,6 +1351,36 @@ class CouncilReview:
         if last["kind"] == "owner.retry_authorized" and body.get("selected_request"):
             return {"through_seq": body["through_seq"], "request": body["requests"][0],
                     **({"http_read_timeout": body["http_read_timeout"]} if "http_read_timeout" in body else {})}
+        return None
+
+    def unadmitted_workflow_retry(self, *, cursor=None) -> dict | None:
+        """Recover the exact selected replacement on either side of its start receipt."""
+        if not self.workflow_owned or self.writer is None:
+            return None
+        from wairu.sessions.workflow_council_binding import require_council_open, unreserved_council_request_in
+
+        writer, opened = self.writer, self.opened
+        events = self.eligible_events()
+        pending = {(row["role"], row["seat"]): row for row in self.unconfirmed()}
+        starts = {event["seq"]: event for event in events}
+        with writer.journal.transaction() as db:
+            db.execute("BEGIN")
+            for event in reversed(events):
+                authorization = event["body"]
+                if (event["kind"] != "owner.retry_authorized" or not authorization.get("selected_request")
+                        or (cursor is not None and authorization["through_seq"] != cursor)):
+                    continue
+                [request] = authorization["requests"]
+                if event["seq"] == self.events[-1]["seq"]:
+                    return self.undispatched_retry
+                replacement = pending.get((request["role"], request["seat"]))
+                if (replacement is None or replacement["started_seq"] <= event["seq"]
+                        or replacement["attempt"] != request["attempt"] + 1):
+                    continue
+                require_council_open(db, writer, opened["workflow"], opened)
+                if unreserved_council_request_in(db, writer, opened["budget_id"],
+                                                 starts[replacement["started_seq"]], replacement):
+                    return {"through_seq": authorization["through_seq"], "request": request, "replacement": replacement}
         return None
 
     def read_timeout_starts(self, requests):
@@ -1451,7 +1479,9 @@ class CouncilReview:
                 if http_read_timeout is not None and event["body"].get("http_read_timeout") != http_read_timeout:
                     raise ValueError("Retry read timeout changed. Use the timeout from the recorded retry.")
                 if request is not None:
-                    if event["seq"] != writer.tail:
+                    if event["seq"] != writer.tail and not await asyncio.to_thread(
+                        self.unadmitted_workflow_retry, cursor=cursor,
+                    ):
                         raise ValueError("Stale retry cursor. Inspect the current outcome before retrying.")
                     selected = event["body"]["requests"][0]
                     return selected["role"], selected["seat"]

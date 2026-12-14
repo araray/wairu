@@ -85,6 +85,9 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
     if recovery := record.get("recovery"):
         lines.append("Recovery " + recovery.replace("_", " "))
     service = record.get("service") or {}
+    selected_retry = service.get("authorized_retry") if record.get("recovery_pending") else None
+    if selected_retry:
+        lines.append(f"Resend authorized for request #{selected_retry['selected_seq']}")
     for request in service.get("budget_waiting", ()):
         if "ordinal" in request:
             participant, sequence = f"Reviewer {request['ordinal']}", request["attempt_sequence"]
@@ -169,7 +172,12 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
             participant = request["seat"] or "Facilitator"
             lines.append(f"{participant} · unconfirmed request #{request['started_seq']}")
         if record.get("recovery_pending"):
-            lines.append(f"Use --retry-council {step['id']}:{requests[0]['started_seq']} to authorize one resend.")
+            waiting = selected_retry and any(
+                row["started_seq"] == selected_retry["replacement_seq"] for row in service.get("budget_waiting", ())
+            )
+            if not waiting:
+                action = "continue this resend" if selected_retry else "authorize one resend"
+                lines.append(f"Use --retry-council {step['id']}:{requests[0]['started_seq']} to {action}.")
     if swarm := roster or (service if "batch" in service else None):
         batch = swarm.get("batch") or swarm["batch_id"]
         lines.append(f"Swarm {batch} · generation {swarm['generation']}")
