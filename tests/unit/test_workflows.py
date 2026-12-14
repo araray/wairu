@@ -149,7 +149,7 @@ async def test_dynamic_roster_types_and_empty_set(tmp_path):
 @pytest.mark.asyncio
 async def test_fixed_workflow_roster_uses_the_pinned_profile_and_checks_report_capacity(tmp_path):
     host = await WorkflowTools.load(tmp_path, {"wairu": {"subagents": {
-        "max_parallel": 60, "workflow_max_members": 60, "workflow_report_bytes": 8192,
+        "max_parallel": "60", "workflow_max_members": 60, "workflow_report_bytes": 8192,
     }}})
     profile = host.swarm_review_profile
     assert profile["max_parallel"] == 60 and profile["max_members"] == 60

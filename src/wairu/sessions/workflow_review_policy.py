@@ -35,8 +35,13 @@ def validate_review_profile(profile):
 def review_profile(raw):
     members = raw.get("workflow_max_members", DEFAULT_REVIEW_MEMBERS)
     _check_integer("workflow_max_members", members, _BOUNDS["max_members"])
-    parallel = _check_integer("max_parallel", raw.get("max_parallel", 3), _BOUNDS["max_parallel"])
-    iterations = _check_integer("max_iterations_per_child", raw.get("max_iterations_per_child", 8), (1, 2**31 - 1))
+    try:
+        # The shared subagent settings already accept numeric strings.
+        parallel = max(1, int(raw.get("max_parallel", 3)))
+        iterations = max(1, int(raw.get("max_iterations_per_child", 8)))
+        cost = float(raw.get("max_cost_per_child") or 0.0)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Use numeric max_parallel, max_iterations_per_child and max_cost_per_child settings") from exc
     requested_iterations = _check_integer(
         "workflow_max_iterations_per_child", raw.get("workflow_max_iterations_per_child", 3),
         _BOUNDS["max_iterations_per_child"],
@@ -47,8 +52,7 @@ def review_profile(raw):
         "max_iterations_per_child": min(iterations, requested_iterations),
         "timeout_seconds": raw.get("workflow_timeout_seconds", 180),
         "report_bytes": raw.get("workflow_report_bytes", DEFAULT_REPORT_BYTES),
-        "max_cost_per_child": raw.get("max_cost_per_child", 0.0),
+        "max_cost_per_child": cost,
     }
     validate_review_profile(profile)
-    profile["max_cost_per_child"] = float(profile["max_cost_per_child"])
     return profile
