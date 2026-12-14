@@ -508,6 +508,7 @@ class DarwinRecording:
                             or self.opening.get("verify_after_edits") or body.get("pending_verifier") is not True
                             or not valid_terminal_verifier_job(
                                 body[TERMINAL_VERIFIER_JOB], self.writer.id, self.opening["verifier_arguments"],
+                                self.opening.get("deadline"),
                             )):
                         raise ValueError("The Darwin verifier job does not match its recorded final check.")
                 if ("pending_native_decision" in body and body["pending_native_decision"] is None

@@ -7,6 +7,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from threading import Event, Lock
 
@@ -820,6 +821,25 @@ def test_foreground_deadline_preserves_original_hard_timeout(tmp_path, hard_time
             assert row["attachment"] == "foreground" and "detach_reason" not in row
         else:
             assert row["attachment"] == "detached" and row["detach_reason"] == "foreground_deadline"
+    finally:
+        jobs.stop(job)
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_supervised_verifier_observes_the_absolute_turn_deadline(tmp_path, expired):
+    jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owned")
+    turn = "a" * 32
+    deadline = time.time() + (-1 if expired else 5)
+    source = "from pathlib import Path; import time; Path('started').touch(); time.sleep(60)"
+    command = shlex.join([PYTHON, "-B", "-c", source])
+    job = jobs.start_shell(command, foreground_turn=turn, timeout_seconds=30, defer_supervisor=True,
+                           require_attachment=True, absolute_deadline=deadline)["job_id"]
+    try:
+        jobs.resume_foreground(job, turn, command, allow_launch=True)
+        row = settled(jobs, job)
+        assert (row["state"], row["attachment"], row["absolute_deadline"]) == ("timed_out", "foreground", deadline)
+        assert (tmp_path / "started").exists() == (not expired)
+        assert "recorded turn deadline" in row["detail"]
     finally:
         jobs.stop(job)
 

@@ -690,6 +690,8 @@ def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, b
                                     else "Final Answer: The synthesized answer.")
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        if boundary == "queued":
+            profile.write_text(profile.read_text() + "headless_cycle_timeout_seconds = 120\n")
         cli = CLI if boundary == "running" else hold_terminal_verifier_checkpoint(barrier, queued=boundary == "queued")
         try:
             turn = cut(workspace, env, profile, [
@@ -704,7 +706,12 @@ def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, b
             assert snapshot["verifier_job_state"] == ("exited" if boundary == "failed" else boundary)
             if boundary == "queued":
                 assert not ledger.exists()
-                profile.write_text(profile.read_text().replace("[wairu.protocol]\n", "[wairu.protocol]\nsupervise_required_check = false\n"))
+                original = profile.read_text()
+                profile.write_text(original + '\n[wairu.plugins.shell]\nblocked_commands = ["verify.py"]\n')
+                refused = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+                assert refused.returncode == 1 and "tool authority changed" in refused.stderr
+                assert not ledger.exists() and len(provider.requests) == before
+                profile.write_text(original.replace("[wairu.protocol]\n", "[wairu.protocol]\nsupervise_required_check = false\n"))
             else:
                 profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
         finally:

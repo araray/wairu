@@ -20,14 +20,16 @@ def terminal_verifier_job_id(turn):
     return recorded_job_id(turn, 0, TERMINAL_VERIFIER_JOB)
 
 
-def valid_terminal_verifier_job(proof, turn, arguments):
+def valid_terminal_verifier_job(proof, turn, arguments, deadline):
     return (
-        isinstance(proof, dict) and proof.keys() == {"id", "timeout_seconds", "output_limit", "pipefail"}
+        isinstance(proof, dict)
+        and proof.keys() - {"absolute_deadline"} == {"id", "timeout_seconds", "output_limit", "pipefail"}
         and proof["id"] == terminal_verifier_job_id(turn)
         and type(proof["output_limit"]) is int and proof["output_limit"] >= 0
         and type(proof["pipefail"]) is bool
         and type(proof["timeout_seconds"]) is int and 1 <= proof["timeout_seconds"] <= MAX_JOB_TIMEOUT_SECONDS
         and ("timeout" not in arguments or arguments["timeout"] == proof["timeout_seconds"])
+        and ("absolute_deadline" not in proof or proof["absolute_deadline"] == deadline)
     )
 
 
@@ -42,7 +44,7 @@ class DarwinVerifierJob:
             env=shell.command_environment() if shell is not None else None,
             pipefail=proof["pipefail"], tail_lines=self.arguments.get("output_tail_lines", 0),
             capture_test_counts=True, test_policy=recording.verifier_test_policy,
-            defer_supervisor=True, require_attachment=True,
+            defer_supervisor=True, require_attachment=True, absolute_deadline=proof.get("absolute_deadline"),
         )
 
     @classmethod
@@ -55,6 +57,8 @@ class DarwinVerifierJob:
             "id": terminal_verifier_job_id(writer.id), "timeout_seconds": arguments.get("timeout", shell.timeout),
             "output_limit": shell.max_output, "pipefail": shell.pipefail,
         }
+        if (deadline := recording.opening.get("deadline")) is not None:
+            proof["absolute_deadline"] = deadline
         if not fits_supervised_shell(arguments["command"], timeout_seconds=proof["timeout_seconds"], pipefail=proof["pipefail"]):
             return None
         return cls(recording, proof, shell)
@@ -70,6 +74,8 @@ class DarwinVerifierJob:
         state = self.foreground.inspect()
         if state["attachment"] != "foreground" or state.get("attachment_required") is not True:
             raise ValueError("The verifier job no longer matches its required attachment.")
+        if state.get("absolute_deadline") != self.proof.get("absolute_deadline"):
+            raise ValueError("The verifier job deadline differs from its recorded limit.")
         return state
 
     def status(self):

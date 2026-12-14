@@ -6,6 +6,7 @@ import asyncio
 import json
 import sqlite3
 import sys
+import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -117,6 +118,8 @@ async def supervise(jobs, job_id, row, output_connection):
         except (OSError, ValueError):
             jobs.finish(job_id, "failed", detail="Could not prepare the approved spec verifier inputs.")
             return
+    seconds = row["seconds"]
+    timeout_detail = f"Command reached its {seconds}-second timeout."
     if row["terminal"]:
         from wairu.sessions.job_terminal import run_terminal
 
@@ -125,10 +128,16 @@ async def supervise(jobs, job_id, row, output_connection):
             on_process_sample=observe_process_sample,
         ))
     else:
+        if (deadline := row["absolute_deadline"]) is not None and (remaining := deadline - time.time()) < seconds:
+            seconds = remaining
+            timeout_detail = "Command reached the recorded turn deadline."
+            if seconds <= 0:
+                jobs.finish(job_id, "timed_out", detail="The recorded turn deadline elapsed before execution.")
+                return
         token = shell_output_sink.set(output)
         try:
             task = asyncio.create_task(run_local_command(
-                command, cwd=cwd, timeout_seconds=row["seconds"], output_limit=0,
+                command, cwd=cwd, timeout_seconds=seconds, output_limit=0,
                 termination_grace=0 if spec_item is not None else 0.5,
                 on_started=arm_detach if 0 < detach_after < row["seconds"] else None,
                 on_usage=observe_command_usage if spec_item is not None else None,
@@ -174,7 +183,7 @@ async def supervise(jobs, job_id, row, output_connection):
                     "tasks_sha256": await asyncio.to_thread(observe_verified_tasks, cwd, spec_item),
                 }
             if result["timed_out"]:
-                jobs.finish(job_id, "timed_out", detail=f"Command reached its {row['seconds']}-second timeout.",
+                jobs.finish(job_id, "timed_out", detail=timeout_detail,
                             resource_usage=usage, verifier_edit_inputs=edit_inputs,
                             spec_verifier_observations=spec_observations)
             else:

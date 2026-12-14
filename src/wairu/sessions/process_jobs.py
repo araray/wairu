@@ -17,7 +17,7 @@ from pathlib import Path
 from threading import Thread
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, contract_digest
+from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
 from wairu.sessions.live_process_usage import valid_process_sample
 from wairu.sessions.local_process import shell_command_argv
 from wairu.sessions.process_usage import valid_resource_usage
@@ -158,7 +158,7 @@ class ProcessJobs:
                         launch_retry_at REAL, resource_usage TEXT, process_sample TEXT,
                         verifier_edit_plan TEXT, verifier_edit_inputs TEXT,
                         spec_verifier_item TEXT, spec_verifier_observations TEXT,
-                        require_attachment INTEGER NOT NULL DEFAULT 0
+                        require_attachment INTEGER NOT NULL DEFAULT 0, absolute_deadline REAL
                     ) WITHOUT ROWID
                 """)
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(local_jobs)")}
@@ -192,6 +192,8 @@ class ProcessJobs:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN spec_verifier_observations TEXT")
                 if "require_attachment" not in columns:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN require_attachment INTEGER NOT NULL DEFAULT 0")
+                if "absolute_deadline" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN absolute_deadline REAL")
                 db.execute("""
                     CREATE INDEX IF NOT EXISTS local_jobs_scope ON local_jobs(workspace, owner, created DESC, id)
                 """)
@@ -240,13 +242,7 @@ class ProcessJobs:
             yield
 
     def _alive(self, job_id):
-        if not (self.journal.path.parent / f"{job_id}.lease").exists():
-            return False
-        try:
-            with self.worker_lease(job_id):
-                return False
-        except CoordinatorBusy:
-            return True
+        return JournalWriter(self.journal, "", "", "process_job", job_id).claimed()
 
     def _view(self, row, *, refresh=True, alive=None, include_sample=False):
         data = {key: row[key] for key in (
@@ -267,6 +263,8 @@ class ProcessJobs:
             data["attachment"] = "foreground" if row["detached_at"] is None else "detached"
             if any(key in row.keys() and row[key] for key in ("require_attachment", "spec_verifier_item")):
                 data["attachment_required"] = True
+            if "absolute_deadline" in row.keys() and row["absolute_deadline"] is not None:
+                data["absolute_deadline"] = row["absolute_deadline"]
             if "detach_reason" in row.keys() and row["detach_reason"] is not None:
                 data["detach_reason"] = row["detach_reason"]
         state = row["state"]
@@ -346,7 +344,7 @@ class ProcessJobs:
         self, argv, *, cwd=".", label="", timeout_seconds=1800, blocked=(), job_id=None,
         foreground_turn=None, detach_after_seconds=0, terminal=False, swarm_review=None, swarm_input=None,
         large_swarm_input=False, env=None, _windows_shell=False, defer_supervisor=False, verifier_edit_plan=None,
-        spec_verifier_item=None, require_attachment=False,
+        spec_verifier_item=None, require_attachment=False, absolute_deadline=None,
     ):
         if os.name not in ("posix", "nt"):
             raise JobError("Persistent local jobs require a POSIX or Windows supervisor")
@@ -397,6 +395,10 @@ class ProcessJobs:
             raise JobError("Only a recorded foreground job can wait for its start receipt")
         if type(require_attachment) is not bool or (require_attachment and (not defer_supervisor or detach_after_seconds)):
             raise JobError("A required attachment needs a deferred foreground job without a detach deadline")
+        if absolute_deadline is not None and (
+            not require_attachment or type(absolute_deadline) not in (int, float) or not 0 < absolute_deadline < float("inf")
+        ):
+            raise JobError("An absolute deadline requires a finite timestamp on an attached job")
         if verifier_edit_plan is not None:
             if not defer_supervisor or not isinstance(verifier_edit_plan, list):
                 raise JobError("An approved verifier edit plan requires a deferred foreground job")
@@ -412,9 +414,9 @@ class ProcessJobs:
                 row = self._row(db, job_id)
                 if (row["argv"], row["cwd"], row["label"], row["seconds"], row["foreground_turn"],
                     row["detach_after_seconds"], row["terminal"], row["swarm_review"], row["swarm_input"],
-                    row["verifier_edit_plan"], row["spec_verifier_item"], row["require_attachment"]) != (
+                    row["verifier_edit_plan"], row["spec_verifier_item"], row["require_attachment"], row["absolute_deadline"]) != (
                     args, requested, label, timeout_seconds, foreground_turn, detach_after_seconds, terminal,
-                    swarm_review, swarm_input, verifier_edit_plan, spec_verifier_item, require_attachment,
+                    swarm_review, swarm_input, verifier_edit_plan, spec_verifier_item, require_attachment, absolute_deadline,
                 ):
                     raise JobError("The job ID already refers to different arguments")
                 return self._admission(row)
@@ -422,11 +424,11 @@ class ProcessJobs:
             db.execute("""INSERT INTO local_jobs (
                             id,workspace,owner,argv,cwd,label,seconds,state,created,foreground_turn,
                             detach_after_seconds,terminal,swarm_review,swarm_input,verifier_edit_plan,spec_verifier_item,
-                            require_attachment
-                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?)""",
+                            require_attachment,absolute_deadline
+                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?)""",
                        (job_id, self.workspace, self.owner, args, requested, label, timeout_seconds,
                         time.time(), foreground_turn, detach_after_seconds, terminal, swarm_review, swarm_input,
-                        verifier_edit_plan, spec_verifier_item, require_attachment))
+                        verifier_edit_plan, spec_verifier_item, require_attachment, absolute_deadline))
         if not defer_supervisor:
             self._launch_supervisor(job_id, env=env)
         return self._admission({"id": job_id, "owner": self.owner, "label": label, "terminal": terminal})
@@ -811,14 +813,11 @@ class ProcessJobs:
         if not self.owner:
             raise JobError("A foreground checkpoint requires the conversation owner")
 
-        def alive(job):
-            return JournalWriter(self.journal, "", "", "process_job", job).claimed()
-
         with self._db() as db:
             row = self._row(db, job_id)
             if "foreground_turn" not in row.keys() or row["foreground_turn"] != turn:
                 raise JobError("The foreground command does not belong to this turn")
-        view = self._view(row, alive=alive, include_sample=True)
+        view = self._view(row, include_sample=True)
         return {"job_state": view["state"], "attachment": view["attachment"], "output_basis": "retained",
                 "stdout_bytes": view["stdout_bytes"], "stderr_bytes": view["stderr_bytes"],
                 **{field: view[field] for field in ("resource_usage", "process_sample") if field in view}}
