@@ -801,6 +801,18 @@ class BudgetLedger:
             (budget, owner, len(descendants), descendants),
         ).fetchone() is not None
 
+    def can_wait_unadmitted_in(self, db, budget, owner, denial) -> bool:
+        """Check whether a workspace refusal can be revisited without resending a paid request."""
+        if not valid_budget_denial(denial) or denial["scope"] != "workspace":
+            return False
+        if self.has_request_attempts_in(db, budget, owner):
+            return False
+        if self.owner_limit is None:
+            return True
+        prefix, cap = self.owner_limit
+        totals = self._totals(db, budget, prefix)
+        return owner.startswith(prefix) and denial["required_nusd"] <= cap - totals.held - totals.settled
+
     def reserve(self, budget, owner, attempt, quote, *, dispatch=False, check_admission=None):
         ceiling = quote.ceiling_nusd
         if type(ceiling) is not int or not 0 <= ceiling <= _MAX:

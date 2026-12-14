@@ -138,6 +138,7 @@ _STREAM_TRANSPORTS = {
 }
 OWNER_VERSIONS = frozenset(range(3, BALLOT_RETRY_VERSION + 1))
 QUEUE_RECOVERY = "owner.queue_recovered"
+REQUEST_BUDGET_WAIT = "request.awaiting_budget"
 
 
 def pause_council(writer, number, revision, seal, after=0, operation=None):
@@ -1058,6 +1059,10 @@ class CouncilReview:
             "unconfirmed": self.unconfirmed(),
             "events": self.events,
         }
+        if waiting := self.waiting_for_budget(report["unconfirmed"]):
+            report["budget_waiting"] = waiting
+            starts = {entry["started_seq"] for entry in waiting}
+            report["unconfirmed"] = [entry for entry in report["unconfirmed"] if entry["started_seq"] not in starts]
         if (self.writer and report["unconfirmed"]
                 and (self.opened.get("generation_policy") or {}).get("hold_read_timeouts")):
             timed_out = self.read_timeout_starts(report["unconfirmed"])
@@ -1321,6 +1326,25 @@ class CouncilReview:
         return [item for key, item in pending.items()
                 if item["started_seq"] not in self.replayable_phase_roots
                 and (key not in self.recovered or self.recovered[key].start["seq"] != item["started_seq"])]
+
+    def waiting_for_budget(self, pending: list[dict]) -> list[dict]:
+        from wairu.sessions.spending import valid_budget_denial
+
+        starts = {item["started_seq"]: item for item in pending}
+        waiting = {}
+        for event in self.pending_events():
+            if event["kind"] != REQUEST_BUDGET_WAIT:
+                continue
+            body = event["body"]
+            if (not self.workflow_owned or body.keys() != {"started_seq", "denial"}
+                    or type(sequence := body["started_seq"]) is not int or not 1 < sequence < event["seq"]
+                    or not valid_budget_denial(body["denial"]) or body["denial"]["scope"] != "workspace"):
+                raise ValueError("Invalid Council request budget wait")
+            if sequence in starts:
+                if sequence in waiting:
+                    raise ValueError("Duplicate Council request budget wait")
+                waiting[sequence] = {**starts[sequence], "denial": body["denial"]}
+        return list(waiting.values())
 
     @property
     def undispatched_retry(self) -> dict | None:

@@ -59,6 +59,10 @@ async def interrupt(self, command, kind, body, **kwargs):
     sequence = await record(self, command, kind, body, **kwargs)
     if cut == "after_retry_authorized" and kind == "owner.retry_authorized":
         os.killpg(os.getpid(), signal.SIGKILL)
+    if ((cut == "after_first_ballot" and kind == "seat.returned")
+        or (cut == "after_first_round" and kind == "round.sealed")
+        or (cut == "after_budget_wait" and kind == "request.awaiting_budget")):
+        os.killpg(os.getpid(), signal.SIGKILL)
     return sequence
 
 JournalWriter.record = interrupt
@@ -76,6 +80,139 @@ if os.getenv("COUNCIL_CUT") == "seat_unknown":
     council_text_recovery.retain_council_reply = lambda *args, **kwargs: None
 main()
 """
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+@pytest.mark.parametrize("participant", ["seat", "facilitator"])
+def test_scheduled_council_waits_for_shared_budget(tmp_path, participant):
+    from benchmarks import replacement as fixture
+    from llmcore.routing.reservations import SpendQuote
+    from wairu.sessions.council_watch import council_watch_snapshot
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.schedule_rules import format_due
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.workflow_schedules import WorkflowSchedules
+    from wairu.sessions.workflows import Workflows
+
+    class Provider:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert body["stream"] and not body.get("tools")
+            brief = json.loads(next(row["content"] for row in body["messages"] if row["role"] == "user"))
+            if "source_round" in brief:
+                assert participant == "facilitator" and brief["source_round"] == 1
+                return '{"challenges":[]}'
+            return json.dumps({"choice": "accept", "rationale": "The check passed.",
+                               "strongest_objection": "Verify the boundary.", "verification": "Repeat the check."})
+
+    script = Provider()
+    workspace, grimoire = tmp_path / "workspace", tmp_path / "grimoire"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Recorded check passed.\n")
+    decision = workspace / "decision.txt"
+    decision.write_text("Pending\n")
+    (grimoire / "rituals").mkdir(parents=True)
+    (grimoire / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (grimoire / "rituals" / "decide.ritual.yaml").write_text(RITUAL)
+    harness = tmp_path / "wairu"
+    harness.write_text(f"#!{sys.executable}\n" + CLI)
+    harness.chmod(0o700)
+    rounds = 1 if participant == "seat" else 2
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n'
+                          '[wairu.council.presets.release]\nrevision=1\norder="fixed"\n'
+                          f'max_rounds={rounds}\nseats=["first=deepseek:{fixture.MODEL}", "second=deepseek:{fixture.MODEL}"]\n')
+            if participant == "facilitator":
+                profile.write(f'facilitator="deepseek:{fixture.MODEL}"\n')
+            profile.write('[wairu.council.presets.release.quorum]\nminimum_serving_routes=1\nminimum_model_identities=1\n')
+
+        def cli(*args, status=0, cut=None, raw=False):
+            child = {**env, **({"COUNCIL_CUT": cut} if cut else {})}
+            code, expired, out, err = fixture.invoke(harness, [*flags[:2], *args], child, workspace, 120)
+            assert not expired and code == status and not script.failures, (out, err, code, script.failures)
+            return out.decode() if raw else json.loads(out) if out else None
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        budget = ledger.create(10**9, 200)
+        schedules = WorkflowSchedules(Workflows(journal, workspace))
+        cli("workflow", "schedule", "create", "team/decide", "--budget", budget, "--council-preset", "release",
+            "--at", format_due(int(time.time()) - 1))
+        worker = ("workflow", "schedule", "worker", "--once")
+        offered = cli(*worker)
+        run = offered["id"]
+        offer = offered["steps"]["vote"]
+        child = offer["call_id"]
+        cli("workflow", "decide", run, offer["approval"], "approve")
+        cli(*worker, status=-signal.SIGKILL, cut="after_first_ballot" if participant == "seat" else "after_first_round")
+        before = len(script.requests)
+        assert before == rounds
+
+        council_ballots = [event for event in journal.replay(str(workspace), "council", child)
+                           if event["kind"] == "seat.returned"]
+        assert len(council_ballots) == before
+        held = ledger.status(budget)["available"] - 1_000
+        unrelated = SpendQuote("fixture", "other-work", "fixture", held, 1, 1, 0)
+        ledger.reserve(budget, "other-work", "hold", unrelated)
+        spending_before = ledger.status(budget, attempts=True)["attempts"]
+
+        cli(*worker, status=-signal.SIGKILL, cut="after_budget_wait")
+        parked = cli(*worker)
+        waiting = parked["steps"]["vote"]
+        (request,) = waiting["service"]["budget_waiting"]
+        denial = request["denial"]
+        assert parked["state"] == "recovery_pending" and waiting["reason"] == "council_budget_wait"
+        assert request["role"] == participant and request["seat"] == ("second" if participant == "seat" else None)
+        assert waiting["approval"] == offer["approval"] and waiting["service"]["unconfirmed"] == []
+        assert denial["scope"] == "workspace" and denial["available_nusd"] == 1_000 and denial["held_nusd"] == held
+        assert parked["yielded"]["waiting_budget_extensions"] == {budget: 10**9}
+        assert ledger.status(budget, attempts=True)["attempts"] == spending_before and len(script.requests) == before
+        assert parked["steps"]["record"]["state"] == "pending"
+        assert schedules.due(int(time.time())) == []
+        native = council_watch_snapshot(journal, str(workspace), child)
+        blocked = native["seats"][1] if participant == "seat" else native["facilitator"]
+        assert blocked["state"] == "waiting_for_budget" and blocked["budget_denial"] == denial
+        watch = ("workflow", "watch", run, "--step", "vote", "--once")
+        assert cli(*watch, "--json")["steps"][0]["budget_waiting"] == [request]
+        detail = cli(*watch, raw=True)
+        assert "waiting for shared budget funds" in detail and "$0.000001 available" in detail
+        if participant == "seat" and importlib.util.find_spec("avui") is not None:
+            from tests.unit.test_avui_app import run_terminal_case
+
+            run_terminal_case(
+                [str(harness), *flags[:2], "workflow", "attach", run], {**env, "TERM": "xterm-256color"},
+                [(b"Recovery pending", b"\x1b[B"), ((b"Waiting for shared budget funds", b"Available $0.000001"), b"\x11")],
+                cwd=workspace, dimensions=(31, 116), line_input=False, visible=True,
+            )
+        ledger.extend(ledger.create(1_000, 200), 10**9)
+        ledger.extend(budget, council_output_limit=201)
+        assert schedules.due(int(time.time())) == []
+        ledger.extend(budget, 10**9 + 1_000)
+        reparked = cli(*worker)
+        (latest,) = reparked["steps"]["vote"]["service"]["budget_waiting"]
+        assert latest["attempt"] == request["attempt"] + 1 and latest["started_seq"] != request["started_seq"]
+        assert latest["denial"]["available_nusd"] == 2_000 and len(script.requests) == before
+        assert reparked["yielded"]["waiting_budget_extensions"] == {budget: 1_000_001_000}
+        assert schedules.due(int(time.time())) == []
+        ledger.extend(budget, 2 * 10**9)
+        recovered = cli(*worker)
+        result = recovered["steps"]["vote"]
+        assert recovered["id"] == run and result["state"] == "succeeded"
+        assert result["approval"] == offer["approval"] and result["call_id"] == child
+        assert result["outputs"]["rounds"] == rounds and result["outputs"]["recommendation"] == "accept"
+        assert len(script.requests) == 2 * rounds + int(participant == "facilitator")
+        assert [event for event in journal.replay(str(workspace), "council", child)
+                if event["kind"] == "seat.returned"][:before] == council_ballots
+        attempts = ledger.status(budget, attempts=True)["attempts"]
+        assert len(attempts) == 1 + len(script.requests) and sum(row["state"] == "settled" for row in attempts) == len(script.requests)
+        assert recovered["steps"]["record"]["state"] == "awaiting_approval" and decision.read_text() == "Pending\n"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a process kill")

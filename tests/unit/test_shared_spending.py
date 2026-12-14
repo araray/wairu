@@ -199,6 +199,20 @@ def test_request_dispatch_receipts_match_the_owner_or_its_nested_phases(tmp_path
         assert not store.has_request_attempts_in(db, budget, root + "review-more/attempt/2")
 
 
+def test_workspace_wait_requires_an_unsent_request_and_remaining_item_funds(tmp_path):
+    store = ledger(tmp_path)
+    budget = store.create(40, 5)
+    item = BudgetLedger(store.journal, store.workspace, owner_limit=("council/", 65))
+    store.reserve(budget, "council/first/phase/1", "paid", Quote(), dispatch=True)
+    with pytest.raises(ValueError) as refusal:
+        store.reserve(budget, "council/second", "unsent", Quote(), dispatch=True)
+    denial = budget_denial(refusal.value)
+    with store.journal.transaction() as db:
+        assert store.can_wait_unadmitted_in(db, budget, "council/second", denial)
+        assert not store.can_wait_unadmitted_in(db, budget, "council/first", denial)
+        assert not item.can_wait_unadmitted_in(db, budget, "council/second", denial)
+
+
 def test_saved_pool_ballot_must_match_the_charged_offer():
     from wairu.sessions.council_text_recovery import _check_reply
 

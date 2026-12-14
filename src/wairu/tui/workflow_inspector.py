@@ -73,6 +73,7 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
         lines.append("Depends on " + ", ".join(step["needs"]))
     if reason := record.get("reason"):
         lines.append({
+            "council_budget_wait": "Waiting for shared budget funds",
             "council_budget_denied": "The budget could not admit all Council ballots",
             "council_request_unconfirmed": "The Council has a request with an unconfirmed provider outcome.",
             "model_budget_wait": "Waiting for shared budget funds",
@@ -83,6 +84,16 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
     if recovery := record.get("recovery"):
         lines.append("Recovery " + recovery.replace("_", " "))
     service = record.get("service") or {}
+    for request in service.get("budget_waiting", ()):
+        participant = request["seat"] or "Facilitator"
+        denial = request["denial"]
+        lines.append(f"{participant} · request #{request['started_seq']} awaiting funds")
+        lines.extend((
+            f"Required {format_usd(denial['required_nusd'])}",
+            f"Available {format_usd(denial['available_nusd'])}",
+            f"Held {format_usd(denial['held_nusd'])} · settled {format_usd(denial['settled_nusd'])}",
+            f"Limit {format_usd(denial['limit_nusd'])}",
+        ))
     if denial := record.get("budget_denial") or service.get("budget_denial"):
         scope = "Shared budget" if denial["scope"] == "workspace" else "Workflow item budget"
         lines.extend((

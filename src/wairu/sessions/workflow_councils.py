@@ -26,12 +26,42 @@ from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
 from wairu.sessions.council_text_recovery import recover_council_replies
 from wairu.sessions.council_usage import council_request_owner
 from wairu.sessions.journal import JournalWriter
-from wairu.sessions.spending import BudgetLedger, council_budget_output_limit, require_guarded_chat
+from wairu.sessions.spending import BudgetLedger, council_budget_output_limit, require_guarded_chat, valid_budget_denial
 from wairu.sessions.trace_capture import CouncilCapture
 from wairu.sessions.trace_catalog import index_workflow_council_capture
 from wairu.sessions.workflow_council_binding import WORKFLOW_EVIDENCE_GUIDANCE, require_council_open, require_parent
 from wairu.sessions.workflow_parent import workflow_effect
 from wairu.sessions.worktree_advice import reviewer_prompts_digest
+
+COUNCIL_BUDGET_WAIT = "council_budget_wait"
+
+
+def waiting_council_budget(record):
+    if (record.get("recovery_pending") and "council" in record["request"]
+            and (waiting := record["service"].get("budget_waiting"))):
+        return record["request"]["council"]["roster"]["budget_id"], min(row["denial"]["limit_nusd"] for row in waiting)
+    return None
+
+
+def validate_council_budget_wait(service, reason):
+    if "budget_waiting" not in service and reason != COUNCIL_BUDGET_WAIT:
+        return
+    waiting = service.get("budget_waiting", [])
+    if (not isinstance(waiting, list) or any(
+        not isinstance(row, dict) or row.keys() != {"started_seq", "role", "seat", "attempt", "denial"}
+        or type(row["started_seq"]) is not int or not 1 < row["started_seq"] < service["through_seq"]
+        or type(row["attempt"]) is not int or row["attempt"] < 1
+        or not ((row["role"] == "seat" and isinstance(row["seat"], str) and row["seat"])
+                or (row["role"] == "facilitator" and row["seat"] is None))
+        or not valid_budget_denial(row["denial"]) or row["denial"]["scope"] != "workspace"
+        for row in waiting
+    )):
+        raise ValueError("Invalid workflow Council budget wait")
+    starts = [row["started_seq"] for row in waiting]
+    if (len(set(starts)) != len(starts) or set(starts).intersection(
+            row["started_seq"] for row in service.get("unconfirmed", ())
+        ) or (reason == COUNCIL_BUDGET_WAIT and (not starts or service.get("unconfirmed")))):
+        raise ValueError("Workflow Council budget waiting requests cannot be selected for resend")
 
 
 def enroll_council(client, ledger, preset, runtime, budget: str, *, live_efforts=None, settings=None,
@@ -146,10 +176,17 @@ def _unreserved_starts(db, requests, *, review, writer):
         return set()
     require_council_open(db, writer, opened["workflow"], opened)
     ledger = BudgetLedger(writer.journal, writer.workspace)
+    budget = opened["budget_id"]
+    waiting = {row["started_seq"]: row["denial"] for row in review.waiting_for_budget(requests)}
+    balance = ledger.status_in(db, budget) if waiting else {}
     starts = {event["seq"]: event for event in review.eligible_events()}
     proved = set()
     for request in requests:
         sequence = request["started_seq"]
+        if (denial := waiting.get(sequence)) and (
+            balance["limit"] <= denial["limit_nusd"] and balance["available"] < denial["required_nusd"]
+        ):
+            continue
         event = starts.get(sequence)
         role = request["role"]
         if event is None or event["kind"] != f"{role}.started":
@@ -160,7 +197,7 @@ def _unreserved_starts(db, requests, *, review, writer):
                                       attempt=request["attempt"], seat=request["seat"])
         # A guarded workflow request commits a reservation before any native send.
         # Include nested Darwin phase owners and every state, including settled charges.
-        if body.get("budget_owner") == owner and not ledger.has_request_attempts_in(db, opened["budget_id"], owner):
+        if body.get("budget_owner") == owner and not ledger.has_request_attempts_in(db, budget, owner):
             proved.add(sequence)
     return proved
 
@@ -293,6 +330,12 @@ def _pending_requests(saved: CouncilReview | None) -> list[dict]:
 
 
 def _pending(saved: CouncilReview, unresolved: list[dict], *, reason="council_request_unconfirmed") -> dict:
+    waiting = saved.waiting_for_budget(unresolved)
+    if waiting:
+        starts = {row["started_seq"] for row in waiting}
+        unresolved = [row for row in unresolved if row["started_seq"] not in starts]
+        if not unresolved:
+            reason = COUNCIL_BUDGET_WAIT
     return {
         "state": "running",
         "recovery_pending": True,
@@ -301,6 +344,7 @@ def _pending(saved: CouncilReview, unresolved: list[dict], *, reason="council_re
             "council": saved.council_id,
             "through_seq": saved.events[-1]["seq"],
             "unconfirmed": unresolved,
+            **({"budget_waiting": waiting} if waiting else {}),
         },
     }
 

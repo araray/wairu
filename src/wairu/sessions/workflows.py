@@ -47,7 +47,9 @@ from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.tool_artifacts import RETENTION_SECONDS, artifact_directory, read_artifact
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.workflow_artifacts import artifact_state, prepare_present, run_present
-from wairu.sessions.workflow_councils import prepare_council, run_council
+from wairu.sessions.workflow_councils import (
+    COUNCIL_BUDGET_WAIT, prepare_council, run_council, validate_council_budget_wait, waiting_council_budget,
+)
 from wairu.sessions.workflow_discovery import (
     MAX_ROSTER_BYTES,
     MAX_SCAN_ENTRIES,
@@ -456,6 +458,8 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
             if (service.get(child) != record.get("call_id") or type(service.get(sequence)) is not int
                     or service[sequence] < 1):
                 raise ValueError("Workflow recovery differs from its original child")
+            if tool == COUNCIL:
+                validate_council_budget_wait(service, body["reason"])
             if tool == ASK:
                 number = record.get("model_attempt", {}).get("number", 1)
                 denial = service.get("budget_denial")
@@ -1012,7 +1016,7 @@ class Workflows:
         })
         budgets = {}
         for record in outcomes.values():
-            if waiting_budget := waiting_model_budget(record):
+            if waiting_budget := waiting_model_budget(record) or waiting_council_budget(record):
                 budget, limit = waiting_budget
                 budgets[budget] = min(limit, budgets.get(budget, limit))
         await writer.record(
@@ -1425,7 +1429,8 @@ class Workflows:
                 inactive_search_grants, writer.journal, writer.workspace, (grant,),
             ):
                 await self._save(
-                    writer, outcomes, sid, "finished", state="unconfirmed", reason=_SEARCH_REVOKED,
+                    writer, outcomes, sid, "finished", reason=_SEARCH_REVOKED,
+                    state="failed" if result["reason"] == COUNCIL_BUDGET_WAIT else "unconfirmed",
                     service=result["service"],
                 )
                 return
