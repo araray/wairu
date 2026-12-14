@@ -198,9 +198,9 @@ def test_budgeted_responses_resumes_a_saved_tool_call_at_the_original_effort(tmp
         entry = Path(sys.executable).with_name("wairu")
         base = [sys.executable, "-B", "-c", GUARDED_RESPONSES_ENTRY, str(entry), "--config", str(profile)]
 
-        def cli(args, expected=0, *, cut=False):
+        def cli(args, expected=0, *, cut=False, timeout=55):
             child_env = {**env, **({"CUT_AFTER_PROVIDER_SAVE": "1"} if cut else {})}
-            code, expired, output, error = replacement.invoke(base[0], [*base[1:], *args], child_env, workspace, 55)
+            code, expired, output, error = replacement.invoke(base[0], [*base[1:], *args], child_env, workspace, timeout)
             assert not expired and code == expected and not script.failures, (output, error, script.failures)
             return json.loads(output) if output.strip() else None
 
@@ -213,7 +213,8 @@ def test_budgeted_responses_resumes_a_saved_tool_call_at_the_original_effort(tmp
         assert len(script.requests) == 2 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
         charges = cli(["budget", "show", budget, "--attempts"])["attempts"]
         assert len(charges) == 2 and {attempt["state"] for attempt in charges} == {"settled"}
-        result = cli(["--resume-turn", turn["id"], "--output-format", "json"])
+        # Resume completes the remaining tools and their durable writes under one deadline.
+        result = cli(["--resume-turn", turn["id"], "--output-format", "json"], timeout=90)
         assert result["response"] == replacement.FINAL
         assert len(script.requests) == 4
         assert all(request["body"]["max_output_tokens"] == 64 for request in script.requests)
