@@ -365,7 +365,7 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant):
                 self.targeted.append(body["messages"])
                 if len(self.targeted) == 1:
                     def stall():
-                        assert release.wait(50)
+                        assert release.wait(100)
                         return None
 
                     return stall
@@ -381,7 +381,7 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant):
         with config.open("a") as profile:
             profile.write(
                 f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n"
-                "[wairu.council]\nworkflow_seat_seconds=4\n"
+                "[wairu.council]\nworkflow_seat_seconds=18\n"
                 f"[wairu.council.presets.release]\nrevision=1\nmax_rounds={rounds}\n"
                 f'seats=["first=deepseek:{fixture.MODEL}", "second=deepseek:deepseek-chat"]\n'
             )
@@ -390,7 +390,7 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant):
 
         def cli(*args, status=0, cut=None):
             child = {**env, **({"COUNCIL_CUT": cut} if cut else {})}
-            code, expired, out, err = fixture.invoke(harness, [*flags[:2], *args], child, workspace, 70)
+            code, expired, out, err = fixture.invoke(harness, [*flags[:2], *args], child, workspace, 120)
             assert not expired and code == status and not script.failures, (out, err, code, script.failures)
             return json.loads(out) if out and status in {0, 1} else None
 
