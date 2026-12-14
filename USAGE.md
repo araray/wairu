@@ -1255,11 +1255,14 @@ progress in another terminal or continue after a process crash.
 wairu -p "Fix the failing test and run it" --record-turn --allowed-tools patch_file,run_command
 wairu turn list
 wairu turn show TURN_ID
-wairu --resume-turn TURN_ID --allowed-tools patch_file,run_command --output-format json
+wairu --resume-turn TURN_ID --output-format json
 ```
 
-Supply the original provider, model and approval settings when resuming. Wairu checks
-the effective tool policy, prompt, catalog and saved llmcore history. A settled call
+New headless Lite recordings restore the original approval mode and allowlist.
+If you pass either option again for a pending turn, it must match the saved setting.
+For older recordings, supply their original approval options. Use the original
+configuration and provider route. Wairu checks the effective tool policy, prompt,
+catalog and saved llmcore history. A settled call
 keeps its result. If an approved built-in file edit has started and the file matches
 its expected post-image, feedback includes `recovery: post_image_observed`. This
 describes the bytes Wairu found on restart. An unexplained change to the saved

@@ -1672,7 +1672,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     return provider
 
 
-def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, output_format="json"):
+def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, output_format="json",
+                use_fixture_allowlist=True):
     from wairu.cli.main import app
 
     install_coding_provider(workspace, crash, reached, legacy_feedback=legacy_feedback)
@@ -1767,8 +1768,7 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, ou
         [
             "--config",
             "fixture.toml",
-            "--allowed-tools",
-            allowed,
+            *(["--allowed-tools", allowed] if use_fixture_allowlist else []),
             "--output-format",
             output_format,
             *flags,
@@ -1794,12 +1794,12 @@ def workspace(tmp_path):
     return tmp_path
 
 
-def run_host(workspace, flags, *, crash=None, legacy_feedback=False, output_format=None):
+def run_host(workspace, flags, *, crash=None, legacy_feedback=False, output_format=None, use_fixture_allowlist=True):
     context = multiprocessing.get_context("spawn")
     reached, result = context.Event(), context.Queue()
     child = context.Process(
         target=invoke_host, args=(workspace, flags, crash, reached, result, legacy_feedback),
-        kwargs={"output_format": output_format} if output_format else {},
+        kwargs={"output_format": output_format or "json", "use_fixture_allowlist": use_fixture_allowlist},
     )
     child.start()
     try:
@@ -1964,6 +1964,25 @@ def test_headless_fresh_default_is_pinned_across_a_restart(workspace):
     assert (workspace / "answer.py").read_text() == "value = 2\n"
     turn.load()
     assert turn.status()["max_tool_rounds"] == 8
+
+
+def test_headless_recovers_the_admitted_approval_policy(workspace):
+    turn = interrupted(workspace, "response-saved/1", launch_options=("--permission-mode", "allow-low"))
+    assert turn.opened["headless_approval_policy"] == {
+        "permission_mode": "allow-low", "allowed_tools": ["patch_file", "run_command"],
+    }
+    before = (workspace / "requests").read_text()
+    resume = ["--resume-turn", turn.id]
+    for flags in (["--permission-mode", "approve-all"], ["--allowed-tools", "patch_file,run_command,write_file"]):
+        code, result, stderr = run_host(workspace, resume + flags, use_fixture_allowlist=False)
+        assert code == 1 and result["state"] == "contract_changed", (result, stderr)
+        assert (workspace / "requests").read_text() == before
+        assert (workspace / "answer.py").read_text() == "value = 1\n"
+
+    code, result, stderr = run_host(workspace, resume, use_fixture_allowlist=False)
+    assert code == 0, (result, stderr)
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    assert (workspace / "checks").read_text() == "file checked\n"
 
 
 @pytest.mark.parametrize("mode", ["apply", "missing", "verifier-only"])

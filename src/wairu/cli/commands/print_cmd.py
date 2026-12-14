@@ -229,8 +229,8 @@ def print_command(
     provider: Optional[str] = None,
     model: Optional[str] = None,
     output_format: str = "text",
-    allowed_tools: Optional[str] = None,
-    permission_mode: str = "default",
+    allowed_tools: str | list[str] | None = None,
+    permission_mode: str | None = None,
     image: Optional[str] = None,
     engine: Optional[str] = None,
     early_config: Optional[dict[str, Any]] = None,
@@ -387,6 +387,9 @@ def print_command(
         )
         return EXIT_FATAL
 
+    requested_permission_mode = permission_mode
+    if permission_mode is None:
+        permission_mode = "default"
     review_only_names: frozenset[str] = frozenset()
     try:
         if review_tools and permission_mode == "deny-all":
@@ -864,8 +867,6 @@ def print_command(
                     raise ValueError("Recorded review scope requires the recorded review profile")
                 if review_only is not None and parse_allowed_tools(review_only) != review_only_names:
                     raise UnsettledTurn("contract_changed", "Resume with the originally recorded --review-only scope")
-                if review_only_names:
-                    approval_callback = build_approval_callback(permission_mode, allowed_tools, review_only_names)
                 approval_catalog = receipts.opened.get("headless_approval_catalog")
                 allow_questions = receipts.opened.get("headless_questions") is True
                 cancellation = pending_cancellation(receipts) if headless_cancellation else None
@@ -965,6 +966,15 @@ def print_command(
                         pass  # A queued correction uses the ordinary recorded continuation.
                     else:
                         return exit_code
+                if policy := receipts.opened.get("headless_approval_policy"):
+                    mode_changed = requested_permission_mode is not None and permission_mode != policy["permission_mode"]
+                    tools_changed = allowed_tools is not None and sorted(parse_allowed_tools(allowed_tools)) != policy["allowed_tools"]
+                    if mode_changed or tools_changed:
+                        raise UnsettledTurn("contract_changed", "Resume with the recorded headless approval policy")
+                    permission_mode = policy["permission_mode"]
+                    allowed_tools = policy["allowed_tools"]
+                if policy or review_only_names:
+                    approval_callback = build_approval_callback(permission_mode, allowed_tools, review_only_names)
             # Old recorded print turns opened with the builtin catalog only.
             # Resolve configured sources for fresh turns and for their own resumes.
             mcp_sources = []
@@ -1118,6 +1128,8 @@ def print_command(
                         **({"headless_review": True} if review_tools else {}),
                         **({"headless_review_only": sorted(review_only_names)} if review_only_names else {}),
                         **({"headless_approval_catalog": approval_catalog} if approval_catalog is not None else {}),
+                        headless_approval_policy={"permission_mode": binding_fields["permission_mode"],
+                                                  "allowed_tools": binding_fields["allowed_tools"]},
                         **({"headless_questions": True, "question_version": QUESTION_FORM_VERSION}
                            if allow_questions else {}),
                         **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),

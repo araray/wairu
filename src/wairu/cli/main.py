@@ -407,8 +407,8 @@ def main_callback(
         "--allowed-tools",
         help="Headless mode: comma-separated tool names to auto-approve.",
     ),
-    permission_mode: str = typer.Option(
-        "default",
+    permission_mode: str | None = typer.Option(
+        None,
         "--permission-mode",
         help="Headless approval policy: default, allow-low, deny-all, or approve-all.",
     ),

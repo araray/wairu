@@ -16,7 +16,7 @@ from typing import Any
 
 from wairu.plugins.base import ToolDefinition
 from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
-from wairu.sessions.approval_policy import HEADLESS_APPROVAL_CATALOG_VERSION
+from wairu.sessions.approval_policy import HEADLESS_APPROVAL_CATALOG_VERSION, PERMISSION_MODES, parse_allowed_tools
 from wairu.sessions.coding_program_contract import (
     ACP_PROGRAM_TURN_VERSION,
     HEADLESS_PROGRAM_TURN_VERSION,
@@ -1285,6 +1285,17 @@ class CodingReceipts(JournalWriter):
                 or self.parent or body.get("parent_session") or body.get("headless_review")
             ):
                 raise ValueError("Invalid recorded headless approval catalog")
+            if "headless_approval_policy" in body:
+                policy = body["headless_approval_policy"]
+                if (
+                    self.stream_category != "coding" or version not in _HEADLESS_CODING_VERSIONS
+                    or self.parent or body.get("parent_session")
+                    or not isinstance(policy, dict) or set(policy) != {"permission_mode", "allowed_tools"}
+                    or policy["permission_mode"] not in PERMISSION_MODES or not isinstance(policy["allowed_tools"], list)
+                    or any(not isinstance(name, str) for name in policy["allowed_tools"])
+                    or sorted(parse_allowed_tools(policy["allowed_tools"])) != policy["allowed_tools"]
+                ):
+                    raise ValueError("Invalid recorded headless approval policy")
             if "offload_shell_feedback" in body:
                 offload = body["offload_shell_feedback"]
                 if (
