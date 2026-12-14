@@ -60,7 +60,7 @@ from wairu.sessions.council_swarm_draft import format_draft_review, inspect_swar
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_budget_choice, format_usd
 from wairu.sessions.swarm_reads import inspect_read_evidence, read_confirmation_label, read_receipts
-from wairu.sessions.swarm_routes import guarded_pool_names, worker_grant
+from wairu.sessions.swarm_routes import configured_guarded_pool_names, guarded_pool_names, worker_grant
 from wairu.sessions.swarm_submissions import operator_parent
 from wairu.sessions.swarm_timeline import read_swarm_research_findings
 from wairu.sessions.swarm_view import (
@@ -600,22 +600,26 @@ class CouncilPicker:
             await self.close_draft()
             choices = await provider_choices(self.session)
             saved = await asyncio.to_thread(read_named_routes, self.session.config_path)
-            self._provider_menu(choices, moderator, index, saved)
+            pools = ()
+            if self.method is None:
+                pools = (guarded_pool_names(self.llm) if self.llm is not None else
+                         await asyncio.to_thread(configured_guarded_pool_names, self.session.config_path))
+            self._provider_menu(choices, moderator, index, saved, pools)
         except ValueError as exc:
             self.hint.set_text(str(exc))
 
-    def _provider_menu(self, rows, moderator, index, saved):
+    def _provider_menu(self, rows, moderator, index, saved, pools):
         choices = [
             (str(row), partial(self.select_provider, row.name, moderator, index))
             for row in rows
         ]
-        if self.method is None:
-            choices.extend(
-                (f"Pool · {name}", partial(
-                    self.assign_route, f"pool:{name}", moderator, index, partial(self.instances, moderator, index),
-                ))
-                for name in guarded_pool_names(self.llm)
-            )
+        pool_choices = [
+            (f"Pool · {name}", partial(
+                self.assign_route, f"pool:{name}", moderator, index, partial(self.instances, moderator, index),
+            ))
+            for name in pools
+        ]
+        choices = pool_choices + choices if self.llm is None else choices + pool_choices
         if saved:
             choices.append(("Saved routes", partial(self.saved_routes, saved, moderator, index)))
         if moderator and self.moderator:

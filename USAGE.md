@@ -7475,8 +7475,10 @@ wairu council run --question "Which migration should we ship?" \
 ```
 
 The preview lists the candidate prices and models shared by multiple seats.
-The standalone Council can start with an explicit pool when the default
-provider is unavailable.
+The Council CLI and the AVUI Council picker can use explicit pools when the
+default provider is unavailable. AVUI reads the pool names from the profile
+and opens a separate Council client for preview and voting if chat has no
+active model. Choose a chat model through `/model` when you want to chat.
 Pass the inspected digest to `--expect-roster` on the run. Recommendation
 diversity uses the models that actually replied. Two seats can both vote for
 an option after falling back to one model, and that majority can still leave

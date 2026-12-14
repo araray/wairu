@@ -1784,11 +1784,13 @@ async def interactive_council_client(session, seats):
 
     if session._llmcore is not None:
         return session._llmcore
-    first = next((seat for seat in seats if seat.provider), None)
+    first = next((seat for seat in seats if seat.provider), seats[0] if seats else None)
     if first is None:
-        raise ValueError("Select a direct model with /model before opening a council made entirely of pools.")
+        raise ValueError("Choose a configured provider or pool for the Council.")
     try:
-        return await session._build_route_client(first.provider, first.model)
+        return await session._build_route_client(
+            first.provider, first.model, **({"require_default_provider": False} if first.pool_name else {}),
+        )
     except InitializationError as exc:
         if exc.stage == "providers":
             if dependency := provider_dependency_failure(exc):

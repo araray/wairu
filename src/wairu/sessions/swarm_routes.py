@@ -78,7 +78,25 @@ def guarded_pool_names(client) -> tuple[str, ...]:
     """List public pool names from an already loaded guarded routing client."""
     if getattr(client, "supports_guarded_chat_pools", False) is not True:
         return ()
-    return tuple(sorted(name for name in client.routing.pools() if isinstance(name, str) and _POOL_NAME.fullmatch(name)))
+    return _pool_names(client.routing)
+
+
+def configured_guarded_pool_names(config_path) -> tuple[str, ...]:
+    """Discover configured pools without opening provider or storage clients."""
+    from llmcore.api import LLMCore
+    from llmcore.routing import RoutingManager
+
+    from wairu.config import llmcore_config_path
+
+    if (getattr(LLMCore, "supports_guarded_chat_pools", False) is not True
+            or getattr(LLMCore, "supports_optional_default_provider", False) is not True):
+        return ()
+    config = LLMCore.load_config(llmcore_config_path(config_path), load_dotenv_file=False)
+    return _pool_names(RoutingManager(None, config=config))
+
+
+def _pool_names(routing) -> tuple[str, ...]:
+    return tuple(sorted(name for name in routing.pools() if isinstance(name, str) and _POOL_NAME.fullmatch(name)))
 
 
 @dataclass(frozen=True)

@@ -280,6 +280,73 @@ def test_council_picker_sets_up_a_provider_from_an_unconfigured_chat(tmp_path, c
     assert key not in log.read_bytes() and key not in profile.read_bytes()
 
 
+def test_avui_council_uses_only_pools_without_a_chat_model(tmp_path, council_http, monkeypatch):
+    pytest.importorskip("avui")
+    require_metered_streams()
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.spending import BudgetLedger
+
+    profile = tmp_path / "wairu.toml"
+    profile.write_text(profile.read_text().replace('default_provider="aa-kimi"', 'default_provider="offline-startup"') + (
+        '\n[routing.pools.east-pool]\ntargets=["aa-kimi:moonshot-v1-8k"]\n'
+        '[routing.pools.west-pool]\ntargets=["ab-deep:deepseek-chat"]\n'
+    ))
+    budget = council_http.cli("budget", "create", "--usd", "1", "--max-output-tokens", "300")["budget_id"]
+    command = [*council_http.exe, "run", "--engine", "lite", "--tui-backend", "avui", "--session", "owner"]
+    down, enter = b"\x1b[B", b"\r"
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    ledger = BudgetLedger(journal, str(tmp_path))
+    with Peer(command, council_http.env, tmp_path, 65, tmp_path / "pool-only-terminal.log", screen=True) as peer:
+        peer.visible("No active model.")
+        peer.send(b"/council pick\r")
+        for marker, keys in (
+            ("Build a custom roster", enter),
+            ("Add voting seat", enter),
+            ("Pool · east-pool", enter),
+            ("Name the seat", b"reader\r"),
+            ("Add voting seat", down + enter),
+            ("Pool · west-pool", down + enter),
+            ("Name the seat", b"critic\r"),
+            ("Use this roster", down * 3 + enter),
+            ("enter question", enter),
+            ("Decision question", b"Ship the parser?\r"),
+            ("Council brief", down + enter),
+            ("decision option", b"A\r"),
+            ("1 · A", down * 2 + enter),
+            ("decision option", b"B\r"),
+            ("2 · B", down * 4 + enter),
+            ("Choose a workspace budget", enter),
+            ("Transport · guarded text stream", down * 6 + enter),
+        ):
+            peer.visible(marker)
+            peer.send(keys)
+        peer.visible("Start recorded vote")
+        assert not council_http.calls
+        assert not journal.streams(str(tmp_path), "council")
+        assert not ledger.status(budget, attempts=True)["attempts"]
+        peer.send(down + enter)
+        peer.visible("Recommendation")
+        peer.send(b"/model show\r")
+        peer.visible("Current route", "offline-startup")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+
+    [entry] = council_http.cli("council", "list")
+    report = council_http.cli("council", "show", entry["id"])
+    assert report["votes"] == {"A": 1, "B": 1}
+    assert report["transport"] == "guarded-pool-stream-v1"
+    assert [row["pool_name"] for row in report["roster_preview"]["seats"]] == ["east-pool", "west-pool"]
+    assert len(council_http.calls) == 2 and all(body["stream"] for _, body in council_http.calls)
+    balance = council_http.cli("budget", "show", budget, "--attempts")
+    assert balance["held"] == 0
+    assert sorted((row["quote"]["configured_instance"], row["state"]) for row in balance["attempts"]) == [
+        ("aa-kimi", "settled"), ("ab-deep", "settled"),
+    ]
+
+
 def test_terminal_stages_one_council_retry_and_fences_a_changed_cursor(tmp_path, council_http, monkeypatch):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))

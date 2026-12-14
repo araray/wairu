@@ -5439,7 +5439,9 @@ class REPLSession:
             notice = "Could not restore the saved worker route. Choose a route with /secondary-model."
         self.startup_route_notice = " ".join(filter(None, (self.startup_route_notice, notice)))
 
-    async def _build_route_client(self, provider: str | None, model: str | None) -> Any:
+    async def _build_route_client(
+        self, provider: str | None, model: str | None, *, require_default_provider: bool = True,
+    ) -> Any:
         """Build a candidate client with the same configuration as session startup."""
         from llmcore.api import LLMCore
 
@@ -5462,12 +5464,14 @@ class REPLSession:
             overrides["llmcore.provider_warm_up_enabled"] = False
         elif self._staging_profile_reload:
             dotenv_options = {"load_dotenv_file": False}
+        if not require_default_provider:
+            overrides.update({"llmcore.provider_warm_up_enabled": False, "llmcore.embedding_warm_up_enabled": False})
         bindings = {}
         credentials = llmcore_credential_options(
             LLMCore.create, session_keys=self._session_provider_keys, resolved_bindings=bindings,
         )
         pool_options = {}
-        if (self.recorded_pool_name and self.active_engine == "lite"
+        if ((not require_default_provider or (self.recorded_pool_name and self.active_engine == "lite"))
                 and getattr(LLMCore, "supports_optional_default_provider", False) is True):
             pool_options["require_default_provider"] = False
         client = await LLMCore.create(
