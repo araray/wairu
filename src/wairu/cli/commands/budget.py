@@ -219,7 +219,7 @@ async def _quote_pool(config, name, balance):
     from wairu.sessions.coding_pool import CodingPool
 
     try:
-        client = await _create_llmcore(config, None, None)
+        client = await _create_llmcore(config, None, None, require_default_provider=False, disable_warm_up=True)
         try:
             if getattr(client, "supports_guarded_chat_pools", False) is not True:
                 raise ValueError("This llmcore build lacks guarded chat pools")

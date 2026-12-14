@@ -49,6 +49,7 @@ def _guarded_chat() -> bool:
     require_guarded_chat(LLMCore, stream=True, scheduled=True)
     return (
         LLMCore.supports_guarded_chat_pools
+        and LLMCore.supports_optional_default_provider
         and LLMCore.supports_scheduled_recorded_streams
         and LLMCore.supports_saved_guarded_streams
         and LLMCore.supports_guarded_context_recovery

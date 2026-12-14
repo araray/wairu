@@ -1477,9 +1477,10 @@ async def _run_headless(
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = (darwin_recording.session_id if darwin_recording is not None
                   else f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}")
-    if (receipts and receipts.pool_name) or (opening_preview and opening_preview["pool_name"]):
-        # Let llmcore initialize from its own configured defaults. Wairu's
-        # single-route model defaults do not select or override pool members.
+    pooled_lite = bool((receipts and receipts.pool_name) or (opening_preview and opening_preview["pool_name"]))
+    if pooled_lite:
+        # Preserve llmcore's configured defaults in the recorded profile. The
+        # pool resolves its own members and does not need the default adapter.
         provider = model = None
     if darwin_parent_pool is not None:
         from llmcore.api import LLMCore
@@ -1503,6 +1504,7 @@ async def _run_headless(
     try:
         llmcore = await _create_llmcore(
             config, provider, model, **runtime.llmcore_options(),
+            **({"require_default_provider": False} if pooled_lite else {}),
             **({"key_from_dotenv": key_from_dotenv, "saved_scope": saved_route.scope if saved_route else None}
                if key_from_dotenv is not None else {}),
             **({"validate_config": validate_config, "disable_warm_up": True} if darwin_recording is not None else {}),
@@ -2675,6 +2677,7 @@ async def _create_llmcore(
     expected_key_destination: str | None = None,
     validate_config: Callable[[Any], None] | None = None,
     disable_warm_up: bool = False,
+    require_default_provider: bool = True,
 ) -> Any:
     """Create the LLMCore instance (module-level indirection for tests).
 
@@ -2725,6 +2728,8 @@ async def _create_llmcore(
             grimoire_instance=grimoire_instance,
             **llmcore_credential_options(LLMCore.create, session_keys=keys, resolved_bindings=resolved_bindings),
             **dotenv_options,
+            **({"require_default_provider": False} if not require_default_provider
+               and getattr(LLMCore, "supports_optional_default_provider", False) is True else {}),
             **({"validate_config": validate_config} if validate_config is not None else {}),
             **({"defer_grimoire_rune_requirement": defer_grimoire_rune_requirement}
                if defer_grimoire_rune_requirement is not None else {}),

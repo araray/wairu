@@ -5466,12 +5466,17 @@ class REPLSession:
         credentials = llmcore_credential_options(
             LLMCore.create, session_keys=self._session_provider_keys, resolved_bindings=bindings,
         )
+        pool_options = {}
+        if (self.recorded_pool_name and self.active_engine == "lite"
+                and getattr(LLMCore, "supports_optional_default_provider", False) is True):
+            pool_options["require_default_provider"] = False
         client = await LLMCore.create(
             config_file_path=llmcore_config_path(self.config_path),
             config_overrides=overrides or None,
             **self._grimoire_runtime.llmcore_options(),
             **credentials,
             **dotenv_options,
+            **pool_options,
         )
         if self._launch_key_provider is not None:
             await require_launch_provider_key(

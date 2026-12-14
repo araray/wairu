@@ -910,6 +910,9 @@ wairu budget quote BUDGET_ID pool:review
 wairu run --engine lite --record-turns --budget BUDGET_ID --pool review --tui-backend avui
 ```
 
+Pool quotes and recorded Lite pool turns work when the default provider is
+unavailable. Configure every member of the named pool before starting the turn.
+
 Use the original workspace and route settings on resume. Wairu loads the
 budget and any recorded pool from the turn and uses them for later prompts in
 that interactive process. A fallback can leave a hold on an earlier attempt

@@ -1523,7 +1523,7 @@ def kill_at_spend_cut(harness, cut, args, *, interactive=False, expected_calls=1
     ("headless", 8000), ("avui", 8000), ("headless-verifier", 8000),
     ("headless-verifier", "model-window"), ("avui", "model-window"),
 ])
-def test_capped_foreground_pool_resumes_the_saved_edit_feedback(tmp_path, surface, input_limit):
+def test_capped_foreground_pool_resumes_the_saved_edit_feedback(tmp_path, monkeypatch, surface, input_limit):
     from benchmarks.replacement import native_feedback
     from llmcore.sessions.completion import pooled_spend_attempt
     from wairu.sessions.journal import SessionJournal
@@ -1544,6 +1544,10 @@ def test_capped_foreground_pool_resumes_the_saved_edit_feedback(tmp_path, surfac
         tmp_path, "kimi", "moonshot-v1-8k", pool=True, primary_serves=True,
         settings=setting + "\n", verifier=verifier,
     ) as harness:
+        if interactive and input_limit == "model-window":
+            harness.config.write_text(harness.config.read_text().replace(
+                'default_provider="kimi"', 'default_provider="unavailable-default"', 1,
+            ))
         cli = harness.cli
         budget = cli("budget", "create", "--usd", "2", "--max-output-tokens", "100")["budget_id"]
         spending = ["--budget", budget, "--pool", "review"]
@@ -1557,6 +1561,7 @@ def test_capped_foreground_pool_resumes_the_saved_edit_feedback(tmp_path, surfac
                 harness, "pool-refusal", [*headless, *check, "--record-turn", *spending, "--print", prompt], edited=True,
             )
         else:
+            monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
             from replacement_interactive import Peer
 
             command = [*harness.exe[:2], CUT_SCRIPT, *harness.exe[3:], *terminal, "--record-turns",
@@ -1880,6 +1885,10 @@ def test_pooled_coding_recovers_the_actual_member_charge_before_an_edit(tmp_path
 
     with guarded_coding(tmp_path, "kimi", "moonshot-v1-8k", pool=True) as harness:
         cli, calls, source = harness.cli, harness.calls, harness.source
+        if cut == "after-save":
+            harness.config.write_text(harness.config.read_text().replace(
+                'default_provider="kimi"', 'default_provider="unavailable-default"', 1,
+            ))
         budget = cli("budget", "create", "--usd", "2", "--max-output-tokens", "100")["budget_id"]
         quote = cli("budget", "quote", budget, "pool:review")
         assert [member["instance"] for member in quote["members"]] == ["deepseek-primary", "kimi"]

@@ -4169,9 +4169,17 @@ class ToolDispatcher:
                     raise UnsettledTurn("history_changed", "The saved llmcore history changed before dispatch")
             active_provider = None
             if not (worker_turn and self._coding_pool):
-                active_provider = self._llmcore.get_provider(
-                    self._member_route.instance if worker_turn and self._member_route else provider or self._provider,
-                )
+                from llmcore.exceptions import ConfigError
+
+                try:
+                    active_provider = self._llmcore.get_provider(
+                        self._member_route.instance if worker_turn and self._member_route else provider or self._provider,
+                    )
+                except ConfigError:
+                    # Foreground pool records retain the old runtime identity
+                    # when it resolves. Dispatch and spending use the pool.
+                    if self._coding_pool is None:
+                        raise
             runtime = {
                 "provider": active_provider.get_name() if active_provider else None,
                 "model": model or self._model or (active_provider.default_model if active_provider else None),
