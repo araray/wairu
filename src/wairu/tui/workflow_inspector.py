@@ -170,7 +170,7 @@ def _approval_body(step: str, tool: str, record: dict) -> str:
         count = len(review["files"])
         if "max_members" in review:
             parallel = min(count, review["policy"]["max_parallel"])
-            heading += f"\n{count} reviewers · {parallel} concurrent · {review['timeout_seconds']} s per generation"
+            heading += f"\n{count} reviewers · up to {parallel} concurrent · {review['timeout_seconds']} s per generation"
         if discovery := review.get("discovery"):
             heading += f"\n{count} discovered files from {discovery['step']}"
     for seat, role in request.get("council", {}).get("roster", {}).get("voter_roles", {}).items():

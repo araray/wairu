@@ -470,6 +470,8 @@ def test_workflow_swarm_pins_a_sixty_file_git_roster_and_report(tmp_path):
             return json.loads(stdout) if stdout and not cut else None
 
         budget = cli("budget", "create", "--usd", "5", "--max-output-tokens", "450")["budget_id"]
+        capacity = cli("swarm", "capacity", "set-route", f"deepseek:{fixture.MODEL}", "--limit", "8")
+        assert capacity["limit"] == 8
         run = cli("workflow", "open", "team/review", "--inputs", str(inputs), "--model-route", f"deepseek:{fixture.MODEL}",
                   "--model-tokens", "450", "--budget", budget)["id"]
         pending = cli("workflow", "run", run)

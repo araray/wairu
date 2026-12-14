@@ -10326,8 +10326,15 @@ workflow_timeout_seconds = 300
 workflow_report_bytes = 24000
 ```
 
-The plan retains these settings across approval and restart. The shared
-route capacity, file grants and workspace budget still apply. Each
+Set the exact workspace route ceiling to eight as well, using the route
+you pass to `workflow open`. The default route ceiling is three.
+
+```bash
+wairu swarm capacity set-route INSTANCE:MODEL --limit 8
+```
+
+The plan retains its settings across approval and restart. Active route
+capacity, file grants and the workspace budget govern dispatch. Each
 reviewer can read only its pinned file. The `text` export keeps one row
 per reviewer and can shorten findings to fit. The native child identified
 by `batch` retains the full findings and read receipts. When passing
