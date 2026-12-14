@@ -316,7 +316,7 @@ class ProcessJobs:
     def start(
         self, argv, *, cwd=".", label="", timeout_seconds=1800, blocked=(), job_id=None,
         foreground_turn=None, detach_after_seconds=0, terminal=False, swarm_review=None, swarm_input=None,
-        large_swarm_input=False, env=None, _windows_shell=False,
+        large_swarm_input=False, env=None, _windows_shell=False, defer_supervisor=False,
     ):
         if os.name not in ("posix", "nt"):
             raise JobError("Persistent local jobs require a POSIX or Windows supervisor")
@@ -363,6 +363,8 @@ class ProcessJobs:
         if (type(detach_after_seconds) is not int or not 0 <= detach_after_seconds <= 86400
                 or (detach_after_seconds and foreground_turn is None)):
             raise JobError("Automatic detachment requires a foreground job and a whole number from 0 to 86400")
+        if defer_supervisor and foreground_turn is None:
+            raise JobError("Only a recorded foreground job can wait for its start receipt")
         args = json.dumps({"windows_shell": argv} if _windows_shell else argv, ensure_ascii=False)
         with self._db(write=True) as db:
             previous = db.execute("SELECT 1 FROM local_jobs WHERE id=?", (job_id,)).fetchone()
@@ -382,7 +384,8 @@ class ProcessJobs:
                           ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?,?)""",
                        (job_id, self.workspace, self.owner, args, requested, label, timeout_seconds,
                         time.time(), foreground_turn, detach_after_seconds, terminal, swarm_review, swarm_input))
-        self._launch_supervisor(job_id, env=env)
+        if not defer_supervisor:
+            self._launch_supervisor(job_id, env=env)
         return self._admission({"id": job_id, "owner": self.owner, "label": label, "terminal": terminal})
 
     def start_shell(self, command, *, pipefail=False, **options):

@@ -8969,13 +8969,16 @@ class ToolDispatcher:
                     raise UnsettledTurn("contract_changed", "The planning tool is not a verified local read")
             job_id = None
             foreground = None
+            record_foreground_start = None
             terminal_control = None
             terminal_jobs = None
             if (receipts and tool_source is None and call["name"] in JOB_START_TOOLS
                     and _recorded_job_store(tool_def, receipts, call["name"])):
                 job_id = recorded_job_id(receipts.id, step, call["id"])
             if receipts and tool_source is None and call["name"] == "run_command":
-                foreground = self._foreground_binding(tool_def, receipts, step, call)
+                foreground = self._foreground_binding(
+                    tool_def, receipts, step, call, defer_supervisor=not has_tool_hooks,
+                )
             job_wait_until = (repeat_read or {}).get("job_wait_until")
             pure_managed_read = managed_scope and call["name"] in MANAGED_JOB_READS and not has_tool_hooks
             pure_swarm_result_read = (
@@ -9100,11 +9103,16 @@ class ToolDispatcher:
                             authorize = receipts.worker.require_current
                         file_effect = FileEffectAdmission(receipts, step, call["id"], proof, authorize=authorize)
                     else:
-                        await receipts.add_call(
-                            "effect.started", step, call["id"], call_id=call["id"], proof=proof,
+                        record_start = partial(
+                            receipts.add_call, "effect.started", step, call["id"], call_id=call["id"], proof=proof,
                             before_insert=(partial(require_current_shell_grant, workspace=receipts.workspace,
                                                    parent=receipts.parent, grant=grant) if grant else None),
                         )
+                        if foreground and foreground.defer_supervisor:
+                            # Publish the effect after the job row exists and before its supervisor can start.
+                            record_foreground_start = record_start
+                        else:
+                            await record_start()
                 except ShellGrantExpired as exc:
                     if recorder:
                         recorder.tool_event("call.blocked", ref)
@@ -9159,7 +9167,7 @@ class ToolDispatcher:
                             "approval_sequence": receipts.approval_sequences.get(key),
                         }
                 recorder.tool_event("effect.started", ref, **link, **pre_trace)
-            if file_effect is None:
+            if file_effect is None and record_foreground_start is None:
                 trace_effect_start()
             file_stage = file_effect.stage(trace_effect_start) if file_effect is not None else nullcontext()
             logger.info("Executing tool %s", tool_def.name)
@@ -9236,9 +9244,14 @@ class ToolDispatcher:
                     approved_index_launch.reset(launch_token)
                     job_binding.reset(token)
             elif foreground:
-                effect_at = receipts.effect_sequences[receipts.call_key(step, call["id"])]
+                async def start_foreground():
+                    await record_foreground_start()
+                    trace_effect_start()
+                    return receipts.effect_sequences[receipts.call_key(step, call["id"])]
+
                 exec_result = await self._execute_foreground(
-                    tool_def, execution_arguments, foreground, receipts, step, call["id"], effect_at,
+                    tool_def, execution_arguments, foreground, receipts, step, call["id"],
+                    start_foreground=start_foreground if record_foreground_start is not None else None,
                 )
             elif tool_source is None and receipts and call["name"] == "run_command":
                 exec_result = await self._execute_recorded_shell(
@@ -9440,7 +9453,7 @@ class ToolDispatcher:
         return editor_handoff_result(call["id"], call["name"], request, offer, confirmed)
 
     @staticmethod
-    def _foreground_binding(definition, receipts, step, call, *, recover=False):
+    def _foreground_binding(definition, receipts, step, call, *, recover=False, defer_supervisor=False):
         from wairu.sessions.foreground_jobs import ForegroundCommand, capture_foreground_output
         from wairu.sessions.local_process import valid_output_tail_lines
         from wairu.sessions.process_jobs import ProcessJobs, recorded_job_id
@@ -9473,6 +9486,7 @@ class ToolDispatcher:
             capture_test_counts=policy in CAPTURED_TEST_COUNTS_POLICIES,
             capture_pytest_failures=policy in PYTEST_FAILURE_DETAILS_POLICIES,
             test_policy=shell_test_summary_policy(policy),
+            defer_supervisor=defer_supervisor,
         )
 
     @staticmethod
@@ -9534,7 +9548,7 @@ class ToolDispatcher:
                 payload = {**payload, PYTEST_TARGET_FAILURE: target_failure}
         return payload
 
-    async def _execute_foreground(self, tool, arguments, foreground, receipts, step, call_id, effect_at):
+    async def _execute_foreground(self, tool, arguments, foreground, receipts, step, call_id, *, start_foreground):
         from wairu.sessions.foreground_jobs import foreground_command
 
         token = foreground_command.set(foreground)
@@ -9543,6 +9557,18 @@ class ToolDispatcher:
         finally:
             foreground_command.reset(token)
         if admission["success"] and admission["result"].get("job_id") == foreground.job_id:
+            if start_foreground is not None:
+                try:
+                    effect_at = await start_foreground()
+                except ShellGrantExpired as exc:
+                    await foreground.cancel()
+                    return tool_failure("approval_expired", str(exc))
+                try:
+                    await foreground.recover(arguments["command"], allow_launch=True)
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    raise UnsettledTurn("outcome_unknown", f"Could not launch foreground job {foreground.job_id}. {exc}") from exc
+            else:
+                effect_at = receipts.effect_sequences[receipts.call_key(step, call_id)]
             result = await self._collect_foreground(foreground, step, call_id, effect_at)
             result = await self._settled_shell_feedback(receipts, tool.handler.__self__, arguments, result)
             return self._with_shell_outputs({"success": True, "result": result})

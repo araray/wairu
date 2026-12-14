@@ -1631,11 +1631,16 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "attempt.reconciled",
         "response.repair_requested", "attempt.settled", "tool.result", "prompt.headless_admitted",
         "tools.stalled", "turn.closed", "approval.decided",
+        "foreground-before-effect", "foreground-after-effect",
         "before-tool-stall", "before-read-stall", "before-read-cycle", "before-mixed-stop",
     } or saved_step is not None:
         add = CodingReceipts.add
 
         async def checkpoint(self, kind, *args, **kwargs):
+            foreground_start = kind == "effect.started" and "foreground_job" in (kwargs.get("proof") or {})
+            if foreground_start and crash == "foreground-before-effect":
+                reached.set()
+                await asyncio.Event().wait()
             if crash == "before-mixed-stop" and kind == "tools.stalled":
                 reached.set()
                 await asyncio.Event().wait()
@@ -1651,6 +1656,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 if crash == "shell-receipt-error":
                     raise OSError("Simulated shell receipt write error")
             await add(self, kind, *args, **kwargs)
+            if foreground_start and crash == "foreground-after-effect":
+                reached.set()
+                await asyncio.Event().wait()
             if load_race.exists() and kind == "attempt.started" and kwargs.get("owner_retry_sequence"):
                 from llmcore.models import ChatSession
 
@@ -5787,7 +5795,8 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
-def test_resume_launches_the_original_queued_verifier_after_a_host_crash(workspace, monkeypatch):
+@pytest.mark.parametrize("cut", ["foreground-before-effect", "foreground-after-effect", "foreground-before-supervisor"])
+def test_resume_launches_the_original_queued_verifier_after_a_host_crash(workspace, monkeypatch, cut):
     import time
 
     from wairu.sessions.process_jobs import ProcessJobs, START_GRACE
@@ -5796,16 +5805,22 @@ def test_resume_launches_the_original_queued_verifier_after_a_host_crash(workspa
         config.write("\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\n")
     verifier = workspace / "verify.py"
     verifier.write_text('import os\nassert "OPENAI_API_KEY" not in os.environ\n' + verifier.read_text())
-    turn = interrupted(workspace, "foreground-before-supervisor")
+    turn = interrupted(workspace, cut)
     jobs = ProcessJobs(turn.journal, turn.workspace, f"headless-{turn.id}")
     [queued] = jobs.list()
     job = queued["id"]
     assert queued["state"] == "queued" and queued["started"] is None and queued["turn_id"] == turn.id
     assert not (workspace / "checks").exists()
+    starts = [body["proof"] for body in turn.effects.values()
+              if "foreground_job" in (body.get("proof") or {})]
+    assert starts == ([] if cut == "foreground-before-effect" else [{"foreground_job": job}])
 
     # The launcher may have been down longer than the original startup window.
     with jobs.journal.transaction(write=True) as db:
-        db.execute("UPDATE local_jobs SET created=created-? WHERE id=?", (2 * START_GRACE, job))
+        db.execute(
+            "UPDATE local_jobs SET created=created-?, launch_retry_at=launch_retry_at-? WHERE id=?",
+            (2 * START_GRACE, 2 * START_GRACE, job),
+        )
     assert jobs.inspect(job)["state"] == "unknown"
     sibling = ProcessJobs(turn.journal, turn.workspace, "other-session")
     sibling.start([sys.executable, "-c", "pass"])
@@ -5822,6 +5837,10 @@ def test_resume_launches_the_original_queued_verifier_after_a_host_crash(workspa
     assert (summary["ok"], summary["exit_code"], summary["job_id"]) == (True, 0, job)
     [settled] = jobs.list()
     assert settled["id"] == job and settled["state"] == "exited"
+    assert (workspace / "checks").read_text() == "file checked\n"
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+    code, replay, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and replay == payload, stderr
     assert (workspace / "checks").read_text() == "file checked\n"
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
 

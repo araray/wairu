@@ -5368,6 +5368,8 @@ detachment. The job's final exit and output are available independently.
 If Wairu exits after admitting an approved foreground command, resume the turn
 to recover that same job. When its supervisor never started the queued command,
 resume launches the supervisor against the saved command and working directory.
+With tool hooks disabled, Wairu saves the queued job before recording the
+command's start. A restart between those writes can reuse the original job.
 A command whose supervisor disappeared after it started stays uncertain.
 
 Recorded headless JSONL emits `tool.shell_progress` during an approved local

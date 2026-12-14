@@ -59,7 +59,7 @@ def valid_foreground_outputs(job_id, records):
 class ForegroundCommand:
     def __init__(self, jobs, job_id, turn_id, max_output, *, env, detach_after_seconds=0, pipefail=False, tail_lines=0,
                  capture_output=None, spill_minimum=None, capture_test_counts=False, capture_pytest_failures=False,
-                 test_policy=ShellTestPolicy.STANDARD):
+                 test_policy=ShellTestPolicy.STANDARD, defer_supervisor=False):
         self.jobs, self.job_id, self.turn_id = jobs, job_id, turn_id
         self.limit = max(0, min(PAGE_BYTES, max_output))
         self.detach_after_seconds = detach_after_seconds
@@ -71,13 +71,14 @@ class ForegroundCommand:
         self.capture_test_counts = capture_test_counts
         self.capture_pytest_failures = capture_pytest_failures
         self.test_policy = test_policy
+        self.defer_supervisor = defer_supervisor
 
     async def launch(self, command, timeout_seconds):
         return await self._launch(
             self.jobs.start_shell, command, pipefail=self.pipefail, label="Shell command",
             timeout_seconds=timeout_seconds,
             job_id=self.job_id, foreground_turn=self.turn_id, detach_after_seconds=self.detach_after_seconds,
-            env=self.env,
+            env=self.env, defer_supervisor=self.defer_supervisor,
         )
 
     async def recover(self, command, *, allow_launch, before_launch=None):
