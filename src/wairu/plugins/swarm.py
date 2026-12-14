@@ -2412,6 +2412,7 @@ class LocalSwarm:
                         **({"required_edit_read_limit_turns": read_limit_turns} if read_limit_turns else {}),
                         **({"required_edit_count_uncapped_turns": True} if count_uncapped_turns else {}),
                         **({"required_edit_focus_read_rounds": focus_read_rounds} if focus_read_rounds is not None else {}),
+                        **({"required_edit_path_progress": True} if required_paths and edit_retries else {}),
                         **({"worker_compaction": compaction, "worker_compaction_binding": contract_digest(compaction)}
                            if compaction else {}),
                         **({"member_control": 1} if controls else {}),
@@ -2490,6 +2491,7 @@ class LocalSwarm:
                     required_edit_read_limit_turns=read_limit_turns,
                     required_edit_count_uncapped_turns=count_uncapped_turns,
                     required_edit_focus_read_rounds=focus_read_rounds,
+                    required_edit_path_progress=bool(required_paths and edit_retries),
                     tower_plan=_operator_submission.tower_plan if tower_launch else None,
                     tower_completed=_tower_completed if tower_launch else None,
                 )
@@ -2973,6 +2975,7 @@ class LocalSwarm:
                     required_edit_read_limit_turns=manifest.get("required_edit_read_limit_turns", 0),
                     required_edit_count_uncapped_turns=manifest.get("required_edit_count_uncapped_turns", False),
                     required_edit_focus_read_rounds=manifest.get("required_edit_focus_read_rounds"),
+                    required_edit_path_progress=manifest.get("required_edit_path_progress", False),
                     retry_unknown=retry_unknown,
                     attached_retry=bool(attached or owner_recovery or (retry_request and parent_effect)),
                     recover_existing=attached is not None,
@@ -3319,6 +3322,7 @@ class LocalSwarm:
         required_edit_read_limit_turns: int = 0,
         required_edit_count_uncapped_turns: bool = False,
         required_edit_focus_read_rounds: int | None = None,
+        required_edit_path_progress: bool = False,
         workflow_review: dict | None = None,
         tower_plan: dict | None = None,
         tower_completed=None,
@@ -3328,6 +3332,7 @@ class LocalSwarm:
         for position, paths in (required_paths or {}).items():
             if checkout := (checkouts or {}).get(int(position)):
                 checkout.required_edit_paths = tuple(paths)
+                checkout.required_edit_path_progress = required_edit_path_progress
         memories = {
             ordinal: binding for ordinal in ordinals
             if memory_manifest and (binding := member_memory(memory_manifest, ordinal))

@@ -761,6 +761,14 @@ class SubagentRunner:
         edit_retries = 0
         edit_recorded = False
         require_unchanged_checkout = False
+        required_paths = (
+            self._checkout.required_edit_paths
+            if edit_retry_limit and self._checkout.required_edit_path_progress else ()
+        )
+        pending_paths = list(required_paths)
+        path_images = []
+        best_path_count = 0
+        focused_path_retry = False
         read_limit = self._recorded_worker.required_edit_read_limit_turns if edit_retry_limit else 0
         count_uncapped_turns = read_limit and self._recorded_worker.required_edit_count_uncapped_turns
         read_limit_hits = 0
@@ -791,9 +799,10 @@ class SubagentRunner:
             turn_admission = {}
             result.finding_evidence = None
             focused_repair_turn = repair_focus
+            path_retry_turn = focused_path_retry
             try:
                 if self._recorded_worker:
-                    turn, worker_output, turn_admission = await self._run_recorded_worker_turn(
+                    turn, worker_output, turn_admission, turn_path_images = await self._run_recorded_worker_turn(
                         dispatcher, turns, message, instruction, worker_output, prefix=prefix, repair_input=repair_input,
                         assignment=description,
                         protocol=protocol, iteration_limit=iteration_limit,
@@ -802,7 +811,8 @@ class SubagentRunner:
                         require_unchanged_checkout=require_unchanged_checkout,
                         focus_darwin_edit=focus_darwin_edit,
                         edit_focus_read_rounds=(
-                            focus_reads if focused_repair_turn or (edit_retries and not edit_recorded) else None
+                            focus_reads if focused_repair_turn or path_retry_turn
+                            or (not required_paths and edit_retries and not edit_recorded) else None
                         ),
                     )
                     repair_input = None
@@ -810,6 +820,7 @@ class SubagentRunner:
                     retrying_boundary_argument = False
                     require_unchanged_checkout = False
                     focus_darwin_edit = False
+                    focused_path_retry = False
                 else:
                     turn = await dispatcher.run_turn(
                         message, instruction,
@@ -881,9 +892,24 @@ class SubagentRunner:
                 if name in WORKTREE_EDITS | {PATCH_FILES} and tool_outcome_ok(name, executed):
                     native_edit = True
             edit_recorded = (edit_recorded or native_edit) and not turn.required_edit_reverted
+            path_progress = False
+            if required_paths and turn.required_edit_reverted:
+                path_images.clear()
+                pending_paths = list(required_paths)
+            elif required_paths and turn_path_images:
+                from wairu.sessions.required_edits import net_native_edits
+
+                path_images.extend(turn_path_images)
+                settled_paths = net_native_edits(self._checkout.root, required_paths, path_images)
+                pending_paths = [path for path in required_paths if path not in settled_paths]
+                if len(settled_paths) > best_path_count:
+                    path_progress = True
+                    best_path_count = len(settled_paths)
+                    read_limit_hits = 0
+            still_needs_edit = bool(pending_paths) if required_paths else not edit_recorded
 
             retry_cutoff = (
-                turn.output_truncated and not turn.tool_stop and not edit_recorded
+                turn.output_truncated and not turn.tool_stop and still_needs_edit
                 and turn_admission.get("record_buffered_finish_reason")
                 and edit_retries < edit_retry_limit and turns < iteration_limit
             )
@@ -1003,22 +1029,43 @@ class SubagentRunner:
                 missing_paths = report["missing"]
                 if missing_paths and edit_retries < edit_retry_limit and turns < iteration_limit:
                     edit_retries += 1
+                    if required_paths:
+                        pending_paths = missing_paths
+                        focused_path_retry = True
+                        read_limit_hits = 0
                     message = edit_reminder(missing_paths)
                     if focus_reads is not None:
                         message += " " + _focused_edit_guidance(focus_reads)
                     continue
             successful_tools = any(entry.get("success") is True for entry in turn.tools_executed)
-            if read_limit and not edit_recorded and (
+            if read_limit and still_needs_edit and not path_progress and (
                 turn.tool_round_limit_reached is not None or (count_uncapped_turns and successful_tools)
             ):
                 read_limit_hits += 1
             read_limit_exhausted = bool(read_limit and read_limit_hits >= read_limit)
             stalled_edit = (
-                edit_retry_limit > 0 and not edit_recorded and not escalate
+                not required_paths and edit_retry_limit > 0 and not edit_recorded and not escalate
                 and (retry_cutoff or complete or turn.required_edit_reverted or read_limit_exhausted or edit_retries > 0
                      or not successful_tools)
             )
+            stalled_paths = bool(pending_paths and not complete and not escalate and (
+                retry_cutoff or turn.required_edit_reverted or read_limit_exhausted or not successful_tools
+                or (path_retry_turn and not path_progress)
+            ))
             stalled_repair = focused_repair_turn and not native_edit and not escalate
+            if stalled_paths and edit_retries < edit_retry_limit and turns < iteration_limit:
+                from wairu.sessions.required_edits import edit_reminder
+
+                edit_retries += 1
+                focused_path_retry = True
+                require_unchanged_checkout = turn.required_edit_reverted
+                read_limit_hits = 0
+                message = edit_reminder(pending_paths)
+                if retry_cutoff:
+                    message += " The previous reply reached the model's output limit. Keep the next tool call small."
+                if focus_reads is not None:
+                    message += " " + _focused_edit_guidance(focus_reads)
+                continue
             if stalled_edit and edit_retries < edit_retry_limit and turns < iteration_limit:
                 edit_retries += 1
                 require_unchanged_checkout = turn.required_edit_reverted
@@ -1041,7 +1088,7 @@ class SubagentRunner:
                 if focus_reads is not None:
                     message += " " + _focused_edit_guidance(focus_reads)
                 continue
-            finishing = complete or escalate or stalled_edit or stalled_repair or summary_retried
+            finishing = complete or escalate or stalled_edit or stalled_paths or stalled_repair or summary_retried
             if self._recorded_worker and finishing:
                 if self._recorded_worker.steering and await asyncio.to_thread(self._recorded_worker.turn(turns).started):
                     # A later closed or reserved turn already claimed the next instruction.
@@ -1066,9 +1113,13 @@ class SubagentRunner:
                         break
                     message = ""
                     continue
-            if stalled_edit or stalled_repair:
+            if stalled_edit or stalled_paths or stalled_repair:
                 if stalled_repair:
                     result.error = "The checked draft still fails. Its focused repair made no native edit."
+                elif stalled_paths:
+                    from wairu.sessions.swarm_required_paths import MISSING_REQUIRED_PATH_EDITS
+
+                    result.error = MISSING_REQUIRED_PATH_EDITS
                 else:
                     result.error = FRESH_EDIT_MISSING if self._checkout.edit_baseline else REQUIRED_EDIT_MISSING
                 result.summary = completion if complete else text.strip()
@@ -1166,8 +1217,17 @@ class SubagentRunner:
             draft_repair_pin,
             require_repair_checkpoint,
         )
+        from wairu.sessions.swarm_required_paths import worker_turn_path_images
 
         receipts = self._recorded_worker.turn(iteration)
+        paths = (
+            self._checkout.required_edit_paths
+            if previous_edit is not None and self._checkout.required_edit_path_progress else ()
+        )
+
+        def path_images():
+            return tuple(worker_turn_path_images(receipts, self._checkout.root, paths)) if paths else ()
+
         generation = self._recorded_worker.generation_budget
         receipts.cutoff = self._cutoff
         async with receipts.coordinate_interactive():
@@ -1231,7 +1291,7 @@ class SubagentRunner:
                         checked_summary_finish=receipts.checked_summary_finish,
                         darwin_host_handoff=receipts.closed.get("darwin_host_handoff", False),
                         darwin_limit_reason=receipts.closed.get("darwin_limit_reason"),
-                    ), receipts.closed["output_pin"], receipts.opened)
+                    ), receipts.closed["output_pin"], receipts.opened, path_images())
             if require_unchanged_checkout and not receipts.effects:
                 if not await asyncio.to_thread(self._checkout.matches_required_edit_baseline):
                     raise UnsettledTurn("worktree_changed", "The required edit checkout changed before its focused retry")
@@ -1374,7 +1434,7 @@ class SubagentRunner:
                                    **({"tool_round_limit_reached": reached}
                                       if (reached := receipts.tool_round_limit_reached) is not None else {}))
                 result.boundary_argument_issue = receipts.boundary_argument_issue()
-            return result, output, receipts.opened
+            return result, output, receipts.opened, path_images()
 
     async def _ensure_session(self, child_session_id: str) -> None:
         """Best-effort ``LLMCore.create_session`` for the child (isolation).

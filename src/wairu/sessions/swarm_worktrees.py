@@ -468,6 +468,7 @@ class WorkerCheckout:
         self.baseline = baseline
         self.edit_baseline = edit_baseline
         self.required_edit_paths = ()
+        self.required_edit_path_progress = False
         self.root = Path(binding["path"])
         self.owned = [Path(path) for path in binding["owned_paths"]]
 

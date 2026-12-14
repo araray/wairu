@@ -11783,6 +11783,11 @@ threshold or use `0` to disable it. Set
 `required_edit_count_uncapped_turns = false` to count only iterations
 that exhaust their tool rounds. The roster saves this policy for resume.
 
+For CLI assignments with `--require-edit-path`, the same threshold
+applies while named files still lack settled edits. A focused retry
+names those files. Swarm calculates progress from native edit receipts
+and checks the live file contents before accepting delivery.
+
 If native writes restore the admitted checkout, Wairu detects the
 unchanged bytes when the iteration closes. A progress-only reply can
 trigger the same focused retry. If the writer uses up that allowance

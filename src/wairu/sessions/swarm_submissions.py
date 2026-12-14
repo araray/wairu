@@ -687,7 +687,7 @@ def operator_admission(body, workspace):
     ):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
-        if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
+        if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings", "required_edit_path_progress",
                           "worker_generation_budget", "opening_sources"}:
             raise ValueError("This checked roster requires an operator swarm admission")
         if "foreground_required_edits" in body:
@@ -725,7 +725,7 @@ def operator_admission(body, workspace):
         if body.keys() & {"model_comparison", "member_required_reads", "member_required_findings",
                           "fresh_draft_checks", "continued_draft_checks", "required_edit_baselines", "required_edit_guidance",
                           "required_edit_retry_turns", "required_edit_read_limit_turns", "required_edit_focus_read_rounds",
-                          "required_edit_count_uncapped_turns",
+                          "required_edit_count_uncapped_turns", "required_edit_path_progress",
                           "worker_generation_budget", "opening_sources"}:
             raise ValueError("Invalid saved Tower roster")
         validate_launch(body, workspace, marker)
@@ -786,6 +786,11 @@ def operator_admission(body, workspace):
         if not assignments or assignments != marker["worktrees"]:
             raise ValueError("The writable swarm differs from its admitted worktree assignments")
     validate_required_edit_policy(body, has_required_edits=bool(marker.get("require_edit") or marker.get("member_required_edits")))
+    if "required_edit_path_progress" in body and (
+        body["required_edit_path_progress"] is not True or "required_edit_retry_turns" not in body
+        or not marker.get("member_required_edit_paths")
+    ):
+        raise ValueError("Required-path progress needs named edits and an admitted writer retry")
     if "require_edit" in marker:
         bindings = member_worktrees(body)
         if (marker["require_edit"] is not True or marker["version"] != 4 or len(bindings) != 1

@@ -38,6 +38,14 @@ def assigned_required_paths(opened, ordinal):
     return opened.get("operator_submission", {}).get("member_required_edit_paths", {}).get(str(ordinal), [])
 
 
+def worker_turn_path_images(turn, root, paths):
+    """Project exact named edits from one already loaded worker turn."""
+    admitted = {Path(root) / path for path in paths}
+    for image, sequence, size in native_edit_images(turn):
+        if Path(image["path"]) in admitted:
+            yield image, (turn.id, sequence), size
+
+
 def worker_path_edits(worker, paths, iterations):
     """Read settled edits in the original worker stream and check their live postimages."""
     def images(db):
@@ -46,8 +54,7 @@ def worker_path_edits(worker, paths, iterations):
             if not turn._exists(db):
                 break
             turn.load_in(db)
-            for image, sequence, size in native_edit_images(turn):
-                yield image, (turn.id, sequence), size
+            yield from worker_turn_path_images(turn, worker.checkout.root, paths)
 
     with worker.journal.transaction() as db:
         db.execute("BEGIN")

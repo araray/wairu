@@ -49,6 +49,9 @@ async def add(self, kind, key, **body):
         and body["prompt"].startswith(("Wairu has recorded no successful edit",
                                        "The worktree matches its admitted checkout after the earlier edits."))):
         os.killpg(os.getpid(), signal.SIGKILL)
+    if (os.getenv("CUT_REQUIRED_PATH_RETRY") and kind == "turn.opened"
+        and body["prompt"].startswith("Continue the task. The host has no settled net edit for")):
+        os.killpg(os.getpid(), signal.SIGKILL)
     if os.getenv("CUT_CHECKED_SUMMARY") and body.get("checked_draft_summary"):
         os.killpg(os.getpid(), signal.SIGKILL)
     if os.getenv("CUT_TOOL_CORRECTION") and (body.get("tool_rejection") or {}).get("repair"):
@@ -5880,6 +5883,108 @@ def test_swarm_requires_each_declared_file_even_after_a_passing_check(tmp_path, 
         assert (writer / "source.txt").read_text() == "verified\n"
         assert (writer / test_path).read_text() == "regression proof\n"
         assert len(script.requests) == 5
+
+
+@pytest.mark.parametrize("case", ["progress", "restart", "exhausted"])
+def test_required_paths_focus_a_writer_that_stops_making_progress(tmp_path, case):
+    from benchmarks import replacement as fixture
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    (origin / "source.txt").write_text("original\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    test_path = "regression test.txt"
+    host = tmp_path / "host"
+    host.write_text(f"#!{sys.executable}\n" + HOST)
+    host.chmod(0o700)
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            request = len(self.requests)
+            messages = body["messages"]
+            if request == 1:
+                return "source-read", "read_file_lines", {"path": "source.txt"}
+            if request == 2:
+                read = fixture.native_feedback(messages, "source-read")
+                assert read and read[-1][0] == "reply"
+                return "source-edit", "patch_file", {
+                    "path": "source.txt", "old_string": "original", "new_string": "verified",
+                    "expected_revision": json.loads(read[-1][1])["revision"],
+                }
+            if request == 3:
+                assert fixture.native_feedback(messages, "source-edit")
+                return "The implementation is in place. I will add the requested regression."
+            if request == 4:
+                return "notes-edit", "patch_file", {"path": "notes.txt", "old_string": "",
+                    "new_string": "Working notes\n", "expected_revision": "absent"}
+            if request == 5:
+                assert fixture.native_feedback(messages, "notes-edit")
+                return "I wrote notes. I will add the requested regression next."
+            if request == 6:
+                assert f"The host has no settled net edit for {json.dumps([test_path])}" in messages[-1]["content"]
+                names = {tool["function"]["name"] for tool in body.get("tools", ())}
+                assert "patch_file" in names and names <= {"patch_file", "patch_files", "edit_file"}
+                if case == "exhausted":
+                    return "I intend to add the regression in another iteration."
+                return "regression", "patch_file", {"path": test_path, "old_string": "",
+                    "new_string": "regression proof\n", "expected_revision": "absent"}
+            assert request == 7 and case != "exhausted" and fixture.native_feedback(messages, "regression")
+            return "Both required files are ready. GOAL_COMPLETE"
+
+    script = Writer()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = Path(flags[1])
+        with config.open("a") as stream:
+            stream.write(f"\n[wairu.plugins.files]\nallowed_dirs={json.dumps([str(tmp_path)])}\n"
+                         "\n[wairu.subagents]\nmax_iterations_per_child=4\n"
+                         "required_edit_retry_turns=1\nrequired_edit_read_limit_turns=1\n"
+                         "required_edit_count_uncapped_turns=true\nrequired_edit_focus_read_rounds=0\n")
+
+        def run(*args):
+            code, expired, out, err = fixture.invoke(host, [*flags[:2], *args], env, origin, 90)
+            assert not expired and code == 0 and not script.failures, (out, err, script.failures)
+            return json.loads(out)
+
+        assignment = run("worktree", "create", str(checkout), "--target", "main",
+                         "--owns", "source.txt", "--owns", test_path, "--owns", "notes.txt")
+        launch = ("swarm", "run", "--task", "Update the source and add the regression.",
+                  "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
+                  "--require-edit-path", "1=source.txt", "--require-edit-path", f"1={test_path}")
+        if case == "restart":
+            code, expired, out, err = fixture.invoke(
+                host, [*flags[:2], *launch], {**env, "CUT_REQUIRED_PATH_RETRY": "1"}, origin, 90,
+            )
+            assert not expired and code == -signal.SIGKILL, (out, err, script.failures)
+            assert len(script.requests) == 5 and not (checkout / test_path).exists()
+            [batch] = run("swarm", "list")
+            config.write_text(config.read_text().replace("required_edit_retry_turns=1", "required_edit_retry_turns=0")
+                              .replace("required_edit_read_limit_turns=1", "required_edit_read_limit_turns=0")
+                              .replace("required_edit_focus_read_rounds=0", "required_edit_focus_read_rounds=false"))
+            roster = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        else:
+            roster = run(*launch)
+        [member] = roster["members"]
+        result = member["result"]
+        assert result["iterations"] == 3
+        assert (checkout / "source.txt").read_text() == "verified\n"
+        assert (checkout / "notes.txt").read_text() == "Working notes\n"
+        expected = ["source.txt"] if case == "exhausted" else ["source.txt", test_path]
+        assert [edit["path"] for edit in result["required_edits"]["edits"]] == expected
+        if case == "exhausted":
+            assert member["state"] == "failed" and result["required_edits"]["missing"] == [test_path]
+            assert result["error"] == "The writer did not settle every required file edit"
+            assert not (checkout / test_path).exists() and len(script.requests) == 6
+        else:
+            assert member["state"] == "completed" and result["required_edits"]["status"] == "passed"
+            assert (checkout / test_path).read_text() == "regression proof\n" and len(script.requests) == 7
 
 
 def test_worktree_recovers_a_timed_out_draft_without_resending_to_the_writer(tmp_path):
