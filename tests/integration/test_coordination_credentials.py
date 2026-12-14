@@ -3,8 +3,10 @@
 import json
 import os
 import signal
+import subprocess
 import sys
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -113,6 +115,80 @@ def test_saved_swarm_retry_remains_untouched_until_its_key_is_restored(tmp_path)
         assert final == json.loads(out) and final["state"] == "completed" and final["generation"] == 2
         assert final["members"][0] == initial["members"][0]
         assert len(script.requests) == 3 and script.second_calls == 2
+
+
+def test_council_selective_retry_works_with_an_unconfirmed_provider_key_missing(tmp_path):
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    lead_model = "deepseek-lead"
+    both_dispatched = Event()
+    release_originals = Event()
+
+    def withhold_reply():
+        release_originals.wait(30)
+
+    class Votes(Script):
+        def answer(self, body):
+            if len(self.requests) <= 2:
+                if len(self.requests) == 2:
+                    both_dispatched.set()
+                return withhold_reply
+            return json.dumps({"choice": "A", "rationale": "Reviewed the fixture.",
+                               "strongest_objection": "Check the edge case.", "verification": "Run the fixture."})
+
+    with replacement.serve(script := Votes()) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        with Path(flags[1]).open("a") as config:
+            config.write('\n[providers.lead]\ntype="deepseek"\napi_key_env_var="FIXTURE_LEAD_KEY"\n'
+                         f'base_url="{endpoint}/lead/v1"\ndefault_model="{lead_model}"\n')
+        full_env = {**env, "FIXTURE_LEAD_KEY": replacement.KEY}
+        entry = Path(sys.executable).with_name("wairu")
+        command = [*flags[:2], "council"]
+        opening = [*command, "run", "--question", "Which option?", "--option", "A", "--option", "B",
+                   "--seat", f"lead=lead:{lead_model}", "--seat", f"peer=deepseek:{replacement.MODEL}",
+                   "--prompt-ballots", "--max-rounds", "2", "--review-between-rounds"]
+        with subprocess.Popen([entry, *opening], cwd=workspace, env=full_env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                assert both_dispatched.wait(25), "Both initial requests must reach the provider before the cut"
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                release_originals.set()
+                _, err = process.communicate(timeout=10)
+            assert process.returncode == -signal.SIGKILL, err
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [council] = journal.streams(str(workspace), "council")
+        identifier = council["id"]
+        code, expired, out, err = replacement.invoke(entry, [*command, "show", identifier], env, workspace, 40)
+        assert code == 0 and not expired, err
+        state = json.loads(out)
+        pending = {row["seat"]: row for row in state["unconfirmed"]}
+        assert set(pending) == {"lead", "peer"}
+        resume = [*command, "resume", identifier]
+        code, expired, out, err = replacement.invoke(
+            entry, [*resume, "--retry-unknown-at", str(state["through_seq"]),
+                    "--retry-request", str(pending["peer"]["started_seq"])], env, workspace, 40,
+        )
+        assert code == 1 and not expired and out, err
+        partial = json.loads(out)
+        assert partial["status"] == "incomplete" and partial["unconfirmed"] == [pending["lead"]]
+        assert partial["events"][:len(state["events"])] == state["events"]
+        assert len(script.requests) == 3
+        original, retry = [request for request in script.requests if request["body"]["model"] == replacement.MODEL]
+        assert original == retry
+
+        code, expired, out, err = replacement.invoke(
+            entry, [*resume, "--retry-unknown-at", str(partial["through_seq"])], full_env, workspace, 40,
+        )
+        assert code == 0 and not expired and not script.failures, err
+        memo = json.loads(out)
+        assert memo["status"] == "awaiting_owner" and memo["recommendation"] == "A" and memo["votes"] == {"A": 2, "B": 0}
+        assert [(row["seat"], row["attempt"]) for row in memo["seats"]] == [("lead", 2), ("peer", 2)]
+        assert len(script.requests) == 4 and script.requests[-1]["body"]["model"] == lead_model
 
 
 @pytest.mark.parametrize("boundary", [
