@@ -1913,16 +1913,26 @@ def test_avui_launches_a_reviewed_pool_without_a_chat_model(tmp_path, monkeypatc
                 write_tariff(2)
             peer.send(b"\r")
             peer.visible("Background swarm", batch)
+            deadline = time.monotonic() + 65
+            while True:
+                job = next((row for row in jobs.list() if row.get("swarm_batch") == batch), None)
+                if job and job["state"] not in ACTIVE_JOB_STATES:
+                    break
+                assert time.monotonic() < deadline, job
+                time.sleep(.1)
+            peer.send(f"/swarm status {batch}\r".encode())
+            if drift:
+                peer.visible("Swarm launch stopped", "exit 2", f"/jobs read {job['id']} stderr")
+                if drift == "policy":
+                    peer.send(f"/jobs read {job['id']} stderr\r".encode())
+                    peer.visible("A reviewed pool changed")
+                    peer.send(b"\x1b")
+                    peer.visible("Swarm launch stopped")
+            else:
+                peer.visible("Member 1 · completed · pool:review")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
-        deadline = time.monotonic() + 65
-        while True:
-            job = next((row for row in jobs.list() if row.get("swarm_batch") == batch), None)
-            if job and job["state"] not in ACTIVE_JOB_STATES:
-                break
-            assert time.monotonic() < deadline, job
-            time.sleep(.1)
         balance = ledger.status(budget, attempts=True)
         if drift:
             assert job["returncode"] != 0

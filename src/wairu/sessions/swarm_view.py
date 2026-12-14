@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import UUID
 
 from wairu.sessions.council_blind import completed_finding
-from wairu.sessions.journal import JournalWriter, UninitializedJournal, default_journal
+from wairu.sessions.journal import JournalWriter, UninitializedJournal, UnknownJournalStream, default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_peer_groups import read_peer_group
 from wairu.sessions.swarm_evidence import read_evidence_summary
@@ -699,7 +699,23 @@ def format_swarm_comparison(results) -> str:
     return "\n\n".join(f"{side.title}\n{side.text()}" for side in results)
 
 
-def swarm_batch_report(action: str, arguments: str) -> str:
+def _swarm_launch_report(batch, job):
+    from wairu.sessions.process_jobs import ACTIVE_JOB_STATES
+
+    state = job["state"]
+    if state == "unknown":
+        label = "Swarm launch outcome unknown"
+    elif state in ACTIVE_JOB_STATES:
+        label = "Waiting for swarm admission"
+    else:
+        label = "Swarm launch stopped before admission"
+    detail = state.replace("_", " ")
+    if job["returncode"] is not None:
+        detail += f" · exit {job['returncode']}"
+    return f"{label} · {batch}\nJob {job['id']} · {detail}\n/jobs read {job['id']} stderr"
+
+
+def swarm_batch_report(action: str, arguments: str, *, conversation: str | None = None) -> str:
     """Inspect a recorded worker or publish the exact confirmed changes."""
     if action == "recovery":
         from wairu.sessions.swarm_recovery_view import format_swarm_recovery, parse_swarm_recovery, read_swarm_recovery
@@ -762,7 +778,18 @@ def swarm_batch_report(action: str, arguments: str) -> str:
         raise ValueError("Use a complete swarm batch ID.") from None
     workspace, journal = str(Path.cwd().resolve()), default_journal()
     if action == "status":
-        roster = read_swarm(journal, workspace, batch)
+        try:
+            roster = read_swarm(journal, workspace, batch)
+        except (FileNotFoundError, UninitializedJournal, UnknownJournalStream):
+            from wairu.sessions.process_jobs import ProcessJobs
+
+            if not conversation or (job := ProcessJobs(journal, workspace, conversation).swarm_launch_job(batch)) is None:
+                raise
+            # Admission can commit while the separate job journal is being read.
+            try:
+                roster = read_swarm(journal, workspace, batch)
+            except (FileNotFoundError, UninitializedJournal, UnknownJournalStream):
+                return _swarm_launch_report(batch, job)
         rows = [f"Swarm {batch} · generation {roster['generation']} · {roster['state']}"]
         if "dispatch_paused_at" in roster:
             rows.append("Dispatch paused · admitted model requests can finish")

@@ -209,6 +209,10 @@ class UninitializedJournal(ValueError):
     """A creator opened the database file but has yet to publish the schema."""
 
 
+class UnknownJournalStream(ValueError):
+    """No stream exists at this address in the requested scope."""
+
+
 class _RetainedWal:
     """Own idle WAL connections for a single producer scope."""
 
@@ -702,7 +706,7 @@ class SessionJournal:
             "SELECT 1 FROM streams WHERE workspace=? AND category=? AND id=?",
             (workspace, category, stream),
         ).fetchone():
-            raise ValueError("Unknown stream in this workspace")
+            raise UnknownJournalStream("Unknown stream in this workspace")
         query = "SELECT seq, at, kind, body FROM events WHERE stream=? AND seq>?"
         if through is not None:
             rows = db.execute(query + " AND seq<=? ORDER BY seq", (stream, after, through))

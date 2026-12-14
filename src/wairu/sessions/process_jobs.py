@@ -547,18 +547,29 @@ class ProcessJobs:
         raise JobError("Use a background swarm job ID owned by this conversation")
 
     def owns_swarm_review(self, batch, digest):
-        if self.owner is None:
-            return False
+        return digest is not None and self._swarm_review_id(batch, digest) is not None
+
+    def swarm_launch_job(self, batch):
+        """Find the newest launch bound to this batch in the current conversation."""
+        job_id = self._swarm_review_id(batch)
+        return self.inspect(job_id) if job_id is not None else None
+
+    def _swarm_review_id(self, batch, digest=None):
+        if not self.owner:
+            return None
         try:
             with self._db() as db:
                 if not any(row["name"] == "swarm_review" for row in db.execute("PRAGMA table_info(local_jobs)")):
-                    return False
-                return db.execute("""
-                    SELECT 1 FROM local_jobs WHERE workspace=? AND owner=? AND swarm_review IS NOT NULL
-                    AND json_extract(swarm_review,'$.batch')=? AND json_extract(swarm_review,'$.sha256')=? LIMIT 1
-                """, (self.workspace, self.owner, batch, digest)).fetchone() is not None
+                    return None
+                row = db.execute("""
+                    SELECT id FROM local_jobs WHERE workspace=? AND owner=? AND swarm_review IS NOT NULL
+                    AND json_extract(swarm_review,'$.batch')=?
+                    AND (? IS NULL OR json_extract(swarm_review,'$.sha256')=?)
+                    ORDER BY created DESC, id LIMIT 1
+                """, (self.workspace, self.owner, batch, digest, digest)).fetchone()
+                return row["id"] if row is not None else None
         except FileNotFoundError:
-            return False
+            return None
 
     def swarm_input(self, job_id, *, binding):
         """Load the exact assignments for a scoped supervisor admission."""

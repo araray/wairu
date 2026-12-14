@@ -105,7 +105,7 @@ async def operator_swarm_command(session, action: str, arguments: str) -> str:
         )
     from wairu.sessions.swarm_view import swarm_batch_report
 
-    return await asyncio.to_thread(swarm_batch_report, action, arguments)
+    return await asyncio.to_thread(swarm_batch_report, action, arguments, conversation=session.session_id)
 
 
 def background_swarm_budget(session) -> str | None:
@@ -942,7 +942,7 @@ class SwarmLaunchReceipt:
             return f"Swarm {self.batch} is already admitted. Use /swarm status {self.batch}.{binding}"
         mode = " · Native streaming" if self.stream else ""
         return (f"Background swarm {self.batch} · job {self.job}{mode}{binding}\n"
-                f"Use /swarm status {self.batch} after admission. Use /jobs read {self.job} stderr for launch errors.")
+                f"Use /swarm status {self.batch} for progress. Use /jobs read {self.job} stderr for launch errors.")
 
 
 def _format_launch(receipt, *, budget=None):
