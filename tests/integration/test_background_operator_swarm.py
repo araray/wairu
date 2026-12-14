@@ -1764,7 +1764,7 @@ def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_
                 assert time.monotonic() < deadline, job
                 time.sleep(0.025)
 
-        with Peer(command, env, tmp_path, 120, tmp_path / "budget-terminal.log") as peer:
+        with Peer(command, env, tmp_path, 120, tmp_path / "budget-terminal.log", screen=backend == "avui") as peer:
             peer.terminal(ready)
             peer.send(f"/swarm on --budget {limited}\r".encode())
             peer.terminal(b"Worker spending is charged to budget")
@@ -1778,11 +1778,13 @@ def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_
             request = uuid4().hex
             if backend == "avui":
                 peer.send(f"/swarm launch --request-id {request}\r".encode())
-                peer.terminal(f"Workspace budget {limited}".encode())
+                peer.visible("Launch review swarm", f"Workspace budget {limited}")
                 peer.send(b"\x1b[200~Unfunded review A\n\nUnfunded review B\x1b[201~\r")
+                batch = OperatorSubmission.bind(workspace, request, {}, None).batch
+                peer.visible("Background swarm ", batch)
             else:
                 peer.send(f'/swarm launch --task "Unfunded review A" --task "Unfunded review B" --request-id {request}\r'.encode())
-            peer.terminal(b"Background swarm ")
+                peer.terminal(b"Background swarm ")
             denied = result(request, exit_code=1)
             assert denied["budget_id"] == limited and denied["state"] == "partial"
             assert [row["state"] for row in denied["members"]] == ["failed", "failed"]
@@ -1794,23 +1796,22 @@ def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_
             request = uuid4().hex
             if backend == "avui":
                 peer.send(f"/swarm launch --request-id {request}\r".encode())
-                peer.terminal(f"Workspace budget {limited}".encode())
-                peer.terminal(b"0 assignments")
+                peer.visible("Launch review swarm", f"Workspace budget {limited}", "0 assignments")
                 peer.send(b"\x1b[200~Funded review A\n\nFunded review B\x1b[201~")
-                peer.terminal(b"Funded review B")
+                peer.visible("Funded review B")
                 peer.send(b"\x1b[18~")  # F7
-                peer.terminal(b"Choose a workspace budget")
-                peer.terminal(f"{funded} \u00b7 $10 available of $10".encode())
+                peer.visible("Choose a workspace budget", f"{funded} · $10 available of $10")
                 peer.send(b"\x1b[B\r")
-                peer.terminal(f"Workspace budget {funded}".encode())
+                peer.visible(f"Workspace budget {funded}")
                 peer.send(b"\x1bOR")  # F3
-                peer.terminal(b"pool:review \xc2\xb7 guarded provider pool")
-                peer.send(b"pool:review\r")
-                peer.terminal(b"$10 available")
-                peer.terminal(b"Use pool:review")
+                peer.visible("Choose a worker provider")
+                peer.send(b"pool:review")
+                peer.visible("pool:review · guarded provider pool")
+                peer.send(b"\r")
+                peer.visible("$10 available", "Use pool:review")
                 assert not script.requests
                 peer.send(b"\r")
-                peer.terminal(b"Models \xc2\xb7 pool:review")
+                peer.visible("Models · pool:review")
                 peer.send(b"\r")
             else:
                 peer.send((f'/swarm launch --task "Funded review A" --task "Funded review B" '
