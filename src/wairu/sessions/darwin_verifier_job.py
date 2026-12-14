@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -17,6 +18,7 @@ from wairu.sessions.required_edits import valid_supervisor_edit_observations
 TERMINAL_VERIFIER_JOB = "terminal_verifier_job"
 CHECKPOINT_VERIFIER_JOB = "checkpoint_verifier_job"
 EDIT_VERIFIER_JOB = "edit_verifier_job"
+VERIFIER_POST_HOOK = "verifier_post_hook"
 _LABEL = "Shell command"
 
 
@@ -47,7 +49,13 @@ def valid_verifier_job(proof, turn, arguments, deadline, *, iteration=None, edit
         fields.add("iteration")
     return (
         isinstance(proof, dict)
-        and proof.keys() - {"absolute_deadline"} == fields
+        and proof.keys() - {"absolute_deadline", "post_hook"} == fields
+        and ("post_hook" not in proof or (
+            isinstance(hook := proof["post_hook"], dict) and hook.keys() == {"scope", "risk"}
+            and isinstance(hook["scope"], str) and re.fullmatch(r"[a-f0-9]{64}", hook["scope"])
+            and isinstance(hook["risk"], str)
+            and 0 < len(hook["risk"]) <= 64 and hook["risk"].isprintable()
+        ))
         and (iteration is None or (type(proof["iteration"]) is int and proof["iteration"] == iteration
                                    and iteration >= (0 if edit else 1)))
         and all(proof[key] == value for key, value in edit.items())
@@ -63,6 +71,7 @@ def valid_verifier_job(proof, turn, arguments, deadline, *, iteration=None, edit
 class DarwinVerifierJob:
     def __init__(self, recording, proof, shell=None):
         writer = recording.writer
+        self.recording = recording
         self.arguments = recording.opening["verifier_arguments"]
         self.proof = proof
         self.edit_gate = self.candidate = self.edit_plan = None
@@ -88,11 +97,18 @@ class DarwinVerifierJob:
         )
 
     @classmethod
-    def prepare(cls, recording, shell, *, iteration=None):
+    def prepare(cls, recording, shell, *, iteration=None, hooks=None, risk=None):
+        from wairu.sessions.hooks import HookRunner
+
         writer = recording.writer
         arguments = recording.opening["verifier_arguments"]
-        if Path.cwd().resolve() != Path(writer.workspace):
+        if Path.cwd().resolve() != Path(writer.workspace) or getattr(hooks, "has_pre_tool", False):
             return None
+        post_hook = None
+        if getattr(hooks, "has_post_tool", False):
+            if not isinstance(hooks, HookRunner) or not risk:
+                return None
+            post_hook = {"scope": hooks.post_tool_scope(), "risk": risk}
         edit = {}
         if recording.opening.get("verify_after_edits"):
             from wairu.sessions.darwin_edit_gate import DarwinEditGate
@@ -108,11 +124,49 @@ class DarwinVerifierJob:
         }
         if iteration is not None:
             proof["iteration"] = iteration
+        if post_hook is not None:
+            proof["post_hook"] = post_hook
         if (deadline := recording.opening.get("deadline")) is not None:
             proof["absolute_deadline"] = deadline
         if not fits_supervised_shell(arguments["command"], timeout_seconds=proof["timeout_seconds"], pipefail=proof["pipefail"]):
             return None
         return cls(recording, proof, shell)
+
+    @property
+    def post_hook_due(self):
+        return "post_hook" in self.proof and not self.recording.has_skipped_verifier_hook(self.proof["id"])
+
+    async def observe_post_hook(self, hooks, payload):
+        from wairu.sessions.hooks import HookRunner, observe_post_tool_hook
+        from wairu.sessions.tool_outcomes import tool_outcome_ok
+
+        self.recording.check_resume_boundary()
+        job_id = self.proof["id"]
+        save = self.recording.checkpoint
+        session = self.recording.session_id
+        if self.recording.extra.get(VERIFIER_POST_HOOK) != job_id:
+            await save(session_id=session, extra={VERIFIER_POST_HOOK: job_id})
+        binding = self.proof["post_hook"]
+        if (not isinstance(hooks, HookRunner) or not hooks.has_post_tool or hooks.has_pre_tool
+                or hooks.post_tool_scope() != binding["scope"]):
+            raise ValueError("The saved Darwin verifier needs its original post-tool hook. Restore it or review skipping the hook.")
+        if (deadline := self.proof.get("absolute_deadline")) is not None and deadline <= time.time():
+            raise ValueError("The Darwin cycle deadline elapsed before the post-tool hook. Review skipping the unstarted hook.")
+        await save(session_id=session, extra={
+            "pending_tool_hook": {"phase": "post_tool", "tool": "run_command", "verifier_job": job_id},
+        })
+        execution = {"success": True, "result": payload}
+        execution["success"] = tool_outcome_ok("run_command", execution)
+        if deadline is None:
+            return await observe_post_tool_hook(hooks, "run_command", binding["risk"], execution)
+        async with asyncio.timeout(max(0, deadline - time.time())):
+            return await observe_post_tool_hook(hooks, "run_command", binding["risk"], execution)
+
+    @property
+    def post_hook_settlement(self):
+        if "post_hook" in self.proof:
+            return {VERIFIER_POST_HOOK: None, "pending_tool_hook": None}
+        return {}
 
     def _verified_job(self):
         command = self.arguments["command"]
@@ -185,6 +239,11 @@ async def restore_verifier_job(recording, *, shell=None, hooks=None):
     from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_BYTES
 
     job = DarwinVerifierJob(recording, proof)
+    hook_due = job.post_hook_due
+    if hook_due:
+        recording.check_resume_boundary()
+        if shell is None:
+            return
     try:
         state = await asyncio.to_thread(job.status)
     except (OSError, ValueError, sqlite3.Error) as exc:
@@ -194,15 +253,19 @@ async def restore_verifier_job(recording, *, shell=None, hooks=None):
             return
         if (deadline := recording.opening.get("deadline")) is not None and deadline <= time.time():
             raise ValueError("The Darwin cycle deadline elapsed before the verifier started.")
-        if (getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False)
-                or any(rule in job.arguments["command"] for rule in shell.blocked_commands)
-                or (current := DarwinVerifierJob.prepare(recording, shell, iteration=proof.get("iteration"))) is None
+        if (any(rule in job.arguments["command"] for rule in shell.blocked_commands)
+                or (current := DarwinVerifierJob.prepare(
+                    recording, shell, iteration=proof.get("iteration"), hooks=hooks,
+                    risk=proof.get("post_hook", {}).get("risk"),
+                )) is None
                 or current.proof != proof):
             raise ValueError("The saved Darwin verifier needs its original local shell policy to start.")
         job = current
         if job.edit_gate is not None and not await job.edit_gate.confirm(job.candidate):
             raise ValueError("The named edits changed before the queued Darwin verifier could start.")
     payload = await job.collect(allow_launch=state == "queued")
+    if hook_due:
+        await job.observe_post_hook(hooks, payload)
     check = DarwinCompletionCheck(job.arguments, test_policy=recording.verifier_test_policy)
     report = {**check.report, **recording.extra.get("check_report", {})}
     if "iteration" in proof:
@@ -216,6 +279,6 @@ async def restore_verifier_job(recording, *, shell=None, hooks=None):
         outcome = check.observe_shell_report(report, payload)
         result = {"terminal_verified": True}
     await recording.checkpoint(session_id=recording.session_id, extra={
-        "pending_verifier": False, "check_report": report, **result,
+        "pending_verifier": False, "check_report": report, **result, **job.post_hook_settlement,
         "tool_calls": [*recording.extra.get("tool_calls", []), outcome],
     })

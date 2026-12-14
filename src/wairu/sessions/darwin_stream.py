@@ -2017,8 +2017,7 @@ def build_darwin_tool_handler(
                         result = await execute_tool(tool_def, execution_arguments)
                 elif active_check is not None:
                     result = await active_check.execute_approved_shell(
-                        tool_def, execution_arguments,
-                        tool_hooks=getattr(runner, "has_pre_tool", False) or has_post_hook,
+                        tool_def, execution_arguments, hooks=runner, risk=risk,
                     )
                 else:
                     result = await execute_tool(tool_def, execution_arguments)
@@ -2065,7 +2064,9 @@ def build_darwin_tool_handler(
         post_tool = None
         try:
             payload = {**result, "success": ok}
-            if hook_checkpoint is not None and has_post_hook:
+            if active_check is not None and active_check.post_hook_job is not None:
+                post_tool = await active_check.finish_post_hook(runner, structured)
+            elif hook_checkpoint is not None and has_post_hook:
                 from wairu.sessions.darwin_effects import LOCAL_POST_HOOK
 
                 local_observation = {}

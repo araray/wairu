@@ -63,6 +63,7 @@ class DarwinCompletionCheck:
         self._effect_admitted = False
         self._verifier = None
         self._supervised_recording = None
+        self.post_hook_job = None
         self.report = {"status": "missing", "command_sha256": contract_digest({"command": arguments["command"]})}
         if after:
             self.report["checkpoint_after_iterations"] = after
@@ -116,15 +117,16 @@ class DarwinCompletionCheck:
                 await self._before_effect(job)
             self._effect_admitted = True
 
-    async def execute_approved_shell(self, tool, arguments, *, tool_hooks):
+    async def execute_approved_shell(self, tool, arguments, *, hooks, risk):
         from wairu.plugins.builtin.shell import shell_exit_receipt
         from wairu.sessions.darwin_stream import DarwinStop
         from wairu.sessions.darwin_verifier_job import DarwinVerifierJob
         from wairu.sessions.foreground_jobs import foreground_command
         from wairu.sessions.tool_dispatch import execute_tool
 
-        job = None if tool_hooks or self._supervised_recording is None else DarwinVerifierJob.prepare(
+        job = None if self._supervised_recording is None else DarwinVerifierJob.prepare(
             self._supervised_recording, tool.handler.__self__, iteration=self._active_report.get("iteration"),
+            hooks=hooks, risk=risk,
         )
         if job is None:
             await self.admit_effect()
@@ -142,8 +144,22 @@ class DarwinCompletionCheck:
             payload = await job.collect(allow_launch=True)
         except ValueError as exc:
             raise DarwinStop("effect_outcome_unknown", str(exc)) from exc
-        await shell_exit_receipt.get()(payload)
+        if job.post_hook_due:
+            self.post_hook_job = job
+        else:
+            await shell_exit_receipt.get()(payload)
         return {"success": True, "result": payload}
+
+    async def finish_post_hook(self, hooks, payload):
+        from wairu.plugins.builtin.shell import shell_exit_receipt
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        try:
+            result = await self.post_hook_job.observe_post_hook(hooks, payload)
+        except (OSError, ValueError) as exc:
+            raise DarwinStop("effect_outcome_unknown", str(exc)) from exc
+        await shell_exit_receipt.get()(payload)
+        return result
 
     def observe_shell_report(self, report, payload):
         from wairu.sessions.tool_outcomes import shell_result_summary
@@ -225,6 +241,7 @@ class DarwinCompletionCheck:
             self._active_report = None
             self._before_effect = None
             self._confirm_candidate = None
+            self.post_hook_job = None
         if iteration is None:
             return ""
         if self._on_checkpoint is not None:
@@ -252,6 +269,7 @@ class DarwinCompletionCheck:
         async def save_verdict(feedback: str, observed_calls: list[dict]) -> None:
             await save({
                 "pending_verifier": False, "check_report": dict(self.report), "tool_calls": observed_calls,
+                **(self.post_hook_job.post_hook_settlement if self.post_hook_job is not None else {}),
                 **({"terminal_verified": True} if iteration is None else {"check_feedback": feedback}),
             })
 

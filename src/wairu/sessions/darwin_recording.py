@@ -24,7 +24,8 @@ from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTI
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
 from wairu.sessions.darwin_verifier_job import (
-    CHECKPOINT_VERIFIER_JOB, EDIT_VERIFIER_JOB, TERMINAL_VERIFIER_JOB, pending_verifier_job, valid_verifier_job,
+    CHECKPOINT_VERIFIER_JOB, EDIT_VERIFIER_JOB, TERMINAL_VERIFIER_JOB, VERIFIER_POST_HOOK,
+    pending_verifier_job, valid_verifier_job,
 )
 from wairu.sessions.darwin_retry import (
     REQUEST_PIN,
@@ -507,6 +508,9 @@ class DarwinRecording:
                     if len(job_keys) != 1:
                         raise ValueError("A Darwin verifier admission must bind one job.")
                     self._validate_verifier_job(body, next(iter(job_keys)))
+                if (VERIFIER_POST_HOOK in body
+                        or "verifier_job" in (body.get("pending_tool_hook") or {})):
+                    self._validate_verifier_post_hook(body)
                 if ("pending_native_decision" in body and body["pending_native_decision"] is None
                         and self.pending_question):
                     raise ValueError("Settle the recorded question before advancing Darwin.")
@@ -952,6 +956,8 @@ class DarwinRecording:
         await self._append("darwin.abandoned", {})
 
     def _post_tool_hook_recovery(self) -> tuple[dict, dict] | None:
+        if (job := self.extra.get(VERIFIER_POST_HOOK)) is not None and not self.has_skipped_verifier_hook(job):
+            return {"effect": job, "tool": "run_command", "phase": "post_tool"}, {}
         interactive = self.writer.category == INTERACTIVE_DARWIN_RECORDING
         if not self.pending or (not interactive and self.opening.get("local_hook_recovery") is not True):
             return None
@@ -1028,6 +1034,30 @@ class DarwinRecording:
             return None
         target = {"effect": receipt["id"], "tool": name, "phase": "post_tool"}
         return target, DarwinEffectCheckpoint.local_hook_settlement({key: binding})
+
+    def has_skipped_verifier_hook(self, job_id: str) -> bool:
+        return any(item["effect"] == job_id for item in self.skipped_post_tool_hooks.values())
+
+    def _validate_verifier_post_hook(self, body):
+        proof = pending_verifier_job(self) or {}
+        if "post_hook" not in proof:
+            raise ValueError("A Darwin verifier hook must belong to the pending job.")
+        job_id = proof["id"]
+        due = self.extra.get(VERIFIER_POST_HOOK)
+        pending = self.extra.get("pending_tool_hook")
+        hook = {"phase": "post_tool", "tool": "run_command", "verifier_job": job_id}
+        if VERIFIER_POST_HOOK in body:
+            if body[VERIFIER_POST_HOOK] == job_id and due is None and pending is None:
+                return
+            if (body[VERIFIER_POST_HOOK] is None and due == job_id
+                    and (pending == hook or self.has_skipped_verifier_hook(job_id))
+                    and body.get("pending_verifier") is False
+                    and "pending_tool_hook" in body and body["pending_tool_hook"] is None):
+                return
+        elif (body["pending_tool_hook"] == hook and due == job_id and pending is None
+              and not self.has_skipped_verifier_hook(job_id)):
+            return
+        raise ValueError("Invalid recorded Darwin verifier hook transition.")
 
     def skipped_hook_guidance(self) -> str:
         skipped = self.skipped_post_tool_hooks.values()
@@ -1162,6 +1192,8 @@ class DarwinRecording:
             **({"shared_provider_retry": receipt} if (receipt := self.pending_shared_provider_retry) else {}),
             "pending_verifier": self.extra.get("pending_verifier", False),
             **({"verifier_job_id": verifier_job["id"]} if verifier_job else {}),
+            **({"verifier_hook_due": True} if (job := self.extra.get(VERIFIER_POST_HOOK))
+               and not self.has_skipped_verifier_hook(job) and not self.extra.get("pending_tool_hook") else {}),
             **({"checkpoint_verifier_job_id": checkpoint_job["id"]} if checkpoint_job else {}),
             **({"editor_images": {"count": len(images), "bytes": sum(item["bytes"] for item in images)}}
                if (images := self.opening.get("editor_images")) else {}),

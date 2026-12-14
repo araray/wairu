@@ -7,7 +7,7 @@ import subprocess
 import time
 
 from wairu.sessions.required_check import required_check_summary
-from wairu.sessions.darwin_verifier_job import DarwinVerifierJob, pending_verifier_job
+from wairu.sessions.darwin_verifier_job import VERIFIER_POST_HOOK, DarwinVerifierJob, pending_verifier_job
 
 
 def inspect_headless_darwin_recovery(recording, *, config_path=None):
@@ -35,6 +35,11 @@ def _next_boundary(recording, snapshot):
         return "replay", "The saved answer can be reopened offline.", resume
 
     if proof := pending_verifier_job(recording):
+        if (snapshot.get("pending_tool_hook") or {}).get("verifier_job") == proof["id"]:
+            command = ["wairu", "turn", "skip-hook", ident, "--at", cursor]
+            return "review_hook", "The verifier shell finished. Review its interrupted post-tool hook before skipping it.", command
+        if recording.extra.get(VERIFIER_POST_HOOK) and not recording.has_skipped_verifier_hook(proof["id"]):
+            return "resume", "The verifier shell finished. Resume uses its original post-tool hook.", resume
         try:
             state = DarwinVerifierJob(recording, proof).status()
         except (OSError, ValueError, sqlite3.Error):

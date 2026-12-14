@@ -111,7 +111,7 @@ class DarwinEditGate:
             nonlocal deferred
             if extra.get("pending_verifier") is False and (report := extra.get("check_report", {}).get("checkpoint")) is not None:
                 verdict = self.verdict_for(candidate, report, verifier.report["command_sha256"])
-                if post_hook and self.recording.extra.get("pending_verifier"):
+                if post_hook and self.recording.extra.get("pending_verifier") and "pending_tool_hook" not in extra:
                     # A native exit can precede the return from an observational hook.
                     # Leave the effect unresolved across that interval.
                     deferred = verdict

@@ -732,6 +732,105 @@ def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, b
     assert ledger.read_text() == "verified\n"
 
 
+@pytest.mark.parametrize("boundary", ["due", "started", "settled"])
+def test_recorded_darwin_recovers_a_supervised_verifier_with_a_post_hook(tmp_path, boundary):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    ledger, observer, barrier = (tmp_path / name for name in ("verification", "hook.jsonl", "checkpoint"))
+    verifier = tmp_path / "verify.py"
+    verifier.write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(ledger)!r}).open('a') as out: print('verified', file=out)\n"
+    )
+    hook = tmp_path / "observe.py"
+    hook.write_text(
+        "import json, os, sys\nfrom pathlib import Path\n"
+        "result = json.load(sys.stdin)\n"
+        "result['risk'] = os.environ['WAIRU_TOOL_RISK']\n"
+        f"with Path({str(observer)!r}).open('a') as out: print(json.dumps(result), file=out)\n"
+    )
+    cli = [sys.executable, "-IB", "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+from wairu.sessions.hooks import HookRunner
+
+checkpoint_original = DarwinRecording.checkpoint
+hook_original = HookRunner.observe_post_tool
+marker = Path({str(barrier)!r})
+
+async def checkpoint(self, *, extra, **kwargs):
+    await checkpoint_original(self, extra=extra, **kwargs)
+    if ({boundary!r} == "due" and extra.get("verifier_post_hook")
+            or {boundary!r} == "settled" and extra.get("terminal_verified")):
+        marker.touch()
+        await asyncio.sleep(30)
+
+async def observe(self, *args):
+    outcome = await hook_original(self, *args)
+    if {boundary!r} == "started":
+        marker.touch()
+        await asyncio.sleep(30)
+    return outcome
+
+DarwinRecording.checkpoint = checkpoint
+HookRunner.observe_post_tool = observe
+main()
+"""]
+    provider = Script()
+    provider.answer = lambda body: ("1. Answer the fixture." if "strategic planning agent" in json.dumps(body)
+                                    else "Final Answer: The synthesized answer.")
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        original = profile.read_text() + (
+            "\nheadless_cycle_timeout_seconds = 140\n[wairu.hooks]\n"
+            f"post_tool = {json.dumps([sys.executable, str(hook)])}\n"
+        )
+        profile.write_text(original)
+        turn = cut(workspace, env, profile, [
+            "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
+            "--require-check", shlex.join([sys.executable, "-B", str(verifier)]), "-p", "Answer the fixture.",
+        ], barrier.is_file, cli=cli)
+        assert ledger.read_text() == "verified\n"
+        count = len(provider.requests)
+        recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
+        assert recovery.returncode == 0, recovery.stderr
+        snapshot = json.loads(recovery.stdout)
+        assert snapshot["verifier_job_id"]
+        resume = ("--resume-turn", turn, "--output-format", "json")
+        if boundary == "due":
+            assert snapshot["verifier_hook_due"] and snapshot["recovery"]["kind"] == "resume"
+            profile.write_text(original + "timeout = 9\n")
+            refused = invoke(workspace, env, profile, *resume)
+            assert refused.returncode == 1 and "original post-tool hook" in refused.stderr
+            assert not observer.exists()
+            profile.write_text(original)
+        else:
+            assert observer.is_file()
+            if boundary == "started":
+                assert snapshot["pending_tool_hook"]["verifier_job"] == snapshot["verifier_job_id"]
+                assert snapshot["recovery"]["kind"] == "review_hook"
+                refused = invoke(workspace, env, profile, *resume)
+                assert refused.returncode == 1 and "hook for run_command has an unknown outcome" in refused.stderr
+                skipped = invoke(workspace, env, profile, "turn", "skip-hook", turn, "--at", str(snapshot["through_seq"]))
+                assert skipped.returncode == 0 and json.loads(skipped.stdout)["outcome"] == "unknown"
+            else:
+                assert snapshot["recovery"]["kind"] == "replay"
+            profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+        resumed = invoke(workspace, env, profile, *resume)
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        payload = json.loads(resumed.stdout)
+        assert payload["required_check"]["status"] == "passed" and payload["required_check"]["exit_code"] == 0
+        assert payload["usage"]["model_attempts"] == len(provider.requests) == count and not provider.failures
+        replay = invoke(workspace, env, profile, *resume)
+        assert replay.returncode == 0 and json.loads(replay.stdout) == payload
+    [observed] = [json.loads(line) for line in observer.read_text().splitlines()]
+    assert observed["success"] is True and observed["tool"] == "run_command"
+    assert snapshot["verifier_job_id"] in observed["result"]
+    assert ledger.read_text() == "verified\n"
+
+
 def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_path):
     workspace = tmp_path / "checkout"
     workspace.mkdir()

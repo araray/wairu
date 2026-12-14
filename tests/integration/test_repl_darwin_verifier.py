@@ -377,7 +377,7 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
 
 @pytest.mark.parametrize("boundary", [
     "repair", "approval-cut", "exit-cut", "failed-exit-cut", "stale", "denied", "partial",
-    "queued-job", "queued-stale-job", "job-exit", "failed-job-exit", "restored-job",
+    "queued-job", "queued-stale-job", "job-exit", "failed-job-exit", "restored-job", "post-hook-due",
 ])
 def test_recorded_darwin_verifies_exact_named_edits_before_synthesis(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
@@ -408,7 +408,7 @@ def test_recorded_darwin_verifies_exact_named_edits_before_synthesis(tmp_path, m
     repairing = boundary in ("repair", "failed-exit-cut", "failed-job-exit")
     queued = boundary in ("queued-job", "queued-stale-job")
     job_cut = queued or boundary in ("job-exit", "failed-job-exit", "restored-job")
-    exit_cut = job_cut or boundary in ("exit-cut", "failed-exit-cut")
+    exit_cut = job_cut or boundary in ("exit-cut", "failed-exit-cut", "post-hook-due")
     start = [str(entry)]
     if exit_cut:
         cut_status = "superseded" if boundary == "restored-job" else "failed" if repairing else "passed"
@@ -424,7 +424,8 @@ async def checkpoint(self, *, extra, **kwargs):
         Path({str(cut)!r}).touch()
         await asyncio.sleep(30)
     await write(self, extra=extra, **kwargs)
-    if ({queued!r} and extra.get("pending_verifier")) or (not {job_cut!r} and at_exit):
+    if (({queued!r} and extra.get("pending_verifier")) or (not {job_cut!r} and at_exit)
+            or ({boundary!r} == "post-hook-due" and extra.get("verifier_post_hook"))):
         Path({str(cut)!r}).touch()
         await asyncio.sleep(30)
 DarwinRecording.checkpoint = checkpoint
@@ -487,6 +488,14 @@ repl_record_turns = true
 repl_max_iterations = 6
 repl_finish_on_verified_edits = ["first.txt", "second.txt"]
 """)
+        if boundary == "post-hook-due":
+            hook = tmp_path / "observe.py"
+            hook.write_text(
+                "import os, sys\nfrom pathlib import Path\n"
+                "if os.environ['WAIRU_TOOL_NAME'] == 'run_command':\n"
+                f"    with Path({str(tmp_path / 'hook.jsonl')!r}).open('a') as out: out.write(sys.stdin.read() + '\\n')\n"
+            )
+            profile.write_text(profile.read_text() + f"\n[wairu.hooks]\npost_tool = {json.dumps([sys.executable, str(hook)])}\n")
         options = ["--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "verify-named-edits"]
         with Peer([*start, *options, "--require-check", command], env, workspace, 60, tmp_path / "original.log") as peer:
@@ -533,6 +542,8 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
         if boundary == "approval-cut" or exit_cut:
+            if boundary == "post-hook-due":
+                assert not (tmp_path / "hook.jsonl").exists()
             if boundary in ("exit-cut", "job-exit"):
                 profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
             if boundary == "restored-job":
@@ -544,6 +555,9 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
                 (workspace / "second.txt").write_text("OWNER CHANGED BEFORE RESTART\n")
             with Peer([str(entry), *options], env, workspace, 45, tmp_path / "resumed.log") as peer:
                 peer.terminal(b"Enter sends")
+                if boundary == "post-hook-due":
+                    peer.send(b"/recovery\r")
+                    peer.terminal(b"The verifier shell finished")
                 peer.send(b"/resume-turn\r")
                 if boundary == "queued-stale-job":
                     peer.terminal(b"The named edits changed before the queued Darwin verifier could start")
@@ -572,6 +586,9 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
         "repair": ["WRONG", "READY"], "failed-exit-cut": ["WRONG", "READY"],
         "approval-cut": ["READY"], "exit-cut": ["READY"], "stale": [], "denied": [],
         "queued-job": ["READY"], "queued-stale-job": ["READY"], "job-exit": ["READY"], "failed-job-exit": ["WRONG", "READY"],
-        "restored-job": ["READY"],
+        "restored-job": ["READY"], "post-hook-due": ["READY"],
     }
     assert (ledger.read_text().splitlines() if ledger.exists() else []) == grades[boundary]
+    if boundary == "post-hook-due":
+        [observed] = [json.loads(line) for line in (tmp_path / "hook.jsonl").read_text().splitlines()]
+        assert observed["success"] is True and observed["tool"] == "run_command"
