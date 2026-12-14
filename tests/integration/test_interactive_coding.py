@@ -2043,8 +2043,8 @@ main()
         env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
         config = Path(flags[1])
         original = config.read_text()
-        jobs_profile = "\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\ndetach_after_seconds=1\n"
-        config.write_text(original + (jobs_profile if backend == "avui" else ""))
+        jobs_profile = "\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\ndetach_after_seconds=1\n" if backend == "avui" else ""
+        config.write_text(original + jobs_profile)
         profile = [*flags[:2], "run", "--engine", "lite", "--record-turns", "--session", "owner",
                    "--provider", "deepseek", "--model", fixture.MODEL]
         profile += ["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"]
@@ -2083,11 +2083,11 @@ main()
         assert (finished["id"], finished["state"], finished["returncode"]) == (running[0]["id"], "exited", 0)
         turn.load()
         assert not turn.results and len(model.requests) == 1
-        config.write_text(original + "supervise_required_check=false\n")
+        config.write_text(original + "supervise_required_check=false\n" + jobs_profile)
         cli = Path(sys.executable).with_name("wairu")
         with Peer([str(cli), *profile, "--resume-turn", turn.id], env, project, 60, tmp_path / "resume.log") as peer:
             peer.terminal(b"The original check exited successfully.")
-            peer.send(b"/quit\r")
+            peer.send(b"/quit --after-turn\r" if backend == "avui" else b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
     turn.load()
     assert (project / "checked").read_text() == "once\n"
