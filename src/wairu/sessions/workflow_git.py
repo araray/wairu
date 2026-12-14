@@ -116,12 +116,15 @@ def bind_review_git_head(workspace, record):
 async def read_review_git_blob(source, revision):
     """Verify the approved object without opening any working-tree file."""
     repo = Path(source["repository"])
-    if await _checkout(repo) != {"repository": source["repository"], "git_dir": source["git_dir"]}:
-        raise ValueError("The approved Git checkout changed")
     blob = source["blob"]
     if not _OID.fullmatch(blob):
         raise ValueError("Invalid approved Git blob identifier")
-    content = await read_git_output(repo, "cat-file", "blob", blob, limit=SOURCE_LIMIT)
+    try:
+        content = await read_git_output(
+            repo, "--git-dir", source["git_dir"], "cat-file", "blob", blob, limit=SOURCE_LIMIT,
+        )
+    except ValueError as exc:
+        raise ValueError("The approved Git blob is unavailable") from exc
     if _blob_revision(blob, content) != revision:
         raise ValueError("The numbered read differs from the approved Git blob")
     return content

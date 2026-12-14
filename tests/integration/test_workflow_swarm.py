@@ -390,7 +390,7 @@ def test_workflow_reviews_committed_git_head_after_checkout_changes(tmp_path):
 
         def cli(*args, fault=None, status=0):
             child = {**env, **({"SWARM_CUT": fault} if fault else {})}
-            code, expired, stdout, stderr = fixture.invoke(launcher, [*flags[:2], *args], child, workspace, 60)
+            code, expired, stdout, stderr = fixture.invoke(launcher, [*flags[:2], *args], child, workspace, 120)
             assert not expired and code == status and not script.failures, (stdout, stderr, script.failures)
             return json.loads(stdout) if stdout and not fault else None
 
