@@ -180,6 +180,10 @@ def read_member_route(record: dict) -> WorkerRoute:
     raise ValueError("Invalid swarm member route record")
 
 
+def workflow_review_route_records(review):
+    return review.get("member_routes", [review["route"]] * len(review["files"]))
+
+
 async def verify_worker_efforts(client, routes) -> None:
     """Confirm provider-listed levels before writing a new swarm admission."""
     required = {

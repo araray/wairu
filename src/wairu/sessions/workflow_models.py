@@ -15,6 +15,7 @@ from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 from wairu.sessions.swarm_routes import (
     MemberRoute,
     canonical_worker_route,
+    read_member_route,
     split_worker_route,
     worker_grant,
 )
@@ -84,6 +85,13 @@ def _check_effort(client, instance, model, effort):
         raise ValueError(f"Choose an effort supported by {instance}:{model} ({', '.join(choices)}).")
 
 
+def workflow_output_limit(ledger, budget, output_tokens):
+    limit = min(output_tokens, ledger.status(budget)["output_token_limit"])
+    if type(limit) is not int or not 1 <= limit <= MAX_OUTPUT_TOKENS:
+        raise ValueError("Choose a supported workflow output-token cap")
+    return limit
+
+
 def enroll_model(
     client,
     ledger: BudgetLedger,
@@ -92,26 +100,35 @@ def enroll_model(
     output_tokens: int,
     *,
     scheduled: bool = False,
+    review_route: dict | None = None,
 ) -> dict:
     from llmcore.exceptions import LLMCoreError
+    from llmcore.routing.models import Target
 
     _require_client(client)
     if scheduled:
         require_guarded_chat(client, stream=True, scheduled=True)
     instance, model, effort = route_parts(route)
-    output_limit = min(output_tokens, ledger.status(budget)["output_token_limit"])
-    if type(output_limit) is not int or not 1 <= output_limit <= MAX_OUTPUT_TOKENS:
-        raise ValueError("Choose a supported workflow output-token cap")
+    output_limit = workflow_output_limit(ledger, budget, output_tokens)
     try:
-        selected = client.preview_chat_target(
-            f"{instance}:{model}#{instance}",
-            guarded_output_tokens=output_limit,
-            guarded_stream=True,
-        )
-        if selected.instance != instance or selected.model != model or not selected.provider:
-            raise ValueError("The selected workflow route cannot be pinned")
-        destination = checked_destination(client, selected.spec())
-        _check_effort(client, instance, model, effort)
+        if review_route is not None:
+            pinned = read_member_route(review_route)
+            if (not isinstance(pinned, MemberRoute) or pinned.grant != worker_grant(instance, model, effort)
+                    or pinned.instance != instance or not pinned.destination_revision
+                    or (pinned.openrouter_quote and pinned.openrouter_quote["output_limit"] != output_limit)):
+                raise ValueError("The workflow review default differs from its pinned route or output cap")
+            selected = Target(provider=pinned.provider, instance=instance, model=model)
+            destination = pinned.destination_revision
+        else:
+            selected = client.preview_chat_target(
+                f"{instance}:{model}#{instance}",
+                guarded_output_tokens=output_limit,
+                guarded_stream=True,
+            )
+            if selected.instance != instance or selected.model != model or not selected.provider:
+                raise ValueError("The selected workflow route cannot be pinned")
+            destination = checked_destination(client, selected.spec())
+            _check_effort(client, instance, model, effort)
         if effort is not None:
             selected = selected.with_params(effort=effort)
     except LLMCoreError as exc:

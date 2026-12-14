@@ -10267,6 +10267,37 @@ export identifies each specialist and its revision. Every reviewer has
 only the numbered reader for its assigned revision. Roles that require
 another tool or a managed worktree are rejected during planning.
 
+#### Choose model routes for workflow reviewers
+
+Use a common `route` for the review step or a `member_routes` list for
+individual files. A `null` entry uses `--model-route`. Each explicit
+route accepts the same `INSTANCE:MODEL?effort=LEVEL` syntax as
+`--model-route`, including slash-qualified model names.
+
+```yaml
+arguments:
+  description: Review the parser and its tests.
+  prompt_template: Inspect {{item}} and cite the strongest finding.
+  items: [src/parser.py, tests/test_parser.py]
+  member_routes: [null, "openrouter:thinkingmachines/inkling-2-mini"]
+```
+
+Grant each additional route when you preview, open, or schedule the
+workflow. Use model IDs and configured instances that support guarded
+tool calls in your profile.
+
+```sh
+wairu workflow open team/review \
+  --model-route 'deepseek:deepseek-chat?effort=none' \
+  --review-route 'openrouter:thinkingmachines/inkling-2-mini' \
+  --budget "$budget"
+```
+
+The offer shows the route for each file. All reviewers draw from the same
+budget and follow the Swarm's capacity limits. A changed destination
+blocks a fresh batch. A settled report can be reopened offline with its
+original route assignments.
+
 #### Trace a workflow review and its recovery
 
 Pass an existing directory as `--worker-trace-dir` when running or resuming

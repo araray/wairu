@@ -373,6 +373,7 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
     version = plan_version(
         plan["steps"], model="model" in plan, jobs=jobs, program_owner=owner, program_editor=editor_mode,
         council=plan.get("council"), swarm_review=plan.get("swarm_review"), review_roles=plan.get("review_roles"),
+        review_routes=plan.get("review_routes"),
     )
     if plan.get("version") != version or plan.get("sha256") != contract_digest(
         {k: v for k, v in plan.items() if k != "sha256"}
@@ -1081,6 +1082,7 @@ class Workflows:
                 request = await asyncio.to_thread(
                     prepare_review, host, arguments, plan["model"], discovery=discovery, expected_revisions=pins,
                     profile=plan.get("swarm_review"), review_roles=plan.get("review_roles"),
+                    review_routes=plan.get("review_routes"),
                 )
             elif tool == PRESENT:
                 request = await asyncio.to_thread(prepare_present, host, arguments)

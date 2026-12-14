@@ -117,6 +117,7 @@ from wairu.sessions.swarm_routes import (
     swarm_route_digest,
     verify_worker_efforts,
     worker_grant,
+    workflow_review_route_records,
 )
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import (
@@ -1769,14 +1770,15 @@ class LocalSwarm:
                         routes = [replace(route, destination_revision=checked_destination(self.dispatcher._llmcore, route.target))
                                   for route in routes]
                     if workflow_review:
-                        bound = read_member_route(workflow_review["route"])
-                        if not isinstance(bound, MemberRoute) or any(
-                            not isinstance(route, MemberRoute) or route.record() != {
-                                key: value for key, value in bound.record().items() if key != "destination_revision"
-                            } for route in routes
+                        pinned = [read_member_route(record) for record in workflow_review_route_records(workflow_review)]
+                        if len(pinned) != len(routes) or any(
+                            not isinstance(route, MemberRoute) or not isinstance(bound, MemberRoute)
+                            or replace(bound, destination_revision=route.destination_revision, openrouter_quote=None) != route
+                            or (route.destination_revision and route.destination_revision != bound.destination_revision)
+                            for route, bound in zip(routes, pinned, strict=True)
                         ):
                             raise ValueError("The workflow review route changed")
-                        routes = [bound] * len(routes)
+                        routes = pinned
                 elif items and (_parent_tool_step is not None or (
                     _parent_effect is None and _operator_submission is None and not _wake_request
                     and provider_tool_active()

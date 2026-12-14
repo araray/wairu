@@ -12,6 +12,7 @@ from wairu.plugins.rune_catalog import PLUGIN_RUNE_PREFIX
 from wairu.plugins.text_edits import byte_revision, file_revision
 from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_pool import checked_destination
+from wairu.sessions.spending import prepare_managed_coding_quote
 from wairu.sessions.swarm_parent import recorded_swarm_result, workflow_swarm_effect
 from wairu.sessions.swarm_reads import read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
@@ -25,12 +26,14 @@ from wairu.sessions.swarm_roles import (
 )
 from wairu.sessions.swarm_routes import (
     SWARM_SCOPED_ROLES_VERSION,
+    canonical_worker_route,
     read_member_route,
     split_worker_route,
+    workflow_review_route_records,
 )
 from wairu.sessions.workflow_artifacts import read_workflow_source
 from wairu.sessions.workflow_models import workflow_member_route
-from wairu.sessions.workflow_plan import READ
+from wairu.sessions.workflow_plan import READ, REVIEW_SELECTORS
 from wairu.sessions.workflow_review_policy import (
     DEFAULT_REPORT_BYTES,
     DEFAULT_REVIEW_MEMBERS,
@@ -85,10 +88,32 @@ def enroll_review_roles(runtime, host, selectors):
     }
 
 
+async def enroll_review_route(client, grant, output_limit):
+    from llmcore.exceptions import LLMCoreError
+
+    from wairu.plugins.builtin.subagents import SubagentsPlugin
+
+    instance, model, effort = split_worker_route(grant)
+    try:
+        route = await asyncio.to_thread(
+            SubagentsPlugin.preview_direct_member_route, client, grant, output_limit, guarded_stream=True,
+        )
+        if route.instance != instance:
+            raise ValueError("The workflow reviewer route resolved away from its configured instance")
+        if not route.destination_revision:
+            route = replace(route, destination_revision=checked_destination(client, route.target))
+        if route.provider == "openrouter":
+            quote = await prepare_managed_coding_quote(client.get_provider(instance), model, output_limit, effort)
+            route = replace(route, openrouter_quote=quote.record())
+    except LLMCoreError as exc:
+        raise ValueError(f"The workflow reviewer route {grant!r} could not be pinned") from exc
+    return route.record()
+
+
 def prepare_review(
     host, arguments: dict, authority: dict, *, discovery: dict | None = None,
     expected_revisions: dict[str, str] | None = None,
-    profile: dict | None = None, review_roles: dict | None = None,
+    profile: dict | None = None, review_roles: dict | None = None, review_routes: dict | None = None,
 ) -> dict:
     from wairu.plugins.swarm import expand_swarm_prompts
 
@@ -107,6 +132,16 @@ def prepare_review(
     wanted = json.dumps(arguments, ensure_ascii=False)
     if len(wanted.encode()) > 16 * 1024:
         raise ValueError("The workflow review description, prompts and files exceed 16 KiB")
+    routes = [None] * len(items)
+    if review_routes is not None:
+        default = workflow_member_route(authority)
+        selectors = arguments.get("member_routes", [arguments.get("route")] * len(items))
+        if len(selectors) != len(items):
+            raise ValueError("member_routes must align with the resolved review roster")
+        grants = [default.grant if selector is None else canonical_worker_route(selector) for selector in selectors]
+        if any(grant not in review_routes for grant in grants):
+            raise ValueError("The workflow has no pinned binding for a selected reviewer route")
+        routes = [review_routes[grant] for grant in grants]
     system = _review_system()
     packets = [None] * len(items)
     role_manifest = None
@@ -125,9 +160,9 @@ def prepare_review(
             role_manifest = {"version": version, **freeze_roles(packets, system, [(_review_reader(host), None)])}
     if profile is not None:
         minimum_report = [
-            {**_member_row(i, f"{'0' * 32}/{i}", item, True, ["0" * 64], "", packet),
+            {**_member_row(i, f"{'0' * 32}/{i}", item, True, ["0" * 64], "", packet, binding),
              "confirmed_reads": _READ_RECEIPT_LIMIT}
-            for i, (item, packet) in enumerate(zip(items, packets, strict=True), 1)
+            for i, (item, packet, binding) in enumerate(zip(items, packets, routes, strict=True), 1)
         ]
         if len(_report_json(minimum_report).encode()) > profile["report_bytes"]:
             raise ValueError("Increase workflow_report_bytes to include every reviewer's file and read receipt")
@@ -147,7 +182,7 @@ def prepare_review(
             origin = "ranked search" if discovery and "index" in discovery else "committed Git"
             raise ValueError(f"A workflow review file differs from its {origin} revision: {item!r}")
         files.append({"path": str(path), "revision": digest})
-    route = workflow_member_route(authority)
+    route = read_member_route(routes[0]) if review_routes is not None else workflow_member_route(authority)
     policy = host.swarm_policy if profile is None else {
         "max_parallel": profile["max_parallel"],
         "max_iterations_per_child": profile["max_iterations_per_child"],
@@ -155,12 +190,12 @@ def prepare_review(
         "reader_allowed": True,
     }
     return {
-        "arguments": {key: value for key, value in arguments.items() if key not in {"role", "member_roles"}},
+        "arguments": {key: value for key, value in arguments.items() if key not in REVIEW_SELECTORS},
         "review": {
             "files": files,
             "route": route.record(),
             "budget": authority["budget"],
-            "target": authority["target"],
+            "target": authority["target"] if review_routes is None else route.target,
             "store": authority["store"],
             "output_limit": authority["output_limit"],
             "system": system,
@@ -170,6 +205,7 @@ def prepare_review(
             **({PEER_WAIT: profile[PEER_WAIT]} if profile is not None and PEER_WAIT in profile else {}),
             **({"discovery": discovery} if discovery else {}),
             **({"role_manifest": role_manifest} if role_manifest else {}),
+            **({"member_routes": routes} if review_routes is not None else {}),
         },
     }
 
@@ -196,7 +232,9 @@ async def _local_swarm(client, journal, parent, host, review, *, worker_capture=
     plugin.configure_parent(dispatcher=dispatcher, provider=provider, model=model)
     swarm = LocalSwarm(dispatcher, plugin, journal=journal, worker_capture=worker_capture)
     swarm.set_enabled(
-        True, budget_id=review["budget"], routes=[review["route"]["grant"]], guarded_streams=True
+        True, budget_id=review["budget"],
+        routes=list(dict.fromkeys(record["grant"] for record in workflow_review_route_records(review))),
+        guarded_streams=True,
     )
     return swarm
 
@@ -250,12 +288,12 @@ async def run_review(client_factory, journal, workspace, host, run_id, step, cal
                         )
                     _, sealed = await observe()
             else:
-                if (
-                    checked_destination(client, read_member_route(review["route"]).target)
-                    != review["route"]["destination_revision"]
-                ):
+                bindings = {record["grant"]: read_member_route(record) for record in workflow_review_route_records(review)}
+                if any(checked_destination(client, route.target) != route.destination_revision
+                       for route in bindings.values()):
                     return {"state": "failed", "reason": "swarm_destination_changed"}
-                outcome = await swarm.run(**request["arguments"], _parent_effect=effect)
+                models = {"member_models": [record["grant"] for record in review["member_routes"]]} if "member_routes" in review else {}
+                outcome = await swarm.run(**request["arguments"], **models, _parent_effect=effect)
                 admitted, sealed = await observe()
                 if not admitted:
                     return {
@@ -287,7 +325,7 @@ def _report_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def _member_row(ordinal, identifier, item, ok, proofs, summary, packet):
+def _member_row(ordinal, identifier, item, ok, proofs, summary, packet, route):
     text = summary.encode()
     row = {
         "ordinal": ordinal, "id": identifier, "item": item, "ok": ok, "read_receipts": proofs,
@@ -297,6 +335,8 @@ def _member_row(ordinal, identifier, item, ok, proofs, summary, packet):
         row["role"] = {key: packet[key] for key in ("id", "name", "version", "sha256")}
         if persona := packet.get("persona"):
             row["role"]["persona"] = {key: persona[key] for key in ("id", "name", "revision", "sha256")}
+    if route:
+        row["route"] = {key: route[key] for key in ("grant", "provider", "instance")}
     return row
 
 
@@ -328,6 +368,7 @@ def _compact_report(members, limit):
 def _report(journal, workspace, review, sealed, recovered):
     batch = sealed["batch_id"]
     roles = review.get("role_manifest")
+    routes = review.get("member_routes")
     members = []
     for member in sorted(sealed.get("members", []), key=lambda row: row["ordinal"]):
         ordinal = member["ordinal"]
@@ -343,7 +384,8 @@ def _report(journal, workspace, review, sealed, recovered):
             and row["revision"] == binding["revision"]
         ]
         members.append(_member_row(ordinal, member["id"], member["item"],
-                                   bool(member.get("ok") and proofs), proofs, str(member.get("summary", "")), role))
+                                   bool(member.get("ok") and proofs), proofs, str(member.get("summary", "")), role,
+                                   routes[ordinal - 1] if routes is not None else None))
     limit = review.get("report_bytes", DEFAULT_REPORT_BYTES)
     text = _report_json(members)
     if "report_bytes" in review and len(text.encode()) > limit:

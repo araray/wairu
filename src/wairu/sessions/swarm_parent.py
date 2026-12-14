@@ -259,6 +259,8 @@ def workflow_parent_start(db, receipt, effect, opened):
 
 
 def _check_workflow_batch(effect, opened, request):
+    from wairu.sessions.swarm_routes import workflow_review_route_records
+
     run, step, call_id = effect["workflow"], effect["step"], effect["call_id"]
     if effect != workflow_swarm_effect(run, step, call_id, request):
         raise ValueError("Swarm batch differs from the approved workflow request")
@@ -267,7 +269,7 @@ def _check_workflow_batch(effect, opened, request):
         any(opened.get(key) != value for key, value in request["arguments"].items())
         or opened.get("budget_id") != review["budget"]
         or opened.get("wait_for_peer_reservations", False) != review.get("wait_for_peer_reservations", False)
-        or opened.get("member_routes") != [review["route"]] * len(opened["items"])
+        or opened.get("member_routes") != workflow_review_route_records(review)
         or any(
             key in opened for key in (
                 "steering", "peer_messages", "peer_group", "worktree_binding", "fork", "continuations", "worker_compaction",

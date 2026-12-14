@@ -184,6 +184,9 @@ def _approval_body(step: str, tool: str, record: dict) -> str:
                 else:
                     name = "Standard reviewer"
                 heading += f"\n{name} · {seats}"
+        if routes := review.get("member_routes"):
+            for grant, seats in Counter(route["grant"] for route in routes).items():
+                heading += f"\n{grant} · {seats} {'reviewer' if seats == 1 else 'reviewers'}"
         if discovery := review.get("discovery"):
             heading += f"\n{count} discovered files from {discovery['step']}"
     for seat, role in request.get("council", {}).get("roster", {}).get("voter_roles", {}).items():

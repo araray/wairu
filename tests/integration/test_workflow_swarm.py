@@ -18,7 +18,11 @@ import wairu
 from wairu.sessions.journal import SessionJournal, contract_digest
 from wairu.sessions.schedule_rules import format_due
 from wairu.sessions.trace_export import read_trace_report
-from wairu.sessions.workflow_plan import SWARM_BUDGET_WAIT_PLAN_VERSION, SWARM_ROLE_PLAN_VERSION
+from wairu.sessions.workflow_plan import (
+    SWARM_BUDGET_WAIT_PLAN_VERSION,
+    SWARM_ROLE_PLAN_VERSION,
+    SWARM_ROUTE_PLAN_VERSION,
+)
 
 RITUAL = """\
 id: team/review
@@ -106,13 +110,14 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
-@pytest.mark.parametrize(("cut", "scheduled", "roles"), [
-    ("in_flight", False, False),
-    ("saved_reply", False, False),
-    ("saved_reply", True, False),
-    ("saved_reply", False, True),
-], ids=["member-return", "saved-reply", "scheduled-saved-reply", "pinned-role-saved-reply"])
-def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, monkeypatch, cut, scheduled, roles):
+@pytest.mark.parametrize(("cut", "scheduled", "roles", "routes"), [
+    ("in_flight", False, False, False),
+    ("saved_reply", False, False, False),
+    ("saved_reply", True, False, False),
+    ("saved_reply", False, True, False),
+    ("saved_reply", False, True, True),
+], ids=["member-return", "saved-reply", "scheduled-saved-reply", "pinned-role-saved-reply", "pinned-review-routes"])
+def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, monkeypatch, cut, scheduled, roles, routes):
     pytest.importorskip("openai")
     if cut == "saved_reply" and not scheduled:
         pytest.importorskip("avui")
@@ -199,6 +204,13 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
         RITUAL.replace("      exports: [batch", f"        member_roles: [null, {role_id}]\n      exports: [batch")
         if roles else RITUAL
     )
+    alternate = f"deepseek-specialist:{fixture.MODEL}?effort=none"
+    inputs = tmp_path / "inputs.json"
+    if routes:
+        inputs.write_text(json.dumps({"reviewer_route": alternate}))
+        definition = definition.replace(
+            "      exports: [batch", "        member_routes: [null, {input: reviewer_route}]\n      exports: [batch",
+        )
     ritual.write_text(definition)
     harness = tmp_path / "wairu"
     harness.write_text(f"#!{sys.executable}\n" + CLI)
@@ -218,6 +230,11 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
         config.write_text(config.read_text().replace('thinking="disabled"', 'thinking="enabled"'))
         with config.open("a") as stream:
             stream.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
+            if routes:
+                stream.write(
+                    f'\n[providers.deepseek-specialist]\ntype="deepseek"\napi_key="{fixture.KEY}"\n'
+                    f'base_url="{endpoint}/specialist/v1"\ndefault_model="{fixture.MODEL}"\nthinking="enabled"\n'
+                )
             if scheduled:
                 stream.write(
                     f"\n[wairu.daemon]\nsocket_path={json.dumps(str(Path(ipc) / 'wairu.sock'))}\n"
@@ -257,6 +274,12 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
                 "--model-tokens",
                 "50",
             )
+            if routes:
+                authority += ("--inputs", str(inputs))
+                if pin_role:
+                    cli("workflow", "plan", *authority, status=2, error="--review-route")
+                    assert not script.requests
+                authority += ("--review-route", alternate)
             if pin_role:
                 ritual.write_text(definition.replace(f"member_roles: [null, {role_id}]",
                                                       "role: wairu/subagents/roles/worktree-coder"))
@@ -272,7 +295,7 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
                 run = opened["id"]
                 if pin_role:
                     # A new definition with the same name must not affect the ongoing workflow.
-                    assert opened["plan"]["version"] == SWARM_ROLE_PLAN_VERSION
+                    assert opened["plan"]["version"] == (SWARM_ROUTE_PLAN_VERSION if routes else SWARM_ROLE_PLAN_VERSION)
                     role_file.write_text(role_text.replace("PINNED_ROLE", "RETIRED_ROLE"))
                 offered = drive(run)
             record = offered["steps"]["review"]
@@ -292,6 +315,11 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
                 assert [tool["name"] for tool in archived["reader_catalog"]] == ["read_file_lines"]
                 body = _approval_body("review", "swarm.review", record)
                 assert "Standard reviewer · 1" in body and "Evidence specialist 1.0.0 · 1" in body
+                if routes:
+                    pinned = record["request"]["review"]["member_routes"]
+                    assert [route["instance"] for route in pinned] == ["deepseek", "deepseek-specialist"]
+                    assert pinned[0]["destination_revision"] != pinned[1]["destination_revision"]
+                    assert f"deepseek-specialist/{fixture.MODEL}?effort=none · 1" in body
             cli("workflow", "decide", run, record["approval"], "approve")
             return run, record["call_id"]
 
@@ -358,6 +386,11 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
             assert members[1]["role"]["version"] == "1.0.0"
             assert len(members[1]["role"]["sha256"]) == 64
             assert "PINNED_ROLE" not in result["outputs"]["text"]
+        if routes:
+            assert [row["route"]["instance"] for row in members] == ["deepseek", "deepseek-specialist"]
+            for entry in script.requests:
+                assignment = next(row["content"] for row in entry["body"]["messages"] if row["role"] == "user")
+                assert entry["path"].startswith("/specialist/") == ("right.txt" in assignment)
         assert len(script.requests) == 4 and not script.failures
         assert cli("budget", "show", budget, "--attempts")["attempts"] == attempts
         flags = [arg for path in paths for arg in ("--capture", str(path))]
@@ -463,6 +496,14 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
                            ("0" * 64, run, receipts["step.decided"]))
             cli("swarm", "timeline", batch, "--member", "2", *flags, status=2)
 
+        if routes:
+            drifted, batch = offer_review()
+            config.write_text(enrolled_config.replace("/specialist/v1", "/changed/v1"))
+            refused = drive(drifted, status=1)
+            assert refused["steps"]["review"]["reason"] == "swarm_destination_changed"
+            cli("swarm", "status", batch, status=2)
+            assert len(script.requests) == 4
+            config.write_text(enrolled_config)
         stale, batch = offer_review()
         left.write_text("Changed after approval.\n")
         refused = drive(stale, status=1)

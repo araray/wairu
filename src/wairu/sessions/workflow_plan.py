@@ -44,6 +44,7 @@ COUNCIL_POLICY_PLAN_VERSION = 16
 SWARM_PROFILE_PLAN_VERSION = 17
 SWARM_BUDGET_WAIT_PLAN_VERSION = 18
 SWARM_ROLE_PLAN_VERSION = 19
+SWARM_ROUTE_PLAN_VERSION = 20
 COLLECTION_OUTPUTS = {"count": int, "items": list, "text": str}
 MAX_MAPPED_ITEMS = 16
 MAX_MAPPED_CALLS = 128
@@ -87,7 +88,10 @@ REVIEW_ARGUMENTS = {
     "items": {"type": "array", "required": True},
     "role": {"type": "string"},
     "member_roles": {"type": "array"},
+    "route": {"type": "string"},
+    "member_routes": {"type": "array"},
 }
+REVIEW_SELECTORS = {"role", "member_roles", "route", "member_routes"}
 PRESENT_ARGUMENTS = {
     "path": {"type": "string", "required": True},
     "label": {"type": "string"},
@@ -260,7 +264,7 @@ def plan_version(
     steps: list[dict], *, model: bool, jobs: int = 1,
     program_owner: dict | None = None, program_editor: str | None = None, council: dict | None = None,
     swarm_review: dict | None = None,
-    review_roles: dict | None = None,
+    review_roles: dict | None = None, review_routes: dict | None = None,
 ) -> int:
     if type(jobs) is not int or not 1 <= jobs <= MAX_WORKFLOW_JOBS:
         raise ValueError(f"Workflow concurrency must be between 1 and {MAX_WORKFLOW_JOBS}")
@@ -284,6 +288,12 @@ def plan_version(
                 or not isinstance(review_roles["system"], str) or not review_roles["system"].strip()
                 or not isinstance(review_roles["bindings"], dict)):
             raise ValueError("Workflow review roles require a pinned Grimoire catalog")
+    route_steps = any(step["tool"] == REVIEW and {"route", "member_routes"} & step["arguments"].keys() for step in steps)
+    if route_steps or review_routes is not None:
+        if REVIEW not in tools or not model or not isinstance(review_routes, dict) or not review_routes:
+            raise ValueError("Workflow reviewer routes require pinned model grants")
+        return SWARM_ROUTE_PLAN_VERSION
+    if role_steps:
         return SWARM_ROLE_PLAN_VERSION
     if swarm_review is not None:
         return SWARM_BUDGET_WAIT_PLAN_VERSION if PEER_WAIT in swarm_review else SWARM_PROFILE_PLAN_VERSION
@@ -329,26 +339,27 @@ def program_call_limit(steps):
     return limit
 
 
-def _review_selectors(arguments, inputs, graph, dependencies, limit):
-    if "role" in arguments:
-        if "member_roles" in arguments:
-            raise ValueError("Use either role or member_roles in a workflow review")
-        selectors = [arguments["role"]]
-    elif "member_roles" in arguments:
-        selectors = arguments["member_roles"]
+def _review_selectors(arguments, inputs, graph, dependencies, limit, *, field):
+    member_field = f"member_{field}s"
+    if field in arguments:
+        if member_field in arguments:
+            raise ValueError(f"Use either {field} or {member_field} in a workflow review")
+        selectors = [arguments[field]]
+    elif member_field in arguments:
+        selectors = arguments[member_field]
         items = arguments["items"]
         if (not isinstance(selectors, list) or not 1 <= len(selectors) <= limit
                 or (isinstance(items, list) and len(selectors) != len(items))):
-            raise ValueError("member_roles requires one role or null per reviewed file")
+            raise ValueError(f"{member_field} requires one {field} or null per reviewed file")
     else:
         return None
     selected = []
     for value in selectors:
-        if value is None and "member_roles" in arguments:
+        if value is None and member_field in arguments:
             continue
         if ((isinstance(value, dict) and "step" in value)
                 or _value_type(value, inputs, graph, dependencies) is not str):
-            raise ValueError("Workflow reviewer roles must come from the ritual or operator inputs")
+            raise ValueError(f"Workflow reviewer {field}s must come from the ritual or operator inputs")
         selected.append(bound_value(value, inputs, {}))
     return selected
 
@@ -392,6 +403,7 @@ def compile_workflow(
     council: dict | None = None,
     swarm_review: dict | None = None,
     enroll_review_roles=None,
+    enrolled_review_routes: dict | None = None,
     jobs: int = 1,
     discovery_runtime: str | None = None,
     program_runtime: dict | None = None,
@@ -432,7 +444,7 @@ def compile_workflow(
     if council is not None and not any(step["tool"] == COUNCIL for step in graph.values()):
         raise ValueError("Council authority requires a council.review workflow step")
     ranks = {name: index for index, name in enumerate(graph)}
-    review_selectors = None
+    selectors = {}
     for step in graph.values():
         dependencies = set(step["needs"])
         schema = schemas[step["tool"]]
@@ -440,16 +452,15 @@ def compile_workflow(
             _program_arguments(step, tools, inputs, graph, dependencies)
         if "for_each" in step:
             _discovery_roster(step["for_each"], graph, dependencies)
-        if step["tool"] == REVIEW and (choices := _review_selectors(
-            step["arguments"], inputs, graph, dependencies, review_limit,
-        )) is not None:
-            if review_selectors is None:
-                review_selectors = set()
-            review_selectors.update(choices)
+        if step["tool"] == REVIEW:
+            for field in ("role", "route"):
+                choices = _review_selectors(step["arguments"], inputs, graph, dependencies, review_limit, field=field)
+                if choices is not None:
+                    selectors.setdefault(field, set()).update(choices)
         for name, value in (() if step["tool"] == PROGRAM else step["arguments"].items()):
             if "for_each" in step and name == map_argument(step["tool"]):
                 continue
-            if step["tool"] == REVIEW and name in {"role", "member_roles"}:
+            if step["tool"] == REVIEW and name in REVIEW_SELECTORS:
                 continue
             if step["tool"] == REVIEW and name == "items":
                 if isinstance(value, list):
@@ -523,14 +534,34 @@ def compile_workflow(
         sorter.done(*ready)
     maximum_program_calls = program_call_limit(ordered)
     review_roles = None
-    if review_selectors is not None:
+    if "role" in selectors:
         if enroll_review_roles is None:
             raise ValueError("Workflow review roles require the configured Grimoire catalog")
-        review_roles = enroll_review_roles(sorted(review_selectors))
+        review_roles = enroll_review_roles(sorted(selectors["role"]))
+    review_routes = None
+    if "route" in selectors or enrolled_review_routes:
+        from wairu.sessions.swarm_routes import (
+            MemberRoute,
+            canonical_worker_route,
+            read_member_route,
+        )
+        from wairu.sessions.workflow_models import workflow_member_route
+
+        default = workflow_member_route(model).grant
+        wanted = {canonical_worker_route(route) for route in selectors.get("route", ())}
+        wanted.add(default)
+        candidates = enrolled_review_routes or {}
+        if missing := wanted - candidates.keys():
+            raise ValueError(f"Enroll each additional reviewer route with --review-route ({', '.join(sorted(missing))})")
+        review_routes = {grant: candidates[grant] for grant in sorted(wanted)}
+        for grant, packet in review_routes.items():
+            route = read_member_route(packet)
+            if not isinstance(route, MemberRoute) or route.grant != grant or not route.destination_revision:
+                raise ValueError("Workflow reviewer routes require exact native destinations")
     plan = {
         "version": plan_version(
             ordered, model=model is not None, jobs=jobs, program_owner=program_owner, program_editor=program_editor,
-            council=council, swarm_review=swarm_review, review_roles=review_roles,
+            council=council, swarm_review=swarm_review, review_roles=review_roles, review_routes=review_routes,
         ),
         "ritual": ritual.id,
         "ritual_version": ritual.version,
@@ -542,6 +573,7 @@ def compile_workflow(
         **({"council": council} if council is not None else {}),
         **({"swarm_review": swarm_review} if swarm_review is not None else {}),
         **({"review_roles": review_roles} if review_roles is not None else {}),
+        **({"review_routes": review_routes} if review_routes is not None else {}),
         **({"jobs": jobs} if jobs > 1 else {}),
         **({"discovery_runtime": discovery_runtime} if discovery else {}),
         **({"maximum_mapped_calls": maximum_mapped_calls} if maximum_mapped_calls else {}),
