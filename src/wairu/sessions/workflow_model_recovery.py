@@ -80,12 +80,24 @@ async def run_workflow_model(client_factory, writer, step, record, *, recovering
         if grant:
             require_search_grant(db, writer.workspace, grant)
 
-    def revoked_result(state):
+    async def revoked_result(state):
+        def prior_attempts():
+            prior = []
+            with writer.journal.transaction() as db:
+                db.execute("BEGIN")
+                for number in range(1, active["number"]):
+                    attempt = model_attempt_id(call, number)
+                    spending = ledger.attempt_state_in(db, budget, owner, attempt)
+                    if spending in _UNRESOLVED:
+                        prior.append({"attempt": attempt, "attempt_number": number, "spend_state": spending})
+            return prior
+
+        prior = await asyncio.to_thread(prior_attempts) if active["number"] > 1 else []
         return {
-            "state": "unconfirmed" if state in _UNRESOLVED else "failed",
+            "state": "unconfirmed" if state in _UNRESOLVED or prior else "failed",
             "reason": RANKED_SEARCH_REVOKED,
             "service": {"call_id": call, "attempt": active["attempt"], "attempt_number": active["number"],
-                        "spend_state": state},
+                        "spend_state": state, **({"prior_unconfirmed": prior} if prior else {})},
         }
 
     async def search_revoked(outcome):
@@ -138,14 +150,14 @@ async def run_workflow_model(client_factory, writer, step, record, *, recovering
         try:
             sequence = await writer.record(f"model-retry:{step}:{number}", MODEL_RETRY, body, before_insert=authorize)
         except SearchGrantRevoked:
-            return revoked_result(state)
+            return await revoked_result(state)
         active = record["model_attempt"] = {"number": number, "attempt": body["attempt"], "sequence": sequence}
         outcome = await drive(active, send=True)
         if "service" in outcome:
             return outcome
         state = await asyncio.to_thread(ledger.attempt_state, budget, owner, active["attempt"])
     if await search_revoked(outcome):
-        return revoked_result(state)
+        return await revoked_result(state)
     denial = outcome.get("budget_denial")
 
     def may_wait():

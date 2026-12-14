@@ -292,9 +292,10 @@ async def test_scheduled_ranked_workflow_wakes_on_revocation_before_expiry(ranke
     assert (fixture.root / "docs/z.md").read_text().startswith("Draft")
 
 
-@pytest.mark.parametrize("mode", ["budget-wait", "unknown-provider", "saved-reply"])
+@pytest.mark.parametrize("mode", ["budget-wait", "unknown-provider", "saved-reply", "resend-budget"])
 async def test_scheduled_ranked_model_recovers_after_grant_revocation(ranked_workspace, tmp_path, monkeypatch, mode):
     from benchmarks import replacement as native
+    from llmcore.routing.reservations import SpendQuote
     from wairu.cli.commands.workflow import _model_client
     from wairu.sessions.spending import BudgetLedger
     from wairu.sessions.workflow_models import enroll_model
@@ -369,6 +370,17 @@ async def test_scheduled_ranked_model_recovers_after_grant_revocation(ranked_wor
         assert [report async for report in schedule.run_due(drive)] == []
         attempts = ledger.status(budget, attempts=True)["attempts"]
         assert len(script.requests) == len(attempts) == int(admitted) and not script.failures
+        original = waiting["service"]
+        if mode == "resend-budget":
+            amount = ledger.status(budget)["available"] - 1_000
+            ledger.reserve(budget, "other-work", "hold", SpendQuote("fixture", "background", "fixture", amount, 1, 1, 0))
+            parked = await store.run(offer["id"], host, model_client=model_client, model_retry=("ask:1", 1))
+            waiting = parked["steps"]["ask:1"]
+            assert waiting["reason"] == "model_budget_wait"
+            assert waiting["service"]["attempt_number"] == 2 and waiting["service"]["spend_state"] is None
+            assert parked["yielded"]["waiting_budget_funds"] == {budget: waiting["service"]["budget_denial"]["required_nusd"]}
+            assert [report async for report in schedule.run_due(drive)] == []
+            attempts = ledger.status(budget, attempts=True)["attempts"]
 
         revoke_search(grant)
         (resolved,) = [report async for report in schedule.run_due(drive)]
@@ -378,6 +390,10 @@ async def test_scheduled_ranked_model_recovers_after_grant_revocation(ranked_wor
         assert result["state"] == ("unconfirmed" if admitted else "failed")
         assert result["service"]["attempt"] == waiting["service"]["attempt"]
         assert result["service"]["spend_state"] == waiting["service"]["spend_state"]
+        if mode == "resend-budget":
+            assert result["service"]["prior_unconfirmed"] == [{
+                "attempt": original["attempt"], "attempt_number": 1, "spend_state": original["spend_state"],
+            }]
         assert "retry_number" not in result["service"] and "recovery_pending" not in result
         assert resolved["steps"]["ranked"]["collection"] == offer["steps"]["ranked"]["collection"]
         assert ledger.status(budget, attempts=True)["attempts"] == attempts
@@ -388,12 +404,19 @@ async def test_scheduled_ranked_model_recovers_after_grant_revocation(ranked_wor
         snapshot = next(row for row in snapshots if row["type"] == "watch.workflow")
         assert snapshot["steps"][0]["reason"] == "ranked_search_revoked"
         assert "Further provider requests are blocked" in format_workflow_watch(snapshot)
+        if mode == "resend-budget":
+            assert "Earlier model attempt 1" in format_workflow_watch(snapshot)
         assert "--retry-model" not in format_workflow_watch(snapshot)
 
 
-@pytest.mark.parametrize("service", ["council", "swarm-lite", "swarm-darwin"])
-async def test_native_ranked_workflow_checks_grant_on_followup(ranked_workspace, tmp_path, service):
+@pytest.mark.parametrize(("service", "resend_budget"), [
+    ("council", None), ("swarm-lite", None), ("swarm-darwin", None),
+    ("council", "waiting"), ("swarm-lite", "waiting"), ("swarm-darwin", "waiting"), ("swarm-lite", "funded"),
+], ids=("council", "swarm-lite", "swarm-darwin", "council-resend", "swarm-lite-resend", "swarm-darwin-resend",
+        "swarm-lite-resend-funded"))
+async def test_native_ranked_workflow_checks_grant_on_followup(ranked_workspace, tmp_path, service, resend_budget):
     from benchmarks import replacement as native
+    from llmcore.routing.reservations import SpendQuote
     from wairu.cli.commands.workflow import _model_client
     from wairu.config import load_default_config
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
@@ -403,6 +426,7 @@ async def test_native_ranked_workflow_checks_grant_on_followup(ranked_workspace,
     from wairu.sessions.workflow_councils import enroll_council
     from wairu.sessions.workflow_models import enroll_model
     from wairu.sessions.workflow_plan import COUNCIL, compile_workflow
+    from wairu.sessions.workflow_watch import format_workflow_watch, watch_workflow
 
     fixture = ranked_workspace
     store, host = fixture.workflows, fixture.host
@@ -411,6 +435,11 @@ async def test_native_ranked_workflow_checks_grant_on_followup(ranked_workspace,
     grant = fixture.search["search_id"]
     route = f"deepseek:{native.MODEL}"
     darwin = service == "swarm-darwin"
+    release = threading.Event()
+
+    def stall():
+        assert release.wait(45)
+        return None
 
     class Script:
         def __init__(self):
@@ -419,18 +448,24 @@ async def test_native_ranked_workflow_checks_grant_on_followup(ranked_workspace,
 
         def answer(self, body):
             count = len(self.requests)
-            assert count <= (2 if darwin else 1), "Revoked ranked evidence reached the provider"
+            assert count <= 1 + int(darwin) + int(bool(resend_budget)), "Revoked ranked evidence reached the provider"
             if service.startswith("swarm"):
                 assert any("docs/z.md" in (row.get("content") or "") for row in body["messages"])
                 if darwin and count == 1:
                     assert not body.get("tools")
                     return "Plan:\n1. Read the assigned file.\n2. Report its first line.\nReasoning:\nUse the scoped reader."
+                if resend_budget and count == 2 + int(darwin):
+                    assert any("Draft first document." in row["content"] for row in body["messages"] if row["role"] == "tool")
+                    return stall
                 reply = ("read", "read_file_lines", {"path": "docs/z.md"})
             else:
                 assert any("Draft first document." in (row.get("content") or "") for row in body["messages"])
+                if resend_budget and count == 1:
+                    return stall
                 reply = json.dumps({"choice": "accept", "rationale": "The file confirms the draft.",
                                     "strongest_objection": "Check the second line.", "verification": "Read the file."})
-            revoke_search(grant)
+            if not resend_budget:
+                revoke_search(grant)
             return reply
 
     script = Script()
@@ -445,7 +480,10 @@ async def test_native_ranked_workflow_checks_grant_on_followup(ranked_workspace,
                 "revision": 1, "seats": [f"first={route}", f"second={route}"], "order": "fixed", "max_rounds": 3,
             }}}, "ranked")
             async with model_client("deepseek", native.MODEL) as client:
-                authority = enroll_council(client, ledger, preset, runtime_factory(), budget, max_output_tokens=200)
+                authority = enroll_council(
+                    client, ledger, preset, runtime_factory(), budget, max_output_tokens=200,
+                    settings={"workflow_seat_seconds": 4} if resend_budget else None,
+                )
             ritual = parse_ritual({"id": "fixture/ranked", "steps": [ranked_step(fixture, limit=1), step(
                 "review", COUNCIL, {"question": "Accept the draft?", "options": ["accept", "reject"],
                                     "evidence": {"item": True}}, for_each=SOURCE, item_budget_nusd=10**9,
@@ -467,8 +505,76 @@ async def test_native_ranked_workflow_checks_grant_on_followup(ranked_workspace,
                 ) if darwin else None
                 definition = compile_workflow(ritual, {}, host.tools, layer="fixture", runtime=host.digest,
                                               model=authority, discovery_runtime=host.discovery_digest,
+                                              swarm_review={**host.swarm_review_profile, "stream_idle_seconds": 3}
+                                              if resend_budget else None,
                                               enroll_review_engines=enroll_engine)
             review_step = "review"
+        if resend_budget:
+            scheduler = WorkflowSchedules(store)
+            scheduler.create(definition, ScheduleRule(anchor_utc=int(time.time()) - 1), 120)
+
+            async def scheduled(run, cursor):
+                return await store.run(run, host, model_client=model_client, grimoire_runtime=runtime_factory,
+                                       worker_cursor=cursor)
+
+            (opened,) = [report async for report in scheduler.run_due(scheduled)]
+            run = opened["id"]
+            approval = opened["steps"][review_step]["approval"]
+            await store.decide(run, approval, True)
+            try:
+                (parked,) = [report async for report in scheduler.run_due(scheduled)]
+            finally:
+                release.set()
+            old = parked["steps"][review_step]["service"]
+            if service == "council":
+                (original,) = old["unconfirmed"]
+                options = {"council_retry": (review_step, original["started_seq"])}
+            else:
+                assert old["pending_reviewers"] == [{"ordinal": 1, "state": "provider_outcome_unknown"}]
+                options = {"review_retry": (review_step, 1)}
+            amount = ledger.status(budget)["available"] - 1_000
+            ledger.reserve(budget, "other-work", "hold", SpendQuote("fixture", "background", "fixture", amount, 1, 1, 0))
+            count = len(script.requests)
+            waiting = await store.run(run, host, model_client=model_client, grimoire_runtime=runtime_factory, **options)
+            (waiter,) = waiting["steps"][review_step]["service"]["budget_waiting"]
+            denial = waiter["denial"]
+            assert denial["available_nusd"] == 1_000 and len(script.requests) == count
+            assert waiting["yielded"]["waiting_budget_funds"] == {budget: denial["required_nusd"]}
+            assert [report async for report in scheduler.run_due(scheduled)] == []
+
+            revoke_search(grant)
+            if resend_budget == "funded":
+                ledger.transition_reserved(budget, "other-work", "hold", release=True)
+            attempts = ledger.status(budget, attempts=True)["attempts"]
+            assert len(attempts) == count + 1 and sum(row["state"] == "unknown" for row in attempts) == 1
+            (resolved,) = [report async for report in scheduler.run_due(scheduled)]
+            step_blocked = resolved["steps"][review_step]
+            assert step_blocked["reason"] == "ranked_search_revoked" and step_blocked["state"] == "unconfirmed"
+            assert step_blocked["approval"] == approval and not step_blocked.get("recovery_pending")
+            assert not resolved["yielded"].get("waiting_budget_funds")
+            assert ledger.status(budget, attempts=True)["attempts"] == attempts and len(script.requests) == count
+            assert not script.failures and [report async for report in scheduler.run_due(scheduled)] == []
+            if service == "council":
+                assert step_blocked["service"]["unconfirmed"] == [original]
+            else:
+                (earlier,) = step_blocked["service"]["prior_unconfirmed"]
+                assert earlier["ordinal"] == 1 and earlier["turn_id"] == waiter["turn_id"]
+                assert earlier["attempt_sequence"] < waiter["attempt_sequence"]
+                snapshots = []
+                watch_workflow(store, run, snapshots.append, step=review_step, once=True)
+                snapshot = next(row for row in snapshots if row["type"] == "watch.workflow")
+                assert snapshot["steps"][0]["prior_unconfirmed"] == [earlier]
+                assert f"earlier unconfirmed request #{earlier['attempt_sequence']}" in format_workflow_watch(snapshot)
+                if service == "swarm-lite" and resend_budget == "waiting" and os.name == "posix":
+                    await asyncio.to_thread(
+                        run_terminal_case,
+                        [sys.executable, "-B", "-m", "wairu.cli.main", *flags[:2], "workflow", "attach", run],
+                        {**os.environ, "PYTHONPATH": str(WAIRU_IMPORT_ROOT), "TERM": "xterm-256color"},
+                        [(b"Ranked search", b"\x1b[B"), ((b"Further provider requests are blocked", b"earlier unconfirmed request"), b"\x11")],
+                        cwd=fixture.root, dimensions=(33, 126), line_input=False, visible=True,
+                    )
+            return
+
         run = store.open(definition)["id"]
         drive = partial(store.run, run, host, model_client=model_client, grimoire_runtime=runtime_factory)
         waiting = (await drive())["steps"][review_step]

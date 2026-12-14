@@ -1446,10 +1446,11 @@ class Workflows:
             if step["tool"] in {COUNCIL, REVIEW} and grant and await asyncio.to_thread(
                 inactive_search_grants, writer.journal, writer.workspace, (grant,),
             ):
+                service = result["service"]
+                unsent = result["reason"] in {COUNCIL_BUDGET_WAIT, REVIEW_BUDGET_WAIT} and not service.get("prior_unconfirmed")
                 await self._save(
                     writer, outcomes, sid, "finished", reason=_SEARCH_REVOKED,
-                    state="failed" if result["reason"] in {COUNCIL_BUDGET_WAIT, REVIEW_BUDGET_WAIT} else "unconfirmed",
-                    service=result["service"],
+                    state="failed" if unsent else "unconfirmed", service=service,
                 )
                 return
             if any(record.get(key) != value for key, value in result.items()):
@@ -1457,6 +1458,10 @@ class Workflows:
                 await writer.record(f"recovery_pending:{sid}:{writer.tail + 1}", "step.recovery_pending", body)
                 _apply(outcomes, body)
             return
+        if step["tool"] == REVIEW and result.get("reason") == _SEARCH_REVOKED:
+            if prior := record.get("service", {}).get("prior_unconfirmed"):
+                result["state"] = "unconfirmed"
+                result["service"]["prior_unconfirmed"] = prior
         value = result.pop("value", None)
         if value is not None:
             result["outputs"] = {key: value[key] for key in step["exports"]}

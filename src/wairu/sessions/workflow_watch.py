@@ -103,7 +103,10 @@ def _snapshot(store, run_id, step, *, recorded_captures=False):
                 row["recovery_pending"] = True
             if row.get("recovery_pending") or row.get("reason") == RANKED_SEARCH_REVOKED:
                 service = record.get("service", {})
-                for key in ("pending_reviewers", "unconfirmed", "budget_waiting", "authorized_retry", "review_resend"):
+                for key in (
+                    "pending_reviewers", "unconfirmed", "budget_waiting", "authorized_retry", "review_resend",
+                    "prior_unconfirmed",
+                ):
                     if key in service:
                         row[key] = service[key]
                 if "attempt_number" in service:
@@ -195,6 +198,12 @@ def watch_workflow(store, run_id, emit, *, step=None, once=False, recorded_captu
         sleep(1)
 
 
+def format_prior_unconfirmed(attempt):
+    if "ordinal" in attempt:
+        return f"Reviewer {attempt['ordinal']} · earlier unconfirmed request #{attempt['attempt_sequence']}"
+    return f"Earlier model attempt {attempt['attempt_number']} · spend {attempt['spend_state']}"
+
+
 def format_workflow_watch(record):
     from wairu.cli.turn_trace_watch import format_trace_watch
 
@@ -223,6 +232,8 @@ def format_workflow_watch(record):
         lines.append(" · ".join(parts))
         if row.get("reason") == RANKED_SEARCH_REVOKED:
             lines.append(f"    {RANKED_SEARCH_REVOKED_NOTICE}")
+        for attempt in row.get("prior_unconfirmed", ()):
+            lines.append("    " + format_prior_unconfirmed(attempt))
         for member in row.get("pending_reviewers", ()):
             lines.append(f"    Reviewer {member['ordinal']} · {member['state'].replace('_', ' ')}")
         for request in row.get("unconfirmed", ()):

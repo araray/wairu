@@ -39,6 +39,7 @@ from wairu.sessions.tool_artifacts import ArtifactExpired
 from wairu.sessions.trace_follow import start_trace_follow
 from wairu.sessions.workflow_model_recovery import MODEL_BUDGET_WAIT
 from wairu.sessions.workflow_plan import COUNCIL, PATCH, REVIEW
+from wairu.sessions.workflow_watch import format_prior_unconfirmed
 from wairu.sessions.workflows import Workflows
 from wairu.tui.trace_browser import TraceBrowser
 from wairu.tui.trace_timeline_view import TraceTimelineView
@@ -86,6 +87,7 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
     if recovery := record.get("recovery"):
         lines.append("Recovery " + recovery.replace("_", " "))
     service = record.get("service") or {}
+    lines.extend(format_prior_unconfirmed(attempt) for attempt in service.get("prior_unconfirmed", ()))
     selected_retry = service.get("authorized_retry") if record.get("recovery_pending") else None
     if selected_retry:
         lines.append(f"Resend authorized for request #{selected_retry['selected_seq']}")

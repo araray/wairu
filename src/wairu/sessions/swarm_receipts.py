@@ -1023,6 +1023,40 @@ def _mark_saved_draft_checks(journal, workspace, batch, opened, members, source_
                 member["dispatch_state"] = SAVED_DRAFT_CHECK
 
 
+def _unconfirmed_worker_charge(db, worker, generation, charge_ids):
+    placeholders = ",".join("?" for _ in charge_ids)
+    return db.execute(
+        f"""SELECT 1 FROM spend_attempts WHERE budget=? AND owner=? AND state IN ('started','unknown','settled')
+            AND attempt IN ({placeholders}) LIMIT 1""",
+        (worker.budget, worker.owner(generation), *charge_ids),
+    ).fetchone() is not None
+
+
+def _unconfirmed_worker_retry_inputs(db, worker, iteration, step, replacement):
+    """Read charged unanswered requests explicitly replaced at this logical step."""
+    turn = worker.turn_id(iteration)
+    rows = db.execute(
+        """SELECT original.seq, original.body
+           FROM events retry JOIN events original ON original.stream=retry.stream
+             AND original.seq=json_extract(retry.body,'$.attempt_sequence') AND original.kind='attempt.started'
+           WHERE retry.stream=? AND retry.kind='attempt.owner_retry' AND retry.seq<?
+             AND json_extract(retry.body,'$.step')=? AND json_extract(original.body,'$.step')=?
+           ORDER BY original.seq""",
+        (turn, replacement, step, step),
+    )
+    prior = []
+    for row in rows:
+        body = json.loads(row["body"])
+        key = (body.get("completion") or {}).get("key")
+        generation = body.get("worker_generation")
+        if not key or type(generation) is not int or not worker.origin <= generation <= worker.generation:
+            continue
+        charges = worker.route.attempt_ids(key) if isinstance(worker.route, CodingPool) else [key]
+        if _unconfirmed_worker_charge(db, worker, generation, charges):
+            prior.append({"ordinal": worker.member, "turn_id": turn, "attempt_sequence": row["seq"]})
+    return prior
+
+
 def _mark_pending_guarded_replies(
     journal, workspace, batch, opened, members, routes, source_count, *, inspect_interrupted=False,
 ):
@@ -1091,14 +1125,11 @@ def _mark_pending_guarded_replies(
                         and not BudgetLedger(journal, workspace).has_admission(db, worker.budget, charge_ids)):
                     member["budget_wait"] = {"turn_id": worker.turn_id(iteration), "step": step,
                                              "attempt_sequence": attempt["seq"], "denial": denial}
+                    prior = _unconfirmed_worker_retry_inputs(db, worker, iteration, step, attempt["seq"])
+                    if prior:
+                        member["prior_unconfirmed"] = prior
                 continue
-            placeholders = ",".join("?" for _ in charge_ids)
-            charged = db.execute(
-                f"""SELECT 1 FROM spend_attempts WHERE budget=? AND owner=? AND state IN ('started','unknown','settled')
-                    AND attempt IN ({placeholders}) LIMIT 1""",
-                (worker.budget, worker.owner(generation), *charge_ids),
-            ).fetchone()
-            if charged:
+            if _unconfirmed_worker_charge(db, worker, generation, charge_ids):
                 member["pending_guarded_reply"] = {"generation": generation, "attempt_sequence": attempt["seq"], "step": step}
 
 

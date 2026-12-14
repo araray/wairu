@@ -448,6 +448,9 @@ def _review_pending(journal, workspace, call_id, review, admitted, reason):
     ]
     if waiting:
         service["budget_waiting"] = waiting
+        prior = [request for member in roster["members"] for request in member.get("prior_unconfirmed", ())]
+        if prior:
+            service["prior_unconfirmed"] = prior
         if not service["pending_reviewers"] and (not resend or reason == "swarm_result_unconfirmed"):
             reason = REVIEW_BUDGET_WAIT
     return {"state": "running", "reason": reason, "recovery_pending": True, "service": service}
