@@ -329,7 +329,7 @@ def _result(saved: CouncilReview, *, recovered: bool, require_recommendation: bo
         for row in [*seats, *facilitations]
     )
     if saved.seals[-1]["body"]["decision"].get("stop_reason") == RANKED_SEARCH_REVOKED:
-        return {"state": "failed", "reason": RANKED_SEARCH_REVOKED, "service": service}
+        return {"state": "unconfirmed" if unknown else "failed", "reason": RANKED_SEARCH_REVOKED, "service": service}
     if unknown or any(seat["status"] not in {"voted", "abstained"} for seat in seats):
         reason = "council_ballots_incomplete"
         if not unknown and any(seat["status"] == "budget_denied" for seat in seats):
