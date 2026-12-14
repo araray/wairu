@@ -3878,16 +3878,19 @@ class ToolDispatcher:
                 saved_mcp_attempt = previous_attempt
         mcp_catalog_sha256 = None
         mcp_catalog_names = None
+        mcp_catalog_blocked_names = None
         if receipts and receipts.stream_category == "coding":
             from wairu.sessions.mcp_recovery import project_recorded_mcp_catalog
 
             # Tools derived from MCP sources must use the recovered scope too.
-            eligible = (td for td, _ in tool_entries if self._tool_is_advertisable(td))
-            mcp_catalog, excluded = project_recorded_mcp_catalog(eligible, saved_mcp_attempt)
+            mcp_catalog, blocked_mcp, excluded = project_recorded_mcp_catalog(
+                (td for td, _ in tool_entries), saved_mcp_attempt, self._tool_is_advertisable,
+            )
             if excluded:
                 tool_entries = [(td, source) for td, source in tool_entries if td.name not in excluded]
             mcp_catalog_sha256 = contract_digest(mcp_catalog)
             mcp_catalog_names = sorted(mcp_catalog)
+            mcp_catalog_blocked_names = sorted(blocked_mcp)
         skills = None
         skilldocs = self._skilldocs if not receipts or receipts.opened.get("local_skills") == GRIMOIRE_SKILLDOC_PROFILE else None
         if self._local_skills and not planning and not worker_turn and (receipts is None or receipts.opened.get("local_skills")):
@@ -4710,6 +4713,7 @@ class ToolDispatcher:
                             receipts, _round, request_text, system_prompt, chat_options,
                             runtime_digest=runtime_digest, tool_inventory=tool_inventory, mcp_catalog_sha256=mcp_catalog_sha256,
                             mcp_catalog_names=mcp_catalog_names,
+                            mcp_catalog_blocked_names=mcp_catalog_blocked_names,
                             output_redraft=_round == redraft_step and not (worker_turn and worker_turn.checked_summary),
                             review_jobs=review_jobs if any(tool.name == WAIT_SWARM for tool in llmcore_tools or ()) else None,
                             **({"peer_input": peer_input} if peer_input is not None else {}),
@@ -5626,6 +5630,7 @@ class ToolDispatcher:
         *, output_reader: bool, file_reader: bool, runtime_digest: str, peer_input: dict | None = None,
         tool_inventory: list[dict] | None = None, mcp_catalog_sha256: str | None = None,
         mcp_catalog_names: list[str] | None = None,
+        mcp_catalog_blocked_names: list[str] | None = None,
         review_jobs=None, mcp_reader=None, text_reader=None, output_redraft=False,
     ) -> Any:
         """Admit an exact request with its durable feedback projections."""
@@ -6163,6 +6168,8 @@ class ToolDispatcher:
                     **({"tool_inventory": inventory_receipt} if inventory_receipt is not None else {}),
                     **({"mcp_catalog_sha256": mcp_catalog_sha256} if mcp_catalog_sha256 is not None else {}),
                     **({"mcp_catalog_names": mcp_catalog_names} if mcp_catalog_names is not None else {}),
+                    **({"mcp_catalog_blocked_names": mcp_catalog_blocked_names}
+                       if mcp_catalog_blocked_names is not None else {}),
                     **({"observe_results": list(self._observe_result_ids)} if isinstance(receipts, RecordedWorkerTurn) else {}),
                     **({"guarded_input": guarded_input} if guarded_input is not None else {}),
                     **({"feedback_guidance_bytes": feedback_guidance_bytes} if feedback_guidance_bytes else {}),

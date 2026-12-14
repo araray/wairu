@@ -81,7 +81,7 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION, compact_mcp_feedback, valid_mcp_inline_output, valid_mcp_output
-from wairu.sessions.mcp_recovery import MCP_OWNER_RESULT, validate_mcp_owner_result
+from wairu.sessions.mcp_recovery import MCP_OWNER_RESULT, valid_mcp_catalog_names, validate_mcp_owner_result
 from wairu.sessions.process_usage import valid_resource_usage
 from wairu.sessions.required_check import (
     CHECK_FINISH_TURN_VERSIONS,
@@ -1869,13 +1869,16 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded MCP catalog binding")
             if "mcp_catalog_names" in body:
-                from wairu.sessions.mcp_recovery import valid_mcp_catalog_names
-
                 names = body["mcp_catalog_names"]
                 digest = body.get("mcp_catalog_sha256")
                 if (digest is None or not valid_mcp_catalog_names(names)
                         or (not names) != (digest == contract_digest({}))):
                     raise ValueError("Invalid recorded MCP catalog names")
+            if "mcp_catalog_blocked_names" in body:
+                blocked = body["mcp_catalog_blocked_names"]
+                if ("mcp_catalog_names" not in body or not valid_mcp_catalog_names(blocked)
+                        or not set(blocked).isdisjoint(body["mcp_catalog_names"])):
+                    raise ValueError("Invalid recorded blocked MCP catalog names")
             if self.opened.get("compaction") and (
                 not self.context_pressure
                 or body.get("pressure_sequence") != self.pressure_sequence(step)

@@ -26,31 +26,41 @@ def valid_mcp_catalog_names(names):
             and names == sorted(set(names)))
 
 
-def project_recorded_mcp_catalog(definitions, attempt):
-    """Select the recorded membership for the caller's exact runtime check."""
-    current = {
-        tool.name: binding for tool in definitions
-        if isinstance(binding := getattr(getattr(tool, "handler", None), "mcp_contract", None), str)
-    }
-    if not current or not attempt:
-        return current, set()
+def project_recorded_mcp_catalog(definitions, attempt, advertisable):
+    """Select recorded MCP definitions and their eligible bindings."""
+    current = {}
+    blocked = set()
+    for tool in definitions:
+        binding = getattr(getattr(tool, "handler", None), "mcp_contract", None)
+        if isinstance(binding, str):
+            if advertisable(tool):
+                current[tool.name] = binding
+            else:
+                blocked.add(tool.name)
+    observed = current.keys() | blocked
+    if not observed or not attempt:
+        return current, blocked, set()
+    from wairu.sessions.tool_inventory_receipts import saved_catalog_members
+
     names = attempt.get("mcp_catalog_names")
     if names is None:
-        from wairu.sessions.tool_inventory_receipts import saved_catalog_members
-
         names = saved_catalog_members(attempt["tool_inventory"], current)
         if names is None:
-            return current, set()
-    added = current.keys() - set(names)
-    if not added:
-        return current, set()
-    original = {name: binding for name, binding in current.items() if name not in added}
+            return current, blocked, set()
+    eligible = set(names)
+    original = {name: binding for name, binding in current.items() if name in eligible}
     expected = attempt.get("mcp_catalog_sha256")
     # Earlier receipts can propose a subset from their inventory. The
     # dispatcher still has to match the saved digest of the entire runtime.
     if expected is not None and contract_digest(original) != expected:
-        return current, set()
-    return original, added
+        return current, blocked, set()
+    saved_blocked = attempt.get("mcp_catalog_blocked_names")
+    known = (eligible | set(saved_blocked) if saved_blocked is not None
+             else saved_catalog_members(attempt["tool_inventory"], observed, include_blocked=True))
+    added = current.keys() - eligible
+    if known is not None:
+        added.update(observed - known)
+    return original, blocked - added, added
 
 
 def _validate_observation(observation):

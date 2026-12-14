@@ -92,13 +92,16 @@ def _valid_label(value) -> bool:
     return isinstance(value, str) and len(value) <= _LABEL_LIMIT and all(char.isprintable() for char in value)
 
 
-def saved_catalog_members(inventory, names):
-    """Match live names against a complete saved inventory's admitted rows."""
+def saved_catalog_members(inventory, names, *, include_blocked=False):
+    """Match live names against a complete saved inventory."""
     catalog = inventory["catalog"]
     if inventory["counts"]["catalog"] != len(catalog):
         return None
-    admitted = {row["name"] for row in catalog if row["exposure"] in {"prepared", "withheld", "on demand"}}
-    return {name for name in names if _label(name) in admitted}
+    recorded = {
+        row["name"] for row in catalog
+        if include_blocked or row["exposure"] in {"prepared", "withheld", "on demand"}
+    }
+    return {name for name in names if _label(name) in recorded}
 
 
 def _valid_digest(value) -> bool:

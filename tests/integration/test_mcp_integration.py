@@ -701,6 +701,7 @@ original = CodingReceipts.add
 async def add(self, kind, *args, **body):
     if kind == "attempt.started":
         body.pop("mcp_catalog_names", None)
+        body.pop("mcp_catalog_blocked_names", None)
     return await original(self, kind, *args, **body)
 
 CodingReceipts.add = add
@@ -851,6 +852,7 @@ async def add(self, kind, *args, **body):
     if kind == "attempt.started":
         body.pop("mcp_catalog_sha256", None)
         body.pop("mcp_catalog_names", None)
+        body.pop("mcp_catalog_blocked_names", None)
     return await add_event(self, kind, *args, **body)
 
 CodingReceipts.add = add
@@ -893,6 +895,93 @@ main()
             assert all(body["mcp_catalog_names"] == [] and body["mcp_catalog_sha256"] == contract_digest({})
                        for body in recovered_attempts)
         assert local_effect.read_text().splitlines() == ["ran"]
+        assert not calls.exists() and not script.failures
+
+    def test_headless_local_result_survives_mcp_startup_recovery(self, tmp_path):
+        from benchmarks import replacement as fixture
+        from tests.integration.test_repl_route_picker import Script
+
+        pytest.importorskip("openai")
+        import wairu
+
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        calls = tmp_path / "calls.jsonl"
+        offline = calls.with_suffix(".offline")
+        offline.touch()
+        remote_tool = "dynamic__record_message"
+
+        class LocalResult(Script):
+            def answer(self, body):
+                messages = body["messages"]
+                tools = {tool["function"]["name"] for tool in body.get("tools", ())}
+                if any(row["role"] == "user" and row.get("content") == "Check the restored connector."
+                       for row in messages):
+                    assert {remote_tool, "read_mcp_output"} <= tools
+                    assert "dynamic__advance" not in tools
+                    return "The connector is ready."
+                assert "read_mcp_output" not in tools and not any(name.startswith("dynamic__") for name in tools)
+                if result := fixture.native_feedback(messages, "local-check"):
+                    assert result[-1][0] == "reply" and "Exit code: 0" in result[-1][1]
+                    return "The local action ran once."
+                return "local-check", "run_command", {"command": "printf 'ran\\n' >> checked.txt"}
+
+        cut_after_result = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+add_call = CodingReceipts.add_call
+
+async def add(self, kind, step, wire_id, **body):
+    await add_call(self, kind, step, wire_id, **body)
+    if kind == "tool.result" and body["result"]["tool_name"] == "run_command":
+        os._exit(75)
+
+CodingReceipts.add_call = add
+main()
+"""
+        with fixture.serve(script := LocalResult()) as endpoint:
+            env, _ = fixture.configure("wairu", tmp_path, endpoint)
+            env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+            config = tmp_path / "wairu.toml"
+            with config.open("a") as stream:
+                stream.write(
+                    f'\n[wairu.mcp.servers.dynamic]\ncommand = {json.dumps(sys.executable)}\n'
+                    f'args = {json.dumps([str(CATALOG_SERVER), str(calls)])}\n'
+                )
+            entry = Path(sys.executable).with_name("wairu")
+            root = ["--config", str(config)]
+            options = ["--engine", "lite", "--provider", "deepseek", "--model", fixture.MODEL, "--output-format", "json",
+                       "--allowed-tools", f"run_command,{remote_tool}"]
+            code, timed_out, _, stderr = fixture.invoke(
+                sys.executable, ["-P", "-c", cut_after_result, *root, *options, "--record-turn", "-p", "Run the local check."],
+                env, workspace, 60,
+            )
+            assert code == 75 and not timed_out, stderr.decode()
+            marker = workspace / "checked.txt"
+            assert marker.read_text().splitlines() == ["ran"]
+            code, timed_out, output, stderr = fixture.invoke(entry, [*root, "turn", "list"], env, workspace, 30)
+            assert code == 0 and not timed_out, stderr.decode()
+            [turn] = json.loads(output)
+
+            offline.unlink()
+            resume = [*root, *options, "--resume-turn", turn["id"]]
+            code, timed_out, output, stderr = fixture.invoke(entry, resume, env, workspace, 60)
+            assert code == 0 and not timed_out, (output.decode(), stderr.decode(), script.failures)
+            settled = json.loads(output)
+            assert settled["response"] == "The local action ran once."
+            requests = len(script.requests)
+            code, timed_out, output, stderr = fixture.invoke(entry, resume, env, workspace, 30)
+            assert code == 0 and not timed_out, stderr.decode()
+            assert json.loads(output) == settled and len(script.requests) == requests
+
+            code, timed_out, output, stderr = fixture.invoke(
+                entry, [*root, *options, "--record-turn", "-p", "Check the restored connector."], env, workspace, 45,
+            )
+            assert code == 0 and not timed_out, (output.decode(), stderr.decode(), script.failures)
+            assert json.loads(output)["response"] == "The connector is ready."
+        assert marker.read_text().splitlines() == ["ran"]
         assert not calls.exists() and not script.failures
 
     def test_headless_mcp_approval_and_recorded_resume(self, tmp_path, monkeypatch):
