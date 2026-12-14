@@ -142,15 +142,9 @@ def configure_responses(root, endpoint, *, stream=False, transport="sdk"):
     return env, profile
 
 
-def test_budgeted_responses_resumes_a_saved_tool_call_at_the_original_effort(tmp_path, monkeypatch):
-    pytest.importorskip("openai")
-    monkeypatch.setattr(replacement, "MODEL", MODEL)
-    workspace = tmp_path / "checkout"
-    replacement.seed(workspace)
-    script = ResponsesCodingScript(workspace, stream=True, effort="high")
-    # Leave the SDK and llmcore destination checks intact. Only the test's
-    # terminal HTTP transport can rewrite the verified request to loopback.
-    bootstrap = """
+# Keep SDK admission and destination verification active. Only the fixture's
+# terminal HTTP transport rewrites the verified request to loopback.
+GUARDED_RESPONSES_ENTRY = """
 import importlib
 import os
 import runpy
@@ -159,7 +153,7 @@ from wairu.sessions.coding_receipts import CodingReceipts
 
 def loopback(send):
     async def dispatch(self, request):
-        assert str(request.url) == 'https://api.openai.com/v1/responses'
+        assert str(request.url) in ('https://api.openai.com/v1/responses', 'https://api.openai.com/v1/models')
         request.url = request.url.copy_with(scheme='http', host='127.0.0.1', port=int(os.environ['FIXTURE_PORT']))
         return await send(self, request)
     return dispatch
@@ -178,6 +172,14 @@ if os.getenv('CUT_AFTER_PROVIDER_SAVE'):
     CodingReceipts.add = cut
 runpy.run_path(sys.argv.pop(1), run_name='__main__')
 """
+
+
+def test_budgeted_responses_resumes_a_saved_tool_call_at_the_original_effort(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    script = ResponsesCodingScript(workspace, stream=True, effort="high")
     with replacement.serve(script, responses=responses_completion) as endpoint:
         env, profile = configure_responses(tmp_path, endpoint, stream=True)
         profile.write_text(profile.read_text().replace(f'base_url="{endpoint}/v1"\n', ""))
@@ -185,7 +187,7 @@ runpy.run_path(sys.argv.pop(1), run_name='__main__')
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         entry = Path(sys.executable).with_name("wairu")
-        base = [sys.executable, "-B", "-c", bootstrap, str(entry), "--config", str(profile)]
+        base = [sys.executable, "-B", "-c", GUARDED_RESPONSES_ENTRY, str(entry), "--config", str(profile)]
 
         def cli(args, expected=0, *, cut=False):
             child_env = {**env, **({"CUT_AFTER_PROVIDER_SAVE": "1"} if cut else {})}
@@ -212,6 +214,66 @@ runpy.run_path(sys.argv.pop(1), run_name='__main__')
     assert (workspace / "quote.py").read_text() == replacement.EXPECTED
     events = journal.events(str(workspace), "coding", turn["id"])
     assert sum(event["kind"] == "effect.started" and event["body"]["step"] == 1 for event in events) == 1
+
+
+def test_budgeted_avui_responses_keeps_effort_and_spending_across_an_approval_restart(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    workspace = tmp_path / "checkout"
+    executions = workspace / "verifier-count"
+    replacement.seed(workspace, verifier_counter=executions)
+    script = ResponsesCodingScript(workspace, stream=True, effort="high")
+    with replacement.serve(script, responses=responses_completion) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=True)
+        profile.write_text(profile.read_text().replace(f'base_url="{endpoint}/v1"\n', ""))
+        env["FIXTURE_PORT"] = endpoint.rsplit(":", 1)[1]
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        entry = Path(sys.executable).with_name("wairu")
+        base = [sys.executable, "-B", "-c", GUARDED_RESPONSES_ENTRY, str(entry), "--config", str(profile)]
+
+        def budget_cli(*args):
+            code, expired, output, error = replacement.invoke(base[0], [*base[1:], "budget", *args], env, workspace, 30)
+            assert not expired and code == 0, error
+            return json.loads(output)
+
+        budget = budget_cli("create", "--usd", "10", "--max-output-tokens", "64")["budget_id"]
+        first = [*base, "run", "--session", "owner", "--budget", budget, "--provider", "openai",
+                 "--model", MODEL, "--effort", "high"]
+        with Peer(first, env, workspace, 90, tmp_path / "before.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(replacement.PROMPT.encode() + b"\r")
+            peer.terminal(b"/allow 1")
+            peer.kill()
+        before = budget_cli("show", budget, "--attempts")["attempts"]
+        assert len(before) == len(script.requests) == 2
+        assert (workspace / "quote.py").read_text() == replacement.ORIGINAL
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        with Peer([*base, "--resume", "owner"], env, workspace, 90, tmp_path / "resume.log") as peer:
+            peer.terminal(b"/allow 1")
+            assert len(script.requests) == 2
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"/allow 2")
+            peer.send(b"/allow 2\r")
+            peer.terminal(replacement.FINAL.encode())
+            while not any(event["kind"] == "turn.closed" for event in journal.events(str(workspace), "coding", turn["id"])):
+                assert peer.process.poll() is None and monotonic() < peer.deadline
+                sleep(0.02)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        after = budget_cli("show", budget, "--attempts")["attempts"]
+
+    assert not script.failures and script.checks == list(replacement.MAIN_STEPS)
+    assert all(request["body"]["max_output_tokens"] == 64 for request in script.requests)
+    assert len(after) == 4 and {item["state"] for item in after} == {"settled"}
+    by_id = {attempt["id"]: attempt for attempt in after}
+    assert all(by_id[attempt["id"]] == attempt for attempt in before)
+    assert executions.read_text().splitlines() == ["verified"]
 
 
 def test_responses_reports_wire_input_with_endpoint_evidence(tmp_path):
