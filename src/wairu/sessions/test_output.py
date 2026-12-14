@@ -182,9 +182,11 @@ class CapturedTestTails:
         return {}
 
     def text(self) -> dict[str, str]:
+        # An observer with no bytes must leave a supervisor's captured streams intact.
         return {
             name: test_tail_text(self._tails[fd], self._observed[fd] - len(self._tails[fd]))
             for fd, name in ((1, "stdout"), (2, "stderr"))
+            if self._observed[fd]
         }
 
 
