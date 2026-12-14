@@ -337,6 +337,147 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
     assert not script.failures
 
 
+@pytest.mark.skipif(os.name != "posix", reason="cuts the publishing process with SIGKILL")
+@pytest.mark.parametrize("cut", ["before-admission", "admitted", "index", "published", "legacy-admitted"])
+def test_swarm_commit_retains_its_candidate_through_a_process_cut(tmp_path, cut):
+    from benchmarks import replacement as fixture
+
+    program = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions import worktree_commits
+
+phase = os.environ["COMMIT_CUT"]
+def kill():
+    os.kill(os.getpid(), signal.SIGKILL)
+
+append = SessionJournal.append
+def cut_admission(self, **kwargs):
+    selected = kwargs["kind"] == "swarm.commit_admitted"
+    if selected and phase == "before-admission":
+        kill()
+    receipt = append(self, **kwargs)
+    if selected and phase in {"admitted", "legacy-admitted"}:
+        kill()
+    return receipt
+
+git = worktree_commits._git
+def cut_index(checkout, *args, **kwargs):
+    result = git(checkout, *args, **kwargs)
+    if phase == "index" and "read-tree" in args:
+        kill()
+    return result
+
+SessionJournal.append = cut_admission
+worktree_commits._git = cut_index
+if phase == "published":
+    worktree_commits.WorkerCommit._record = lambda *args: kill()
+main()
+"""
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    (origin / "source.txt").write_text("original\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "config", "user.name", "fixture")
+    fixture.git(origin, "config", "user.email", "fixture@example.invalid")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "commit", "-qm", "base")
+    base = fixture.git(origin, "rev-parse", "HEAD").strip()
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if fixture.native_feedback(messages, "edit"):
+                return "Edited the original file. GOAL_COMPLETE"
+            if pair := fixture.native_feedback(messages, "read"):
+                return "edit", "patch_file", {"path": "source.txt", "old_string": "original",
+                                               "new_string": "worker output",
+                                               "expected_revision": json.loads(pair[-1][1])["revision"]}
+            return "read", "read_file_lines", {"path": "source.txt"}
+
+    script = Writer()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        with Path(flags[1]).open("a") as config:
+            config.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n')
+        cli = Path(sys.executable).with_name("wairu")
+
+        def command(*args, status=0):
+            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, origin, 50)
+            assert not expired and code == status and not script.failures, (output, error, script.failures)
+            return json.loads(output) if status == 0 else error.decode()
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")
+        roster = command("swarm", "run", "--task", "Edit the assigned file", "--model", f"deepseek:{fixture.MODEL}",
+                         "--worktree", f"1={assignment['assignment']}", "--require-edit", "1")
+        [member] = roster["members"]
+        assert member["state"] == "completed" and member["result"]["worktree_writes"] == 1
+        commit = ("swarm", "commit", roster["batch_id"], "1", "--json")
+        preview = command(*commit)
+        apply = (*commit, "--apply", preview["sha256"])
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-B", "-c", program, *flags[:2], *apply], {**env, "COMMIT_CUT": cut}, origin, 50,
+        )
+        assert not expired and code == -signal.SIGKILL, (output, error)
+        if cut == "index":
+            assert fixture.git(checkout, "diff", "--cached", "--name-only").strip() == "source.txt"
+            lock = Path(fixture.git(checkout, "rev-parse", "--path-format=absolute", "--git-path",
+                                    preview["branch"] + ".lock").strip())
+            deadline = time.monotonic() + 5
+            while lock.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert not lock.exists()
+        database = Path(env["XDG_DATA_HOME"]) / "wairu" / "journal" / "sessions.sqlite3"
+
+        def receipts():
+            with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as journal:
+                return [(kind, json.loads(body)) for kind, body in journal.execute(
+                    "SELECT kind,body FROM events WHERE kind LIKE 'swarm.commit_%' ORDER BY seq"
+                )]
+
+        if cut == "before-admission":
+            assert receipts() == []
+            [row] = fixture.git(origin, "for-each-ref", "--format=%(objectname) %(refname)",
+                                f"refs/wairu/worktrees/{assignment['assignment']}/commits").splitlines()
+            head, pending = row.split()
+            assert pending.endswith("-pending") and command(*commit) == preview
+            tree = fixture.git(origin, "rev-parse", f"{head}^{{tree}}").strip()
+            different = fixture.git(origin, "commit-tree", tree, "-p", base, "-m", "Different message").strip()
+            fixture.git(origin, "update-ref", pending, different, head)
+            assert "pending worker commit" in command(*apply, status=2).lower()
+            assert receipts() == []
+            fixture.git(origin, "update-ref", pending, head, different)
+        else:
+            [(kind, operation)] = receipts()
+            assert kind == "swarm.commit_admitted"
+            head, pending = operation["head"], operation["ref"] + "-pending"
+        assert fixture.git(checkout, "rev-parse", "HEAD").strip() == (head if cut == "published" else base)
+        if cut == "legacy-admitted":
+            fixture.git(origin, "update-ref", "-d", pending)
+        else:
+            fixture.git(origin, "gc", "--prune=now")
+            assert head == fixture.git(origin, "rev-parse", "--verify", head + "^{commit}").strip()
+        committed = command(*apply)
+        assert committed["state"] == "committed" and committed["head"] == head
+        assert command(*apply) == committed and command(*commit) == committed
+        admitted, settled = receipts()
+        assert [admitted[0], settled[0]] == ["swarm.commit_admitted", "swarm.commit_settled"]
+        assert admitted[1] == settled[1] and admitted[1]["head"] == head
+        assert fixture.git(origin, "for-each-ref", "--format=%(refname)", pending) == ""
+        assert fixture.git(checkout, "rev-list", "--parents", "-n", "1", "HEAD").split() == [head, base]
+        assert fixture.git(checkout, "status", "--porcelain") == ""
+        assert (checkout / "source.txt").read_text() == "worker output\n"
+        assert (origin / "source.txt").read_text() == "original\n"
+        assert len(script.requests) == 3
+
+
 @pytest.mark.parametrize(
     ("boundary", "guarded"),
     [("closed-interim", False), ("closed-terminal", False), ("closed-terminal", True),
