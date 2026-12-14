@@ -4605,6 +4605,11 @@ class ToolDispatcher:
             if saved:
                 response_text = self._activate_saved_reply(recovered)
             elif cached is None:
+                if worker_turn and not await worker_turn.verify_workflow_review_before_dispatch():
+                    return ToolTurnResult(
+                        response_text=WORKFLOW_REVIEW_REVISION_NOTICE, tools_executed=tools_executed,
+                        tool_stop=WORKFLOW_REVIEW_REVISION_CHANGED,
+                    )
                 if receipts and receipts.tracks_file_instructions:
                     guidance = await self._prepare_file_guidance(receipts, _round, tool_entries)
                     if prior_dialogue:
@@ -5410,7 +5415,7 @@ class ToolDispatcher:
                             worker_turn, _round, tool_entries, read_calls, read_results, guarded=guarded_worker,
                             checkout=checkout,
                         )
-                else:
+                elif not worker_turn.worker.workflow_review_file:
                     await self._verify_worker_read_feedback(
                         worker_turn, _round, tool_entries, tool_calls, round_results, guarded=guarded_worker,
                     )

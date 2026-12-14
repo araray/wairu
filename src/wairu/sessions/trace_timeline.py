@@ -163,6 +163,7 @@ _CODING_LABELS = {
     "question.background.resolved": "Background question resolved",
     "effect.started": "Invocation start recorded",
     "tool.result": "Tool result recorded",
+    "review.source_invalidated": "Approved source changed before model dispatch",
     "tool_hook.started": "Tool hook started",
     "tool_hook.settled": "Tool hook settled",
     "tools.stalled": "Repeated tool failure stopped the loop",
@@ -374,6 +375,11 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
             source < tail and entries.get(source, {}).get("kind") == "tool.result"
         ):
             entry["result_sequence"] = source
+        if kind == "review.source_invalidated" and type(source := body.get("result_sequence")) is int:
+            read = entries.get(source, {})
+            if (source < tail and read.get("kind") == "tool.result" and read.get("step") == step
+                    and read.get("tool") == "read_file_lines" and read.get("outcome") == "succeeded"):
+                entry["invalidated_read_sequence"] = source
         if kind == "check.checkpoint":
             if isinstance(files := body.get("ready_files"), list):
                 entry["ready_files_observed"] = len(files)
@@ -1305,6 +1311,7 @@ def format_timeline_entry(entry):
     for key, label in (("proposal_sequence", "Model proposal"), ("approval_request_sequence", "Approval request"),
                        ("approval_sequence", "Approval decision"),
                        ("effect_start_sequence", "Invocation start"), ("hook_start_sequence", "Hook start"),
+                       ("invalidated_read_sequence", "Invalidated numbered read"),
                        ("original_attempt_sequence", "Original model start"),
                        ("source_seal_sequence", "Source seal"), ("pause_sequence", "Pause resolved"),
                        ("previous_resolution_sequence", "Previous pause resolution"),

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.plugins.patch_files import PATCH_FILES
+from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import (
     BUDGETED_CODING_RECEIPT_VERSION,
@@ -82,6 +83,7 @@ if TYPE_CHECKING:
 
 GUARDED_WORKER_TRANSPORT = "guarded-native-v1"
 OPERATOR_WORKER_STREAM = "native-stream-v1"
+REVIEW_SOURCE_INVALIDATED = "review.source_invalidated"
 BUFFERED_WORKER_CHECKPOINT = 1
 GUARDED_WORKER_INPUTS = 1
 GUARDED_PEER_EFFECTS = 1
@@ -246,6 +248,10 @@ class RecordedWorker:
         manifest = json.loads(opened["body"])
         if self.engine != member_engine(manifest, self.member):
             raise ValueError("The worker's engine differs from admission")
+        if self.workflow_review_file is not None:
+            review = manifest.get("parent_effect", {}).get("review")
+            if not review or self.workflow_review_file != review["files"][self.member - 1]:
+                raise ValueError("The worker's file differs from workflow approval")
         if self.generation_budget != manifest.get("worker_generation_budget"):
             raise ValueError("The worker's generation settings differ from admission")
         if self.member in required_edit_members(manifest):
@@ -404,6 +410,7 @@ class RecordedWorkerTurn(CodingReceipts):
 
     def _reset_projection(self) -> None:
         super()._reset_projection()
+        self.review_invalidation: dict[str, str] | None = None
         route = self.worker.route
         if isinstance(route, MemberRoute) and route.openrouter_quote:
             self.managed_budget_route = route
@@ -430,6 +437,16 @@ class RecordedWorkerTurn(CodingReceipts):
         return BUDGETED_CODING_RECEIPT_VERSION if self.worker.guarded else CODING_RECEIPT_VERSION
 
     def _apply(self, kind, body, sequence):
+        if kind == REVIEW_SOURCE_INVALIDATED:
+            latest = self._last_numbered_review_read()
+            if (not self.worker.guarded or self.review_invalidation is not None or self.closed or self.inflight is not None
+                    or latest is None or latest[0] != body or type(body.get("step")) is not int
+                    or type(body.get("result_sequence")) is not int):
+                raise ValueError("A review invalidation requires its exact settled numbered read")
+            self.review_invalidation = latest[1]
+            return
+        if kind == "attempt.started" and self.review_invalidation is not None:
+            raise ValueError("A reviewer cannot dispatch after its approved read was invalidated")
         route = self.worker.route
         pool = route if isinstance(route, CodingPool) else None
         if kind in {
@@ -732,6 +749,66 @@ class RecordedWorkerTurn(CodingReceipts):
             self.checked_summary = (body["step"] + 1, body["checked_draft_summary"])
         if kind == "attempt.started" and self.worker.guarded:
             self._record_budget_attempt(body)
+
+    def load_in(self, db, *, through=None):
+        super().load_in(db, through=through)
+        if self.review_invalidation is None:
+            return
+        row = db.execute(
+            """SELECT e.body FROM events e JOIN streams s ON s.id=e.stream
+            WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm'
+            AND e.seq=1 AND e.kind='batch.opened'""",
+            (self.worker.batch, self.workspace, self.parent),
+        ).fetchone()
+        review = json.loads(row["body"]).get("parent_effect", {}).get("review") if row else None
+        if not review or self.review_invalidation != review["files"][self.worker.member - 1]:
+            raise ValueError("The invalidated read differs from the original workflow approval")
+
+    def _last_numbered_review_read(self):
+        for step, proposal in reversed(self.steps.items()):
+            for call in reversed(proposal["calls"]):
+                if call["name"] != "read_file_lines":
+                    continue
+                key = self.call_key(step, call["id"])
+                saved = self.results.get(key)
+                if not saved or not saved["executed"] or not tool_outcome_ok(call["name"], saved["result"]):
+                    continue
+                page = saved["result"]["result"]
+                if (not isinstance(page, dict) or not isinstance(page.get("path"), str)
+                        or not isinstance(page.get("revision"), str)):
+                    continue
+                return (
+                    {"step": step, "call_id": call["id"], "result_sequence": self.result_sequences[key]},
+                    {"path": page["path"], "revision": page["revision"]},
+                )
+        return None
+
+    def workflow_review_source_changed(self) -> bool:
+        return self.review_invalidation is not None or super().workflow_review_source_changed()
+
+    async def verify_workflow_review_before_dispatch(self) -> bool:
+        """Revalidate an approved read before admitting a fresh model request."""
+        if self.review_invalidation is not None:
+            return False
+        approved = self.worker.workflow_review_file
+        if approved is None or self.inflight is not None or (latest := self._last_numbered_review_read()) is None:
+            return True
+        proof, source = latest
+        if source != approved:
+            raise UnsettledTurn("worker_read_unverifiable", "The numbered read differs from the workflow approval")
+        from wairu.sessions.workflow_artifacts import read_workflow_source
+
+        try:
+            payload = await asyncio.to_thread(read_workflow_source, Path(approved["path"]))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            raise UnsettledTurn("worker_read_unverifiable", "The approved source could not be verified") from exc
+        else:
+            if byte_revision(payload) == approved["revision"]:
+                return True
+        await self.add(REVIEW_SOURCE_INVALIDATED, str(proof["result_sequence"]), **proof)
+        return False
 
     def _record_budget_attempt(self, body):
         logical = body["completion"]["key"]
@@ -1237,6 +1314,8 @@ class RecordedWorkerTurn(CodingReceipts):
         return await super().record(command, kind, body, before_insert=before_insert)
 
     async def add(self, kind, key, *, before_insert=None, **body):
+        if kind == "attempt.started" and self.review_invalidation is not None:
+            raise ValueError("A reviewer cannot dispatch after its approved read was invalidated")
         cutoff = self.cutoff
         if cutoff is not None and kind in {"turn.opened", "attempt.started", "effect.started"}:
             cutoff.admit()

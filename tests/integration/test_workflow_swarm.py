@@ -78,6 +78,8 @@ async def interrupt(self, command, kind, body, **kwargs):
     if (cut == "stale_result" and kind == "tool.result"
         and tool_error_summary(body["result"]).get("error_code") == WORKFLOW_REVIEW_REVISION_CHANGED):
         os.killpg(os.getpid(), signal.SIGKILL)
+    if cut == "revision_invalidated" and kind == "review.source_invalidated":
+        os.killpg(os.getpid(), signal.SIGKILL)
     return sequence
 
 JournalWriter.record = interrupt
@@ -92,6 +94,9 @@ async def saved_reply(self, kind, key, **body):
                  and self.provider_attempt.get("observe_results")))):
         await cut_after_left(self, self.worker.workspace, self.worker.batch)
     await add(self, kind, key, **body)
+    if cut == "saved_page" and self.worker.member == 2 and kind == "tool.result":
+        assert body["result"]["result"]["lines"]
+        await cut_after_left(self, self.worker.workspace, self.worker.batch)
 
 RecordedWorkerTurn.add = saved_reply
 
@@ -122,14 +127,15 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
-@pytest.mark.parametrize("right_review", ("darwin", "stale-darwin", "stale-lite"))
+@pytest.mark.parametrize("right_review", ("darwin", "stale-darwin", "stale-lite", "late-darwin", "late-lite"))
 def test_workflow_recovers_a_pending_review_with_the_original_engine_and_file(tmp_path, right_review):
     from benchmarks import replacement as fixture
     from wairu.sessions.swarm_reads import read_receipts
 
     pytest.importorskip("openai")
-    stale = right_review.startswith("stale")
-    darwin = right_review != "stale-lite"
+    stale = right_review != "darwin"
+    saved_page = right_review.startswith("late")
+    darwin = right_review.endswith("darwin")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     for path, marker in (("left.txt", "LEFT_MARKER"), ("right.txt", "RIGHT_MARKER"), ("report.txt", "Pending")):
@@ -216,7 +222,7 @@ def test_workflow_recovers_a_pending_review_with_the_original_engine_and_file(tm
         assert not script.requests
         cli("workflow", "decide", run["id"], review["approval"], "approve")
         cut = "hosted_reply" if darwin else "lite_first_reply"
-        cli("workflow", "run", run["id"], fault=cut, status=-signal.SIGKILL)
+        cli("workflow", "run", run["id"], fault="saved_page" if saved_page else cut, status=-signal.SIGKILL)
         batch = review["call_id"]
         stopped = cli("swarm", "status", batch)
         assert [member["state"] for member in stopped["members"]] == ["completed", "started"]
@@ -225,8 +231,11 @@ def test_workflow_recovers_a_pending_review_with_the_original_engine_and_file(tm
         if stale:
             (workspace / "right.txt").write_text("UNAPPROVED_SOURCE_MARKER\n")
             request_count = len(script.requests)
-            cli("workflow", "run", run["id"], fault="stale_result", status=-signal.SIGKILL)
+            cli("workflow", "run", run["id"], fault="revision_invalidated" if saved_page else "stale_result",
+                status=-signal.SIGKILL)
             assert len(script.requests) == request_count
+            if saved_page:
+                (workspace / "right.txt").write_text("RIGHT_MARKER\n")
         else:
             cli("workflow", "run", run["id"], fault="hosted_feedback", status=-signal.SIGKILL)
             assert script.lite_calls == 2 and script.right_calls == 3
@@ -252,17 +261,26 @@ def test_workflow_recovers_a_pending_review_with_the_original_engine_and_file(tm
         attempts = cli("budget", "show", budget, "--attempts")["attempts"]
         assert len(attempts) == request_count and all(row["state"] == "settled" for row in attempts)
         assert cli("workflow", "run", run["id"], status=1)["steps"] == resumed["steps"]
-        assert "UNAPPROVED_SOURCE_MARKER" not in json.dumps(script.requests)
+        provider_requests = json.dumps(script.requests)
+        assert "UNAPPROVED_SOURCE_MARKER" not in provider_requests and "RIGHT_MARKER" not in provider_requests
         assert set(member["state"] for member in cli("swarm", "status", batch)["members"]) == {"completed", "failed"}
         timeline = cli("swarm", "timeline", batch, "--member", "2")
         assert "UNAPPROVED_SOURCE_MARKER" not in json.dumps(timeline)
         assert any(row["kind"] == "turn.closed" for row in timeline["worker_events"])
+        if saved_page:
+            from wairu.sessions.swarm_timeline import format_swarm_timeline
+
+            [invalidated] = [row for row in timeline["worker_events"] if row["kind"] == "review.source_invalidated"]
+            [read] = [row for row in timeline["worker_events"] if row["kind"] == "tool.result"]
+            assert invalidated["invalidated_read_sequence"] == read["sequence"]
+            assert read["outcome"] == "succeeded"
+            assert "Approved source changed before model dispatch" in format_swarm_timeline(timeline)
         if importlib.util.find_spec("avui") is not None:
             from wairu.tui.workflow_inspector import _step_detail
 
             detail = _step_detail({"tool": "swarm.review", "needs": []}, review, None)
             assert WORKFLOW_REVIEW_REVISION_NOTICE in detail and "right.txt · approved source changed" in detail
-            if darwin:
+            if darwin and saved_page:
                 from tests.unit.test_avui_app import run_terminal_case
 
                 run_terminal_case(

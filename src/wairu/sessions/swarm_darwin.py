@@ -1158,7 +1158,7 @@ def validate_darwin_close(receipts, body):
     phase = latest.get("darwin_input", {}).get("operation")
     binding = receipts.worker.engine
     if receipts.workflow_review_source_changed():
-        if (not binding.get("workflow_reader") or phase != "cognitive.think"
+        if (not binding.get("workflow_reader") or (phase != "cognitive.think" and receipts.review_invalidation is None)
                 or body.get("tool_stop") != WORKFLOW_REVIEW_REVISION_CHANGED
                 or body.get("response") != WORKFLOW_REVIEW_REVISION_NOTICE
                 or "darwin_limit_reason" in body or "darwin_host_handoff" in body):
@@ -1602,6 +1602,13 @@ async def run_darwin_worker(dispatcher, receipts):
             retry = receipts.pending_provider_retry
             if retry and (retry["step"] != step or attempt["darwin_input"] != identity):
                 raise AdviceModelRefused("replay_changed")
+            if workflow_reader:
+                try:
+                    current = await receipts.verify_workflow_review_before_dispatch()
+                except UnsettledTurn as exc:
+                    raise AdviceModelRefused(exc.state) from None
+                if not current:
+                    raise AdviceModelRefused(WORKFLOW_REVIEW_REVISION_CHANGED)
             context_retry = attempt.get("darwin_context_retry") if retry else None
             if retry and retry.get("source") == "darwin_context":
                 context_retry = rejection["sequence"]
