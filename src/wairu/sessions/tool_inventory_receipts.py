@@ -56,16 +56,20 @@ def _label(value: str) -> str:
     return value
 
 
+def requested_tool_definitions(requested) -> list[dict]:
+    return [
+        {"name": _label(tool.name), "definition_sha256": contract_digest({
+            "name": tool.name, "description": tool.description, "parameters": tool.parameters,
+        })}
+        for tool in requested or ()
+    ]
+
+
 def capture_tool_inventory(runtime: str, provider, model, requested, catalog, sources) -> dict:
     """Keep ordered definition digests and allowlisted metadata from this boundary."""
     requested = list(requested or ())
     names = {tool.name for tool in requested}
-    offer = [
-        {"name": _label(tool.name), "definition_sha256": contract_digest({
-            "name": tool.name, "description": tool.description, "parameters": tool.parameters,
-        })}
-        for tool in requested
-    ]
+    offer = requested_tool_definitions(requested)
     rows = []
     for tool in catalog[:_ROW_LIMIT]:
         row = {key: _label(tool[key]) for key in _POLICY_FIELDS}

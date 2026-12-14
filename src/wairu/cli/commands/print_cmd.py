@@ -762,6 +762,9 @@ def print_command(
             record_turn and direct_route and effective_engine == "lite" and budget is None and pool is None
             and compact_tool_annotations_from_config(protocol_section)
         )
+        preserve_responses_tool_cache = (protocol_section or {}).get("preserve_responses_tool_cache", True)
+        if type(preserve_responses_tool_cache) is not bool:
+            raise ValueError("wairu.protocol.preserve_responses_tool_cache must be a boolean")
         if (record_turn and isinstance(settings, dict)
                 and (settings.get("reactive") or "max_context_retries" in settings)):
             from wairu.sessions.automatic_compaction import compaction_policy
@@ -1098,6 +1101,10 @@ def print_command(
                         **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                         **({"headless_compaction": headless_compaction} if headless_compaction else {}),
                         **({"compact_tool_annotations": True} if compact_tool_annotations else {}),
+                        **({"preserve_responses_tool_cache": True} if (
+                            preserve_responses_tool_cache and direct_route and effective_engine == "lite"
+                            and budget is None and pool is None and require_check
+                        ) else {}),
                         **({"headless_local_stall": local_stall} if local_stall is not None else {}),
                         **({"llmcore_session_id": f"headless-{receipts.id}"}
                            if headless_compaction or headless_context or swarm_scope is not None or council_preset is not None else {}),

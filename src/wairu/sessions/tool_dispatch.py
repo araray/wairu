@@ -4710,6 +4710,23 @@ class ToolDispatcher:
                         **({"request_guidance": guidance} if guidance is not None else {}),
                     }
                     if receipts:
+                        verifier_cache = None
+                        if (
+                            not llmcore_tools and check_tool is not None and check_step is not None
+                            and _round == check_step + 1 and receipts.opened.get("preserve_responses_tool_cache") is True
+                            and not (receipts.headless_context or receipts.opened.get("headless_compaction"))
+                        ):
+                            model_name = model or self._model
+                            supports_cache = getattr(active_provider, "supports_responses_tool_cache", None)
+                            if (getattr(self._llmcore, "supports_disabled_tool_catalog", False) is True
+                                    and model_name and callable(supports_cache) and supports_cache(model_name)):
+                                from wairu.sessions.tool_inventory_receipts import requested_tool_definitions
+
+                                inputs = verifier_arguments(receipts.opened, receipts.opened["required_check"])
+                                candidate = [check_tool.model_copy(update={"parameters": verifier_input_schema(inputs)})]
+                                digest = contract_digest({"tools": requested_tool_definitions(candidate)})
+                                if receipts.settled_tool_catalogs.get(check_step) == digest:
+                                    verifier_cache = (candidate, digest)
                         measure_context = receipts.step_scoped and (receipts.stream_category == "coding" or worker_turn)
                         previous_context = (
                             await read_live_context(self._llmcore, self._session_id) if measure_context else None
@@ -4719,6 +4736,7 @@ class ToolDispatcher:
                             runtime_digest=runtime_digest, tool_inventory=tool_inventory, mcp_catalog_sha256=mcp_catalog_sha256,
                             mcp_catalog_names=mcp_catalog_names,
                             mcp_catalog_blocked_names=mcp_catalog_blocked_names,
+                            verifier_cache=verifier_cache,
                             output_redraft=_round == redraft_step and not (worker_turn and worker_turn.checked_summary),
                             review_jobs=review_jobs if any(tool.name == WAIT_SWARM for tool in llmcore_tools or ()) else None,
                             **({"peer_input": peer_input} if peer_input is not None else {}),
@@ -5636,11 +5654,16 @@ class ToolDispatcher:
         tool_inventory: list[dict] | None = None, mcp_catalog_sha256: str | None = None,
         mcp_catalog_names: list[str] | None = None,
         mcp_catalog_blocked_names: list[str] | None = None,
-        review_jobs=None, mcp_reader=None, text_reader=None, output_redraft=False,
+        review_jobs=None, mcp_reader=None, text_reader=None, output_redraft=False, verifier_cache=None,
     ) -> Any:
         """Admit an exact request with its durable feedback projections."""
         if receipts.saved_answer_only:
             raise SavedAnswerNeedsReview
+        disabled_tool_catalog_sha256 = verifier_cache[1] if verifier_cache else None
+        admitted_attempt = receipts.provider_attempt or {}
+        if (admitted_attempt.get("step") == step
+                and admitted_attempt.get("disabled_tool_catalog_sha256") != disabled_tool_catalog_sha256):
+            raise UnsettledTurn("contract_changed", "The recorded Responses tool cache declaration changed")
         if receipts.requires_guarded_context(step):
             if self._spend_guard is None or not self._supports_chat_field("require_guarded_context"):
                 raise UnsettledTurn("contract_changed", "The recorded turn cannot enforce its guarded context")
@@ -6033,8 +6056,12 @@ class ToolDispatcher:
                 prepared_options = {**prepared_options, "session_input_pin": SessionInputPin(**source["session"])}
             if initial is not None:
                 self._system_message_sent = not initial["send_system"]
+            fingerprint_options = (
+                {**prepared_options, "disabled_tool_catalog_sha256": disabled_tool_catalog_sha256}
+                if verifier_cache else prepared_options
+            )
             replay_basis = self._provider_replay_basis(
-                receipts, step, attempt_text, runtime_digest, prepared_options, initial,
+                receipts, step, attempt_text, runtime_digest, fingerprint_options, initial,
                 has_live_advice=bool(participant_inputs.get("participant_input")),
             )
             if replay_basis is not None and feedback_reuse:
@@ -6175,6 +6202,7 @@ class ToolDispatcher:
                     **({"mcp_catalog_names": mcp_catalog_names} if mcp_catalog_names is not None else {}),
                     **({"mcp_catalog_blocked_names": mcp_catalog_blocked_names}
                        if mcp_catalog_blocked_names is not None else {}),
+                    **({"disabled_tool_catalog_sha256": disabled_tool_catalog_sha256} if verifier_cache else {}),
                     **({"observe_results": list(self._observe_result_ids)} if isinstance(receipts, RecordedWorkerTurn) else {}),
                     **({"guarded_input": guarded_input} if guarded_input is not None else {}),
                     **({"feedback_guidance_bytes": feedback_guidance_bytes} if feedback_guidance_bytes else {}),
@@ -6260,9 +6288,16 @@ class ToolDispatcher:
                     with tracked_capacity, throttle.tracking() if throttle else nullcontext(), accounting:
                         async with live, record_provider_outcomes(receipts, step, receipts.tail):
                             dispatch_options = prepared_options
+                            if verifier_cache:
+                                # The provider receives the exact preceding declarations
+                                # for caching. The dispatcher still has no callable tools.
+                                dispatch_options = {**prepared_options, "route_options": {
+                                    **(prepared_options.get("route_options") or {}),
+                                    "tools": verifier_cache[0], "tool_choice": "none",
+                                }}
                             if timeout_route is not None:
-                                dispatch_options = {**prepared_options, **timeout_route, "route_options": {
-                                    **(prepared_options.get("route_options") or {}), "http_read_timeout": read_timeout,
+                                dispatch_options = {**dispatch_options, **timeout_route, "route_options": {
+                                    **(dispatch_options.get("route_options") or {}), "http_read_timeout": read_timeout,
                                 }}
                             if pool_walk:
                                 from wairu.sessions.pool_input import pool_input_recovery

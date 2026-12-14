@@ -449,6 +449,8 @@ def request_fingerprint(request, runtime, options):
         **({"require_guarded_context": True} if route.get("require_guarded_context") is True else {}),
         **({"context_reserves": reserves.to_record()} if reserves is not None else {}),
         **({"response_format": response_format} if response_format is not None else {}),
+        **({"disabled_tool_catalog_sha256": options["disabled_tool_catalog_sha256"]}
+           if "disabled_tool_catalog_sha256" in options else {}),
         **({"active_history_handoff": [active.version, active.source_message_ids, active.source_digest, active.text]}
            if active is not None else {}),
     })
@@ -714,6 +716,7 @@ class CodingReceipts(JournalWriter):
         self.headless_prompt_sequence: int | None = None
         self.program_admission: dict[str, Any] | None = None
         self.steps: dict[int, dict[str, Any]] = {}
+        self.settled_tool_catalogs: dict[int, str] = {}
         self.step_sequences: dict[int, int] = {}
         self._read_cycle_context: dict[int, tuple] = {}
         self.results: dict[str, dict[str, Any]] = {}
@@ -1234,6 +1237,12 @@ class CodingReceipts(JournalWriter):
                 worker_setting = type(enabled) is bool and self.stream_category == "swarm-turn"
                 if not (interactive_setting or headless_setting or worker_setting):
                     raise ValueError("Invalid recorded tool annotation setting")
+            if "preserve_responses_tool_cache" in body and (
+                body["preserve_responses_tool_cache"] is not True
+                or self.category != "coding" or "headless_route" not in body
+                or not body.get("required_check") or {"parent_session", "budget_id", "pool_name"} & body.keys()
+            ):
+                raise ValueError("Tool cache preservation requires a direct recorded headless verifier")
             if "shell_output_excerpt" in body and (
                 self.stream_category != "coding" or version == 1 or "output_reader" not in body
                 or type(body["shell_output_excerpt"]) is not int
@@ -1864,6 +1873,14 @@ class CodingReceipts(JournalWriter):
                 if (not valid_tool_inventory(inventory)
                         or inventory["runtime"] != body.get("completion", {}).get("runtime", inventory["runtime"])):
                     raise ValueError("Invalid saved tool inventory")
+            if "disabled_tool_catalog_sha256" in body and (
+                self.opened.get("preserve_responses_tool_cache") is not True
+                or body["step"] - 1 != self.check_reminder_step
+                or not _valid_digest(body["disabled_tool_catalog_sha256"])
+                or self.settled_tool_catalogs.get(body["step"] - 1) != body["disabled_tool_catalog_sha256"]
+                or body.get("tool_inventory", {}).get("counts", {}).get("requested") != 0
+            ):
+                raise ValueError("The disabled tool declarations do not match the saved verifier request")
             if "mcp_catalog_sha256" in body and (
                 self.category != "coding" or "tool_inventory" not in body or not _valid_digest(body["mcp_catalog_sha256"])
             ):
@@ -2375,6 +2392,8 @@ class CodingReceipts(JournalWriter):
             elif "review_notice_cursor" in body:
                 raise ValueError("The model request did not bind a reviewer notice cursor")
             self.steps[body["step"]] = body
+            if inventory := (self.provider_attempt or {}).get("tool_inventory"):
+                self.settled_tool_catalogs[body["step"]] = inventory["request_sha256"]
             self.step_sequences[body["step"]] = sequence
             loop_policy = self.opened.get("repeated_tool_failure")
             if body["calls"] and loop_policy in (

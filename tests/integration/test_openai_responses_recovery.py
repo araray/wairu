@@ -144,6 +144,116 @@ def configure_responses(root, endpoint, *, stream=False, transport="sdk"):
     return env, profile
 
 
+@pytest.mark.parametrize("mode", ["enabled", "disabled", "streamed", "unsolicited"])
+def test_responses_verifier_synthesis_preserves_catalog_across_restart(tmp_path, mode):
+    import llmcore
+    import wairu
+    from wairu.sessions.tool_outcomes import EXIT_TOOL_REJECTED
+
+    entry = Path(sys.executable).with_name("wairu")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    command = "printf 'verified\\n' >> checked.txt"
+    enabled = mode != "disabled"
+    streamed = mode in {"streamed", "unsolicited"}
+    expected_exit = EXIT_TOOL_REJECTED if mode == "unsolicited" else 0
+
+    def read_result(output):
+        if streamed:
+            return json.loads(output.splitlines()[-1])["result"]
+        return json.loads(output)
+
+    class Verifier:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            if any(item.get("call_id") == "verify" and item["type"] == "function_call_output"
+                   for item in body["input"]):
+                if mode == "unsolicited":
+                    return "unexpected", "run_command", {"command": "touch unexpected.txt"}
+                return "The required check passed."
+            if [tool["name"] for tool in body.get("tools", ())] == ["run_command"]:
+                return "verify", "run_command", {"command": command}
+            return "Ready to run the required check."
+
+    cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+original = CodingReceipts.add_call
+
+async def add(self, kind, step, wire_id, **body):
+    await original(self, kind, step, wire_id, **body)
+    if kind == "tool.result" and wire_id == "verify":
+        os._exit(76)
+
+CodingReceipts.add_call = add
+main()
+"""
+    with replacement.serve(script := Verifier(), responses=responses_completion) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=True)
+        env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(
+            str(Path(package.__file__).resolve().parents[1]) for package in (wairu, llmcore)
+        ))
+        config = profile.read_text().replace('responses_api="auto"', 'responses_api="always"')
+        setting = f"preserve_responses_tool_cache={json.dumps(enabled)}"
+        profile.write_text(config.replace("[wairu.protocol]", "[wairu.protocol]\n" + setting))
+        flags = ["--config", str(profile), "--engine", "lite", "--provider", "openai", "--model", MODEL,
+                 "--output-format", "jsonl" if streamed else "json", "--allowed-tools", "run_command"]
+        code, timed_out, _, error = replacement.invoke(
+            sys.executable, ["-P", "-c", cut, *flags, "--record-turn", "--require-check", command,
+                             "--reserve-check-round", "--max-tool-rounds", "3", "-p", "Verify this project."],
+            env, workspace, 45,
+        )
+        assert not timed_out and code == 76, (code, error.decode(), script.failures)
+        assert (workspace / "checked.txt").read_text().splitlines() == ["verified"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(workspace.resolve()), "coding")
+        # Resume under the admitted setting even if the preference changes.
+        profile.write_text(profile.read_text().replace(setting, f"preserve_responses_tool_cache={json.dumps(not enabled)}"))
+        resume = [*flags, "--resume-turn", turn["id"]]
+        code, timed_out, output, error = replacement.invoke(entry, resume, env, workspace, 45)
+        assert not timed_out and code == expected_exit, (code, output.decode(), error.decode(), script.failures)
+        result = read_result(output)
+        assert result["required_check"]["status"] == "passed"
+        if mode != "unsolicited":
+            assert result["response"] == "The required check passed."
+        assert (workspace / "checked.txt").read_text().splitlines() == ["verified"]
+        assert not (workspace / "unexpected.txt").exists()
+        assert len(script.requests) == 3 and not script.failures
+        _, verifier, synthesis = [request["body"] for request in script.requests]
+        assert [tool["name"] for tool in verifier["tools"]] == ["run_command"]
+        if enabled:
+            assert synthesis.get("tool_choice") == "none" and synthesis["tools"] == verifier["tools"]
+        else:
+            assert not synthesis.get("tools") and synthesis.get("tool_choice") is None
+        # The paired native result is still in the actual final request.
+        assert any(item.get("call_id") == "verify" and item["type"] == "function_call_output"
+                   for item in synthesis["input"])
+        events = journal.events(str(workspace.resolve()), "coding", turn["id"])
+        opened = [event["body"] for event in events if event["kind"] == "attempt.started"]
+        assert len(opened) == 3
+        assert opened[-1]["tool_inventory"]["counts"]["requested"] == 0
+        assert opened[-1].get("disabled_tool_catalog_sha256") == (
+            opened[-2]["tool_inventory"]["request_sha256"] if enabled else None
+        )
+        assert sum(event["kind"] == "effect.started" for event in events) == 1
+        if mode == "unsolicited":
+            [final] = [event["body"] for event in events if event["kind"] == "attempt.settled" and event["body"]["step"] == 2]
+            assert final["tool_rejection"]["issue"]["code"] == "unadvertised_tool" and final["calls"] == []
+        if streamed:
+            settled = {row["step"]: row for line in output.splitlines()
+                       if (row := json.loads(line))["type"] == "model.settled"}
+            assert settled[2]["context"]["tool_schema_tokens"] == settled[1]["context"]["tool_schema_tokens"] > 0
+        code, timed_out, replay, error = replacement.invoke(entry, resume, env, workspace, 30)
+        assert not timed_out and code == expected_exit and read_result(replay) == result, error.decode()
+        assert len(script.requests) == 3
+
+
 # Keep SDK admission and destination verification active. Only the fixture's
 # terminal HTTP transport rewrites the verified request to loopback.
 GUARDED_RESPONSES_ENTRY = """
