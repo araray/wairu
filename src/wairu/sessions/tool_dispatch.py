@@ -260,6 +260,7 @@ from wairu.sessions.tool_outcomes import (
     ObservedToolArguments,
     PYTEST_COLLECTION_FAILURE_POLICY, PYTEST_FAILURE_DETAILS_POLICIES,
     REPEATED_TOOL_FAILURE_POLICIES,
+    RETAINED_PYTEST_COLLECTION_FAILURE_POLICY,
     SHELL_TEST_FEEDBACK_POLICIES,
     SHELL_TEST_RETRY_POLICIES,
     SHELL_WORKSPACE_FEEDBACK_POLICIES,
@@ -5485,7 +5486,7 @@ class ToolDispatcher:
                     )
                 elif check["status"] == "inconsistent":
                     continuation += f"\n\n{check_conflict_detail(check)}. The required check is incomplete."
-                elif (receipts.opened.get("repeated_tool_failure") == PYTEST_COLLECTION_FAILURE_POLICY
+                elif (receipts.opened.get("repeated_tool_failure", 0) >= PYTEST_COLLECTION_FAILURE_POLICY
                       and (check_hint := check_collection_guidance(receipts, check))):
                     continuation += f"\n\n{check_hint}"
             if check_after_rejection:
@@ -7795,7 +7796,7 @@ class ToolDispatcher:
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise UnsettledTurn("outcome_unknown", f"Could not recover foreground job {job_id}. {exc}") from exc
                 payload = await self._collect_foreground(foreground, step, call_id, receipts.effect_sequences[key])
-                payload = self._settled_shell_feedback(receipts, shell, call["arguments"], payload)
+                payload = await self._settled_shell_feedback(receipts, shell, call["arguments"], payload)
                 result = {"tool_name": call["name"], "call_id": call_id,
                           **self._with_shell_outputs({"success": True, "result": payload})}
                 if self._recorder:
@@ -9420,7 +9421,7 @@ class ToolDispatcher:
         )
 
     @staticmethod
-    def _settled_shell_feedback(receipts, shell, arguments, payload, *, workspace_matches=True):
+    async def _settled_shell_feedback(receipts, shell, arguments, payload, *, workspace_matches=True):
         policy = receipts.opened.get("host_tool_validation")
         if policy in SHELL_TEST_FEEDBACK_POLICIES:
             from wairu.sessions.test_output import annotate_shell_test_result
@@ -9458,6 +9459,16 @@ class ToolDispatcher:
                 )
                 if locations:
                     payload["compiler_locations"] = locations
+        if (receipts.opened.get("repeated_tool_failure") == RETAINED_PYTEST_COLLECTION_FAILURE_POLICY
+                and payload.get("returncode") == 2 and payload.get("timed_out") is False and payload.get("output_artifacts")):
+            from wairu.sessions.pytest_output import (
+                PYTEST_COLLECTION_FINGERPRINTS,
+                retained_pytest_collection_fingerprints,
+            )
+
+            fingerprints = await asyncio.to_thread(retained_pytest_collection_fingerprints, receipts.output_directory, payload)
+            if fingerprints:
+                payload = {**payload, PYTEST_COLLECTION_FINGERPRINTS: fingerprints}
         return payload
 
     async def _execute_foreground(self, tool, arguments, foreground, receipts, step, call_id, effect_at):
@@ -9470,7 +9481,7 @@ class ToolDispatcher:
             foreground_command.reset(token)
         if admission["success"] and admission["result"].get("job_id") == foreground.job_id:
             result = await self._collect_foreground(foreground, step, call_id, effect_at)
-            result = self._settled_shell_feedback(receipts, tool.handler.__self__, arguments, result)
+            result = await self._settled_shell_feedback(receipts, tool.handler.__self__, arguments, result)
             return self._with_shell_outputs({"success": True, "result": result})
         return admission
 
@@ -9532,7 +9543,7 @@ class ToolDispatcher:
                     payload, captured.text(), capture_pytest_failures=policy in PYTEST_FAILURE_DETAILS_POLICIES,
                     test_policy=shell_test_summary_policy(policy),
                 )
-            payload = self._settled_shell_feedback(
+            payload = await self._settled_shell_feedback(
                 receipts, tool.handler.__self__, arguments, payload, workspace_matches=workspace_matches,
             )
             result = self._with_shell_outputs({"success": True, "result": payload})

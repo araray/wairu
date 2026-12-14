@@ -201,6 +201,7 @@ from wairu.sessions.tool_outcomes import (
     OUTPUT_LIMIT_REDRAFT_POLICIES, OUTPUT_LIMIT_REDRAFT_POLICY,
     CONTEXTUAL_READ_CYCLE_POLICIES, FAILURE_CYCLE_POLICIES, MIXED_TOOL_FAILURE_POLICIES, ORDERED_READ_CYCLE_POLICY,
     REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
+    RETAINED_PYTEST_COLLECTION_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_MIXED_STALLED, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
     TOOL_REJECTED, TOOL_STALLED, UNCHANGED_READ_TOOL_FAILURE_POLICY, local_read_round, repeated_local_reads,
     OPERATOR_DENIAL_SOURCE, PARTICIPANT_VETO_SOURCE, TOOL_SYNTHESIS_EMPTY, WORKER_OUTPUT_LIMIT_POLICIES, WORKER_SYNTHESIS_POLICIES,
@@ -3005,6 +3006,20 @@ class CodingReceipts(JournalWriter):
                     or not valid_pytest_failure_details(payload["pytest_failure_details"])
                 ):
                     raise ValueError("Pytest failure details lack a settled failed native shell result")
+            if (result.get("tool_name") == "run_command" and isinstance(payload := result.get("result"), dict)
+                    and "pytest_collection_fingerprints" in payload):
+                from wairu.sessions.pytest_output import valid_pytest_collection_fingerprints
+
+                if (
+                    self.opened.get("repeated_tool_failure") != RETAINED_PYTEST_COLLECTION_FAILURE_POLICY
+                    or key in self.results or body.get("executed") is not True or body.get("pending") is not None
+                    or result.get("success") is not True
+                    or ("shell_completion" not in body and (not foreground_job or payload.get("status") != "exited"))
+                    or payload.get("timed_out") is not False
+                    or type(payload.get("returncode")) is not int or payload["returncode"] != 2
+                    or not valid_pytest_collection_fingerprints(payload["pytest_collection_fingerprints"], result.get("output_artifacts"))
+                ):
+                    raise ValueError("Pytest collection fingerprints lack complete retained native shell output")
             if "local_shell_workspace" in body and (
                 body["local_shell_workspace"] != self.workspace or "shell_completion" not in body
                 or self.stream_category != "coding" or not saved_commands_enabled(self.coding_rolling_policy)

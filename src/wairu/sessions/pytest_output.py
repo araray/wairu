@@ -6,6 +6,10 @@ from wairu.sessions.tool_outcomes import shell_exit_details
 
 PYTEST_TAIL_CHARS = 64 * 1024
 PYTEST_FAILURE_DETAILS = "pytest_failure_details"
+PYTEST_COLLECTION_FINGERPRINTS = "pytest_collection_fingerprints"
+_ELAPSED = "<elapsed>"
+_ARTIFACT_ID = re.compile(r"[a-f0-9]{32}\Z")
+_SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _ITEM = r"[0-9]{1,7} (?:passed|failed|errors?|skipped|warnings?|deselected|xfailed|xpassed|reruns?)"
 _TOTAL = re.compile(rf"(?P<items>{_ITEM}(?:, {_ITEM})*) in [0-9]+(?:\.[0-9]+)?s(?: \([0-9:.]+\))?\Z")
@@ -84,8 +88,62 @@ def stable_pytest_collection_output(output: str) -> str | None:
     offset = max(0, len(output) - PYTEST_TAIL_CHARS)
     if match := _COLLECTION_END.search(output, offset):
         start, end = match.span("duration")
-        return output[:start] + "<elapsed>" + output[end:]
+        return output[:start] + _ELAPSED + output[end:]
     return None
+
+
+def _normalize_collection_tail(tail: bytes) -> bytes | None:
+    # Preserve all bytes outside the elapsed-time field, including invalid UTF-8.
+    text = stable_pytest_collection_output(tail.decode("utf-8", errors="surrogateescape"))
+    return text.encode("utf-8", errors="surrogateescape") if text is not None else None
+
+
+def _full_artifact(record) -> bool:
+    return (isinstance(record, dict) and isinstance(artifact := record.get("artifact_id"), str)
+            and _ARTIFACT_ID.fullmatch(artifact) is not None and "gap" not in record
+            and record.get("source_offset", 0) == 0
+            and type(record.get("retained_bytes")) is int and record["retained_bytes"] > 0
+            and record.get("observed_bytes") == record["retained_bytes"]
+            and isinstance(record.get("sha256"), str) and _SHA256.fullmatch(record["sha256"]) is not None)
+
+
+def retained_pytest_collection_fingerprints(directory, payload: dict) -> dict:
+    from wairu.sessions.test_output import CAPTURED_TEST_COUNTS
+    from wairu.sessions.tool_artifacts import fingerprint_artifact_tail
+
+    captured = payload.get(CAPTURED_TEST_COUNTS, {}).get("pytest", {})
+    fingerprints = {}
+    for stream, record in payload.get("output_artifacts", {}).items():
+        if not _full_artifact(record):
+            continue
+        preview = payload.get(stream)
+        counts = captured.get(stream) or pytest_summary_counts(preview if isinstance(preview, str) else "")
+        if not counts.get("error"):
+            continue
+        try:
+            comparable = fingerprint_artifact_tail(directory, record, PYTEST_TAIL_CHARS, _normalize_collection_tail)
+        except (OSError, ValueError):
+            continue
+        if comparable is not None:
+            fingerprints[stream] = {"artifact_sha256": record["sha256"], **comparable}
+    return fingerprints
+
+
+def valid_pytest_collection_fingerprints(value, artifacts) -> bool:
+    if (not isinstance(value, dict) or not value or not value.keys() <= {"stdout", "stderr"}
+            or not isinstance(artifacts, dict) or not value.keys() <= artifacts.keys()):
+        return False
+    for stream, entry in value.items():
+        record = artifacts[stream]
+        if (not _full_artifact(record) or not isinstance(entry, dict)
+                or entry.keys() != {"artifact_sha256", "sha256", "bytes"}
+                or entry["artifact_sha256"] != record["sha256"]
+                or not isinstance(entry["sha256"], str) or not _SHA256.fullmatch(entry["sha256"])
+                or type(entry["bytes"]) is not int
+                or not max(0, record["retained_bytes"] - PYTEST_TAIL_CHARS) < entry["bytes"]
+                       <= record["retained_bytes"] + len(_ELAPSED)):
+            return False
+    return True
 
 
 def pytest_missing_collection_imports(output: str) -> tuple[str, ...]:

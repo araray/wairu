@@ -29,8 +29,9 @@ ORDER_INDEPENDENT_READ_POLICY = 5
 MIXED_TOOL_FAILURE_POLICY = 6
 CYCLE_TOOL_FAILURE_POLICY = 7
 PYTEST_COLLECTION_FAILURE_POLICY = 8
-REPEATED_TOOL_FAILURE_POLICY = PYTEST_COLLECTION_FAILURE_POLICY
-FAILURE_CYCLE_POLICIES = (CYCLE_TOOL_FAILURE_POLICY, PYTEST_COLLECTION_FAILURE_POLICY)
+RETAINED_PYTEST_COLLECTION_FAILURE_POLICY = 9
+REPEATED_TOOL_FAILURE_POLICY = RETAINED_PYTEST_COLLECTION_FAILURE_POLICY
+FAILURE_CYCLE_POLICIES = (CYCLE_TOOL_FAILURE_POLICY, PYTEST_COLLECTION_FAILURE_POLICY, RETAINED_PYTEST_COLLECTION_FAILURE_POLICY)
 MIXED_TOOL_FAILURE_POLICIES = (MIXED_TOOL_FAILURE_POLICY, *FAILURE_CYCLE_POLICIES)
 CONTEXTUAL_READ_CYCLE_POLICIES = (ORDER_INDEPENDENT_READ_POLICY, *MIXED_TOOL_FAILURE_POLICIES)
 REPEATED_TOOL_FAILURE_POLICIES = (
@@ -660,8 +661,17 @@ def failed_tool_round(
             payload = {key: value for key, value in payload.items() if key not in ignored}
             if (policy >= PYTEST_COLLECTION_FAILURE_POLICY
                     and shell_exit_details(name, result) == {"exit_code": 2, "timed_out": False}):
-                from wairu.sessions.pytest_output import stable_pytest_collection_output
+                from wairu.sessions.pytest_output import (
+                    PYTEST_COLLECTION_FINGERPRINTS,
+                    stable_pytest_collection_output,
+                    valid_pytest_collection_fingerprints,
+                )
 
+                if policy >= RETAINED_PYTEST_COLLECTION_FAILURE_POLICY and streams:
+                    fingerprints = payload.pop(PYTEST_COLLECTION_FINGERPRINTS, None)
+                    if valid_pytest_collection_fingerprints(fingerprints, artifacts):
+                        streams.update({stream: {"sha256": item["sha256"], "bytes": item["bytes"]}
+                                        for stream, item in fingerprints.items()})
                 for stream in ("stdout", "stderr"):
                     if isinstance(output := payload.get(stream), str):
                         if stable := stable_pytest_collection_output(output):

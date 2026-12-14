@@ -752,7 +752,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 assert all("value = 1" in row.content for row in feedback)
             return {"message": {"role": "assistant", "content": "I found the setting in answer.py."}}
         if noisy_case is not None:
-            collection = noisy_case == "pytest-collection"
+            collection = noisy_case.startswith("pytest-collection")
             exit_code = 2 if collection else 7
             assert all(f"Exit code: {exit_code}" in row.content for row in feedback), "Expected two nonzero verifier outcomes"
             if collection and feedback:
@@ -2843,12 +2843,23 @@ def test_noisy_shell_failures_compare_the_complete_saved_output(workspace, chang
     assert (workspace / "requests").read_text().splitlines() == ["request"] * (3 if changed else 2)
 
 
-def test_required_pytest_collection_failure_stops_after_two_attempts_across_restart(workspace):
-    (workspace / "repeat-shell-output").write_text("pytest-collection")
+@pytest.mark.parametrize("output", ["inline", "retained", "retained-changed", "foreground"])
+def test_required_pytest_collection_failure_stops_after_two_attempts_across_restart(workspace, output):
+    from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
+    from wairu.sessions.tool_outcomes import PYTEST_COLLECTION_FAILURE_POLICY, failed_tool_round
+
+    changed = output == "retained-changed"
+    (workspace / "repeat-shell-output").write_text("pytest-collection-changed" if changed else "pytest-collection")
+    if output == "foreground":
+        with (workspace / "fixture.toml").open("a") as profile:
+            profile.write("managed_foreground=true\n")
     (workspace / "repeat_verify.py").write_text(
         "from pathlib import Path\n"
         "runs = Path('verifier-runs')\n"
-        "elapsed = '0.19s' if runs.exists() else '0.17s'\n"
+        "elapsed = '10.0s' if runs.exists() else '9.9s'\n"
+        f"if {output != 'inline'!r}:\n"
+        f"    marker = 'b' if {changed!r} and runs.exists() else 'a'\n"
+        "    print('x' * 48000 + marker + 'y' * 48000)\n"
         "with runs.open('a') as log: log.write('ran\\n')\n"
         "print(\"E   ModuleNotFoundError: No module named 'missing_dependency'\")\n"
         "print('ERROR tests/test_all.py')\n"
@@ -2860,16 +2871,34 @@ def test_required_pytest_collection_failure_stops_after_two_attempts_across_rest
     flags = ("--require-check", command, "--reserve-check-round", "--max-tool-rounds", "7")
     turn = interrupted(workspace, "before-tool-stall", launch_options=flags)
     checks = [row["result"]["result"]["stdout"] for row in turn.results.values()]
-    assert len(checks) == 2 and "0.17s" in checks[0] and "0.19s" in checks[1]
-    assert turn.tool_stall is None and turn.tool_stall_evidence(1)
+    assert len(checks) == 2 and "9.9s" in checks[0] and "10.0s" in checks[1]
+    if output != "inline":
+        executions = [row["result"] for row in turn.results.values()]
+        first, second = [execution["output_artifacts"]["stdout"] for execution in executions]
+        assert first["sha256"] != second["sha256"]
+        assert first["head"] == second["head"]
+        assert first["retained_bytes"] == first["observed_bytes"]
+        assert second["retained_bytes"] == second["observed_bytes"]
+        fingerprints = [execution["result"]["pytest_collection_fingerprints"]["stdout"] for execution in executions]
+        assert [item["artifact_sha256"] for item in fingerprints] == [first["sha256"], second["sha256"]]
+        assert (fingerprints[0]["sha256"] != fingerprints[1]["sha256"]) is changed
+        assert all(("job_id" in execution["result"]) is (output == "foreground") for execution in executions)
+        historical = [failed_tool_round(turn.steps[step]["calls"], [execution], policy=PYTEST_COLLECTION_FAILURE_POLICY)
+                      for step, execution in enumerate(executions)]
+        assert all(historical) and historical[0] != historical[1]
+    assert turn.tool_stall is None and bool(turn.tool_stall_evidence(1)) is not changed
 
+    if output == "retained":
+        for artifact in (first, second):
+            path = turn.output_directory / f"{artifact['artifact_id']}.bin"
+            path.rename(path.with_suffix(".unavailable"))
     code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
-    assert code == 6, (result, stderr)
+    assert code == (EXIT_REQUIRED_CHECK_FAILED if changed else 6), (result, stderr)
     assert result["required_check"]["status"] == "failed" and result["required_check"]["exit_code"] == 2
-    assert result["tool_stop"] == "repeated_tool_failure"
+    assert result.get("tool_stop") == (None if changed else "repeated_tool_failure")
     assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
     assert (workspace / "verifier-runs").read_text() == "ran\n" * 2
-    assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * (3 if changed else 2)
 
 
 @pytest.mark.parametrize("cut", [None, "response-saved/1"])

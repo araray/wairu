@@ -510,6 +510,24 @@ def read_artifact(directory: Path, record: dict, offset: int, limit: int, *, fal
     return bytes(selected)
 
 
+def fingerprint_artifact_tail(directory: Path, record: dict, limit: int, rewrite):
+    """Hash a verified artifact with a bounded normalization of its tail."""
+    prefix_size = max(0, record["retained_bytes"] - limit)
+    digest = hashlib.sha256()
+    tail = bytearray()
+
+    def collect(offset, block):
+        split = max(0, prefix_size - offset)
+        digest.update(block[:split])
+        tail.extend(block[split:])
+
+    _verify_artifact(directory, record, collect)
+    if (normalized := rewrite(bytes(tail))) is None:
+        return None
+    digest.update(normalized)
+    return {"sha256": digest.hexdigest(), "bytes": prefix_size + len(normalized)}
+
+
 def artifact_search_needle(literal: str, limit: int) -> bytes:
     if not isinstance(literal, str) or not 1 <= len(literal) <= 256:
         raise ValueError("Find expects 1 to 256 UTF-8 bytes that fit in the page")
