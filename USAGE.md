@@ -13937,7 +13937,8 @@ its actual exit code. JSONL and tool inspection show the observed runner
 counts. Run the configured verifier again after further edits.
 
 New recorded headless Lite turns supervise exact built-in local checks
-when tool hooks are disabled. If Wairu exits before it records the result,
+when tool hooks are disabled and the check requires no input snapshots.
+If Wairu exits before it records the result,
 `wairu --resume-turn ID` can use the job's saved exit. The supervisor keeps
 the command's configured timeout. Set `supervise_required_check = false`
 in `[wairu.protocol]` for new turns to use direct execution when foreground

@@ -2086,6 +2086,7 @@ def test_required_check_binds_the_approved_edit_images(workspace, change):
     if change == "after-cut":
         turn = interrupted(workspace, "check-result", launch_options=args[:-2])
         key = next(key for key, row in turn.results.items() if "shell_completion" in row)
+        assert "foreground_job" not in turn.effects[key]["proof"]
         assert turn.effects[key]["required_edit_inputs"][0]["state"] == "after"
         assert turn.results[key]["required_edit_inputs"][0]["state"] == "before"
         (workspace / "answer.py").write_text("value = 2\n")

@@ -9465,7 +9465,9 @@ class ToolDispatcher:
         from wairu.sessions.process_jobs import fits_supervised_shell
         from wairu.sessions.required_check import matches_turn_verifier_call
 
-        if receipts.opened.get("supervise_required_check") is not True or not matches_turn_verifier_call(receipts, step, call):
+        if (receipts.opened.get("supervise_required_check") is not True
+                or receipts.opened.get("required_edit_paths")
+                or not matches_turn_verifier_call(receipts, step, call)):
             return False
         arguments = call["arguments"]
         return fits_supervised_shell(
