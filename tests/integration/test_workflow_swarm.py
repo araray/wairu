@@ -64,7 +64,10 @@ async def interrupt(self, command, kind, body, **kwargs):
         os.killpg(os.getpid(), signal.SIGKILL)
     if cut == "after_discovery" and kind == "step.approval_requested" and body.get("step") == "review":
         os.killpg(os.getpid(), signal.SIGKILL)
-    return await record(self, command, kind, body, **kwargs)
+    sequence = await record(self, command, kind, body, **kwargs)
+    if cut == "budget_waiter" and kind == "member.result" and body["result"]["ok"]:
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return sequence
 
 JournalWriter.record = interrupt
 add = RecordedWorkerTurn.add
@@ -75,6 +78,29 @@ async def saved_reply(self, kind, key, **body):
     await add(self, kind, key, **body)
 
 RecordedWorkerTurn.add = saved_reply
+
+if marker := os.getenv("BUDGET_WAITER"):
+    from pathlib import Path
+    from weakref import WeakSet
+    from wairu.sessions.spending import BudgetGuard
+
+    changes = WeakSet()
+    admit = BudgetGuard._admit_with_peers
+    async def watch(self, peers, attempt, ceiling, reserve):
+        changes.add(peers.changed)
+        return await admit(self, peers, attempt, ceiling, reserve)
+    BudgetGuard._admit_with_peers = watch
+
+    wait = asyncio.Event.wait
+    async def observe_wait(self):
+        if self not in changes:
+            return await wait(self)
+        Path(marker).touch()
+        await wait(self)
+        if os.getenv("SWARM_CUT") == "budget_waiter":
+            # Keep the waiter on the unsent side of its reservation transaction.
+            await asyncio.Future()
+    asyncio.Event.wait = observe_wait
 main()
 """
 
@@ -396,43 +422,6 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
 def test_workflow_swarm_recovers_an_unsent_budget_waiter(tmp_path):
     from benchmarks import replacement as fixture
 
-    cut = """
-import asyncio
-import os
-import signal
-from pathlib import Path
-from weakref import WeakSet
-
-from wairu.cli.main import main
-from wairu.sessions.journal import JournalWriter
-from wairu.sessions.spending import BudgetGuard
-
-changes = WeakSet()
-admit = BudgetGuard._admit_with_peers
-async def watch(self, peers, attempt, ceiling, reserve):
-    changes.add(peers.changed)
-    return await admit(self, peers, attempt, ceiling, reserve)
-BudgetGuard._admit_with_peers = watch
-
-wait = asyncio.Event.wait
-async def hold_at_wakeup(self):
-    if self not in changes:
-        return await wait(self)
-    Path(os.environ['BUDGET_WAITER']).touch()
-    await wait(self)
-    # Park the caller on the unsent side of the reservation transaction.
-    await asyncio.Future()
-asyncio.Event.wait = hold_at_wakeup
-
-record = JournalWriter.record
-async def after_result(self, command, kind, body, **kwargs):
-    sequence = await record(self, command, kind, body, **kwargs)
-    if kind == 'member.result' and body['result']['ok']:
-        os.kill(os.getpid(), signal.SIGKILL)
-    return sequence
-JournalWriter.record = after_result
-main()
-"""
     root, overlay = tmp_path / "workspace", tmp_path / "grimoire"
     root.mkdir()
     (root / "left.txt").write_text("LEFT_VALUE\n")
@@ -476,9 +465,10 @@ main()
             config.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
 
         def cli(*args, interrupt=False):
-            prefix = ["-B", "-c", cut] if interrupt else ["-B", "-m", "wairu.cli.main"]
+            prefix = ["-B", "-c", CLI] if interrupt else ["-B", "-m", "wairu.cli.main"]
             code, expired, output, error = fixture.invoke(
-                Path(sys.executable), [*prefix, *flags[:2], *args], env, root, 120,
+                Path(sys.executable), [*prefix, *flags[:2], *args],
+                {**env, **({"SWARM_CUT": "budget_waiter"} if interrupt else {})}, root, 120,
             )
             assert not expired and code == (-signal.SIGKILL if interrupt else 0), (output[-3000:], error)
             assert not script.failures, script.failures
@@ -513,6 +503,8 @@ main()
 def test_workflow_swarm_pins_a_sixty_file_git_roster_and_report(tmp_path):
     from benchmarks import replacement as fixture
 
+    waiting = tmp_path / "budget-waiter"
+
     class Script:
         def __init__(self):
             self.lock = threading.Lock()
@@ -537,6 +529,10 @@ def test_workflow_swarm_pins_a_sixty_file_git_roster_and_report(tmp_path):
 
             def read():
                 assert self.full.wait(45), "Three budgeted workers did not reach the provider concurrently"
+                deadline = time.monotonic() + 45
+                while not waiting.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert waiting.exists(), "No reviewer waited on the first three requests' reservations"
                 with self.lock:
                     self.active -= 1
                 return "read", "read_file_lines", {"path": path}
@@ -571,6 +567,7 @@ def test_workflow_swarm_pins_a_sixty_file_git_roster_and_report(tmp_path):
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        env["BUDGET_WAITER"] = str(waiting)
         config = Path(flags[1])
         common = config.read_text() + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n"
         config.write_text(common + "\n[wairu.subagents]\nmax_parallel=8\nworkflow_max_members=60\n"
