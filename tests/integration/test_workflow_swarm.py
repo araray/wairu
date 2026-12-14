@@ -420,7 +420,7 @@ def test_workflow_reviews_committed_git_head_after_checkout_changes(tmp_path):
                 [
                     ((b"Awaiting approval", b"State: [+] succeeded"), b"\x1b[B"),
                     (b"State: [?] waiting-approval", b"a"),
-                    (f"Committed Git head {head}".encode(), b"\x11"),
+                    ((b"Committed Git head", head.encode()), b"\x11"),
                 ],
                 cwd=workspace, dimensions=(28, 100), line_input=False, visible=True,
             )

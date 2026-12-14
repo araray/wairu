@@ -203,7 +203,7 @@ def _approval_body(step: str, tool: str, record: dict) -> str:
         if discovery := review.get("discovery"):
             heading += f"\n{count} discovered files from {discovery['step']}"
         if review["files"] and (git := review["files"][0].get("git")):
-            heading += f"\nCommitted Git head {git['head']}"
+            heading += f"\nCommitted Git head\n{git['head']}"
     for seat, role in request.get("council", {}).get("roster", {}).get("voter_roles", {}).items():
         heading += f"\n{seat} · {role['name']} {role['version']}"
     if request.get("require_recommendation"):
