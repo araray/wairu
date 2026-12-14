@@ -1825,11 +1825,15 @@ async def _drive(
     needed = [seat for seat in seats if seat.name in active and seat.name not in settled]
     if continuing and facilitator and not refresh and not facilitator_settled:
         needed.append(facilitator)
+    retry_request = round_options.get("retry_request")
+    if continuing and retry_request is not None:
+        role, name = previous.retry_participant(retry_request)
+        needed = [facilitator] if role == "facilitator" else [seat for seat in seats if seat.name == name]
     replay_only = continuing and (previous.needs_no_provider() or not active)
     resume_current_round = False
     future = []
     deferred = None
-    if continuing and previous.automatic and not replay_only and round_options.get("retry_request") is None:
+    if continuing and previous.automatic and not replay_only and retry_request is None:
         settled_now, facilitator_done = previous.settled_routes(current_round_only=True)
         pending = [seat for seat in needed if not (facilitator_done if seat is facilitator else seat.name in settled_now)]
         pending_providers = {seat.provider for seat in pending}

@@ -329,8 +329,10 @@ def test_successor_requeues_only_proved_unsent_council_requests(workspace, inter
     assert retried["prior_start_sequence"] == lead["started_seq"]
 
 
-def test_selective_retry_recovers_one_unconfirmed_seat_after_receipt_cut(workspace):
+@pytest.mark.parametrize("cut", [False, True], ids=["fresh-authorization", "saved-authorization"])
+def test_selective_retry_recovers_one_unconfirmed_seat_after_receipt_cut(workspace, monkeypatch, cut):
     from wairu.cli.commands.council import format_memo
+    from wairu.credentials import ProviderStartupError
 
     with stopped_command(workspace, open_args(), "first-both"):
         [record] = invoke(["council", "list"])
@@ -346,16 +348,39 @@ def test_selective_retry_recovers_one_unconfirmed_seat_after_receipt_cut(workspa
     selection = ["--retry-request", str(selected)]
     invoke([*resume, *selection], error="requires --retry-unknown-at")
     invoke([*resume, *authorize, "--retry-request", "1"], error="not unconfirmed")
-    with stopped_command(workspace, [*resume, *authorize, *selection], "owner.retry_authorized"):
-        after_receipt = invoke(show)
-        assert after_receipt["unconfirmed"] == [requests["lead"]]
-        assert sorted(sent(workspace)) == ["one", "two"]
-        assert " ".join(authorize + selection) in format_memo(after_receipt)
-    invoke([*resume, *authorize], error="Retry selection changed")
-    recovered = invoke([*resume, *authorize, *selection], exit_code=1)
+    if cut:
+        with stopped_command(workspace, [*resume, *authorize, *selection], "owner.retry_authorized"):
+            after_receipt = invoke(show)
+            assert after_receipt["unconfirmed"] == [requests["lead"]]
+            assert sorted(sent(workspace)) == ["one", "two"]
+            assert " ".join(authorize + selection) in format_memo(after_receipt)
+        invoke([*resume, *authorize], error="Retry selection changed")
+
+    create = install_provider(workspace)[0]
+
+    async def only_selected_provider(config, provider, model, *args, **kwargs):
+        if provider != "beta":
+            raise ProviderStartupError(f"Provider {provider} is unavailable")
+        client = await create(config, provider, model, *args, **kwargs)
+        original_preview = client.preview_chat_target
+
+        def preview(target, **options):
+            route = original_preview(target, **options)
+            assert route.model == "two", f"Unrelated route {route.model} was checked"
+            return route
+
+        client.preview_chat_target = preview
+        return client
+
+    with monkeypatch.context() as patch:
+        patch.setattr(print_cmd, "_create_llmcore", only_selected_provider)
+        recovered = invoke([*resume, *authorize, *selection], exit_code=1)
     assert recovered["status"] == "incomplete"
     assert recovered["unconfirmed"] == [requests["lead"]]
     assert sorted(sent(workspace)) == ["one", "two", "two"]
+    answers = [json.loads(line) for line in (workspace / "calls").read_text().splitlines()]
+    original, replacement = [row[-1] for row in answers if row[0] == "two"]
+    assert original == replacement
     invoke([*resume, *authorize, *selection], error="Stale retry cursor")
     invoke(resume, error="unconfirmed")
     final = invoke([*resume, "--retry-unknown-at", str(recovered["through_seq"])])
@@ -379,6 +404,48 @@ def test_selective_retry_does_not_start_the_next_ordered_seat(workspace):
     assert sent(workspace) == ["one", "one"]
     assert invoke(resume)["status"] == "awaiting_owner"
     assert sent(workspace) == ["one", "one", "two"]
+
+
+def test_selective_facilitator_retry_defers_unavailable_round_voters(workspace, monkeypatch):
+    from wairu.credentials import ProviderStartupError
+
+    first, advance = open_council()
+    identifier = first["council_id"]
+    with stopped_command(workspace, advance, "moderator"):
+        pass
+    before = invoke(["council", "show", identifier])
+    [pending] = before["unconfirmed"]
+    assert pending["role"] == "facilitator"
+    resume = ["council", "resume", identifier]
+    create = install_provider(workspace)[0]
+
+    async def moderator_only(config, provider, model, *args, **kwargs):
+        if (provider, model) != ("beta", "mod"):
+            raise ProviderStartupError(f"Provider {provider} is unavailable for {model}")
+        client = await create(config, provider, model, *args, **kwargs)
+        original_preview = client.preview_chat_target
+
+        def preview(target, **options):
+            route = original_preview(target, **options)
+            assert route.model == "mod", f"Unrelated route {route.model} was checked"
+            return route
+
+        client.preview_chat_target = preview
+        return client
+
+    with monkeypatch.context() as patch:
+        patch.setattr(print_cmd, "_create_llmcore", moderator_only)
+        after = invoke([
+            *resume, "--retry-unknown-at", str(before["through_seq"]),
+            "--retry-request", str(pending["started_seq"]),
+        ], exit_code=1)
+    assert after["status"] == "incomplete" and not after["unconfirmed"]
+    assert sent(workspace)[2:] == ["moderator", "moderator"]
+    assert after["events"][-1]["kind"] == "facilitator.returned"
+    assert after["events"][-1]["body"]["attempt"] == 2
+    memo = invoke(resume)
+    assert memo["rounds"][0]["seats"] == first["seats"]
+    assert sorted(sent(workspace)[4:]) == ["one", "two"]
 
 
 @pytest.mark.parametrize("cut", ["facilitator.returned", "one"])

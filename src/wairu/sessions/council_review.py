@@ -1353,6 +1353,19 @@ class CouncilReview:
                     **({"http_read_timeout": body["http_read_timeout"]} if "http_read_timeout" in body else {})}
         return None
 
+    def retry_participant(self, started_seq: int) -> tuple[str, str | None]:
+        """Identify the saved route to open before retry authorization is checked."""
+        for event in self.pending_events():
+            if event["seq"] != started_seq:
+                continue
+            kind, body = event["kind"], event["body"]
+            if kind == "seat.started" or (kind == "seat.phase_started" and body.get("budget_owner")):
+                return "seat", body["seat"]
+            if kind == "facilitator.started":
+                return "facilitator", None
+            break
+        raise ValueError(f"Request #{started_seq} is not unconfirmed at this cursor")
+
     def unadmitted_workflow_retry(self, *, cursor=None) -> dict | None:
         """Recover the exact selected replacement on either side of its start receipt."""
         if not self.workflow_owned or self.writer is None:

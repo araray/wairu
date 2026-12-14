@@ -8137,7 +8137,8 @@ budget remains reserved, and each authorized retry gets its own spend record.
 To retry just one request, add `--retry-request STARTED_SEQ`. Use the
 `started_seq` from `council show` or the request number beside the seat or
 facilitator in `/council show`. Wairu verifies both sequences against the
-admitted round. It sends only that request and records its result. If other
+admitted round. It checks the selected provider route, sends the request and
+records its result. Other seats can stay offline while the retry runs. If other
 requests still need to run, the command returns an `incomplete` report with
 the updated cursor and exits with status 1. If Wairu stopped after recording
 the authorization and before starting the request, repeat the same command

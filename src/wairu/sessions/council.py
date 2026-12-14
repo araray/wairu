@@ -2346,11 +2346,15 @@ async def deliberate(
         set(source_refresh["review_seats"]) if source_refresh else {s.name for s in seats}
     )
     review_seats.difference_update(retry_ballots)
-    settled, facilitator_settled = (
+    retained_routes, facilitator_settled = (
         previous.settled_routes(current_round_only=stop_after_current_round) if previous else (set(), False)
     )
-    route_checks = review_seats - settled
     live_facilitator = facilitator if not facilitator_settled else None
+    if previous is not None and retry_request is not None:
+        role, name = previous.retry_participant(retry_request)
+        retained_routes.update(seat.name for seat in seats if seat.name != name)
+        live_facilitator = facilitator if role == "facilitator" else None
+    route_checks = review_seats - retained_routes
     scheduler = None
     configured_only = not (scheduled or managed)
     has_effort = any(seat.effort is not None for seat in seats) or (facilitator is not None and facilitator.effort is not None)
@@ -2379,13 +2383,13 @@ async def deliberate(
         ):
             try:
                 live_efforts = await council_effort_catalogs(
-                    llm, [seat for seat in seats if seat.name not in retry_ballots and seat.name not in settled],
-                    live_facilitator,
+                    llm, [seat for seat in seats if seat.name not in retry_ballots
+                          and seat.name not in retained_routes], live_facilitator,
                 )
                 retained_rows = {
                     (row["role"], row["name"]): row for row in (preview or {}).get("seats", ())
-                    if (row["role"] == "voter" and row["name"] in settled)
-                    or (row["role"] == "facilitator" and facilitator_settled)
+                    if (row["role"] == "voter" and row["name"] in retained_routes)
+                    or (row["role"] == "facilitator" and live_facilitator is None)
                 }
                 binding_required = bind_decision_destinations or workflow_owned or finding_owned or bool(
                     evidence and evidence.get("reviewer_profile_version") == 2
@@ -2437,17 +2441,18 @@ async def deliberate(
             if previous and (pinned != seats or moderator != facilitator):
                 raise ValueError("Configured council routes changed since this roster was admitted")
             seats, facilitator = pinned, moderator
+    ballot_seats = [seat for seat in seats if seat.name not in retry_ballots]
     if previous is None and preview is not None:
         generation_policy = preview.get("generation_policy")
     elif not replay_only:
         generation_policy = _admit_ballot_routes(
-            llm, [seat for seat in seats if seat.name not in retry_ballots], generation_policy, settled=settled,
+            llm, ballot_seats, generation_policy, settled=retained_routes,
         )
     catalog_policy = previous.opened.get("model_identity_policy") if previous else None
     catalog_identities = {}
     if not replay_only and not consultation and (previous is None or catalog_policy == VLLM_IDENTITY_POLICY):
         catalog_identities = await vllm_council_catalogs(
-            llm, [seat for seat in seats if seat.name not in retry_ballots and seat.name not in settled], timeout=seat_seconds,
+            llm, [seat for seat in ballot_seats if seat.name not in retained_routes], timeout=seat_seconds,
         )
         if previous is None and catalog_identities:
             catalog_policy = VLLM_IDENTITY_POLICY
