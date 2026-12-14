@@ -225,6 +225,56 @@ repl_max_iterations = 2
     assert timeline["updates"][-1]["calls"] == [final["call"]] and timeline["unassigned_activity"] == 0
 
 
+def test_recorded_avui_adopts_the_supervised_darwin_verifier_after_exit(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from tests.integration.test_recorded_darwin import hold_terminal_verifier_checkpoint, profile_for
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    entry = Path(sys.executable).with_name("wairu")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    ledger, barrier = tmp_path / "verification", tmp_path / "checkpoint"
+    (workspace / "verify.py").write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(ledger)!r}).open('a') as out: print('verified', file=out)\n"
+    )
+    provider = Script()
+    provider.answer = lambda body: ("1. Answer the fixture." if "strategic planning agent" in json.dumps(body)
+                                    else "Final Answer: The recovered terminal answer.")
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 3\n")
+        options = ["--config", str(profile), "run", "--engine", "darwin", "--session", "recover-job", "--tui-backend", "avui"]
+        command = shlex.join([sys.executable, "-B", "verify.py"])
+        with Peer([*hold_terminal_verifier_checkpoint(barrier), *options, "--require-check", command],
+                  env, workspace, 55, tmp_path / "original.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Answer the fixture and run its check.\r")
+            peer.terminal(b"/allow 1")
+            assert not ledger.exists()
+            peer.send(b"/allow 1\r")
+            while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                time.sleep(0.05)
+            assert barrier.is_file()
+            peer.kill()
+        attempts = len(provider.requests)
+        profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+        with Peer([str(entry), *options], env, workspace, 55, tmp_path / "recovered.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/recovery\r")
+            peer.terminal(b"Required verifier job")
+            peer.send(b"/resume-turn\r")
+            peer.terminal(b"Required shell check passed")
+            peer.terminal(b"The recovered terminal answer.")
+            peer.send(b"/quit --after-turn\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert ledger.read_text() == "verified\n"
+    assert len(provider.requests) == attempts and not provider.failures
+
+
 @pytest.mark.parametrize("boundary", ["approval", "admitted", "settled", "settled-conflict"])
 def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")

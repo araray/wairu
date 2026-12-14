@@ -23,6 +23,7 @@ from wairu.sessions.darwin_attempts import (
 from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
+from wairu.sessions.darwin_verifier_job import TERMINAL_VERIFIER_JOB, pending_terminal_verifier
 from wairu.sessions.darwin_retry import (
     REQUEST_PIN,
     RESEND_OF,
@@ -399,6 +400,10 @@ class DarwinRecording:
                 if (not isinstance(arguments := body.get("verifier_arguments"), dict)
                         or not valid_check_command(arguments.get("command"))):
                     raise ValueError("The recorded Darwin verifier is missing its command.")
+            if "supervise_required_check" in body and (
+                body["supervise_required_check"] is not True or not body.get("verifier_arguments")
+            ):
+                raise ValueError("Darwin verifier supervision requires a recorded verifier.")
             if (route := FlyDarwinRoute.from_extra(body)) is None:
                 raise ValueError("The Darwin turn has no saved route.")
             if version in _GUARDED_VERSIONS:
@@ -495,6 +500,16 @@ class DarwinRecording:
             self.opening = body
         elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
+                if TERMINAL_VERIFIER_JOB in body:
+                    from wairu.sessions.darwin_verifier_job import valid_terminal_verifier_job
+
+                    if (self.opening.get("supervise_required_check") is not True or not self.extra.get("final_ready")
+                            or self.extra.get("terminal_verified") or self.extra.get("pending_verifier")
+                            or self.opening.get("verify_after_edits") or body.get("pending_verifier") is not True
+                            or not valid_terminal_verifier_job(
+                                body[TERMINAL_VERIFIER_JOB], self.writer.id, self.opening["verifier_arguments"],
+                            )):
+                        raise ValueError("The Darwin verifier job does not match its recorded final check.")
                 if ("pending_native_decision" in body and body["pending_native_decision"] is None
                         and self.pending_question):
                     raise ValueError("Settle the recorded question before advancing Darwin.")
@@ -1107,6 +1122,7 @@ class DarwinRecording:
                if self.unconfirmed_provider_attempt in self.provider_request_pins else {}),
             **({"shared_provider_retry": receipt} if (receipt := self.pending_shared_provider_retry) else {}),
             "pending_verifier": self.extra.get("pending_verifier", False),
+            **({"verifier_job_id": job["id"]} if (job := self.extra.get(TERMINAL_VERIFIER_JOB)) else {}),
             **({"editor_images": {"count": len(images), "bytes": sum(item["bytes"] for item in images)}}
                if (images := self.opening.get("editor_images")) else {}),
             **({"response_schema_sha256": self.response_contract.schema.digest} if self.response_contract is not None else {}),
@@ -1186,7 +1202,7 @@ class DarwinRecording:
                              "The turn keeps its original limit. Start a new turn with less input or a higher limit.")
         if self.extra.get("session_start") == "started":
             raise ValueError("Recorded Darwin startup was interrupted during session hooks. Review their effects before a new turn.")
-        if self.extra.get("pending_verifier"):
+        if self.extra.get("pending_verifier") and not pending_terminal_verifier(self):
             raise ValueError("The recorded Darwin verifier has an unknown outcome. Inspect its effects before a new turn.")
         if hook := self.extra.get("pending_tool_hook"):
             message = f"Darwin's {hook['phase']} hook for {hook['tool']} has an unknown outcome. Inspect its effects."

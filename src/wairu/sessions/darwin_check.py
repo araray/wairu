@@ -45,10 +45,11 @@ class DarwinCompletionCheck:
         self.test_policy = test_policy
         self._on_checkpoint = on_checkpoint
         self._active_report: dict | None = None
-        self._before_effect: Callable[[], Awaitable[None]] | None = None
+        self._before_effect: Callable[[dict | None], Awaitable[None]] | None = None
         self._confirm_candidate: Callable[[], Awaitable[None]] | None = None
         self._effect_admitted = False
         self._verifier = None
+        self._supervised_recording = None
         self.report = {"status": "missing", "command_sha256": contract_digest({"command": arguments["command"]})}
         if after:
             self.report["checkpoint_after_iterations"] = after
@@ -94,13 +95,57 @@ class DarwinCompletionCheck:
             f"{json.dumps(self.arguments)}"
         )
 
-    async def admit_effect(self) -> None:
+    async def admit_effect(self, job: dict | None = None) -> None:
         if self._confirm_candidate is not None:
             await self._confirm_candidate()
         if not self._effect_admitted:
             if self._before_effect is not None:
-                await self._before_effect()
+                await self._before_effect(job)
             self._effect_admitted = True
+
+    async def execute_approved_shell(self, tool, arguments, *, tool_hooks):
+        from wairu.plugins.builtin.shell import shell_exit_receipt
+        from wairu.sessions.darwin_stream import DarwinStop
+        from wairu.sessions.darwin_verifier_job import DarwinVerifierJob
+        from wairu.sessions.foreground_jobs import foreground_command
+        from wairu.sessions.tool_dispatch import execute_tool
+
+        job = None if tool_hooks or self._supervised_recording is None else DarwinVerifierJob.prepare(
+            self._supervised_recording, tool.handler.__self__,
+        )
+        if job is None:
+            await self.admit_effect()
+            return await execute_tool(tool, arguments)
+
+        token = foreground_command.set(job.foreground)
+        try:
+            admission = await execute_tool(tool, arguments)
+        finally:
+            foreground_command.reset(token)
+        if not admission["success"] or admission["result"].get("job_id") != job.proof["id"]:
+            return admission
+        await self.admit_effect(job.proof)
+        try:
+            payload = await job.collect(allow_launch=True)
+        except ValueError as exc:
+            raise DarwinStop("effect_outcome_unknown", str(exc)) from exc
+        await shell_exit_receipt.get()(payload)
+        return {"success": True, "result": payload}
+
+    def observe_shell_report(self, report, payload):
+        from wairu.sessions.tool_outcomes import shell_result_summary, tool_outcome_ok
+
+        execution = {"success": True, "result": payload}
+        report.update(settled_shell_verdict(execution, test_policy=self.test_policy))
+        if self.test_policy >= ShellTestPolicy.GO_CARGO:
+            report.update(observed_test_output("run_command", execution, test_policy=self.test_policy))
+        conflicts = report.get("test_summary_conflicts", [])
+        return {
+            "name": "run_command", "approved": True,
+            "ok": not conflicts and tool_outcome_ok("run_command", execution),
+            **shell_result_summary("run_command", execution),
+            **({"test_summary_conflicts": conflicts} if conflicts else {}),
+        }
 
     def observe_outcome(self, outcome: dict, *, denied: bool) -> None:
         if self._active_report is None or outcome["name"] != "run_command":
@@ -115,7 +160,7 @@ class DarwinCompletionCheck:
 
     async def run(
         self, tool_manager, session_id: str, *, iteration: int | None = None,
-        before_effect: Callable[[], Awaitable[None]] | None = None,
+        before_effect: Callable[[dict | None], Awaitable[None]] | None = None,
         on_exit: Callable[[dict, str], Awaitable[None]] | None = None,
         confirm_candidate: Callable[[], Awaitable[None]] | None = None,
     ) -> str:
@@ -126,8 +171,6 @@ class DarwinCompletionCheck:
             shell_exit_receipt,
             shell_output_sink,
         )
-        from wairu.sessions.tool_outcomes import shell_result_summary, tool_outcome_ok
-
         report = self.report
         if iteration is not None:
             report = self.report["checkpoint"] = {"iteration": iteration}
@@ -137,20 +180,11 @@ class DarwinCompletionCheck:
         async def settled(payload: dict) -> None:
             if captured is not None:
                 payload = retain_test_observations(payload, captured.text(), test_policy=self.test_policy)
-            execution = {"success": True, "result": payload}
-            report.update(settled_shell_verdict(execution, test_policy=self.test_policy))
-            if self.test_policy >= ShellTestPolicy.GO_CARGO:
-                report.update(observed_test_output("run_command", execution, test_policy=self.test_policy))
+            outcome = self.observe_shell_report(report, payload)
             if iteration is not None and report["status"] in ("failed", "inconsistent", "timed_out"):
                 diagnostic.update(verifier_diagnostic_preview(payload, diagnostic_bytes=self.diagnostic_bytes))
             if on_exit is not None and "exit_code" in report:
-                conflicts = self.active_conflicts
-                await on_exit({
-                    "name": "run_command", "approved": True,
-                    "ok": not conflicts and tool_outcome_ok("run_command", execution),
-                    **shell_result_summary("run_command", execution),
-                    **({"test_summary_conflicts": conflicts} if conflicts else {}),
-                }, feedback())
+                await on_exit(outcome, feedback())
 
         def feedback() -> str:
             if iteration is None:
@@ -193,9 +227,11 @@ class DarwinCompletionCheck:
         self, tool_manager, session_id: str, *, checkpoint: Callable[[dict], Awaitable[None]],
         tool_calls: list[dict], iteration: int | None = None,
         confirm_candidate: Callable[[], Awaitable[None]] | None = None,
+        recording=None,
     ) -> str:
         """Save evidence before entering an effect and again at a native exit."""
         from wairu.sessions.darwin_stream import DarwinStop
+        from wairu.sessions.darwin_verifier_job import TERMINAL_VERIFIER_JOB
 
         pending = False
 
@@ -211,19 +247,25 @@ class DarwinCompletionCheck:
                 **({"terminal_verified": True} if iteration is None else {"check_feedback": feedback}),
             })
 
-        async def admit_effect() -> None:
+        async def admit_effect(job: dict | None) -> None:
             nonlocal pending
-            await save({"pending_verifier": True})
+            await save({"pending_verifier": True, **({TERMINAL_VERIFIER_JOB: job} if job is not None else {})})
             pending = True
 
         async def record_exit(outcome: dict, feedback: str) -> None:
             # Persist before observational hooks or result callbacks can interrupt the turn.
             await save_verdict(feedback, [*tool_calls, outcome])
 
-        feedback = await self.run(
-            tool_manager, session_id, iteration=iteration, before_effect=admit_effect, on_exit=record_exit,
-            **({"confirm_candidate": confirm_candidate} if confirm_candidate is not None else {}),
-        )
+        if (recording is not None and iteration is None and confirm_candidate is None
+                and recording.opening.get("supervise_required_check") is True):
+            self._supervised_recording = recording
+        try:
+            feedback = await self.run(
+                tool_manager, session_id, iteration=iteration, before_effect=admit_effect, on_exit=record_exit,
+                **({"confirm_candidate": confirm_candidate} if confirm_candidate is not None else {}),
+            )
+        finally:
+            self._supervised_recording = None
         status = self.report if iteration is None else self.report["checkpoint"]
         if status["status"] == "unconfirmed" and pending:
             raise DarwinStop("effect_outcome_unknown", "The recorded Darwin verifier has an unknown outcome.")

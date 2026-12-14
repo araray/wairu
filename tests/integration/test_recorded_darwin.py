@@ -72,6 +72,29 @@ main()
 """]
 
 
+def hold_terminal_verifier_checkpoint(marker, *, queued=False):
+    return [sys.executable, "-IB", "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+
+original = DarwinRecording.checkpoint
+
+async def checkpoint(self, *, extra, **kwargs):
+    if not {queued!r} and extra.get("terminal_verified") and self.extra.get("pending_verifier"):
+        Path({str(marker)!r}).touch()
+        await asyncio.sleep(30)
+    await original(self, extra=extra, **kwargs)
+    if {queued!r} and extra.get("pending_verifier"):
+        Path({str(marker)!r}).touch()
+        await asyncio.sleep(30)
+
+DarwinRecording.checkpoint = checkpoint
+main()
+"""]
+
+
 def profile_for(tmp_path, endpoint):
     env, _ = replacement.configure("wairu", tmp_path, endpoint)
     profile = tmp_path / "wairu.toml"
@@ -631,6 +654,7 @@ def test_recorded_darwin_does_not_repeat_an_unconfirmed_terminal_verifier(tmp_pa
                                     else "Final Answer: Verify this answer.")
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        profile.write_text(profile.read_text().replace("[wairu.protocol]\n", "[wairu.protocol]\nsupervise_required_check = false\n"))
         turn = cut(workspace, env, profile, [
             "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
             "--require-check", f"{sys.executable} -B ../verify.py", "--check-timeout", "12", "-p", "Answer the fixture.",
@@ -647,6 +671,56 @@ def test_recorded_darwin_does_not_repeat_an_unconfirmed_terminal_verifier(tmp_pa
         assert offer["kind"] == "inspect" and "verifier has an unknown outcome" in offer["detail"]
         assert offer["command"][-5:] == [str(profile), "turn", "show", turn, "--events"]
         assert ledger.read_text() == "started\n" and len(provider.requests) == before
+
+
+@pytest.mark.parametrize("boundary", ["queued", "running", "exited", "failed"])
+def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, boundary):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    ledger, barrier, release = (tmp_path / name for name in ("verification", "checkpoint", "release"))
+    (tmp_path / "verify.py").write_text(
+        "import time\nfrom pathlib import Path\n"
+        f"with Path({str(ledger)!r}).open('a') as out: print('verified', file=out)\n"
+        + (f"deadline = time.monotonic() + 15\nwhile not Path({str(release)!r}).exists() and time.monotonic() < deadline:\n"
+           "    time.sleep(0.05)\n" if boundary == "running" else "")
+        + ("raise SystemExit(7)\n" if boundary == "failed" else "")
+    )
+    provider = Script()
+    provider.answer = lambda body: ("1. Answer the fixture." if "strategic planning agent" in json.dumps(body)
+                                    else "Final Answer: The synthesized answer.")
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        cli = CLI if boundary == "running" else hold_terminal_verifier_checkpoint(barrier, queued=boundary == "queued")
+        try:
+            turn = cut(workspace, env, profile, [
+                "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
+                "--require-check", f"{sys.executable} -B ../verify.py", "--check-timeout", "20", "-p", "Answer the fixture.",
+            ], (ledger if boundary == "running" else barrier).is_file, cli=cli)
+            before = len(provider.requests)
+            inspected = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
+            assert inspected.returncode == 0, inspected.stderr
+            snapshot = json.loads(inspected.stdout)
+            assert snapshot["pending_verifier"] and snapshot["recovery"]["kind"] == "resume", snapshot
+            assert snapshot["verifier_job_state"] == ("exited" if boundary == "failed" else boundary)
+            if boundary == "queued":
+                assert not ledger.exists()
+                profile.write_text(profile.read_text().replace("[wairu.protocol]\n", "[wairu.protocol]\nsupervise_required_check = false\n"))
+            else:
+                profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+        finally:
+            release.touch()
+        resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        assert resumed.returncode == (9 if boundary == "failed" else 0), resumed.stdout + resumed.stderr
+        payload = json.loads(resumed.stdout)
+        assert payload["response"] == "The synthesized answer."
+        assert payload["required_check"]["status"] == ("failed" if boundary == "failed" else "passed")
+        assert payload["required_check"]["exit_code"] == (7 if boundary == "failed" else 0)
+        assert payload["usage"]["model_attempts"] == len(provider.requests) == before and not provider.failures
+        closed = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
+        assert closed["verifier_job_id"] == snapshot["verifier_job_id"] and closed["state"] == "completed"
+        replay = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        assert replay.returncode == resumed.returncode and json.loads(replay.stdout) == payload
+    assert ledger.read_text() == "verified\n"
 
 
 def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_path):

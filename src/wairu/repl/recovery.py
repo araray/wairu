@@ -773,7 +773,9 @@ class TurnRecovery:
         elif status["state"] == "completed":
             lines.append("Use /resume-turn to reopen the saved answer.")
         elif turn.pending:
-            if status["pending_verifier"]:
+            if status["pending_verifier"] and (job := status.get("verifier_job_id")):
+                lines.append(f"Required verifier job {job}. Use /resume-turn to check its recorded outcome.")
+            elif status["pending_verifier"]:
                 lines.append("The verifier outcome is unknown. Inspect effects before abandoning the turn.")
             elif hook := status.get("pending_tool_hook"):
                 lines.append(f"The {hook['phase']} hook for {hook['tool']} has an unknown outcome.")

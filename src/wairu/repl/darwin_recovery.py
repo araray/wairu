@@ -61,7 +61,9 @@ from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import JournalWriter, contract_digest
-from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED, required_check_failed, required_check_summary
+from wairu.sessions.required_check import (
+    EXIT_REQUIRED_CHECK_FAILED, required_check_failed, required_check_summary, verifier_supervision_fields,
+)
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema, response_failure_text
 from wairu.sessions.trace_darwin import BREAKER_LABELS, HOST_STOP_MESSAGES
 from wairu.sessions.tool_dispatch import keep_coding_journal_open_from_config
@@ -431,6 +433,7 @@ async def start_recorded_darwin(
             **({"persona_name": session.active_persona.name} if session.active_persona is not None else {}),
             "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
             "options": options, "verifier_arguments": verifier.arguments if verifier else None,
+            **(verifier_supervision_fields(session._wairu_config_section("protocol")) if verifier else {}),
             "max_model_attempts": limits.max_model_attempts if limits else None,
             **({"local_hook_recovery": True} if getattr(session._hook_runner, "has_post_tool", False) else {}),
             **({"display_prompt": display_prompt} if display_prompt is not None else {}),
@@ -499,6 +502,8 @@ def _steering_admission(cfg, ui, *, editor):
 async def resume_recorded_darwin(
     session, recording, *, retry_provider_at: int | None = None, reviewed_at: int | None = None,
 ) -> str:
+    from wairu.sessions.darwin_verifier_job import pending_terminal_verifier, restore_terminal_verifier
+
     keep_wal = keep_coding_journal_open_from_config(session._wairu_config_section("protocol"))
     async with AsyncExitStack() as turn_scope:
         turn_scope.enter_context(DarwinVerifierReceipts(session.session_id).writer.claim())
@@ -523,22 +528,15 @@ async def resume_recorded_darwin(
             latest.assert_can_resume(retry_provider_at)
         if latest.completed is not None:
             return await _render(session, latest, latest.completed)
+        if not latest.paused:
+            await restore_terminal_verifier(latest)
         if latest.opening.get("verify_after_edits"):
             gate = DarwinEditGate(latest)
             if (not await gate.close_from_pass() and latest.extra.get("final_ready")
                     and latest.extra["state"].get("termination_reason") == "verified_edits"):
                 raise ValueError("The verified edit images changed. Inspect the workspace before abandoning the recorded turn.")
         if (payload := latest.recover_completion()) is not None:
-            if latest.paused:
-                await move_darwin_pause(latest, resume=True)
-            try:
-                await latest.complete(payload)
-            except sqlite3.IntegrityError as exc:
-                if str(exc) != DARWIN_PAUSE_FENCE:
-                    raise
-                await move_darwin_pause(latest)
-                return _paused_reply(latest)
-            return await _render(session, latest, payload)
+            return await _finish_recovered_darwin(session, latest, payload)
         if session._llmcore is None:
             raise ValueError("The recorded Darwin turn needs its configured provider to resume.")
         saved = FlyDarwinRoute.from_extra(latest.opening)
@@ -556,8 +554,26 @@ async def resume_recorded_darwin(
         if latest.paused:
             await move_darwin_pause(latest, resume=True)
             latest.assert_can_resume(retry_provider_at)
+        if pending_terminal_verifier(latest):
+            tool = check.bind_native_shell(session._plugin_registry.get_all_tools())
+            await restore_terminal_verifier(latest, shell=tool.handler.__self__, hooks=session._hook_runner)
+            if (payload := latest.recover_completion()) is not None:
+                return await _finish_recovered_darwin(session, latest, payload)
         session._recorded_notice(f"Resuming recorded Darwin turn {latest.writer.id}.")
         return await _drive(session, manager, latest, saved, check)
+
+
+async def _finish_recovered_darwin(session, recording, payload):
+    if recording.paused:
+        await move_darwin_pause(recording, resume=True)
+    try:
+        await recording.complete(payload)
+    except sqlite3.IntegrityError as exc:
+        if str(exc) != DARWIN_PAUSE_FENCE:
+            raise
+        await move_darwin_pause(recording)
+        return _paused_reply(recording)
+    return await _render(session, recording, payload)
 
 
 async def recover_recorded_darwin_swarm(session, batch, **options):

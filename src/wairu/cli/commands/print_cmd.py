@@ -800,10 +800,18 @@ def print_command(
             "persona": persona_tool_allow, "grimoire": grimoire_section,
         })
         policy_tools = sorted(parse_allowed_tools(allowed_tools)) if allowed_tools is not None else None
+        try:
+            verifier_supervision = (
+                verifier_supervision_fields(protocol_section or {}) if darwin_verifier and resume_turn is None else {}
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return EXIT_FATAL
         return run_recorded_darwin(
             darwin_recording, output_format=output_format, stream=stream, trace_file=trace_file,
             trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
             policy=(permission_mode, policy_tools), authority=authority, route_hint=(provider, model),
+            verifier_supervision=verifier_supervision,
             retry_provider_at=retry_provider_at, keep_journal_open=keep_coding_journal_open,
             options={
                 "prompt": resolved_prompt, "provider": effective_provider, "model": effective_model, "config": config,
@@ -2501,6 +2509,7 @@ async def _run_headless_darwin(
     """
     from wairu.repl.session import clean_assistant_text
     from wairu.sessions.darwin_check import DarwinCompletionCheck
+    from wairu.sessions.darwin_verifier_job import pending_terminal_verifier, restore_terminal_verifier
     from wairu.sessions.darwin_headless import (
         DarwinHeadlessResult,
         DarwinUnavailable,
@@ -2548,6 +2557,12 @@ async def _run_headless_darwin(
 
     with _observe_headless_sigint() as claim_interrupt:
         try:
+            if recording is not None and pending_terminal_verifier(recording):
+                shell = check.bind_native_shell(tools).handler.__self__
+                await restore_terminal_verifier(recording, shell=shell, hooks=hooks)
+                if (saved := recording.recover_completion()) is not None:
+                    await recording.complete(saved)
+                    return True, _emit_headless(saved, output_format, stream)
             result = await run_headless_darwin_turn(
                 llmcore=llmcore,
                 session_id=session_id,

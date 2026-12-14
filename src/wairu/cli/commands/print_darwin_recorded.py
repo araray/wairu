@@ -5,6 +5,7 @@ import sys
 
 from wairu.sessions.darwin_headless import DarwinHeadlessLimits
 from wairu.sessions.darwin_recording import DarwinRecording, snapshot_limits
+from wairu.sessions.darwin_verifier_job import restore_terminal_verifier
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import CoordinatorBusy
 from wairu.sessions.trace import TraceRecorder
@@ -12,7 +13,8 @@ from wairu.sessions.trace import TraceRecorder
 
 def run_recorded_darwin(
     recording, *, output_format, stream, trace_file, trace_context, trace_http, trace_http_bodies,
-    policy, authority, route_hint, retry_provider_at, keep_journal_open, options, worker_trace=None, council_trace=None,
+    policy, authority, route_hint, retry_provider_at, keep_journal_open, options, verifier_supervision,
+    worker_trace=None, council_trace=None,
 ):
     from wairu.cli.commands.print_cmd import _emit_headless, _run_headless, headless_council_capture, headless_worker_capture
     from wairu.repl.route_picker import RouteChoice
@@ -42,6 +44,8 @@ def run_recorded_darwin(
                     if stream is not None:
                         stream.replayed = True
                     return _emit_headless(recording.completed, output_format, stream)
+                if retry_provider_at is None:
+                    asyncio.run(restore_terminal_verifier(recording))
                 if (ready := recording.recover_completion()) is not None:
                     asyncio.run(recording.complete(ready))
                     if stream is not None:
@@ -93,7 +97,8 @@ def run_recorded_darwin(
                 options["council_capture"] = headless_council_capture(trace_file, *council_trace)
             exit_code = asyncio.run(_run_headless(
                 **options, output_format=output_format, stream=stream, engine="darwin", recorder=recorder,
-                darwin_recording=recording, darwin_opening={"policy": list(policy), "authority": authority},
+                darwin_recording=recording,
+                darwin_opening={"policy": list(policy), "authority": authority, **verifier_supervision},
             ))
             return exit_code
     except (ValueError, CoordinatorBusy) as exc:

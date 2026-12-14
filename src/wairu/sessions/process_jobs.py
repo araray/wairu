@@ -474,6 +474,13 @@ class ProcessJobs:
         plan = row[column] if column in row.keys() else None
         return contract_digest(json.loads(plan)) if plan is not None else None
 
+    def foreground_needs_launch(self, job_id, turn):
+        with self._db() as db:
+            row = self._row(db, job_id)
+            if row["foreground_turn"] != turn:
+                raise JobError("The foreground command does not belong to this turn")
+            return self._unstarted_foreground(row) and not self._alive(job_id)
+
     def resume_foreground(self, job_id, turn, command, *, allow_launch, env=None, pipefail=False, before_launch=None,
                           verifier_edit_plan_sha256=None, spec_verifier_item_sha256=None):
         """Reissue the supervisor launch for a scoped job that never began."""

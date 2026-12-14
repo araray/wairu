@@ -801,6 +801,7 @@ async def run_headless_darwin_turn(
 
         return await required_check.run_recorded(
             manager._tool_manager, session_id, iteration=iteration, checkpoint=checkpoint, tool_calls=executed,
+            recording=recording,
         )
 
     cycle_timeout = asyncio.timeout_at(deadline)

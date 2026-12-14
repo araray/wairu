@@ -1886,8 +1886,6 @@ def build_darwin_tool_handler(
                 await approvals.invalidate_file_review()
                 return stale_review_result()
             raise DarwinStop("approval_changed", "The saved patch path correction is stale. Inspect the worktree.")
-        if active_check is not None:
-            await active_check.admit_effect()
         receipt = None
         shell_cwd = None
         shell_approval = None
@@ -2017,6 +2015,11 @@ def build_darwin_tool_handler(
                     capture = effects.file_undo_capture(receipt, preview) if not tool_hooks else None
                     with observe_file_publication(effects.file_publication(receipt)), observe_write_images(capture):
                         result = await execute_tool(tool_def, execution_arguments)
+                elif active_check is not None:
+                    result = await active_check.execute_approved_shell(
+                        tool_def, execution_arguments,
+                        tool_hooks=getattr(runner, "has_pre_tool", False) or has_post_hook,
+                    )
                 else:
                     result = await execute_tool(tool_def, execution_arguments)
             structured = result.get("result")
