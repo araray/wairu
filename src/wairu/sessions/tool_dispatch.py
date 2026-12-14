@@ -9518,6 +9518,7 @@ class ToolDispatcher:
             return None
         shell = definition.handler.__self__
         implicit_verifier = defer_supervisor and self._can_supervise_verifier(receipts, step, call, shell)
+        require_attachment = implicit_verifier and receipts.opened.get("keep_verifier_attached") is True
         if not (recover or shell.managed_foreground or implicit_verifier):
             return None
         proof = receipts.effects.get(key, {}).get("proof") or {}
@@ -9548,7 +9549,7 @@ class ToolDispatcher:
         )
         return ForegroundCommand(
             jobs, recorded_job_id(receipts.id, step, call["id"]), receipts.id, shell.max_output,
-            detach_after_seconds=0 if spec_item is not None else shell.detach_after_seconds,
+            detach_after_seconds=0 if require_attachment or spec_item is not None else shell.detach_after_seconds,
             env=shell.command_environment(), pipefail=shell.pipefail,
             tail_lines=tail_lines, capture_output=capture,
             spill_minimum=MODEL_SPILL_MINIMUM if receipts.output_reader_enabled else None,
@@ -9558,6 +9559,7 @@ class ToolDispatcher:
             defer_supervisor=defer_supervisor,
             verifier_edit_plan=edit_plan,
             spec_verifier_item=spec_item,
+            require_attachment=require_attachment,
         )
 
     @staticmethod

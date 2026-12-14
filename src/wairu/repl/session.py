@@ -82,6 +82,7 @@ from wairu.sessions.required_check import (
     required_check_failed,
     required_check_report,
     required_check_summary,
+    verifier_supervision_fields,
     reserved_check_fields,
     valid_check_command,
     valid_check_tail_lines,
@@ -2206,12 +2207,6 @@ class REPLSession:
                 )
                 response_fields.update(required_check=spec_check, reserve_check_round=True,
                                        reserved_check_guidance=True, verifier_only_run_command=True)
-                if "inputs" in spec_workflow_scope.get("verification_item", {}):
-                    supervise = protocol.get("supervise_required_check", True)
-                    if type(supervise) is not bool:
-                        raise ValueError("[wairu.protocol] supervise_required_check must be a boolean.")
-                    if supervise:
-                        response_fields["supervise_required_check"] = True
                 if timeout is not None:
                     response_fields["required_check_timeout"] = timeout
             elif spec_workflow_scope is None and self.required_check is not None and not planning and participant_guidance is None:
@@ -2233,6 +2228,8 @@ class REPLSession:
                 response_fields["required_check"] = self.required_check
                 if self.check_tail_lines is not None:
                     response_fields["required_check_tail_lines"] = self.check_tail_lines
+            if "required_check" in response_fields:
+                response_fields.update(verifier_supervision_fields(protocol))
             if self._required_edit_paths and "required_check" in response_fields:
                 response_fields["required_edit_version"] = REQUIRED_EDIT_CHECK_GUIDANCE_VERSION
             if planning and not self._tool_dispatcher.supports_planning():

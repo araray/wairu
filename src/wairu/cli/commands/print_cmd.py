@@ -139,6 +139,7 @@ from wairu.sessions.required_check import (
     valid_check_timeout,
     reserved_check_guidance,
     verifier_prompt_command,
+    verifier_supervision_fields,
 )
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema
 from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule, supports_budgeted_coding_effort
@@ -766,11 +767,7 @@ def print_command(
         if type(preserve_responses_tool_cache) is not bool:
             raise ValueError("wairu.protocol.preserve_responses_tool_cache must be a boolean")
         if record_turn and resume_turn is None and effective_engine == "lite" and require_check:
-            supervise = (protocol_section or {}).get("supervise_required_check", True)
-            if type(supervise) is not bool:
-                raise ValueError("wairu.protocol.supervise_required_check must be a boolean")
-            if supervise:
-                check_fields["supervise_required_check"] = True
+            check_fields.update(verifier_supervision_fields(protocol_section or {}))
         if (record_turn and isinstance(settings, dict)
                 and (settings.get("reactive") or "max_context_retries" in settings)):
             from wairu.sessions.automatic_compaction import compaction_policy

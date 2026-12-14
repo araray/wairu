@@ -168,7 +168,7 @@ CHECKPOINT_READINESS_FIELDS = frozenset({"ready_after", "ready_files"})
 READY_CHECKPOINT_FIELDS = CHECKPOINT_READINESS_FIELDS | {"independent"}
 RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "checkpoints", "finish_after_check",
                          "required_check_tail_lines", "required_check_timeout", "reserved_check_guidance",
-                         "verifier_only_run_command", "supervise_required_check")
+                         "verifier_only_run_command", "supervise_required_check", "keep_verifier_attached")
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +192,13 @@ def valid_check_tail_lines(value: object) -> bool:
 def valid_check_timeout(value: object) -> bool:
     """Accept a pinned verifier timeout in whole seconds."""
     return type(value) is int and 1 <= value <= 86400
+
+
+def verifier_supervision_fields(protocol: dict) -> dict[str, bool]:
+    supervise = protocol.get("supervise_required_check", True)
+    if type(supervise) is not bool:
+        raise ValueError("[wairu.protocol].supervise_required_check must be a boolean.")
+    return {"supervise_required_check": True, "keep_verifier_attached": True} if supervise else {}
 
 
 def required_check_evidence_version(turn_version: int, checkpoints=(), *, timeout: bool = False,

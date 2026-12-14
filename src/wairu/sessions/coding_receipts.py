@@ -946,12 +946,15 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded required-check timeout")
             if "supervise_required_check" in body:
-                spec = body.get("spec_workflow_scope", {}).get("verification_item", {})
-                interactive_spec = version in INTERACTIVE_CHECK_TURN_VERSIONS and "inputs" in spec
                 if body["supervise_required_check"] is not True or (
-                    version not in HEADLESS_CHECK_TURN_VERSIONS and not interactive_spec
+                    version not in (*HEADLESS_CHECK_TURN_VERSIONS, *INTERACTIVE_CHECK_TURN_VERSIONS)
+                    or not valid_check_command(body.get("required_check"))
                 ):
-                    raise ValueError("Verifier supervision requires a recorded headless or spec check")
+                    raise ValueError("Verifier supervision requires a recorded required check")
+            if "keep_verifier_attached" in body and (
+                body["keep_verifier_attached"] is not True or body.get("supervise_required_check") is not True
+            ):
+                raise ValueError("An attached verifier requires recorded supervision")
             if "reserved_check_guidance" in body and (
                 version not in RESERVED_CHECK_TURN_VERSIONS or body["reserved_check_guidance"] is not True
             ):

@@ -1989,6 +1989,112 @@ def _install_blocking_verifier(workspace):
     )
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires a local terminal")
+@pytest.mark.parametrize("backend", ["classic", "avui"])
+def test_terminal_recovers_attached_required_check_after_exit(tmp_path, monkeypatch, backend):
+    from threading import Lock
+
+    from benchmarks import replacement as fixture
+    from wairu.sessions.process_jobs import JobError, ProcessJobs
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    if backend == "avui":
+        pytest.importorskip("avui")
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "verify.py").write_text(
+        "import time\nfrom pathlib import Path\n"
+        "with Path('checked').open('a') as stream: stream.write('once\\n')\n"
+        "deadline = time.monotonic() + 15\n"
+        "while not Path('release').exists() and time.monotonic() < deadline: time.sleep(0.05)\n"
+        "assert Path('release').exists()\n"
+    )
+    command = shlex.join([sys.executable, "-B", "verify.py"])
+
+    class Model:
+        def __init__(self):
+            self.lock, self.requests, self.failures = Lock(), [], []
+
+        def answer(self, body):
+            if feedback := fixture.native_feedback(body["messages"], "check-terminal"):
+                assert "Exit code: 0" in feedback[-1][1]
+                return "The original check exited successfully."
+            return "check-terminal", "run_command", {"command": command}
+
+    cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+original = CodingReceipts.add
+
+async def interrupt(self, kind, command, **body):
+    if kind == "tool.result" and body.get("call_id") == "check-terminal":
+        os._exit(76)
+    await original(self, kind, command, **body)
+
+CodingReceipts.add = interrupt
+main()
+"""
+    with fixture.serve(model := Model()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
+        config = Path(flags[1])
+        original = config.read_text()
+        jobs_profile = "\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\ndetach_after_seconds=1\n"
+        config.write_text(original + (jobs_profile if backend == "avui" else ""))
+        profile = [*flags[:2], "run", "--engine", "lite", "--record-turns", "--session", "owner",
+                   "--provider", "deepseek", "--model", fixture.MODEL]
+        profile += ["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        jobs = ProcessJobs(journal, project, "owner")
+        with Peer([sys.executable, "-IB", "-c", cut, *profile], env, project, 60, tmp_path / "before.log") as peer:
+            peer.terminal(b"Enter sends" if backend == "avui" else b"wairu [owner]")
+            peer.send(f"/verify {command}\r".encode())
+            peer.terminal(b"Required shell check for new turns")
+            peer.send(b"Run the exact configured check.\r")
+            peer.terminal(b"/allow 1" if backend == "avui" else b"Approve run_command?")
+            assert not (project / "checked").exists()
+            peer.send(b"/allow 1\r" if backend == "avui" else b"y\r")
+            try:
+                until = time.monotonic() + 10
+                while not (project / "checked").exists() and time.monotonic() < until and peer.process.poll() is None:
+                    time.sleep(0.05)
+                assert (project / "checked").read_text() == "once\n"
+                if backend == "avui":
+                    time.sleep(1.35)
+                [stream] = journal.streams(str(project), "coding")
+                turn = CodingReceipts(journal, str(project), stream["id"], parent="owner")
+                turn.load()
+                running = jobs.list()
+                assert [(row["attachment"], row["state"]) for row in running] == [("foreground", "running")]
+                assert turn.opened["supervise_required_check"] and turn.opened["keep_verifier_attached"]
+                with pytest.raises(JobError, match="must stay attached"):
+                    jobs.detach(running[0]["id"])
+            finally:
+                (project / "release").touch()
+            assert peer.process.wait(timeout=10) == 76
+
+        [finished] = jobs.list()
+        assert (finished["id"], finished["state"], finished["returncode"]) == (running[0]["id"], "exited", 0)
+        turn.load()
+        assert not turn.results and len(model.requests) == 1
+        config.write_text(original + "supervise_required_check=false\n")
+        cli = Path(sys.executable).with_name("wairu")
+        with Peer([str(cli), *profile, "--resume-turn", turn.id], env, project, 60, tmp_path / "resume.log") as peer:
+            peer.terminal(b"The original check exited successfully.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    turn.load()
+    assert (project / "checked").read_text() == "once\n"
+    assert not model.failures and len(model.requests) == 2, model.failures
+    assert turn.closed["required_check"]["status"] == "passed"
+    [receipt] = turn.results.values()
+    assert receipt["result"]["result"]["job_id"] == finished["id"]
+
+
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
 @pytest.mark.parametrize("supervised", [False, True], ids=["direct", "supervised"])
 def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(workspace, supervised):

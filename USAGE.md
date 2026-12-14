@@ -13936,15 +13936,16 @@ error also leaves verification incomplete. The shell receipt keeps
 its actual exit code. JSONL and tool inspection show the observed runner
 counts. Run the configured verifier again after further edits.
 
-New recorded headless Lite turns and recorded Lite spec workflows supervise
-exact built-in local checks when tool hooks are disabled. The supervisor
-saves the approved file observations for `--require-edit` or the pinned
-spec input and tracker fingerprints with the exit. If Wairu exits before it records the result,
-`wairu --resume-turn ID` can use the job's saved exit. The supervisor keeps
-the command's configured timeout. Set `supervise_required_check = false`
-in `[wairu.protocol]` for new turns to use direct execution when foreground
-jobs are disabled. A detached check or a check whose supervisor lost the
-exit leaves the turn unverified.
+New recorded Lite turns, including terminal `/verify` and spec workflows,
+supervise exact built-in local checks when tool hooks are disabled. The
+supervisor keeps the check attached until its exit, timeout, or
+cancellation, even if other foreground jobs have a detach deadline.
+It saves the approved file observations for `--require-edit` or the
+pinned spec input and tracker fingerprints with the exit. After an
+interruption, resume can start the original queued check or use its
+saved exit. Set `supervise_required_check = false` in `[wairu.protocol]`
+for new turns to use direct execution when foreground jobs are disabled.
+A missing supervisor exit leaves the turn unverified.
 
 If the model finishes with a missing or superseded
 check and has a tool round left, Lite makes one follow-up request with only the

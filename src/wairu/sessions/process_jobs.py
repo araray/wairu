@@ -157,7 +157,8 @@ class ProcessJobs:
                         terminal INTEGER NOT NULL DEFAULT 0, swarm_review TEXT, swarm_input TEXT,
                         launch_retry_at REAL, resource_usage TEXT, process_sample TEXT,
                         verifier_edit_plan TEXT, verifier_edit_inputs TEXT,
-                        spec_verifier_item TEXT, spec_verifier_observations TEXT
+                        spec_verifier_item TEXT, spec_verifier_observations TEXT,
+                        require_attachment INTEGER NOT NULL DEFAULT 0
                     ) WITHOUT ROWID
                 """)
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(local_jobs)")}
@@ -189,6 +190,8 @@ class ProcessJobs:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN spec_verifier_item TEXT")
                 if "spec_verifier_observations" not in columns:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN spec_verifier_observations TEXT")
+                if "require_attachment" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN require_attachment INTEGER NOT NULL DEFAULT 0")
                 db.execute("""
                     CREATE INDEX IF NOT EXISTS local_jobs_scope ON local_jobs(workspace, owner, created DESC, id)
                 """)
@@ -341,7 +344,7 @@ class ProcessJobs:
         self, argv, *, cwd=".", label="", timeout_seconds=1800, blocked=(), job_id=None,
         foreground_turn=None, detach_after_seconds=0, terminal=False, swarm_review=None, swarm_input=None,
         large_swarm_input=False, env=None, _windows_shell=False, defer_supervisor=False, verifier_edit_plan=None,
-        spec_verifier_item=None,
+        spec_verifier_item=None, require_attachment=False,
     ):
         if os.name not in ("posix", "nt"):
             raise JobError("Persistent local jobs require a POSIX or Windows supervisor")
@@ -390,6 +393,8 @@ class ProcessJobs:
             raise JobError("Automatic detachment requires a foreground job and a whole number from 0 to 86400")
         if defer_supervisor and foreground_turn is None:
             raise JobError("Only a recorded foreground job can wait for its start receipt")
+        if type(require_attachment) is not bool or (require_attachment and (not defer_supervisor or detach_after_seconds)):
+            raise JobError("A required attachment needs a deferred foreground job without a detach deadline")
         if verifier_edit_plan is not None:
             if not defer_supervisor or not isinstance(verifier_edit_plan, list):
                 raise JobError("An approved verifier edit plan requires a deferred foreground job")
@@ -405,20 +410,21 @@ class ProcessJobs:
                 row = self._row(db, job_id)
                 if (row["argv"], row["cwd"], row["label"], row["seconds"], row["foreground_turn"],
                     row["detach_after_seconds"], row["terminal"], row["swarm_review"], row["swarm_input"],
-                    row["verifier_edit_plan"], row["spec_verifier_item"]) != (
+                    row["verifier_edit_plan"], row["spec_verifier_item"], row["require_attachment"]) != (
                     args, requested, label, timeout_seconds, foreground_turn, detach_after_seconds, terminal,
-                    swarm_review, swarm_input, verifier_edit_plan, spec_verifier_item,
+                    swarm_review, swarm_input, verifier_edit_plan, spec_verifier_item, require_attachment,
                 ):
                     raise JobError("The job ID already refers to different arguments")
                 return self._admission(row)
             self._check_start_capacity(db, job_id)
             db.execute("""INSERT INTO local_jobs (
                             id,workspace,owner,argv,cwd,label,seconds,state,created,foreground_turn,
-                            detach_after_seconds,terminal,swarm_review,swarm_input,verifier_edit_plan,spec_verifier_item
-                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?)""",
+                            detach_after_seconds,terminal,swarm_review,swarm_input,verifier_edit_plan,spec_verifier_item,
+                            require_attachment
+                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?)""",
                        (job_id, self.workspace, self.owner, args, requested, label, timeout_seconds,
                         time.time(), foreground_turn, detach_after_seconds, terminal, swarm_review, swarm_input,
-                        verifier_edit_plan, spec_verifier_item))
+                        verifier_edit_plan, spec_verifier_item, require_attachment))
         if not defer_supervisor:
             self._launch_supervisor(job_id, env=env)
         return self._admission({"id": job_id, "owner": self.owner, "label": label, "terminal": terminal})
@@ -816,8 +822,8 @@ class ProcessJobs:
                 raise JobError("This job already runs in the background")
             state = self._view(row, refresh=False)["state"]
             if state in _ACTIVE and row["detached_at"] is None:
-                if row["spec_verifier_item"] is not None:
-                    raise JobError("A spec verifier must stay attached through its exit.")
+                if row["require_attachment"] or row["spec_verifier_item"] is not None:
+                    raise JobError("The required verifier must stay attached through its exit.")
                 db.execute("UPDATE local_jobs SET detached_at=? WHERE id=?", (time.time(), job_id))
             return self._view(self._row(db, job_id), refresh=False)
 
@@ -859,6 +865,7 @@ class ProcessJobs:
         with self._db(write=True) as db:
             row = self._row(db, job_id)
             if (row["foreground_turn"] and 0 < row["detach_after_seconds"] < row["seconds"]
+                    and not row["require_attachment"] and row["spec_verifier_item"] is None
                     and row["state"] == "running" and not row["cancel_requested"] and row["detached_at"] is None):
                 db.execute("UPDATE local_jobs SET detached_at=?, detach_reason='foreground_deadline' WHERE id=?",
                            (time.time(), job_id))

@@ -60,7 +60,7 @@ class ForegroundCommand:
     def __init__(self, jobs, job_id, turn_id, max_output, *, env, detach_after_seconds=0, pipefail=False, tail_lines=0,
                  capture_output=None, spill_minimum=None, capture_test_counts=False, capture_pytest_failures=False,
                  test_policy=ShellTestPolicy.STANDARD, defer_supervisor=False, verifier_edit_plan=None,
-                 spec_verifier_item=None):
+                 spec_verifier_item=None, require_attachment=False):
         self.jobs, self.job_id, self.turn_id = jobs, job_id, turn_id
         self.limit = max(0, min(PAGE_BYTES, max_output))
         self.detach_after_seconds = detach_after_seconds
@@ -76,6 +76,7 @@ class ForegroundCommand:
         self.verifier_edit_plan = verifier_edit_plan
         self.verifier_edit_plan_sha256 = contract_digest(verifier_edit_plan) if verifier_edit_plan is not None else None
         self.spec_verifier_item = spec_verifier_item
+        self.require_attachment = require_attachment
         self.spec_verifier_item_sha256 = contract_digest(spec_verifier_item) if spec_verifier_item is not None else None
 
     async def launch(self, command, timeout_seconds):
@@ -84,7 +85,7 @@ class ForegroundCommand:
             timeout_seconds=timeout_seconds,
             job_id=self.job_id, foreground_turn=self.turn_id, detach_after_seconds=self.detach_after_seconds,
             env=self.env, defer_supervisor=self.defer_supervisor, verifier_edit_plan=self.verifier_edit_plan,
-            spec_verifier_item=self.spec_verifier_item,
+            spec_verifier_item=self.spec_verifier_item, require_attachment=self.require_attachment,
         )
 
     async def recover(self, command, *, allow_launch, before_launch=None):
