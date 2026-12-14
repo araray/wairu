@@ -24,7 +24,7 @@ from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTI
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
 from wairu.sessions.darwin_verifier_job import (
-    CHECKPOINT_VERIFIER_JOB, TERMINAL_VERIFIER_JOB, pending_verifier_job, valid_verifier_job,
+    CHECKPOINT_VERIFIER_JOB, EDIT_VERIFIER_JOB, TERMINAL_VERIFIER_JOB, pending_verifier_job, valid_verifier_job,
 )
 from wairu.sessions.darwin_retry import (
     REQUEST_PIN,
@@ -194,6 +194,7 @@ class DarwinRecording:
         self.inflight_shell_action: dict | None = None
         self.tool_lineage = DarwinToolLineage()
         self.file_edit_receipts: dict[str, tuple[tuple[dict, ...], str]] = {}
+        self.file_edit_sequences: dict[str, int] = {}
         self.reviewed_shell_commands: dict[str, str] = {}
         self.shared_review_decisions: dict[str, dict] = {}
         self.skipped_post_tool_hooks: dict[int, dict] = {}
@@ -502,7 +503,7 @@ class DarwinRecording:
             self.opening = body
         elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
-                if job_keys := body.keys() & {TERMINAL_VERIFIER_JOB, CHECKPOINT_VERIFIER_JOB}:
+                if job_keys := body.keys() & {TERMINAL_VERIFIER_JOB, CHECKPOINT_VERIFIER_JOB, EDIT_VERIFIER_JOB}:
                     if len(job_keys) != 1:
                         raise ValueError("A Darwin verifier admission must bind one job.")
                     self._validate_verifier_job(body, next(iter(job_keys)))
@@ -620,10 +621,10 @@ class DarwinRecording:
                 if effect := body.get("darwin_effect"):
                     if self.workspace_grouped_patches and effect.get("patch_files") and effect["state"] == "started":
                         self._require_grouped_patch_review(effect, body)
-                    self._project_effect(effect, recovered=False)
+                    self._project_effect(effect, sequence, recovered=False)
                     self._project_shell_exit(effect, sequence)
                 for effect in body.get("darwin_recovered_effects", ()):
-                    self._project_effect(effect, recovered=True)
+                    self._project_effect(effect, sequence, recovered=True)
                 self.tool_lineage.observe(sequence, body, self)
                 self.extra.update(body)
             elif kind == DARWIN_REVIEW_DECIDED and self.writer.category == INTERACTIVE_DARWIN_RECORDING:
@@ -660,7 +661,7 @@ class DarwinRecording:
                            "sequence": sequence, "outcome": "unknown" if "unknown" in observation else "observed"}
                 self.shell_owner_observations[effect["id"]] = (receipt, observation)
                 skipped = {**effect, "state": "skipped"}
-                self._project_effect(skipped, recovered=True)
+                self._project_effect(skipped, sequence, recovered=True)
                 self.extra.update(darwin_effect=skipped, pending_shell_observation=binding)
             elif kind in ("question.requested", "question.resolved", "question.form.requested", "question.form.resolved",
                           "question.background.requested", "question.background.resolved"):
@@ -721,7 +722,7 @@ class DarwinRecording:
                 or effect.get("signature") != contract_digest({"tool": PATCH_FILES, "arguments": action["arguments"]})):
             raise ValueError("The grouped dispatch does not match its recorded workspace review.")
 
-    def _project_effect(self, effect: dict, *, recovered: bool) -> None:
+    def _project_effect(self, effect: dict, sequence: int, *, recovered: bool) -> None:
         if effect.get("patch_files") and self.writer.category == DARWIN_RECORDING and not self.headless_grouped_patches:
             raise ValueError("The grouped patch does not have recorded headless authority.")
         if effect.get("reviewed_shell") and effect["state"] == "started" and "shell_command" not in effect:
@@ -735,6 +736,7 @@ class DarwinRecording:
         if ((image := effect.get("file_edit")) and effect["state"] in ("succeeded", "failed")
                 and effect.get("evidence", {}).get("revision") == image["after"]):
             self.file_edit_receipts[effect["id"]] = ((image,), effect["state"])
+            self.file_edit_sequences[effect["id"]] = sequence
         elif self.repl_grouped_patches and effect.get("patch_files"):
             from wairu.sessions.darwin_effects import confirmed_grouped_patch
 
@@ -743,6 +745,7 @@ class DarwinRecording:
                                effect["evidence"]["patch_states"], strict=True) if state == "after")
                 if images:
                     self.file_edit_receipts[effect["id"]] = (images, "succeeded")
+                    self.file_edit_sequences[effect["id"]] = sequence
         self.native_effects[effect["id"]] = {
             **{key: effect[key] for key in ("id", "tool", "state")},
             **({"council_id": council["child"]} if (council := effect.get("private_council")) else {}),
@@ -1088,24 +1091,39 @@ class DarwinRecording:
 
     def _validate_verifier_job(self, body, key):
         early = key == CHECKPOINT_VERIFIER_JOB
-        if (self.opening.get("supervise_required_check") is not True or key in self.extra
-                or bool(self.extra.get("final_ready")) == early or self.extra.get("terminal_verified")
-                or self.extra.get("pending_verifier") or self.opening.get("verify_after_edits")
+        edit = key == EDIT_VERIFIER_JOB
+        if (self.opening.get("supervise_required_check") is not True
+                or (not edit and (key in self.extra or bool(self.extra.get("final_ready")) == early))
+                or self.extra.get("terminal_verified") or self.extra.get("pending_verifier")
+                or bool(self.opening.get("verify_after_edits")) != edit
                 or body.get("pending_verifier") is not True):
             raise ValueError("The Darwin verifier job does not match its recorded check.")
         arguments = self.opening["verifier_arguments"]
         iteration = None
-        if early:
-            iteration = self.extra.get("iteration")
-            after = self.opening["darwin_config"].get("headless_check_after_iterations", 0)
+        edit_scope = None
+        if early or edit:
+            iteration = self.extra.get("iteration", 0)
             report = body.get("check_report")
-            if (type(iteration) is not int or type(after) is not int or not 1 <= after <= iteration
-                    or "checkpoint" in self.extra.get("check_report", {}) or not isinstance(report, dict)
-                    or report.get("status") != "missing" or report.get("checkpoint_after_iterations") != after
+            if (type(iteration) is not int or not isinstance(report, dict)
+                    or report.get("status") != "missing"
                     or report.get("command_sha256") != contract_digest({"command": arguments["command"]})
                     or report.get("checkpoint") != {"iteration": iteration, "status": "unconfirmed"}):
                 raise ValueError("The Darwin verifier job does not match its recorded iteration checkpoint.")
-        if not valid_verifier_job(body[key], self.writer.id, arguments, self.opening.get("deadline"), iteration=iteration):
+        if early:
+            after = self.opening["darwin_config"].get("headless_check_after_iterations", 0)
+            if (type(after) is not int or not 1 <= after <= iteration or report.get("checkpoint_after_iterations") != after
+                    or "checkpoint" in self.extra.get("check_report", {})):
+                raise ValueError("The Darwin verifier job does not match its configured checkpoint.")
+        if edit:
+            from wairu.sessions.darwin_edit_gate import DarwinEditGate
+
+            gate = DarwinEditGate(self)
+            edit_scope = gate.verifier_scope()
+            if edit_scope is None or gate.attempted(edit_scope[0]):
+                raise ValueError("The Darwin verifier job does not match a fresh approved edit candidate.")
+        if not valid_verifier_job(
+            body[key], self.writer.id, arguments, self.opening.get("deadline"), iteration=iteration, edit_scope=edit_scope,
+        ):
             raise ValueError("Invalid recorded Darwin verifier job.")
 
     def status(self):
@@ -1116,7 +1134,8 @@ class DarwinRecording:
         last_shell_exit = next(reversed(self.shell_exits.values()), None)
         verifier = self.extra.get("edit_verdict") or {}
         checkpoint_job = self.extra.get(CHECKPOINT_VERIFIER_JOB)
-        verifier_job = pending_verifier_job(self) or self.extra.get(TERMINAL_VERIFIER_JOB) or checkpoint_job
+        edit_job = self.extra.get(EDIT_VERIFIER_JOB)
+        verifier_job = pending_verifier_job(self) or edit_job or self.extra.get(TERMINAL_VERIFIER_JOB) or checkpoint_job
         headless = self.writer.category == DARWIN_RECORDING
         worker_scope = self.opening.get("swarm_scope", {}) if headless else {}
         stream_bytes = headless_stream_decision_limit(self.opening.get("darwin_config", {})) if headless else 0

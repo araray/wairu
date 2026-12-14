@@ -937,7 +937,8 @@ def tool_outcome_ok(tool_name: str, execution: dict[str, Any]) -> bool:
         return all(isinstance(member, dict) and member.get("ok") is True for member in payload["results"])
     if tool_name == "run_command":
         return (_shell_state(payload) not in {"blocked", "unconfirmed", "cancelled", "failed", "detached"}
-                and payload.get("returncode", 0) == 0 and not payload.get("timed_out", False))
+                and payload.get("returncode", 0) == 0 and not payload.get("timed_out", False)
+                and not payload.get("unconfirmed_edit_inputs"))
     if tool_name == "edit_file":
         return payload.get("failed", 0) == 0
     return True

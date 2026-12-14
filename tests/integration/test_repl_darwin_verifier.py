@@ -375,7 +375,10 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
     assert len(provider.requests) == attempts and not provider.failures
 
 
-@pytest.mark.parametrize("boundary", ["repair", "approval-cut", "exit-cut", "failed-exit-cut", "stale", "denied", "partial"])
+@pytest.mark.parametrize("boundary", [
+    "repair", "approval-cut", "exit-cut", "failed-exit-cut", "stale", "denied", "partial",
+    "queued-job", "job-exit", "failed-job-exit", "restored-job",
+])
 def test_recorded_darwin_verifies_exact_named_edits_before_synthesis(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -399,13 +402,15 @@ def test_recorded_darwin_verifies_exact_named_edits_before_synthesis(tmp_path, m
         "if candidate != 'READY':\n"
         "    print('WRONG_CANDIDATE_REVISION', file=sys.stderr)\n"
         "    raise SystemExit(7)\n"
+        + ("Path('second.txt').write_text('CHANGED DURING CHECK\\n')\n" if boundary == "restored-job" else "")
     )
     command = f"{shlex.quote(sys.executable)} -B ../verifier.py"
-    repairing = boundary in ("repair", "failed-exit-cut")
-    exit_cut = boundary in ("exit-cut", "failed-exit-cut")
+    repairing = boundary in ("repair", "failed-exit-cut", "failed-job-exit")
+    job_cut = boundary in ("queued-job", "job-exit", "failed-job-exit", "restored-job")
+    exit_cut = job_cut or boundary in ("exit-cut", "failed-exit-cut")
     start = [str(entry)]
     if exit_cut:
-        cut_status = "failed" if repairing else "passed"
+        cut_status = "superseded" if boundary == "restored-job" else "failed" if repairing else "passed"
         start = [sys.executable, "-B", "-c", f"""
 import asyncio
 from pathlib import Path
@@ -413,8 +418,12 @@ from wairu.cli.main import main
 from wairu.sessions.darwin_recording import DarwinRecording
 write = DarwinRecording.checkpoint
 async def checkpoint(self, *, extra, **kwargs):
+    at_exit = extra.get("edit_verdict", {{}}).get("report", {{}}).get("status") == {cut_status!r}
+    if {job_cut!r} and {boundary != "queued-job"!r} and at_exit:
+        Path({str(cut)!r}).touch()
+        await asyncio.sleep(30)
     await write(self, extra=extra, **kwargs)
-    if extra.get("edit_verdict", {{}}).get("report", {{}}).get("status") == {cut_status!r}:
+    if ({boundary == "queued-job"!r} and extra.get("pending_verifier")) or (not {job_cut!r} and at_exit):
         Path({str(cut)!r}).touch()
         await asyncio.sleep(30)
 DarwinRecording.checkpoint = checkpoint
@@ -449,6 +458,10 @@ main()
             if decisions == ["first", "second", "read"]:
                 decisions.append("repair")
                 return "repair-edit", "patch_file", {"path": "second.txt", "old_string": "WRONG", "new_string": "READY"}
+        if boundary == "restored-job":
+            assert decisions == ["first", "second"] and "superseded" in messages
+            decisions.append("answer")
+            return "Final Answer: The restored files are ready."
         raise AssertionError("A verified candidate did not complete before model synthesis")
 
     provider.answer = answer
@@ -519,8 +532,13 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
         if boundary == "approval-cut" or exit_cut:
-            if boundary == "exit-cut":
+            if boundary in ("exit-cut", "job-exit"):
                 profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+            if boundary == "restored-job":
+                assert (workspace / "second.txt").read_text() == "CHANGED DURING CHECK\n"
+                (workspace / "second.txt").write_text("READY\n")
+            if boundary == "queued-job":
+                assert not ledger.exists()
             with Peer([str(entry), *options], env, workspace, 45, tmp_path / "resumed.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(b"/resume-turn\r")
@@ -529,16 +547,23 @@ repl_finish_on_verified_edits = ["first.txt", "second.txt"]
                     peer.terminal(b"verifier.py")
                     assert not ledger.exists()
                     peer.send(b"/allow 1\r")
-                if boundary == "failed-exit-cut":
+                if boundary in ("failed-exit-cut", "failed-job-exit"):
                     attempts = approve_repair(peer, 1)
-                peer.terminal(b"Required shell check passed")
-                peer.terminal(delivered)
-                peer.send(b"/quit\r")
+                if boundary == "restored-job":
+                    peer.terminal(b"Required shell check superseded")
+                    peer.terminal(b"The required verifier did not confirm edits")
+                    attempts += 1
+                else:
+                    assert peer.terminal(b"Required shell check passed", b"verifier has an unknown outcome") == b"Required shell check passed"
+                    peer.terminal(delivered)
+                peer.send(b"/quit --after-turn\r")
                 assert peer.process.wait(timeout=10) == 0
         assert len(provider.requests) == attempts and not provider.failures
 
     grades = {
         "repair": ["WRONG", "READY"], "failed-exit-cut": ["WRONG", "READY"],
         "approval-cut": ["READY"], "exit-cut": ["READY"], "stale": [], "denied": [],
+        "queued-job": ["READY"], "job-exit": ["READY"], "failed-job-exit": ["WRONG", "READY"],
+        "restored-job": ["READY"],
     }
     assert (ledger.read_text().splitlines() if ledger.exists() else []) == grades[boundary]

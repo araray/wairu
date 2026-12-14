@@ -7,29 +7,51 @@ import time
 from pathlib import Path
 
 from wairu.sessions.foreground_jobs import FOREGROUND_EXIT_STATES, ForegroundCommand
+from wairu.sessions.journal import contract_digest
 from wairu.sessions.local_process import shell_command_argv
 from wairu.sessions.process_jobs import (
     MAX_JOB_TIMEOUT_SECONDS, ProcessJobs, fits_supervised_shell, job_command_digest, recorded_job_id,
 )
+from wairu.sessions.required_edits import valid_supervisor_edit_observations
 
 TERMINAL_VERIFIER_JOB = "terminal_verifier_job"
 CHECKPOINT_VERIFIER_JOB = "checkpoint_verifier_job"
+EDIT_VERIFIER_JOB = "edit_verifier_job"
 _LABEL = "Shell command"
 
 
-def verifier_job_key(iteration):
+def verifier_job_key(iteration, *, edit=False):
+    if edit:
+        return EDIT_VERIFIER_JOB
     return TERMINAL_VERIFIER_JOB if iteration is None else CHECKPOINT_VERIFIER_JOB
 
 
-def valid_verifier_job(proof, turn, arguments, deadline, *, iteration=None):
+def _edit_job_binding(scope):
+    if scope is None:
+        return {}
+    candidate, plan = scope
+    return {"candidate_sha256": contract_digest(candidate), "edit_plan_sha256": contract_digest(plan)}
+
+
+def _verifier_job_id(turn, iteration, edit):
+    key = verifier_job_key(iteration, edit=bool(edit))
+    suffix = edit.get("candidate_sha256")
+    return recorded_job_id(turn, iteration or 0, f"{key}:{suffix}" if suffix else key)
+
+
+def valid_verifier_job(proof, turn, arguments, deadline, *, iteration=None, edit_scope=None):
+    edit = _edit_job_binding(edit_scope)
     fields = {"id", "timeout_seconds", "output_limit", "pipefail"}
+    fields.update(edit)
     if iteration is not None:
         fields.add("iteration")
     return (
         isinstance(proof, dict)
         and proof.keys() - {"absolute_deadline"} == fields
-        and (iteration is None or (type(proof["iteration"]) is int and proof["iteration"] == iteration and iteration > 0))
-        and proof["id"] == recorded_job_id(turn, iteration or 0, verifier_job_key(iteration))
+        and (iteration is None or (type(proof["iteration"]) is int and proof["iteration"] == iteration
+                                   and iteration >= (0 if edit else 1)))
+        and all(proof[key] == value for key, value in edit.items())
+        and proof["id"] == _verifier_job_id(turn, iteration, edit)
         and type(proof["output_limit"]) is int and proof["output_limit"] >= 0
         and type(proof["pipefail"]) is bool
         and type(proof["timeout_seconds"]) is int and 1 <= proof["timeout_seconds"] <= MAX_JOB_TIMEOUT_SECONDS
@@ -43,6 +65,18 @@ class DarwinVerifierJob:
         writer = recording.writer
         self.arguments = recording.opening["verifier_arguments"]
         self.proof = proof
+        self.edit_gate = self.candidate = self.edit_plan = None
+        if "candidate_sha256" in proof:
+            from wairu.sessions.darwin_edit_gate import DarwinEditGate
+
+            self.edit_gate = DarwinEditGate(recording)
+            scope = self.edit_gate.verifier_scope()
+            if scope is None or not valid_verifier_job(
+                proof, writer.id, self.arguments, recording.opening.get("deadline"),
+                iteration=proof["iteration"], edit_scope=scope,
+            ):
+                raise ValueError("The verifier job no longer matches its approved edit images.")
+            self.candidate, self.edit_plan = scope
         self.jobs = ProcessJobs(writer.journal, writer.workspace, writer.parent or f"headless-{writer.id}")
         self.foreground = ForegroundCommand(
             self.jobs, proof["id"], writer.id, proof["output_limit"],
@@ -50,6 +84,7 @@ class DarwinVerifierJob:
             pipefail=proof["pipefail"], tail_lines=self.arguments.get("output_tail_lines", 0),
             capture_test_counts=True, test_policy=recording.verifier_test_policy,
             defer_supervisor=True, require_attachment=True, absolute_deadline=proof.get("absolute_deadline"),
+            verifier_edit_plan=self.edit_plan,
         )
 
     @classmethod
@@ -58,8 +93,16 @@ class DarwinVerifierJob:
         arguments = recording.opening["verifier_arguments"]
         if Path.cwd().resolve() != Path(writer.workspace):
             return None
+        edit = {}
+        if recording.opening.get("verify_after_edits"):
+            from wairu.sessions.darwin_edit_gate import DarwinEditGate
+
+            scope = DarwinEditGate(recording).verifier_scope()
+            if scope is None or iteration is None:
+                raise ValueError("The required verifier has no confirmed named edit plan.")
+            edit = _edit_job_binding(scope)
         proof = {
-            "id": recorded_job_id(writer.id, iteration or 0, verifier_job_key(iteration)),
+            "id": _verifier_job_id(writer.id, iteration, edit), **edit,
             "timeout_seconds": arguments.get("timeout", shell.timeout),
             "output_limit": shell.max_output, "pipefail": shell.pipefail,
         }
@@ -97,6 +140,12 @@ class DarwinVerifierJob:
             await asyncio.to_thread(self._verified_job)
             await self.foreground.recover(self.arguments["command"], allow_launch=allow_launch)
             payload = await self.foreground.collect()
+            if self.edit_plan is not None and payload["status"] == "exited":
+                observations = await asyncio.to_thread(self._edit_observations)
+                diverged = {row["path"] for phase in ("before", "after")
+                            for row in observations[phase] if row["state"] != "after"}
+                if diverged:
+                    payload["unconfirmed_edit_inputs"] = sorted(diverged)
         except asyncio.CancelledError:
             await self.foreground.cancel()
             raise
@@ -106,15 +155,24 @@ class DarwinVerifierJob:
             raise ValueError(f"The Darwin verifier job has no confirmed exit ({payload['status']}).")
         return payload
 
+    def _edit_observations(self):
+        digest = self.proof["edit_plan_sha256"]
+        state = self.jobs.foreground(self.proof["id"], self.foreground.turn_id, verifier_edit_plan_sha256=digest)
+        observations = state["verifier_edit_inputs"]
+        if not valid_supervisor_edit_observations(self.edit_plan, observations, digest):
+            raise ValueError("The Darwin verifier job lacks matching execution-time edit observations.")
+        return observations
+
 
 def pending_verifier_job(recording):
     if not recording.extra.get("pending_verifier"):
         return None
-    if recording.extra.get("final_ready"):
+    edit = bool(recording.opening.get("verify_after_edits"))
+    if recording.extra.get("final_ready") and not edit:
         return recording.extra.get(TERMINAL_VERIFIER_JOB)
-    proof = recording.extra.get(CHECKPOINT_VERIFIER_JOB)
+    proof = recording.extra.get(EDIT_VERIFIER_JOB if edit else CHECKPOINT_VERIFIER_JOB)
     checkpoint = recording.extra.get("check_report", {}).get("checkpoint") or {}
-    if proof and checkpoint.get("status") == "unconfirmed" and proof["iteration"] == recording.extra.get("iteration"):
+    if proof and checkpoint.get("status") == "unconfirmed" and proof["iteration"] == recording.extra.get("iteration", 0):
         return proof
     return None
 
@@ -142,6 +200,8 @@ async def restore_verifier_job(recording, *, shell=None, hooks=None):
                 or current.proof != proof):
             raise ValueError("The saved Darwin verifier needs its original local shell policy to start.")
         job = current
+        if job.edit_gate is not None and not await job.edit_gate.confirm(job.candidate):
+            raise ValueError("The named edits changed before the queued Darwin verifier could start.")
     payload = await job.collect(allow_launch=state == "queued")
     check = DarwinCompletionCheck(job.arguments, test_policy=recording.verifier_test_policy)
     report = {**check.report, **recording.extra.get("check_report", {})}
@@ -150,6 +210,8 @@ async def restore_verifier_job(recording, *, shell=None, hooks=None):
         outcome = check.observe_shell_report(report["checkpoint"], payload)
         diagnostic_bytes = recording.opening["darwin_config"].get("headless_check_diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES)
         result = {"check_feedback": checkpoint_feedback(report["checkpoint"], payload, diagnostic_bytes=diagnostic_bytes)}
+        if job.edit_gate is not None:
+            result["edit_verdict"] = job.edit_gate.verdict_for(job.candidate, report["checkpoint"], report["command_sha256"])
     else:
         outcome = check.observe_shell_report(report, payload)
         result = {"terminal_verified": True}

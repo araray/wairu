@@ -13,7 +13,7 @@ from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_darwin_turn import DARWIN_SHELL_EXIT, format_darwin_shell_exit
 from wairu.sessions.turn_pausing import DARWIN_PAUSED, DARWIN_PAUSED_EVENT, DARWIN_RESUMED, DARWIN_RESUMED_EVENT
 
-_CHECK_STATES = {"missing", "passed", "failed", "timed_out", "denied", "blocked", "unconfirmed", "inconsistent"}
+_CHECK_STATES = {"missing", "passed", "failed", "timed_out", "denied", "blocked", "unconfirmed", "inconsistent", "superseded"}
 _EFFECT_STATES = {"started", "succeeded", "failed", "unknown", "skipped", "detached"}
 
 
@@ -160,7 +160,8 @@ class DarwinWatch:
                 and (settled_now or report != previous.get("check_report"))):
             verdict = report.get("checkpoint", report) if report.get("status") == "missing" else report
             if verdict.get("status") in _CHECK_STATES:
-                job = previous.get(verifier_job_key(verdict.get("iteration")))
+                edit = bool(self.recording.opening.get("verify_after_edits"))
+                job = previous.get(verifier_job_key(verdict.get("iteration"), edit=edit))
                 event = {"type": "darwin.verifier", "state": verdict["status"],
                          **_verifier_job_fields(job),
                          **({"exit_code": code} if type(code := verdict.get("exit_code")) is int else {})}

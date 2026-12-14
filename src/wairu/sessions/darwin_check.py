@@ -23,7 +23,7 @@ from wairu.sessions.worktree_verifiers import (
 def checkpoint_feedback(report, payload=None, *, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES):
     diagnostic = (
         verifier_diagnostic_preview(payload, diagnostic_bytes=diagnostic_bytes)
-        if payload is not None and report["status"] in ("failed", "inconsistent", "timed_out") else {}
+        if payload is not None and report["status"] in ("failed", "inconsistent", "timed_out", "superseded") else {}
     )
     return (
         "Wairu required-verifier checkpoint for an earlier workspace state. "
@@ -146,16 +146,20 @@ class DarwinCompletionCheck:
         return {"success": True, "result": payload}
 
     def observe_shell_report(self, report, payload):
-        from wairu.sessions.tool_outcomes import shell_result_summary, tool_outcome_ok
+        from wairu.sessions.tool_outcomes import shell_result_summary
 
         execution = {"success": True, "result": payload}
         report.update(settled_shell_verdict(execution, test_policy=self.test_policy))
         if self.test_policy >= ShellTestPolicy.GO_CARGO:
             report.update(observed_test_output("run_command", execution, test_policy=self.test_policy))
+        if paths := payload.get("unconfirmed_edit_inputs"):
+            report["unconfirmed_edit_inputs"] = paths
+            if report["status"] == "passed":
+                report["status"] = "superseded"
         conflicts = report.get("test_summary_conflicts", [])
         return {
             "name": "run_command", "approved": True,
-            "ok": not conflicts and tool_outcome_ok("run_command", execution),
+            "ok": report["status"] == "passed",
             **shell_result_summary("run_command", execution),
             **({"test_summary_conflicts": conflicts} if conflicts else {}),
         }
@@ -255,7 +259,7 @@ class DarwinCompletionCheck:
             nonlocal pending
             admission = {"pending_verifier": True}
             if job is not None:
-                admission[verifier_job_key(iteration)] = job
+                admission[verifier_job_key(iteration, edit="candidate_sha256" in job)] = job
                 if iteration is not None:
                     admission["check_report"] = dict(self.report)
             await save(admission)
@@ -265,8 +269,8 @@ class DarwinCompletionCheck:
             # Persist before observational hooks or result callbacks can interrupt the turn.
             await save_verdict(feedback, [*tool_calls, outcome])
 
-        if (recording is not None and confirm_candidate is None
-                and recording.opening.get("supervise_required_check") is True):
+        if (recording is not None and recording.opening.get("supervise_required_check") is True
+                and (confirm_candidate is None or recording.opening.get("verify_after_edits"))):
             self._supervised_recording = recording
         try:
             feedback = await self.run(

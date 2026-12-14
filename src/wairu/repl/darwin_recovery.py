@@ -557,6 +557,8 @@ async def resume_recorded_darwin(
         if pending_verifier_job(latest):
             tool = check.bind_native_shell(session._plugin_registry.get_all_tools())
             await restore_verifier_job(latest, shell=tool.handler.__self__, hooks=session._hook_runner)
+            if latest.opening.get("verify_after_edits"):
+                await DarwinEditGate(latest).close_from_pass()
             if (payload := latest.recover_completion()) is not None:
                 return await _finish_recovered_darwin(session, latest, payload)
         session._recorded_notice(f"Resuming recorded Darwin turn {latest.writer.id}.")

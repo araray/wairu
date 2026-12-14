@@ -175,12 +175,25 @@ def observe_verifier_edits(turn):
 
 def verifier_edit_plan(turn):
     """Freeze just the file images and result sequences the supervisor must observe."""
+    return verifier_edit_plan_for_images(_net_edits(turn, turn.opened["required_edit_paths"]))
+
+
+def verifier_edit_plan_for_images(net_edits):
     return [
         {"path": path, "result_sequence": sequence, "before": image["before"], "after": image["after"],
          "mode": image.get("mode"), "post_mode": image.get("post_mode", image.get("mode")),
          "size": size if type(size) is int and size >= 0 else None}
-        for path, (image, sequence, size) in _net_edits(turn, turn.opened["required_edit_paths"]).items()
+        for path, (image, sequence, size) in net_edits.items()
     ]
+
+
+def valid_supervisor_edit_observations(plan, pair, digest):
+    images = {row["path"]: (None, row["result_sequence"], None) for row in plan}
+    return (
+        isinstance(pair, dict) and pair.keys() == {"plan_sha256", "before", "after"}
+        and pair["plan_sha256"] == digest
+        and all(_valid_edit_observations(images, pair[phase]) for phase in ("before", "after"))
+    )
 
 
 def observe_verifier_edit_plan(workspace, plan):
@@ -218,9 +231,9 @@ def validate_verifier_edit_observation(turn, kind, body):
             proof = turn.effects[key].get("proof") or {}
             if "verifier_edit_plan_sha256" in proof:
                 pair = body.get("supervisor_edit_inputs")
-                if (not isinstance(pair, dict) or pair.keys() != {"plan_sha256", "before", "after"}
-                        or pair["plan_sha256"] != proof["verifier_edit_plan_sha256"]
-                        or not all(_valid_edit_observations(net_edits, pair[phase]) for phase in ("before", "after"))):
+                if not valid_supervisor_edit_observations(
+                    verifier_edit_plan_for_images(net_edits), pair, proof["verifier_edit_plan_sha256"],
+                ):
                     raise ValueError("A supervised verifier requires both execution-time edit observations")
                 return
     elif "required_edit_inputs" in body:

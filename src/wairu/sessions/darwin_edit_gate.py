@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.required_edits import inspect_native_edits, net_native_edits, valid_edit_paths
+from wairu.sessions.required_edits import (
+    inspect_native_edits, net_native_edits, valid_edit_paths, verifier_edit_plan_for_images,
+)
 
 
 class DarwinEditGate:
@@ -24,20 +26,40 @@ class DarwinEditGate:
             + json.dumps({"paths": self.paths, "verifier": self.recording.opening["verifier_arguments"]})
         )
 
-    async def candidate(self) -> dict | None:
+    def _named_images(self):
         root = Path(self.recording.writer.workspace)
         proofs = self.recording.file_edit_receipts
         images = net_native_edits(root, self.paths, (
             ({**image, "path": str(root / image["path"])}, effect_id, image.get("size"))
             for effect_id, (images, _) in proofs.items() for image in images
         ))
-        if (list(images) != self.paths or any(proofs[effect_id][1] != "succeeded"
-                                               for _, effect_id, _ in images.values())):
+        if list(images) == self.paths and all(proofs[effect_id][1] == "succeeded" for _, effect_id, _ in images.values()):
+            return images
+        return None
+
+    @staticmethod
+    def _candidate(images):
+        return {path: {"effect": effect_id, "revision": image["after"]} for path, (image, effect_id, _) in images.items()}
+
+    def verifier_scope(self):
+        """Reconstruct the approved candidate and worker plan from journal receipts."""
+        images = self._named_images()
+        if images is None:
+            return None
+        sequences = self.recording.file_edit_sequences
+        plan = verifier_edit_plan_for_images({
+            path: (image, sequences[effect_id], size) for path, (image, effect_id, size) in images.items()
+        })
+        return self._candidate(images), plan
+
+    async def candidate(self) -> dict | None:
+        images = self._named_images()
+        if images is None:
             return None
         observations = await asyncio.to_thread(inspect_native_edits, images)
         if len(observations) != len(self.paths) or any(row["state"] != "after" for row in observations):
             return None
-        return {path: {"effect": effect_id, "revision": image["after"]} for path, (image, effect_id, _) in images.items()}
+        return self._candidate(images)
 
     async def confirm(self, candidate: dict) -> bool:
         return await self.candidate() == candidate
@@ -71,10 +93,14 @@ class DarwinEditGate:
     def attempted(self, candidate: dict) -> bool:
         return self.verdict.get("candidate_sha256") == contract_digest(candidate)
 
+    @staticmethod
+    def verdict_for(candidate, report, command_sha256):
+        return {"candidate": candidate, "candidate_sha256": contract_digest(candidate),
+                "report": {**report, "command_sha256": command_sha256}}
+
     async def verify(self, candidate, verifier, tools, tool_calls, iteration, *, post_hook=False) -> str:
         from wairu.sessions.darwin_stream import DarwinStop
 
-        digest = contract_digest(candidate)
         deferred = None
 
         async def confirm() -> None:
@@ -83,9 +109,8 @@ class DarwinEditGate:
 
         async def checkpoint(extra: dict) -> None:
             nonlocal deferred
-            if (report := extra.get("check_report", {}).get("checkpoint")) is not None:
-                verdict = {"candidate": candidate, "candidate_sha256": digest,
-                           "report": {**report, "command_sha256": verifier.report["command_sha256"]}}
+            if extra.get("pending_verifier") is False and (report := extra.get("check_report", {}).get("checkpoint")) is not None:
+                verdict = self.verdict_for(candidate, report, verifier.report["command_sha256"])
                 if post_hook and self.recording.extra.get("pending_verifier"):
                     # A native exit can precede the return from an observational hook.
                     # Leave the effect unresolved across that interval.
@@ -98,7 +123,7 @@ class DarwinEditGate:
         await confirm()
         feedback = await verifier.run_recorded(
             tools, self.recording.session_id, checkpoint=checkpoint, tool_calls=tool_calls,
-            iteration=iteration, confirm_candidate=confirm,
+            iteration=iteration, confirm_candidate=confirm, recording=self.recording,
         )
         if deferred is not None:
             await self.recording.checkpoint(

@@ -101,6 +101,9 @@ async def supervise(jobs, job_id, row, output_connection):
         except (OSError, ValueError):
             jobs.finish(job_id, "failed", detail="Could not observe the approved verifier edit inputs.")
             return
+        if await asyncio.to_thread(jobs.cancelled, job_id):
+            jobs.finish(job_id, "cancelled", detail="The supervisor stopped before the edit verifier started.")
+            return
     spec_item = None
     if row["spec_verifier_item"] is not None:
         from wairu.spec_check_inputs import observe_check_inputs
