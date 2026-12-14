@@ -10341,6 +10341,14 @@ by `batch` retains the full findings and read receipts. When passing
 `text` to a model or Council step, leave room in that step's input for its
 own instructions and JSON encoding.
 
+Guarded Swarms wait when active sibling requests can free enough funds
+for a new reservation. The generation deadline and operator controls
+apply during the wait. Set `wait_for_peer_reservations = false` in
+`[wairu.subagents]` for immediate budget denials, or use
+`workflow_wait_for_peer_reservations` to choose separately for new
+workflow runs. The approved plan records the setting and the result
+reports observed wait time.
+
 #### Map native file operations over a discovered roster
 
 Use `for_each` to apply the same native operation to each file in a

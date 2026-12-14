@@ -349,6 +349,8 @@ def _summary(record: dict, *, include_output=True) -> str:
             lines.append(f"Configured instance {instance}")
         if reported := service.get("reported_model"):
             lines.append(f"Provider reported {reported}")
+    if waits := result.get("budget_waits"):
+        lines.append(f"Shared budget waits · {waits:,} · {result['budget_wait_ms'] / 1000:.2f}s")
     if spending := record.get("pool_spending"):
         recent = spending["recent"][-5:]
         lines.append(f"Pool attempts {spending['attempt_count']} · held {format_usd(spending['held_nusd'])}")

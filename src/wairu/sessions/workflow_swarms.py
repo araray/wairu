@@ -18,7 +18,11 @@ from wairu.sessions.swarm_routes import read_member_route, split_worker_route
 from wairu.sessions.workflow_artifacts import read_workflow_source
 from wairu.sessions.workflow_models import workflow_member_route
 from wairu.sessions.workflow_plan import READ
-from wairu.sessions.workflow_review_policy import DEFAULT_REPORT_BYTES, DEFAULT_REVIEW_MEMBERS
+from wairu.sessions.workflow_review_policy import (
+    DEFAULT_REPORT_BYTES,
+    DEFAULT_REVIEW_MEMBERS,
+    PEER_WAIT,
+)
 
 MAX_REVIEW_FILE_BYTES = 16 * 1024 * 1024
 _READ_RECEIPT_LIMIT = 500
@@ -107,6 +111,7 @@ def prepare_review(
             "timeout_seconds": profile["timeout_seconds"] if profile is not None else 180,
             "policy": policy,
             **({"max_members": limit, "report_bytes": profile["report_bytes"]} if profile is not None else {}),
+            **({PEER_WAIT: profile[PEER_WAIT]} if profile is not None and PEER_WAIT in profile else {}),
             **({"discovery": discovery} if discovery else {}),
         },
     }
@@ -285,6 +290,9 @@ def _report(journal, workspace, review, sealed, recovered):
         "budget": review["budget"],
         "members": members,
     }
+    if waits := sum(member.get("budget_waits", 0) for member in sealed["members"]):
+        service.update(budget_waits=waits, budget_wait_ms=sum(member.get("budget_wait_ms", 0)
+                                                            for member in sealed["members"]))
     if (
         not sealed["ok"]
         or len(members) != len(review["files"])

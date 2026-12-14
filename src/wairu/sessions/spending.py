@@ -147,6 +147,10 @@ class _ReservationFundsError(ValueError):
         self.shortfall = shortfall
 
 
+class BudgetDispatchPaused(Exception):
+    """A Swarm request is waiting for the operator to reopen dispatch."""
+
+
 def _require_reservation_funds(scope: str, cap: int, totals: _SpendTotals, ceiling: int) -> None:
     if totals.quote_breached:
         raise ValueError(f"{scope} is blocked because an earlier charge exceeded its quote")
@@ -367,8 +371,9 @@ class _PeerReservations:
         self.changed = asyncio.Event()
         self.active: dict[tuple[str, str], int] = {}
 
-    def releasable(self, budget: str) -> int:
-        return sum(ceiling for (owner_budget, _), ceiling in self.active.items() if owner_budget == budget)
+    def releasable(self, budget: str, excluding: set[str]) -> int:
+        return sum(ceiling for (owner_budget, attempt), ceiling in self.active.items()
+                   if owner_budget == budget and attempt not in excluding)
 
     def finished(self, budget: str, attempt: str) -> None:
         if self.active.pop((budget, attempt), None) is not None:
@@ -1252,16 +1257,19 @@ class BudgetGuard:
             raise cancelled
 
     async def _admit_with_peers(self, peers: _PeerReservations, attempt: str, ceiling: int, reserve):
+        from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
+        from wairu.sessions.swarm_scheduling import POLL_SECONDS
+
         def try_reserve():
             try:
                 reserve()
-            except _ReservationFundsError as denial:
+            except (_ReservationFundsError, BudgetDispatchPaused, StopBeforeDispatch) as denial:
                 return denial
             return None
 
         clock = asyncio.get_running_loop().time
         while True:
-            # Serialize the admission and its local registration. A later seat
+            # Serialize the admission and its local registration. A later peer
             # must see peers whose hold SQLite already includes in its balance.
             async with peers.lock:
                 changed = peers.changed
@@ -1273,10 +1281,16 @@ class BudgetGuard:
                     return cancelled
                 if cancelled:
                     raise cancelled
-                if changed.is_set():
-                    continue
-                if peers.releasable(self.budget) < denial.shortfall:
-                    raise denial
+                if isinstance(denial, StopBeforeDispatch):
+                    raise asyncio.CancelledError(MEMBER_STOP)
+                if isinstance(denial, _ReservationFundsError):
+                    if changed.is_set():
+                        continue
+                    if peers.releasable(self.budget, self._peer_attempts) < denial.shortfall:
+                        raise denial
+            if isinstance(denial, BudgetDispatchPaused):
+                await asyncio.sleep(POLL_SECONDS)
+                continue
             started = clock()
             self.reservation_waits += 1
             try:

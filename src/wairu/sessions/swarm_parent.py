@@ -266,6 +266,7 @@ def _check_workflow_batch(effect, opened, request):
     if opened is not None and (
         any(opened.get(key) != value for key, value in request["arguments"].items())
         or opened.get("budget_id") != review["budget"]
+        or opened.get("wait_for_peer_reservations", False) != review.get("wait_for_peer_reservations", False)
         or opened.get("member_routes") != [review["route"]] * len(opened["items"])
         or any(
             key in opened for key in (

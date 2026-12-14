@@ -1168,6 +1168,10 @@ def read_swarm(
     board = opened.get("task_board")
     if transport is not None and transport != GUARDED_WORKER_TRANSPORT:
         raise ValueError("Unsupported swarm worker transport")
+    if "wait_for_peer_reservations" in opened and (
+        opened["wait_for_peer_reservations"] is not True or not transport or not opened.get("budget_id")
+    ):
+        raise ValueError("Swarm budget waits require an admitted guarded worker budget")
     if guarded_inputs is not None and (guarded_inputs != GUARDED_WORKER_INPUTS or not transport):
         raise ValueError("Unsupported guarded worker input binding")
     routes = manifest_routes(opened)
@@ -1501,6 +1505,7 @@ def read_swarm(
         )} if "peer_messages" in opened or (opened.get("nested_peers") and "root_batch" not in effect) else {}),
         **({"steering": 1} if opened.get("steering") == 1 else {}),
         **({"worker_transport": transport} if transport else {}),
+        **({"wait_for_peer_reservations": True} if opened.get("wait_for_peer_reservations") else {}),
         **({"worker_checkpoint": checkpoint["version"]} if checkpoint else {}),
         **({"worker_stream": checkpoint["transport"]} if checkpoint and "transport" in checkpoint else {}),
         **({"worker_generation_budget": opened["worker_generation_budget"]} if "worker_generation_budget" in opened else {}),

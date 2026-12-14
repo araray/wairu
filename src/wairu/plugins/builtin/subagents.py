@@ -100,6 +100,9 @@ class SubagentsPlugin(WairuPlugin):
         self._max_iterations: int = self._as_positive_int(
             self.config.get("max_iterations_per_child"), _DEFAULT_MAX_ITERATIONS
         )
+        self.wait_for_peer_reservations = self.config.get("wait_for_peer_reservations", True)
+        if type(self.wait_for_peer_reservations) is not bool:
+            raise ValueError("Set wairu.subagents.wait_for_peer_reservations to true or false")
         self._max_tool_rounds: int = self._as_positive_int(
             self.config.get("max_tool_rounds_per_iteration"), DEFAULT_CHILD_TOOL_ROUNDS,
         )

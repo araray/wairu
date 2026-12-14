@@ -1728,6 +1728,10 @@ class LocalSwarm:
             return {"ok": False, "error": self._history_error}
         budget_id = self.budget_id
         guarded = self.guarded_streams
+        wait_for_peer_reservations = bool(guarded and budget_id and (
+            workflow_review.get("wait_for_peer_reservations", False) if workflow_review else
+            getattr(self.plugin, "wait_for_peer_reservations", False)
+        ))
         if guarded and items and not fork and not choices:
             return {"ok": False, "error": "Choose a granted route for every fresh guarded worker"}
         self._running = True
@@ -2395,6 +2399,7 @@ class LocalSwarm:
                         "prompt_template": prompt_template,
                         "policy": policy,
                         **({"budget_id": budget_id} if budget_id else {}),
+                        **({"wait_for_peer_reservations": True} if wait_for_peer_reservations else {}),
                         **({"fork": history} if history else {}),
                     },
                 )
@@ -2423,6 +2428,7 @@ class LocalSwarm:
                     inboxes=inboxes,
                     schedule=schedule,
                     budget_id=budget_id,
+                    wait_for_peer_reservations=wait_for_peer_reservations,
                     stream_origins=dict.fromkeys(ordinals, receipt.generation) if guarded or worker_checkpoint else None,
                     buffered_checkpoint=bool(worker_checkpoint),
                     native_stream=native_stream,
@@ -2887,6 +2893,7 @@ class LocalSwarm:
                     routes=routes,
                     schedule=schedule == 1,
                     budget_id=budget_id,
+                    wait_for_peer_reservations=manifest.get("wait_for_peer_reservations", False),
                     stream_origins={
                         m["ordinal"]: receipt.generation if m["ordinal"] in fresh_members else m.get("stream_origin", receipt.generation)
                         for m in selected
@@ -3219,6 +3226,7 @@ class LocalSwarm:
         schedule: bool = False,
         history: dict[str, Any] | None = None,
         budget_id: str | None = None,
+        wait_for_peer_reservations: bool = False,
         stream_origins: dict[int, int] | None = None,
         buffered_checkpoint: bool = False,
         native_stream: bool = False,
@@ -3565,13 +3573,15 @@ class LocalSwarm:
             ] if stream_origins else None
             guards = None
             if budget_id:
-                ledger = BudgetLedger(self.journal, receipt.workspace)
+                ledger = BudgetLedger(self.journal, receipt.workspace, wait_for_peer_reservations=wait_for_peer_reservations)
                 guards = []
                 for index, ordinal in enumerate(ordinals):
                     worker = recorded_workers[index] if recorded_workers else None
                     route = worker.route if worker else None
                     check = None
-                    if worker and worker.owner_memory is not None:
+                    if worker and wait_for_peer_reservations:
+                        check = partial(worker.require_budget_dispatch, scheduled=schedule)
+                    elif worker and worker.owner_memory is not None:
                         check = worker.require_memory_dispatch
                     elif isinstance(route, MemberRoute) and route.openrouter_quote:
                         check = worker.require_current

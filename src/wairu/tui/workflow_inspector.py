@@ -132,11 +132,12 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
                 lines.append(summary[:512])
     if service.get("attempt"):
         lines.append(f"Provider attempt {service['attempt']}")
+    if waits := service.get("budget_waits"):
+        peers = "reviewers" if step["tool"] == REVIEW else "seats"
+        lines.append(f"Budget waits · {waits:,} · {service['budget_wait_ms'] / 1000:.2f}s across {peers}")
     if council:
         lines.append(f"Council {council}")
         lines.append("Press l to preview the council timeline.")
-        if waits := service.get("budget_waits"):
-            lines.append(f"Budget waits · {waits:,} · {service['budget_wait_ms'] / 1000:.2f}s across seats")
         if seal := service.get("seal_seq"):
             lines.append(f"Seal #{seal} · {service['status']}")
         if votes := service.get("votes"):
@@ -171,6 +172,8 @@ def _approval_body(step: str, tool: str, record: dict) -> str:
         if "max_members" in review:
             parallel = min(count, review["policy"]["max_parallel"])
             heading += f"\n{count} reviewers · up to {parallel} concurrent · {review['timeout_seconds']} s per generation"
+        if review.get("wait_for_peer_reservations"):
+            heading += "\nWait for funds from active reviewers in this Swarm."
         if discovery := review.get("discovery"):
             heading += f"\n{count} discovered files from {discovery['step']}"
     for seat, role in request.get("council", {}).get("roster", {}).get("voter_roles", {}).items():

@@ -129,6 +129,63 @@ async def test_spend_admission_only_waits_for_live_peer_holds(tmp_path, outcome)
         await asyncio.gather(pending, return_exceptions=True)
 
 
+@pytest.mark.parametrize("stop", [False, True], ids=["pause-and-resume", "stop"])
+async def test_peer_budget_wait_rechecks_dispatch_controls_before_charging(tmp_path, stop):
+    import threading
+
+    from wairu.sessions.spending import BudgetDispatchPaused
+    from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
+
+    store = BudgetLedger(SessionJournal(tmp_path), "workspace", wait_for_peer_reservations=True)
+    budget = store.create(40, 5)
+    paused, observed = threading.Event(), threading.Event()
+
+    def check(_db):
+        if paused.is_set():
+            observed.set()
+            if stop:
+                raise StopBeforeDispatch
+            raise BudgetDispatchPaused
+
+    first = store.bind(budget, "worker/one")
+    second = store.bind(budget, "worker/two", check_admission=check)
+    await first.admit("first", Quote())
+    pending = asyncio.create_task(second.admit("second", Quote()))
+    try:
+        async with asyncio.timeout(5):
+            while second.reservation_waits == 0:
+                await asyncio.sleep(0.01)
+        paused.set()
+        usage = {"prompt_tokens": 0, "completion_tokens": 1}
+        await first.finish("first", usage=usage, model="example")
+        assert await asyncio.to_thread(observed.wait, 5)
+        assert store.attempt_state(budget, second.owner, "second") is None
+        if stop:
+            with pytest.raises(asyncio.CancelledError) as stopped:
+                await pending
+            assert stopped.value.args == (MEMBER_STOP,)
+        else:
+            assert not pending.done()
+            paused.clear()
+            await asyncio.wait_for(pending, 5)
+            await second.finish("second", usage=usage, model="example")
+        assert store.status(budget)["held"] == 0
+    finally:
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_budget_guard_cannot_wait_on_its_own_hold(tmp_path):
+    store = BudgetLedger(SessionJournal(tmp_path), "workspace", wait_for_peer_reservations=True)
+    budget = store.create(40, 5)
+    guard = store.bind(budget, "worker/one")
+    await guard.admit("first", Quote())
+    with pytest.raises(ValueError, match="insufficient unreserved funds"):
+        await asyncio.wait_for(guard.admit("second", Quote()), 5)
+    assert guard.reservation_waits == 0 and store.attempt_state(budget, guard.owner, "second") is None
+
+
 def test_request_dispatch_receipts_match_the_owner_or_its_nested_phases(tmp_path):
     store = ledger(tmp_path)
     budget = store.create(100, 5)

@@ -5,6 +5,7 @@ from wairu.sessions.usage import nonnegative_usd
 
 DEFAULT_REVIEW_MEMBERS = 16
 DEFAULT_REPORT_BYTES = 32 * 1024
+PEER_WAIT = "wait_for_peer_reservations"
 _BOUNDS = {
     "max_members": (2, MAX_MEMBERS),
     "max_parallel": (1, MAX_MEMBERS),
@@ -22,7 +23,8 @@ def _check_integer(key, value, bound):
 
 
 def validate_review_profile(profile):
-    if not isinstance(profile, dict) or profile.keys() != _BOUNDS.keys() | {"max_cost_per_child"}:
+    required = _BOUNDS.keys() | {"max_cost_per_child"}
+    if not isinstance(profile, dict) or not required <= profile.keys() <= required | {PEER_WAIT}:
         raise ValueError("Invalid workflow Swarm profile")
     for key, bound in _BOUNDS.items():
         _check_integer(key if key == "max_parallel" else f"workflow_{key}", profile[key], bound)
@@ -30,6 +32,8 @@ def validate_review_profile(profile):
         raise ValueError("Set wairu.subagents.max_cost_per_child to a finite nonnegative number")
     if profile["max_parallel"] > profile["max_members"]:
         raise ValueError("Workflow Swarm parallelism exceeds its admitted roster limit")
+    if PEER_WAIT in profile and type(profile[PEER_WAIT]) is not bool:
+        raise ValueError(f"Set wairu.subagents.workflow_{PEER_WAIT} to true or false")
 
 
 def review_profile(raw):
@@ -53,6 +57,7 @@ def review_profile(raw):
         "timeout_seconds": raw.get("workflow_timeout_seconds", 180),
         "report_bytes": raw.get("workflow_report_bytes", DEFAULT_REPORT_BYTES),
         "max_cost_per_child": cost,
+        PEER_WAIT: raw.get(f"workflow_{PEER_WAIT}", raw.get(PEER_WAIT, True)),
     }
     validate_review_profile(profile)
     return profile

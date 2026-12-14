@@ -17,7 +17,11 @@ from wairu.sessions.coding_program_contract import (
 )
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.program_sandbox import MAX_PROGRAM_BYTES
-from wairu.sessions.workflow_review_policy import DEFAULT_REVIEW_MEMBERS, validate_review_profile
+from wairu.sessions.workflow_review_policy import (
+    DEFAULT_REVIEW_MEMBERS,
+    PEER_WAIT,
+    validate_review_profile,
+)
 
 MAX_STEPS = 32
 MAX_DEFINITION_BYTES = 128 * 1024
@@ -38,6 +42,7 @@ MAPPED_FILE_TOOLS = frozenset({READ, PATCH, PRESENT})
 MAPPED_MODEL_TOOLS = frozenset({ASK, COUNCIL})
 COUNCIL_POLICY_PLAN_VERSION = 16
 SWARM_PROFILE_PLAN_VERSION = 17
+SWARM_BUDGET_WAIT_PLAN_VERSION = 18
 COLLECTION_OUTPUTS = {"count": int, "items": list, "text": str}
 MAX_MAPPED_ITEMS = 16
 MAX_MAPPED_CALLS = 128
@@ -268,7 +273,7 @@ def plan_version(
         if REVIEW not in tools or not model:
             raise ValueError("Workflow Swarm capacity requires a review step and model authority")
         validate_review_profile(swarm_review)
-        return SWARM_PROFILE_PLAN_VERSION
+        return SWARM_BUDGET_WAIT_PLAN_VERSION if PEER_WAIT in swarm_review else SWARM_PROFILE_PLAN_VERSION
     if COUNCIL in tools and (
         "generation_policy" in (council or {}).get("roster", {})
         or any(step["tool"] == COUNCIL and "require_recommendation" in step["arguments"] for step in steps)

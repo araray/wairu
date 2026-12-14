@@ -560,6 +560,8 @@ warn_usd = 0.0
 # pinned native destination and the explicitly selected workspace budget.
 # [wairu.subagents]
 # max_parallel = 3                       # Concurrent workers in one Swarm, including a workflow review.
+# wait_for_peer_reservations = true      # Wait for releasable holds from this guarded Swarm.
+# workflow_wait_for_peer_reservations = true # Optional override of the shared setting for workflow reviews.
 # workflow_max_members = 16              # Raise up to the native roster limit (128).
 # workflow_max_iterations_per_child = 3 # Also bound by max_iterations_per_child.
 # workflow_timeout_seconds = 180         # Deadline for each workflow review generation.

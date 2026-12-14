@@ -194,6 +194,8 @@ class SubagentResult:
     priced_calls: int = 0
     reported_fees_usd: float = 0.0
     fee_calls: int = 0
+    budget_waits: int = 0
+    budget_wait_ms: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Render as the JSON-friendly tool-result payload."""
@@ -229,6 +231,8 @@ class SubagentResult:
             payload["timed_out"] = True
         if self.output_truncated:
             payload["output_truncated"] = True
+        if self.budget_waits:
+            payload.update(budget_waits=self.budget_waits, budget_wait_ms=self.budget_wait_ms)
         if self.error:
             payload["error"] = self.error
         if self.recovery_state:
@@ -584,6 +588,10 @@ class SubagentRunner:
                 result.error = f"subagent crashed: {e}"
             finally:
                 self._cutoff = None
+                if guard := self._spend_guard:
+                    guard.retire_peer_reservations()
+                    result.budget_waits = guard.reservation_waits
+                    result.budget_wait_ms = round(guard.reservation_wait_seconds * 1000)
         await self._maybe_escalate(result)
         return result
 

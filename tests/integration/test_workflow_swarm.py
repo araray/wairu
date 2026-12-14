@@ -18,7 +18,7 @@ import wairu
 from wairu.sessions.journal import SessionJournal, contract_digest
 from wairu.sessions.schedule_rules import format_due
 from wairu.sessions.trace_export import read_trace_report
-from wairu.sessions.workflow_plan import SWARM_PROFILE_PLAN_VERSION
+from wairu.sessions.workflow_plan import SWARM_BUDGET_WAIT_PLAN_VERSION
 
 RITUAL = """\
 id: team/review
@@ -393,6 +393,123 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+def test_workflow_swarm_recovers_an_unsent_budget_waiter(tmp_path):
+    from benchmarks import replacement as fixture
+
+    cut = """
+import asyncio
+import os
+import signal
+from pathlib import Path
+from weakref import WeakSet
+
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+from wairu.sessions.spending import BudgetGuard
+
+changes = WeakSet()
+admit = BudgetGuard._admit_with_peers
+async def watch(self, peers, attempt, ceiling, reserve):
+    changes.add(peers.changed)
+    return await admit(self, peers, attempt, ceiling, reserve)
+BudgetGuard._admit_with_peers = watch
+
+wait = asyncio.Event.wait
+async def hold_at_wakeup(self):
+    if self not in changes:
+        return await wait(self)
+    Path(os.environ['BUDGET_WAITER']).touch()
+    await wait(self)
+    # Park the caller on the unsent side of the reservation transaction.
+    await asyncio.Future()
+asyncio.Event.wait = hold_at_wakeup
+
+record = JournalWriter.record
+async def after_result(self, command, kind, body, **kwargs):
+    sequence = await record(self, command, kind, body, **kwargs)
+    if kind == 'member.result' and body['result']['ok']:
+        os.kill(os.getpid(), signal.SIGKILL)
+    return sequence
+JournalWriter.record = after_result
+main()
+"""
+    root, overlay = tmp_path / "workspace", tmp_path / "grimoire"
+    root.mkdir()
+    (root / "left.txt").write_text("LEFT_VALUE\n")
+    (root / "right.txt").write_text("RIGHT_VALUE\n")
+    (root / "report.txt").write_text("Pending\n")
+    (overlay / "rituals").mkdir(parents=True)
+    (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (overlay / "rituals" / "review.ritual.yaml").write_text(RITUAL)
+    waiting = tmp_path / "budget-waiter"
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            assignment = next(row["content"] for row in messages if row["role"] == "user")
+            name = "left" if "left.txt" in assignment else "right"
+            if feedback := fixture.native_feedback(messages, "read"):
+                assert name.upper() + "_VALUE" in feedback[-1][1]
+                return f"Reviewed {name}. GOAL_COMPLETE"
+            call = ("read", "read_file_lines", {"path": f"{name}.txt"})
+            if len(self.requests) != 1:
+                return call
+
+            def read_when_peer_waits():
+                deadline = time.monotonic() + 45
+                while not waiting.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert waiting.exists(), "The peer did not reach its shared-budget wait"
+                return call
+
+            return read_when_peer_waits
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]), BUDGET_WAITER=str(waiting))
+        with Path(flags[1]).open("a") as config:
+            config.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
+
+        def cli(*args, interrupt=False):
+            prefix = ["-B", "-c", cut] if interrupt else ["-B", "-m", "wairu.cli.main"]
+            code, expired, output, error = fixture.invoke(
+                Path(sys.executable), [*prefix, *flags[:2], *args], env, root, 120,
+            )
+            assert not expired and code == (-signal.SIGKILL if interrupt else 0), (output[-3000:], error)
+            assert not script.failures, script.failures
+            return json.loads(output) if output and not interrupt else None
+
+        budget = cli("budget", "create", "--usd", "0.45", "--max-output-tokens", "100")["budget_id"]
+        run = cli("workflow", "open", "team/review", "--model-route", f"deepseek:{fixture.MODEL}",
+                  "--model-tokens", "100", "--budget", budget)["id"]
+        offer = cli("workflow", "run", run)["steps"]["review"]
+        assert offer["request"]["review"]["wait_for_peer_reservations"] is True
+        cli("workflow", "decide", run, offer["approval"], "approve")
+        cli("workflow", "run", run, interrupt=True)
+        batch = offer["call_id"]
+        before = cli("swarm", "status", batch)
+        assert before["wait_for_peer_reservations"] and len(script.requests) == 2
+        [winner] = [row for row in before["members"] if row["state"] == "completed"]
+        [waiter] = [row for row in before["members"] if row["state"] == "started"]
+        charges = cli("budget", "show", budget, "--attempts")["attempts"]
+        assert len(charges) == 2 and all(row["state"] == "settled" for row in charges)
+        assert all(row["owner"].endswith(f"/generation/1/member/{winner['ordinal']}") for row in charges)
+        result = cli("workflow", "run", run)["steps"]
+        assert result["review"]["state"] == "succeeded" and result["save"]["state"] == "awaiting_approval"
+        assert len(script.requests) == 4 and result["review"]["outputs"]["count"] == 2
+        again = cli("swarm", "status", batch)
+        assert again["generation"] == 2
+        assert again["members"][winner["ordinal"] - 1]["result"] == winner["result"]
+        assert again["members"][waiter["ordinal"] - 1]["generation"] == 2
+        assert len(cli("budget", "show", budget, "--attempts")["attempts"]) == 4
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
 def test_workflow_swarm_pins_a_sixty_file_git_roster_and_report(tmp_path):
     from benchmarks import replacement as fixture
 
@@ -415,11 +532,11 @@ def test_workflow_swarm_pins_a_sixty_file_git_roster_and_report(tmp_path):
                 return f"Finding for {path}. " + 'Résumé with "quoted" evidence. ' * 50 + "GOAL_COMPLETE"
             self.active += 1
             self.peak = max(self.peak, self.active)
-            if self.active == 8:
+            if self.active == 3:
                 self.full.set()
 
             def read():
-                assert self.full.wait(45), "The approved eight workers did not reach the provider concurrently"
+                assert self.full.wait(45), "Three budgeted workers did not reach the provider concurrently"
                 with self.lock:
                     self.active -= 1
                 return "read", "read_file_lines", {"path": path}
@@ -469,30 +586,33 @@ def test_workflow_swarm_pins_a_sixty_file_git_roster_and_report(tmp_path):
             assert not expired and code == status and not script.failures, (stdout[-4096:], stderr, script.failures)
             return json.loads(stdout) if stdout and not cut else None
 
-        budget = cli("budget", "create", "--usd", "5", "--max-output-tokens", "450")["budget_id"]
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "450")["budget_id"]
         capacity = cli("swarm", "capacity", "set-route", f"deepseek:{fixture.MODEL}", "--limit", "8")
         assert capacity["limit"] == 8
         run = cli("workflow", "open", "team/review", "--inputs", str(inputs), "--model-route", f"deepseek:{fixture.MODEL}",
                   "--model-tokens", "450", "--budget", budget)["id"]
         pending = cli("workflow", "run", run)
-        assert pending["plan"]["version"] == SWARM_PROFILE_PLAN_VERSION
+        assert pending["plan"]["version"] == SWARM_BUDGET_WAIT_PLAN_VERSION
         profile = pending["plan"]["swarm_review"]
         assert profile == {"max_members": 60, "max_parallel": 8, "max_iterations_per_child": 4,
-                           "timeout_seconds": 260, "report_bytes": 24000, "max_cost_per_child": 0.0}
+                           "timeout_seconds": 260, "report_bytes": 24000, "max_cost_per_child": 0.0,
+                           "wait_for_peer_reservations": True}
         offer = pending["steps"]["review"]
         assert offer["request"]["arguments"]["items"] == paths
         assert [item["path"] for item in pending["steps"]["roster"]["collection"]["items"]] == paths
         assert offer["request"]["review"]["policy"]["max_parallel"] == 8 and not script.requests
         cli("workflow", "decide", run, offer["approval"], "approve")
-        smaller = common + "\n[wairu.subagents]\nmax_parallel=1\nworkflow_max_members=16\nworkflow_timeout_seconds=1\n"
+        smaller = common + ("\n[wairu.subagents]\nmax_parallel=1\nworkflow_max_members=16\nworkflow_timeout_seconds=1\n"
+                            "workflow_wait_for_peer_reservations=false\n")
         config.write_text(smaller)
         cli("workflow", "run", run, cut=True, status=-signal.SIGKILL)
-        assert script.peak == 8 and len(script.requests) == 120
+        assert script.peak == 3 and len(script.requests) == 120
 
     config.write_text(smaller.replace(f"{endpoint}/v1", "http://127.0.0.1:1/v1"))
     outcome = cli("workflow", "run", run)["steps"]
     review = outcome["review"]
     assert review["state"] == "succeeded" and review["recovery"] == "sealed_swarm"
+    assert review["service"]["budget_waits"] > 0 and review["service"]["budget_wait_ms"] > 0
     text = review["outputs"]["text"]
     members = json.loads(text)
     assert len(text.encode()) <= 24000 and review["outputs"]["count"] == len(members) == 60
@@ -572,7 +692,7 @@ def test_workflow_discovery_freezes_roster_before_approval(tmp_path, monkeypatch
             "2",
         )
         plan = cli("workflow", "plan", "team/review", *authority)
-        assert plan["version"] == SWARM_PROFILE_PLAN_VERSION and plan["steps"][1]["needs"] == ["roster"]
+        assert plan["version"] == SWARM_BUDGET_WAIT_PLAN_VERSION and plan["steps"][1]["needs"] == ["roster"]
         run = cli("workflow", "open", "team/review", *authority, "--expect", plan["sha256"])["id"]
         cli("workflow", "run", run, cut="after_discovery", status=-signal.SIGKILL)
         roster = cli("workflow", "show", run)["steps"]["roster"]

@@ -35,8 +35,8 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest
 from wairu.sessions.provider_failure import buffered_retry_failure
 from wairu.sessions.signals import worker_escalation
-from wairu.sessions.spending import BudgetLedger
-from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
+from wairu.sessions.spending import BudgetDispatchPaused, BudgetLedger
+from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch, dispatch_hold_in
 from wairu.sessions.swarm_darwin import member_engine, project_phase, validate_batch_event, validate_darwin_close
 from wairu.sessions.swarm_inbox import (
     QueuedInstructionWithdrawn,
@@ -194,6 +194,14 @@ class RecordedWorker:
 
         self.require_current(db)
         resolve_worker_memory(db, self.workspace, self.owner_memory)
+
+    def require_budget_dispatch(self, db, *, scheduled: bool) -> None:
+        if self.owner_memory is None:
+            self.require_current(db)
+        else:
+            self.require_memory_dispatch(db)
+        if scheduled and dispatch_hold_in(db, self.batch) is not None:
+            raise BudgetDispatchPaused
 
     def check_worktree_input(self) -> None:
         if self.checkout:

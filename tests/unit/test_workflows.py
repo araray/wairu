@@ -7,7 +7,15 @@ import pytest
 from grimoire.rituals.parser import parse_ritual
 
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.workflow_plan import GLOB, PATCH, READ, REVIEW, SWARM_PROFILE_PLAN_VERSION, compile_workflow
+from wairu.sessions.workflow_plan import (
+    GLOB,
+    PATCH,
+    READ,
+    REVIEW,
+    SWARM_BUDGET_WAIT_PLAN_VERSION,
+    SWARM_PROFILE_PLAN_VERSION,
+    compile_workflow,
+)
 from wairu.sessions.workflow_swarms import prepare_review
 from wairu.sessions.workflows import Workflows, WorkflowTools
 
@@ -164,11 +172,15 @@ async def test_fixed_workflow_roster_uses_the_pinned_profile_and_checks_report_c
         plan(host, [review([*items, "extra.txt"])], model={}, swarm_review=profile)
     scoped = host.for_review(profile)
     definition = plan(scoped, [review(items)], model={}, swarm_review=profile)
-    assert definition["version"] == SWARM_PROFILE_PLAN_VERSION
+    assert definition["version"] == SWARM_BUDGET_WAIT_PLAN_VERSION
     assert (scoped.discovery_limit, host.discovery_limit) == (60, 16)
     older = plan(host, [review(items[:2])], model={})
     store = Workflows(SessionJournal(tmp_path / "journal"), tmp_path)
     assert store.open(older)["plan"]["version"] == 3
+    previous = {key: value for key, value in profile.items() if key != "wait_for_peer_reservations"}
+    assert store.open(plan(scoped, [review(items)], model={}, swarm_review=previous))["plan"]["version"] == (
+        SWARM_PROFILE_PLAN_VERSION
+    )
     assert store.open(definition)["plan"]["swarm_review"] == profile
     with pytest.raises(ValueError, match="Increase workflow_report_bytes"):
         prepare_review(scoped, definition["steps"][0]["arguments"], {}, profile=profile)
