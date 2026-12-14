@@ -451,8 +451,10 @@ def test_workflow_reviews_committed_git_head_after_checkout_changes(tmp_path):
     assert len(attempts) == 5 and all(row["state"] == "settled" for row in attempts)
 
 
-@pytest.mark.parametrize("engine", ("lite", "darwin"))
-def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(tmp_path, engine):
+@pytest.mark.parametrize(("engine", "source_changed"), [
+    ("lite", False), ("darwin", False), ("darwin", True),
+], ids=("lite", "darwin", "darwin-changed-source"))
+def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(tmp_path, engine, source_changed):
     from benchmarks import replacement as fixture
     from wairu.sessions.swarm_reads import read_receipts
 
@@ -540,6 +542,8 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(tm
         review = parked["steps"]["review"]
         assert review["state"] == "running"
         assert review["service"]["pending_reviewers"] == [{"ordinal": 2, "state": "provider_outcome_unknown"}]
+        [watched] = cli("workflow", "watch", run["id"], "--step", "review", "--once", "--json")["steps"]
+        assert watched["recovery_pending"] and watched["pending_reviewers"] == review["service"]["pending_reviewers"]
         [left_proof] = review["service"]["members"][0]["read_receipts"]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         batch = offer["call_id"]
@@ -565,9 +569,18 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(tm
         assert refreshed["state"] == "recovery_pending" and len(script.requests) == started
         cli("workflow", "run", run["id"], "--retry-review", "review:1", status=2)
         assert len(script.requests) == started
-        finished = cli("workflow", "run", run["id"], "--retry-review", "review:2")
-        assert script.left_calls == 2 and len(script.requests) == started + 1
+        if source_changed:
+            (workspace / "right.txt").write_text("Updated after the timeout")
+        finished = cli("workflow", "run", run["id"], "--retry-review", "review:2", status=1 if source_changed else 0)
         result = finished["steps"]["review"]
+        if source_changed:
+            assert len(script.requests) == started
+            assert result["state"] == "failed" and result["reason"] == WORKFLOW_REVIEW_REVISION_CHANGED
+            assert result["service"]["changed_source_members"] == [2]
+            assert result["service"]["members"][0]["read_receipts"] == [left_proof]
+            assert finished["steps"]["save"]["state"] == "skipped"
+            return
+        assert script.left_calls == 2 and len(script.requests) == started + 1
         assert result["state"] == "succeeded" and "recovery_pending" not in result and "reason" not in result
         assert [row["read_receipts"] for row in result["service"]["members"]] == [[left_proof], [prepared["id"]]]
         [delivered] = read_receipts(journal, str(workspace), batch, member=2)

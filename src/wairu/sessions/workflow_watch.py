@@ -200,13 +200,16 @@ def format_workflow_watch(record):
     lines = [f"Workflow {record['workflow_id']} · {record['state'].replace('_', ' ')} · {coordinator}"
              f" · through #{record['through_seq']}"]
     for row in record["steps"]:
-        parts = [f"  {row['step']}", row["tool"], row["state"].replace("_", " ")]
+        state = "recovery pending" if row.get("recovery_pending") else row["state"].replace("_", " ")
+        parts = [f"  {row['step']}", row["tool"], state]
         for key, label in (("approval_wait_ms", "approval wait"), ("step_wall_ms", "step wall time")):
             if key in row:
                 parts.append(f"{label} {row[key]:,} ms")
         if row.get("child_state") == "unavailable":
             parts.append("child unavailable")
         lines.append(" · ".join(parts))
+        for member in row.get("pending_reviewers", ()):
+            lines.append(f"    Reviewer {member['ordinal']} · {member['state'].replace('_', ' ')}")
         if activity := row.get("model_activity"):
             lines.extend("    " + line for line in format_workflow_model_activity(activity))
         if child := row.get("child"):
