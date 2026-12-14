@@ -45,9 +45,9 @@ class Source:
 
 SOURCES = {
     "avui": Source("0629d67119c2d306db798aa5e840cd6dab81ed34", "python"),
-    "confy": Source("0f4bd2f0f2a7df59a212a865ceadcafac0e6ec12", distribution="namandu-confy"),
-    "grimoire": Source("e1f3bacf862dc4756d53d712866f2f0ef7cf8f15", distribution="namandu-grimoire"),
-    "llmcore": Source("15eadac88cb5bc7d48b1137d8499a374c606ce4c",
+    "confy": Source("ad1349c1fa083f183e2e6947b5928215b78f116a", distribution="namandu-confy"),
+    "grimoire": Source("6edae251f8bf0182ab8654b74d023097820b965c", distribution="namandu-grimoire"),
+    "llmcore": Source("051eeb208cbec13a37cee0eac79290adb1c3d5c4",
                       extras="anthropic,chromadb,kimi,openai,openrouter,sandbox-docker",
                       distribution="namandu-llmcore"),
     "semantiscan": Source("6f1b646020a7965634bcf578c36b8573b21aa042"),

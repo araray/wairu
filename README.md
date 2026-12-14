@@ -80,9 +80,19 @@ that offer engine selection.
 
 ## Quickstart
 
-On Windows, run this from PowerShell with Python 3.11 or newer and Git
-available. The Wairu repository is private, so sign in to GitHub through
-your Git credential helper. If your GitHub access uses SSH, pass `--ssh`.
+The released version is on PyPI. It needs Python 3.11 or newer:
+
+```sh
+python -m pip install wairu "namandu-llmcore[openai]"
+wairu --version
+```
+
+Each provider's SDK is an extra of `namandu-llmcore`; `openai` is the one
+used in the examples below.
+
+To work from the `main` branches instead, use the installer script. On
+Windows, run this from PowerShell with Python 3.11 or newer and Git
+available. If your GitHub access uses SSH, pass `--ssh`.
 
 ```powershell
 py -3.11 .\scripts\install_next.py "C:\Dev\Wairu"
@@ -198,7 +208,7 @@ WAIRU_VENV=/av/venvs/wairu
 Live-provider and sandbox end-to-end tests are behind opt-in markers
 (`live_llm`, `sandbox_e2e`) and do not run by default.
 
-Requirements: Python 3.11+, llmcore >= 0.52.0, typer >= 0.12,
+Requirements: Python 3.11+, namandu-llmcore >= 0.55.0, typer >= 0.12,
 rich >= 14.3, prompt_toolkit >= 3.0 and pydantic >= 2.0. Source:
 <https://github.com/araray/wairu>.
 

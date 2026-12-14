@@ -57,7 +57,7 @@ enable them per run, per session, or in `~/.config/wairu/config.toml`.
 ### Prerequisites
 
 1. Python 3.11 or later.
-2. `llmcore >= 0.52.0` (installed with wairu).
+2. `namandu-llmcore >= 0.55.0` (installed with wairu).
 3. A configured LLM provider and any credentials it requires.
 
 ### Provider configuration
@@ -4989,7 +4989,7 @@ will see `unknown` and any output captured so far.
 
 #### Run managed Docker jobs
 
-With an available Linux Docker engine, install llmcore's
+With an available Linux Docker engine, install namandu-llmcore's
 `sandbox-docker` extra and configure a locally available Python 3.10+
 image without declared volumes. An image ID keeps the target stable when a
 tag changes.

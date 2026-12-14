@@ -27,7 +27,8 @@ Optional extras (combine as needed, e.g. `pip install -e ".[mcp,acp]"`):
 | `rag`, `index-evidence`, `research` | Semantiscan retrieval, indexed evidence, document ingestion |
 | `all` | Common extras and dev tooling. Add `index-evidence` for indexed evidence. |
 
-Requires Python 3.11+. llmcore (`>=0.52.0`), confy and grimoire are installed
+Requires Python 3.11+. llmcore (`namandu-llmcore>=0.55.0`), confy
+(`namandu-confy`) and grimoire (`namandu-grimoire`) are installed
 as dependencies. The AVUI terminal comes from a separate `avui` package that
 ships in the [pinned preview bundle](../../deploy/README.md#install-the-pinned-preview);
 without it Wairu uses the classic terminal.
