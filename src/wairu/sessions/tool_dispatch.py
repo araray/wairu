@@ -3868,6 +3868,26 @@ class ToolDispatcher:
         if planning:
             tool_entries = [(td, source) for td, source in tool_entries if trusted_plan_read(td)]
             tool_entries.append((plan_tool, None))
+        expected_runtime = saved_mcp_attempt = None
+        if receipts:
+            previous_attempt = (recovered[0] if recovered else receipts.provider_attempt) or {}
+            previous_completion = previous_attempt.get("completion") or {}
+            expected_runtime = (receipts.steps[max(receipts.steps)]["runtime"] if receipts.steps else
+                                previous_completion.get("runtime"))
+            if expected_runtime and previous_attempt.get("tool_inventory", {}).get("runtime") == expected_runtime:
+                saved_mcp_attempt = previous_attempt
+        mcp_catalog_sha256 = None
+        mcp_catalog_names = None
+        if receipts and receipts.stream_category == "coding":
+            from wairu.sessions.mcp_recovery import project_recorded_mcp_catalog
+
+            # Tools derived from MCP sources must use the recovered scope too.
+            eligible = (td for td, _ in tool_entries if self._tool_is_advertisable(td))
+            mcp_catalog, excluded = project_recorded_mcp_catalog(eligible, saved_mcp_attempt)
+            if excluded:
+                tool_entries = [(td, source) for td, source in tool_entries if td.name not in excluded]
+            mcp_catalog_sha256 = contract_digest(mcp_catalog)
+            mcp_catalog_names = sorted(mcp_catalog)
         skills = None
         skilldocs = self._skilldocs if not receipts or receipts.opened.get("local_skills") == GRIMOIRE_SKILLDOC_PROFILE else None
         if self._local_skills and not planning and not worker_turn and (receipts is None or receipts.opened.get("local_skills")):
@@ -4027,27 +4047,7 @@ class ToolDispatcher:
             # A pinned schema budget preserves the user's budgeted catalog:
             # only the implicitly added local range reader is dropped here.
             tool_entries = [(td, source) for td, source in tool_entries if not _implicit_builtin_range_reader(td)]
-        expected_runtime = saved_mcp_attempt = None
-        if receipts:
-            previous_attempt = (recovered[0] if recovered else receipts.provider_attempt) or {}
-            previous_completion = previous_attempt.get("completion") or {}
-            expected_runtime = (receipts.steps[max(receipts.steps)]["runtime"] if receipts.steps else
-                                previous_completion.get("runtime"))
-            if expected_runtime and previous_attempt.get("tool_inventory", {}).get("runtime") == expected_runtime:
-                saved_mcp_attempt = previous_attempt
         advertised = [td for td, _src in tool_entries if self._tool_is_advertisable(td) or td is plan_tool]
-        mcp_catalog_sha256 = None
-        mcp_catalog_names = None
-        if receipts and receipts.stream_category == "coding":
-            from wairu.sessions.mcp_recovery import project_recorded_mcp_catalog
-
-            mcp_catalog, excluded = project_recorded_mcp_catalog(advertised, saved_mcp_attempt)
-            if excluded:
-                tool_entries = [(td, source) for td, source in tool_entries if td.name not in excluded]
-                advertised = [td for td in advertised if td.name not in excluded]
-            if mcp_catalog:
-                mcp_catalog_sha256 = contract_digest(mcp_catalog)
-                mcp_catalog_names = sorted(mcp_catalog)
         deferred, opening_budget_error = self._plan_deferred_catalog(
             tool_entries, max_tool_rounds, schema_budget=schema_budget,
         )

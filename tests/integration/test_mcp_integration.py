@@ -779,6 +779,122 @@ main()
         ]
         assert not script.failures
 
+    @pytest.mark.parametrize("legacy", [False, True], ids=["eager", "deferred-legacy"])
+    def test_recorded_local_approval_survives_mcp_startup_recovery(self, tmp_path, monkeypatch, legacy):
+        from benchmarks import replacement as fixture
+        from tests.integration.test_repl_route_picker import Script
+        from wairu.sessions.journal import SessionJournal, contract_digest
+
+        pytest.importorskip("avui")
+        pytest.importorskip("openai")
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+        from replacement_interactive import Peer
+
+        import wairu
+
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        calls = tmp_path / "calls.jsonl"
+        offline = calls.with_suffix(".offline")
+        offline.touch()
+        remote_tool = "dynamic__record_message"
+        approval = b"/allow 1"
+
+        class LocalApproval(Script):
+            def answer(self, body):
+                messages = body["messages"]
+                tools = {tool["function"]["name"] for tool in body.get("tools", ())}
+                if fixture.TITLE in json.dumps(messages) and not tools:
+                    return "MCP startup fixture"
+                if any(row["role"] == "user" and row.get("content") == "Check the restored connector."
+                       for row in messages):
+                    assert "read_mcp_output" in tools
+                    discovery = fixture.native_feedback(messages, "discover")
+                    if legacy and not discovery:
+                        assert "find_tools" in tools and remote_tool not in tools
+                        return "discover", "find_tools", {"query": remote_tool}
+                    if legacy:
+                        assert remote_tool in discovery[-1][1]
+                    assert remote_tool in tools
+                    return "The restored connector is available."
+                assert not {"find_tools", "read_mcp_output"}.intersection(tools)
+                assert not any(name.startswith("dynamic__") for name in tools)
+                if result := fixture.native_feedback(messages, "local-check"):
+                    assert result[-1][0] == "reply" and "Exit code: 0" in result[-1][1]
+                    return "The approved local action ran."
+                assert "run_command" in tools
+                return "local-check", "run_command", {"command": "printf 'ran\\n' >> approved-local.txt"}
+
+        with fixture.serve(script := LocalApproval()) as endpoint:
+            env, _ = fixture.configure("wairu", tmp_path, endpoint)
+            env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+            config = tmp_path / "wairu.toml"
+            with config.open("a") as stream:
+                stream.write(
+                    f'\n[wairu.mcp.servers.dynamic]\ncommand = {json.dumps(sys.executable)}\n'
+                    f'args = {json.dumps([str(CATALOG_SERVER), str(calls)])}\n'
+                    f'deferred = {json.dumps(legacy)}\n'
+                )
+            entry = Path(sys.executable).with_name("wairu")
+            root = ["--config", str(config)]
+            launch = [*root, "run", "--engine", "lite", "--tui-backend", "avui",
+                      "--provider", "deepseek", "--model", fixture.MODEL]
+            original = [str(entry), *launch]
+            if legacy:
+                omit_empty_binding = """
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+add_event = CodingReceipts.add
+
+async def add(self, kind, *args, **body):
+    if kind == "attempt.started":
+        body.pop("mcp_catalog_sha256", None)
+        body.pop("mcp_catalog_names", None)
+    return await add_event(self, kind, *args, **body)
+
+CodingReceipts.add = add
+main()
+"""
+                original = [sys.executable, "-P", "-c", omit_empty_binding, *launch]
+            with Peer([*original, "--record-turns", "--session", "owner"], env, workspace,
+                      45, tmp_path / "original.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"Run the local check.\r")
+                peer.terminal(approval)
+                peer.kill()
+            local_effect = workspace / "approved-local.txt"
+            assert not local_effect.exists() and not calls.exists()
+            code, timed_out, output, error = fixture.invoke(entry, [*root, "turn", "list"], env, workspace, 30)
+            assert not timed_out and code == 0, error.decode()
+            [turn] = json.loads(output)
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            scope = (str(workspace.resolve()), "coding", turn["id"])
+            [opened_attempt] = [row["body"] for row in journal.events(*scope) if row["kind"] == "attempt.started"]
+            assert not any(row["name"].startswith("dynamic__") for row in opened_attempt["tool_inventory"]["catalog"])
+
+            offline.unlink()
+            with Peer([str(entry), *launch, "--resume-turn", turn["id"]], env, workspace,
+                      45, tmp_path / "restored.log") as peer:
+                assert peer.terminal(approval, b"contract_changed:") == approval
+                assert not local_effect.exists()
+                peer.send(approval + b"\r")
+                approved = b"The approved local action ran."
+                assert peer.terminal(approved, b"The request to the model failed") == approved, script.failures
+                peer.send(b"Check the restored connector.\r")
+                available = b"The restored connector is available."
+                assert peer.terminal(available, b"The request to the model failed") == available, script.failures
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=15) == 0
+            recovered_attempts = [row["body"] for row in journal.events(*scope) if row["kind"] == "attempt.started"]
+            if legacy:
+                assert "mcp_catalog_sha256" not in recovered_attempts.pop(0)
+            assert recovered_attempts
+            assert all(body["mcp_catalog_names"] == [] and body["mcp_catalog_sha256"] == contract_digest({})
+                       for body in recovered_attempts)
+        assert local_effect.read_text().splitlines() == ["ran"]
+        assert not calls.exists() and not script.failures
+
     def test_headless_mcp_approval_and_recorded_resume(self, tmp_path, monkeypatch):
         pytest.importorskip("openai")
         monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))

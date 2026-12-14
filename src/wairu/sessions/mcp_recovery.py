@@ -21,32 +21,36 @@ _ERROR_PREFIX = "Operator-observed MCP failure: "
 
 
 def valid_mcp_catalog_names(names):
-    return (isinstance(names, list) and bool(names)
+    return (isinstance(names, list)
             and all(isinstance(name, str) and name and name.isprintable() for name in names)
             and names == sorted(set(names)))
 
 
 def project_recorded_mcp_catalog(definitions, attempt):
-    """Exclude new tools only when the projected bindings match the saved digest."""
+    """Select the recorded membership for the caller's exact runtime check."""
     current = {
         tool.name: binding for tool in definitions
         if isinstance(binding := getattr(getattr(tool, "handler", None), "mcp_contract", None), str)
     }
-    if not current or not attempt or not (expected := attempt.get("mcp_catalog_sha256")):
+    if not current or not attempt:
         return current, set()
     names = attempt.get("mcp_catalog_names")
     if names is None:
-        inventory = attempt["tool_inventory"]
-        catalog = inventory["catalog"]
-        if inventory["counts"]["catalog"] != len(catalog):
+        from wairu.sessions.tool_inventory_receipts import saved_catalog_members
+
+        names = saved_catalog_members(attempt["tool_inventory"], current)
+        if names is None:
             return current, set()
-        names = [row["name"] for row in catalog if row["exposure"] in {"prepared", "withheld", "on demand"}]
     added = current.keys() - set(names)
-    if added:
-        original = {name: binding for name, binding in current.items() if name not in added}
-        if contract_digest(original) == expected:
-            return original, added
-    return current, set()
+    if not added:
+        return current, set()
+    original = {name: binding for name, binding in current.items() if name not in added}
+    expected = attempt.get("mcp_catalog_sha256")
+    # Earlier receipts can propose a subset from their inventory. The
+    # dispatcher still has to match the saved digest of the entire runtime.
+    if expected is not None and contract_digest(original) != expected:
+        return current, set()
+    return original, added
 
 
 def _validate_observation(observation):

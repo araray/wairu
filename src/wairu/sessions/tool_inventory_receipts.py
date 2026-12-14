@@ -92,6 +92,15 @@ def _valid_label(value) -> bool:
     return isinstance(value, str) and len(value) <= _LABEL_LIMIT and all(char.isprintable() for char in value)
 
 
+def saved_catalog_members(inventory, names):
+    """Match live names against a complete saved inventory's admitted rows."""
+    catalog = inventory["catalog"]
+    if inventory["counts"]["catalog"] != len(catalog):
+        return None
+    admitted = {row["name"] for row in catalog if row["exposure"] in {"prepared", "withheld", "on demand"}}
+    return {name for name in names if _label(name) in admitted}
+
+
 def _valid_digest(value) -> bool:
     return isinstance(value, str) and _DIGEST.fullmatch(value) is not None
 

@@ -1871,7 +1871,10 @@ class CodingReceipts(JournalWriter):
             if "mcp_catalog_names" in body:
                 from wairu.sessions.mcp_recovery import valid_mcp_catalog_names
 
-                if "mcp_catalog_sha256" not in body or not valid_mcp_catalog_names(body["mcp_catalog_names"]):
+                names = body["mcp_catalog_names"]
+                digest = body.get("mcp_catalog_sha256")
+                if (digest is None or not valid_mcp_catalog_names(names)
+                        or (not names) != (digest == contract_digest({}))):
                     raise ValueError("Invalid recorded MCP catalog names")
             if self.opened.get("compaction") and (
                 not self.context_pressure

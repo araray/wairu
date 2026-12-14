@@ -12,6 +12,8 @@ from mcp.types import ListToolsRequest, ListToolsResult, TextContent, Tool
 
 server = Server("live-catalog")
 calls = Path(sys.argv[1])
+if calls.with_suffix(".offline").exists():
+    raise SystemExit(75)
 descriptor = calls.with_suffix(".descriptor")
 revised_label = descriptor.exists()
 updated = False
