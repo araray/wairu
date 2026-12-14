@@ -4,7 +4,9 @@ import asyncio
 import json
 from functools import partial
 
-from wairu.sessions.council_search import SearchGrantRevoked, require_search_grant
+from wairu.sessions.council_search import (
+    RANKED_SEARCH_REVOKED, SearchGrantRevoked, inactive_search_grants, require_search_grant,
+)
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.spending import BudgetLedger, valid_budget_denial
 from wairu.sessions.workflow_models import run_model
@@ -66,12 +68,28 @@ async def run_workflow_model(client_factory, writer, step, record, *, recovering
     effect = workflow_effect(writer.id, step, call, request)
     initial = {"number": 1, "attempt": call}
     active = record.get("model_attempt", initial)
+    grant = record.get("search_grant")
     budget, owner = request["model"]["budget"], f"workflow/{writer.id}/{call}"
     ledger = BudgetLedger(writer.journal, writer.workspace)
 
     def check_search(db):
-        if grant := record.get("search_grant"):
+        if grant:
             require_search_grant(db, writer.workspace, grant)
+
+    def revoked_result(state):
+        return {
+            "state": "unconfirmed" if state in _UNRESOLVED else "failed",
+            "reason": RANKED_SEARCH_REVOKED,
+            "service": {"call_id": call, "attempt": active["attempt"], "attempt_number": active["number"],
+                        "spend_state": state},
+        }
+
+    async def search_revoked(outcome):
+        # Adopt a saved receipt before examining whether a new send would be allowed.
+        return outcome["reason"] == RANKED_SEARCH_REVOKED or (
+            grant and outcome["reason"] != "budget_overrun"
+            and await asyncio.to_thread(inactive_search_grants, writer.journal, writer.workspace, (grant,))
+        )
 
     async def drive(attempt, *, send):
         sequence = attempt.get("sequence")
@@ -112,14 +130,14 @@ async def run_workflow_model(client_factory, writer, step, record, *, recovering
         try:
             sequence = await writer.record(f"model-retry:{step}:{number}", MODEL_RETRY, body, before_insert=authorize)
         except SearchGrantRevoked:
-            return {"state": "failed", "reason": "ranked_search_revoked"}
+            return revoked_result(state)
         active = record["model_attempt"] = {"number": number, "attempt": body["attempt"], "sequence": sequence}
         outcome = await drive(active, send=True)
         if "service" in outcome:
             return outcome
         state = await asyncio.to_thread(ledger.attempt_state, budget, owner, active["attempt"])
-    if outcome["reason"] == "ranked_search_revoked":
-        return outcome
+    if await search_revoked(outcome):
+        return revoked_result(state)
     denial = outcome.get("budget_denial")
     item = request.get("item")
     waiting_for_budget = (

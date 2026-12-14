@@ -1258,7 +1258,11 @@ class BudgetGuard:
 
         if isinstance(exc, SpendUnconfirmed):
             return "budget_unconfirmed"
-        return "budget_denied" if isinstance(exc, SpendError) else None
+        if isinstance(exc, SpendError):
+            from wairu.sessions.council_search import RANKED_SEARCH_REVOKED, SearchGrantRevoked
+
+            return RANKED_SEARCH_REVOKED if isinstance(exc.__cause__, SearchGrantRevoked) else "budget_denied"
+        return None
 
     @property
     def settlement_wait_seconds(self):

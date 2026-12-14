@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from time import sleep
 
 from wairu.host.job_access import plain_output
+from wairu.sessions.council_search import RANKED_SEARCH_REVOKED, RANKED_SEARCH_REVOKED_NOTICE
 from wairu.sessions.council_trace_watch import CouncilTraceWatch
 from wairu.sessions.council_watch import format_council_watch, read_council_watch
 from wairu.sessions.journal import JournalWriter
@@ -93,15 +94,19 @@ def _snapshot(store, run_id, step, *, recorded_captures=False):
                 continue
             tool = record.get("program_tool") or tools[parent or sid]
             row = {"step": sid, "tool": tool, "state": record["state"], **times.get(sid, {})}
+            if reason := record.get("reason"):
+                row["reason"] = reason
             if denial := record.get("budget_denial") or record.get("service", {}).get("budget_denial"):
                 row["budget_denial"] = denial
             if record.get("recovery_pending"):
                 row["recovery_pending"] = True
+            if row.get("recovery_pending") or row.get("reason") == RANKED_SEARCH_REVOKED:
+                service = record.get("service", {})
                 for key in ("pending_reviewers", "unconfirmed"):
-                    if key in record["service"]:
-                        row[key] = record["service"][key]
-                if "attempt_number" in record["service"]:
-                    row["model_recovery"] = record["service"]
+                    if key in service:
+                        row[key] = service[key]
+                if "attempt_number" in service:
+                    row["model_recovery"] = service
             if parent:
                 row["parent_step"] = parent
             if row["state"] == "awaiting_approval":
@@ -215,13 +220,16 @@ def format_workflow_watch(record):
         if row.get("child_state") == "unavailable":
             parts.append("child unavailable")
         lines.append(" · ".join(parts))
+        if row.get("reason") == RANKED_SEARCH_REVOKED:
+            lines.append(f"    {RANKED_SEARCH_REVOKED_NOTICE}")
         for member in row.get("pending_reviewers", ()):
             lines.append(f"    Reviewer {member['ordinal']} · {member['state'].replace('_', ' ')}")
         for request in row.get("unconfirmed", ()):
             participant = request["seat"] or "Facilitator"
             lines.append(f"    {participant} · unconfirmed request #{request['started_seq']}")
         if recovery := row.get("model_recovery"):
-            spending = recovery["spend_state"] or "awaiting admission"
+            spending = recovery["spend_state"] or ("never admitted" if row.get("reason") == RANKED_SEARCH_REVOKED
+                                                     else "awaiting admission")
             lines.append(f"    Model attempt {recovery['attempt_number']} · spend {spending}")
             if retry := recovery.get("retry_number"):
                 lines.append(f"    Use --retry-model {row['step']}:{retry} to authorize or resume a resend.")

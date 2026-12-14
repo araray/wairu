@@ -6,12 +6,16 @@ import os
 import signal
 import socket
 import sys
+import threading
+import time
 from dataclasses import asdict
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
+from grimoire.rituals.parser import parse_ritual
 
 import wairu
 from tests.integration.test_companion_socket import local_host, ready_socket
@@ -286,6 +290,204 @@ async def test_scheduled_ranked_workflow_wakes_on_revocation_before_expiry(ranke
     (settled,) = [report async for report in schedule.run_due(drive)]
     assert settled["steps"]["patch:1"]["reason"] == "ranked_search_revoked"
     assert (fixture.root / "docs/z.md").read_text().startswith("Draft")
+
+
+@pytest.mark.parametrize("mode", ["budget-wait", "unknown-provider", "saved-reply"])
+async def test_scheduled_ranked_model_recovers_after_grant_revocation(ranked_workspace, tmp_path, monkeypatch, mode):
+    from benchmarks import replacement as native
+    from wairu.cli.commands.workflow import _model_client
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.workflow_models import enroll_model
+    from wairu.sessions.workflow_watch import format_workflow_watch, watch_workflow
+
+    fixture = ranked_workspace
+    store, host = fixture.workflows, fixture.host
+    ledger = BudgetLedger(store.journal, store.workspace)
+    admitted = mode != "budget-wait"
+    budget = ledger.create(10**9 if admitted else 1_000, 80)
+    schedule = WorkflowSchedules(store)
+    grant = fixture.search["search_id"]
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert any("Draft first document." in (row.get("content") or "") for row in body["messages"])
+            if mode == "saved-reply":
+                return "Verified ranked draft."
+            # The provider received the request but supplies no usage or verified reply.
+            return None
+
+    script = Script()
+    provider = tmp_path / "provider"
+    provider.mkdir()
+    with native.serve(script) as endpoint:
+        _, flags = native.configure("wairu", provider, endpoint)
+        model_client = partial(_model_client, Path(flags[1]))
+        async with model_client("deepseek", native.MODEL) as client:
+            authority = enroll_model(client, ledger, f"deepseek:{native.MODEL}", budget, 80, scheduled=True)
+        definition = plan(host, [ranked_step(fixture, limit=1), step(
+            "ask", ASK, {"instruction": "Summarize this file.", "evidence": {"item": True}},
+            for_each=SOURCE, item_budget_nusd=10**9, exports=["text"],
+        )], model=authority)
+        schedule.create(definition, ScheduleRule(anchor_utc=int(time.time()) - 1), 120)
+
+        async def drive(run, cursor):
+            return await store.run(run, host, model_client=model_client, worker_cursor=cursor)
+
+        (offer,) = [report async for report in schedule.run_due(drive)]
+        approval = offer["steps"]["ask:1"]["approval"]
+        await store.decide(offer["id"], approval, True)
+        if mode == "saved-reply":
+            record = JournalWriter.record
+
+            async def lose_worker(self, command, kind, body, **kwargs):
+                if kind == "step.finished" and body.get("step") == "ask:1":
+                    assert body["state"] == "succeeded"
+                    raise RuntimeError("worker interrupted before workflow settlement")
+                return await record(self, command, kind, body, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(JournalWriter, "record", lose_worker)
+                with pytest.raises(RuntimeError, match="worker interrupted"):
+                    _ = [report async for report in schedule.run_due(drive)]
+            revoke_search(grant)
+            (resolved,) = [report async for report in schedule.run_due(drive)]
+            reply = resolved["steps"]["ask:1"]
+            assert reply["outputs"]["text"] == "Verified ranked draft." and reply["recovery"] == "saved_completion"
+            assert reply["approval"] == approval and len(script.requests) == 1 and not script.failures
+            (attempt,) = ledger.status(budget, attempts=True)["attempts"]
+            assert attempt["state"] == "settled"
+            return
+        (parked,) = [report async for report in schedule.run_due(drive)]
+        waiting = parked["steps"]["ask:1"]
+        assert waiting["recovery_pending"]
+        assert waiting["reason"] == ("budget_unconfirmed" if admitted else "model_budget_wait")
+        assert parked["yielded"]["waiting_search_grants"] == [grant]
+        assert [report async for report in schedule.run_due(drive)] == []
+        attempts = ledger.status(budget, attempts=True)["attempts"]
+        assert len(script.requests) == len(attempts) == int(admitted) and not script.failures
+
+        revoke_search(grant)
+        (resolved,) = [report async for report in schedule.run_due(drive)]
+        result = resolved["steps"]["ask:1"]
+        assert resolved["id"] == parked["id"] and result["approval"] == approval
+        assert result["reason"] == "ranked_search_revoked"
+        assert result["state"] == ("unconfirmed" if admitted else "failed")
+        assert result["service"]["attempt"] == waiting["service"]["attempt"]
+        assert result["service"]["spend_state"] == waiting["service"]["spend_state"]
+        assert "retry_number" not in result["service"] and "recovery_pending" not in result
+        assert resolved["steps"]["ranked"]["collection"] == offer["steps"]["ranked"]["collection"]
+        assert ledger.status(budget, attempts=True)["attempts"] == attempts
+        assert len(script.requests) == int(admitted) and not script.failures
+        assert [report async for report in schedule.run_due(drive)] == []
+        snapshots = []
+        watch_workflow(store, resolved["id"], snapshots.append, step="ask:1", once=True)
+        snapshot = next(row for row in snapshots if row["type"] == "watch.workflow")
+        assert snapshot["steps"][0]["reason"] == "ranked_search_revoked"
+        assert "Further provider requests are blocked" in format_workflow_watch(snapshot)
+        assert "--retry-model" not in format_workflow_watch(snapshot)
+
+
+@pytest.mark.parametrize("service", ["council", "swarm-lite", "swarm-darwin"])
+async def test_native_ranked_workflow_checks_grant_on_followup(ranked_workspace, tmp_path, service):
+    from benchmarks import replacement as native
+    from wairu.cli.commands.workflow import _model_client
+    from wairu.config import load_default_config
+    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+    from wairu.sessions.council_presets import resolve_preset
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_darwin import admit_workflow_darwin_binding
+    from wairu.sessions.workflow_councils import enroll_council
+    from wairu.sessions.workflow_models import enroll_model
+    from wairu.sessions.workflow_plan import COUNCIL, compile_workflow
+
+    fixture = ranked_workspace
+    store, host = fixture.workflows, fixture.host
+    ledger = BudgetLedger(store.journal, store.workspace)
+    budget = ledger.create(10**9, 200)
+    grant = fixture.search["search_id"]
+    route = f"deepseek:{native.MODEL}"
+    darwin = service == "swarm-darwin"
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            count = len(self.requests)
+            assert count <= (2 if darwin else 1), "Revoked ranked evidence reached the provider"
+            if service.startswith("swarm"):
+                assert any("docs/z.md" in (row.get("content") or "") for row in body["messages"])
+                if darwin and count == 1:
+                    assert not body.get("tools")
+                    return "Plan:\n1. Read the assigned file.\n2. Report its first line.\nReasoning:\nUse the scoped reader."
+                reply = ("read", "read_file_lines", {"path": "docs/z.md"})
+            else:
+                assert any("Draft first document." in (row.get("content") or "") for row in body["messages"])
+                reply = json.dumps({"choice": "accept", "rationale": "The file confirms the draft.",
+                                    "strongest_objection": "Check the second line.", "verification": "Read the file."})
+            revoke_search(grant)
+            return reply
+
+    script = Script()
+    provider = tmp_path / "provider"
+    provider.mkdir()
+    with native.serve(script) as endpoint:
+        _, flags = native.configure("wairu", provider, endpoint)
+        model_client = partial(_model_client, Path(flags[1]))
+        runtime_factory = partial(build_grimoire_runtime, {}, overlay_writable=False)
+        if service == "council":
+            preset = resolve_preset({"presets": {"ranked": {
+                "revision": 1, "seats": [f"first={route}", f"second={route}"], "order": "fixed", "max_rounds": 3,
+            }}}, "ranked")
+            async with model_client("deepseek", native.MODEL) as client:
+                authority = enroll_council(client, ledger, preset, runtime_factory(), budget, max_output_tokens=200)
+            ritual = parse_ritual({"id": "fixture/ranked", "steps": [ranked_step(fixture, limit=1), step(
+                "review", COUNCIL, {"question": "Accept the draft?", "options": ["accept", "reject"],
+                                    "evidence": {"item": True}}, for_each=SOURCE, item_budget_nusd=10**9,
+            )]})
+            definition = compile_workflow(ritual, {}, host.tools, layer="fixture", runtime=host.digest,
+                                          council=authority, discovery_runtime=host.discovery_digest)
+            review_step = "review:1"
+        else:
+            async with model_client("deepseek", native.MODEL) as client:
+                authority = enroll_model(client, ledger, route, budget, 200)
+                arguments = {"description": "Review the exact ranked file", "prompt_template": "Read {{item}}", "items": SOURCE}
+                if darwin:
+                    arguments["engine"] = "darwin"
+                ritual = parse_ritual({"id": "fixture/ranked", "steps": [
+                    ranked_step(fixture, limit=1), step("review", REVIEW, arguments),
+                ]})
+                enroll_engine = partial(
+                    admit_workflow_darwin_binding, client, load_default_config()["wairu"]["swarm_darwin"], runtime_factory(),
+                ) if darwin else None
+                definition = compile_workflow(ritual, {}, host.tools, layer="fixture", runtime=host.digest,
+                                              model=authority, discovery_runtime=host.discovery_digest,
+                                              enroll_review_engines=enroll_engine)
+            review_step = "review"
+        run = store.open(definition)["id"]
+        drive = partial(store.run, run, host, model_client=model_client, grimoire_runtime=runtime_factory)
+        waiting = (await drive())["steps"][review_step]
+        await store.decide(run, waiting["approval"], True)
+        settled = (await drive())["steps"][review_step]
+
+    assert len(script.requests) == (2 if darwin else 1) and not script.failures
+    assert settled["state"] == "failed" and settled["reason"] == "ranked_search_revoked"
+    assert settled["approval"] == waiting["approval"]
+    attempts = ledger.status(budget, attempts=True)["attempts"]
+    assert len(attempts) == len(script.requests) and all(attempt["state"] == "settled" for attempt in attempts)
+    if service == "council":
+        assert settled["service"]["rounds"] == 1 and settled["service"]["votes"] == {"accept": 1, "reject": 0}
+    else:
+        from wairu.sessions.swarm_reads import read_receipts
+
+        assert not settled["service"]["members"][0]["read_receipts"]
+        (read,) = read_receipts(store.journal, store.workspace, settled["service"]["batch"], member=1, limit=2)
+        assert read["source"] == "docs/z.md" and read["confirmation"] is None
 
 
 @pytest.mark.parametrize("phase", ["evidence_started", "approval_requested", "started"])

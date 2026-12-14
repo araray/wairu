@@ -47,6 +47,7 @@ from typing import Any, Callable, Optional
 
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.correlation import correlation_scope, current_correlation_id
+from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
 from wairu.sessions.resilience import ErrorClass, classify
 from wairu.sessions.signals import (
     GOAL_COMPLETE as _COMPLETE_MARKER,
@@ -834,6 +835,9 @@ class SubagentRunner:
                 if self._recorded_worker:
                     await self._retain_interrupted_tools(result, turns - 1)
                     if status := getattr(e, "state", None):
+                        if status == RANKED_SEARCH_REVOKED:
+                            result.error = status
+                            break
                         result.error = f"{status}: {e}"
                         if status == "provider_retry_changed":
                             result.replay_changes = getattr(e, "replay_changes", ())

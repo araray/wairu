@@ -13,6 +13,7 @@ from wairu.plugins.rune_catalog import PLUGIN_RUNE_PREFIX
 from wairu.plugins.text_edits import byte_revision, file_revision
 from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_pool import checked_destination
+from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
 from wairu.sessions.spending import prepare_managed_coding_quote
 from wairu.sessions.swarm_parent import recorded_swarm_result, workflow_swarm_effect
 from wairu.sessions.swarm_reads import read_receipts
@@ -476,6 +477,8 @@ def _report(journal, workspace, review, sealed, recovered):
     if waits := sum(member.get("budget_waits", 0) for member in sealed["members"]):
         service.update(budget_waits=waits, budget_wait_ms=sum(member.get("budget_wait_ms", 0)
                                                             for member in sealed["members"]))
+    if any(member.get("error") == RANKED_SEARCH_REVOKED for member in sealed["members"]):
+        return {"state": "failed", "reason": RANKED_SEARCH_REVOKED, "service": service}
     changed = sorted(member["ordinal"] for member in sealed["members"]
                      if member.get("error") == WORKFLOW_REVIEW_REVISION_CHANGED)
     if changed:

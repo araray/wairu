@@ -32,6 +32,7 @@ from avui.widgets import (
 from wairu.host.protocol import HostError
 from wairu.host.workflow_access import LocalWorkflowAccess, SocketWorkflowAccess
 from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
+from wairu.sessions.council_search import RANKED_SEARCH_REVOKED, RANKED_SEARCH_REVOKED_NOTICE
 from wairu.sessions.schedule_rules import format_due
 from wairu.sessions.spending import format_usd
 from wairu.sessions.tool_artifacts import ArtifactExpired
@@ -75,6 +76,7 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
             "council_budget_denied": "The budget could not admit all Council ballots",
             "council_request_unconfirmed": "The Council has a request with an unconfirmed provider outcome.",
             "model_budget_wait": "Waiting for shared budget funds",
+            RANKED_SEARCH_REVOKED: RANKED_SEARCH_REVOKED_NOTICE,
             WORKFLOW_REVIEW_REVISION_CHANGED: WORKFLOW_REVIEW_REVISION_NOTICE,
             "swarm_result_unconfirmed": "Run the workflow again to recover saved reviewer results.",
         }.get(reason, str(reason)))
@@ -90,10 +92,11 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
             f"Held {format_usd(denial['held_nusd'])} · settled {format_usd(denial['settled_nusd'])}",
             f"Limit {format_usd(denial['limit_nusd'])}",
         ))
-    if record.get("recovery_pending") and "attempt_number" in service:
-        spending = service["spend_state"] or "awaiting admission"
+    if "attempt_number" in service:
+        spending = service["spend_state"] or ("never admitted" if record.get("reason") == RANKED_SEARCH_REVOKED
+                                               else "awaiting admission")
         lines.append(f"Model attempt {service['attempt_number']} · spend {spending}")
-        if retry := service.get("retry_number"):
+        if record.get("recovery_pending") and (retry := service.get("retry_number")):
             lines.append(f"Use --retry-model {step['id']}:{retry} to authorize or resume a resend.")
     if activity := record.get("model_activity"):
         from wairu.sessions.workflow_model_observation import format_workflow_model_activity
@@ -143,12 +146,14 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
     if unknown := [item["ordinal"] for item in pending_reviewers if item["state"] == "provider_outcome_unknown"]:
         for member in unknown:
             lines.append(f"Reviewer {member} · provider outcome unknown")
-        lines.append(f"Use --retry-review {step['id']}:{unknown[0]} to authorize one reviewer resend.")
-    if record.get("recovery_pending") and (requests := service.get("unconfirmed")):
+        if record.get("recovery_pending"):
+            lines.append(f"Use --retry-review {step['id']}:{unknown[0]} to authorize one reviewer resend.")
+    if requests := service.get("unconfirmed"):
         for request in requests:
             participant = request["seat"] or "Facilitator"
             lines.append(f"{participant} · unconfirmed request #{request['started_seq']}")
-        lines.append(f"Use --retry-council {step['id']}:{requests[0]['started_seq']} to authorize one resend.")
+        if record.get("recovery_pending"):
+            lines.append(f"Use --retry-council {step['id']}:{requests[0]['started_seq']} to authorize one resend.")
     if swarm := roster or (service if "batch" in service else None):
         batch = swarm.get("batch") or swarm["batch_id"]
         lines.append(f"Swarm {batch} · generation {swarm['generation']}")

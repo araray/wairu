@@ -9,6 +9,7 @@ import time
 from uuid import UUID
 
 from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED
+from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
 from wairu.sessions.journal import (
     CoordinatorBusy,
     JournalConflict,
@@ -189,7 +190,7 @@ def retry_candidate(member: dict, *, fresh_reader=False) -> bool:
         and not member.get("continued_as")
         and "stop_requested_at" not in member
         and recovery != WORKER_OPENING_OVER_BUDGET
-        and result.get("error") != WORKFLOW_REVIEW_REVISION_CHANGED
+        and result.get("error") not in {RANKED_SEARCH_REVOKED, WORKFLOW_REVIEW_REVISION_CHANGED}
         and not (member.get("engine") == "darwin" and recovery == "context_recovery_stopped")
         and not settled_context_stop(member)
         and not settled_missing_edit(member)

@@ -12,6 +12,8 @@ from wairu.sessions.council_index import RegisteredIndex
 from wairu.sessions.journal import contract_digest, default_journal
 
 SEARCH_CATEGORY = "council-index-search"
+RANKED_SEARCH_REVOKED = "ranked_search_revoked"
+RANKED_SEARCH_REVOKED_NOTICE = "The ranked search grant was revoked. Further provider requests are blocked."
 _KIND = "index-search.observed"
 _REVOKED = "index-search.revoked"
 _MAX_VECTOR_BYTES = 256 * 1024

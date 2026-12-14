@@ -54,6 +54,7 @@ from wairu.sessions.council_decision import (
     method_calls,
     method_rounds,
     quorum_diversity,
+    ranked_dispatch_refused,
     record_method_outcome,
     stable_round_evidence,
     terminal_seal,
@@ -61,6 +62,7 @@ from wairu.sessions.council_decision import (
     voting_support,
 )
 from wairu.sessions.council_engine import darwin_ballot
+from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
 from wairu.sessions.council_evidence_requests import ASSESSMENTS, REQUEST_PROTOCOL, parse_requests
 from wairu.sessions.council_review import (
     BALLOT_RETRY_VERSION,
@@ -122,6 +124,7 @@ from wairu.sessions.trace_catalog import index_council_capture
 from wairu.sessions.workflow_council_binding import (
     WORKFLOW_EVIDENCE_GUIDANCE, require_council_open, require_parent,
 )
+from wairu.sessions.workflow_parent import workflow_start_receipts
 from wairu.sessions.worktree_advice import WORKTREE_REVIEW_SCHEMA, focused_review_view, reviewer_prompts_digest
 
 _DARWIN_OPTIONS = {"iterations": "darwin_max_iterations", "attempts": "darwin_max_model_attempts",
@@ -2950,12 +2953,19 @@ async def deliberate(
         if budget_id:
             owner = council_request_owner(council_id, number, revision=revision if owner_review else None,
                                           seat=seat, attempt=attempt)
+            check = admission_check or (check_council_admission if managed and live else None)
             return await asyncio.to_thread(
                 ledger.bind, budget_id, owner,
                 output_limit=budget_limit, attempt_limit=attempt_limit,
-                check_admission=admission_check or (check_council_admission if managed and live else None),
+                check_admission=partial(check_model_admission, prior=check) if workflow_effect else check,
             )
         return None
+
+    def check_model_admission(db, *, prior=None):
+        if workflow_effect:
+            workflow_start_receipts(db, writer.workspace, workflow_effect, tool="council.review", for_dispatch=True)
+        if prior is not None:
+            prior(db)
 
     def check_voter_brief(name, brief_digest, peer_ballots=None, voting_order_sequence=None):
         if prior := previous_starts.get(name):
@@ -3129,7 +3139,7 @@ async def deliberate(
                             )
                             if reply is None:
                                 def admit_phase(db):
-                                    (admit_memory if memory else admit_darwin)(db)
+                                    check_model_admission(db, prior=admit_memory if memory else admit_darwin)
                                     if ledger.has_owner_attempts(db, budget_id, owner):
                                         raise ValueError("This Darwin Council phase already has a spending attempt")
 
@@ -3603,6 +3613,8 @@ async def deliberate(
             seal["decision"] = decision
             if budget_id:
                 seal.update(await asyncio.to_thread(council_budget_snapshot, ledger, budget_id, council_id))
+            if workflow_owned and ranked_dispatch_refused(decision):
+                decision["stop_reason"] = RANKED_SEARCH_REVOKED
         if writer or trace:
             accepted = await publish(
                 f"seal-{number}",

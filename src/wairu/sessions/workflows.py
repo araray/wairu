@@ -25,6 +25,7 @@ from wairu.sessions.coding_program_contract import (
 )
 from wairu.sessions.coding_receipts import UnsettledTurn, reconcile_edit
 from wairu.sessions.council_search import (
+    RANKED_SEARCH_REVOKED as _SEARCH_REVOKED,
     SearchGrantRevoked,
     inactive_search_grants,
     require_search_grant,
@@ -141,7 +142,6 @@ _COMPLETE = frozenset({"succeeded", "skipped", "failed", "denied", "unconfirmed"
 _FAILED = frozenset({"failed", "denied", "unconfirmed"})
 _SERVICE_STEPS = frozenset({ASK, COUNCIL, REVIEW, PRESENT, PROGRAM})
 _ROSTER_RECEIPTS = {GIT_CHANGED: validate_git_roster, INDEX_RANKED: validate_index_roster}
-_SEARCH_REVOKED = "ranked_search_revoked"
 _MAX_READ_CHARS = 8192
 _MAX_DIFF_BYTES = 64 * 1024
 _MAX_SOURCE_BYTES = 16 * 1024 * 1024
@@ -1006,7 +1006,10 @@ class Workflows:
     @staticmethod
     async def _yield_occurrence(writer, outcomes):
         waiting = [record for record in outcomes.values() if record["state"] == "awaiting_approval"]
-        grants = sorted({record["search_grant"] for record in waiting if record.get("search_grant")})
+        grants = sorted({
+            record["search_grant"] for record in outcomes.values()
+            if record.get("search_grant") and (record["state"] == "awaiting_approval" or record.get("recovery_pending"))
+        })
         budgets = {}
         for record in outcomes.values():
             if waiting_budget := waiting_model_budget(record):
@@ -1417,6 +1420,15 @@ class Workflows:
         record = outcomes[sid]
         result = await service_step(step, record, recovering)
         if result.get("recovery_pending"):
+            grant = record.get("search_grant")
+            if step["tool"] in {COUNCIL, REVIEW} and grant and await asyncio.to_thread(
+                inactive_search_grants, writer.journal, writer.workspace, (grant,),
+            ):
+                await self._save(
+                    writer, outcomes, sid, "finished", state="unconfirmed", reason=_SEARCH_REVOKED,
+                    service=result["service"],
+                )
+                return
             if any(record.get(key) != value for key, value in result.items()):
                 body = {"step": sid, **result}
                 await writer.record(f"recovery_pending:{sid}:{writer.tail + 1}", "step.recovery_pending", body)

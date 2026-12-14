@@ -270,10 +270,6 @@ async def _send(client, pin, request, guard, schedule, observation) -> tuple[str
     except RequiredContextOverflow:
         return "model_context_refused", None
     except SpendError as exc:
-        from wairu.sessions.council_search import SearchGrantRevoked
-
-        if isinstance(exc.__cause__, SearchGrantRevoked):
-            return "ranked_search_revoked", None
         return guard.failure_status(exc) or "budget_denied", budget_denial(exc)
     except TimeoutError:
         return "model_timeout", None

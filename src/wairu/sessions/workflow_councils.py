@@ -18,10 +18,11 @@ from wairu.sessions.council import (
     council_roster,
     deliberate,
 )
-from wairu.sessions.council_decision import completed_recommendation
+from wairu.sessions.council_decision import completed_recommendation, terminal_seal
 from wairu.sessions.council_presets import restore_preset
 from wairu.sessions.council_review import CouncilReview
 from wairu.sessions.council_roles import facilitator_system, voter_roles, voter_system
+from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
 from wairu.sessions.council_text_recovery import recover_council_replies
 from wairu.sessions.council_usage import council_request_owner
 from wairu.sessions.journal import JournalWriter
@@ -179,7 +180,7 @@ async def run_council(
     required = request.get("require_recommendation") is True
     with writer.claim():
         previous = await asyncio.to_thread(_load, writer, effect)
-        sealed = previous and previous.seals and previous.seals[-1]["body"]["round"] == roster["rounds"]
+        sealed = previous and previous.seals and terminal_seal(previous.seals[-1]["body"], roster["rounds"])
         if previous and previous.events[-1]["kind"] == "council.closed":
             return _result(previous, recovered=True, require_recommendation=required)
         retry_cursor = None
@@ -327,6 +328,8 @@ def _result(saved: CouncilReview, *, recovered: bool, require_recommendation: bo
         row and row["status"] in {"budget_unconfirmed", "schedule_release_failed"}
         for row in [*seats, *facilitations]
     )
+    if saved.seals[-1]["body"]["decision"].get("stop_reason") == RANKED_SEARCH_REVOKED:
+        return {"state": "failed", "reason": RANKED_SEARCH_REVOKED, "service": service}
     if unknown or any(seat["status"] not in {"voted", "abstained"} for seat in seats):
         reason = "council_ballots_incomplete"
         if not unknown and any(seat["status"] == "budget_denied" for seat in seats):

@@ -3601,6 +3601,15 @@ class LocalSwarm:
             ] if stream_origins else None
             guards = None
             if budget_id:
+                from wairu.sessions.council_search import require_search_grant
+
+                grant = (workflow_review or {}).get("discovery", {}).get("index", {}).get("search_id")
+
+                def check_ranked_dispatch(db, *, prior):
+                    require_search_grant(db, receipt.workspace, grant)
+                    if prior is not None:
+                        prior(db)
+
                 ledger = BudgetLedger(self.journal, receipt.workspace, wait_for_peer_reservations=wait_for_peer_reservations)
                 guards = []
                 for index, ordinal in enumerate(ordinals):
@@ -3615,7 +3624,7 @@ class LocalSwarm:
                         check = worker.require_current
                     guard = await asyncio.to_thread(
                         ledger.bind, budget_id, f"swarm/{receipt.id}/generation/{receipt.generation}/member/{ordinal}",
-                        check_admission=check,
+                        check_admission=partial(check_ranked_dispatch, prior=check) if grant else check,
                     )
                     if workflow_review:
                         guard.output_limit = min(guard.output_limit, workflow_review["output_limit"])

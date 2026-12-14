@@ -35,6 +35,7 @@ from wairu.sessions.council_decision import (
     stable_round_evidence,
     terminal_seal,
 )
+from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
 from wairu.sessions.council_evidence_requests import REQUEST_PROTOCOL, sealed_requests
 from wairu.sessions.council_findings import has_checked_grants, has_checked_values, validate_checked_grants
 from wairu.sessions.council_research import MIXED_RESEARCH_PROTOCOL, RESEARCH_PROTOCOL
@@ -269,7 +270,8 @@ class CouncilReview:
         ):
             raise ValueError("Recorded council stability policy requires automatic standalone voting")
         stability_history = []
-        for seal in self.seals:
+        seals = self.seals
+        for seal in seals:
             body = seal["body"]
             if body.get("decision", {}).get("stop_reason") == TRANSPORT_FAILURE_STOP and (
                 not (generation or {}).get("stop_on_transport_failure")
@@ -277,6 +279,10 @@ class CouncilReview:
             ):
                 raise ValueError("Recorded council stop differs from its admitted policy")
             decision = body.get("decision", {})
+            if decision.get("stop_reason") == RANKED_SEARCH_REVOKED:
+                if not self.workflow_owned or seal["seq"] != seals[-1]["seq"]:
+                    raise ValueError("A ranked-search revocation ends the workflow Council")
+                terminal_seal(body, self.opened["round_limit"])
             stability_history.append(decision)
             expected = (stable_round_evidence(stability_history, stable_rounds)
                         if body["round"] < self.opened["round_limit"] else None)
@@ -285,7 +291,7 @@ class CouncilReview:
                 raise ValueError("Recorded stability stop differs from its preceding sealed rounds")
             if expected is not None:
                 terminal_seal(body, self.opened["round_limit"])
-        if any(seal["body"]["decision"].get("stop_reason") == STABLE_ROUND_STOP for seal in self.seals[:-1]):
+        if any(seal["body"]["decision"].get("stop_reason") == STABLE_ROUND_STOP for seal in seals[:-1]):
             raise ValueError("A settled council cannot continue beyond its stability stop")
         if "council_output_token_limit" in self.opened:
             limit = self.opened["council_output_token_limit"]

@@ -565,7 +565,9 @@ class _MeteredDarwinProvider:
         if isinstance(exc, RequestScheduleError) and not exc.during_release:
             raise DarwinStop("provider_schedule_denied", "The guarded Darwin phase could not acquire route capacity.") from None
         if isinstance(exc, SpendError) and not isinstance(exc, SpendUnconfirmed):
-            raise DarwinStop("budget_denied", str(exc)) from None
+            from wairu.sessions.spending import BudgetGuard
+
+            raise DarwinStop(BudgetGuard.failure_status(exc), str(exc)) from None
         # Unwind before the provider manager can retry an ambiguous paid call.
         raise DarwinStop("guarded_reply_unconfirmed", "The guarded Darwin request did not confirm its outcome.") from None
 
