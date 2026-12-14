@@ -11787,6 +11787,8 @@ For CLI assignments with `--require-edit-path`, the same threshold
 applies while named files still lack settled edits. A focused retry
 names those files. Swarm calculates progress from native edit receipts
 and checks the live file contents before accepting delivery.
+Darwin writers with named files use the same admitted retry allowance,
+with their hosted tool catalog and recorded history.
 
 If native writes restore the admitted checkout, Wairu detects the
 unchanged bytes when the iteration closes. A progress-only reply can
