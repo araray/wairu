@@ -19,8 +19,9 @@ versioning.
   import names `llmcore`, `confy` and `grimoire` are unchanged.
 - **Messages and guides that say which provider extra to install name
   `namandu-llmcore`,** for example `pip install "namandu-llmcore[openai]"`.
-- The pinned preview (`deploy/preview.py`) builds confy, grimoire and
-  llmcore from the commits released as 0.4.5, 0.4.3 and 0.55.0.
+- The pinned preview builds Confy 0.4.5 and Grimoire 0.4.3 from their
+  release commits. It builds llmcore from the qualified revision after
+  0.55.0 with guarded input checks and named vLLM context recovery.
 
 ## [0.3.0] — 2026-12-14 (Grimoire unification)
 
