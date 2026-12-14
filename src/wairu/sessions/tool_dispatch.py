@@ -45,7 +45,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Iterable
-from contextlib import aclosing, contextmanager, nullcontext
+from contextlib import aclosing, contextmanager, nullcontext, suppress
 
 from wairu.sessions.stream_idle import DEFAULT_STREAM_IDLE_SECONDS
 from wairu.sessions.context_retry_evidence import record_context_rejection
@@ -174,6 +174,7 @@ from wairu.sessions.process_jobs import (
     JOB_START_TOOLS,
     JOB_WAIT_TOOLS,
     MAX_JOB_WAIT_SECONDS,
+    ProcessJobs,
     READ_SWARM_RESULT,
     START_CODE_INDEX,
     START_TERMINAL,
@@ -7948,15 +7949,21 @@ class ToolDispatcher:
             readiness_probe = command is not None and any(
                 row.get("ready_after") == command for row in receipts.opened.get("checkpoints", ())
             )
+            foreground_job = (receipts.effects.get(key, {}).get("proof") or {}).get("foreground_job")
             if ((recover_command or readiness_probe or (required is not None and command == required))
-                    and call["name"] == "run_command" and result.get("success") is True
-                    and (receipts.effects.get(key, {}).get("proof") or {}).get("foreground_job")):
+                    and call["name"] == "run_command" and result.get("success") is True and foreground_job):
                 from wairu.sessions.foreground_jobs import FOREGROUND_EXIT_STATES
 
-                if result["result"].get("status") in FOREGROUND_EXIT_STATES:
+                status = result["result"].get("status")
+                if status in FOREGROUND_EXIT_STATES:
                     body["shell_completion"] = receipts.effect_sequences[key]
                     if recover_command and shell_receipt_allowed(self._llmcore, call["arguments"]["command"], result):
                         body["local_shell_workspace"] = receipts.workspace
+                    jobs = ProcessJobs(receipts.journal, receipts.workspace, receipts.parent or f"headless-{receipts.id}")
+                    with suppress(ValueError, OSError, sqlite3.Error):
+                        settled_job = await asyncio.to_thread(jobs.foreground, foreground_job, receipts.id)
+                        if settled_job["state"] == status and (usage := settled_job.get("resource_usage")) is not None:
+                            body["resource_usage"] = usage
             try:
                 await receipts.add_call("tool.result", step, call_id, **body)
             except JournalConflict:
@@ -9468,7 +9475,6 @@ class ToolDispatcher:
     def _foreground_binding(self, definition, receipts, step, call, *, recover=False, defer_supervisor=False):
         from wairu.sessions.foreground_jobs import ForegroundCommand, capture_foreground_output
         from wairu.sessions.local_process import valid_output_tail_lines
-        from wairu.sessions.process_jobs import ProcessJobs, recorded_job_id
 
         tail_lines = call["arguments"].get("output_tail_lines", 0)
         verification = receipts.opened.get("spec_workflow_scope", {}).get("verification_item", {})

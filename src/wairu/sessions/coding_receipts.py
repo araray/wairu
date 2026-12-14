@@ -2976,7 +2976,7 @@ class CodingReceipts(JournalWriter):
                 ):
                     raise ValueError("Invalid recorded shell completion")
             if "resource_usage" in body and (
-                "shell_completion" not in body or foreground_job or not valid_resource_usage(body["resource_usage"])
+                "shell_completion" not in body or not valid_resource_usage(body["resource_usage"])
             ):
                 raise ValueError("Invalid recorded shell resource usage")
             if "spec_tasks_sha256" in body:

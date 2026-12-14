@@ -5832,6 +5832,11 @@ def test_required_check_recovery_freezes_its_supervision_at_opening(workspace, m
         [shell] = [tool for tool in result["tool_calls"] if tool["name"] == "run_command"]
         assert shell["job_id"] == before[0]["id"]
         assert result["response"] == "Verified the edit."
+        if sys.platform == "linux":
+            turn.load()
+            [saved] = [call for call in turn.status()["calls"] if call["name"] == "run_command"]
+            assert saved["resource_usage"] == jobs.inspect(shell["job_id"])["resource_usage"]
+            assert saved["resource_usage"]["basis"] == "waited_children"
         assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
     else:
         assert (code, result["state"]) == (1, "outcome_unknown"), (result, diagnostics)
