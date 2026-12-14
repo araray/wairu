@@ -753,10 +753,13 @@ class SubagentRunner:
         repair_focus = False
         retrying_boundary_argument = False
         focus_darwin_edit = False
-        from wairu.sessions.swarm_required_paths import worker_progress_paths
+        from wairu.sessions.swarm_required_paths import HOSTED_REQUIRED_PATH_PROGRESS, worker_progress_paths
 
         lite_worker = self._recorded_worker is not None and self._recorded_worker.engine is None
         required_paths = worker_progress_paths(self._recorded_worker) if has_worktree_editor else ()
+        recorded_path_progress = bool(
+            required_paths and self._checkout.required_edit_path_progress == HOSTED_REQUIRED_PATH_PROGRESS
+        )
         edit_retry_limit = (
             self._recorded_worker.required_edit_retry_turns
             if has_worktree_editor and (lite_worker or required_paths)
@@ -1024,10 +1027,15 @@ class SubagentRunner:
                 from wairu.sessions.required_edits import edit_reminder
                 from wairu.sessions.swarm_required_paths import worker_path_edits
 
-                report = await asyncio.to_thread(
-                    worker_path_edits, self._recorded_worker, self._checkout.required_edit_paths, turns,
-                )
-                missing_paths = report["missing"]
+                if recorded_path_progress:
+                    # A later edit can replace these bytes before a restart.
+                    # Retry from the closed turn's receipts; settlement checks the live worktree.
+                    missing_paths = pending_paths
+                else:
+                    report = await asyncio.to_thread(
+                        worker_path_edits, self._recorded_worker, self._checkout.required_edit_paths, turns,
+                    )
+                    missing_paths = report["missing"]
                 if missing_paths and edit_retries < edit_retry_limit and turns < iteration_limit:
                     edit_retries += 1
                     if required_paths:

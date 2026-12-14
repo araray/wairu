@@ -1046,12 +1046,14 @@ main()
     assert reasons == expected[ending]
 
 
-@pytest.mark.parametrize("boundary", ["completion", "closed-partial", "restart", "exhausted", "owner-blocked"])
+@pytest.mark.parametrize(
+    "boundary", ["completion", "closed-partial", "restart", "revised", "drift", "exhausted", "owner-blocked"],
+)
 def test_darwin_retries_missing_named_files_from_recorded_edits(tmp_path, boundary):
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     required = ["source.txt", "regression test.txt"]
-    interrupted = boundary in ("closed-partial", "restart")
+    interrupted = boundary in ("closed-partial", "restart", "revised", "drift")
     for name in (*required, "notes.txt"):
         (origin / name).write_text("pending\n")
     fixture.git(origin, "init", "-qb", "main")
@@ -1073,7 +1075,8 @@ original = RecordedWorkerTurn.add
 async def add(self, kind, key, **body):
     result = await original(self, kind, key, **body)
     if ({boundary!r} == "restart" and kind == "turn.opened" and {remaining!r} in body["prompt"]
-            or {boundary!r} == "closed-partial" and self.iteration == 0 and kind == "turn.closed"):
+            or {boundary!r} == "closed-partial" and self.iteration == 0 and kind == "turn.closed"
+            or {boundary!r} in ("revised", "drift") and self.iteration == 1 and kind == "turn.closed"):
         os.kill(os.getpid(), signal.SIGKILL)
     return result
 
@@ -1086,10 +1089,10 @@ main()
             self.lock = threading.Lock()
             self.requests, self.failures = [], []
 
-        def edit(self, call_id, path):
+        def edit(self, call_id, path, *, before="pending", after="done"):
             return call_id, "patch_file", {
-                "path": path, "old_string": "pending", "new_string": "done",
-                "expected_revision": byte_revision(b"pending\n"),
+                "path": path, "old_string": before, "new_string": after,
+                "expected_revision": byte_revision(f"{before}\n".encode()),
             }
 
         def answer(self, wire):
@@ -1109,7 +1112,8 @@ main()
             retry = phase >= (7 if boundary == "restart" else 4)
             if retry:
                 assert remaining in text
-                assert "Settled evidence from the preceding Darwin turn:" in text
+                source = "recent Darwin turns" if boundary == "restart" else "preceding Darwin turn"
+                assert f"Settled evidence from the {source}:" in text
             if phase == 4 or (boundary == "restart" and phase == 7):
                 return "Plan:\n1. Work on the remaining file.\nReasoning:\nUse the original assignment."
             if boundary == "restart" and phase == 5:
@@ -1121,8 +1125,12 @@ main()
                     return "Final Answer: I still intend to add the regression."
                 names = {tool["function"]["name"] for tool in wire["tools"]}
                 assert {"patch_file", "read_file_lines"} <= names
+                if boundary == "revised":
+                    return self.edit("revise-source", required[0], before="done", after="revised")
                 return self.edit("regression", required[1])
-            assert phase == (9 if boundary == "restart" else 6)
+            if boundary == "revised" and phase == 6:
+                return self.edit("regression", required[1])
+            assert phase == {"restart": 9, "revised": 7}.get(boundary, 6)
             return "Final Answer: Both required files are updated. GOAL_COMPLETE"
 
     writer = Writer()
@@ -1157,24 +1165,32 @@ main()
             stopped=interrupted,
         )
         if interrupted:
-            assert len(writer.requests) == (6 if boundary == "restart" else 3)
-            assert (checkout / required[1]).read_text() == "pending\n"
+            assert len(writer.requests) == {"closed-partial": 3, "restart": 6, "revised": 7, "drift": 6}[boundary]
+            if boundary in ("closed-partial", "restart"):
+                assert (checkout / required[1]).read_text() == "pending\n"
+            else:
+                assert (checkout / required[1]).read_text() == "done\n"
             [batch] = run("swarm", "list")
             profile.write_text(profile.read_text().replace("required_edit_retry_turns=1", "required_edit_retry_turns=0")
                                .replace("required_edit_read_limit_turns=1", "required_edit_read_limit_turns=0")
                                .replace("turn_history_bytes=8192", "turn_history_bytes=0"))
+            if boundary == "drift":
+                (checkout / required[1]).write_text("operator change\n")
             outcome = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
         [member] = outcome["members"]
         result = member["result"]
         assert len(writer.requests) == {
-            "completion": 6, "closed-partial": 6, "restart": 9, "exhausted": 5, "owner-blocked": 3,
+            "completion": 6, "closed-partial": 6, "restart": 9, "revised": 7, "drift": 6,
+            "exhausted": 5, "owner-blocked": 3,
         }[boundary]
-        assert (checkout / required[0]).read_text() == "done\n"
-        completed = boundary in ("completion", "closed-partial", "restart")
-        assert (checkout / required[1]).read_text() == ("done\n" if completed else "pending\n")
+        assert (checkout / required[0]).read_text() == ("revised\n" if boundary == "revised" else "done\n")
+        completed = boundary in ("completion", "closed-partial", "restart", "revised")
+        expected_regression = "done\n" if completed else "operator change\n" if boundary == "drift" else "pending\n"
+        assert (checkout / required[1]).read_text() == expected_regression
         assert [edit["path"] for edit in result["required_edits"]["edits"]] == (required if completed else required[:1])
         assert result["iterations"] == {
-            "completion": 2, "closed-partial": 2, "restart": 3, "exhausted": 2, "owner-blocked": 1,
+            "completion": 2, "closed-partial": 2, "restart": 3, "revised": 2, "drift": 2,
+            "exhausted": 2, "owner-blocked": 1,
         }[boundary]
         assert member["state"] == ("completed" if completed else "failed")
         if not completed:
