@@ -52,7 +52,7 @@ class SwarmLaunchView(Stack):
         self.role_overrides = {}
         self.profile_overrides = {}
         self.worktree_overrides = {}
-        self.reused_destinations = {}
+        self.reviewed_destinations = {}
         self.assignment_divider = None
         self.choosing_worktree = False
         self.creating_worktree = False
@@ -74,7 +74,7 @@ class SwarmLaunchView(Stack):
                 if not launch.flags.model:
                     self.model_overrides.update((task, route) for task, route in zip(reused.prompts, reused.routes, strict=True)
                                                 if route is not None)
-                    self.reused_destinations.update(
+                    self.reviewed_destinations.update(
                         (task, bindings) for task, bindings in zip(reused.prompts, reused.destinations, strict=True) if bindings
                     )
                 if launch.flags.role is None:
@@ -703,7 +703,7 @@ class SwarmLaunchView(Stack):
         if self._picker_cleanup is not None and not self._picker_cleanup.done():
             return
         picker = RoutePicker(self.launch.session, partial(self._close_model_picker, index), assignment=True,
-                             pools=() if self.launch.flags.compare_models else self.launch.pool_names(),
+                             load_pools=None if self.launch.flags.compare_models else self.launch.pool_names,
                              preview_pool=self.launch.preview_pool)
         self.tree.mount(self, picker.root)
         self.model_picker = picker
@@ -717,12 +717,17 @@ class SwarmLaunchView(Stack):
         self._picker_cleanup = asyncio.create_task(picker.shutdown())
         problem = None
         if route is not None:
+            from wairu.sessions.coding_pool import CodingPool
             from wairu.sessions.swarm_routes import worker_grant
 
             saved = route if isinstance(route, StartupRoute) else None
             choice = saved.choice if saved is not None else route
-            spec = (choice if isinstance(choice, str) else
-                    worker_grant(choice.provider, choice.model, choice.effort).replace("/", ":", 1))
+            pool = choice if isinstance(choice, CodingPool) else None
+            if pool is not None:
+                spec = pool.grant
+            else:
+                spec = (choice if isinstance(choice, str) else
+                        worker_grant(choice.provider, choice.model, choice.effort).replace("/", ":", 1))
             if self.launch.flags.compare_models:
                 try:
                     self._set_comparison_model(index, spec, saved)
@@ -734,12 +739,15 @@ class SwarmLaunchView(Stack):
                     self.saved_model_routes[task] = saved
                 else:
                     self.saved_model_routes.pop(task, None)
+                if pool is not None:
+                    self.reviewed_destinations[task] = pool.destination_bindings()
+                else:
+                    self.reviewed_destinations.pop(task, None)
                 if index is None:
                     self.launch.flags.model = [spec]
                     self.selection.set_text(self._selection_text())
                 else:
                     self.model_overrides[task] = spec
-                    self.reused_destinations.pop(task, None)
         if index is None:
             self._return_to_editor()
         else:
@@ -1023,7 +1031,7 @@ class SwarmLaunchView(Stack):
             return
         task = self.worker_tasks[index]
         self.model_overrides.pop(task, None)
-        self.reused_destinations.pop(task, None)
+        self.reviewed_destinations.pop(task, None)
         self.saved_model_routes.pop(task, None)
         self.role_overrides.pop(task, None)
         self.profile_overrides.pop(task, None)
@@ -1089,17 +1097,20 @@ class SwarmLaunchView(Stack):
                 scopes = self._saved_route_scopes(tasks)
                 if scopes:
                     options["route_scopes"] = scopes
-                if any(task in self.model_overrides for task in tasks):
-                    models = self._selected_models(tasks)
+                has_overrides = any(task in self.model_overrides for task in tasks)
+                has_reviewed_routes = bool(self.reviewed_destinations) and not self.launch.flags.compare_models
+                models = self._selected_models(tasks) if has_overrides or has_reviewed_routes else []
+                if has_overrides:
                     if not all(models):
                         raise ValueError("Choose a model for each worker with F2.")
                     options["member_models"] = models
+                if has_reviewed_routes:
                     expected = {}
-                    for task in tasks:
-                        if bindings := self.reused_destinations.get(task):
-                            route = self.model_overrides[task]
+                    for task, route in zip(tasks, models, strict=True):
+                        key = task if task in self.model_overrides else None
+                        if bindings := self.reviewed_destinations.get(key):
                             if expected.setdefault(route, bindings) != bindings:
-                                raise ValueError("Workers have different saved destinations. Choose their routes again with F2.")
+                                raise ValueError("Workers reviewed different destinations. Choose their routes again with F2.")
                     if expected:
                         options["expected_destinations"] = expected
                 worktrees = [self.worktree_overrides.get(task) for task in tasks]

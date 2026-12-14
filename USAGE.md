@@ -4624,6 +4624,13 @@ Grant it alongside an exact route if the parent should be able to mix them.
 The standalone `wairu swarm run` can open a pool with an unavailable default
 provider. Every member of the pool must still resolve and pass the budget checks.
 
+In AVUI, open `/swarm launch --draft --budget BUDGET_ID` and press **F3** to
+preview a shared pool. This works before choosing a chat model. The preview
+shows the candidate routes and per-attempt ceilings. The background coordinator
+verifies the reviewed provider destinations before sending a request. If a
+member needs a session-only key, use `/auth save INSTANCE` to make the key
+available to background jobs before launching the pool.
+
 ```text
 /swarm on --budget BUDGET_ID --guarded-stream --route pool:review --route deepseek/deepseek-chat
 /swarm status

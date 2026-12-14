@@ -1828,6 +1828,82 @@ def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_
             assert peer.process.wait(timeout=10) == 0
 
 
+@pytest.mark.parametrize("moved", [False, True], ids=["completed", "destination-changed"])
+def test_avui_launches_a_reviewed_pool_without_a_chat_model(tmp_path, monkeypatch, moved):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from wairu.sessions.spending import BudgetLedger
+
+    class Review(Script):
+        def answer(self, body):
+            assert "Review the parser" in body["messages"][-1]["content"]
+            return "Reviewed the parser. GOAL_COMPLETE"
+
+    with replacement.serve(script := Review()) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        env["TERM"] = "xterm-256color"
+        profile = tmp_path / "wairu.toml"
+        baseline = profile.read_text().replace('default_provider="deepseek"', 'default_provider="offline-startup"')
+        profile.write_text(baseline + f'\n[routing.pools.review]\ntargets=["deepseek:{replacement.MODEL}"]\n')
+        workspace = str(tmp_path.resolve())
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, workspace)
+        budget = ledger.create(1_000_000_000, 200)
+        jobs = ProcessJobs(journal, workspace, "owner")
+        request = uuid4().hex
+        batch = OperatorSubmission.bind(workspace, request, {}, None).batch
+        command = [sys.executable, "-B", "-c", "from wairu.cli.main import main; main()", "--config", str(profile),
+                   "run", "--engine", "lite", "--tui-backend", "avui", "--session", "owner"]
+
+        with Peer(command, env, tmp_path, 105, tmp_path / "pool-launch-terminal.log", screen=True) as peer:
+            peer.visible("No active model.")
+            peer.send(f"/swarm launch --draft --budget {budget} --request-id {request}\r".encode())
+            peer.visible("Launch review swarm", f"Workspace budget {budget}")
+            peer.send(b"Review the parser.")
+            peer.send(b"\x1bOR")  # F3
+            peer.visible("Choose a worker provider")
+            peer.send(b"pool:review")
+            assert peer.terminal(b"pool:review \xc2\xb7 guarded provider pool", b"0 matching providers").startswith(b"pool:review")
+            peer.send(b"\r")
+            peer.visible("Use pool:review", "$1 available")
+            assert not script.requests and not jobs.list() and not ledger.status(budget, attempts=True)["attempts"]
+            peer.send(b"\r")
+            peer.visible("Models · pool:review")
+            if moved:
+                profile.write_text(profile.read_text().replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
+            peer.send(b"\r")
+            peer.visible("Background swarm", batch)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        deadline = time.monotonic() + 65
+        while True:
+            job = next((row for row in jobs.list() if row.get("swarm_batch") == batch), None)
+            if job and job["state"] not in ACTIVE_JOB_STATES:
+                break
+            assert time.monotonic() < deadline, job
+            time.sleep(.1)
+        balance = ledger.status(budget, attempts=True)
+        if moved:
+            assert job["returncode"] != 0
+            _, stderr = jobs.read(job["id"], "stderr", 0, 4096)
+            assert b"saved worker destination changed" in stderr
+            assert not script.requests and not balance["attempts"]
+            assert not journal.streams(workspace, "swarm")
+        else:
+            assert job["returncode"] == 0, jobs.read(job["id"], "stderr", 0, 4096)
+            [member] = read_swarm(journal, workspace, batch)["members"]
+            assert member["state"] == "completed" and member["requested_route"]["grant"] == "pool:review"
+            assert len(script.requests) == 1 and not script.failures
+            [settled] = balance["attempts"]
+            assert settled["state"] == "settled" and settled["quote"]["configured_instance"] == "deepseek"
+            assert balance["held"] == 0
+
+
 @pytest.mark.parametrize(("backend", "retry_fails"),
                          [("avui", False), ("classic", False), ("avui", True), ("roster", False)],
                          ids=["avui", "classic", "avui-rejected", "avui-roster"])

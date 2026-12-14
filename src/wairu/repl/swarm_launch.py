@@ -578,25 +578,44 @@ class OperatorSwarmLaunch:
         self.budget = self._fresh_budget = budget or self.inherited_budget
 
     def pool_names(self):
-        from wairu.sessions.swarm_routes import guarded_pool_names
+        from wairu.sessions.swarm_routes import configured_guarded_pool_names, guarded_pool_names
 
-        return guarded_pool_names(getattr(self.session, "_llmcore", None)) if self.budget else ()
+        if not self.budget:
+            return ()
+        client = getattr(self.session, "_llmcore", None)
+        return guarded_pool_names(client) if client is not None else configured_guarded_pool_names(self.config_path)
 
-    def preview_pool(self, name):
+    async def preview_pool(self, name):
         from llmcore.routing.reservations import SpendQuote
 
+        from wairu.cli.commands.print_cmd import _create_llmcore
         from wairu.sessions.coding_pool import CodingPool
         from wairu.sessions.spending import BudgetLedger, format_usd
 
-        if name not in self.pool_names():
+        if not self.budget:
             raise ValueError("Select a workspace budget and a configured guarded pool.")
-        balance = BudgetLedger(default_journal(), str(self.workspace)).status(self.budget)
-        client = self.session._llmcore
-        pool = CodingPool.preview(client, name, balance["output_token_limit"], bind_destinations=True)
-        require_detached_credentials(self.session, lambda: [pool])
+        ledger = BudgetLedger(default_journal(), str(self.workspace))
+        balance = await asyncio.to_thread(ledger.status, self.budget)
+        await asyncio.to_thread(require_detached_credentials, self.session, lambda: [f"pool:{name}"])
+        client = getattr(self.session, "_llmcore", None)
+        owned = client is None
+        try:
+            if owned:
+                client = await _create_llmcore(
+                    self.config_path, None, None, grimoire_instance=self.session._require_grimoire_runtime().grimoire,
+                    require_default_provider=False, disable_warm_up=True,
+                )
+            pool = await asyncio.to_thread(CodingPool.preview, client, name, balance["output_token_limit"],
+                                           bind_destinations=True)
+        except LLMCoreError as exc:
+            raise ValueError(str(exc)) from exc
+        finally:
+            if owned and client is not None:
+                await client.close()
+        await asyncio.to_thread(require_detached_credentials, self.session, lambda: [pool])
         offers = [(f"{row['instance']}:{row['model']}", SpendQuote(**row["quote"]).ceiling_nusd) for row in pool.offers]
         budget = f"{format_usd(balance['available'])} available · {balance['output_token_limit']:,} output tokens per attempt"
-        return budget, [(route, format_usd(ceiling)) for route, ceiling in offers]
+        return pool, budget, [(route, format_usd(ceiling)) for route, ceiling in offers]
 
     def saved_reviewers(self, *, before=None):
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)

@@ -23,6 +23,7 @@ from wairu.sessions.swarm_retry import coordinator_available, select_retry_membe
 from wairu.sessions.swarm_routes import (
     MemberRoute,
     WorkerRoute,
+    configured_pool_routing,
     manifest_routes,
     operator_recovery_routes,
     pool_grant,
@@ -42,7 +43,7 @@ def require_detached_credentials(session, routes: Callable[[], Iterable[str | Wo
 
     from llmcore.routing.models import Target
 
-    routing = getattr(getattr(session, "_llmcore", None), "routing", None)
+    pools = None
     instances = set()
     for route in routes():
         if isinstance(route, CodingPool):
@@ -50,10 +51,16 @@ def require_detached_credentials(session, routes: Callable[[], Iterable[str | Wo
         elif isinstance(route, MemberRoute):
             instances.add((route.instance or split_worker_route(route.grant)[0]).lower())
         elif pool := pool_grant(route):
-            if routing is not None:
-                for spec in routing.pools().get(pool, ()):
-                    target = Target.parse(spec)
-                    instances.add((target.instance or target.provider).lower())
+            if pools is None:
+                try:
+                    pools = configured_pool_routing(getattr(session, "config_path", None)).pools()
+                except ValueError as exc:
+                    raise DetachedReviewCredentialsError("Could not read provider pools for the background job.") from exc
+            if pool not in pools:
+                raise DetachedReviewCredentialsError(f"Configure the pool {pool} before queuing a background job.")
+            for spec in pools[pool]:
+                target = Target.parse(spec)
+                instances.add((target.instance or target.provider).lower())
         else:
             instances.add(split_worker_route(route)[0].lower())
     blocked = sorted(private & instances)

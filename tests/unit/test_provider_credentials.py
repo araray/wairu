@@ -421,7 +421,7 @@ async def test_save_moves_the_current_session_key_only_after_verifying_the_vault
             assert "/auth add openai" in message and vault.keys[binding.fingerprint] == "fixture-existing-vault-key"
 
 
-@pytest.mark.parametrize("route", ["direct", "manifest", "pool", "preset"])
+@pytest.mark.parametrize("route", ["direct", "manifest", "pool", "pool-offline", "preset"])
 async def test_background_launch_refuses_session_only_routes_until_the_key_is_saved(vault, session, tmp_path, monkeypatch, route):
     from wairu.repl.swarm_launch import OperatorSwarmLaunch
     from wairu.sessions.journal import default_journal
@@ -443,8 +443,13 @@ async def test_background_launch_refuses_session_only_routes_until_the_key_is_sa
         manifest.write_text(json.dumps({"description": "Review", "prompt_template": "Inspect {{item}}",
                                         "items": ["first file", "second file"], "model": "openai:gpt-4.1-mini"}))
         args = "--manifest reviews.json"
-    elif route == "pool":
-        session._llmcore.routing = SimpleNamespace(pools=lambda: {"review": ["openai:gpt-4.1-mini#openai"]})
+    elif route in {"pool", "pool-offline"}:
+        session.config_path = tmp_path / "wairu.toml"
+        session.config_path.write_text('[routing.pools.review]\ntargets=["openai:gpt-4.1-mini#openai"]\n')
+        if route == "pool-offline":
+            session._llmcore = None
+        else:
+            session._llmcore.routing = SimpleNamespace(pools=lambda: {"review": ["kimi:kimi-k2.5"]})
         budget = BudgetLedger(default_journal(), str(tmp_path)).create(cap=1_000_000, output_limit=200)
         args += f" --model pool:review --budget {budget}"
     elif route == "preset":
@@ -470,13 +475,14 @@ async def test_background_launch_refuses_session_only_routes_until_the_key_is_sa
     assert len(calls) == 1 and key not in repr(calls)
 
 
-def test_background_recovery_checks_saved_pool_instances(vault, session, monkeypatch):
+def test_background_recovery_checks_saved_pool_instances(vault, session, monkeypatch, tmp_path):
     from wairu.sessions.coding_pool import CodingPool
     from wairu.sessions.operator_swarm_jobs import require_detached_credentials
 
     keys = session._session_provider_keys = credentials.SessionProviderKeys()
     keys.put(credentials._binding("openai", "openai", {}), "fixture-session-key")
-    session._llmcore.routing = SimpleNamespace(pools=lambda: {"review": ["kimi:kimi-k2.5"]})
+    session.config_path = tmp_path / "wairu.toml"
+    session.config_path.write_text('[routing.pools.review]\ntargets=["kimi:kimi-k2.5"]\n')
     saved = CodingPool("review", [{"provider": "openai", "instance": "openai"}], "admitted")
 
     require_detached_credentials(session, lambda: ["pool:review"])

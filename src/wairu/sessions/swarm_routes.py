@@ -84,15 +84,26 @@ def guarded_pool_names(client) -> tuple[str, ...]:
 def configured_guarded_pool_names(config_path) -> tuple[str, ...]:
     """Discover configured pools without opening provider or storage clients."""
     from llmcore.api import LLMCore
-    from llmcore.routing import RoutingManager
-
-    from wairu.config import llmcore_config_path
 
     if (getattr(LLMCore, "supports_guarded_chat_pools", False) is not True
             or getattr(LLMCore, "supports_optional_default_provider", False) is not True):
         return ()
-    config = LLMCore.load_config(llmcore_config_path(config_path), load_dotenv_file=False)
-    return _pool_names(RoutingManager(None, config=config))
+    return _pool_names(configured_pool_routing(config_path))
+
+
+def configured_pool_routing(config_path):
+    """Parse the profile used by a detached coordinator, without opening clients."""
+    from llmcore.api import LLMCore
+    from llmcore.exceptions import LLMCoreError
+    from llmcore.routing import RoutingManager
+
+    from wairu.config import llmcore_config_path
+
+    try:
+        config = LLMCore.load_config(llmcore_config_path(config_path), load_dotenv_file=False)
+        return RoutingManager(None, config=config)
+    except (LLMCoreError, OSError, ValueError):
+        raise ValueError("Could not read configured provider pools.") from None
 
 
 def _pool_names(routing) -> tuple[str, ...]:

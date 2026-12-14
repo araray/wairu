@@ -123,7 +123,7 @@ class _RouteSearch(TextInput):
 
 class RoutePicker:
     def __init__(self, session, close, *, provider_only=False, worker=False, start_add=False, provider=None,
-                 assignment=False, route_group=None, effort_model=None, model_query=None, pools=(), preview_pool=None,
+                 assignment=False, route_group=None, effort_model=None, model_query=None, load_pools=None, preview_pool=None,
                  vision_required=False, draft=None, key_menu=False):
         self.session = session
         self._on_close = close
@@ -136,7 +136,8 @@ class RoutePicker:
         self.assignment = assignment
         self.vision_required = vision_required
         self.draft = draft
-        self.pools, self.preview_pool = pools, preview_pool
+        self.pools = ()
+        self.load_pools, self.preview_pool = load_pools, preview_pool
         self.pending = None
         self.draft_client = None
         self.title = Label("")
@@ -269,6 +270,8 @@ class RoutePicker:
         try:
             await self.close_draft()
             rows = await provider_choices(self.session)
+            if self.load_pools is not None and not self.key_menu:
+                self.pools = await asyncio.to_thread(self.load_pools)
             self._show_filter("Filter providers", "")
             self.provider_page = (f"Choose a {target} · {current}", rows)
             self._render_provider_matches("")
@@ -372,7 +375,7 @@ class RoutePicker:
 
     async def _show_pool(self, name):
         try:
-            budget, offers = await asyncio.to_thread(self.preview_pool, name)
+            pool, budget, offers = await self.preview_pool(name)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.hint.set_text(plain_output(str(exc)))
         else:
@@ -382,7 +385,7 @@ class RoutePicker:
             if count > 2:
                 details[-1] += f" · +{count - 2} more"
             self._menu(f"pool:{name} · Guarded provider pool",
-                       [(f"Use pool:{name}", partial(self._finish, f"pool:{name}"))], back=self.providers, details=details)
+                       [(f"Use pool:{name}", partial(self._finish, pool))], back=self.providers, details=details)
 
     def saved_routes(self, *, recent=False):
         title = "Recent routes" if recent else "Saved routes"
