@@ -3,7 +3,7 @@
 from functools import partial
 
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.workflow_parent import require_workflow_effect, workflow_effect_receipts
+from wairu.sessions.workflow_parent import pending_workflow_service, require_workflow_effect, workflow_effect_receipts
 from wairu.sessions.worktree_advice import reviewer_prompts_digest
 
 require_parent = partial(require_workflow_effect, tool="council.review")
@@ -15,6 +15,16 @@ WORKFLOW_EVIDENCE_GUIDANCE = (
 
 def require_council_open(db, writer, effect, opened):
     _check_council_open(opened, require_parent(db, writer, effect))
+
+
+def require_workflow_council_retry(db, writer, opened, cursor, request):
+    """Authorize one pending request against the workflow's live approval and receipt."""
+    effect = opened["workflow"]
+    require_council_open(db, writer, effect, opened)
+    service = pending_workflow_service(db, effect)
+    if (service.get("council") != writer.id or service.get("through_seq") != cursor
+            or request not in service.get("unconfirmed", ())):
+        raise ValueError("The workflow Council request changed. Reopen the workflow to inspect recovery.")
 
 
 def council_workflow_receipts(db, writer, opened):

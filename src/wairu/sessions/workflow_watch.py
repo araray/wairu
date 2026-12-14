@@ -94,7 +94,9 @@ def _snapshot(store, run_id, step, *, recorded_captures=False):
             row = {"step": sid, "tool": tool, "state": record["state"], **times.get(sid, {})}
             if record.get("recovery_pending"):
                 row["recovery_pending"] = True
-                row["pending_reviewers"] = record["service"].get("pending_reviewers", [])
+                for key in ("pending_reviewers", "unconfirmed"):
+                    if key in record["service"]:
+                        row[key] = record["service"][key]
             if parent:
                 row["parent_step"] = parent
             if row["state"] == "awaiting_approval":
@@ -210,6 +212,9 @@ def format_workflow_watch(record):
         lines.append(" · ".join(parts))
         for member in row.get("pending_reviewers", ()):
             lines.append(f"    Reviewer {member['ordinal']} · {member['state'].replace('_', ' ')}")
+        for request in row.get("unconfirmed", ()):
+            participant = request["seat"] or "Facilitator"
+            lines.append(f"    {participant} · unconfirmed request #{request['started_seq']}")
         if activity := row.get("model_activity"):
             lines.extend("    " + line for line in format_workflow_model_activity(activity))
         if child := row.get("child"):

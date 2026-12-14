@@ -164,7 +164,9 @@ def _unreserved_starts(db, requests, *, review, writer):
     return proved
 
 
-async def run_council(client_factory, runtime_factory, workflow_writer, step, call_id, request, *, capture=None):
+async def run_council(
+    client_factory, runtime_factory, workflow_writer, step, call_id, request, *, capture=None, retry_request=None,
+):
     from llmcore.exceptions import LLMCoreError
 
     run_id = workflow_writer.id
@@ -180,22 +182,25 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
         sealed = previous and previous.seals and previous.seals[-1]["body"]["round"] == roster["rounds"]
         if previous and previous.events[-1]["kind"] == "council.closed":
             return _result(previous, recovered=True, require_recommendation=required)
-        if previous and not sealed and previous.unconfirmed():
-            if (previous.opened.get("generation_policy") or {}).get("verified_reply_max_bytes"):
-                check = partial(require_council_open, writer=writer, effect=effect, opened=previous.opened)
-                await asyncio.to_thread(recover_council_replies, previous, check=check)
-            proof = partial(_unreserved_starts, review=previous, writer=writer)
-            await previous.recover_queued(writer, before_dispatch=proof)
-            if unresolved := previous.unconfirmed():
-                return {
-                    "state": "unconfirmed",
-                    "reason": "council_request_unconfirmed",
-                    "service": {
-                        "council": call_id,
-                        "through_seq": writer.tail,
-                        "unconfirmed": unresolved,
-                    },
-                }
+        retry_cursor = None
+        if previous and not sealed:
+            if authorized := previous.undispatched_retry:
+                if retry_request != authorized["request"]["started_seq"]:
+                    return _pending(previous, [authorized["request"]])
+                retry_cursor = authorized["through_seq"]
+            elif previous.unconfirmed():
+                if (previous.opened.get("generation_policy") or {}).get("verified_reply_max_bytes"):
+                    check = partial(require_council_open, writer=writer, effect=effect, opened=previous.opened)
+                    await asyncio.to_thread(recover_council_replies, previous, check=check)
+                proof = partial(_unreserved_starts, review=previous, writer=writer)
+                await previous.recover_queued(writer, before_dispatch=proof)
+                unresolved = previous.unconfirmed()
+                if retry_request is not None and any(row["started_seq"] == retry_request for row in unresolved):
+                    retry_cursor = writer.tail
+                else:
+                    if unresolved:
+                        return _pending(previous, unresolved)
+                    retry_request = None
         try:
             capture_options = {"workspace": writer.workspace} if isinstance(capture, CouncilCapture) else {}
             async with capture(call_id, **capture_options) if capture else nullcontext() as trace:
@@ -236,6 +241,8 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
                         guarded_stream=True,
                         max_parallel=roster.get("max_parallel", LEGACY_COUNCIL_PARALLEL),
                         previous=previous,
+                        retry_unknown_at=retry_cursor,
+                        retry_request=retry_request if retry_cursor is not None else None,
                         workflow_effect=effect,
                         item_budget_nusd=request.get("item", {}).get("max_spend_nusd"),
                         wait_for_peer_reservations=authority.get("wait_for_peer_reservations", False),
@@ -249,13 +256,22 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
                         first = preset.seats[0]
                         async with client_factory(first.provider, first.model) as client:
                             await drive(client, None if previous else runtime_factory())
+                            if retry_cursor is not None:
+                                resumed = await asyncio.to_thread(_load, writer, effect)
+                                if (resumed.events[-1]["kind"] != "council.closed"
+                                        and not resumed.unconfirmed() and not resumed.undispatched_retry):
+                                    await drive(client, None, previous=resumed, retry_unknown_at=None, retry_request=None)
         except CouncilRosterChanged as exc:
+            if unresolved := _pending_requests(previous):
+                return _pending(previous, unresolved, reason="council_roster_changed")
             return {
                 "state": "unconfirmed" if previous else "failed",
                 "reason": "council_roster_changed",
                 "service": {"council": call_id, "error": str(exc)[:1024]},
             }
         except LLMCoreError as exc:
+            if unresolved := _pending_requests(previous):
+                return _pending(previous, unresolved, reason="council_client_unavailable")
             return {
                 "state": "unconfirmed" if previous else "failed",
                 "reason": "council_client_unavailable",
@@ -267,10 +283,33 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
         )
 
 
+def _pending_requests(saved: CouncilReview | None) -> list[dict]:
+    if saved is None:
+        return []
+    if authorized := saved.undispatched_retry:
+        return [authorized["request"]]
+    return saved.unconfirmed()
+
+
+def _pending(saved: CouncilReview, unresolved: list[dict], *, reason="council_request_unconfirmed") -> dict:
+    return {
+        "state": "running",
+        "recovery_pending": True,
+        "reason": reason,
+        "service": {
+            "council": saved.council_id,
+            "through_seq": saved.events[-1]["seq"],
+            "unconfirmed": unresolved,
+        },
+    }
+
+
 def _result(saved: CouncilReview, *, recovered: bool, require_recommendation: bool) -> dict:
     event = saved.events[-1]
     service = {"council": saved.council_id, "through_seq": event["seq"]}
     if event["kind"] != "council.closed":
+        if unresolved := _pending_requests(saved):
+            return _pending(saved, unresolved)
         return {"state": "unconfirmed", "reason": "council_memo_unconfirmed", "service": service}
     report = event["body"]
     service.update(

@@ -1404,6 +1404,8 @@ class CouncilReview:
                     "A council request has an unconfirmed outcome. Inspect it, then explicitly authorize --retry-unknown-at with the current journal cursor."
                 )
             return
+        if self.workflow_owned and request is None:
+            raise ValueError("Choose one pending workflow Council request")
         if intent is not None:
             accepted = self.command_event(intent["operation"])
             if not accepted or accepted["kind"] != "owner.decided":
@@ -1438,7 +1440,9 @@ class CouncilReview:
         ):
             raise ValueError("A retry read timeout requires a selected seat with a recorded provider read timeout")
         if request is not None:
-            phase = await asyncio.to_thread(council_phase_retry, self, pending, request, cursor)
+            phase = None if self.workflow_owned else await asyncio.to_thread(
+                council_phase_retry, self, pending, request, cursor,
+            )
             if phase:
                 at = await writer.record(f"retry-phase-{cursor}", COUNCIL_PHASE_RETRY, phase)
                 self.events.append({"kind": COUNCIL_PHASE_RETRY, "body": phase, "seq": at})
@@ -1462,7 +1466,16 @@ class CouncilReview:
             body["http_read_timeout"] = http_read_timeout
         if active := self.active_boundary():
             body.update(round=active["round"], brief_revision=active["brief_revision"])
-        await writer.record(f"retry-{cursor}", "owner.retry_authorized", body)
+
+        def check_workflow_retry(db):
+            from wairu.sessions.workflow_council_binding import require_workflow_council_retry
+
+            require_workflow_council_retry(db, writer, self.opened, cursor, pending[0])
+
+        await writer.record(
+            f"retry-{cursor}", "owner.retry_authorized", body,
+            before_insert=check_workflow_retry if self.workflow_owned else None,
+        )
         self.events.append({"kind": "owner.retry_authorized", "body": body, "seq": writer.tail})
         if request is not None:
             return pending[0]["role"], pending[0]["seat"]

@@ -72,6 +72,7 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
     if reason := record.get("reason"):
         lines.append({
             "council_budget_denied": "The budget could not admit all Council ballots",
+            "council_request_unconfirmed": "The Council has a request with an unconfirmed provider outcome.",
             WORKFLOW_REVIEW_REVISION_CHANGED: WORKFLOW_REVIEW_REVISION_NOTICE,
             "swarm_result_unconfirmed": "Run the workflow again to recover saved reviewer results.",
         }.get(reason, str(reason)))
@@ -127,6 +128,11 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
         for member in unknown:
             lines.append(f"Reviewer {member} · provider outcome unknown")
         lines.append(f"Use --retry-review {step['id']}:{unknown[0]} to authorize one reviewer resend.")
+    if record.get("recovery_pending") and (requests := service.get("unconfirmed")):
+        for request in requests:
+            participant = request["seat"] or "Facilitator"
+            lines.append(f"{participant} · unconfirmed request #{request['started_seq']}")
+        lines.append(f"Use --retry-council {step['id']}:{requests[0]['started_seq']} to authorize one resend.")
     if swarm := roster or (service if "batch" in service else None):
         batch = swarm.get("batch") or swarm["batch_id"]
         lines.append(f"Swarm {batch} · generation {swarm['generation']}")

@@ -400,6 +400,9 @@ def run(
     retry_review: Annotated[str | None, typer.Option(
         help="Allow a new provider request for one unconfirmed reviewer as STEP:MEMBER.",
     )] = None,
+    retry_council: Annotated[str | None, typer.Option(
+        help="Allow a new attempt for one unconfirmed Council request as STEP:START.",
+    )] = None,
 ) -> None:
     """Run ready steps and resume the same workflow after interruption or approval."""
 
@@ -409,9 +412,19 @@ def run(
         if not step or not member.isascii() or not member.isdecimal() or len(member) > 3 or int(member) < 1:
             raise typer.BadParameter("Choose a workflow step and a positive reviewer ordinal as STEP:MEMBER")
         retry = (step, int(member))
+    council = None
+    if retry_council is not None:
+        step, _, sequence = retry_council.rpartition(":")
+        if (not step or not sequence.isascii() or not sequence.isdecimal()
+                or len(sequence) > 19 or not 0 < int(sequence) <= 2**63 - 1):
+            raise typer.BadParameter("Choose a workflow step and a positive Council start sequence as STEP:START")
+        council = (step, int(sequence))
+    if retry and council:
+        raise typer.BadParameter("Authorize one workflow provider retry at a time")
     report = _operate(
         drive_workflow, _store(), workflow, _config(ctx), (ctx.obj or {}).get("config_path"),
         **({"review_retry": retry} if retry else {}),
+        **({"council_retry": council} if council else {}),
         **workflow_captures(worker_trace_dir, council_trace_dir, trace_http, trace_context, trace_worker_http_bodies,
                             trace_council_http_bodies=trace_council_http_bodies, model_dir=model_trace_dir,
                             trace_model_http_bodies=trace_model_http_bodies),

@@ -10924,10 +10924,19 @@ decline immediately instead. Each approval records its budget wait policy.
 
 Each vote spends from the same ledger. Use `workflow run` to recover
 the original council. Recovery reuses verified replies and restarts
-requests with proof that they reached no provider. A request with a
-spending record and no recoverable reply remains unconfirmed. The
-timeline links each resumed request to the original start. The native
-memo keeps every round, including
+requests with proof that they reached no provider. If an unconfirmed
+request is still blocking the Council, the step shows `recovery_pending`
+and keeps dependent steps waiting. Use `workflow watch` or
+`workflow attach` to find the unconfirmed voter's or facilitator's
+request sequence. Pass that sequence to the retry command.
+
+```sh
+wairu workflow run "$run" --retry-council review:14
+```
+
+The retry uses the same brief, roster, route and budget. The original
+spending entry stays in the ledger. A saved reply takes precedence
+over any resend. The native memo keeps every round, including
 minority opinions. A completed split exports `status: unresolved` and an
 empty recommendation. Add `require_recommendation: true` under the
 step's `arguments` to fail that step and skip dependent steps when the

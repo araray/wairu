@@ -34,15 +34,19 @@ def _require_child(child, effect):
         raise ValueError("Native child differs from the workflow's recorded parent")
 
 
-def require_workflow_review_retry(db, child, effect, generation, ordinals):
-    """Fence an operator resend to one member of the displayed pending review."""
-    _require_child(child, effect)
+def pending_workflow_service(db, effect):
     row = db.execute(
         """SELECT body FROM events WHERE stream=? AND kind='step.recovery_pending'
            AND json_extract(body,'$.step')=? ORDER BY seq DESC LIMIT 1""",
         (effect["workflow"], effect["step"]),
     ).fetchone()
-    service = json.loads(row["body"]).get("service", {}) if row is not None else {}
+    return json.loads(row["body"])["service"] if row is not None else {}
+
+
+def require_workflow_review_retry(db, child, effect, generation, ordinals):
+    """Fence an operator resend to one member of the displayed pending review."""
+    _require_child(child, effect)
+    service = pending_workflow_service(db, effect)
     if (len(ordinals) != 1 or service.get("batch") != child.id or service.get("generation") != generation
             or {"ordinal": ordinals[0], "state": "provider_outcome_unknown"}
             not in service.get("pending_reviewers", ())):

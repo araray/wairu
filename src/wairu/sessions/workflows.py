@@ -425,12 +425,16 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
             raise ValueError("Unknown workflow step in receipt")
         if kind == "step.recovery_pending":
             service = body.get("service")
+            tool = specs.get(record.get("map_step", body["step"]), {}).get("tool")
             if (set(body) != {"step", "state", "reason", "recovery_pending", "service"}
-                    or specs.get(body["step"], {}).get("tool") != REVIEW or record["state"] != "running"
+                    or tool not in {REVIEW, COUNCIL} or record["state"] != "running"
                     or body.get("state") != "running" or body.get("recovery_pending") is not True
-                    or not isinstance(service, dict) or service.get("batch") != record.get("call_id")
-                    or type(service.get("generation")) is not int or service["generation"] < 1):
-                raise ValueError("Workflow recovery must refer to its original started Swarm review")
+                    or not isinstance(service, dict)):
+                raise ValueError("Workflow recovery must refer to its original started service")
+            child, sequence = ("batch", "generation") if tool == REVIEW else ("council", "through_seq")
+            if (service.get(child) != record.get("call_id") or type(service.get(sequence)) is not int
+                    or service[sequence] < 1):
+                raise ValueError("Workflow recovery differs from its original child")
         elif "map_step" in record:
             validate_child_event(run_id, workspace, kind, body, record)
         elif "program_step" in record and kind != "step.evidence_started":
@@ -735,6 +739,7 @@ class Workflows:
         council_capture=None,
         model_capture=None,
         review_retry: tuple[str, int] | None = None,
+        council_retry: tuple[str, int] | None = None,
         program_owner=None,
         program_editor=None,
     ) -> dict:
@@ -763,6 +768,13 @@ class Workflows:
                         or {"ordinal": member, "state": "provider_outcome_unknown"}
                         not in record.get("service", {}).get("pending_reviewers", ())):
                     raise ValueError("Select an unconfirmed provider request from a pending workflow review")
+            if council_retry:
+                sid, sequence = council_retry
+                record = run["steps"].get(sid, {})
+                if (run["state"] not in ACTIVE_STATES or not record.get("recovery_pending")
+                        or not any(item["started_seq"] == sequence
+                                   for item in record.get("service", {}).get("unconfirmed", ()))):
+                    raise ValueError("Select an unconfirmed provider request from a pending workflow Council")
             if run["state"] not in ACTIVE_STATES:
                 if schedule and run["state"] != "cancelled" and "yielded" not in run:
                     await self._yield_occurrence(writer, run["steps"])
@@ -864,6 +876,7 @@ class Workflows:
                         record["call_id"],
                         request,
                         capture=council_capture,
+                        **({"retry_request": council_retry[1]} if council_retry and step["id"] == council_retry[0] else {}),
                     )
                 if step["tool"] == REVIEW:
                     return await run_review(

@@ -1792,7 +1792,7 @@ async def _facilitate(
     llm, facilitator, material, system, number, seat_seconds, guard, publish, *,
     sort_brief_keys, ordinals, source_seal_sequence, output_limit, generation_policy, choose_order=False,
     trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None, writer=None, blind_swarm=None, recovered=None,
-    verified_reply_limit=0, check_reply_authority=None,
+    verified_reply_limit=0, check_reply_authority=None, workflow_owned=False,
 ) -> dict:
     prior = material["previous_round"]
     field_bytes = (generation_policy or {}).get("facilitator_ballot_field_bytes", 0)
@@ -1847,7 +1847,9 @@ async def _facilitate(
             started_at=started if writer else None,
             trace_scope={"participant": "facilitator", "round": number, "brief_revision": revision, "attempt": attempt},
         )
-    if reply["status"] in {"accounting_pending", "verified_reply_pending"}:
+    if reply["status"] in {"accounting_pending", "verified_reply_pending"} or (
+        workflow_owned and reply["status"] == "budget_unconfirmed"
+    ):
         return None
     receipt.update(reply)
     receipt["challenges"] = []
@@ -2555,7 +2557,8 @@ async def deliberate(
                     previous_starts[row["seat"]] = start
                 if latest and event["kind"] == "seat.returned":
                     return_sequences[row["seat"]] = event["seq"]
-            elif (latest or choose_order or blind_swarm is not None or retain_consultation_citations) and event["kind"] == "seat.started":
+            elif (latest or choose_order or blind_swarm is not None or retain_consultation_citations
+                  or (workflow_owned and retry_target == ("seat", event["body"].get("seat")))) and event["kind"] == "seat.started":
                 previous_starts[event["body"]["seat"]] = event["body"]
             elif event["kind"] == "facilitator.returned":
                 prior_agenda = event["body"]
@@ -3197,6 +3200,8 @@ async def deliberate(
                     reply = {k: v for k, v in reply.items() if k != "response"} | {"status": "memory_unconfirmed"}
             if reply["status"] in {"accounting_pending", "verified_reply_pending", "reply_unconfirmed"}:
                 return None
+            if workflow_owned and reply["status"] == "budget_unconfirmed":
+                return None
             if (hold_read_timeouts and reply["status"] in {"failed", "timed_out"}
                     and (reply.get("provider_diagnostics") or {}).get("failure") == READ_TRANSPORT_TIMEOUT):
                 return None
@@ -3411,7 +3416,8 @@ async def deliberate(
                     moderator_material["previous_round"] = scoped_linked_ballots(
                         previous_records, blind_origins, common, moderator_material, legacy_refresh=legacy_refresh,
                     )
-            if (linked_ballots or facilitator_ballot_bytes) and (prior_agenda or prior_facilitator_start):
+            if (linked_ballots or facilitator_ballot_bytes or (workflow_owned and retry_target == ("facilitator", None))
+                    ) and (prior_agenda or prior_facilitator_start):
                 recorded = prior_agenda or prior_facilitator_start
                 projected = _facilitator_material(moderator_material, number - 1, facilitator_ballot_bytes)
                 moderator_brief = json.dumps(projected, ensure_ascii=False, sort_keys=sort_brief_keys)
@@ -3441,6 +3447,7 @@ async def deliberate(
                 recovered=recovered_agenda,
                 verified_reply_limit=retain_verified_reply,
                 check_reply_authority=check_reply_authority,
+                workflow_owned=workflow_owned,
             )
             if agenda is None:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
