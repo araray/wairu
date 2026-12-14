@@ -46,6 +46,8 @@ FOREGROUND_TOOL = "run_command"
 STREAMS = {"stdout": 1, "stderr": 2}
 RETAIN_BYTES = 512 * 1024
 PAGE_BYTES = 32 * 1024
+MAX_JOB_ARGUMENT_BYTES = 16 * 1024
+MAX_JOB_TIMEOUT_SECONDS = 86400
 START_GRACE = 10
 MAX_ACTIVE = 4
 MAX_JOB_WAIT_SECONDS = 10
@@ -80,6 +82,18 @@ def job_command_digest(argv, cwd, label, timeout_seconds) -> str:
     return contract_digest({
         "argv": argv, "cwd": cwd, "label": label, "timeout_seconds": timeout_seconds,
     })
+
+
+def fits_supervised_shell(command: str, *, timeout_seconds: int, pipefail: bool) -> bool:
+    """Check the supervisor's argument and timeout bounds before selecting it."""
+    if (os.name not in ("posix", "nt") or type(timeout_seconds) is not int
+            or not 1 <= timeout_seconds <= MAX_JOB_TIMEOUT_SECONDS):
+        return False
+    try:
+        argv = shell_command_argv(command, pipefail=pipefail)
+        return len(shlex.join(argv).encode()) <= MAX_JOB_ARGUMENT_BYTES
+    except (OSError, ValueError):
+        return False
 
 
 def terminal_control_digest(tool, arguments):
@@ -345,12 +359,12 @@ class ProcessJobs:
                 or any(not isinstance(part, str) or "\0" in part for part in argv) or not argv[0]):
             raise JobError("Supply a nonempty executable and argument array")
         command = shlex.join(argv)
-        if len(command.encode()) > 16 * 1024:
+        if len(command.encode()) > MAX_JOB_ARGUMENT_BYTES:
             raise JobError("Job arguments exceed 16 KiB")
         if any(rule in (argv[-1] if _windows_shell else command) for rule in blocked):
             raise JobError("Command matches a blocked shell pattern")
-        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 86400:
-            raise JobError("Job timeout must be between 1 and 86400 seconds")
+        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= MAX_JOB_TIMEOUT_SECONDS:
+            raise JobError(f"Job timeout must be between 1 and {MAX_JOB_TIMEOUT_SECONDS} seconds")
         if not isinstance(label, str) or (label and (not label.isprintable() or len(label.encode()) > 200)):
             raise JobError("Use a one-line job label up to 200 UTF-8 bytes")
         label = label or "".join(char for char in Path(argv[0]).name[:48] if char.isprintable()) or "Command"

@@ -197,11 +197,10 @@ class ShellPlugin(WairuPlugin):
                 }
 
         effective_timeout = timeout if timeout > 0 else self.timeout
-        if self.managed_foreground:
-            from wairu.sessions.foreground_jobs import foreground_command
+        from wairu.sessions.foreground_jobs import foreground_command
 
-            if runner := foreground_command.get():
-                return await runner.launch(command, effective_timeout)
+        if runner := foreground_command.get():
+            return await runner.launch(command, effective_timeout)
 
         try:
             result = await run_local_command(

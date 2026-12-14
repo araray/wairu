@@ -13934,10 +13934,17 @@ plain-text Go package or Vitest summary alongside exit zero, new turns
 record an `inconsistent` check. A Node TAP cancellation or Vitest unhandled
 error also leaves verification incomplete. The shell receipt keeps
 its actual exit code. JSONL and tool inspection show the observed runner
-counts. Run the configured verifier again after further edits. With
-foreground jobs enabled, a supervised exit
-also supplies verification evidence after recovery. A detached job leaves the
-turn unverified. If the model finishes with a missing or superseded
+counts. Run the configured verifier again after further edits.
+
+New recorded headless Lite turns supervise exact built-in local checks
+when tool hooks are disabled. If Wairu exits before it records the result,
+`wairu --resume-turn ID` can use the job's saved exit. The supervisor keeps
+the command's configured timeout. Set `supervise_required_check = false`
+in `[wairu.protocol]` for new turns to use direct execution when foreground
+jobs are disabled. A detached check or a check whose supervisor lost the
+exit leaves the turn unverified.
+
+If the model finishes with a missing or superseded
 check and has a tool round left, Lite makes one follow-up request with only the
 exact verifier available. The command goes through normal tool approval.
 Missing, denied, timed-out, unconfirmed, failed, inconsistent, or superseded

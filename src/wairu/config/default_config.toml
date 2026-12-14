@@ -425,6 +425,8 @@ interactive_native_response_repair = false
 # Preserve the verified tool declarations on direct OpenAI Responses synthesis
 # after a reserved shell check. Tool choice stays disabled during synthesis.
 # preserve_responses_tool_cache = true
+# Run exact local required checks under a recoverable supervisor in new recorded headless Lite turns.
+# supervise_required_check = true
 # Preserve the role and full assignment before the first guarded Lite worker send.
 # require_guarded_opening_input = true
 # Also preserve the assignment and enforce the verified window on guarded follow-ups.

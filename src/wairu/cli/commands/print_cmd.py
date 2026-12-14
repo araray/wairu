@@ -765,6 +765,12 @@ def print_command(
         preserve_responses_tool_cache = (protocol_section or {}).get("preserve_responses_tool_cache", True)
         if type(preserve_responses_tool_cache) is not bool:
             raise ValueError("wairu.protocol.preserve_responses_tool_cache must be a boolean")
+        if record_turn and resume_turn is None and effective_engine == "lite" and require_check:
+            supervise = (protocol_section or {}).get("supervise_required_check", True)
+            if type(supervise) is not bool:
+                raise ValueError("wairu.protocol.supervise_required_check must be a boolean")
+            if supervise:
+                check_fields["supervise_required_check"] = True
         if (record_turn and isinstance(settings, dict)
                 and (settings.get("reactive") or "max_context_retries" in settings)):
             from wairu.sessions.automatic_compaction import compaction_policy

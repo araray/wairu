@@ -7837,12 +7837,13 @@ class ToolDispatcher:
                 command = call["arguments"]["command"]
                 shell = definition.handler.__self__
                 has_tool_hooks = self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
+                can_supervise = shell.managed_foreground or self._can_supervise_verifier(receipts, step, call, shell)
                 try:
                     grant = receipts.approvals.get(key, {}).get("shell_grant")
                     await foreground.recover(
                         # An admitted job carries its earlier guard verdict. Starting a
                         # queued supervisor again is disabled under tool-hook policy.
-                        command, allow_launch=not has_tool_hooks and shell.managed_foreground and not any(
+                        command, allow_launch=not has_tool_hooks and can_supervise and not any(
                             pattern in command for pattern in shell.blocked_commands
                         ) and (grant is None or grant["profile"] == self.remembered_shell_profile(definition, source)),
                         before_launch=(partial(require_current_shell_grant, workspace=receipts.workspace,
@@ -9453,7 +9454,18 @@ class ToolDispatcher:
         return editor_handoff_result(call["id"], call["name"], request, offer, confirmed)
 
     @staticmethod
-    def _foreground_binding(definition, receipts, step, call, *, recover=False, defer_supervisor=False):
+    def _can_supervise_verifier(receipts, step, call, shell) -> bool:
+        from wairu.sessions.process_jobs import fits_supervised_shell
+        from wairu.sessions.required_check import matches_turn_verifier_call
+
+        if receipts.opened.get("supervise_required_check") is not True or not matches_turn_verifier_call(receipts, step, call):
+            return False
+        arguments = call["arguments"]
+        return fits_supervised_shell(
+            arguments["command"], timeout_seconds=arguments.get("timeout") or shell.timeout, pipefail=shell.pipefail,
+        )
+
+    def _foreground_binding(self, definition, receipts, step, call, *, recover=False, defer_supervisor=False):
         from wairu.sessions.foreground_jobs import ForegroundCommand, capture_foreground_output
         from wairu.sessions.local_process import valid_output_tail_lines
         from wairu.sessions.process_jobs import ProcessJobs, recorded_job_id
@@ -9470,7 +9482,10 @@ class ToolDispatcher:
         ):
             return None
         shell = definition.handler.__self__
-        if not recover and not shell.managed_foreground:
+        can_supervise = shell.managed_foreground or (
+            defer_supervisor and self._can_supervise_verifier(receipts, step, call, shell)
+        )
+        if not recover and not can_supervise:
             return None
         jobs = ProcessJobs(receipts.journal, receipts.workspace, receipts.parent or f"headless-{receipts.id}")
         policy = receipts.opened.get("host_tool_validation")

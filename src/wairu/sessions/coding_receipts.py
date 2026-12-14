@@ -944,6 +944,10 @@ class CodingReceipts(JournalWriter):
                 version not in PINNED_TIMEOUT_CHECK_TURN_VERSIONS or not valid_check_timeout(body["required_check_timeout"])
             ):
                 raise ValueError("Invalid recorded required-check timeout")
+            if "supervise_required_check" in body and (
+                version not in HEADLESS_CHECK_TURN_VERSIONS or body["supervise_required_check"] is not True
+            ):
+                raise ValueError("Verifier supervision requires a recorded headless check")
             if "reserved_check_guidance" in body and (
                 version not in RESERVED_CHECK_TURN_VERSIONS or body["reserved_check_guidance"] is not True
             ):

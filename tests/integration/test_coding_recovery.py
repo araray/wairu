@@ -2858,9 +2858,11 @@ def test_required_pytest_collection_failure_stops_after_two_attempts_across_rest
 
     changed = output == "retained-changed"
     (workspace / "repeat-shell-output").write_text("pytest-collection-changed" if changed else "pytest-collection")
-    if output == "foreground":
-        with (workspace / "fixture.toml").open("a") as profile:
+    with (workspace / "fixture.toml").open("a") as profile:
+        if output == "foreground":
             profile.write("managed_foreground=true\n")
+        else:
+            profile.write("\n[wairu.protocol]\nsupervise_required_check=false\n")
     (workspace / "repeat_verify.py").write_text(
         "from pathlib import Path\n"
         "runs = Path('verifier-runs')\n"
@@ -4053,6 +4055,8 @@ def test_required_check_keeps_native_test_failures_after_process_loss(workspace,
         if preview == "supervised":
             profile.write("managed_foreground=true\n")
         profile.write("\n[wairu.protocol]\nfinish_after_check = true\n")
+        if preview == "direct":
+            profile.write("supervise_required_check=false\n")
     clipped = preview != "full"
     finish = "legacy-conflict" if legacy else f"{runner}-inconsistent"
     (workspace / "finish-after-check").write_text(finish + ("-clipped" if clipped else ""))
@@ -5792,6 +5796,47 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
             turn.journal, workspace, turn.id, resolve, operation=1, expected=preview["digest"],
         )
         assert applied["state"] == "applied" and target.read_text() == "value = 1\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+@pytest.mark.parametrize("mode", ["default-settled", "default-queued", "opt-out"])
+def test_required_check_recovery_freezes_its_supervision_at_opening(workspace, mode):
+    from wairu.sessions.process_jobs import ProcessJobs
+
+    supervised = mode != "opt-out"
+    queued = mode == "default-queued"
+    (workspace / "finish-after-check").write_text("passed")
+    profile = workspace / "fixture.toml"
+    original = profile.read_text() + "\n[wairu.protocol]\nfinish_after_check=true\n"
+    profile.write_text(original if supervised else original + "supervise_required_check=false\n")
+    command = shlex.join([sys.executable, "verify.py"])
+    flags = ["--require-check", command, "--reserve-check-round", "--max-tool-rounds", "8"]
+    cut = "foreground-before-supervisor" if queued else "shell-before-receipt"
+    turn = interrupted(workspace, cut, launch_options=flags)
+    marker = workspace / "checks"
+    if queued:
+        assert not marker.exists()
+    else:
+        assert marker.read_text() == "file checked\n"
+    assert bool(turn.opened.get("supervise_required_check")) is supervised
+    jobs = ProcessJobs(turn.journal, turn.workspace, f"headless-{turn.id}")
+    before = jobs.list()
+    assert len(before) == int(supervised)
+    if supervised:
+        assert (before[0]["state"], before[0]["returncode"]) == (("queued", None) if queued else ("exited", 0))
+
+    profile.write_text(original + ("supervise_required_check=false\n" if supervised else "supervise_required_check=true\n"))
+    code, result, diagnostics = run_host(workspace, ["--resume-turn", turn.id])
+    if supervised:
+        assert code == 0 and result["required_check"]["status"] == "passed", (result, diagnostics)
+        [shell] = [tool for tool in result["tool_calls"] if tool["name"] == "run_command"]
+        assert shell["job_id"] == before[0]["id"]
+        assert result["response"] == "Verified the edit."
+        assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
+    else:
+        assert (code, result["state"]) == (1, "outcome_unknown"), (result, diagnostics)
+    assert marker.read_text() == "file checked\n"
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * (4 if supervised else 3)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")

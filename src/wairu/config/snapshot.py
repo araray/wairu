@@ -40,6 +40,7 @@ _REVIEWED: dict[tuple[str, ...], _BoundedInt | _Enum | tuple[str]] = {
     ("wairu", "protocol", "stream_text"): ("bool",),
     ("wairu", "protocol", "compact_tool_annotations"): ("bool",),
     ("wairu", "protocol", "preserve_responses_tool_cache"): ("bool",),
+    ("wairu", "protocol", "supervise_required_check"): ("bool",),
     ("wairu", "protocol", "repair_failed_draft_after_cutoff"): ("bool",),
     ("wairu", "protocol", "repair_timed_out_draft"): ("bool",),
     ("wairu", "protocol", "max_tool_rounds"): ("int", 0, 64),
