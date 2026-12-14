@@ -387,7 +387,7 @@ class HttpFailure:
 
 
 @contextlib.contextmanager
-def serve(script, *, responses=None, messages=None, tokenize=None, catalog=None):
+def serve(script, *, responses=None, messages=None, tokenize=None, catalog=None, count_responses=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -419,6 +419,9 @@ def serve(script, *, responses=None, messages=None, tokenize=None, catalog=None)
                 if not 0 < size <= 2_000_000:
                     raise ValueError("Unexpected request length")
                 body = json.loads(self.rfile.read(size))
+                if count_responses is not None and self.path == "/v1/responses/input_tokens":
+                    self.send(200, "application/json", json.dumps(count_responses(body)))
+                    return
                 if tokenize is not None and self.path == "/tokenize":
                     result = tokenize(body)
                     if isinstance(result, HttpFailure):

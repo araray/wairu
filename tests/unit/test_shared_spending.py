@@ -254,6 +254,21 @@ def test_saved_pool_ballot_must_match_the_charged_offer():
         _check_reply(proof, {**quote, "output_limit": 6}, seat)
 
 
+def test_pool_settlement_accepts_a_tighter_openai_input_quote_only():
+    from wairu.sessions.spending import require_pool_quote
+
+    offer = {"provider": "openai", "configured_instance": "reasoning", "model": "example",
+             "price_revision": "published", "input_limit": 400_000, "output_limit": 1200,
+             "input_nusd": 2000, "output_nusd": 3000}
+    actual = {**offer, "input_limit": 2048, "output_limit": 1000}
+    require_pool_quote(actual, offer)
+    for change in ({"input_limit": True}, {"input_limit": 0}, {"input_limit": 400_001}, {"input_nusd": 1000}):
+        with pytest.raises(ValueError, match="recorded pool tariff"):
+            require_pool_quote({**actual, **change}, offer)
+    with pytest.raises(ValueError, match="recorded pool tariff"):
+        require_pool_quote({**actual, "provider": "deepseek"}, {**offer, "provider": "deepseek"})
+
+
 async def test_confirmed_settlement_wait_survives_a_journal_reopen(tmp_path, monkeypatch):
     from wairu.sessions import journal as journal_module
 

@@ -153,7 +153,8 @@ from wairu.sessions.coding_receipts import CodingReceipts
 
 def loopback(send):
     async def dispatch(self, request):
-        assert str(request.url) in ('https://api.openai.com/v1/responses', 'https://api.openai.com/v1/models')
+        assert str(request.url) in ('https://api.openai.com/v1/responses', 'https://api.openai.com/v1/models',
+                                    'https://api.openai.com/v1/responses/input_tokens')
         request.url = request.url.copy_with(scheme='http', host='127.0.0.1', port=int(os.environ['FIXTURE_PORT']))
         return await send(self, request)
     return dispatch
@@ -174,15 +175,23 @@ runpy.run_path(sys.argv.pop(1), run_name='__main__')
 """
 
 
-def test_budgeted_responses_resumes_a_saved_tool_call_at_the_original_effort(tmp_path, monkeypatch):
+@pytest.mark.parametrize("count_input", [False, True])
+def test_budgeted_responses_resumes_a_saved_tool_call_at_the_original_effort(tmp_path, monkeypatch, count_input):
     pytest.importorskip("openai")
     monkeypatch.setattr(replacement, "MODEL", MODEL)
     workspace = tmp_path / "checkout"
     replacement.seed(workspace)
     script = ResponsesCodingScript(workspace, stream=True, effort="high")
-    with replacement.serve(script, responses=responses_completion) as endpoint:
+    counts = []
+
+    def count(body):
+        counts.append(body)
+        return {"object": "response.input_tokens", "input_tokens": 20}
+
+    with replacement.serve(script, responses=responses_completion, count_responses=count) as endpoint:
         env, profile = configure_responses(tmp_path, endpoint, stream=True)
-        profile.write_text(profile.read_text().replace(f'base_url="{endpoint}/v1"\n', ""))
+        profile.write_text(profile.read_text().replace(f'base_url="{endpoint}/v1"\n',
+                                                      f'guarded_responses_input_count={str(count_input).lower()}\n'))
         env["FIXTURE_PORT"] = endpoint.rsplit(":", 1)[1]
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
@@ -195,7 +204,8 @@ def test_budgeted_responses_resumes_a_saved_tool_call_at_the_original_effort(tmp
             assert not expired and code == expected and not script.failures, (output, error, script.failures)
             return json.loads(output) if output.strip() else None
 
-        budget = cli(["budget", "create", "--usd", "10", "--max-output-tokens", "64"])["budget_id"]
+        budget = cli(["budget", "create", "--usd", "0.05" if count_input else "10",
+                      "--max-output-tokens", "64"])["budget_id"]
         cli(["--record-turn", "--engine", "lite", "--model", f"openai:{MODEL}", "--effort", "high",
              "--budget", budget, "--allowed-tools", "edit_file,run_command", "-p", replacement.PROMPT], 73, cut=True)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
@@ -211,6 +221,13 @@ def test_budgeted_responses_resumes_a_saved_tool_call_at_the_original_effort(tmp
         assert len(final) == 4 and {attempt["state"] for attempt in final} == {"settled"}
         by_id = {attempt["id"]: attempt for attempt in final}
         assert all(by_id[attempt["id"]] == attempt for attempt in charges)
+        if count_input:
+            assert len(counts) == len(script.requests)
+            for counted, request in zip(counts, script.requests):
+                assert counted == {name: request["body"][name] for name in counted}
+            assert all(attempt["quote"]["input_limit"] == 20 for attempt in final)
+        else:
+            assert not counts
     assert (workspace / "quote.py").read_text() == replacement.EXPECTED
     events = journal.events(str(workspace), "coding", turn["id"])
     assert sum(event["kind"] == "effect.started" and event["body"]["step"] == 1 for event in events) == 1
@@ -227,9 +244,11 @@ def test_budgeted_avui_responses_keeps_effort_and_spending_across_an_approval_re
     executions = workspace / "verifier-count"
     replacement.seed(workspace, verifier_counter=executions)
     script = ResponsesCodingScript(workspace, stream=True, effort="high")
-    with replacement.serve(script, responses=responses_completion) as endpoint:
+    with replacement.serve(script, responses=responses_completion,
+                           count_responses=lambda _: {"object": "response.input_tokens", "input_tokens": 20}) as endpoint:
         env, profile = configure_responses(tmp_path, endpoint, stream=True)
-        profile.write_text(profile.read_text().replace(f'base_url="{endpoint}/v1"\n', ""))
+        profile.write_text(profile.read_text().replace(f'base_url="{endpoint}/v1"\n',
+                                                      'guarded_responses_input_count=true\n'))
         env["FIXTURE_PORT"] = endpoint.rsplit(":", 1)[1]
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
@@ -241,7 +260,7 @@ def test_budgeted_avui_responses_keeps_effort_and_spending_across_an_approval_re
             assert not expired and code == 0, error
             return json.loads(output)
 
-        budget = budget_cli("create", "--usd", "10", "--max-output-tokens", "64")["budget_id"]
+        budget = budget_cli("create", "--usd", "0.05", "--max-output-tokens", "64")["budget_id"]
         first = [*base, "run", "--session", "owner", "--budget", budget, "--provider", "openai",
                  "--model", MODEL, "--effort", "high"]
         with Peer(first, env, workspace, 90, tmp_path / "before.log") as peer:
@@ -251,6 +270,7 @@ def test_budgeted_avui_responses_keeps_effort_and_spending_across_an_approval_re
             peer.kill()
         before = budget_cli("show", budget, "--attempts")["attempts"]
         assert len(before) == len(script.requests) == 2
+        assert all(attempt["quote"]["input_limit"] == 20 for attempt in before)
         assert (workspace / "quote.py").read_text() == replacement.ORIGINAL
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         [turn] = journal.streams(str(workspace), "coding")

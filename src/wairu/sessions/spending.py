@@ -136,10 +136,13 @@ def format_usd(nanodollars: int) -> str:
 
 
 def require_pool_quote(actual: dict, expected: dict) -> None:
-    """Confirm the quoted pool member and tariff, allowing a lower output limit."""
-    limit = actual.get("output_limit")
-    if (type(limit) is not int or not 0 < limit <= expected["output_limit"]
-            or {**actual, "output_limit": expected["output_limit"]} != expected):
+    """Confirm the member and tariff, allowing tighter native request limits."""
+    output = actual.get("output_limit")
+    inputs = actual.get("input_limit")
+    if (type(output) is not int or not 0 < output <= expected["output_limit"]
+            or type(inputs) is not int or not 0 < inputs <= expected["input_limit"]
+            or (inputs != expected["input_limit"] and expected.get("provider") != "openai")
+            or {**actual, "output_limit": expected["output_limit"], "input_limit": expected["input_limit"]} != expected):
         raise ValueError("The charge differs from the recorded pool tariff or configured instance")
 
 
@@ -1293,6 +1296,10 @@ class BudgetGuard:
     @property
     def settlement_wait_seconds(self):
         return self._settlement_wait_seconds
+
+    @property
+    def requires_admission_before_input(self) -> bool:
+        return self._check_admission is not None or self.attempt_limit is not None
 
     async def has_unconfirmed(self):
         return bool(self.admissions) and await asyncio.to_thread(self.ledger.has_unconfirmed, self.budget, self.owner)

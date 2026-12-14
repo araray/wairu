@@ -870,6 +870,15 @@ A recorded headless turn accepts the same launch flag. Resume loads the
 effort from the journal. For native OpenAI, the budget's per-request output
 limit covers both visible and reasoning tokens.
 
+Small budgets can use a tighter input reservation by setting
+`guarded_responses_input_count = true` under `[providers.openai]` in the
+Wairu profile. llmcore sends the prepared input and tool schemas to
+OpenAI's free count endpoint on the same instance before reserving
+generation. `wairu budget show BUDGET_ID --attempts` shows the admitted
+input limit and charge. The default uses the card's full input window.
+That ceiling also applies when counting is unavailable or the caller
+requires approval before sending any input.
+
 ```sh
 wairu run --engine lite --record-turns --budget BUDGET_ID \
   --provider deepseek --model deepseek-chat --tui-backend avui
