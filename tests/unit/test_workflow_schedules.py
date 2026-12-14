@@ -11,6 +11,7 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.schedule_access import PAGE_SIZE, ScheduleAccess
 from wairu.sessions.schedule_rules import ScheduleRule, scheduled_time
 from wairu.sessions.spending import BudgetLedger, budget_denial
+from wairu.sessions.workflow_councils import waiting_council_budget
 from wairu.sessions.workflow_notifications import enroll_webhook
 from wairu.sessions.workflow_plan import ASK, PATCH, READ
 from wairu.sessions.workflow_schedules import WorkflowSchedules
@@ -221,6 +222,26 @@ async def test_schedule_policy_drift_parks_without_reissuing(schedules):
     recovered = await schedules.workflows.run(blocked["id"], host)
     assert recovered["state"] == "completed" and recovered["claimed"]
     assert schedules.show(spec["id"])["last_run"] == recovered["id"]
+
+
+def test_council_resend_ignores_other_voters_when_scheduling_a_budget_wake():
+    service = {
+        "authorized_retry": {"selected_seq": 6, "replacement_seq": 9},
+        "budget_waiting": [{"started_seq": 8, "denial": {"limit_nusd": 460, "required_nusd": 50}}],
+    }
+    record = {
+        "request": {"council": {"roster": {"budget_id": "shared"}}},
+        "recovery_pending": True,
+        "reason": "council_request_unconfirmed",
+        "service": service,
+    }
+    assert waiting_council_budget(record) is None
+
+    service["budget_waiting"].append({"started_seq": 9, "denial": {"limit_nusd": 500, "required_nusd": 200}})
+    assert waiting_council_budget(record) == ("shared", 500, 200)
+
+    record["reason"] = "council_roster_changed"
+    assert waiting_council_budget(record) is None
 
 
 async def test_budget_wake_survives_consuming_the_funds_before_worker_loss(schedules, monkeypatch):
