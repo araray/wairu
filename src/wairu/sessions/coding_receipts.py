@@ -945,10 +945,13 @@ class CodingReceipts(JournalWriter):
                 version not in PINNED_TIMEOUT_CHECK_TURN_VERSIONS or not valid_check_timeout(body["required_check_timeout"])
             ):
                 raise ValueError("Invalid recorded required-check timeout")
-            if "supervise_required_check" in body and (
-                version not in HEADLESS_CHECK_TURN_VERSIONS or body["supervise_required_check"] is not True
-            ):
-                raise ValueError("Verifier supervision requires a recorded headless check")
+            if "supervise_required_check" in body:
+                spec = body.get("spec_workflow_scope", {}).get("verification_item", {})
+                interactive_spec = version in INTERACTIVE_CHECK_TURN_VERSIONS and "inputs" in spec
+                if body["supervise_required_check"] is not True or (
+                    version not in HEADLESS_CHECK_TURN_VERSIONS and not interactive_spec
+                ):
+                    raise ValueError("Verifier supervision requires a recorded headless or spec check")
             if "reserved_check_guidance" in body and (
                 version not in RESERVED_CHECK_TURN_VERSIONS or body["reserved_check_guidance"] is not True
             ):
@@ -2647,18 +2650,26 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Recorded managed job differs from its approval")
             if isinstance(proof, dict) and "foreground_job" in proof:
                 step = body.get("step")
+                call = next((call for call in self.steps.get(step, {}).get("calls", ())
+                             if call["id"] == body["call_id"] and call["name"] == FOREGROUND_TOOL), None)
                 if (not self.step_scoped or self.stream_category != "coding" or key in self.effects
-                        or proof.keys() - {"foreground_job", "verifier_edit_plan_sha256"}
+                        or proof.keys() - {"foreground_job", "verifier_edit_plan_sha256", "spec_verifier_item_sha256"}
                         or self.approvals.get(key, {}).get("approved") is not True
                         or proof["foreground_job"] != recorded_job_id(self.id, step, body["call_id"])
-                        or not any(call["id"] == body["call_id"] and call["name"] == FOREGROUND_TOOL
-                                   for call in self.steps.get(step, {}).get("calls", ()))):
+                        or call is None):
                     raise ValueError("Invalid recorded foreground job binding")
                 if "verifier_edit_plan_sha256" in proof and (
                     not observes_verifier_edits(self, kind, body)
                     or proof["verifier_edit_plan_sha256"] != contract_digest(verifier_edit_plan(self))
                 ):
                     raise ValueError("The supervised verifier differs from its approved edit images")
+                if "spec_verifier_item_sha256" in proof:
+                    from wairu.spec_verification import supervised_spec_item
+
+                    item = supervised_spec_item(self.opened, call)
+                    if (item is None or self.opened.get("supervise_required_check") is not True
+                            or proof["spec_verifier_item_sha256"] != contract_digest(item)):
+                        raise ValueError("The supervised verifier differs from its approved spec inputs")
             if isinstance(proof, dict) and "local_read" in proof:
                 step = body.get("step")
                 readers = LOCAL_FILE_READS if self.stream_category == "coding" else WORKER_REPEATABLE_READS
@@ -2986,22 +2997,27 @@ class CodingReceipts(JournalWriter):
                 "shell_completion" not in body or not valid_resource_usage(body["resource_usage"])
             ):
                 raise ValueError("Invalid recorded shell resource usage")
+            spec_digest = (self.effects.get(key, {}).get("proof") or {}).get("spec_verifier_item_sha256")
+            if ("spec_verifier_item_sha256" in body or (spec_digest is not None and "shell_completion" in body)) and (
+                spec_digest is None or body.get("spec_verifier_item_sha256") != spec_digest
+                or "shell_completion" not in body or "spec_check_inputs" not in body
+            ):
+                raise ValueError("A supervised spec verifier requires its bound execution-time observations")
             if "spec_tasks_sha256" in body:
                 from wairu.spec_verification import task_file_paths, valid_task_digest
 
                 item = self.opened.get("spec_workflow_scope", {}).get("verification_item")
-                if ("shell_completion" not in body or foreground_job
+                if ("shell_completion" not in body or (foreground_job and spec_digest is None)
                         or not item or not task_file_paths(item)
                         or not valid_task_digest(body["spec_tasks_sha256"])):
                     raise ValueError("Spec task evidence needs a settled local verifier receipt")
             if "spec_check_inputs" in body:
-                from wairu.spec_verification import valid_task_digest
+                from wairu.spec_verification import valid_spec_input_observations
 
                 item = self.opened.get("spec_workflow_scope", {}).get("verification_item", {})
                 inputs = body["spec_check_inputs"]
-                if ("shell_completion" not in body or foreground_job or "inputs" not in item
-                        or not isinstance(inputs, dict) or inputs.keys() != {"before", "after"}
-                        or any(value is not None and not valid_task_digest(value) for value in inputs.values())):
+                if ("shell_completion" not in body or (foreground_job and spec_digest is None)
+                        or "inputs" not in item or not valid_spec_input_observations(inputs)):
                     raise ValueError("Spec input evidence needs a settled local verifier receipt")
             if (result.get("tool_name") == "run_command" and isinstance(payload := result.get("result"), dict)
                     and "captured_test_counts" in payload):

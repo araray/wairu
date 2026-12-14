@@ -47,6 +47,30 @@ def valid_task_digest(value: object) -> bool:
     return isinstance(value, str) and _SHA256.fullmatch(value) is not None
 
 
+def supervised_spec_item(opening: dict, call: dict) -> dict | None:
+    from wairu.sessions.required_check import matches_verifier_call
+
+    item = opening.get("spec_workflow_scope", {}).get("verification_item", {})
+    if "inputs" in item and matches_verifier_call(call, opening.get("required_check"), opening=opening):
+        return item
+    return None
+
+
+def valid_spec_input_observations(inputs: object) -> bool:
+    return (
+        isinstance(inputs, dict) and inputs.keys() == {"before", "after"}
+        and all(value is None or valid_task_digest(value) for value in inputs.values())
+    )
+
+
+def valid_supervised_spec_observations(observed: object, item_sha256: str) -> bool:
+    return (
+        isinstance(observed, dict) and observed.keys() == {"item_sha256", "inputs", "tasks_sha256"}
+        and observed["item_sha256"] == item_sha256 and valid_spec_input_observations(observed["inputs"])
+        and (observed["tasks_sha256"] is None or valid_task_digest(observed["tasks_sha256"]))
+    )
+
+
 def task_file_paths(item: dict) -> tuple[str, ...]:
     if "tracking" in item:
         return tuple(item["tracking"]["paths"])

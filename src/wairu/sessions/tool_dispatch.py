@@ -7963,20 +7963,32 @@ class ToolDispatcher:
                         body["local_shell_workspace"] = receipts.workspace
                     jobs = ProcessJobs(receipts.journal, receipts.workspace, receipts.parent or f"headless-{receipts.id}")
                     edit_digest = proof.get("verifier_edit_plan_sha256")
+                    spec_digest = proof.get("spec_verifier_item_sha256")
                     try:
                         settled_job = await asyncio.to_thread(
                             jobs.foreground, foreground_job, receipts.id, verifier_edit_plan_sha256=edit_digest,
+                            spec_verifier_item_sha256=spec_digest,
                         )
                         if settled_job["state"] != status:
                             raise ValueError("The foreground job's terminal state differs from its saved result")
                     except (ValueError, OSError, sqlite3.Error) as exc:
-                        if edit_digest is not None:
-                            raise UnsettledTurn("outcome_unknown", "Could not verify the original shell's edit observations") from exc
+                        if edit_digest is not None or spec_digest is not None:
+                            raise UnsettledTurn("outcome_unknown", "Could not verify the original shell's input observations") from exc
                     else:
                         if (usage := settled_job.get("resource_usage")) is not None:
                             body["resource_usage"] = usage
                         if edit_digest is not None:
                             body["supervisor_edit_inputs"] = settled_job["verifier_edit_inputs"]
+                        if spec_digest is not None:
+                            from wairu.spec_verification import valid_supervised_spec_observations
+
+                            observed = settled_job["spec_verifier_observations"]
+                            if not valid_supervised_spec_observations(observed, spec_digest):
+                                raise UnsettledTurn("outcome_unknown", "The spec verifier observations differ from its recorded scope")
+                            body["spec_verifier_item_sha256"] = spec_digest
+                            body["spec_check_inputs"] = observed["inputs"]
+                            if observed["tasks_sha256"] is not None:
+                                body["spec_tasks_sha256"] = observed["tasks_sha256"]
             try:
                 await receipts.add_call("tool.result", step, call_id, **body)
             except JournalConflict:
@@ -9065,6 +9077,8 @@ class ToolDispatcher:
                     proof = {"foreground_job": foreground.job_id}
                     if foreground.verifier_edit_plan_sha256 is not None:
                         proof["verifier_edit_plan_sha256"] = foreground.verifier_edit_plan_sha256
+                    if foreground.spec_verifier_item_sha256 is not None:
+                        proof["spec_verifier_item_sha256"] = foreground.spec_verifier_item_sha256
                 if (
                     foreground is None and tool_source is None and not has_tool_hooks and _is_builtin_shell(tool_def)
                     and getattr(tool_def, "execution_target", None) != "remote"
@@ -9493,28 +9507,37 @@ class ToolDispatcher:
         from wairu.sessions.local_process import valid_output_tail_lines
 
         tail_lines = call["arguments"].get("output_tail_lines", 0)
-        verification = receipts.opened.get("spec_workflow_scope", {}).get("verification_item", {})
+        key = receipts.call_key(step, call["id"])
         if (
             not receipts.step_scoped or receipts.stream_category != "coding" or not _is_builtin_shell(definition)
             or getattr(definition, "execution_target", None) == "remote"
-            or receipts.approvals.get(receipts.call_key(step, call["id"]), {}).get("approved") is not True
+            or receipts.approvals.get(key, {}).get("approved") is not True
             or str(Path.cwd().resolve()) != receipts.workspace
             or not valid_output_tail_lines(tail_lines)
-            or (not recover and "inputs" in verification)
         ):
             return None
         shell = definition.handler.__self__
-        can_supervise = shell.managed_foreground or (
-            defer_supervisor and self._can_supervise_verifier(receipts, step, call, shell)
-        )
-        if not recover and not can_supervise:
+        implicit_verifier = defer_supervisor and self._can_supervise_verifier(receipts, step, call, shell)
+        if not (recover or shell.managed_foreground or implicit_verifier):
             return None
+        proof = receipts.effects.get(key, {}).get("proof") or {}
+        spec_item = None
+        verification = receipts.opened.get("spec_workflow_scope", {}).get("verification_item", {})
+        if "inputs" in verification:
+            from wairu.spec_verification import supervised_spec_item
+
+            if recover:
+                if "spec_verifier_item_sha256" not in proof:
+                    raise UnsettledTurn("outcome_unknown", "The original job has no execution-time spec observations")
+            elif not implicit_verifier:
+                return None
+            spec_item = supervised_spec_item(receipts.opened, call)
+            if spec_item is None:
+                return None
         edit_plan = None
         if observes_verifier_edits(receipts, "effect.started", {"step": step, "call_id": call["id"]}):
-            if recover:
-                proof = receipts.effects[receipts.call_key(step, call["id"])]["proof"]
-                if "verifier_edit_plan_sha256" not in proof:
-                    raise UnsettledTurn("outcome_unknown", "The original job has no execution-time edit observations")
+            if recover and "verifier_edit_plan_sha256" not in proof:
+                raise UnsettledTurn("outcome_unknown", "The original job has no execution-time edit observations")
             if recover or defer_supervisor:
                 edit_plan = verifier_edit_plan(receipts)
         jobs = ProcessJobs(receipts.journal, receipts.workspace, receipts.parent or f"headless-{receipts.id}")
@@ -9525,7 +9548,8 @@ class ToolDispatcher:
         )
         return ForegroundCommand(
             jobs, recorded_job_id(receipts.id, step, call["id"]), receipts.id, shell.max_output,
-            detach_after_seconds=shell.detach_after_seconds, env=shell.command_environment(), pipefail=shell.pipefail,
+            detach_after_seconds=0 if spec_item is not None else shell.detach_after_seconds,
+            env=shell.command_environment(), pipefail=shell.pipefail,
             tail_lines=tail_lines, capture_output=capture,
             spill_minimum=MODEL_SPILL_MINIMUM if receipts.output_reader_enabled else None,
             capture_test_counts=policy in CAPTURED_TEST_COUNTS_POLICIES,
@@ -9533,6 +9557,7 @@ class ToolDispatcher:
             test_policy=shell_test_summary_policy(policy),
             defer_supervisor=defer_supervisor,
             verifier_edit_plan=edit_plan,
+            spec_verifier_item=spec_item,
         )
 
     @staticmethod

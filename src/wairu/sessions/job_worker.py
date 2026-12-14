@@ -72,6 +72,7 @@ async def supervise(jobs, job_id, row, output_connection):
     loop = asyncio.get_running_loop()
     started_at = None
     pending_process_sample = None
+    command_usage = None
 
     def arm_detach():
         nonlocal started_at
@@ -80,6 +81,10 @@ async def supervise(jobs, job_id, row, output_connection):
     def observe_process_sample(sample):
         nonlocal pending_process_sample
         pending_process_sample = sample
+
+    def observe_command_usage(usage):
+        nonlocal command_usage
+        command_usage = usage
 
     command = json.loads(row["argv"])
     shell_executable = None
@@ -95,6 +100,23 @@ async def supervise(jobs, job_id, row, output_connection):
         except (OSError, ValueError):
             jobs.finish(job_id, "failed", detail="Could not observe the approved verifier edit inputs.")
             return
+    spec_item = None
+    if row["spec_verifier_item"] is not None:
+        from wairu.spec_check_inputs import observe_check_inputs
+        from wairu.spec_verification import observe_verified_tasks, valid_verification_item, verification_inputs
+
+        try:
+            spec_item = json.loads(row["spec_verifier_item"])
+            if not valid_verification_item(spec_item) or "inputs" not in spec_item or str(cwd) != row["workspace"]:
+                raise ValueError("Invalid spec verifier inputs")
+            spec_paths = verification_inputs(spec_item)
+            spec_before = await asyncio.to_thread(observe_check_inputs, cwd, spec_item["inputs"], spec_paths)
+            if await asyncio.to_thread(jobs.cancelled, job_id):
+                jobs.finish(job_id, "cancelled", detail="The supervisor stopped before the spec verifier started.")
+                return
+        except (OSError, ValueError):
+            jobs.finish(job_id, "failed", detail="Could not prepare the approved spec verifier inputs.")
+            return
     if row["terminal"]:
         from wairu.sessions.job_terminal import run_terminal
 
@@ -106,8 +128,10 @@ async def supervise(jobs, job_id, row, output_connection):
         token = shell_output_sink.set(output)
         try:
             task = asyncio.create_task(run_local_command(
-                command, cwd=cwd, timeout_seconds=row["seconds"], output_limit=0, termination_grace=0.5,
+                command, cwd=cwd, timeout_seconds=row["seconds"], output_limit=0,
+                termination_grace=0 if spec_item is not None else 0.5,
                 on_started=arm_detach if 0 < detach_after < row["seconds"] else None,
+                on_usage=observe_command_usage if spec_item is not None else None,
                 on_process_sample=observe_process_sample,
                 shell_executable=shell_executable,
             ))
@@ -123,7 +147,7 @@ async def supervise(jobs, job_id, row, output_connection):
                     await task
                 output.flush()
                 jobs.finish(job_id, "cancelled", detail="The supervisor stopped the command.",
-                            resource_usage=_waited_child_usage())
+                            resource_usage=command_usage if spec_item is not None else _waited_child_usage())
                 return
             if not task.done() and started_at is not None and (elapsed := loop.time() - started_at) >= detach_after:
                 if elapsed < row["seconds"]:
@@ -133,7 +157,7 @@ async def supervise(jobs, job_id, row, output_connection):
                 sample, pending_process_sample = pending_process_sample, None
                 await asyncio.to_thread(jobs.publish_process_sample, job_id, sample)
         result = task.result()
-        usage = _waited_child_usage()
+        usage = command_usage if spec_item is not None else _waited_child_usage()
         if output.failed:
             jobs.finish(job_id, "failed", returncode=None if result["timed_out"] else result["returncode"],
                         detail="Output storage failed after the command started.", resource_usage=usage)
@@ -142,12 +166,20 @@ async def supervise(jobs, job_id, row, output_connection):
             if edit_plan is not None:
                 edit_inputs = {"plan_sha256": contract_digest(edit_plan), "before": before_edits,
                                "after": await asyncio.to_thread(observe_verifier_edit_plan, cwd, edit_plan)}
+            spec_observations = None
+            if spec_item is not None:
+                spec_after = await asyncio.to_thread(observe_check_inputs, cwd, spec_item["inputs"], spec_paths)
+                spec_observations = {
+                    "item_sha256": contract_digest(spec_item), "inputs": {"before": spec_before, "after": spec_after},
+                    "tasks_sha256": await asyncio.to_thread(observe_verified_tasks, cwd, spec_item),
+                }
             if result["timed_out"]:
                 jobs.finish(job_id, "timed_out", detail=f"Command reached its {row['seconds']}-second timeout.",
-                            resource_usage=usage, verifier_edit_inputs=edit_inputs)
+                            resource_usage=usage, verifier_edit_inputs=edit_inputs,
+                            spec_verifier_observations=spec_observations)
             else:
                 jobs.finish(job_id, "exited", returncode=result["returncode"], resource_usage=usage,
-                            verifier_edit_inputs=edit_inputs)
+                            verifier_edit_inputs=edit_inputs, spec_verifier_observations=spec_observations)
     except (OSError, ValueError):
         jobs.finish(job_id, "failed", detail="The supervisor could not complete local execution.")
     finally:

@@ -2206,6 +2206,12 @@ class REPLSession:
                 )
                 response_fields.update(required_check=spec_check, reserve_check_round=True,
                                        reserved_check_guidance=True, verifier_only_run_command=True)
+                if "inputs" in spec_workflow_scope.get("verification_item", {}):
+                    supervise = protocol.get("supervise_required_check", True)
+                    if type(supervise) is not bool:
+                        raise ValueError("[wairu.protocol] supervise_required_check must be a boolean.")
+                    if supervise:
+                        response_fields["supervise_required_check"] = True
                 if timeout is not None:
                     response_fields["required_check_timeout"] = timeout
             elif spec_workflow_scope is None and self.required_check is not None and not planning and participant_guidance is None:

@@ -137,6 +137,8 @@ def test_terminal_spec_verifier_preserves_approval_and_checklist_verdict(tmp_pat
     assert not (project / "unrelated-session-verifier").exists()
     turn.load()
     assert turn.closed["required_check"]["status"] == "passed"
+    [receipt] = [row for row in turn.results.values() if "spec_check_inputs" in row]
+    assert receipt["spec_verifier_item_sha256"] and receipt["result"]["result"]["job_id"]
     verdict = turn.closed["spec_verification"]
     state = "complete" if backend == "avui" else "incomplete"
     assert verdict["status"] == "verified" and verdict["task_completion"]["status"] == state
@@ -495,6 +497,127 @@ def test_custom_openspec_apply_uses_its_declared_trackers_and_verifier(tmp_path,
             assert stale["tasks_revision"] == "changed" and stale["checked_tasks_unverified"]
         write(project, contract, "# A changed archive contract\n")
         assert current_verification()["inputs_revision"] == "changed"
+
+
+@pytest.mark.parametrize("framework,case", [
+    ("openspec", "settled"), ("speckit", "restored"), ("openspec", "queued"),
+    ("speckit", "lost-observations"), ("speckit", "opt-out"),
+])
+def test_spec_verifier_recovers_its_original_observations(tmp_path, framework, case):
+    from wairu.sessions.process_jobs import JobError, ProcessJobs
+
+    project = tmp_path / "project"
+    git_scope = framework == "openspec"
+    if git_scope:
+        item, action = project / "openspec/changes/workflow-check", "apply"
+        item.mkdir(parents=True)
+        (project / "openspec/config.yaml").write_text("schema: spec-driven\n")
+        (project / ".gitignore").write_text("checked\n")
+        subprocess.run(["git", "init", "-q", str(project)], check=True)
+    else:
+        item, action = project / "specs/001-workflow-check", "implement"
+        item.mkdir(parents=True)
+        (project / ".specify").mkdir()
+        (project / ".specify/feature.json").write_text('{"feature_directory":"specs/001-workflow-check"}')
+        (item / "spec.md").write_text("# Feature\n")
+    tasks = item / "tasks.md"
+    tasks.write_text("- [x] Run verification.\n")
+    (project / "app.py").write_text("VALUE = 42\n")
+    (project / "verify.py").write_text(
+        "from pathlib import Path\nfrom app import VALUE\nassert VALUE == 42\n"
+        "with Path('checked').open('a') as marker: marker.write('checked\\n')\n"
+        + ("Path('app.py').write_text('VALUE = 0\\n')\n" if case == "restored" else "")
+    )
+    command = shlex.join([sys.executable, "-B", "verify.py"])
+
+    class Model:
+        def __init__(self):
+            self.lock, self.requests, self.failures = threading.Lock(), [], []
+
+        def answer(self, body):
+            if feedback := fixture.native_feedback(body["messages"], "verify"):
+                assert "Exit code: 0" in feedback[-1][1]
+                return "Verification finished."
+            return "verify", "run_command", {"command": command, "timeout": 5}
+
+    cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+original = CodingReceipts.add
+
+async def interrupt(self, kind, command, **body):
+    if kind == "tool.result" and "spec_check_inputs" in body and os.environ["FIXTURE_CUT"] == "exit":
+        os._exit(76)
+    await original(self, kind, command, **body)
+    if kind == "effect.started" and "foreground_job" in (body["proof"] or {}) and os.environ["FIXTURE_CUT"] == "queued":
+        os._exit(76)
+
+CodingReceipts.add = interrupt
+main()
+"""
+    with fixture.serve(model := Model()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["FIXTURE_CUT"] = "queued" if case == "queued" else "exit"
+        profile = Path(flags[1])
+        original = profile.read_text()
+        if case == "opt-out":
+            profile.write_text(original.replace("[wairu.protocol]", "[wairu.protocol]\nsupervise_required_check=false"))
+        launch = [*flags[:2], "spec", "run", framework, action, "Verify", "--item", item.name,
+                  "--provider", "deepseek", "--model", fixture.MODEL, "--allow-tool", "run_command",
+                  "--require-check", command, "--check-timeout", "5", "--require-complete-tasks", "--json"]
+        if not git_scope:
+            launch += ["--check-path", "app.py", "--check-path", "verify.py"]
+        code, expired, _, errors = fixture.invoke(sys.executable, ["-IB", "-c", cut, *launch], env, project, 60)
+        assert (code, expired, len(model.requests)) == (76, False, 1), (errors, model.failures)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [turn] = journal.streams(str(project), "coding")
+        jobs = ProcessJobs(journal, project, f"headless-{turn['id']}")
+        before = jobs.list()
+        marker = project / "checked"
+        assert marker.exists() is (case != "queued")
+        if case == "queued":
+            with pytest.raises(JobError, match="must stay attached"):
+                jobs.detach(before[0]["id"])
+        if case == "restored":
+            app = project / "app.py"
+            assert app.read_text() == "VALUE = 0\n"
+            app.write_text("VALUE = 42\n")
+        if case == "lost-observations":
+            with jobs.journal.transaction(write=True) as db:
+                db.execute("UPDATE local_jobs SET spec_verifier_observations=NULL WHERE id=?", (before[0]["id"],))
+        profile.write_text(original.replace(
+            "[wairu.protocol]", "[wairu.protocol]\nsupervise_required_check=" + ("true" if case == "opt-out" else "false"),
+        ))
+        cli = Path(sys.executable).with_name("wairu")
+        resume = [*flags[:2], "--resume-turn", turn["id"], "--engine", "lite", "--allowed-tools", "run_command",
+                  "--output-format", "json"]
+        code, expired, output, errors = fixture.invoke(cli, resume, env, project, 45)
+        assert not expired and not model.failures, (errors, model.failures)
+        result = json.loads(output)
+        assert marker.read_text() == "checked\n"
+        if case in ("opt-out", "lost-observations"):
+            assert (code, result["state"], len(model.requests)) == (1, "outcome_unknown", 1), (result, errors)
+            assert len(jobs.list()) == int(case == "lost-observations")
+            return
+        assert code == (9 if case == "restored" else 0), (result, errors)
+        assert result["required_check"]["status"] == "passed"
+        evidence = result["spec_verification"]
+        assert evidence["inputs_revision"] == ("changed_during_check" if case == "restored" else "matched")
+        assert evidence["status"] == ("unverified" if case == "restored" else "verified")
+        assert evidence["tasks_revision"] == "matched" and evidence["task_completion"]["status"] == "complete"
+        assert len(model.requests) == 2
+        [started] = before
+        [finished] = jobs.list()
+        assert (started["id"], finished["state"]) == (finished["id"], "exited")
+        assert started["state"] == ("queued" if case == "queued" else "exited")
+        events = list(journal.replay(str(project), "coding", turn["id"]))
+        [receipt] = [event["body"] for event in events if "spec_check_inputs" in event["body"]]
+        assert "spec_verifier_item_sha256" in receipt and receipt["spec_tasks_sha256"] == hashlib.sha256(tasks.read_bytes()).hexdigest()
+        rc, expired, output, errors = fixture.invoke(cli, resume, env, project, 35)
+        assert not expired and (rc, json.loads(output)) == (code, result), errors
+        assert len(model.requests) == 2 and marker.read_text() == "checked\n"
 
 
 @pytest.mark.parametrize("framework,action,exit_code,drift,task_case", [

@@ -13936,10 +13936,10 @@ error also leaves verification incomplete. The shell receipt keeps
 its actual exit code. JSONL and tool inspection show the observed runner
 counts. Run the configured verifier again after further edits.
 
-New recorded headless Lite turns supervise exact built-in local checks
-when tool hooks are disabled and the check requires no spec input snapshot.
-For `--require-edit`, the supervisor saves the approved file observations
-with the exit. If Wairu exits before it records the result,
+New recorded headless Lite turns and recorded Lite spec workflows supervise
+exact built-in local checks when tool hooks are disabled. The supervisor
+saves the approved file observations for `--require-edit` or the pinned
+spec input and tracker fingerprints with the exit. If Wairu exits before it records the result,
 `wairu --resume-turn ID` can use the job's saved exit. The supervisor keeps
 the command's configured timeout. Set `supervise_required_check = false`
 in `[wairu.protocol]` for new turns to use direct execution when foreground
