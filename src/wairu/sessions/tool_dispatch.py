@@ -9652,6 +9652,8 @@ class ToolDispatcher:
             row = await asyncio.to_thread(foreground.inspect)
             activity = {"job_id": foreground.job_id, "step": step, "call_id": call_id}
             if row["attachment"] == "foreground" and row["state"] in ("queued", "running"):
+                if row.get("attachment_required"):
+                    activity["attachment_required"] = True
                 await self._emit_tool_activity("run_command", activity, "foreground")
             observer = partial(self.observe_foreground_shell, step, call_id, effect_at) if self.observe_foreground_shell else None
             result = await foreground.collect(observer)

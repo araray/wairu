@@ -265,6 +265,8 @@ class ProcessJobs:
         if "foreground_turn" in row.keys() and row["foreground_turn"] is not None:
             data["turn_id"] = row["foreground_turn"]
             data["attachment"] = "foreground" if row["detached_at"] is None else "detached"
+            if any(key in row.keys() and row[key] for key in ("require_attachment", "spec_verifier_item")):
+                data["attachment_required"] = True
             if "detach_reason" in row.keys() and row["detach_reason"] is not None:
                 data["detach_reason"] = row["detach_reason"]
         state = row["state"]

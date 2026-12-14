@@ -410,7 +410,11 @@ class WairuAvui:
         if tool_name == "run_command":
             if status == "foreground":
                 self.foreground_job_id = arguments["job_id"]
-                self._append(TranscriptRole.SYSTEM, f"Shell job {self.foreground_job_id} · /detach to keep it running")
+                if arguments.get("attachment_required"):
+                    message = f"Required verifier job {self.foreground_job_id} · waiting for exit"
+                else:
+                    message = f"Shell job {self.foreground_job_id} · /detach to keep it running"
+                self._append(TranscriptRole.SYSTEM, message)
                 return
             if status in ("start", "success", "detached", "error"):
                 self.foreground_job_id = None

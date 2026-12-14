@@ -2031,7 +2031,7 @@ from wairu.sessions.coding_receipts import CodingReceipts
 original = CodingReceipts.add
 
 async def interrupt(self, kind, command, **body):
-    if kind == "tool.result" and body.get("call_id") == "check-terminal":
+    if kind == "tool.result" and body["result"]["call_id"] == "check-terminal":
         os._exit(76)
     await original(self, kind, command, **body)
 
@@ -2071,6 +2071,8 @@ main()
                 running = jobs.list()
                 assert [(row["attachment"], row["state"]) for row in running] == [("foreground", "running")]
                 assert turn.opened["supervise_required_check"] and turn.opened["keep_verifier_attached"]
+                if backend == "avui":
+                    peer.terminal(b"Required verifier job")
                 with pytest.raises(JobError, match="must stay attached"):
                     jobs.detach(running[0]["id"])
             finally:
