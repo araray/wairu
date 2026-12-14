@@ -19,7 +19,7 @@ from wairu.sessions.darwin_recording import (
     find_darwin_recording,
 )
 from wairu.sessions.context_retry_evidence import (
-    format_context_retry_stop, native_context_api, native_context_api_label, project_context_retry_stop,
+    counted_context_input, format_context_retry_stop, native_context_api, native_context_api_label, project_context_retry_stop,
     serving_context_counts,
 )
 from wairu.sessions.darwin_retry import RETRY_AUTHORIZED_EVENT
@@ -457,7 +457,9 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                                 "input_tokens", "input_bytes", "context_window", "reserved_tokens", "input_limit",
                             )
                             if type(rejection.get(key)) is int and 0 <= rejection[key] < 2**63}
-                if not entry.get("request_not_sent") and (counts := serving_context_counts(rejection)):
+                if entry.get("request_not_sent") and (counted := counted_context_input(rejection)):
+                    measured["counted_input_tokens"] = counted
+                elif not entry.get("request_not_sent") and (counts := serving_context_counts(rejection)):
                     measured.update(serving_input_tokens=counts[0], serving_context_window=counts[1])
                 if measured:
                     entry["context_rejection"] = measured
@@ -1227,7 +1229,7 @@ def format_timeline_entry(entry):
         lines.append(f"  Image occurrences · {entry['image_count']} present · {entry['offload_count']} to offload")
     if measured := entry.get("context_rejection"):
         units = (("input_bytes", "input bytes"), ("input_tokens", "estimated input tokens"),
-                 ("input_limit", "estimated input token limit"),
+                 ("counted_input_tokens", "provider-counted input tokens"), ("input_limit", "input token allowance"),
                  ("context_window", "window tokens"), ("reserved_tokens", "reserved tokens"),
                  ("serving_input_tokens", "server-reported input tokens"),
                  ("serving_context_window", "server-reported window tokens"))

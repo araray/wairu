@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 from functools import partial
@@ -171,6 +172,23 @@ if os.getenv('CUT_AFTER_PROVIDER_SAVE'):
             os._exit(73)
         return await add(self, kind, key, **body)
     CodingReceipts.add = cut
+if window_file := os.getenv('FIXTURE_INPUT_WINDOW'):
+    from pathlib import Path
+    from llmcore.context.recovery import ContextRecoveryDispatch
+    check = ContextRecoveryDispatch.check
+    def record_window(self, body, **kwargs):
+        result = check(self, body, **kwargs)
+        Path(window_file).write_text(str(self.policy.input_limit(result.context_window, result.reserved_tokens)))
+        return result
+    ContextRecoveryDispatch.check = record_window
+if os.getenv('CUT_AFTER_COUNTED_RETRY'):
+    add = CodingReceipts.add
+    async def cut_retry(self, kind, key, **body):
+        result = await add(self, kind, key, **body)
+        if kind == 'context.retry.prepared':
+            os._exit(74)
+        return result
+    CodingReceipts.add = cut_retry
 runpy.run_path(sys.argv.pop(1), run_name='__main__')
 """
 
@@ -232,6 +250,89 @@ def test_budgeted_responses_resumes_a_saved_tool_call_at_the_original_effort(tmp
     assert (workspace / "quote.py").read_text() == replacement.EXPECTED
     events = journal.events(str(workspace), "coding", turn["id"])
     assert sum(event["kind"] == "effect.started" and event["body"]["step"] == 1 for event in events) == 1
+
+
+def test_counted_responses_context_cut_recovers_without_replaying_the_old_effect(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    (workspace / "report.py").write_text(
+        'from pathlib import Path\nwith Path("executions").open("a") as out: out.write("once\\n")\n'
+        'print("EARLY-FACT", "OLD-DETAIL-BULK " * 160)\n'
+    )
+    (workspace / "latest.txt").write_text("CURRENT-FACT\n")
+    window_file = tmp_path / "input-allowance"
+    counts = []
+    task = "Verify the old and current evidence and report the outcome."
+
+    def tool_outputs(body):
+        return {item["call_id"]: item["output"] for item in body["input"] if item.get("type") == "function_call_output"}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            assert body["reasoning"]["effort"] == "high"
+            if len(self.requests) == 1:
+                return "early", "run_command", {"command": shlex.join([sys.executable, "report.py"])}
+            if len(self.requests) == 2:
+                assert "EARLY-FACT" in tool_outputs(body)["early"]
+                return "current", "read_file_lines", {"path": "latest.txt"}
+            assert "CURRENT-FACT" in tool_outputs(body)["current"]
+            assert task in json.dumps(body)
+            assert "OLD-DETAIL-BULK " * 30 not in json.dumps(body)
+            return "Verified the two observations."
+
+    script = Script()
+
+    def count(body):
+        allowance = int(window_file.read_text())
+        outputs = tool_outputs(body)
+        exceeds = "current" in outputs and "OLD-DETAIL-BULK " * 30 in outputs.get("early", "")
+        tokens = allowance + 1 if exceeds else 20
+        counts.append((allowance, tokens))
+        return {"object": "response.input_tokens", "input_tokens": tokens}
+
+    with replacement.serve(script, responses=responses_completion, count_responses=count) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=True)
+        profile.write_text(profile.read_text().replace(f'base_url="{endpoint}/v1"\n',
+                                                      'guarded_responses_input_count=true\n').replace(
+            '[wairu.protocol]\n', '[wairu.protocol]\ndirect_input_window_preflight=true\n',
+        ) + '\n[wairu.compaction]\nreactive=true\nauto="literal"\nkeep_recent=1\nthreshold=0.99\n')
+        env.update(FIXTURE_PORT=endpoint.rsplit(":", 1)[1], FIXTURE_INPUT_WINDOW=str(window_file))
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        entry = Path(sys.executable).with_name("wairu")
+        base = ["-B", "-c", GUARDED_RESPONSES_ENTRY, str(entry), "--config", str(profile)]
+
+        def cli(args, expected=0, *, cut=False):
+            child_env = {**env, **({"CUT_AFTER_COUNTED_RETRY": "1"} if cut else {})}
+            code, expired, output, error = replacement.invoke(sys.executable, [*base, *args], child_env, workspace, 120)
+            assert not expired and code == expected and not script.failures, (output, error, script.failures)
+            return output
+
+        budget = json.loads(cli(["budget", "create", "--usd", "0.05", "--max-output-tokens", "64"]))["budget_id"]
+        cli(["--record-turn", "--engine", "lite", "--provider", "openai", "--model", MODEL, "--effort", "high",
+             "--budget", budget, "--allowed-tools", "read_file_lines,run_command", "-p", task], expected=74, cut=True)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        assert len(script.requests) == 2 and len(counts) == 3 and counts[2][1] > counts[2][0]
+        before = json.loads(cli(["budget", "show", budget, "--attempts"]))["attempts"]
+        assert len(before) == 2 and all(item["state"] == "settled" for item in before)
+        frames = [json.loads(line) for line in cli(["--resume-turn", turn["id"], "--output-format", "jsonl"]).splitlines()]
+        [refused] = [frame for frame in frames if frame["type"] == "model.context_rejected"]
+        assert refused["replayed"] and refused["request_not_sent"] and refused["api"] == "responses"
+        assert refused["input_tokens"] <= refused["input_limit"] == counts[2][0]
+        assert refused["counted_input_tokens"] == counts[2][1]
+        assert frames[-1]["result"]["response"] == "Verified the two observations."
+        final = json.loads(cli(["budget", "show", budget, "--attempts"]))["attempts"]
+        assert len(final) == len(script.requests) == 3 and len(counts) == 4
+        assert all(item in final for item in before) and all(item["state"] == "settled" for item in final)
+        assert (workspace / "executions").read_text() == "once\n"
 
 
 def test_budgeted_avui_responses_keeps_effort_and_spending_across_an_approval_restart(tmp_path, monkeypatch):

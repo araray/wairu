@@ -46,6 +46,14 @@ def serving_context_counts(proof: dict) -> tuple[int, int] | None:
     return None
 
 
+def counted_context_input(proof: dict) -> int | None:
+    count, limit = proof.get("counted_input_tokens"), proof.get("input_limit")
+    if (native_context_api(proof) == "responses" and type(count) is int and type(limit) is int
+            and 0 <= limit < count < 2**63):
+        return count
+    return None
+
+
 def measured_native_context_excess(refusal: dict) -> int:
     """Estimate the savings needed from a definitive serialized-input rejection."""
     proof = refusal.get("rejection", {})
@@ -58,6 +66,8 @@ def measured_native_context_excess(refusal: dict) -> int:
         limit = proof.get("input_limit")
         if type(limit) is not int or limit < 0:
             return 0
+        if counted := counted_context_input(proof):
+            tokens = max(tokens, counted)
     else:
         window, reserve = proof.get("context_window"), proof.get("reserved_tokens")
         if ("input_limit" in proof or type(window) is not int or window <= 0

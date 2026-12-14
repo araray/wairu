@@ -6353,7 +6353,8 @@ class ToolDispatcher:
                     if not reactive:
                         await receipts.add(
                             "attempt.not_sent", attempt, step=step,
-                            required_input_tokens=proof.input_tokens, available_input_tokens=proof.input_limit,
+                            required_input_tokens=getattr(proof, "counted_input_tokens", None) or proof.input_tokens,
+                            available_input_tokens=proof.input_limit,
                             **({"pool_refusal_sequence": saved_refusal["sequence"]} if saved_refusal else {}),
                         )
                         raise UnsettledTurn("context_request_overflow", str(exc)) from exc

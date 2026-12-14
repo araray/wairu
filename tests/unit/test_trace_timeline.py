@@ -268,6 +268,23 @@ def test_timeline_combined_retry_reports_both_projections_without_content(field)
     assert "private" not in json.dumps(entries) + format_timeline_entry(entries[5])
 
 
+def test_timeline_distinguishes_counted_input_from_the_local_estimate():
+    from wairu.sessions.context_retry_evidence import measured_native_context_excess
+
+    proof = {"api": "responses", "provider": "openai", "input_tokens": 80, "input_limit": 100,
+             "input_bytes": 200, "counted_input_tokens": 140, "context_window": 200, "reserved_tokens": 100}
+    body = {"step": 2, "request_not_sent": True, "rejection": proof}
+    entries, _, _ = project_coding_timeline([
+        {"seq": 4, "kind": "attempt.context_rejected", "body": body},
+        {"seq": 5, "kind": "attempt.context_rejected", "body": {**body, "request_not_sent": False}},
+    ])
+    assert measured_native_context_excess(body) == 40
+    assert entries[4]["context_rejection"]["counted_input_tokens"] == 140
+    assert "counted_input_tokens" not in entries[5]["context_rejection"]
+    rendered = format_timeline_entry(entries[4])
+    assert "80 estimated input tokens" in rendered and "140 provider-counted input tokens" in rendered
+
+
 def test_native_timeline_measures_linked_approval_and_invocation_boundaries():
     tool = {"id": "wire", "name": "run_command"}
     call = {"step": 0, "call_id": "wire"}

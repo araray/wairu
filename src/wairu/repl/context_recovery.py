@@ -7,7 +7,7 @@ from uuid import UUID
 
 from wairu.sessions.coding_handoff import _event
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
-from wairu.sessions.context_retry_evidence import native_context_api, native_context_api_label
+from wairu.sessions.context_retry_evidence import counted_context_input, native_context_api, native_context_api_label
 from wairu.sessions.conversation_index import (
     INTERACTIVE_DARWIN_RECORDING,
     MIXED_INTERACTIVE_TURN,
@@ -195,10 +195,12 @@ def _turn_rows(turn):
     if rejected := turn.last_context_rejection:
         proof = rejected["rejection"]
         if rejected.get("request_not_sent"):
+            counted = counted_context_input(proof)
             limit = ("mandatory input" if "preparation_source" in proof else
                      "input window" if "input_limit" in proof else "image limit")
-            label = f"Local {limit} · request not sent"
+            label = "Provider input count · generation not sent" if counted else f"Local {limit} · request not sent"
         else:
+            counted = None
             label = "Provider rejected context"
         route = f"{_text(proof.get('instance'))}:{_text(proof.get('model'))}"
         api_label = native_context_api_label(native_context_api(proof))
@@ -208,6 +210,8 @@ def _turn_rows(turn):
         counts = _counts(proof, ("input_tokens", token_label), ("context_window", "window"),
                          ("input_limit", "available input tokens"),
                          ("input_bytes", "input bytes"), ("image_count", "images"), ("image_encoded_bytes", "image bytes"))
+        if counted:
+            counts = f"{counted:,} provider-counted input tokens · {counts}"
         if counts:
             yield "Prepared input · " + counts
     if turn.max_context_retries > 1:

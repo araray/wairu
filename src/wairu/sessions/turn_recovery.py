@@ -519,9 +519,10 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         if refusal := recovery.get("pool_input_preflight"):
             route = f"{_tool_text(refusal['instance'])}:{_tool_text(refusal['model'])}"
             boundary = "preparation" if refusal.get("preparation_source") else "native input check"
+            tokens = refusal.get("counted_input_tokens", refusal["input_tokens"])
             lines.append(
                 f"Pool refusal #{refusal['at']} · {route} · {boundary} · "
-                f"{refusal['input_tokens']:,} tokens with {refusal['input_limit']:,} available"
+                f"{tokens:,} tokens with {refusal['input_limit']:,} available"
             )
         state, source = recovery["state"], recovery.get("source")
         if snapshot.get("saved_reply"):

@@ -9,6 +9,7 @@ from time import monotonic, sleep, time
 from wairu.host.job_access import plain_output
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.context_retry_evidence import (
+    counted_context_input,
     format_context_retry_stop,
     native_context_api,
     native_context_api_label,
@@ -145,6 +146,7 @@ def _context_activity_in(db, fields, stop):
     turn_id, sequence, step = fields["turn_id"], fields["at"], fields.get("step")
     rejected = db.execute("""
         SELECT seq,json_extract(body,'$.rejection.input_tokens') AS input_tokens,
+               json_extract(body,'$.rejection.counted_input_tokens') AS counted_input_tokens,
                json_extract(body,'$.rejection.input_bytes') AS input_bytes,
                json_extract(body,'$.rejection.api') AS api,
                json_extract(body,'$.rejection.provider') AS provider,
@@ -159,10 +161,13 @@ def _context_activity_in(db, fields, stop):
     if rejected is not None:
         result.update({key: rejected[key] for key in ("input_tokens", "input_bytes", "context_window")
                        if type(rejected[key]) is int and rejected[key] > 0})
-        if api := native_context_api(dict(rejected)):
+        proof = dict(rejected)
+        if api := native_context_api(proof):
             result["context_api"] = api
         if rejected["not_sent"] == "true" and type(rejected["input_limit"]) is int and rejected["input_limit"] >= 0:
             result["input_limit"] = rejected["input_limit"]
+            if count := counted_context_input(proof):
+                result["counted_input_tokens"] = count
     retry = db.execute("""
         SELECT seq FROM events WHERE stream=? AND kind='context.retry.prepared' AND seq<=?
           AND (? OR json_extract(body,'$.rejection_sequence')=?) ORDER BY seq DESC LIMIT 1
@@ -492,14 +497,17 @@ def format_worker_activity(row):
                 details.append(format_context_retry_stop(context_stop))
             if rejection := row.get("context_rejection_sequence"):
                 details.append(f"context rejection #{rejection}")
-        if estimate := row.get("input_tokens"):
+        if count := row.get("counted_input_tokens"):
+            details.append(f"{count:,} provider-counted input tokens rejected")
+        elif estimate := row.get("input_tokens"):
             details.append(f"{estimate:,} estimated input tokens rejected")
         if size := row.get("input_bytes"):
             details.append(f"{size:,} native input bytes")
         if api := native_context_api_label(row.get("context_api")):
             details.append(api)
         if "input_limit" in row:
-            details.append(f"{row['input_limit']:,} estimated token limit · before send")
+            limit_label = "input token allowance · generation not sent" if count else "estimated token limit · before send"
+            details.append(f"{row['input_limit']:,} {limit_label}")
         if limit := row.get("context_window"):
             details.append(f"{limit:,} token window")
     if row["phase"] == "model_request":

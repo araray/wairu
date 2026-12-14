@@ -68,9 +68,14 @@ def local_input_proof(record, cap):
 
 
 def input_refusal_status(refusal):
+    from wairu.sessions.context_retry_evidence import counted_context_input
+
     proof = refusal["rejection"]
     fields = ("instance", "model", "input_tokens", "input_limit", "preparation_source")
-    return {"step": refusal["step"], "at": refusal["sequence"], **{key: proof[key] for key in fields if key in proof}}
+    status = {"step": refusal["step"], "at": refusal["sequence"], **{key: proof[key] for key in fields if key in proof}}
+    if count := counted_context_input(proof):
+        status["counted_input_tokens"] = count
+    return status
 
 
 def pool_input_recovery(turn, attempt, refusals, cap, *, client):

@@ -879,6 +879,14 @@ input limit and charge. The default uses the card's full input window.
 That ceiling also applies when counting is unavailable or the caller
 requires approval before sending any input.
 
+For recorded Lite turns with reactive compaction and
+`[wairu.protocol] direct_input_window_preflight = true`, the provider count
+also checks the native context allowance. If the input is too large, Wairu
+records the local estimate and the provider count before dispatching a
+generation request. A compacted retry keeps the original route and budget
+and requires a fresh count that fits. The replayed headless events, context
+inspector and native timeline show both measurements.
+
 ```sh
 wairu run --engine lite --record-turns --budget BUDGET_ID \
   --provider deepseek --model deepseek-chat --tui-backend avui

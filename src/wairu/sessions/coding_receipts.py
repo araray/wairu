@@ -28,7 +28,7 @@ from wairu.sessions.coding_program_contract import (
     valid_profile,
 )
 from wairu.sessions.context_observation import valid_context_observation
-from wairu.sessions.context_retry_evidence import measured_native_context_excess, native_context_api
+from wairu.sessions.context_retry_evidence import counted_context_input, measured_native_context_excess, native_context_api
 from wairu.sessions.deferred_tools import REQUEST_TOOL_COMPACTION, TOOL_COMPACTION_EVENTS
 from wairu.sessions.trace_context import context_pressure_fields
 from wairu.sessions.conversation_index import conversation_positions, pending_interactive_darwin_in
@@ -788,10 +788,12 @@ class CodingReceipts(JournalWriter):
 
     def _validate_lite_pool_stop(self, body):
         refusal = next(reversed(self.lite_pool_input_refusals.values()), None)
+        proof = refusal["rejection"] if refusal else {}
+        required = counted_context_input(proof) or proof.get("input_tokens")
         if (refusal is None or type(body["pool_refusal_sequence"]) is not int
                 or body["pool_refusal_sequence"] != refusal["sequence"]
                 or body["step"] != refusal["step"]
-                or body["required_input_tokens"] != refusal["rejection"]["input_tokens"]
+                or body["required_input_tokens"] != required
                 or body["available_input_tokens"] != refusal["rejection"]["input_limit"]):
             raise ValueError("The Lite pool stop differs from the last retained input refusal")
 
