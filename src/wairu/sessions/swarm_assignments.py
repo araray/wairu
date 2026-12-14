@@ -77,6 +77,8 @@ def display_assignment_text(text):
 
 def recorded_worker_prompt(opened, item, ordinal):
     """Use the same admitted prompt when inspecting or resuming a worker."""
+    from wairu.sessions.swarm_required_paths import assigned_required_paths
+
     if opened.get("continuations"):
         prompts = opened.get("member_prompts")
         if not isinstance(prompts, list) or len(prompts) < ordinal or not isinstance(prompts[ordinal - 1], str):
@@ -91,7 +93,11 @@ def recorded_worker_prompt(opened, item, ordinal):
             raise ValueError("The swarm admission has an invalid worker template.")
         goal = (opened.get("parent_effect") or {}).get("goal")
         prompt = template.replace(ITEM, item, 1 if goal else -1)
-    if str(ordinal) in opened.get("required_edit_baselines", {}):
+    if paths := assigned_required_paths(opened, ordinal):
+        from wairu.sessions.required_edits import edit_requirement
+
+        prompt += "\n\n" + edit_requirement(paths)
+    elif str(ordinal) in opened.get("required_edit_baselines", {}):
         from wairu.sessions.swarm_worktrees import LEGACY_FRESH_EDIT_GUIDANCE
 
         prompt += opened.get("required_edit_guidance", LEGACY_FRESH_EDIT_GUIDANCE)

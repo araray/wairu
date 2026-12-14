@@ -5965,6 +5965,8 @@ def test_required_paths_focus_a_writer_that_stops_making_progress(tmp_path, case
             assert not expired and code == -signal.SIGKILL, (out, err, script.failures)
             assert len(script.requests) == 5 and not (checkout / test_path).exists()
             [batch] = run("swarm", "list")
+            brief = run("swarm", "assignment", batch["id"], "1", "--json")
+            assert json.dumps(["source.txt", test_path]) in brief["text"]
             config.write_text(config.read_text().replace("required_edit_retry_turns=1", "required_edit_retry_turns=0")
                               .replace("required_edit_read_limit_turns=1", "required_edit_read_limit_turns=0")
                               .replace("required_edit_focus_read_rounds=0", "required_edit_focus_read_rounds=false"))
