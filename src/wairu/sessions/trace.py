@@ -144,6 +144,7 @@ _COUNCIL_STATUSES = frozenset(
         "route_mismatch",
         "destination_changed",
         "budget_denied",
+        "budget_admission_busy",
         "budget_unconfirmed",
         "invalid_ballot",
         "invalid_findings",

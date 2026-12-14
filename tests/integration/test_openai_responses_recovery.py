@@ -190,6 +190,22 @@ if os.getenv('CUT_AFTER_COUNTED_RETRY'):
             os._exit(74)
         return result
     CodingReceipts.add = cut_retry
+if os.getenv('FIXTURE_BUSY_ADMISSION_ONCE'):
+    import sqlite3
+    from contextlib import closing
+    from wairu.sessions.spending import BudgetLedger
+
+    reserve = BudgetLedger.reserve
+    def contended_reservation(self, *args, **kwargs):
+        BudgetLedger.reserve = reserve
+        with closing(sqlite3.connect(self.journal.path, isolation_level=None, timeout=0)) as blocker:
+            blocker.execute('BEGIN IMMEDIATE')
+            try:
+                with self.journal.transaction(write=True, timeout=0):
+                    raise AssertionError('The SQLite write lock was bypassed')
+            finally:
+                blocker.rollback()
+    BudgetLedger.reserve = contended_reservation
 runpy.run_path(sys.argv.pop(1), run_name='__main__')
 """
 
@@ -368,7 +384,8 @@ def test_budgeted_avui_responses_keeps_effort_and_spending_across_an_approval_re
         budget = budget_cli("create", "--usd", "0.05", "--max-output-tokens", "64")["budget_id"]
         first = [*base, "run", "--session", "owner", "--budget", budget, "--provider", "openai",
                  "--model", MODEL, "--effort", "high"]
-        with Peer(first, env, workspace, 90, tmp_path / "before.log") as peer:
+        initial_env = {**env, "FIXTURE_BUSY_ADMISSION_ONCE": "1"}
+        with Peer(first, initial_env, workspace, 90, tmp_path / "before.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(replacement.PROMPT.encode() + b"\r")
             peer.terminal(b"/allow 1")
@@ -379,6 +396,10 @@ def test_budgeted_avui_responses_keeps_effort_and_spending_across_an_approval_re
         assert (workspace / "quote.py").read_text() == replacement.ORIGINAL
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         [turn] = journal.streams(str(workspace), "coding")
+        original = journal.events(str(workspace), "coding", turn["id"])
+        [retry] = [event for event in original if event["kind"] == "attempt.undispatched_retry"]
+        blocked = next(event for event in original if event["seq"] == retry["body"]["attempt_sequence"])
+        assert blocked["body"]["completion"]["key"] not in {attempt["id"] for attempt in before}
         with Peer([*base, "--resume", "owner"], env, workspace, 90, tmp_path / "resume.log") as peer:
             peer.terminal(b"/allow 1")
             assert len(script.requests) == 2

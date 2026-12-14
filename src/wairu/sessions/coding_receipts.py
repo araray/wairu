@@ -5053,10 +5053,10 @@ class CodingReceipts(JournalWriter):
             reader.execute("BEGIN")
             return check(reader)
 
-    async def recover_unsent_provider_attempt(self) -> None:
+    async def recover_unsent_provider_attempt(self) -> bool:
         """Retire a proved no-send under the recovered turn's coordinator lease."""
         if not self.provider_retry_eligible or not (source := await asyncio.to_thread(self.provider_no_send_source)):
-            return
+            return False
         attempt = self.provider_attempt
 
         def verify_no_send(db):
@@ -5070,6 +5070,7 @@ class CodingReceipts(JournalWriter):
             **({"http_read_timeout": attempt["http_read_timeout"]}
                if source == "capacity_queue" and "http_read_timeout" in attempt else {}),
         )
+        return True
 
     def provider_recovery_status(self, db=None) -> dict[str, Any]:
         """Project a journal observation without exposing the pinned provider request."""

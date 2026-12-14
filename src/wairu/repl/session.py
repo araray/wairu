@@ -90,7 +90,9 @@ from wairu.sessions.required_check import (
 )
 from wairu.sessions.response_schema import ResponseSchema, response_failure_text
 from wairu.sessions.session_plans import format_plan, plan_command, plan_document, plan_pin, planning_instruction, read_plan
-from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule, require_guarded_chat
+from wairu.sessions.spending import (
+    BUDGET_ADMISSION_BUSY, BudgetLedger, bind_coding_spend, guarded_turn_schedule, require_guarded_chat,
+)
 from wairu.sessions.swarm_scheduling import recorded_capacity_schedule
 from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
@@ -1683,9 +1685,11 @@ class REPLSession:
             detail += " Use /archive-review to inspect the verified prefix and outstanding effects."
         elif error.state == "background_review_credentials":
             detail += " Use /resume-turn after resolving the credential."
+        elif error.state == BUDGET_ADMISSION_BUSY:
+            detail += " Use /resume-turn to check the original reservation before continuing."
         message = f"{error.state}: {detail}"
         if self._ui is not None and error.state in {
-            "provider_outcome_unknown", "budget_denied", "budget_unconfirmed", "planning_unavailable",
+            "provider_outcome_unknown", "budget_denied", "budget_unconfirmed", "planning_unavailable", BUDGET_ADMISSION_BUSY,
         }:
             self._ui.error(message)
         else:

@@ -25,7 +25,9 @@ from wairu.sessions.council_roles import facilitator_system, voter_roles, voter_
 from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
 from wairu.sessions.council_text_recovery import recover_council_replies
 from wairu.sessions.journal import JournalWriter
-from wairu.sessions.spending import BudgetLedger, council_budget_output_limit, require_guarded_chat, valid_budget_denial
+from wairu.sessions.spending import (
+    BUDGET_ADMISSION_BUSY, BudgetLedger, council_budget_output_limit, require_guarded_chat, valid_budget_denial,
+)
 from wairu.sessions.trace_capture import CouncilCapture
 from wairu.sessions.trace_catalog import index_workflow_council_capture
 from wairu.sessions.workflow_council_binding import (
@@ -394,7 +396,7 @@ def _result(saved: CouncilReview, *, recovered: bool, require_recommendation: bo
     if waits := sum(seat.get("budget_waits", 0) for seat in seats):
         service.update(budget_waits=waits, budget_wait_ms=sum(seat.get("budget_wait_ms", 0) for seat in seats))
     unknown = any(
-        row and row["status"] in {"budget_unconfirmed", "schedule_release_failed"}
+        row and row["status"] in {"budget_unconfirmed", BUDGET_ADMISSION_BUSY, "schedule_release_failed"}
         for row in [*seats, *facilitations]
     )
     if saved.seals[-1]["body"]["decision"].get("stop_reason") == RANKED_SEARCH_REVOKED:

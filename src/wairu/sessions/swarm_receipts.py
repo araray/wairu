@@ -14,7 +14,7 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import WORKER_REPEATABLE_READS
 from wairu.sessions.context_retry_evidence import saved_context_stop
 from wairu.sessions.journal import JournalConflict, JournalWriter, SessionJournal, contract_digest, drain_write
-from wairu.sessions.spending import BudgetLedger, valid_budget_denial
+from wairu.sessions.spending import BUDGET_ADMISSION_BUSY, BudgetLedger, valid_budget_denial
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, member_ref, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops, read_dispatch_control
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
@@ -899,7 +899,7 @@ def _mark_saved_worker_requests(
 ):
     from wairu.sessions.tower_surveys import worker_context
 
-    accounting_states = {WORKER_ACCOUNTING_PENDING, "budget_unconfirmed"}
+    accounting_states = {WORKER_ACCOUNTING_PENDING, "budget_unconfirmed", BUDGET_ADMISSION_BUSY}
     context_states = {"context_feedback_overflow", "context_request_overflow", "context_instructions_overflow",
                       "context_images_overflow", "context_handoff_overflow"}
     checkpoint = opened.get("worker_checkpoint") or {}
@@ -1107,7 +1107,7 @@ def _mark_pending_guarded_replies(
                 (inspect_interrupted and interrupted and attempt["kind"] in {"attempt.started", "attempt.pool_input_refused"})
                 or (attempt["kind"] == "recovery.blocked"
                     and (inspect_interrupted or not interrupted)
-                    and attempt["state"] in ("budget_unconfirmed", "provider_outcome_unknown"))
+                    and attempt["state"] in ("budget_unconfirmed", BUDGET_ADMISSION_BUSY, "provider_outcome_unknown"))
             ):
                 continue
             body = json.loads(attempt["body"])

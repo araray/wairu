@@ -887,6 +887,13 @@ generation request. A compacted retry keeps the original route and budget
 and requires a fresh count that fits. The replayed headless events, context
 inspector and native timeline show both measurements.
 
+If the workspace journal is busy during spending admission, recorded Lite
+turns check the original ledger entry. A verified absence permits one
+automatic retry on the original route when `[wairu.resilience] max_attempts`
+allows retries. A committed hold stays attached to its original attempt.
+If the lock persists, the terminal shows `budget_admission_busy` and
+`/resume-turn` checks the ledger again before continuing.
+
 ```sh
 wairu run --engine lite --record-turns --budget BUDGET_ID \
   --provider deepseek --model deepseek-chat --tui-backend avui

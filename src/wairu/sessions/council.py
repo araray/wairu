@@ -116,6 +116,7 @@ from wairu.sessions.recorded_provider import (
     DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE, batch_provider_checkpoints, observe_provider_options, record_provider_outcomes,
 )
 from wairu.sessions.spending import (
+    BUDGET_ADMISSION_BUSY,
     BudgetGuard, BudgetLedger, budget_denial, council_budget_output_limit, openrouter_accounting_scope, require_guarded_chat,
 )
 from wairu.sessions.swarm_routes import canonical_worker_route, pool_grant, split_worker_route, worker_grant
@@ -1855,7 +1856,7 @@ async def _facilitate(
             trace_scope={"participant": "facilitator", "round": number, "brief_revision": revision, "attempt": attempt},
         )
     if reply["status"] in {"accounting_pending", "verified_reply_pending"} or (
-        workflow_owned and reply["status"] == "budget_unconfirmed"
+        workflow_owned and reply["status"] in {"budget_unconfirmed", BUDGET_ADMISSION_BUSY}
     ):
         return None
     if park_budget and await park_budget(started, guard, reply):
@@ -3190,7 +3191,7 @@ async def deliberate(
                                              "attempt": attempt, "seat": ordinals[seat.name],
                                              **({"phase_sequence": source} if hosted else {})},
                             )
-                            if hosted_managed and (reply["status"] == "budget_unconfirmed" or (
+                            if hosted_managed and (reply["status"] in {"budget_unconfirmed", BUDGET_ADMISSION_BUSY} or (
                                 reply["status"] == "returned" and not request_guard.openrouter_completion_staged
                             )):
                                 reply = {**reply, "status": "reply_unconfirmed"}
@@ -3236,7 +3237,7 @@ async def deliberate(
                     reply = {k: v for k, v in reply.items() if k != "response"} | {"status": "memory_unconfirmed"}
             if reply["status"] in {"accounting_pending", "verified_reply_pending", "reply_unconfirmed"}:
                 return None
-            if workflow_owned and reply["status"] == "budget_unconfirmed":
+            if workflow_owned and reply["status"] in {"budget_unconfirmed", BUDGET_ADMISSION_BUSY}:
                 return None
             if workflow_owned and await park_budget(started, guard, reply):
                 return None

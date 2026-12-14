@@ -21,7 +21,7 @@ from wairu.sessions.council_decision import (
 from wairu.sessions.council_sources import RATIONALE_CITATION_POLICY, REQUIRED_RATIONALE_POLICY
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.provider_failure import format_provider_failure, valid_provider_failure
-from wairu.sessions.spending import format_usd
+from wairu.sessions.spending import BUDGET_ADMISSION_BUSY, format_usd
 from wairu.sessions.usage import TokenDetails
 
 _SCHEMA = "wairu.council.memo.v1"
@@ -29,6 +29,7 @@ _OUTCOMES = {"advisory", "unresolved", "ended"}
 _SEAT_STATES = {
     "voted", "abstained", "failed", "timed_out", "identity_unknown", "route_mismatch",
     "destination_changed", "budget_denied", "budget_unconfirmed", "invalid_ballot",
+    BUDGET_ADMISSION_BUSY,
     "pool_changed", "schedule_release_failed", "schedule_denied",
 }
 _CITATION_FIELDS = {"rationale", "strongest_objection", "verification"}

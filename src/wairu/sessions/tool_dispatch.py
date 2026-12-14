@@ -196,7 +196,8 @@ from wairu.sessions.provider_replay import differing_replay_parts, replay_change
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.response_schema import OUTPUT_LIMIT_REASON, OUTPUT_LIMIT_REPAIR_GUIDANCE, AnswerCheck, ResponseSchema
 from wairu.sessions.spending import (
-    BudgetGuard, check_coding_throttle_hold, coding_charge_options, openrouter_accounting_scope, require_guarded_chat,
+    BUDGET_ADMISSION_BUSY, BudgetGuard, check_coding_throttle_hold, coding_charge_options,
+    openrouter_accounting_scope, require_guarded_chat,
 )
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn, SteeringError, WorkerInbox
@@ -6318,6 +6319,17 @@ class ToolDispatcher:
                     raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
                 refusal = exc
             except Exception as exc:
+                if (isinstance(exc, UnsettledTurn) and exc.state == BUDGET_ADMISSION_BUSY
+                        and receipts.budget_id and not worker_turn and owner_retry is None
+                        and self._retry_policy.max_attempts > 1):
+                    from wairu.sessions.journal import _is_contention
+
+                    try:
+                        if await receipts.recover_unsent_provider_attempt():
+                            continue
+                    except sqlite3.OperationalError as journal_error:
+                        if not _is_contention(journal_error):
+                            raise
                 if throttle and receipts.provider_retry_eligible and (retry_at_ms := throttle.retry_at(exc, self._retry_policy)):
                     proof = {}
                     if held := throttle.reservation:

@@ -15,7 +15,7 @@ from decimal import Decimal, InvalidOperation
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
-from wairu.sessions.journal import SessionJournal, UninitializedJournal, contract_digest, drain_write
+from wairu.sessions.journal import SessionJournal, UninitializedJournal, _is_contention, contract_digest, drain_write
 from wairu.sessions.managed_accounting import (
     DEFAULT_ACCOUNTING_WAIT_SECONDS,
     LEGACY_ACCOUNTING_WAIT_SECONDS,
@@ -32,6 +32,7 @@ _MAX = 2**63 - 1
 MAX_SETTLEMENT_WAIT_SECONDS = 900
 _HOLD_STATES = ("reserved", "started", "unknown")
 BUDGET_CHANGES = "budget-changes"
+BUDGET_ADMISSION_BUSY = "budget_admission_busy"
 _RESERVATION_SCOPES = {"workspace": "Shared budget", "item": "Workflow item budget"}
 _RESERVATION_AMOUNTS = ("required_nusd", "available_nusd", "held_nusd", "settled_nusd", "limit_nusd")
 _OPENROUTER_ACCOUNTING: ContextVar[tuple[str, Callable | None, bool] | None] = ContextVar(
@@ -1283,13 +1284,16 @@ class BudgetGuard:
 
     @staticmethod
     def failure_status(exc: Exception) -> str | None:
-        from llmcore.routing.reservations import SpendError, SpendUnconfirmed
+        from llmcore.routing import reservations
 
-        if isinstance(exc, SpendUnconfirmed):
+        if isinstance(exc, reservations.SpendUnconfirmed):
             return "budget_unconfirmed"
-        if isinstance(exc, SpendError):
+        if isinstance(exc, reservations.SpendError):
             from wairu.sessions.council_search import RANKED_SEARCH_REVOKED, SearchGrantRevoked
 
+            if (isinstance(exc, getattr(reservations, "SpendAdmissionUnavailable", ()))
+                    or _is_contention(exc.__cause__)):
+                return BUDGET_ADMISSION_BUSY
             return RANKED_SEARCH_REVOKED if isinstance(exc.__cause__, SearchGrantRevoked) else "budget_denied"
         return None
 
@@ -1315,10 +1319,18 @@ class BudgetGuard:
             check_admission=self._check_admission,
         )
         peers = self.ledger._peer_reservations
-        if peers is None:
-            _, cancelled = await drain_write(self.ledger.journal.run_write(reserve))
-        else:
-            cancelled = await self._admit_with_peers(peers, attempt, quote.ceiling_nusd, reserve)
+        try:
+            if peers is None:
+                _, cancelled = await drain_write(self.ledger.journal.run_write(reserve))
+            else:
+                cancelled = await self._admit_with_peers(peers, attempt, quote.ceiling_nusd, reserve)
+        except sqlite3.OperationalError as exc:
+            if _is_contention(exc):
+                from llmcore.routing import reservations
+
+                if unavailable := getattr(reservations, "SpendAdmissionUnavailable", None):
+                    raise unavailable("The workspace journal is busy during budget admission") from exc
+            raise
         self.admissions += 1
         if cancelled:
             raise cancelled

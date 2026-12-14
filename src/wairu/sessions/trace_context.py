@@ -70,6 +70,7 @@ _PRESSURE_OUTCOMES = frozenset({
     "compaction_unavailable", "no_reduction", "still_over_budget", "validated", "interrupted",
     "summary_unavailable", "timed_out", "provider_error", "input_limit_exceeded", "budget_denied",
     "no_additional_reduction", "projection_limit_exceeded", "context_refused", "budget_unconfirmed",
+    "budget_admission_busy",
     "incompatible_route_request", "route_mismatch", "output_limit_exceeded", "invalid_citations_or_response",
 })
 

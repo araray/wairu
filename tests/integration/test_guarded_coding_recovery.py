@@ -1628,6 +1628,84 @@ def test_capped_foreground_pool_resumes_the_saved_edit_feedback(tmp_path, surfac
             ) not in ledger_ids
 
 
+@pytest.mark.parametrize("fault", ["once", "twice", "after_commit"])
+def test_guarded_coding_retries_journal_contention_only_with_no_admission(tmp_path, fault):
+    from wairu.sessions.journal import SessionJournal
+
+    entry = """
+from contextlib import closing
+import os
+import sqlite3
+
+from wairu.cli.main import main
+from wairu.sessions.spending import BudgetLedger
+
+fault = os.environ['WAIRU_TEST_ADMISSION_LOCK']
+to_block = 2 if fault == 'twice' else 1
+reserve = BudgetLedger.reserve
+
+def locked_reserve(self, *args, **kwargs):
+    global to_block
+    if not to_block:
+        return reserve(self, *args, **kwargs)
+    to_block -= 1
+    if fault == 'after_commit':
+        reserve(self, *args, **kwargs)
+    with closing(sqlite3.connect(self.journal.path, isolation_level=None, timeout=0)) as blocker:
+        blocker.execute('BEGIN IMMEDIATE')
+        try:
+            with self.journal.transaction(write=True, timeout=0):
+                raise AssertionError('The SQLite write lock was bypassed')
+        finally:
+            blocker.rollback()
+
+BudgetLedger.reserve = locked_reserve
+main()
+"""
+    provider, model = "deepseek", "deepseek-chat"
+    with guarded_coding(tmp_path, provider, model) as harness:
+        budget = harness.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        options = ["--engine", "lite", "--provider", provider, "--model", model, "--allowed-tools", "edit_file",
+                   "--output-format", "json"]
+        result = subprocess.run(
+            [*harness.exe[:2], entry, *harness.exe[3:], *options, "--record-turn", "--budget", budget,
+             "-p", "Set the fixture answer to one."],
+            cwd=tmp_path, env={**harness.env, "WAIRU_TEST_ADMISSION_LOCK": fault},
+            capture_output=True, text=True, timeout=150,
+        )
+        assert result.returncode == (0 if fault == "once" else 1), (result.stdout, result.stderr)
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        [turn] = journal.streams(str(tmp_path), "coding")
+        if fault != "once":
+            assert json.loads(result.stdout)["state"] == "budget_admission_busy"
+            assert harness.calls == [] and harness.source.read_text() == harness.original
+            before = harness.cli("budget", "show", budget, "--attempts")["attempts"]
+            assert len(before) == (1 if fault == "after_commit" else 0)
+            if fault == "after_commit":
+                assert before[0]["state"] == "started"
+                assert harness.cli(*options, "--resume-turn", turn["id"], expected=1)["state"] == "provider_outcome_unknown"
+                assert harness.calls == []
+                assert harness.cli("budget", "show", budget, "--attempts")["attempts"] == before
+                assert not any(row["kind"] == "attempt.undispatched_retry"
+                               for row in journal.events(str(tmp_path), "coding", turn["id"]))
+                return
+            result = harness.cli(*options, "--resume-turn", turn["id"])
+        else:
+            result = json.loads(result.stdout)
+        assert result["response"] == "Updated the fixture." and harness.source.read_text() == harness.updated
+        events = journal.events(str(tmp_path), "coding", turn["id"])
+        retries = [row for row in events if row["kind"] == "attempt.undispatched_retry"]
+        assert len(retries) == (2 if fault == "twice" else 1)
+        starts = [row for row in events if row["kind"] == "attempt.started" and row["body"]["step"] == 0]
+        assert len(starts) == len(retries) + 1
+        assert [row["body"]["attempt_sequence"] for row in retries] == [row["seq"] for row in starts[:-1]]
+        assert len({row["body"]["replay_pin"] for row in starts}) == 1
+        assert sum(row["kind"] == "effect.started" for row in events) == 1
+        entries = harness.cli("budget", "show", budget, "--attempts")["attempts"]
+        assert len(entries) == len(harness.calls) == 2 and all(item["state"] == "settled" for item in entries)
+        assert {row["body"]["completion"]["key"] for row in starts[:-1]}.isdisjoint(item["id"] for item in entries)
+
+
 @pytest.mark.parametrize(("pool", "previous_admission"), [
     (False, False), (False, True), (True, False), (True, True),
 ], ids=["direct-initial", "direct-feedback", "pool-initial", "pool-after-throttle"])
