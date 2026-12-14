@@ -1884,7 +1884,12 @@ def test_avui_launches_a_reviewed_pool_without_a_chat_model(tmp_path, monkeypatc
             peer.send(f"/swarm launch --draft --budget {budget} --request-id {request}\r".encode())
             peer.visible("Launch review swarm", f"Workspace budget {budget}")
             peer.send(b"Review the parser.")
-            peer.send(b"\x1bOR")  # F3
+            if drift == "policy":
+                peer.send(b"\x1bOQ")  # F2
+                peer.visible("Review swarm workers", "Choose model")
+                peer.send(b"\r")
+            else:
+                peer.send(b"\x1bOR")  # F3
             peer.visible("Choose a worker provider")
             peer.send(b"pool:review")
             assert peer.terminal(b"pool:review \xc2\xb7 guarded provider pool", b"0 matching providers").startswith(b"pool:review")
@@ -1892,7 +1897,12 @@ def test_avui_launches_a_reviewed_pool_without_a_chat_model(tmp_path, monkeypatc
             peer.visible("Use pool:review", "$1 available")
             assert not script.requests and not jobs.list() and not ledger.status(budget, attempts=True)["attempts"]
             peer.send(b"\r")
-            peer.visible("Models · pool:review")
+            if drift == "policy":
+                peer.visible("Review swarm workers", "pool:review · Read-only")
+                peer.send(b"\x1b")
+                peer.visible("Launch review swarm")
+            else:
+                peer.visible("Models · pool:review")
             if drift == "destination":
                 profile.write_text(profile.read_text().replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
             elif drift == "order":
