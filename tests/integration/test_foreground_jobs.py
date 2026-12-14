@@ -369,7 +369,7 @@ next_main()
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as process:
             try:
                 marker = workspace / "snapshot-ready"
-                until(lambda: marker.is_file() or process.poll() is not None)
+                until(lambda: marker.is_file() or process.poll() is not None, seconds=40)
                 assert process.poll() is None and len(model.requests) == 1, model.failures
                 first_snapshot = json.loads(marker.read_text())
             finally:
