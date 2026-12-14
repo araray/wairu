@@ -862,13 +862,37 @@ class FilesPlugin(WairuPlugin):
         budget = min(max_chars, self.max_read_size) if max_chars else self.max_read_size
         stop = Event()
         try:
-            page = await asyncio.to_thread(
-                self._read_line_page, path, offset, limit, column_offset, expected_revision, budget, stop, tail_lines,
-            )
+            scope = getattr(self, "worker_checkout", None)
+            if scope is not None and getattr(scope, "git_source", None) is not None:
+                page = await self._read_committed_line_page(
+                    path, offset, limit, column_offset, expected_revision, budget, stop, tail_lines, scope.git_source,
+                )
+            else:
+                page = await asyncio.to_thread(
+                    self._read_line_page, path, offset, limit, column_offset, expected_revision, budget, stop, tail_lines,
+                )
         finally:
             stop.set()
         if max_chars and page.get("next_read"):
             page["next_read"]["max_chars"] = max_chars
+        return page
+
+    async def _read_committed_line_page(self, path, offset, limit, column, expected, budget, stop, tail_lines, source):
+        from wairu.sessions.workflow_git import read_review_git_blob
+
+        try:
+            resolved = self._resolve(path)
+            revision = self._effective_line_revision(expected)
+            if revision is None:
+                return {"error": "This review requires its admitted file revision"}
+            content = await read_review_git_blob(source, revision)
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)}
+        page = await asyncio.to_thread(
+            read_line_page, resolved, offset, limit, column, revision, budget, stop, tail_lines=tail_lines, content=content,
+        )
+        if "error" not in page:
+            page["workflow_git"] = {key: source[key] for key in ("head", "blob")}
         return page
 
     @tool(

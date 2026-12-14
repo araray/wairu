@@ -10325,6 +10325,36 @@ stops that reviewer and keeps the confirmed findings from its siblings.
 The failed step identifies each affected reviewer. Open a new workflow
 and approve the updated source to review the new revision.
 
+#### Review an approved Git commit with a Swarm
+
+Export `files` from `git.changed_files` and choose `source: git-head`
+on its review step. This works with Lite, Darwin, or a mixed roster.
+
+```yaml
+steps:
+  - id: changed
+    wairu:
+      tool: git.changed_files
+      arguments: {base: {input: base}, head: {input: head}}
+      exports: [files]
+  - id: review
+    wairu:
+      tool: swarm.review
+      arguments:
+        description: Review the committed changes.
+        prompt_template: Inspect {{item}} and cite its strongest finding.
+        items: {step: changed, output: files}
+        source: git-head
+      exports: [batch, count, text]
+```
+
+Use full commit IDs for `base` and `head`. The approval shows the
+selected head. Each finding and numbered-read receipt identifies the
+commit and blob it used. The review keeps using the approved inputs
+after local edits or file removals. The Git objects must
+remain available for new reads. Omitting `source` selects the
+working-tree review.
+
 #### Trace a workflow review and its recovery
 
 Pass an existing directory as `--worker-trace-dir` when running or resuming

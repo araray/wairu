@@ -56,6 +56,7 @@ from wairu.sessions.workflow_discovery import (
     roster_revisions,
 )
 from wairu.sessions.workflow_git import (
+    bind_review_git_head,
     discover_git_files,
     git_arguments,
     prepare_git_roster,
@@ -426,6 +427,17 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
             verify_binding_event(run_id, kind, body, record, editor_mode)
         elif kind == "step.evidence_started":
             raise ValueError("Evidence admission requires a mapped child")
+        elif (kind in {"step.approval_requested", "step.started"} and body["step"] in specs
+              and specs[body["step"]]["tool"] == REVIEW):
+            spec = specs[body["step"]]
+            mode = bound_value(spec["arguments"].get("source", "worktree"), plan["inputs"], {})
+            files = body["request"]["review"]["files"]
+            if mode == "git-head":
+                upstream = spec["arguments"]["items"]["step"]
+                if files != bind_review_git_head(workspace, outcomes[upstream]):
+                    raise ValueError("Workflow review differs from the approved Git roster")
+            elif any("git" in binding for binding in files):
+                raise ValueError("A working-tree review cannot use a committed source")
         elif kind == "step.finished" and body.get("state") == "succeeded":
             spec = specs[body["step"]]
             if spec["tool"] == PROGRAM:
@@ -1059,6 +1071,7 @@ class Workflows:
             elif tool == REVIEW:
                 discovery = None
                 pins = None
+                git_files = None
                 if isinstance(source := step["arguments"]["items"], dict):
                     upstream = source["step"]
                     if not arguments["items"]:
@@ -1080,11 +1093,14 @@ class Workflows:
                     pins = roster_revisions(upstream_record)
                     discovery.update(roster_provenance(upstream_record))
                     search_grant = discovery.get("index", {}).get("search_id")
+                    if arguments.get("source") == "git-head":
+                        git_files = bind_review_git_head(self.workspace, upstream_record)
                 request = await asyncio.to_thread(
                     prepare_review, host, arguments, plan["model"], discovery=discovery, expected_revisions=pins,
                     profile=plan.get("swarm_review"), review_roles=plan.get("review_roles"),
                     review_routes=plan.get("review_routes"),
                     review_engines=plan.get("review_engines"),
+                    git_files=git_files,
                 )
             elif tool == PRESENT:
                 request = await asyncio.to_thread(prepare_present, host, arguments)

@@ -791,7 +791,8 @@ class RecordedWorkerTurn(CodingReceipts):
         if self.review_invalidation is not None:
             return False
         approved = self.worker.workflow_review_file
-        if approved is None or self.inflight is not None or (latest := self._last_numbered_review_read()) is None:
+        if (approved is None or "git" in approved or self.inflight is not None
+                or (latest := self._last_numbered_review_read()) is None):
             return True
         proof, source = latest
         if source != approved:

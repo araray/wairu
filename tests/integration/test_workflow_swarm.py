@@ -24,6 +24,7 @@ from wairu.sessions.workflow_plan import (
     SWARM_ENGINE_PLAN_VERSION,
     SWARM_ROLE_PLAN_VERSION,
     SWARM_ROUTE_PLAN_VERSION,
+    SWARM_SOURCE_PLAN_VERSION,
 )
 
 RITUAL = """\
@@ -308,6 +309,141 @@ def test_workflow_recovers_a_pending_review_with_the_original_engine_and_file(tm
     timeline = cli("swarm", "timeline", batch, "--member", "2")
     phases = [entry for entry in timeline["worker_events"] if entry["kind"] == "attempt.started"]
     assert len(phases) == 3 and [entry["generation"] for entry in phases] == [1, 1, 2]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+def test_workflow_reviews_committed_git_head_after_checkout_changes(tmp_path):
+    from benchmarks import replacement as fixture
+    from tests.unit.test_workflow_git import git
+    from wairu.sessions.swarm_reads import inspect_read_evidence, read_receipts, worker_read_quote
+
+    pytest.importorskip("openai")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    git(workspace, "init", "--quiet")
+    git(workspace, "config", "user.name", "Workflow Fixture")
+    git(workspace, "config", "user.email", "fixture@example.invalid")
+    sources = {"left.txt": "LEFT_MARKER", "right.txt": "RIGHT_MARKER"}
+    for path in sources:
+        (workspace / path).write_text("Base\n")
+    git(workspace, "add", ".")
+    git(workspace, "commit", "-qm", "Base")
+    base = git(workspace, "rev-parse", "HEAD")
+    for path, marker in sources.items():
+        (workspace / path).write_text(marker + "\n")
+    git(workspace, "commit", "-qam", "Review these bytes")
+    head = git(workspace, "rev-parse", "HEAD")
+    (workspace / "report.txt").write_text("Pending\n")
+
+    overlay = tmp_path / "grimoire"
+    (overlay / "rituals").mkdir(parents=True)
+    (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (overlay / "rituals" / "review.ritual.yaml").write_text(
+        RITUAL.replace("steps:\n", f"""steps:
+  - id: changes
+    wairu:
+      tool: git.changed_files
+      arguments: {{base: "{base}", head: "{head}"}}
+      exports: [files]
+""").replace("        items: [left.txt, right.txt]", """        items: {step: changes, output: files}
+        source: {input: source}
+        member_engines: [lite, darwin]""")
+    )
+    launcher = tmp_path / "wairu"
+    launcher.write_text(f"#!{sys.executable}\n{CLI}")
+    launcher.chmod(0o700)
+    inputs = tmp_path / "inputs.json"
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.calls = dict.fromkeys(sources, 0)
+
+        def answer(self, body):
+            messages = body["messages"]
+            text = "\n".join(row.get("content") or "" for row in messages)
+            assert "LOCAL_ONLY" not in text
+            [path] = [path for path in sources if path in text]
+            self.calls[path] += 1
+            choices = [tool["function"]["name"] for tool in body.get("tools", [])]
+            if path == "right.txt" and self.calls[path] == 1:
+                assert not choices
+                return "Plan:\n1. Read the assigned file.\n2. Report the marker."
+            if self.calls[path] == (1 if path == "left.txt" else 2):
+                assert choices == ["read_file_lines"]
+                return f"read-{path}", "read_file_lines", {"path": path, "tail_lines": 1}
+            [page] = [row["content"] for row in messages
+                      if row["role"] == "tool" and sources[path] in row["content"]]
+            assert json.loads(page)["workflow_git"]["head"] == head
+            return ("Final Answer: " if path == "right.txt" else "") + "Verified the Git blob. GOAL_COMPLETE"
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = Path(flags[1])
+        config.write_text(config.read_text() + (
+            f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n"
+            '[wairu.swarm_darwin]\nplanning_mode="first"\n'
+        ))
+
+        def cli(*args, fault=None, status=0):
+            child = {**env, **({"SWARM_CUT": fault} if fault else {})}
+            code, expired, stdout, stderr = fixture.invoke(launcher, [*flags[:2], *args], child, workspace, 60)
+            assert not expired and code == status and not script.failures, (stdout, stderr, script.failures)
+            return json.loads(stdout) if stdout and not fault else None
+
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "180")["budget_id"]
+
+        def open_run(mode):
+            inputs.write_text(json.dumps({"source": mode}))
+            return cli("workflow", "open", "team/review", "--inputs", str(inputs), "--budget", budget,
+                       "--model-tokens", "180", "--model-route", f"deepseek:{fixture.MODEL}?effort=none")
+
+        (workspace / "left.txt").write_text("LOCAL_ONLY\n")
+        live = cli("workflow", "run", open_run("worktree")["id"], status=1)
+        assert "differs from its committed Git revision" in live["steps"]["review"]["reason"]
+        assert not script.requests
+
+        run = open_run("git-head")
+        assert run["plan"]["version"] == SWARM_SOURCE_PLAN_VERSION
+        offer = cli("workflow", "run", run["id"])["steps"]["review"]
+        assert offer["state"] == "awaiting_approval"
+        assert [row["git"]["head"] for row in offer["request"]["review"]["files"]] == [head, head]
+        if importlib.util.find_spec("avui") is not None:
+            from tests.unit.test_avui_app import run_terminal_case
+
+            run_terminal_case(
+                [str(launcher), *flags[:2], "workflow", "attach", run["id"]],
+                {**env, "TERM": "xterm-256color"},
+                [(b"Awaiting approval", b"\x1b[Ba"), (f"Committed Git head {head}".encode(), b"\x11")],
+                cwd=workspace, dimensions=(28, 100), line_input=False, visible=True,
+            )
+        (workspace / "right.txt").unlink()
+        git(workspace, "commit", "-qam", "Advance the checkout")
+        cli("workflow", "decide", run["id"], offer["approval"], "approve")
+        cli("workflow", "run", run["id"], fault="hosted_reply", status=-signal.SIGKILL)
+        assert script.calls == {"left.txt": 2, "right.txt": 2}
+        cli("workflow", "run", run["id"], fault="after_seal", status=-signal.SIGKILL)
+        assert script.calls == {"left.txt": 2, "right.txt": 3}
+
+    result = cli("workflow", "run", run["id"])["steps"]
+    assert result["review"]["recovery"] == "sealed_swarm"
+    members = json.loads(result["review"]["outputs"]["text"])
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    for ordinal, (row, path) in enumerate(zip(members, sources, strict=True), 1):
+        source = {"head": head, "blob": git(workspace, "rev-parse", f"{head}:{path}")}
+        assert row["ok"] and row["git"] == source
+        [receipt] = read_receipts(journal, str(workspace), offer["call_id"], member=ordinal)
+        assert receipt["confirmation"] and receipt["workflow_git"] == source
+        assert row["read_receipts"] == [receipt["id"]]
+        quote = worker_read_quote(inspect_read_evidence(journal, str(workspace), offer["call_id"], receipt["id"]))
+        assert f"Git head commit {head}" in quote and sources[path] in quote and "LOCAL_ONLY" not in quote
+    assert result["save"]["state"] == "awaiting_approval"
+    assert not (workspace / "right.txt").exists() and (workspace / "left.txt").read_text() == "LOCAL_ONLY\n"
+    attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+    assert len(attempts) == 5 and all(row["state"] == "settled" for row in attempts)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")

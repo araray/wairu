@@ -1518,7 +1518,8 @@ async def run_darwin_worker(dispatcher, receipts):
         if (source is not None or definition.name != "read_file_lines"
                 or not _is_builtin_file_reader(definition) or definition.requires_approval
                 or not isinstance(scope, _ReviewFile)
-                or str(scope.path) != expected["path"] or scope.read_revision != expected["revision"]):
+                or str(scope.path) != expected["path"] or scope.read_revision != expected["revision"]
+                or scope.git_source != expected.get("git")):
             raise UnsettledTurn("tool_denied", "The approved Darwin review reader or file revision changed")
     tools = convert_tools_to_llmcore([
         td for td, _ in entries if td.name in _TOOLS and dispatcher._is_tool_allowed(td.name)

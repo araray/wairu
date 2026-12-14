@@ -46,6 +46,7 @@ SWARM_BUDGET_WAIT_PLAN_VERSION = 18
 SWARM_ROLE_PLAN_VERSION = 19
 SWARM_ROUTE_PLAN_VERSION = 20
 SWARM_ENGINE_PLAN_VERSION = 21
+SWARM_SOURCE_PLAN_VERSION = 22
 COLLECTION_OUTPUTS = {"count": int, "items": list, "text": str}
 MAX_MAPPED_ITEMS = 16
 MAX_MAPPED_CALLS = 128
@@ -93,8 +94,9 @@ REVIEW_ARGUMENTS = {
     "member_routes": {"type": "array"},
     "engine": {"type": "string"},
     "member_engines": {"type": "array"},
+    "source": {"type": "string"},
 }
-REVIEW_SELECTORS = {"role", "member_roles", "route", "member_routes", "engine", "member_engines"}
+REVIEW_SELECTORS = {"role", "member_roles", "route", "member_routes", "engine", "member_engines", "source"}
 PRESENT_ARGUMENTS = {
     "path": {"type": "string", "required": True},
     "label": {"type": "string"},
@@ -296,6 +298,7 @@ def plan_version(
         if REVIEW not in tools or not model or not isinstance(review_routes, dict) or not review_routes:
             raise ValueError("Workflow reviewer routes require pinned model grants")
     engine_steps = any(step["tool"] == REVIEW and {"engine", "member_engines"} & step["arguments"].keys() for step in steps)
+    source_steps = any(step["tool"] == REVIEW and "source" in step["arguments"] for step in steps)
     if engine_steps or review_engines is not None:
         if (not engine_steps or not model or not isinstance(review_engines, dict)
                 or "lite" not in review_engines or review_engines["lite"] is not None
@@ -305,7 +308,9 @@ def plan_version(
                     or review_engines["darwin"].get("workflow_reader") is not True
                 ))):
             raise ValueError("Workflow reviewer engines require pinned engine bindings")
-        return SWARM_ENGINE_PLAN_VERSION
+        return SWARM_SOURCE_PLAN_VERSION if source_steps else SWARM_ENGINE_PLAN_VERSION
+    if source_steps:
+        return SWARM_SOURCE_PLAN_VERSION
     if review_routes is not None:
         return SWARM_ROUTE_PLAN_VERSION
     if role_steps:
@@ -469,6 +474,18 @@ def compile_workflow(
         if "for_each" in step:
             _discovery_roster(step["for_each"], graph, dependencies)
         if step["tool"] == REVIEW:
+            if "source" in step["arguments"]:
+                mode = step["arguments"]["source"]
+                if isinstance(mode, dict) and set(mode) == {"input"}:
+                    _value_type(mode, inputs, graph, dependencies)
+                    mode = bound_value(mode, inputs, {})
+                if mode not in ("worktree", "git-head"):
+                    raise ValueError("A workflow review source must be worktree or git-head")
+                roster = step["arguments"]["items"]
+                if mode == "git-head":
+                    _discovery_roster(roster, graph, dependencies)
+                    if graph[roster["step"]]["tool"] != GIT_CHANGED:
+                        raise ValueError("A git-head review requires a git.changed_files roster")
             for field in ("role", "route", "engine"):
                 choices = _review_selectors(step["arguments"], inputs, graph, dependencies, review_limit, field=field)
                 if choices is not None:

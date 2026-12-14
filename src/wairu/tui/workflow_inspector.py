@@ -136,6 +136,8 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
             lines.append(
                 f"Member {member['ordinal']} · {member['item']} · {member_state} · {reads} confirmed reads"
             )
+            if git := member.get("git"):
+                lines.append(f"Git head {git['head']} · blob {git['blob']}")
             result = member.get("result") or member
             if (summary := result.get("summary")) and summary != WORKFLOW_REVIEW_REVISION_NOTICE:
                 lines.append(summary[:512])
@@ -200,6 +202,8 @@ def _approval_body(step: str, tool: str, record: dict) -> str:
                 heading += f"\n{engine} · {seats} {'reviewer' if seats == 1 else 'reviewers'}"
         if discovery := review.get("discovery"):
             heading += f"\n{count} discovered files from {discovery['step']}"
+        if review["files"] and (git := review["files"][0].get("git")):
+            heading += f"\nCommitted Git head {git['head']}"
     for seat, role in request.get("council", {}).get("roster", {}).get("voter_roles", {}).items():
         heading += f"\n{seat} · {role['name']} {role['version']}"
     if request.get("require_recommendation"):

@@ -95,6 +95,38 @@ def _blob_revision(blob, content):
     return byte_revision(content)
 
 
+def bind_review_git_head(workspace, record):
+    """Select exact Git blobs from the succeeded workflow roster."""
+    collection = record.get("collection") or {}
+    if record.get("state") != "succeeded" or collection.get("schema") != GIT_ROSTER_SCHEMA:
+        raise ValueError("A git-head review requires a settled git.changed_files roster")
+    arguments = record["request"]["arguments"]
+    return [
+        {
+            "path": str(Path(workspace) / item["path"]), "revision": item["revision"],
+            "git": {
+                "repository": arguments["repository"], "git_dir": arguments["git_dir"],
+                "head": collection["head"], "blob": item["blob"],
+            },
+        }
+        for item in collection["items"]
+    ]
+
+
+async def read_review_git_blob(source, revision):
+    """Verify the approved object without opening any working-tree file."""
+    repo = Path(source["repository"])
+    if await _checkout(repo) != {"repository": source["repository"], "git_dir": source["git_dir"]}:
+        raise ValueError("The approved Git checkout changed")
+    blob = source["blob"]
+    if not _OID.fullmatch(blob):
+        raise ValueError("Invalid approved Git blob identifier")
+    content = await read_git_output(repo, "cat-file", "blob", blob, limit=SOURCE_LIMIT)
+    if _blob_revision(blob, content) != revision:
+        raise ValueError("The numbered read differs from the approved Git blob")
+    return content
+
+
 async def discover_git_files(host, *, path, base, head, repository, git_dir):
     """Project regular head blobs and pin their full byte revisions."""
     scope, repo = Path(path), Path(repository)

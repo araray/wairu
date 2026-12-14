@@ -9,6 +9,7 @@ import json
 import re
 from collections import deque
 from dataclasses import dataclass
+from io import BytesIO
 from os import fstat
 from pathlib import Path
 from threading import Event
@@ -165,15 +166,15 @@ def _tail_result(path: str, revision: str, total: int, count: int, lines: list[s
 
 def read_line_page(
     path: Path, offset: int, limit: int, column: int, expected: str, budget: int, stop: Event, *, tail_lines: int = 0,
-    approved_revision: bool = False,
+    approved_revision: bool = False, content: bytes | None = None,
 ) -> dict:
     """Read one display page and fingerprint its entire input on the same descriptor."""
     request = LinePageRequest(offset, limit, column, expected, budget, tail_lines, approved_revision)
-    [page] = read_line_pages(path, [request], stop)
+    [page] = read_line_pages(path, [request], stop, content=content)
     return page
 
 
-def read_line_pages(path: Path, requests: list[LinePageRequest], stop: Event) -> list[dict]:
+def read_line_pages(path: Path, requests: list[LinePageRequest], stop: Event, *, content: bytes | None = None) -> list[dict]:
     """Read independent bounded pages from a single verified traversal of one file."""
     digest = hashlib.sha256()
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -184,8 +185,8 @@ def read_line_pages(path: Path, requests: list[LinePageRequest], stop: Event) ->
     ]
     finished_rows = 0
     open_row = previous_cr = False
-    with path.open("rb") as stream:
-        initial = fstat(stream.fileno())
+    with (path.open("rb") if content is None else BytesIO(content)) as stream:
+        initial = fstat(stream.fileno()) if content is None else None
         scanned = 0
         while True:
             if stop.is_set():
@@ -194,7 +195,7 @@ def read_line_pages(path: Path, requests: list[LinePageRequest], stop: Event) ->
             scanned += len(raw)
             # A growing log may never reach EOF. Some virtual files legitimately
             # report zero size, so require an observed size change before refusing.
-            if scanned > initial.st_size and fstat(stream.fileno()).st_size != initial.st_size:
+            if initial is not None and scanned > initial.st_size and fstat(stream.fileno()).st_size != initial.st_size:
                 return [_revision_error(request, _CHANGED) for request in requests]
             digest.update(raw)
             block = decoder.decode(raw, final=not raw)
@@ -212,13 +213,12 @@ def read_line_pages(path: Path, requests: list[LinePageRequest], stop: Event) ->
                 _add_block_to_pages(pages, block, first, finished_rows, int(open_row))
             if not raw:
                 break
-        final = fstat(stream.fileno())
-        if (initial.st_size, initial.st_mtime_ns, initial.st_ctime_ns) != (
-            final.st_size,
-            final.st_mtime_ns,
-            final.st_ctime_ns,
-        ):
-            return [_revision_error(request, _CHANGED) for request in requests]
+        if initial is not None:
+            final = fstat(stream.fileno())
+            if (initial.st_size, initial.st_mtime_ns, initial.st_ctime_ns) != (
+                final.st_size, final.st_mtime_ns, final.st_ctime_ns,
+            ):
+                return [_revision_error(request, _CHANGED) for request in requests]
     revision = "sha256:" + digest.hexdigest()
     total = finished_rows + int(open_row)
     return [_render_page(path, request, page, revision, total, open_row) for request, page in zip(requests, pages, strict=True)]
@@ -289,6 +289,8 @@ def compact_line_page(page: dict) -> dict | None:
         smaller = _tail_result(page["path"], page["revision"], page["total_lines"], count, lines)
         prior_cap = page.get("next_read", {}).get("max_chars", COMPACT_LINE_PAGE_CHARS)
         smaller["next_read"]["max_chars"] = min(prior_cap, COMPACT_LINE_PAGE_CHARS)
+        if "workflow_git" in page:
+            smaller["workflow_git"] = page["workflow_git"]
         return {**smaller, "compacted": True}
     remaining = COMPACT_LINE_PAGE_CHARS
     lines = []

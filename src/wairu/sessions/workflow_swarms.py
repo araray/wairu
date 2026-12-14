@@ -116,6 +116,7 @@ def prepare_review(
     expected_revisions: dict[str, str] | None = None,
     profile: dict | None = None, review_roles: dict | None = None, review_routes: dict | None = None,
     review_engines: dict | None = None,
+    git_files: list[dict] | None = None,
 ) -> dict:
     from wairu.plugins.swarm import expand_swarm_prompts
 
@@ -134,6 +135,16 @@ def prepare_review(
     wanted = json.dumps(arguments, ensure_ascii=False)
     if len(wanted.encode()) > 16 * 1024:
         raise ValueError("The workflow review description, prompts and files exceed 16 KiB")
+    if arguments.get("source") == "git-head" and git_files is None:
+        raise ValueError("A git-head review requires a settled git.changed_files roster")
+    if git_files is not None:
+        roots = tuple(Path(root) for root in host.files.allowed_dirs)
+        if (len(git_files) != len(items) or any(
+            Path(binding["path"]) != host.root / item
+            or not any(Path(binding["path"]).is_relative_to(root) for root in roots)
+            for binding, item in zip(git_files, items, strict=True)
+        )):
+            raise ValueError("The committed review roster is outside the workflow reader grants")
     routes = [None] * len(items)
     if review_routes is not None:
         default = workflow_member_route(authority)
@@ -177,24 +188,12 @@ def prepare_review(
                 strict=True,
             ), 1)
         ]
+        if git_files is not None:
+            for row, binding in zip(minimum_report, git_files, strict=True):
+                row["git"] = _git_report_source(binding)
         if len(_report_json(minimum_report).encode()) > profile["report_bytes"]:
             raise ValueError("Increase workflow_report_bytes to include every reviewer's file and read receipt")
-    paths = [Path(host.target(str(host.root / item) if discovery else item)) for item in arguments["items"]]
-    if len(set(paths)) != len(paths):
-        raise ValueError("Choose a different file for each workflow reviewer")
-    files = []
-    for item, path in zip(arguments["items"], paths, strict=True):
-        if discovery and path != host.root / item:
-            raise ValueError("A discovered review file changed its resolved path")
-        if not path.is_file() or path.stat().st_size > MAX_REVIEW_FILE_BYTES:
-            raise ValueError("A workflow reviewer requires an existing regular file up to 16 MiB")
-        digest = file_revision(path) if expected_revisions is None else byte_revision(read_workflow_source(path))
-        if digest == "absent":
-            raise ValueError("A workflow review file disappeared during preparation")
-        if expected_revisions is not None and expected_revisions.get(item) != digest:
-            origin = "ranked search" if discovery and "index" in discovery else "committed Git"
-            raise ValueError(f"A workflow review file differs from its {origin} revision: {item!r}")
-        files.append({"path": str(path), "revision": digest})
+    files = _working_review_files(host, items, discovery, expected_revisions) if git_files is None else git_files
     route = read_member_route(routes[0]) if review_routes is not None else workflow_member_route(authority)
     policy = host.swarm_policy if profile is None else {
         "max_parallel": profile["max_parallel"],
@@ -222,6 +221,26 @@ def prepare_review(
             **({"member_engines": engines} if review_engines is not None else {}),
         },
     }
+
+
+def _working_review_files(host, items, discovery, expected_revisions):
+    paths = [Path(host.target(str(host.root / item) if discovery else item)) for item in items]
+    if len(set(paths)) != len(paths):
+        raise ValueError("Choose a different file for each workflow reviewer")
+    files = []
+    for item, path in zip(items, paths, strict=True):
+        if discovery and path != host.root / item:
+            raise ValueError("A discovered review file changed its resolved path")
+        if not path.is_file() or path.stat().st_size > MAX_REVIEW_FILE_BYTES:
+            raise ValueError("A workflow reviewer requires an existing regular file up to 16 MiB")
+        digest = file_revision(path) if expected_revisions is None else byte_revision(read_workflow_source(path))
+        if digest == "absent":
+            raise ValueError("A workflow review file disappeared during preparation")
+        if expected_revisions is not None and expected_revisions.get(item) != digest:
+            origin = "ranked search" if discovery and "index" in discovery else "committed Git"
+            raise ValueError(f"A workflow review file differs from its {origin} revision: {item!r}")
+        files.append({"path": str(path), "revision": digest})
+    return files
 
 
 async def _local_swarm(client, journal, parent, host, review, *, worker_capture=None):
@@ -343,6 +362,10 @@ def _engine_names(engines, count):
     return ["darwin" if binding else "lite" for binding in engines] if engines is not None else [None] * count
 
 
+def _git_report_source(binding):
+    return {key: binding["git"][key] for key in ("head", "blob")}
+
+
 def _member_row(ordinal, identifier, item, ok, proofs, summary, packet, route, engine):
     text = summary.encode()
     row = {
@@ -394,6 +417,7 @@ def _report(journal, workspace, review, sealed, recovered):
     for member in sorted(sealed.get("members", []), key=lambda row: row["ordinal"]):
         ordinal = member["ordinal"]
         binding = review["files"][ordinal - 1]
+        git = _git_report_source(binding) if "git" in binding else None
         role = roles["role_bindings"].get(roles["member_roles"][ordinal - 1]) if roles else None
         source = Path(binding["path"]).relative_to(workspace).as_posix()
         reads = read_receipts(journal, workspace, batch, member=member["ordinal"], limit=_READ_RECEIPT_LIMIT)
@@ -403,10 +427,14 @@ def _report(journal, workspace, review, sealed, recovered):
             if row["confirmation"]
             and row["source"] == source
             and row["revision"] == binding["revision"]
+            and row.get("workflow_git") == git
         ]
-        members.append(_member_row(ordinal, member["id"], member["item"],
-                                   bool(member.get("ok") and proofs), proofs, str(member.get("summary", "")), role,
-                                   routes[ordinal - 1] if routes is not None else None, engines[ordinal - 1]))
+        row = _member_row(ordinal, member["id"], member["item"],
+                          bool(member.get("ok") and proofs), proofs, str(member.get("summary", "")), role,
+                          routes[ordinal - 1] if routes is not None else None, engines[ordinal - 1])
+        if git:
+            row["git"] = git
+        members.append(row)
     limit = review.get("report_bytes", DEFAULT_REPORT_BYTES)
     text = _report_json(members)
     if "report_bytes" in review and len(text.encode()) > limit:
