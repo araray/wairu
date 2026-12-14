@@ -5766,7 +5766,9 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
             assert "reader=pool:review" in args and "--guarded-stream" in args
         assert host.composer.tree.focused_widget is host.composer and not calls
         assert host.composer.submit()
-        await until(lambda: any("Recommendation" in b.content for b in host.model.blocks))
+        assert host.turn is not None
+        await asyncio.wait_for(asyncio.shield(host.turn), 60)
+        assert any("Recommendation" in block.content for block in host.model.blocks)
         [row] = cli(["council", "list"])
         memo = cli(["council", "show", row["id"]])
         assert memo["question"] == question and memo["options"] == ["A", "B"]
