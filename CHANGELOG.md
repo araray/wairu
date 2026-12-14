@@ -4,11 +4,12 @@ All notable changes to wairu are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); wairu adheres to semantic
 versioning.
 
-## [0.3.1] — First release on PyPI
+## [0.3.1] — Library floors and the PyPI install in the README
 
 ### Changed
-- **Wairu is published on PyPI as `wairu`.** Install it with
-  `pip install wairu`.
+- **The README installs the released version from PyPI** with
+  `pip install wairu`, and no longer says that the repository is
+  private.
 - **The libraries are required by their PyPI names and at the releases
   that provide what Wairu uses:** `namandu-llmcore>=0.55.0`,
   `namandu-confy>=0.4.5` and `namandu-grimoire>=0.4.3,<0.5`. With older
@@ -21,11 +22,10 @@ versioning.
 - The pinned preview (`deploy/preview.py`) builds confy, grimoire and
   llmcore from the commits released as 0.4.5, 0.4.3 and 0.55.0.
 
-This release also contains everything under 0.3.0 below, which was never
-published, and the work on `main` since then, which this file does not
-list.
+## [0.3.0] — 2026-12-14 (Grimoire unification)
 
-## [Unreleased] — 0.3.0 (Grimoire unification)
+The first release on PyPI, built from commit `9688b9bc` (tag `v0.3.0`).
+It also contains work on `main` that this section does not list.
 
 Grimoire becomes wairu's single control plane for prompts and tool
 contracts (Phase 3 of the Darwin/Grimoire overhaul).
