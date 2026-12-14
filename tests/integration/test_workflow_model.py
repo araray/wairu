@@ -55,6 +55,10 @@ async def cut_reply(self, command, kind, body, **kwargs):
     sequence = await record(self, command, kind, body, **kwargs)
     if cut == "after_retry" and kind == "step.model_retry_authorized":
         os.killpg(os.getpid(), signal.SIGKILL)
+    if cut == "after_resend_denial" and kind == "step.recovery_pending" and body.get("step") == "ask":
+        service = body["service"]
+        if service["attempt_number"] == 2 and "budget_denial" in service:
+            os.killpg(os.getpid(), signal.SIGKILL)
     return sequence
 
 poll = RouteScheduler.poll
@@ -80,9 +84,19 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery across process cuts")
-def test_workflow_model_recovers_a_selected_resend_without_replacing_the_original_charge(tmp_path):
+@pytest.mark.parametrize("funded_cut", [
+    pytest.param(None, id="manual"),
+    pytest.param("after_reply", id="budget-saved-reply"),
+    pytest.param("after_admission", id="budget-unconfirmed"),
+])
+def test_workflow_model_recovers_a_selected_resend_without_replacing_the_original_charge(tmp_path, funded_cut):
     from benchmarks import replacement as fixture
+    from llmcore.routing.reservations import SpendQuote
     from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.schedule_rules import format_due
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.workflow_schedules import WorkflowSchedules
+    from wairu.sessions.workflows import Workflows
 
     workspace, grimoire = tmp_path / "workspace", tmp_path / "grimoire"
     workspace.mkdir()
@@ -123,7 +137,7 @@ def test_workflow_model_recovers_a_selected_resend_without_replacing_the_origina
         config = Path(flags[1])
         config.write_text(config.read_text() + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n")
 
-        def cli(*args, status=0, cut=None, wire=False):
+        def cli(*args, status=0, cut=None, wire=False, raw=False):
             child = {**env}
             if cut:
                 child["MODEL_CUT"] = cut
@@ -131,12 +145,21 @@ def test_workflow_model_recovers_a_selected_resend_without_replacing_the_origina
                 child["MODEL_WIRE_PID"] = str(pid)
             code, expired, out, err = fixture.invoke(harness, [*flags[:2], *args], child, workspace, 120)
             assert not expired and code == status and not script.failures, (out, err, code, script.failures)
-            return json.loads(out) if out and status in {0, 1} else None
+            return out.decode() if raw else json.loads(out) if out and status in {0, 1} else None
 
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "80")["budget_id"]
-        run = cli("workflow", "open", "team/summarize", "--budget", budget,
-                  "--model-route", f"deepseek:{fixture.MODEL}?effort=high")["id"]
-        offer = cli("workflow", "run", run)["steps"]["ask"]
+        choices = ("team/summarize", "--budget", budget, "--model-route", f"deepseek:{fixture.MODEL}?effort=high")
+        worker = ("workflow", "schedule", "worker", "--once")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        schedules = WorkflowSchedules(Workflows(journal, workspace))
+        if funded_cut:
+            cli("workflow", "schedule", "create", *choices, "--at", format_due(int(time.time()) - 1))
+            opened = cli(*worker)
+            run, offer = opened["id"], opened["steps"]["ask"]
+        else:
+            run = cli("workflow", "open", *choices)["id"]
+            offer = cli("workflow", "run", run)["steps"]["ask"]
         cli("workflow", "decide", run, offer["approval"], "approve")
         cli("workflow", "run", run, *tracing, wire=True, status=-signal.SIGKILL)
         parked = cli("workflow", "run", run, status=1)
@@ -147,7 +170,7 @@ def test_workflow_model_recovers_a_selected_resend_without_replacing_the_origina
         assert original["retry_number"] == 1 and original["spend_state"] == "started"
         snapshot = cli("workflow", "watch", run, "--step", "ask", "--once", "--json")["steps"][0]
         assert snapshot["model_recovery"] == original
-        if importlib.util.find_spec("avui") is not None:
+        if not funded_cut and importlib.util.find_spec("avui") is not None:
             from tests.unit.test_avui_app import run_terminal_case
 
             run_terminal_case(
@@ -165,30 +188,77 @@ def test_workflow_model_recovers_a_selected_resend_without_replacing_the_origina
         assert authorized["attempt_number"] == 2 and authorized["retry_number"] == 1
         assert authorized["spend_state"] is None and len(script.requests) == 1
 
-        enrolled = config.read_text()
-        config.write_text(enrolled.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
-        refused = cli("workflow", "run", run, *retry, status=1)["steps"]["ask"]
-        assert refused["reason"] == "model_destination_changed"
-        assert len(script.requests) == 1
-        config.write_text(enrolled)
-        evidence.write_text("Workspace text changed after approval.\n")
-        cli("workflow", "run", run, *retry, *tracing, cut="after_reply", status=-signal.SIGKILL)
-        assert len(script.requests) == 2
+        if funded_cut:
+            held_by_peer = ledger.status(budget)["available"] - 1_000
+            ledger.reserve(budget, "background", "hold",
+                           SpendQuote("fixture", "background", "fixture", held_by_peer, 1, 1, 0))
+            assert schedules.due(int(time.time())) == []
+            cli("workflow", "run", run, *retry, cut="after_resend_denial", status=-signal.SIGKILL)
+            assert len(schedules.due(int(time.time()))) == 1
+            waiting = cli(*worker)
+            waiting_step = waiting["steps"]["ask"]
+            denial = waiting_step["service"]["budget_denial"]
+            assert waiting["yielded"].get("waiting_budget_funds") == {budget: denial["required_nusd"]}
+            assert waiting_step["reason"] == "model_budget_wait" and denial["available_nusd"] == 1_000
+            assert waiting_step["service"] == {**authorized, "budget_denial": denial}
+            assert schedules.due(int(time.time())) == [] and len(script.requests) == 1
+            assert "Resend authorized for attempt 1" in cli(
+                "workflow", "watch", run, "--step", "ask", "--once", raw=True,
+            )
+            if funded_cut == "after_reply" and importlib.util.find_spec("avui") is not None:
+                from tests.unit.test_avui_app import run_terminal_case
 
-    finished = cli("workflow", "run", run)
+                run_terminal_case(
+                    [str(harness), *flags[:2], "workflow", "attach", run], {**env, "TERM": "xterm-256color"},
+                    [(b"Recovery pending", b"\x1b[B"),
+                     ((b"Resend authorized for attempt 1", b"Available $0.000001"), b"\x11")],
+                    cwd=workspace, dimensions=(31, 114), line_input=False, visible=True,
+                )
+            ledger.extend(budget, 10**9 + 1_000)
+            rechecked = cli(*worker)["steps"]["ask"]["service"]
+            assert rechecked["attempt"] == authorized["attempt"] and rechecked["budget_denial"]["available_nusd"] == 2_000
+            assert schedules.due(int(time.time())) == [] and len(script.requests) == 1
+            assert len(ledger.status(budget, attempts=True)["attempts"]) == 2
+            evidence.write_text("Workspace text changed after approval.\n")
+            ledger.transition_reserved(budget, "background", "hold", release=True)
+            assert len(schedules.due(int(time.time()))) == 1
+            cli(*worker, *tracing, cut=funded_cut, status=-signal.SIGKILL)
+            assert len(schedules.due(int(time.time()))) == 1
+            assert len(script.requests) == (1 if funded_cut == "after_admission" else 2)
+        else:
+            enrolled = config.read_text()
+            config.write_text(enrolled.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
+            refused = cli("workflow", "run", run, *retry, status=1)["steps"]["ask"]
+            assert refused["reason"] == "model_destination_changed"
+            assert len(script.requests) == 1
+            config.write_text(enrolled)
+            evidence.write_text("Workspace text changed after approval.\n")
+            cli("workflow", "run", run, *retry, *tracing, cut="after_reply", status=-signal.SIGKILL)
+            assert len(script.requests) == 2
+
+    finished = cli(*worker) if funded_cut else cli("workflow", "run", run)
     result = finished["steps"]["ask"]
+    attempts = [row for row in cli("budget", "show", budget, "--attempts")["attempts"] if row["id"] != "hold"]
+    assert attempts[0] == held and len(attempts) == 2 and attempts[1]["owner"] == held["owner"]
+    events = list(journal.replay(str(workspace), "workflow", run))
+    [authorization] = [row for row in events if row["kind"] == "step.model_retry_authorized"]
+    assert result["model_attempt"]["sequence"] == authorization["seq"]
+    assert schedules.due(int(time.time())) == []
+    if funded_cut == "after_admission":
+        assert result["state"] == "running" and result["reason"] == "model_reply_missing"
+        assert result["service"] == {
+            **authorized, "spend_state": "started", "retry_number": 2,
+        }
+        assert attempts[1]["state"] == "started" and len(script.requests) == 1
+        assert finished["steps"]["write"]["state"] == "pending" and note.read_text() == "Pending\n"
+        return
+
     assert result["state"] == "succeeded" and result["recovery"] == "saved_completion"
     assert result["service"]["attempt"] == authorized["attempt"]
     assert result["outputs"]["text"] == "Verified gate."
     assert finished["steps"]["write"]["state"] == "awaiting_approval" and note.read_text() == "Pending\n"
-    attempts = cli("budget", "show", budget, "--attempts")["attempts"]
-    assert attempts[0] == held and len(attempts) == 2 and attempts[1]["state"] == "settled"
-    assert attempts[1]["owner"] == held["owner"]
-    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
-    events = list(journal.replay(str(workspace), "workflow", run))
-    [authorization] = [row for row in events if row["kind"] == "step.model_retry_authorized"]
+    assert attempts[1]["state"] == "settled"
     [start] = [row for row in events if row["kind"] == "step.started" and row["body"]["step"] == "ask"]
-    assert result["model_attempt"]["sequence"] == authorization["seq"]
     traces = cli("workflow", "traces", run, "ask")["captures"]
     assert len(traces) == 2 and all(entry["state"] == "available" for entry in traces)
     assert [entry["start_sequence"] for entry in traces] == [

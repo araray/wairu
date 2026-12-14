@@ -10192,17 +10192,17 @@ wairu workflow run "$run" --retry-model summarize:1
 The resend keeps the original instruction, evidence, route, output cap,
 and workspace or item budget. It creates a separate completion and
 spending entry. If the process stops after authorizing the resend and
-before spending admission, use the same command to continue it. A saved
-verified reply takes precedence over a resend.
+before recording a budget refusal or admitting the request, use the same
+command to continue it. A saved verified reply takes precedence.
 
-When the shared budget cannot reserve an initial request, the model
-step keeps its approval and waits for funds. The watch and terminal
+When the shared budget refuses an initial request or an authorized
+resend before admission, the model step keeps its approval and waits
+for funds if the request fits any remaining item cap. Watch and AVUI
 show the required reservation, available funds, holds, settled spend
-and limit. Run the workflow again when funds are available. After a
-USD increase through `wairu budget extend BUDGET --usd NEW_TOTAL`,
-the schedule worker can resume that same occurrence. A fixed item
-cap still applies. An authorized resend that was refused before
-admission keeps its last denial and its explicit retry command.
+and limit. Run the workflow again once funds are available. For
+scheduled workflows, a budget increase through
+`wairu budget extend BUDGET --usd NEW_TOTAL` or released funds can wake
+the worker. It resumes the exact waiting attempt.
 
 Use `wairu workflow watch "$run" --step summarize` to see the approved
 model request's route, prepared message and tool counts, estimated input

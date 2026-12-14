@@ -801,11 +801,13 @@ class BudgetLedger:
             (budget, owner, len(descendants), descendants),
         ).fetchone() is not None
 
-    def can_wait_unadmitted_in(self, db, budget, owner, denial) -> bool:
+    def can_wait_unadmitted_in(self, db, budget, owner, denial, *, attempt: str | None = None) -> bool:
         """Check whether a workspace refusal can be revisited without resending a paid request."""
         if not valid_budget_denial(denial) or denial["scope"] != "workspace":
             return False
-        if self.has_request_attempts_in(db, budget, owner):
+        admitted = (self.has_request_attempts_in(db, budget, owner) if attempt is None
+                    else self.attempt_state_in(db, budget, owner, attempt) is not None)
+        if admitted:
             return False
         if self.owner_limit is None:
             return True

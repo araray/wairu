@@ -213,6 +213,23 @@ def test_workspace_wait_requires_an_unsent_request_and_remaining_item_funds(tmp_
         assert not item.can_wait_unadmitted_in(db, budget, "council/second", denial)
 
 
+def test_workspace_wait_for_an_exact_model_resend_counts_the_original_hold(tmp_path):
+    store = ledger(tmp_path)
+    owner = "workflow/run/item"
+    budget = store.create(40, 5)
+    store.reserve(budget, owner, "original", Quote(), dispatch=True)
+    with pytest.raises(ValueError) as refusal:
+        store.reserve(budget, owner, "replacement", Quote(), dispatch=True)
+    denial = budget_denial(refusal.value)
+
+    fits = BudgetLedger(store.journal, store.workspace, owner_limit=(owner, 70))
+    short = BudgetLedger(store.journal, store.workspace, owner_limit=(owner, 69))
+    with store.journal.transaction() as db:
+        assert fits.can_wait_unadmitted_in(db, budget, owner, denial, attempt="replacement")
+        assert not fits.can_wait_unadmitted_in(db, budget, owner, denial, attempt="original")
+        assert not short.can_wait_unadmitted_in(db, budget, owner, denial, attempt="replacement")
+
+
 def test_saved_pool_ballot_must_match_the_charged_offer():
     from wairu.sessions.council_text_recovery import _check_reply
 

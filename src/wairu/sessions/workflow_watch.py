@@ -15,6 +15,7 @@ from wairu.sessions.swarm_trace_watch import SwarmTraceWatch
 from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
 from wairu.sessions.trace_catalog import workflow_model_captures_in
 from wairu.sessions.workflow_council_binding import council_workflow_receipts
+from wairu.sessions.workflow_model_recovery import MODEL_BUDGET_WAIT
 from wairu.sessions.workflow_model_observation import (
     format_workflow_model_activity,
     workflow_model_activity_in,
@@ -242,7 +243,10 @@ def format_workflow_watch(record):
                                                      else "awaiting admission")
             lines.append(f"    Model attempt {recovery['attempt_number']} · spend {spending}")
             if retry := recovery.get("retry_number"):
-                lines.append(f"    Use --retry-model {row['step']}:{retry} to authorize or resume a resend.")
+                if row.get("reason") == MODEL_BUDGET_WAIT:
+                    lines.append(f"    Resend authorized for attempt {retry} · waiting for shared budget funds")
+                else:
+                    lines.append(f"    Use --retry-model {row['step']}:{retry} to authorize or resume a resend.")
         if denial := row.get("budget_denial"):
             lines.append("    " + format_budget_denial(denial))
         if activity := row.get("model_activity"):

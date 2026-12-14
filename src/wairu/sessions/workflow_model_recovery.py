@@ -27,7 +27,7 @@ def model_retry_number(record):
 
 
 def waiting_model_budget(record):
-    """Return the budget, observed cap and required funds for an initial request."""
+    """Return the budget, observed cap and required funds for the parked attempt."""
     if record.get("reason") == MODEL_BUDGET_WAIT and record.get("recovery_pending"):
         denial = record["service"]["budget_denial"]
         return record["request"]["model"]["budget"], denial["limit_nusd"], denial["required_nusd"]
@@ -71,7 +71,10 @@ async def run_workflow_model(client_factory, writer, step, record, *, recovering
     active = record.get("model_attempt", initial)
     grant = record.get("search_grant")
     budget, owner = request["model"]["budget"], f"workflow/{writer.id}/{call}"
-    ledger = BudgetLedger(writer.journal, writer.workspace)
+    item = request.get("item")
+    ledger = BudgetLedger(
+        writer.journal, writer.workspace, owner_limit=(owner, item["max_spend_nusd"]) if item else None,
+    )
 
     def check_search(db):
         if grant:
@@ -112,6 +115,10 @@ async def run_workflow_model(client_factory, writer, step, record, *, recovering
         return result
 
     resumed = active["number"] > 1 and retry == active["number"] - 1
+    if active["number"] > 1 and retry is None and (waiting := waiting_model_budget(record)):
+        _, limit, required = waiting
+        balance = await asyncio.to_thread(ledger.status, budget)
+        resumed = balance["limit"] > limit or balance["available"] >= required
     outcome = await drive(active, send=active["number"] == 1 or resumed)
     if "service" in outcome:
         return outcome
@@ -140,12 +147,13 @@ async def run_workflow_model(client_factory, writer, step, record, *, recovering
     if await search_revoked(outcome):
         return revoked_result(state)
     denial = outcome.get("budget_denial")
-    item = request.get("item")
-    waiting_for_budget = (
-        active["number"] == 1 and state is None and valid_budget_denial(denial)
-        and denial["scope"] == "workspace"
-        and (item is None or denial["required_nusd"] <= item["max_spend_nusd"])
-    )
+
+    def may_wait():
+        with writer.journal.transaction() as db:
+            db.execute("BEGIN")
+            return ledger.can_wait_unadmitted_in(db, budget, owner, denial, attempt=active["attempt"])
+
+    waiting_for_budget = state is None and denial is not None and await asyncio.to_thread(may_wait)
     if waiting_for_budget or (outcome["state"] == "unconfirmed" and state in _UNRESOLVED) or (
         active["number"] > 1 and state is None
     ):
@@ -158,7 +166,7 @@ async def run_workflow_model(client_factory, writer, step, record, *, recovering
         reason = MODEL_BUDGET_WAIT if waiting_for_budget else outcome["reason"]
         previous = record.get("service", {})
         if (reason in {"model_reply_missing", "model_retry_not_dispatched"}
-                and previous.get("attempt") == active["attempt"]):
+                and previous.get("attempt") == active["attempt"] and previous.get("spend_state") == state):
             reason = record.get("reason", reason)
             denial = previous.get("budget_denial")
         if valid_budget_denial(denial):

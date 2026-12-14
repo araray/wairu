@@ -37,6 +37,7 @@ from wairu.sessions.schedule_rules import format_due
 from wairu.sessions.spending import format_usd
 from wairu.sessions.tool_artifacts import ArtifactExpired
 from wairu.sessions.trace_follow import start_trace_follow
+from wairu.sessions.workflow_model_recovery import MODEL_BUDGET_WAIT
 from wairu.sessions.workflow_plan import COUNCIL, PATCH, REVIEW
 from wairu.sessions.workflows import Workflows
 from wairu.tui.trace_browser import TraceBrowser
@@ -76,7 +77,7 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
             "council_budget_wait": "Waiting for shared budget funds",
             "council_budget_denied": "The budget could not admit all Council ballots",
             "council_request_unconfirmed": "The Council has a request with an unconfirmed provider outcome.",
-            "model_budget_wait": "Waiting for shared budget funds",
+            MODEL_BUDGET_WAIT: "Waiting for shared budget funds",
             "review_budget_wait": "Waiting for shared budget funds",
             RANKED_SEARCH_REVOKED: RANKED_SEARCH_REVOKED_NOTICE,
             WORKFLOW_REVIEW_REVISION_CHANGED: WORKFLOW_REVIEW_REVISION_NOTICE,
@@ -116,7 +117,10 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
                                                else "awaiting admission")
         lines.append(f"Model attempt {service['attempt_number']} · spend {spending}")
         if record.get("recovery_pending") and (retry := service.get("retry_number")):
-            lines.append(f"Use --retry-model {step['id']}:{retry} to authorize or resume a resend.")
+            if record.get("reason") == MODEL_BUDGET_WAIT:
+                lines.append(f"Resend authorized for attempt {retry}")
+            else:
+                lines.append(f"Use --retry-model {step['id']}:{retry} to authorize or resume a resend.")
     if activity := record.get("model_activity"):
         from wairu.sessions.workflow_model_observation import format_workflow_model_activity
 

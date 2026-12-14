@@ -482,7 +482,7 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
                     raise ValueError("Workflow model recovery differs from its latest attempt")
                 if ("budget_denial" in service and not valid_budget_denial(denial)) or (
                     body["reason"] == MODEL_BUDGET_WAIT and (
-                        number != 1 or service.get("spend_state") is not None or "retry_number" in service
+                        service.get("spend_state") is not None or ("retry_number" in service) != (number > 1)
                         or not denial or denial["scope"] != "workspace"
                     )
                 ):
