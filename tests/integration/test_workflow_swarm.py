@@ -451,10 +451,12 @@ def test_workflow_reviews_committed_git_head_after_checkout_changes(tmp_path):
     assert len(attempts) == 5 and all(row["state"] == "settled" for row in attempts)
 
 
-@pytest.mark.parametrize(("engine", "source_changed"), [
-    ("lite", False), ("darwin", False), ("darwin", True),
-], ids=("lite", "darwin", "darwin-changed-source"))
-def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(tmp_path, engine, source_changed):
+@pytest.mark.parametrize(("engine", "source_changed", "scheduled"), [
+    ("lite", False, False), ("darwin", False, False), ("darwin", True, False), ("lite", False, True),
+], ids=("lite", "darwin", "darwin-changed-source", "scheduled-lite"))
+def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
+    tmp_path, engine, source_changed, scheduled,
+):
     from benchmarks import replacement as fixture
     from wairu.sessions.swarm_reads import read_receipts
 
@@ -526,15 +528,23 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(tm
             return json.loads(stdout) if stdout else None
 
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "180")["budget_id"]
-        run = cli("workflow", "open", "team/review", "--budget", budget, "--model-tokens", "180",
-                  "--model-route", f"deepseek:{fixture.MODEL}?effort=none")
-        assert run["plan"]["version"] == SWARM_STREAM_IDLE_PLAN_VERSION
+        authority = ("team/review", "--budget", budget, "--model-tokens", "180",
+                     "--model-route", f"deepseek:{fixture.MODEL}?effort=none")
+        if scheduled:
+            schedule = cli("workflow", "schedule", "create", *authority, "--every", "3600",
+                           "--at", format_due(int(time.time()) - 1))
+        else:
+            opened = cli("workflow", "open", *authority)
         config.write_text(config.read_text().replace("stream_idle_seconds=3", "stream_idle_seconds=0"))
-        offer = cli("workflow", "run", run["id"])["steps"]["review"]
+        run = cli("workflow", "schedule", "worker", "--once") if scheduled else cli("workflow", "run", opened["id"])
+        assert run["plan"]["version"] == SWARM_STREAM_IDLE_PLAN_VERSION
+        offer = run["steps"]["review"]
         assert offer["request"]["review"]["stream_idle_seconds"] == 3
         cli("workflow", "decide", run["id"], offer["approval"], "approve")
         try:
-            parked = cli("workflow", "run", run["id"], status=1)
+            parked = cli("workflow", "schedule", "worker", "--once") if scheduled else cli(
+                "workflow", "run", run["id"], status=1,
+            )
         finally:
             release.set()
         assert stalled.is_set()
@@ -546,6 +556,20 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(tm
         assert watched["recovery_pending"] and watched["pending_reviewers"] == review["service"]["pending_reviewers"]
         [left_proof] = review["service"]["members"][0]["read_receipts"]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        if scheduled:
+            from wairu.sessions.workflow_schedules import WorkflowSchedules
+            from wairu.sessions.workflows import Workflows
+
+            assert parked["yielded"]["state"] == "recovery_pending"
+            started = len(script.requests)
+            assert cli("workflow", "schedule", "worker", "--once") is None
+            assert len(script.requests) == started
+            schedules = WorkflowSchedules(Workflows(journal, workspace))
+            next_due = schedules.show(schedule["id"])["next_due_utc"]
+            schedules.deliver(next_due)
+            assert schedules.due(next_due) == []
+            assert schedules.show(schedule["id"])["overlap_skipped"] == 1
+            assert schedules.show(schedule["id"])["last_run"] == run["id"]
         batch = offer["call_id"]
         if darwin and importlib.util.find_spec("avui") is not None:
             from tests.unit.test_avui_app import run_terminal_case
