@@ -13976,11 +13976,13 @@ result reports the observed shell outcome. Use `--trace-file` to retain
 the tool timing and approval evidence. Add `--record-turn` to keep the
 Darwin turn in the local journal.
 
-Recorded Darwin turns supervise the final approved local check when pre-tool
-and post-tool hooks are disabled. If the host exits, `wairu turn recovery ID`
-shows the original job. `wairu --resume-turn ID` can adopt its observed exit
-or start the original queued job under the recorded policy. The supervisor
-honors the shell timeout and any earlier cycle deadline. The setting
+Recorded Darwin turns supervise approved local final checks and configured
+early checkpoints when pre-tool and post-tool hooks are disabled.
+If the host exits, `wairu turn recovery ID` shows the original job.
+`wairu --resume-turn ID` can adopt its observed exit or start the original
+queued job under the recorded policy. An early checkpoint restores its
+bounded diagnostic before the next model decision. The supervisor honors
+the shell timeout and any earlier cycle deadline. The setting
 `[wairu.protocol] supervise_required_check = false` selects direct execution
 for future turns.
 

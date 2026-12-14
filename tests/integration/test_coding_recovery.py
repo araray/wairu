@@ -5922,6 +5922,30 @@ def test_required_check_recovery_freezes_its_supervision_at_opening(workspace, m
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+def test_supervised_lite_verifier_refuses_a_zero_exit_with_lost_output(workspace):
+    from wairu.sessions.process_jobs import ProcessJobs
+
+    (workspace / "finish-after-check").write_text("passed")
+    with (workspace / "fixture.toml").open("a") as profile:
+        profile.write("\n[wairu.protocol]\nfinish_after_check=true\n")
+    with (workspace / "verify.py").open("a") as script:
+        script.write("print('FAIL\\texample.org/fixture\\t0.004s\\nFAIL')\n")
+    flags = ["--require-check", shlex.join([sys.executable, "verify.py"]), "--reserve-check-round", "--max-tool-rounds", "8"]
+    turn = interrupted(workspace, "shell-before-receipt", launch_options=flags)
+    before = (workspace / "requests").read_text()
+    jobs = ProcessJobs(turn.journal, turn.workspace, f"headless-{turn.id}")
+    [job] = jobs.list()
+    assert job["returncode"] == 0 and job["attachment_required"] and job["stdout_bytes"] > 0
+    with jobs.journal.transaction(write=True) as db:
+        assert db.execute("DELETE FROM local_job_bytes WHERE job=?", (job["id"],)).rowcount > 0
+    code, result, errors = run_host(workspace, ["--resume-turn", turn.id])
+    assert (code, result.get("state")) == (1, "outcome_unknown"), (result, errors)
+    assert "verifier's stdout evidence is no longer retained" in result["detail"]
+    assert (workspace / "checks").read_text() == "file checked\n"
+    assert (workspace / "requests").read_text() == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
 @pytest.mark.parametrize("cut", ["foreground-before-effect", "foreground-after-effect", "foreground-before-supervisor"])
 def test_resume_launches_the_original_queued_verifier_after_a_host_crash(workspace, monkeypatch, cut):
     import time

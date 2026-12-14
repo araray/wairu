@@ -163,11 +163,11 @@ class ForegroundCommand:
             "returncode": state["returncode"] if status == "exited" else -1,
             **({"output_artifacts": artifacts} if artifacts else {}),
         }
-        if ((self.capture_test_counts or self.require_attachment) and status == "exited"
+        require_test_evidence = state.get("attachment_required") is True and result["returncode"] == 0
+        if ((self.capture_test_counts or require_test_evidence) and status == "exited"
                 and (clipped_streams or self.capture_pytest_failures)):
             from wairu.sessions.test_output import TEST_TAIL_BYTES, retain_test_observations, test_tail_text
 
-            require_test_evidence = self.require_attachment and result["returncode"] == 0
             tails = {}
             for stream in clipped_streams:
                 total = state[f"{stream}_bytes"]
