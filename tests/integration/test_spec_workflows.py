@@ -502,6 +502,7 @@ def test_custom_openspec_apply_uses_its_declared_trackers_and_verifier(tmp_path,
 @pytest.mark.parametrize("framework,case", [
     ("openspec", "settled"), ("speckit", "restored"), ("openspec", "queued"),
     ("speckit", "lost-observations"), ("speckit", "opt-out"),
+    ("speckit", "changed-item"), ("speckit", "unavailable-input"),
 ])
 def test_spec_verifier_recovers_its_original_observations(tmp_path, framework, case):
     from wairu.sessions.process_jobs import JobError, ProcessJobs
@@ -529,6 +530,7 @@ def test_spec_verifier_recovers_its_original_observations(tmp_path, framework, c
         + ("Path('app.py').write_text('VALUE = 0\\n')\n" if case == "restored" else "")
     )
     command = shlex.join([sys.executable, "-B", "verify.py"])
+    queued = case in ("queued", "changed-item")
 
     class Model:
         def __init__(self):
@@ -559,7 +561,7 @@ main()
 """
     with fixture.serve(model := Model()) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
-        env["FIXTURE_CUT"] = "queued" if case == "queued" else "exit"
+        env["FIXTURE_CUT"] = "queued" if queued else "exit"
         profile = Path(flags[1])
         original = profile.read_text()
         if case == "opt-out":
@@ -569,6 +571,8 @@ main()
                   "--require-check", command, "--check-timeout", "5", "--require-complete-tasks", "--json"]
         if not git_scope:
             launch += ["--check-path", "app.py", "--check-path", "verify.py"]
+        if case == "unavailable-input":
+            launch += ["--check-path", "missing.py"]
         code, expired, _, errors = fixture.invoke(sys.executable, ["-IB", "-c", cut, *launch], env, project, 60)
         assert (code, expired, len(model.requests)) == (76, False, 1), (errors, model.failures)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
@@ -576,7 +580,7 @@ main()
         jobs = ProcessJobs(journal, project, f"headless-{turn['id']}")
         before = jobs.list()
         marker = project / "checked"
-        assert marker.exists() is (case != "queued")
+        assert marker.exists() is not queued
         if case == "queued":
             with pytest.raises(JobError, match="must stay attached"):
                 jobs.detach(before[0]["id"])
@@ -587,6 +591,9 @@ main()
         if case == "lost-observations":
             with jobs.journal.transaction(write=True) as db:
                 db.execute("UPDATE local_jobs SET spec_verifier_observations=NULL WHERE id=?", (before[0]["id"],))
+        if case == "changed-item":
+            with jobs.journal.transaction(write=True) as db:
+                db.execute("UPDATE local_jobs SET spec_verifier_item='{}' WHERE id=?", (before[0]["id"],))
         profile.write_text(original.replace(
             "[wairu.protocol]", "[wairu.protocol]\nsupervise_required_check=" + ("true" if case == "opt-out" else "false"),
         ))
@@ -596,22 +603,26 @@ main()
         code, expired, output, errors = fixture.invoke(cli, resume, env, project, 45)
         assert not expired and not model.failures, (errors, model.failures)
         result = json.loads(output)
-        assert marker.read_text() == "checked\n"
-        if case in ("opt-out", "lost-observations"):
+        if case == "changed-item":
+            assert not marker.exists()
+        else:
+            assert marker.read_text() == "checked\n"
+        if case in ("opt-out", "lost-observations", "changed-item"):
             assert (code, result["state"], len(model.requests)) == (1, "outcome_unknown", 1), (result, errors)
-            assert len(jobs.list()) == int(case == "lost-observations")
+            assert len(jobs.list()) == int(case != "opt-out")
             return
-        assert code == (9 if case == "restored" else 0), (result, errors)
+        revision = {"restored": "changed_during_check", "unavailable-input": "unavailable"}.get(case, "matched")
+        assert code == (0 if revision == "matched" else 9), (result, errors)
         assert result["required_check"]["status"] == "passed"
         evidence = result["spec_verification"]
-        assert evidence["inputs_revision"] == ("changed_during_check" if case == "restored" else "matched")
-        assert evidence["status"] == ("unverified" if case == "restored" else "verified")
+        assert evidence["inputs_revision"] == revision
+        assert evidence["status"] == ("verified" if revision == "matched" else "unverified")
         assert evidence["tasks_revision"] == "matched" and evidence["task_completion"]["status"] == "complete"
         assert len(model.requests) == 2
         [started] = before
         [finished] = jobs.list()
         assert (started["id"], finished["state"]) == (finished["id"], "exited")
-        assert started["state"] == ("queued" if case == "queued" else "exited")
+        assert started["state"] == ("queued" if queued else "exited")
         events = list(journal.replay(str(project), "coding", turn["id"]))
         [receipt] = [event["body"] for event in events if "spec_check_inputs" in event["body"]]
         assert "spec_verifier_item_sha256" in receipt and receipt["spec_tasks_sha256"] == hashlib.sha256(tasks.read_bytes()).hexdigest()
