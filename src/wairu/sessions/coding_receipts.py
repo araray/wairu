@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from wairu.plugins.base import ToolDefinition
+from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
 from wairu.sessions.approval_policy import HEADLESS_APPROVAL_CATALOG_VERSION
 from wairu.sessions.coding_program_contract import (
     ACP_PROGRAM_TURN_VERSION,
@@ -3062,6 +3063,10 @@ class CodingReceipts(JournalWriter):
                 self.tool_stall.get("reason", TOOL_STALLED) if self.tool_stall
                 else TOOL_REJECTED if last or post_rejection_check else None
             )
+            if self.workflow_review_source_changed():
+                expected_stop = WORKFLOW_REVIEW_REVISION_CHANGED
+                if body.get("response") != WORKFLOW_REVIEW_REVISION_NOTICE:
+                    raise ValueError("The closed response differs from the approved source diagnostic")
             empty = empty_tool_synthesis(final_step, self.empty_synthesis_limit, recognize_cutoff=self.recognizes_empty_cutoff)
             if not expected_stop and empty:
                 redraft = self.final_redraft
@@ -4209,6 +4214,20 @@ class CodingReceipts(JournalWriter):
             (result := self.results.get(self.call_key(step, call["id"]))) is not None
             and result.get("pending") is None for call in calls
         ))
+
+    def workflow_review_source_changed(self) -> bool:
+        """Recognize a scoped reader's confirmed failure at the model boundary."""
+        if self.category != "swarm-turn" or self.inflight is not None:
+            return False
+        step = max(self.steps, default=-1)
+        if not self._settled_tool_group(step):
+            return False
+        for call in self.steps[step]["calls"]:
+            saved = self.results[self.call_key(step, call["id"])]
+            code = tool_error_summary(saved["result"]).get("error_code")
+            if saved["executed"] and code == WORKFLOW_REVIEW_REVISION_CHANGED:
+                return True
+        return False
 
     def check_finish_candidate(self, step: object) -> dict[str, int] | None:
         if (self.opened.get("finish_after_check") is not True or self.check_finish is not None

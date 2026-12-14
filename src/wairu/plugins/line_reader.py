@@ -17,6 +17,8 @@ _BLOCK_BYTES = 64 * 1024
 _LINE_ENDS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 LINE_BREAK_RE = re.compile(r"\r\n|[" + re.escape(_LINE_ENDS) + "]")
 _CHANGED = "File changed during read. Start a new read to inspect the current file."
+WORKFLOW_REVIEW_REVISION_CHANGED = "workflow_review_revision_changed"
+WORKFLOW_REVIEW_REVISION_NOTICE = "The approved source changed. Open a new workflow and approve the updated source."
 _COLUMN_ERROR = "Column offset is outside the starting line."
 COMPACT_LINE_PAGE_CHARS = 512
 MAX_TAIL_LINES = 10_000
@@ -31,6 +33,7 @@ class LinePageRequest:
     expected: str
     budget: int
     tail_lines: int = 0
+    approved_revision: bool = False
 
 
 class _Page:
@@ -162,9 +165,11 @@ def _tail_result(path: str, revision: str, total: int, count: int, lines: list[s
 
 def read_line_page(
     path: Path, offset: int, limit: int, column: int, expected: str, budget: int, stop: Event, *, tail_lines: int = 0,
+    approved_revision: bool = False,
 ) -> dict:
     """Read one display page and fingerprint its entire input on the same descriptor."""
-    [page] = read_line_pages(path, [LinePageRequest(offset, limit, column, expected, budget, tail_lines)], stop)
+    request = LinePageRequest(offset, limit, column, expected, budget, tail_lines, approved_revision)
+    [page] = read_line_pages(path, [request], stop)
     return page
 
 
@@ -190,7 +195,7 @@ def read_line_pages(path: Path, requests: list[LinePageRequest], stop: Event) ->
             # A growing log may never reach EOF. Some virtual files legitimately
             # report zero size, so require an observed size change before refusing.
             if scanned > initial.st_size and fstat(stream.fileno()).st_size != initial.st_size:
-                return [{"error": _CHANGED} for _ in requests]
+                return [_revision_error(request, _CHANGED) for request in requests]
             digest.update(raw)
             block = decoder.decode(raw, final=not raw)
             if block:
@@ -213,7 +218,7 @@ def read_line_pages(path: Path, requests: list[LinePageRequest], stop: Event) ->
             final.st_mtime_ns,
             final.st_ctime_ns,
         ):
-            return [{"error": _CHANGED} for _ in requests]
+            return [_revision_error(request, _CHANGED) for request in requests]
     revision = "sha256:" + digest.hexdigest()
     total = finished_rows + int(open_row)
     return [_render_page(path, request, page, revision, total, open_row) for request, page in zip(requests, pages, strict=True)]
@@ -240,9 +245,15 @@ def _add_block_to_pages(pages, block, first, finished_rows, open_row):
                 break
 
 
+def _revision_error(request: LinePageRequest, message: str) -> dict:
+    if request.approved_revision:
+        return {"error": WORKFLOW_REVIEW_REVISION_NOTICE, "error_code": WORKFLOW_REVIEW_REVISION_CHANGED}
+    return {"error": message}
+
+
 def _render_page(path, request, page, revision, total, open_row):
     if request.expected and request.expected != revision:
-        return {"error": "File revision changed. Start a new read to inspect the current file."}
+        return _revision_error(request, "File revision changed. Start a new read to inspect the current file.")
     if isinstance(page, _TailPage):
         if open_row:
             page.add(total, "", complete=True)

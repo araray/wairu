@@ -8,6 +8,7 @@ from bisect import bisect_right
 from dataclasses import replace
 from pathlib import Path
 
+from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
 from wairu.plugins.rune_catalog import PLUGIN_RUNE_PREFIX
 from wairu.plugins.text_edits import byte_revision, file_revision
 from wairu.sessions.coding_archive import storage_binding
@@ -420,6 +421,12 @@ def _report(journal, workspace, review, sealed, recovered):
     if waits := sum(member.get("budget_waits", 0) for member in sealed["members"]):
         service.update(budget_waits=waits, budget_wait_ms=sum(member.get("budget_wait_ms", 0)
                                                             for member in sealed["members"]))
+    changed = sorted(member["ordinal"] for member in sealed["members"]
+                     if member.get("error") == WORKFLOW_REVIEW_REVISION_CHANGED)
+    if changed:
+        service["changed_source_members"] = changed
+        service["diagnostic"] = WORKFLOW_REVIEW_REVISION_NOTICE
+        return {"state": "failed", "reason": WORKFLOW_REVIEW_REVISION_CHANGED, "service": service}
     if (
         not sealed["ok"]
         or len(members) != len(review["files"])

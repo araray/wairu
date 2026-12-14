@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 import wairu
+from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
 from wairu.sessions.journal import SessionJournal, contract_digest
 from wairu.sessions.schedule_rules import format_due
 from wairu.sessions.trace_export import read_trace_report
@@ -50,9 +51,11 @@ import asyncio
 import os
 import signal
 from wairu.cli.main import main
+from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
+from wairu.sessions.tool_outcomes import tool_error_summary
 
 async def cut_after_left(self, workspace, batch):
     async with asyncio.timeout(10):
@@ -72,6 +75,9 @@ async def interrupt(self, command, kind, body, **kwargs):
     sequence = await record(self, command, kind, body, **kwargs)
     if cut == "budget_waiter" and kind == "member.result" and body["result"]["ok"]:
         os.killpg(os.getpid(), signal.SIGKILL)
+    if (cut == "stale_result" and kind == "tool.result"
+        and tool_error_summary(body["result"]).get("error_code") == WORKFLOW_REVIEW_REVISION_CHANGED):
+        os.killpg(os.getpid(), signal.SIGKILL)
     return sequence
 
 JournalWriter.record = interrupt
@@ -81,6 +87,7 @@ async def saved_reply(self, kind, key, **body):
     if (self.worker.member == 2 and kind == "attempt.settled"
         and ((cut == "saved_reply" and body.get("step") == 1)
              or (cut == "hosted_reply" and self.worker.engine is not None and body.get("calls"))
+             or (cut == "lite_first_reply" and body.get("step") == 0 and body.get("calls"))
              or (cut == "hosted_feedback" and self.worker.engine is not None
                  and self.provider_attempt.get("observe_results")))):
         await cut_after_left(self, self.worker.workspace, self.worker.batch)
@@ -115,11 +122,14 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
-def test_workflow_recovers_a_darwin_reviewer_with_the_original_engine_and_file(tmp_path):
+@pytest.mark.parametrize("right_review", ("darwin", "stale-darwin", "stale-lite"))
+def test_workflow_recovers_a_pending_review_with_the_original_engine_and_file(tmp_path, right_review):
     from benchmarks import replacement as fixture
     from wairu.sessions.swarm_reads import read_receipts
 
     pytest.importorskip("openai")
+    stale = right_review.startswith("stale")
+    darwin = right_review != "stale-lite"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     for path, marker in (("left.txt", "LEFT_MARKER"), ("right.txt", "RIGHT_MARKER"), ("report.txt", "Pending")):
@@ -127,9 +137,10 @@ def test_workflow_recovers_a_darwin_reviewer_with_the_original_engine_and_file(t
     overlay = tmp_path / "grimoire"
     (overlay / "rituals").mkdir(parents=True)
     (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
-    (overlay / "rituals" / "review.ritual.yaml").write_text(RITUAL.replace(
-        "      exports: [batch", "        member_engines: [null, darwin]\n      exports: [batch",
-    ))
+    (overlay / "rituals" / "review.ritual.yaml").write_text(
+        RITUAL.replace("      exports: [batch", "        member_engines: [null, darwin]\n      exports: [batch")
+        if darwin else RITUAL
+    )
     launcher = tmp_path / "wairu"
     launcher.write_text(f"#!{sys.executable}\n{CLI}")
     launcher.chmod(0o700)
@@ -138,7 +149,7 @@ def test_workflow_recovers_a_darwin_reviewer_with_the_original_engine_and_file(t
         def __init__(self):
             self.lock = threading.Lock()
             self.requests, self.failures = [], []
-            self.lite_calls = self.darwin_calls = 0
+            self.lite_calls = self.right_calls = 0
 
         def answer(self, body):
             assert body.get("stream") and body.get("max_tokens") == 180
@@ -153,14 +164,17 @@ def test_workflow_recovers_a_darwin_reviewer_with_the_original_engine_and_file(t
                 assert self.lite_calls == 2 and "LEFT_MARKER" in text
                 return "Lite confirmed the left file. GOAL_COMPLETE"
             assert "right.txt" in text and "LEFT_MARKER" not in text
-            self.darwin_calls += 1
-            if self.darwin_calls == 1:
+            self.right_calls += 1
+            if not darwin:
+                assert self.right_calls == 1 and readers == ["read_file_lines"]
+                return "right-read", "read_file_lines", {"path": "right.txt"}
+            if self.right_calls == 1:
                 assert not readers
                 return "Plan:\n1. Read the assigned file.\n2. Report its marker.\nReasoning:\nUse the numbered reader."
-            if self.darwin_calls == 2:
+            if self.right_calls == 2:
                 assert readers == ["read_file_lines"]
                 return "darwin-read", "read_file_lines", {"path": "right.txt"}
-            assert self.darwin_calls == 3
+            assert self.right_calls == 3 and not stale
             evidence = [message for message in messages if "RIGHT_MARKER" in (message.get("content") or "")]
             assert len(evidence) == 1 and evidence[0]["role"] == "tool" and evidence[0]["tool_call_id"]
             return "Final Answer: Darwin confirmed the right file. GOAL_COMPLETE"
@@ -185,35 +199,79 @@ def test_workflow_recovers_a_darwin_reviewer_with_the_original_engine_and_file(t
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "180")["budget_id"]
         run = cli("workflow", "open", "team/review", "--budget", budget, "--model-tokens", "180",
                   "--model-route", f"deepseek:{fixture.MODEL}?effort=none")
-        assert run["plan"]["version"] == SWARM_ENGINE_PLAN_VERSION
-        binding = run["plan"]["review_engines"]["darwin"]
-        assert binding["max_tool_attempts"] == 3 and binding["workflow_reader"]
+        if darwin:
+            assert run["plan"]["version"] == SWARM_ENGINE_PLAN_VERSION
+            binding = run["plan"]["review_engines"]["darwin"]
+            assert binding["max_tool_attempts"] == 3 and binding["workflow_reader"]
         config.write_text(config.read_text().replace('planning_mode="first"', 'planning_mode="always"')
                           .replace("max_tool_attempts=3", "max_tool_attempts=1"))
         review = cli("workflow", "run", run["id"])["steps"]["review"]
-        assert review["request"]["review"]["member_engines"] == [None, binding]
-        if importlib.util.find_spec("avui") is not None:
+        if darwin:
+            assert review["request"]["review"]["member_engines"] == [None, binding]
+        if darwin and importlib.util.find_spec("avui") is not None:
             from wairu.tui.workflow_inspector import _approval_body
 
             preview = _approval_body("review", "swarm.review", review)
             assert "Lite · 1 reviewer" in preview and "Darwin · 1 reviewer" in preview
         assert not script.requests
         cli("workflow", "decide", run["id"], review["approval"], "approve")
-        cli("workflow", "run", run["id"], fault="hosted_reply", status=-signal.SIGKILL)
+        cut = "hosted_reply" if darwin else "lite_first_reply"
+        cli("workflow", "run", run["id"], fault=cut, status=-signal.SIGKILL)
         batch = review["call_id"]
         stopped = cli("swarm", "status", batch)
         assert [member["state"] for member in stopped["members"]] == ["completed", "started"]
-        assert [member["engine"] for member in stopped["members"]] == ["lite", "darwin"]
-        assert script.lite_calls == script.darwin_calls == 2
-        cli("workflow", "run", run["id"], fault="hosted_feedback", status=-signal.SIGKILL)
-        assert script.lite_calls == 2 and script.darwin_calls == 3
-        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
-        [prepared] = read_receipts(journal, str(workspace), batch, member=2)
-        assert not prepared["confirmation"]
-        cli("workflow", "run", run["id"], fault="after_seal", status=-signal.SIGKILL)
-        assert script.lite_calls == 2 and script.darwin_calls == 3
-        [delivered] = read_receipts(journal, str(workspace), batch, member=2)
-        assert delivered["id"] == prepared["id"] and delivered["confirmation"]["recovered"]
+        assert [member.get("engine", "lite") for member in stopped["members"]] == ["lite", "darwin" if darwin else "lite"]
+        assert script.lite_calls == 2 and script.right_calls == (2 if darwin else 1)
+        if stale:
+            (workspace / "right.txt").write_text("UNAPPROVED_SOURCE_MARKER\n")
+            request_count = len(script.requests)
+            cli("workflow", "run", run["id"], fault="stale_result", status=-signal.SIGKILL)
+            assert len(script.requests) == request_count
+        else:
+            cli("workflow", "run", run["id"], fault="hosted_feedback", status=-signal.SIGKILL)
+            assert script.lite_calls == 2 and script.right_calls == 3
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            [prepared] = read_receipts(journal, str(workspace), batch, member=2)
+            assert not prepared["confirmation"]
+            cli("workflow", "run", run["id"], fault="after_seal", status=-signal.SIGKILL)
+            assert script.lite_calls == 2 and script.right_calls == 3
+            [delivered] = read_receipts(journal, str(workspace), batch, member=2)
+            assert delivered["id"] == prepared["id"] and delivered["confirmation"]["recovered"]
+    if stale:
+        resumed = cli("workflow", "run", run["id"], status=1)
+        review = resumed["steps"]["review"]
+        assert review["reason"] == WORKFLOW_REVIEW_REVISION_CHANGED and review["state"] == "failed"
+        assert review["service"]["changed_source_members"] == [2]
+        assert review["service"]["diagnostic"] == WORKFLOW_REVIEW_REVISION_NOTICE
+        left, right = review["service"]["members"]
+        assert left["ok"] and len(left["read_receipts"]) == 1
+        assert not right["ok"] and not right["read_receipts"]
+        assert right["summary"] == WORKFLOW_REVIEW_REVISION_NOTICE
+        assert resumed["steps"]["save"]["state"] == "skipped"
+        assert (workspace / "report.txt").read_text() == "Pending\n"
+        attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+        assert len(attempts) == request_count and all(row["state"] == "settled" for row in attempts)
+        assert cli("workflow", "run", run["id"], status=1)["steps"] == resumed["steps"]
+        assert "UNAPPROVED_SOURCE_MARKER" not in json.dumps(script.requests)
+        assert set(member["state"] for member in cli("swarm", "status", batch)["members"]) == {"completed", "failed"}
+        timeline = cli("swarm", "timeline", batch, "--member", "2")
+        assert "UNAPPROVED_SOURCE_MARKER" not in json.dumps(timeline)
+        assert any(row["kind"] == "turn.closed" for row in timeline["worker_events"])
+        if importlib.util.find_spec("avui") is not None:
+            from wairu.tui.workflow_inspector import _step_detail
+
+            detail = _step_detail({"tool": "swarm.review", "needs": []}, review, None)
+            assert WORKFLOW_REVIEW_REVISION_NOTICE in detail and "right.txt · approved source changed" in detail
+            if darwin:
+                from tests.unit.test_avui_app import run_terminal_case
+
+                run_terminal_case(
+                    [str(launcher), *flags[:2], "workflow", "attach", run["id"]],
+                    {**env, "TERM": "xterm-256color"},
+                    [(b"Enter Detail", b"\r"), (b"The approved source changed.", b"\x11")],
+                    cwd=workspace, dimensions=(28, 100), line_input=False, visible=True,
+                )
+        return
     resumed = cli("workflow", "run", run["id"])
     review = resumed["steps"]["review"]
     assert review["state"] == "succeeded" and review["recovery"] == "sealed_swarm"

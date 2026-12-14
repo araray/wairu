@@ -10320,6 +10320,11 @@ model phases and tool receipts. If the provider reply was saved before
 an interruption, Wairu can resume that phase under the original
 approval.
 
+If the numbered reader finds that its approved file has changed, Wairu
+stops that reviewer and keeps the confirmed findings from its siblings.
+The failed step identifies each affected reviewer. Open a new workflow
+and approve the updated source to review the new revision.
+
 #### Trace a workflow review and its recovery
 
 Pass an existing directory as `--worker-trace-dir` when running or resuming

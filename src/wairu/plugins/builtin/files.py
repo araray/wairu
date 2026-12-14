@@ -1197,7 +1197,10 @@ class FilesPlugin(WairuPlugin):
         if expected is None:
             return {"error": "This review requires its admitted file revision"}
         try:
-            return read_line_page(resolved, offset, limit, column, expected, budget, stop, tail_lines=tail_lines)
+            return read_line_page(
+                resolved, offset, limit, column, expected, budget, stop, tail_lines=tail_lines,
+                approved_revision=bool(getattr(getattr(self, "worker_checkout", None), "read_revision", None)),
+            )
         except OSError as exc:
             return {"error": f"Could not read file: {exc}"}
 

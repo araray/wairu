@@ -31,6 +31,7 @@ from avui.widgets import (
 
 from wairu.host.protocol import HostError
 from wairu.host.workflow_access import LocalWorkflowAccess, SocketWorkflowAccess
+from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
 from wairu.sessions.schedule_rules import format_due
 from wairu.sessions.tool_artifacts import ArtifactExpired
 from wairu.sessions.trace_follow import start_trace_follow
@@ -69,7 +70,10 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
     if step["needs"]:
         lines.append("Depends on " + ", ".join(step["needs"]))
     if reason := record.get("reason"):
-        lines.append("The budget could not admit all Council ballots" if reason == "council_budget_denied" else str(reason))
+        lines.append({
+            "council_budget_denied": "The budget could not admit all Council ballots",
+            WORKFLOW_REVIEW_REVISION_CHANGED: WORKFLOW_REVIEW_REVISION_NOTICE,
+        }.get(reason, str(reason)))
     if recovery := record.get("recovery"):
         lines.append("Recovery " + recovery.replace("_", " "))
     if activity := record.get("model_activity"):
@@ -121,15 +125,19 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
         batch = swarm.get("batch") or swarm["batch_id"]
         lines.append(f"Swarm {batch} · generation {swarm['generation']}")
         lines.append("Press l to preview the review timeline.")
+        changed = set(service.get("changed_source_members", ()))
         for member in swarm["members"]:
-            member_state = member.get("state") or ("completed" if member["ok"] else "incomplete")
+            if member["ordinal"] in changed:
+                member_state = "approved source changed"
+            else:
+                member_state = member.get("state") or ("completed" if member["ok"] else "incomplete")
             reads = member.get("confirmed_reads", len(member.get("read_receipts", []))
                                or member.get("file_reads", {}).get("confirmed", 0))
             lines.append(
                 f"Member {member['ordinal']} · {member['item']} · {member_state} · {reads} confirmed reads"
             )
             result = member.get("result") or member
-            if summary := result.get("summary"):
+            if (summary := result.get("summary")) and summary != WORKFLOW_REVIEW_REVISION_NOTICE:
                 lines.append(summary[:512])
     if service.get("attempt"):
         lines.append(f"Provider attempt {service['attempt']}")

@@ -72,7 +72,7 @@ from wairu.agent_skills import SKILL_TOOL, AgentSkills
 from wairu.credentials import DetachedReviewCredentialsError
 from wairu.plugins.council_consult import COUNCIL_CONSULT_TOOL, LocalCouncilConsult
 from wairu.sessions.private_council import council_effect, recorded_council_result
-from wairu.plugins.line_reader import compact_line_page
+from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE, compact_line_page
 from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, MCPToolUnavailable, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
 from wairu.plugins.patch_files import (
@@ -5253,6 +5253,11 @@ class ToolDispatcher:
                     moderation_reason=moderation_reason, swarm_retry=swarm_retry,
                     question_prompt=question_prompt, native_read_advice_version=native_read_advice_version,
                     verifier_preflight=verifier_preflight, **round_options,
+                )
+            if worker_turn and worker_turn.workflow_review_source_changed():
+                return ToolTurnResult(
+                    response_text=WORKFLOW_REVIEW_REVISION_NOTICE, tools_executed=tools_executed,
+                    tool_stop=WORKFLOW_REVIEW_REVISION_CHANGED,
                 )
             if legacy_searches:
                 # Retain the saved schema's model-facing follow-up affordances.

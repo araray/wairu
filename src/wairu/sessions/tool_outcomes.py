@@ -4,6 +4,7 @@ import json
 import re
 from typing import Any
 
+from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
 from wairu.plugins.patch_files import DIRECTORY_BUSY, PATCH_FILES
 from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, byte_revision
 from wairu.plugins.workspace import WORKSPACE_PATH_PREFIX
@@ -580,6 +581,9 @@ def tool_error_summary(result: dict) -> dict[str, str]:
             return {"error_code": code}
         if code == WORKSPACE_PATH_PREFIX and name in ("list_dir", "grep", "glob", "read_file", "read_file_lines"):
             return {"error_code": WORKSPACE_PATH_PREFIX}
+        if (code == WORKFLOW_REVIEW_REVISION_CHANGED and name == "read_file_lines"
+                and payload["error"] == WORKFLOW_REVIEW_REVISION_NOTICE):
+            return {"error_code": code}
     return {}
 
 

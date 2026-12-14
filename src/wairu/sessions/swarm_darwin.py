@@ -10,6 +10,7 @@ from contextlib import ExitStack, aclosing, nullcontext
 from dataclasses import asdict
 from uuid import NAMESPACE_URL, uuid5
 
+from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
 from wairu.sessions.batch_patch import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.coding_pool import CodingPool
@@ -30,7 +31,9 @@ from wairu.sessions.swarm_read_redirect import (
 from wairu.sessions.swarm_revision_context import render_revision_context, revision_context
 from wairu.sessions.swarm_routes import pinned_route
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_TOOLS, required_edit_members
-from wairu.sessions.tool_outcomes import format_tool_proposal_issue, tool_outcome_ok, valid_tool_proposal_issue
+from wairu.sessions.tool_outcomes import (
+    format_tool_proposal_issue, tool_error_summary, tool_outcome_ok, valid_tool_proposal_issue,
+)
 from wairu.sessions.turn_steering import SteeringAdvanced
 from wairu.sessions.turn_usage import valid_model_usage
 from wairu.sessions.usage import (
@@ -1154,6 +1157,13 @@ def validate_darwin_close(receipts, body):
     latest = receipts.steps.get(step, {})
     phase = latest.get("darwin_input", {}).get("operation")
     binding = receipts.worker.engine
+    if receipts.workflow_review_source_changed():
+        if (not binding.get("workflow_reader") or phase != "cognitive.think"
+                or body.get("tool_stop") != WORKFLOW_REVIEW_REVISION_CHANGED
+                or body.get("response") != WORKFLOW_REVIEW_REVISION_NOTICE
+                or "darwin_limit_reason" in body or "darwin_host_handoff" in body):
+            raise ValueError("Darwin revision stop requires a settled, approved workflow read")
+        return
     if "darwin_limit_reason" in body:
         reason = body["darwin_limit_reason"]
         if (not binding.get("continue_after_limit") or phase != "cognitive.finalize" or not valid_darwin_limit_reason(reason)
@@ -1557,6 +1567,8 @@ async def run_darwin_worker(dispatcher, receipts):
 
     async def dispatch_phase(request):
         nonlocal completed_phase, phase_usage, recovered_phase
+        if workflow_reader and receipts.workflow_review_source_changed():
+            raise AdviceModelRefused(WORKFLOW_REVIEW_REVISION_CHANGED)
         step = request.ordinal - 1
         rejection = receipts.darwin_context_rejection
         if rejection and not rejection["retry_history"]:
@@ -1769,10 +1781,9 @@ async def run_darwin_worker(dispatcher, receipts):
             content = f"Saved numbered source lines · wairu-read:{_read_message_id(receipts, step, call['id'])}"
         else:
             content = format_tool_result_content(ordered, include_error_code=True)
-        return ToolResult(
-            tool_call_id=call["id"], content=content,
-            is_error=not tool_outcome_ok(call["name"], result) if batch else result.get("success") is not True,
-        )
+        is_error = not tool_outcome_ok(call["name"], result) if batch else result.get("success") is not True
+        revision_changed = tool_error_summary(result).get("error_code") == WORKFLOW_REVIEW_REVISION_CHANGED
+        return ToolResult(tool_call_id=call["id"], content=content, is_error=is_error or revision_changed)
 
     async def checked_feedback(step, calls, results):
         nonlocal verifier_failure
@@ -1862,6 +1873,11 @@ async def run_darwin_worker(dispatcher, receipts):
     )
     if verifier_failure is not None:
         raise verifier_failure
+    if workflow_reader and receipts.workflow_review_source_changed():
+        return ToolTurnResult(
+            response_text=WORKFLOW_REVIEW_REVISION_NOTICE, tools_executed=executed,
+            tool_stop=WORKFLOW_REVIEW_REVISION_CHANGED,
+        )
     if result.status == "host_handoff" and result.host_handoff is not None and handoff_repair is not None:
         return ToolTurnResult(tools_executed=executed, draft_repair=handoff_repair, darwin_host_handoff=True)
     if result.status != "returned":

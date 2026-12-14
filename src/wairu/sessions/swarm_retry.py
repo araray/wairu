@@ -8,6 +8,7 @@ import math
 import time
 from uuid import UUID
 
+from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED
 from wairu.sessions.journal import (
     CoordinatorBusy,
     JournalConflict,
@@ -181,12 +182,14 @@ def settled_context_stop(member: dict) -> bool:
 
 
 def retry_candidate(member: dict, *, fresh_reader=False) -> bool:
-    recovery = (member.get("result") or {}).get("recovery_state")
+    result = member.get("result") or {}
+    recovery = result.get("recovery_state")
     return (
         member["state"] in {"queued", "failed", "started"}
         and not member.get("continued_as")
         and "stop_requested_at" not in member
         and recovery != WORKER_OPENING_OVER_BUDGET
+        and result.get("error") != WORKFLOW_REVIEW_REVISION_CHANGED
         and not (member.get("engine") == "darwin" and recovery == "context_recovery_stopped")
         and not settled_context_stop(member)
         and not settled_missing_edit(member)
