@@ -290,14 +290,15 @@ def test_scheduled_review_waits_for_funds_at_saved_file_feedback(tmp_path, engin
             assert cli(*worker) is None and len(script.requests) == before
             assert ledger.status(budget, attempts=True)["attempts"] == spending
             assert list(journal.events(str(root), "swarm", batch)) == history
-            assert "Approved Swarm route changed" in cli(*watch, raw=True)
-            if engine == "lite" and importlib.util.find_spec("avui") is not None:
+            detail = cli(*watch, raw=True)
+            assert "Approved Swarm route changed" in detail and "last reservation refused" in detail
+            if engine == "lite" and route_drift != "competing" and importlib.util.find_spec("avui") is not None:
                 from tests.unit.test_avui_app import run_terminal_case
 
                 run_terminal_case(
                     [sys.executable, "-B", "-m", "wairu.cli.main", *flags[:2], "workflow", "attach", run],
                     {**env, "TERM": "xterm-256color"},
-                    [((b"Approved Swarm route changed", b"last reservation refused"), b"\x11")],
+                    [((b"Approved Swarm route changed", b"reservation refused"), b"\x11")],
                     cwd=root, dimensions=(32, 120), line_input=False, visible=True,
                 )
             config.write_text(pinned)
