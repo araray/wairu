@@ -1,108 +1,119 @@
-# Wairu reference card
+# Wairu cheat sheet
 
-`wairu` and `wairu-next` accept the same commands. `wairu-next` records Lite
-turns and opens AVUI by default. Run `wairu-next COMMAND --help` for the
-exact flags. Placeholders are in capitals.
+[One-page card](REFERENCE-CARD.md) · [Command directory](reference/commands.md) · [Slash commands](reference/repl.md) · [FAQ](FAQ.md)
+
+Copy one command at a time. Replace uppercase placeholders. `INSTANCE:MODEL`
+keeps slashes in the model ID. At the top level `-p` means print a result.
+After `run`, `fly`, `research` or `daemon` it selects the provider.
 
 ## Launch
 
 ```sh
-wairu-next                                    # interactive terminal (= run)
-wairu-next run --model INSTANCE:MODEL --effort low
-wairu-next run --continue                     # reopen latest conversation here
+wairu-next --version
+wairu-next status
+wairu-next run --model INSTANCE:MODEL
+wairu-next run --continue
 wairu-next run --resume SESSION_ID
-wairu-next -p "PROMPT"                        # one headless turn
-wairu-next -p - < prompt.txt                  # prompt from stdin
-git diff | wairu-next -p "Review this"        # stdin appended as context
-wairu-next fly "GOAL" --max-iterations 15 --max-cost 2.0
-wairu-next acp --workspace /path/to/project   # ACP editor agent (acp extra)
+wairu-next -p 'Summarize the public API' --model INSTANCE:MODEL --permission-mode deny-all
+wairu-next -p - --model INSTANCE:MODEL < prompt.txt
+wairu-next acp --workspace /path/to/project
 ```
-
-> Top-level `-p` = `--print`. After `run`/`fly`/`research`/`daemon`, `-p` = `--provider`.
 
 ## Providers and keys
 
 ```sh
-wairu-next auth list [INSTANCE] [--json]
-wairu-next auth add INSTANCE [--env-file FILE --env-var NAME]
-wairu-next status --check-provider INSTANCE:MODEL --check-chat
+wairu-next auth list INSTANCE --json
+wairu-next auth add INSTANCE
 wairu-next run --key-from-dotenv FILE VARIABLE --model INSTANCE:MODEL
+wairu-next status --check-provider INSTANCE:MODEL --check-chat
 ```
 
-Efforts: `none minimal low medium high xhigh max`. Exported keys win over keyring.
+`auth add` stores a key. The last line sends a live request. Use `/model`
+to see the reasoning levels available for the selected route.
 
 ## Headless flags
 
-| Need | Flags |
+| Goal | Add to `wairu-next -p 'TASK'` |
 |---|---|
-| Output | `--output-format text\|json\|jsonl` |
-| Tool policy | `--permission-mode default\|allow-low\|deny-all\|approve-all`, `--allowed-tools A,B` |
-| Recoverable | `--record-turn` → stderr `Recorded coding turn ID` |
-| Prove it | `--require-check "CMD"` `[--reserve-check-round]` |
-| Shape answer | `--response-schema FILE.json` |
-| Limits | `--max-tool-rounds N`, `--budget ID`, `--tool-schema-budget TOKENS` |
-| Human in loop | `--review-tools`, `--allow-questions`, `--allow-steering` |
-| Delegation | `--swarm --allowed-tools agent_swarm`; `--council-preset P --council-budget ID --allowed-tools agent_council` |
-| Look first | `--preview-context [--context-text]` |
-| Capture | `--trace-file F [--trace-context] [--trace-http]` |
-
-## Exit codes (`-p`)
-
-`0` ok · `1` error/unsettled · `2` CLI usage · `3` provider/credentials ·
-`4` schema invalid · `5` workflow approval needed · `6` tools stalled ·
-`7` invalid tool proposal · `8` incomplete answer · `9` required check failed ·
-`10` paused · `130` interrupted/cancelled
+| Preview without sending | `--preview-context --output-format json` |
+| Retain progress | `--record-turn --output-format jsonl` |
+| Remove gated tools | `--permission-mode deny-all`. Ungated capabilities remain |
+| Review proposals from a second terminal | `--review-tools` or `--review-tools --review-only edit_file,run_command` |
+| Require an actual file change | `--require-edit PATH` once per file, Lite |
+| Require a passing test | `--require-check 'CMD' --reserve-check-round` for Lite. The command still needs approval |
+| Validate the answer | `--response-schema FILE.json` |
+| Limit a run | `--max-tool-rounds N` or `--record-turn --budget ID` |
+| Allow intervention | `--allow-questions --allow-steering` |
+| Capture a private trace | `--trace-file PATH`. Add `--trace-context` only if needed |
 
 ## Recorded turns
 
 ```sh
 wairu-next turn list
-wairu-next turn show TURN [--events]          # through_seq = cursor for --at
-wairu-next turn watch TURN [--once] [--json]
-wairu-next turn recovery TURN [--json]
-wairu-next --resume-turn TURN [--retry-provider-at N]
-wairu-next turn approval TURN ; turn decide TURN REQ allow|deny --at N [--reason TEXT]
-wairu-next turn question TURN ; turn answer TURN Q --at N --choice ID|--text T
-printf '%s\n' 'TEXT' | wairu-next turn steer TURN - --at N
-wairu-next turn pause|cancel TURN --at N
-wairu-next turn archive TURN --session S --at N
-wairu-next turn usage TURN [--attempts] ; turn diff TURN ; turn tools TURN
+wairu-next turn recovery TURN --json
+wairu-next turn watch TURN --once
+wairu-next turn show TURN
+wairu-next turn diff TURN
+wairu-next turn tools TURN
+wairu-next turn receipt TURN RESULT_SEQUENCE --json
+wairu-next turn usage TURN --attempts
+wairu-next --resume-turn TURN --output-format jsonl
 ```
+
+**For an open turn**, use the reviewed request ID and cursor from the
+current view. Each action below is independent. Do not reuse a stale cursor.
+
+```sh
+wairu-next turn approval TURN
+wairu-next turn decide TURN REQUEST_ID allow --at THROUGH_SEQ
+wairu-next turn question TURN
+wairu-next turn answer TURN QUESTION_ID --at REVISION --text "Preserve the API"
+wairu-next turn steer TURN 'Keep the public signature' --at THROUGH_SEQ
+wairu-next turn pause TURN --at THROUGH_SEQ
+wairu-next turn cancel TURN --at THROUGH_SEQ
+```
+
+[Unknown outcome or stale decision](guides/recover-a-turn.md) · [Exit codes](reference/headless-output.md#exit-codes)
 
 ## Conversations, budgets, traces
 
 ```sh
-wairu-next session list [--pending] ; session search TEXT ; session show ID
-wairu-next budget create --usd 2.00 ; budget show ID --by-workload
-wairu-next trace show F --tree ; trace timing F --tree ; trace loops --turn TURN
-wairu-next trace export F --profile shareable --output OUT
+wairu-next session list --pending
+wairu-next session search TEXT
+wairu-next session show SESSION_ID
+wairu-next budget create --usd 2.00
+wairu-next budget show BUDGET_ID --by-workload
+wairu-next trace loops --turn TURN
+wairu-next trace export FILE --profile shareable --output OUTPUT
 ```
 
 ## Swarm and Council (experimental)
 
 ```sh
 wairu-next swarm run --template 'Review {{item}}' --item a.py --item b.py --model INSTANCE:MODEL
-wairu-next swarm status BATCH ; swarm watch BATCH --json ; swarm result BATCH N
-wairu-next swarm recovery BATCH --text ; swarm resume BATCH --generation G --member N
-wairu-next council run --question Q --option A --option B --seat x=I:M --seat y=I2:M2 --record
-wairu-next council run ... --preview-roster --swarm-evidence BATCH   # then --expect-roster/--expect-evidence
-wairu-next council show ID ; council resume ID ; council memo ID
+wairu-next swarm status BATCH
+wairu-next swarm result BATCH 1
+wairu-next swarm recovery BATCH --text
+wairu-next council run --preview-roster --question 'Merge?' --option merge --option wait \
+  --seat reader=INSTANCE:MODEL --seat skeptic=OTHER:MODEL --swarm-evidence BATCH
+wairu-next council memo COUNCIL_ID
 ```
+
+[Review the packet and pin its digests before voting](guides/swarm-and-council.md#3-hand-swarm-evidence-to-the-council).
 
 ## Terminal slash commands
 
-`/help` `/model` `/provider` `/auth` `/tools` `/status` `/context DRAFT`
-`/usage` `/trace` `/recovery` `/resume-turn` `/retry-provider CURSOR`
-`/archive-review` `/steer TEXT` `/queue` `/cancel` `/skills` `/persona`
-`/swarm launch …` `/council …` `/tasks` `/quit`
+`/help` · `/provider` · `/model` · `/permission` · `/tools` · `/context DRAFT` ·
+`/verify` · `/steer TEXT` · `/queue` · `/diff workspace` · `/recovery` ·
+`/usage` · `/trace` · `/quit`. [Terminal walkthrough](guides/terminal.md)
 
 ## Config
 
 ```sh
-wairu init ; wairu-next config show ; config explain KEY ; config path
+wairu-next config path
+wairu-next config explain KEY
+wairu-next config validate
+wairu-next --config ./team.toml status
 ```
 
-Layers: packaged defaults → `~/.config/wairu/config.toml` → `--config`/`WAIRU_CONFIG`.
-Data: `$XDG_DATA_HOME/wairu/` (journal, logs). Log: `…/wairu/logs/wairu.log`.
-
-More: [Manual](MANUAL.md) · [CLI](reference/cli.md) · [Output](reference/headless-output.md) · [Agent guide](AGENT_GUIDE.md)
+See [configuration](reference/configuration.md) for precedence, locations and defaults.

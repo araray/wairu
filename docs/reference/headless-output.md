@@ -44,6 +44,7 @@ Conditional fields (present only when they apply):
 | `tool_round_limit_reached` | The turn hit `--max-tool-rounds` / `max_tool_rounds`. A boundary, not a verdict. |
 | `output_truncated`, `truncated_tool_stream` | The saved answer ended at an output limit. Pairs with exit 8. |
 | `completion_issue` | `empty_response` or `empty_tool_synthesis`. Pairs with exit 8. |
+| `required_edits` | Lite `--require-edit` verdict. `status` is `passed` or `missing`. Each confirmed entry in `edits` has a `path` and `result_sequence`. Check `missing` and any `unconfirmed` paths before starting another run. |
 | `required_check` | Result of `--require-check`: status, command digest, shell receipt sequence and exit code when available. |
 | `structured_response`, `response_validation` | Present with `--response-schema`. |
 | `verified_completion` | A stalled turn whose verifier evidence shows completion; exits 0. |
@@ -125,7 +126,7 @@ Notes:
 |---|---|---|
 | `status` | always | See the exit-code table. |
 | `exit_code` | always | Same value the process returns. |
-| `result` | exit 0, 1, 4, 6, 7, 8, 9, and 130 without cancellation | The same payload as `json` output. |
+| `result` | exit 0, 1, 4, 6, 7, 8, 9, 11, and 130 without cancellation | The same payload as `json` output. |
 | `replayed` | with `result` or cancellation | Whether the payload was replayed from the journal. |
 | `state`, `detail`, `recovery` | `status: "unsettled"` | `recovery` is `{"action": "retry_provider", "through_seq": N}` when a pinned resend is offered; pass `N` to `--retry-provider-at`. |
 | `credential_required` | exit 3 with a known missing key | Provider instance and environment variable name. |
@@ -148,6 +149,7 @@ Notes:
 | 8 | `incomplete` | Saved answer is incomplete (output limit, blank synthesis). | Raise `max_output_tokens` or rerun. |
 | 9 | `required_check_failed` | `--require-check` lacks a qualifying successful exit. | Read `required_check`. |
 | 10 | `paused` | A recorded headless turn paused (`wairu turn pause`). | `wairu --resume-turn TURN_ID`. |
+| 11 | `required_edit_missing` | A named file lacks a confirmed native change. | Compare `required_edits.missing` with `turn diff` and the live file. A reverted change or a shell-only write cannot satisfy the requirement. |
 | 130 | `interrupted` or `cancelled` | Ctrl-C or `wairu turn cancel`. | Effects already settled stay in the workspace. |
 
 A broken stdout pipe while writing JSONL turns an otherwise successful run
@@ -165,6 +167,13 @@ Recorded coding turn TURN_ID
 
 to stderr, and JSONL frames carry `turn_id`. Persist that ID: every recovery
 command takes it.
+
+## Read a stream offline
+
+Use the [example reader](../examples/read_stream.py) on a saved JSONL file.
+It checks version, sequence and terminal status, and never issues a retry.
+The [walkthrough](../examples/README.md) includes a successful stream,
+an unknown provider outcome and a truncated stream exercise.
 
 ## Related
 

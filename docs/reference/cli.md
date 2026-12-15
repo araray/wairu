@@ -1,5 +1,7 @@
 # CLI reference
 
+[Documentation](../README.md) / [Full command directory](commands.md) / [REPL](repl.md) / [Reference card](../REFERENCE-CARD.md)
+
 Run `wairu-next COMMAND [SUBCOMMAND] --help` to see the exact options for
 your installed build.
 
@@ -47,14 +49,16 @@ subcommand; put them after `run` instead.
 | `-p`, `--print PROMPT` | Run one agentic turn and exit. `-` reads the prompt from stdin; other piped stdin is appended to the prompt. |
 | `--output-format text\|json\|jsonl` | See [Headless output](headless-output.md). |
 | `--permission-mode default\|allow-low\|deny-all\|approve-all` | Policy for approval-gated tools. |
-| `--allowed-tools A,B` | Tools to auto-approve under `default`. |
-| `--record-turn` | Record a recoverable Lite coding turn; prints `Recorded coding turn ID` on stderr. |
+| `--allowed-tools A,B` | Auto-approve these tool names under `default` and `allow-low`. This grants every permitted invocation of the named tool. |
+| `--record-turn` | Record a recoverable Lite or Darwin coding turn. The CLI prints its ID on stderr. |
 | `--resume-turn TURN_ID` | Continue a recorded turn. Takes the prompt from the journal. |
 | `--retry-provider-at CURSOR` | With `--resume-turn`, authorize one resend at the reviewed cursor. |
+| `--retry-read-timeout SECONDS` | With `--retry-provider-at`, adjust the read timeout of an eligible authorized retry. |
 | `--review-tools` [`--review-only TOOLS`] | Wait for an operator decision on gated calls (`wairu turn decide`). |
 | `--allow-questions` | Let the turn ask blocking questions (`wairu turn answer`). |
 | `--allow-steering` | Accept corrections from `wairu turn steer`. |
 | `--pin-task` | Keep the original task in every later model request. |
+| `--require-edit PATH` | Require a confirmed native file edit on a recorded Lite turn. Repeat for each path. A missing edit yields exit 11. |
 | `--require-check COMMAND` | Require a successful recorded shell exit for this exact command. |
 | `--reserve-check-round`, `--check-tail-lines N`, `--check-timeout SECONDS` | Tune the required check. |
 | `--response-schema PATH` | Validate the answer against a JSON Schema (Draft 2020-12). |
@@ -65,10 +69,10 @@ subcommand; put them after `run` instead.
 | `--swarm-retry 'BATCH --generation G [--member N]'` | Recover a headless swarm on `--resume-turn`. |
 | `--council-preset PRESET` + `--council-budget ID` (or `--budget`) | Give the turn a private Council tool (`agent_council`). |
 | `--preview-context` [`--context-text`] | Estimate the opening request without sending it. |
-| `--trace-file PATH` and `--trace-context`, `--trace-draft`, `--trace-http`, `--trace-http-bodies MIN`, `--trace-workers`, `--trace-worker-http-bodies MIN` | Private trace capture. |
+| `--trace-file PATH` and `--trace-context`, `--trace-draft`, `--trace-http`, `--trace-http-bodies MIN`, `--trace-workers`, `--trace-worker-http-bodies MIN`, `--trace-council` | Private trace capture. |
 | `--image PATH` | Attach a local image (vision model needed). |
 
-Flags that imply recording: `--require-check`, `--swarm`,
+For a new Lite turn, the following options enable recording — `--require-edit`, `--require-check`, `--swarm`,
 `--council-preset`, `--pin-task`, `--allow-steering`, `--review-tools`,
 `--allow-questions`, `--trace-draft`.
 
@@ -76,6 +80,12 @@ Flags that imply recording: `--require-check`, `--swarm`,
 > `research`, and `daemon`, `-p` means `--provider`.
 
 ## Commands
+
+The [command directory](commands.md) lists each registered command, its
+positional arguments and required flags. Put `--config` before the command
+and the command’s own options after it. For example, use
+`wairu-next --config ./team.toml run --model INSTANCE:MODEL`.
+
 
 ### Work with the agent
 
@@ -166,6 +176,7 @@ verifier result for that candidate.
 
 | Command | Purpose |
 |---|---|
+| `spec` | Locate OpenSpec changes and Spec Kit features, preview context and verify work. [Workflow guide](../guides/spec-workflows.md) |
 | `init [--force]` | Write `~/.config/wairu/config.toml`, and `WAIRU.md` when the directory looks like a project. |
 | `config [show\|explain KEY\|snapshot\|edit\|validate\|path] [--scope cli\|runtime\|mcp]` | Inspect the layered configuration. |
 | `auth list [INSTANCE] [--json]`, `auth add INSTANCE [--env-file F --env-var V]`, `auth remove INSTANCE` | Provider credential sources and keyring entries. |
@@ -183,9 +194,13 @@ These names appear plausible but return a usage error (exit 2) on this
 branch: `acp serve` (use `acp`), `swarm show` (use `swarm status`), `swarm
 retry` (use `swarm resume` or `swarm request-retry`), `council retry` (use
 `council resume --retry-request`), `council export` (use `council memo`),
-`turn review` / `turn retry` (use `turn decide` / `turn retry-provider`), and
+`turn retry` (use `turn retry-provider`), and
 top-level `usage`, `models`, `providers` (use `turn usage`/`session usage`,
 `model endpoints`, `status --providers`).
+
+For headless tool approvals, read `turn approval` before `turn decide`.
+`turn review TURN_ID --socket SOCKET_PATH` is a separate interface for
+a shared Darwin review. See [recovery](../guides/recover-a-turn.md).
 
 ## Related
 

@@ -1,0 +1,169 @@
+# REPL command reference
+
+[Documentation](../README.md) / [Terminal guide](../guides/terminal.md) / Slash commands
+
+Enter these at Wairu’s prompt. A leading slash selects a command. Use
+`/help` for the current registry and `/help verify` for the syntax of
+one command. Command names are case insensitive. Availability depends on
+the engine, client, enabled integrations and current turn. Plugins can add
+commands. For shell syntax, see the [CLI](cli.md).
+
+## Choose by intent
+
+| You want to… | Try this sequence |
+|---|---|
+| See which model will answer | `/status` → `/model` → `/effort` |
+| See what a prompt will include | `/context Explain the parser` → `/tools` |
+| Review before changing a file | `/permission ask` → `/plan on` → submit the task → `/plan show` |
+| Require a passing check | `/verify python -m unittest -q` → `/verify reserve` → submit the task → `/verify off` |
+| Change a run in progress | `/steer Preserve the existing public API` |
+| Save a separate task for later | `/queue add Review the resulting diff` → `/queue list` |
+| See what changed | `/diff TURN_ID` for recorded edits or `/diff workspace --unstaged` for live Git changes |
+| Shorten a long conversation | `/compact --preview --keep-recent 6` → review → `/compact --commit PROPOSAL --keep-recent 6` |
+| Find a pending decision | `/recovery` → inspect the request → `/resume-turn` when appropriate |
+
+## Alphabetical index
+
+
+[A–F](#af) · [G–M](#gm) · [N–R](#nr) · [S–Z](#sz) · [Workflow shortcuts](#workflow-shortcuts)
+
+## A–F
+
+| Command | Aliases | Purpose |
+|---|---|
+| `/add-dir` | — | Attach a directory for Lite file reads and searches in this conversation |
+| `/archive` | — | Continue from the verified prefix with `/archive` CURSOR from `/archive-review` |
+| `/archive-review` | — | Review the verified prefix and effects of an interrupted turn |
+| `/artifacts` | — | Browse retained decisions, media, and research in this workspace |
+| `/attach` | — | Stage image files and insert workspace references in AVUI. `/attach` PATH [PATH …] |
+| `/auth` | — | Manage provider keys |
+| `/btw` | `/side` | Ask a side question from the completed conversation. `/btw` [QUESTION] |
+| `/cancel` | — | Stop the active turn in the owning AVUI terminal and pause waiting follow-ups. `/cancel` |
+| `/clear` | `/cls` | Clear the screen |
+| `/compact` | — | Compact older Lite context and keep the full transcript |
+| `/config` | — | Apply MCP profile edits with `/config` reload |
+| `/context` | — | Show the last context, preview with `/context` [--route INSTANCE:MODEL ...] [--text] [--track] DRAFT, or inspect saved decisions with `/context` --recovery [TURN_ID] |
+| `/copy` | — | Copy the latest completed assistant reply to the clipboard. `/copy` |
+| `/cost` | — | Show token usage and estimated cost |
+| `/council` | — | Consult selected models and inspect recorded decisions. Use `/council` for options |
+| `/dictate` | — | Transcribe a workspace recording into an unsent AVUI draft. `/dictate` PATH |
+| `/diff` | — | Review recorded edits or current Git changes |
+| `/editor` | — | Choose the editor launched by Ctrl+G in AVUI. `/editor` [COMMAND\|auto] |
+| `/effort` | — | Show reasoning levels or use `/effort` LEVEL (default clears) |
+| `/engine` | — | Show or switch the runtime engine (lite/darwin/auto) |
+| `/export-md` | `/export` | Export the visible conversation. `/export-md` [PATH] |
+| `/fork` | — | Fork a settled turn with `/fork` [TURN] [--name NAME] |
+
+[Index ↑](#alphabetical-index)
+
+## G–M
+
+| Command | Aliases | Purpose |
+|---|---|
+| `/goal` | `/g` | Manage goals |
+| `/help` | `/h`, `/?` | List commands or use `/help` COMMAND for syntax |
+| `/history` | — | Browse or search settled exchanges, or use `/history` read TURN [--lines FIRST-LAST] |
+| `/image` | `/img` | Stage an image with `/image` PATH or submit it with `/image` PATH MESSAGE |
+| `/image-ref` | — | Reattach an image from the saved handoff. `/image-ref` REF [message] |
+| `/import-sessions` | — | Import settled conversation text with `/import-sessions` kimi\|deepseek PATH |
+| `/index` | — | Rebuild with `/index` [DIRECTORY] [--keyword-only] |
+| `/init` | — | Analyze this checkout and create or update its AGENTS.md through the normal edit review |
+| `/jobs` | — | List jobs or use `/jobs` read ID [stdout\|stderr] [OFFSET], `/jobs` attach ID [OFFSET], `/jobs` stop ID or `/jobs` detach ID |
+| `/login` | — | Register a key with a hidden prompt. `/login` [INSTANCE] |
+| `/logout` | — | Clear the session and vault keys for a provider. `/logout` [INSTANCE] |
+| `/lsp` | — | Query the configured language server for a workspace file |
+| `/mcp` | — | Inspect the MCP servers enabled in this conversation |
+| `/memory` | — | Inspect long-term memory (F6) |
+| `/model` | `/models` | Choose a provider, model and reasoning effort |
+
+[Index ↑](#alphabetical-index)
+
+## N–R
+
+| Command | Aliases | Purpose |
+|---|---|
+| `/new` | — | Start a fresh conversation and keep the previous one |
+| `/notices` | — | Open recent activity notifications in AVUI |
+| `/open` | — | Open a workspace file in the local AVUI editor. `/open` PATH [LINE] |
+| `/participants` | — | Invite and address read-only personas in this conversation |
+| `/permission` | — | Inspect or change tool approval for this terminal conversation |
+| `/persona` | — | Show, switch, or clear the active persona (F7) |
+| `/plan` | — | Review a recorded session plan with `/plan` on, show, accept or revise |
+| `/provider` | `/providers` | Choose a provider, with key setup for missing credentials |
+| `/queue` | — | Manage waiting follow-ups. `/queue` [list\|manage\|add TEXT\|pause\|resume\|remove ID\|move ID POSITION\|edit ID [TEXT]]. In AVUI, `/queue` manage opens the queue and `/queue` edit ID opens the editor |
+| `/quit` | `/exit`, `/q` | Exit Wairu. `/quit` --after-turn waits for the current turn in AVUI |
+| `/quote` | — | Stage numbered workspace lines in an unsent AVUI draft. `/quote` PATH FIRST [LAST] |
+| `/recovery` | — | Inspect the pending turn and spending holds. `/recovery` pick opens actions. `/recovery` route reviews a model change for a restorable first prompt. `/recovery` draft TURN_ID restores the archived prompt and any saved images. `/recovery` skip-hook CURSOR [--resume] keeps an interrupted hook outcome unknown |
+| `/reload` | — | Reload the profile and reopen this conversation in the same terminal |
+| `/resolve-mcp` | — | Attach an observed result. `/resolve-mcp` TURN_ID EFFECT CURSOR RESULT_FILE |
+| `/resolve-shell` | — | Settle a shell outcome. `/resolve-shell` TURN_ID EFFECT CURSOR [RESULT_FILE\|--unknown "REASON"] |
+| `/resume` | — | List or reopen conversations |
+| `/resume-turn` | — | Reopen the pending recorded turn in this terminal |
+| `/retry-provider` | — | Authorize one resend with `/retry-provider` CURSOR [--retry-read-timeout SECONDS] [--resume] from `/recovery` |
+| `/review` | — | Review the complete tracked Git change. AVUI opens a draft with the captured patch |
+| `/rewind` | — | Open a new branch at a settled reply. `/rewind` [TURN] [--name NAME] |
+
+[Index ↑](#alphabetical-index)
+
+## S–Z
+
+| Command | Aliases | Purpose |
+|---|---|
+| `/save` | — | Save current session |
+| `/schedule` | — | Inspect or control a workspace schedule |
+| `/schema` | — | Show, set or clear the response schema for new turns. `/schema` [FILE\|off] |
+| `/search` | — | Search verified workspace code. `/search` QUERY [--path PATH] [--strategy STRATEGY] [--collection NAME] [--generation ID] [--top N] |
+| `/secondary-model` | — | Choose the model for fresh independent swarm workers |
+| `/session` | — | Show session info or export history with `/session` export [--redacted [--redact-file FILE]] PATH |
+| `/sessions` | — | Browse workspace conversations with `/sessions` [SEARCH], `/sessions` --pending or `/sessions` --turns SEARCH |
+| `/settings` | — | Inspect session route and effective settings. `/settings` [--disk\|--diff] [KEY] |
+| `/shell` | — | Open a local terminal or run one command. `/shell` [COMMAND] (shortcut: ![COMMAND]) |
+| `/skills` | — | `/skills`               List available skills and recipes |
+| `/spec` | — | Inspect and run OpenSpec and Spec Kit workflows |
+| `/status` | `/s` | Show session status, provider setup or recent route outcomes |
+| `/steer` | — | Guide a recorded turn at its next model boundary. `/steer` TEXT or Ctrl+S in AVUI |
+| `/swarm` | — | Review with parallel workers. In AVUI, `/swarm` opens the swarm list |
+| `/tasks` | `/task` | Browse jobs and swarm workers. `/tasks` reviews [--before CURSOR] lists saved background reviews |
+| `/theme` | — | Choose the AVUI palette. `/theme` [list\|status\|NAME [--save]] |
+| `/title` | `/rename` | Show or change the conversation title. `/title` [TEXT] |
+| `/todos` | — | Inspect tasks and their linked criterion evidence |
+| `/tools` | — | Inspect the session tool catalog and explain availability |
+| `/tower` | — | Coordinate managed worktrees in this Git repository |
+| `/trace` | — | Inspect private or shareable traces |
+| `/undo` | — | Revert the most recent file mutation, or preview an exact recorded edit |
+| `/usage` | — | Show token, caching, context and cost coverage |
+| `/verify` | — | Choose the required shell check for new coding turns |
+| `/version` | — | Show the installed Wairu version |
+| `/worktree` | — | Review and integrate committed changes in a managed worktree |
+
+[Index ↑](#alphabetical-index)
+
+## Workflow shortcuts
+
+These shortcuts depend on the spec workflow and alias settings. Use [the spec guide](../guides/spec-workflows.md) to inspect the project and target before authoring.
+
+| Command | Aliases | Purpose |
+|---|---|
+| `/opsx:apply` | `/opsx-apply`, `/openspec-apply-change` | Work through the selected tasks. Check off each task after its implementation is verified |
+| `/opsx:archive` | `/opsx-archive`, `/openspec-archive-change` | Apply a reviewed delta merge and archive the change |
+| `/opsx:bulk-archive` | `/opsx-bulk-archive`, `/openspec-bulk-archive-change` | Review overlapping changes before applying any archive |
+| `/opsx:continue` | `/opsx-continue`, `/openspec-continue-change` | Author the next ready missing artifact in the stock dependency order |
+| `/opsx:explore` | `/opsx-explore`, `/openspec-explore` | Explore the problem using existing specifications. Present options and open questions |
+| `/opsx:ff` | `/opsx-ff`, `/openspec-ff-change` | Author the remaining planning artifacts in dependency order |
+| `/opsx:new` | `/opsx-new`, `/openspec-new-change` | Create the change scaffold and its .openspec.yaml metadata using the admitted stock schema |
+| `/opsx:onboard` | `/opsx-onboard`, `/openspec-onboard` | Explain the stock workflow with the existing projects and changes as examples |
+| `/opsx:propose` | `/opsx-propose`, `/openspec-propose` | Create the change metadata, proposal, delta specifications, design, and task list. Give each new capability an authored Purpose section. Stop at the plan |
+| `/opsx:sync` | `/opsx-sync`, `/openspec-sync-specs` | Merge change deltas into the canonical specifications |
+| `/opsx:update` | `/opsx-update`, `/openspec-update-change` | Update the existing change's planning artifacts and reconcile them against the request |
+| `/opsx:verify` | `/opsx-verify`, `/openspec-verify-change` | Review the implementation against the requirements, design, and tasks. Cite exact findings |
+| `/speckit.analyze` | `/speckit-analyze` | Review specification, plan, and tasks for gaps, conflicts, and constitution violations. Cite evidence |
+| `/speckit.checklist` | `/speckit-checklist` | Author a feature-specific requirements-quality checklist |
+| `/speckit.clarify` | `/speckit-clarify` | Identify ambiguities and use native questions for decisions. Record only answers the user supplies |
+| `/speckit.constitution` | `/speckit-constitution` | Author the project constitution, retaining deliberately chosen principles |
+| `/speckit.converge` | `/speckit-converge` | Assess the implementation and add evidence-backed remaining tasks without marking unfinished work complete |
+| `/speckit.implement` | `/speckit-implement` | Implement the selected tasks and check off only verified outcomes |
+| `/speckit.plan` | `/speckit-plan` | Use the specification and constitution to write the plan and applicable design artifacts |
+| `/speckit.specify` | `/speckit-specify` | Write a testable feature specification at the selected path. Record the feature_directory selector and preserve other JSON keys |
+| `/speckit.tasks` | `/speckit-tasks` | Translate the accepted plan into testable ordered tasks. Preserve existing completed task evidence |
+
+[Index ↑](#alphabetical-index)

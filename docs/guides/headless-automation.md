@@ -11,14 +11,20 @@ encoding. When capturing Wairu from a Python script, use
 
 ## Pick a tool policy first
 
-Nobody is present to approve tools, so `--permission-mode` decides gated tools:
+For unattended work, choose how `--permission-mode` handles gated tools.
 
 | Mode | Gated tools that run |
 |---|---|
 | `deny-all` | None. Gated tools are removed from the catalog. Safest for review jobs. |
 | `default` | Low-risk tools plus those named in `--allowed-tools`. |
-| `allow-low` | Low-risk tools only. |
+| `allow-low` | Same as `default`, including tools named in `--allowed-tools`. |
 | `approve-all` | All of them. Use only inside a disposable sandbox. |
+
+`--allowed-tools run_command` can authorize any shell command within the
+effective policy. It does not restrict the model to your verifier. For
+supervised work, follow [the two-terminal lab](verified-fix.md).
+`deny-all` leaves ungated tools available. Check the actual catalog with
+`--preview-context` and use an isolated checkout for untrusted inputs.
 
 Persona tool allowlists and workspace policy still apply on top. A denied
 call does not crash the run: the model gets a "not approved" result and still
@@ -52,10 +58,15 @@ wairu-next -p "Fix the failing parser tests." \
 
 `--require-check` records the turn and asks the model to run that exact
 command. The command still needs approval (here via `--allowed-tools
-run_command`). Exit **9** means the check never passed; the JSON
+run_command`). Exit **9** means there is no qualifying pass for the final state. the JSON
 `required_check` object says why (missing, denied, failed, timed out,
 inconsistent, superseded). `--reserve-check-round` keeps the last of the six
 rounds for the verifier.
+
+To require a change to the implementation, add `--require-edit src/parser.py`
+on Lite. A shell redirect does not count. Wairu checks the final bytes
+against the saved native edit. A missing edit returns **11**. Read
+`required_edits` even when the verifier succeeded.
 
 ## Pattern 3: follow progress as JSONL
 

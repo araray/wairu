@@ -109,6 +109,7 @@ wairu-next -p "Apply the migration." --review-tools --output-format jsonl
 8   incomplete             → inspect the saved answer and output allowance before continuing
 9   required_check_failed  → read required_check; fix and run a new turn
 10  paused                 → an operator paused it; resume only when told
+11  required_edit_missing  → examine required_edits.missing, recorded diff and live files before retrying
 130 interrupted/cancelled  → an operator stopped it; do not restart unprompted
 ```
 
