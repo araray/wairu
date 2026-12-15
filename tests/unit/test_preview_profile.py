@@ -1,7 +1,9 @@
 """A preview profile publishes a launch path only after its environment passes."""
 
+import base64
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -179,6 +181,72 @@ def test_existing_upgrade_restores_packages_after_failure(existing_environment, 
     assert not (environment / "include").exists()
     assert not launcher.with_name("new-script").exists()
     assert not (environment / preview.ROLLBACK_DIRECTORY).exists()
+
+
+@pytest.mark.parametrize("change", [
+    None, "new-wheel", "edited-file", "extra-module", "missing-record", "launcher", "relocated-data",
+])
+def test_upgrade_refreshes_only_unproven_source_wheels(existing_environment, tmp_path, monkeypatch, change):
+    environment, library, _, _ = existing_environment
+    scripts = preview._python(environment).parent
+    wheelhouse = tmp_path / "wheels"
+    wheelhouse.mkdir()
+    sources = {}
+    for name in ("wairu", "llmcore"):
+        info = f"{name}-1.dist-info"
+        module = f"{name}.py"
+        entry = f"launch-{name}"
+        launcher = scripts / (f"{entry}.exe" if os.name == "nt" else entry)
+        launcher.write_bytes(b"generated launcher")
+        launcher.chmod(0o755)
+        launch_hash = base64.urlsafe_b64encode(hashlib.sha256(launcher.read_bytes()).digest()).decode().rstrip("=")
+        entries = {
+            module: b"ORIGINAL = True\n",
+            f"{info}/METADATA": f"Name: {name}\nVersion: 1\n".encode(),
+            f"{info}/entry_points.txt": f"[console_scripts]\n{entry} = {name}:main\n".encode(),
+        }
+        record = "\n".join([
+            *(f"{path},,{len(data)}" for path, data in entries.items()),
+            f"{info}/RECORD,,",
+            f"../{scripts.name}/{launcher.name},sha256={launch_hash},18",
+        ])
+        for path, data in entries.items():
+            destination = library / path
+            destination.parent.mkdir(exist_ok=True)
+            destination.write_bytes(data)
+        if name == "wairu":
+            if change == "new-wheel":
+                entries[module] = b"ORIGINAL = None\n"
+            elif change == "edited-file":
+                (library / module).write_bytes(b"ORIGINAL = None\n")
+            elif change == "extra-module":
+                (library / "extra.py").write_bytes(b"")
+                record += "\nextra.py,,0"
+            elif change == "launcher":
+                launcher.write_bytes(b"modified launcher!")
+            elif change == "relocated-data":
+                entries[f"{name}-1.data/data/extra.txt"] = b"requires wheel scheme mapping"
+        if name != "wairu" or change != "missing-record":
+            (library / info / "RECORD").write_text(record + "\n")
+        filename = f"{name}-1-py3-none-any.whl"
+        with ZipFile(wheelhouse / filename, "w") as archive:
+            for path, data in entries.items():
+                archive.writestr(path, data)
+            archive.writestr(f"{info}/RECORD", "")
+        sources[name] = {"wheel": filename}
+
+    manifest = {"sources": sources, "wheels": []}
+    calls = []
+    monkeypatch.setattr(preview, "verify", lambda _: manifest)
+    monkeypatch.setattr(preview, "_run", lambda *_, **__: json.dumps({
+        "purelib": str(library), "platlib": str(library), "scripts": str(scripts),
+    }))
+    monkeypatch.setattr(preview, "_uv", lambda *args, **_: calls.append(args))
+    monkeypatch.setattr(preview, "_qualify", lambda *_: {"ready": True})
+    refreshed = ["wairu"] if change else []
+    assert preview.install_existing(tmp_path, environment) == {"ready": True, "source_refresh": refreshed}
+    [args] = calls
+    assert [args[i + 1] for i, arg in enumerate(args) if arg == "--reinstall-package"] == refreshed
 
 
 def test_existing_upgrade_resumes_an_interrupted_restore_before_verifying(existing_environment, monkeypatch):

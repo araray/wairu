@@ -59,6 +59,13 @@ upgrade, the next `install-existing` call recovers the previous installation
 before applying its bundle. An installation worker that is still running
 holds the environment lock until it exits.
 
+The installer compares the bundled source wheels with their installed
+files and generated launchers before it requests reinstalls. Matching
+packages stay in place. Changed or missing files trigger a refresh even
+when the version number matches. The JSON result lists the distributions
+selected for refresh in `source_refresh`. Dependency and capability
+checks still run after each upgrade.
+
 When the bundle switches between legacy and `namandu-*` distributions,
 the installer removes the superseded distribution inside the same rollback
 boundary. An existing environment can also contain companion tools such as

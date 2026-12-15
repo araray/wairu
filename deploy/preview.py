@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import filecmp
 import hashlib
 import json
@@ -16,6 +17,7 @@ import tarfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from email.parser import BytesParser
+from importlib.metadata import Distribution, distributions
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, mkdtemp
 from zipfile import BadZipFile, ZipFile
@@ -332,6 +334,76 @@ print(json.dumps(paths))
     return sorted(entries)
 
 
+def _unchanged_source(wheel: Path, installed: Distribution, scripts: Path) -> bool:
+    """Prove an ordinary installed wheel has the same payload and intact launchers."""
+    records = {file.as_posix(): file for file in installed.files or ()}
+    try:
+        with ZipFile(wheel) as archive:
+            members = [member for member in archive.infolist() if not member.is_dir()]
+            paths = {member.filename for member in members}
+            (metadata,) = (name.rsplit("/", 1)[0] for name in paths if name.endswith(".dist-info/METADATA"))
+            # Wheels with relocated payloads take the normal reinstall path.
+            if len(paths) != len(members) or any(
+                not (path := PurePosixPath(name)).parts or path.is_absolute() or ".." in path.parts
+                or "\\" in name or ":" in name or path.parts[0].endswith(".data")
+                for name in paths
+            ):
+                return False
+            if not paths <= records.keys():
+                return False
+            for member in members:
+                if member.filename == f"{metadata}/RECORD":
+                    continue
+                path = installed.locate_file(records[member.filename])
+                if path.resolve() != path or not path.is_file() or path.stat().st_size != member.file_size:
+                    return False
+                with path.open("rb") as actual, archive.open(member) as expected:
+                    if hashlib.file_digest(actual, "sha256").digest() != hashlib.file_digest(expected, "sha256").digest():
+                        return False
+
+        generated = {f"{metadata}/{name}" for name in ("INSTALLER", "REQUESTED", "direct_url.json", "uv_cache.json")}
+        entry_points = {scripts / (f"{entry.name}.exe" if os.name == "nt" else entry.name)
+                        for entry in installed.entry_points if entry.group in {"console_scripts", "gui_scripts"}}
+        launchers = set()
+        for name in records.keys() - paths - generated:
+            record = records[name]
+            path = Path(os.path.abspath(installed.locate_file(record)))
+            if path not in entry_points or path.resolve() != path or not path.is_file():
+                return False
+            if not record.hash or record.hash.mode != "sha256" or not os.access(path, os.X_OK):
+                return False
+            with path.open("rb") as stream:
+                digest = base64.urlsafe_b64encode(hashlib.file_digest(stream, "sha256").digest()).decode().rstrip("=")
+            if digest != record.hash.value:
+                return False
+            launchers.add(path)
+        return launchers == entry_points
+    except (OSError, BadZipFile, ValueError):
+        return False
+
+
+def _sources_to_reinstall(bundle: Path, destination: Path, manifest: dict) -> list[str]:
+    sources = _source_distributions(manifest["sources"])
+    if not sources:
+        return []
+    layout = json.loads(_run([
+        _python(destination), "-I", "-B", "-c",
+        "import json, sysconfig; print(json.dumps(sysconfig.get_paths()))",
+    ], capture=True))
+    scripts = Path(layout["scripts"]).resolve()
+    sites = {str(Path(layout[key]).resolve()) for key in ("purelib", "platlib")}
+    installed = {name: [] for name in sources.values()}
+    for distribution in distributions(path=sites):
+        name = re.sub(r"[-_.]+", "-", distribution.metadata.get("Name", "").lower())
+        if name in installed:
+            installed[name].append(distribution)
+    return [
+        name for repo, name in sources.items()
+        if len(installed[name]) != 1
+        or not _unchanged_source(bundle / "wheels" / manifest["sources"][repo]["wheel"], installed[name][0], scripts)
+    ]
+
+
 def _save_installation(destination: Path, snapshot: Path, entries: list[str]) -> None:
     snapshot.mkdir(mode=0o700)
     original = snapshot / "original"
@@ -432,8 +504,9 @@ def install_existing(bundle: Path, destination: Path) -> dict:
         manifest = verify(bundle)
         _check_interpreter(target, manifest)
         entries = _installation_entries(bundle, destination, manifest)
+        refreshed = _sources_to_reinstall(bundle, destination, manifest)
         reinstall_sources = [
-            flag for name in _source_distributions(manifest["sources"]).values()
+            flag for name in refreshed
             for flag in ("--reinstall-package", name)
         ]
         clean = snapshot / "work"
@@ -456,7 +529,7 @@ def install_existing(bundle: Path, destination: Path) -> dict:
                 _restore_installation(destination, snapshot)
             raise
         _discard_install_snapshot(snapshot)
-        return checked
+        return {**checked, "source_refresh": refreshed}
 
 
 def _install(bundle: Path, destination: Path, python: str, manifest: dict) -> dict:
