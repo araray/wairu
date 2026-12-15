@@ -27,25 +27,40 @@ supervised work, follow [the two-terminal lab](verified-fix.md).
 `--preview-context` and use an isolated checkout for untrusted inputs.
 
 Persona tool allowlists and workspace policy still apply on top. A denied
-call does not crash the run: the model gets a "not approved" result and still
-answers. When an operator *is* available in another terminal, prefer
-`--review-tools` ([Recover a turn](recover-a-turn.md#approve-a-tool-call-from-another-terminal)).
+proposal can return a refusal to the model. Inspect the actual result
+even when the model provides an answer. For a human decision use
+`--review-tools` and [a second terminal](recover-a-turn.md#approve-a-tool-call-from-another-terminal).
 
 ## Pattern 1: read-only review in CI
 
+Run this as a POSIX script in a branch checkout with `origin/main`
+available. Verify that the diff contains only material the provider may
+receive. Save it outside the project. A failed Git command must stop the
+job before the provider sees an empty review request.
+
 ```sh
-git diff origin/main...HEAD |
-  wairu -p "Review this diff for correctness bugs. List file:line and severity." \
-    --model INSTANCE:MODEL --permission-mode deny-all --output-format json > review.json
-wairu_exit=$?
-[ "$wairu_exit" -eq 0 ] || { echo "wairu exited $wairu_exit" >&2; exit "$wairu_exit"; }
-jq -r .response review.json
+set -eu
+reports=$(mktemp -d)
+git diff origin/main...HEAD > "$reports/change.diff"
+if [ ! -s "$reports/change.diff" ]; then
+  echo "No changes to review."
+  exit 0
+fi
+printf 'Private result directory: %s\n' "$reports" >&2
+wairu -p "Review this diff for correctness bugs. List file:line and severity." \
+  --model INSTANCE:MODEL --record-turn --permission-mode deny-all \
+  --output-format json < "$reports/change.diff" > "$reports/review.json"
+jq -er .response "$reports/review.json"
 ```
 
 Piped stdin is appended to the prompt. Use `-p -` to read the whole prompt
 from stdin instead.
 
 ## Pattern 2: fix and prove it with a required check
+
+Replace the parser path with an actual test in your project. The next
+command grants general shell access. If you want to inspect each proposal,
+use [the supervised example](verified-fix.md) instead.
 
 ```sh
 wairu -p "Fix the failing parser tests." \
@@ -58,7 +73,7 @@ wairu -p "Fix the failing parser tests." \
 
 `--require-check` records the turn and asks the model to run that exact
 command. The command still needs approval (here via `--allowed-tools
-run_command`). Exit **9** means there is no qualifying pass for the final state. the JSON
+run_command`). Exit **9** means there is no qualifying pass for the final state. The JSON
 `required_check` object says why (missing, denied, failed, timed out,
 inconsistent, superseded). `--reserve-check-round` keeps the last of the six
 rounds for the verifier.
@@ -70,41 +85,33 @@ against the saved native edit. A missing edit returns **11**. Read
 
 ## Pattern 3: follow progress as JSONL
 
+For a saved stream, use the [Python reader](../examples/read_stream.py).
+In a script, preserve the exit status even when `set -e` is enabled.
+Run the following from a Wairu checkout after choosing a route. It
+includes the producer so that a file and an exit status cannot refer to
+different runs.
+
 ```sh
-wairu --record-turn -p "Audit src/ for unsafe subprocess calls." \
-  --model INSTANCE:MODEL --permission-mode deny-all --output-format jsonl > run.jsonl
+set -eu
+reports=$(mktemp -d)
+printf 'Private result directory: %s\n' "$reports" >&2
+producer=0
+wairu --record-turn -p "Explain where the CLI handles provider retries." \
+  --model INSTANCE:MODEL --permission-mode deny-all --output-format jsonl \
+  > "$reports/run.jsonl" 2> "$reports/diagnostics" || producer=$?
+reader=0
+python docs/examples/read_stream.py < "$reports/run.jsonl" || reader=$?
+if [ "$producer" -ne 0 ]; then
+  exit "$producer"
+fi
+exit "$reader"
 ```
 
-A minimal Python consumer that tolerates new frame types:
-
-```python
-import json, subprocess, sys
-
-proc = subprocess.Popen(
-    ["wairu", "--record-turn", "-p", "Audit src/ for unsafe subprocess calls.",
-     "--permission-mode", "deny-all", "--output-format", "jsonl"],
-    stdout=subprocess.PIPE, text=True,
-)
-turn_id, result = None, None
-for line in proc.stdout:
-    frame = json.loads(line)
-    if frame.get("version") != 1:
-        sys.exit("unsupported frame version")
-    turn_id = frame.get("turn_id", turn_id)
-    kind = frame["type"]
-    if kind == "tool.settled":
-        print(f"tool {frame['name']} ok={frame['ok']} at={frame['at']}", file=sys.stderr)
-    elif kind == "result":
-        result = frame
-code = proc.wait()
-if result is None:
-    sys.exit(f"stream ended without a result; inspect: wairu turn recovery {turn_id}")
-if result["status"] == "ok":
-    print(result["result"]["response"])
-else:
-    print(f"status={result['status']} exit={code} turn={turn_id}", file=sys.stderr)
-    sys.exit(code)
-```
+The reader reports only summary fields. It accepts additional frame types,
+checks the sequence and fails on a missing terminal frame. A producer
+usage error can leave stdout empty. Consult the private diagnostics before
+deciding what to do. Try a successful stream, an unresolved provider
+request and a truncated file in [the offline exercise](../examples/README.md).
 
 ## Pattern 4: bounded spend
 
@@ -139,13 +146,19 @@ Session affinity follows the last confirmed serving member across restarts.
 
 ## Pattern 5: structured answers
 
+The checkout includes a [review schema](../examples/review.schema.json).
+A verdict of `change` needs at least one observation with a file, line
+and reason. An uncertain reviewer can return `unsure` with no evidence.
+
 ```sh
-wairu -p "Return the release risks." --record-turn \
-  --response-schema ./risks.schema.json --output-format json
+wairu -p "Review docs/examples/read_stream.py and cite the lines for any change." \
+  --model INSTANCE:MODEL --permission-mode deny-all --record-turn \
+  --response-schema docs/examples/review.schema.json --output-format json
 ```
 
-The answer is validated against a local JSON Schema (Draft 2020-12). One
-correction step is allowed; exit **4** means it still failed.
+Wairu validates the answer against a local JSON Schema (Draft 2020-12).
+One correction step is allowed. Exit **4** means it still failed. Check
+`structured_response` against the actual lines even on a successful exit.
 
 ## Recorded vs unrecorded headless turns
 

@@ -1,13 +1,23 @@
 # Getting started
 
-Install Wairu, connect a provider, and run your first task from a project
-checkout.
+[Documentation](../README.md) · [FAQ](../FAQ.md) · [Terminal walkthrough](terminal.md)
+
+In this walkthrough you will inspect a request locally, ask a model to
+trace a policy through source and tests, then find the evidence after the
+terminal closes. Use a checkout you may share with the chosen provider.
+
+**Prefer a discussion?** Try the [library voting lab](https://x-y.dev/projects/wairu/lab/)
+without installing anything. For a complete exercise with your own
+models, follow [Six more hours](research-and-deliberation.md).
 
 ## 1. Install
 
 ### Release or linked source checkouts
 
-The released version is on PyPI. It needs Python 3.11 or newer:
+Use Python 3.11 or newer. For a fresh POSIX environment, run
+`python3 -m venv ~/.venvs/wairu` and `. ~/.venvs/wairu/bin/activate`.
+On Windows, use `py -3.11 -m venv .venv` and `.\.venv\Scripts\Activate.ps1`
+in PowerShell. In the active environment install the release from PyPI.
 
 ```sh
 python -m pip install wairu "namandu-llmcore[openai]"
@@ -46,16 +56,12 @@ these APIs. [Build the pinned preview](../../deploy/README.md#install-the-pinned
 
 ### From an existing checkout
 
-Use the virtual environment you already have for Wairu. In the shared
-development workspace it is `/av/venvs/wairu`. Elsewhere, set
-`WAIRU_VENV` to a dedicated environment on your machine and create it with
-`python3.11 -m venv "$WAIRU_VENV"` if needed.
+If you have cloned the repository, activate a dedicated environment.
+From the repository root, install the source and the SDK for this exercise.
 
 ```sh
-# From a Wairu source checkout
-WAIRU_VENV=/av/venvs/wairu    # set this to your existing environment
-"$WAIRU_VENV/bin/python" -m pip install -e .
-. "$WAIRU_VENV/bin/activate"
+python -m pip install -e . "namandu-llmcore[openai]"
+python -m pip check
 ```
 
 Optional extras (combine as needed, e.g. `pip install -e ".[mcp,acp]"`):
@@ -72,7 +78,7 @@ Requires Python 3.11+. llmcore (`namandu-llmcore>=0.55.0`), confy
 (`namandu-confy`) and grimoire (`namandu-grimoire`) are installed
 as dependencies. The AVUI terminal comes from a separate `avui` package that
 ships in the [pinned preview bundle](../../deploy/README.md#install-the-pinned-preview);
-without it Wairu uses the classic terminal.
+use `wairu run --no-tui` to select the classic terminal explicitly.
 
 Check the install:
 
@@ -91,26 +97,46 @@ the provider is already configured.
 ```sh
 wairu auth add deepseek
 
-# Confirm Wairu sees it, then make one bounded test call.
+# Inspect the key source. The final command makes a billable chat probe.
 wairu auth list deepseek
 wairu status --check-provider deepseek --check-chat
 ```
 
 The shipped default provider is local `ollama` at
 `http://localhost:11434`. For any OpenAI-compatible gateway, run `/provider
-add` inside the terminal. Details: [Providers and secrets](providers-and-secrets.md).
+add` inside the terminal. See [Providers and secrets](providers-and-secrets.md) for other routes.
 
-## 3. First headless task (one turn, then exit)
+## 3. Inspect a draft, then run it
+
+Use the Wairu checkout for this example or substitute a question about a
+file in your own project. In a POSIX shell, keep the prompt identical
+between the preview and the live turn.
 
 ```sh
-wairu -p "List the Python packages under src/ and summarize each in one line." \
-  --model deepseek:deepseek-chat --permission-mode deny-all
+question='Read HeadlessApprovalPolicy in src/wairu/sessions/approval_policy.py. Which check decides whether deny-all overrides an allowed tool? Cite a matching test.'
+wairu --model deepseek:deepseek-chat --permission-mode deny-all \
+  --record-turn -p "$question" --preview-context --output-format json
 ```
 
-`--model INSTANCE:MODEL` selects the configured provider instance and the
-exact model in one value. `deny-all` removes approval-gated tools (edits,
-shell) from the catalog; ungated readers stay available. Add
-`--output-format json` to get a single JSON object you can pipe into `jq`.
+Check the route, instructions and active tools. The preview makes no chat
+request. `deny-all` removes gated tools such as the shell. Ungated readers
+remain available, so file contents can reach the provider during the next
+step. Run it only if you are comfortable sharing those inputs.
+
+```sh
+wairu --model deepseek:deepseek-chat --permission-mode deny-all \
+  --record-turn -p "$question"
+```
+
+Find `approves` in [the policy](../../src/wairu/sessions/approval_policy.py).
+It returns early for `deny-all`. Does the answer also identify a test in
+[test_headless.py](../../tests/cli/test_headless.py) that combines the flags?
+If the answer says all readers disappear, check `can_advertise`. A short
+example gives you a way to evaluate the model before trusting a larger job.
+
+Keep the turn ID printed on stderr. In the same directory, run
+`wairu turn tools TURN_ID` and `wairu turn usage TURN_ID --attempts`.
+One prompt can lead to multiple requests as the model reads the files.
 
 ## 4. First interactive session
 
@@ -118,7 +144,7 @@ shell) from the catalog; ungated readers stay available. Add
 wairu run --record-turns --model deepseek:deepseek-chat
 ```
 
-Useful first commands inside the terminal:
+Inspect the session before sending a prompt.
 
 | Type | To |
 |---|---|
@@ -128,9 +154,13 @@ Useful first commands inside the terminal:
 | `/status` | Route, tool limits, recording state |
 | `/quit` | Exit |
 
-When the model asks to run a gated tool (edits, shell), you approve or deny
-it inline. `--record-turns` records each Lite turn, so an interrupted turn can be
-reopened later with `wairu run --continue`.
+Set `/permission ask`, then try “Draft two sentences of CLI help that
+explain the allowlist rule. Keep all files unchanged.” Read the wording.
+Would a newcomer understand whether a reader can still access files?
+
+Use `/quit` after the reply and `wairu run --continue` from the same
+directory. Check that you can find the exchange. For a task interrupted
+during an operation, inspect `/recovery` before trying it again.
 
 ## 5. Where to go next
 
@@ -140,7 +170,9 @@ reopened later with `wairu run --continue`.
 | Explore the terminal | [A first session](terminal.md) |
 | Script Wairu or use it in CI | [Automate Wairu](headless-automation.md) |
 | Reopen interrupted or stuck work | [Recover a turn](recover-a-turn.md) |
-| Get several models to review a change | [Swarm and Council](swarm-and-council.md) |
+| Design a reusable specialist | [Personas](personas.md) |
+| Compare independent reviews | [Swarm](swarm.md) |
+| Evaluate alternatives and objections | [Council](council.md) |
 | See what the model was sent | [Inspect context and traces](inspect-context-and-traces.md) |
 | Use Wairu inside an editor | [ACP editors](editor-acp.md) |
 | Add skills, personas, MCP servers | [Customize Wairu](customize.md) |
