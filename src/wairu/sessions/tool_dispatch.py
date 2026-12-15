@@ -5482,9 +5482,8 @@ class ToolDispatcher:
                 if checkout := worker_turn.worker.checkout:
                     await asyncio.to_thread(verify_worktree_feedback, checkout, tool_calls, round_results)
                     from wairu.sessions.swarm_index import INDEX_READER
-                    from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_SEARCHES
-
                     from wairu.sessions.swarm_read_archive import READ_WORKER_HISTORY
+                    from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_SEARCHES
 
                     recheck = {SAVED_TEXT_READ_TOOL, READ_WORKER_HISTORY}
                     if not any(call["name"] in WORKTREE_EDITS | {PATCH_FILES} for call in tool_calls):
