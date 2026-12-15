@@ -1,5 +1,7 @@
 # Review with a Swarm, decide with a Council
 
+[Documentation](../README.md) / [Build a persona](personas.md) → [Run a Swarm](swarm.md) → [Convene a Council](council.md)
+
 > Swarm and Council are available in preview on `main`. Run
 > `wairu-next swarm run --help` and `wairu-next council run --help` to check
 > the options in your installed build before scripting them.
@@ -249,8 +251,9 @@ commit as well. A named `--draft-check 1=NAME` selects just that command.
 
 ## 2. Consult a council
 
-A council needs a question, two or more options, and at least two
-uniquely-named seats (or a configured `--preset`):
+An ordinary vote takes a question, two or more options and at least two
+uniquely named seats or a configured `--preset`. For one seat, consider
+[single or self-critique](../COUNCIL_DECISION_METHODS.md).
 
 ```sh
 wairu-next council run \

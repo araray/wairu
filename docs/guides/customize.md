@@ -42,6 +42,9 @@ Grimoire runes and rituals can appear as skills and recipes when
 
 ## Personas
 
+For a reusable specialist with separate chat, Swarm and Council contracts,
+follow [the versioned persona workshop](personas.md).
+
 A persona bundles a prompt overlay, optional model tier, and an optional tool
 allowlist. The allowlist is enforced: hidden tools are also blocked if called.
 
