@@ -1,131 +1,70 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 800" width="1000" height="800" role="img" aria-labelledby="arch-title arch-desc">
-  <title id="arch-title">Wairu NEXT architecture</title>
-  <desc id="arch-desc">The terminal, headless CLI and ACP editor can use the same recorded Lite loop. ACP uses Lite. The loop sends model requests through llmcore. Native tool calls return through Wairu's permission and execution layer, which settles results back into the loop. The private journal preserves committed work and evidence. Confy supplies configuration, Grimoire supplies skills and roles, and Semantiscan supplies optional retrieval.</desc>
-  <rect x="0" y="0" width="1000" height="800" fill="#FAF7F0"/>
-
-  <g font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, 'DejaVu Sans', sans-serif">
-    <!-- Title -->
-    <text x="40" y="58" font-size="32" font-weight="700" fill="#1F3A5F">Wairu NEXT architecture</text>
-    <text x="40" y="92" font-size="20" fill="#4A5363">Terminal, headless and editor clients share the recorded Lite path</text>
-
-    <!-- Column headings -->
-    <text x="40" y="140" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B">OPERATORS</text>
-    <text x="500" y="140" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B" text-anchor="middle">CORE</text>
-    <text x="690" y="140" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B">SUPPORT</text>
-
-    <!-- Operator surfaces -->
-    <rect x="40" y="160" width="270" height="90" rx="12" fill="#FFFFFF" stroke="#1F3A5F" stroke-width="2"/>
-    <text x="60" y="198" font-size="22" font-weight="700" fill="#1C2533">AVUI</text>
-    <text x="60" y="228" font-size="19" fill="#4A5363">or classic terminal</text>
-
-    <rect x="40" y="280" width="270" height="90" rx="12" fill="#FFFFFF" stroke="#1F3A5F" stroke-width="2"/>
-    <text x="60" y="318" font-size="22" font-weight="700" fill="#1C2533">Headless CLI</text>
-    <text x="60" y="348" font-size="19" fill="#4A5363">one turn in scripts</text>
-
-    <rect x="40" y="400" width="270" height="90" rx="12" fill="#FFFFFF" stroke="#1F3A5F" stroke-width="2"/>
-    <text x="60" y="438" font-size="22" font-weight="700" fill="#1C2533">ACP editor</text>
-    <text x="60" y="468" font-size="19" fill="#4A5363">joins via the Lite path</text>
-
-    <!-- Surface arrows into loop -->
-    <g stroke="#1F3A5F" stroke-width="2.5" fill="none">
-      <line x1="310" y1="205" x2="358" y2="205"/>
-      <line x1="310" y1="325" x2="358" y2="325"/>
-      <line x1="310" y1="445" x2="358" y2="445"/>
+<?xml version="1.0" encoding="UTF-8"?>
+<svg role="img" aria-labelledby="title description" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="822" viewBox="0 0 1200 822">
+  <title id="title">Where a recorded turn runs</title>
+  <desc id="description">Terminal, headless CLI and ACP editor feed Wairu. Wairu controls tools and approvals, llmcore handles model operations and a local journal records the outcomes.</desc>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect x="0" y="0" width="1200" height="822" fill="#fff7ed"/>
+    <rect x="0" y="0" width="1200" height="148" fill="#300822"/>
+    <text transform="matrix(1 0 0 1 52 49)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#ff9d56"><tspan x="0" y="0">WAIRU / 01 / ARCHITECTURE</tspan></text>
+    <text transform="matrix(1 0 0 1 50 112)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="46" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">Where a recorded turn runs</tspan></text>
+    <g>
+      <path d="M1010.602 30.398 C1026.617 18.875 1045.758 19.07 1059.625 31.766 C1070.758 41.531 1077.398 48.172 1093.805 51.688 C1106.891 54.422 1118.414 56.57 1123.883 66.922 C1126.422 71.609 1126.812 76.102 1126.227 81.766 C1126.031 86.844 1129.547 91.922 1132.672 96.023 C1134.039 98.172 1132.477 99.148 1130.133 99.734 C1127.594 100.32 1127.984 102.273 1129.352 103.836 C1130.523 105.203 1129.156 106.766 1127.398 107.352 C1129.352 108.328 1129.547 110.086 1127.789 110.867 C1125.836 111.844 1126.617 113.992 1126.617 115.75 C1127.203 122 1122.125 122 1116.461 120.633 C1110.211 119.266 1106.891 116.922 1100.25 118.094 C1088.336 120.438 1078.57 112.625 1066.461 109.5 C1087.555 105.594 1086.969 85.672 1103.766 81.375 C1088.531 83.133 1077.984 102.078 1056.109 103.25 C1041.07 104.617 1032.477 96.609 1018.414 99.734 C1011.969 101.102 1006.109 105.008 1002.203 111.453 C1004.352 94.266 1017.242 82.547 1036.578 83.523 C1046.734 84.109 1053.375 85.477 1065.289 78.055 C1082.281 68.094 1088.336 71.023 1099.273 69.461 C1110.406 68.094 1116.852 69.461 1122.906 73.562 C1119.586 66.922 1112.164 64.578 1100.836 65.164 C1091.852 65.75 1085.797 65.555 1079.742 63.602 C1080.784 61.388 1082.411 60.737 1084.625 61.648 C1085.406 59.826 1084.625 58.719 1082.281 58.328 C1080.523 55.984 1077.203 56.57 1075.25 58.133 C1069.781 61.062 1061.188 51.297 1056.109 44.656 C1048.102 33.914 1039.312 27.273 1029.742 26.492 C1034.82 29.487 1039.247 33.003 1043.023 37.039 C1029.352 28.055 1020.172 26.492 1010.602 30.398 Z M1106.5 86.648 C1112.359 87.43 1117.698 86.714 1122.516 84.5 C1123.167 87.234 1122.906 88.927 1121.734 89.578 C1118.219 91.531 1112.164 89.969 1106.5 86.648 Z" fill="#ff9d56" fill-rule="evenodd"/>
+      <path d="M994 67.703 C997.711 38.016 1017.047 23.953 1040.094 40.555 C1034.365 38.862 1028.505 37.56 1022.516 36.648 C1026.422 39.904 1031.956 42.638 1039.117 44.852 C1033.128 44.461 1027.854 44.005 1023.297 43.484 C1026.292 46.219 1031.695 48.107 1039.508 49.148 C1035.602 49.799 1031.435 50.19 1027.008 50.32 C1029.742 52.534 1034.43 53.445 1041.07 53.055 C1038.727 54.096 1036.448 54.812 1034.234 55.203 C1036.318 57.156 1039.117 57.872 1042.633 57.352 L1039.117 59.109 C1041.201 61.323 1043.479 62.234 1045.953 61.844 L1044.391 62.82 C1049.078 65.555 1053.44 67.247 1057.477 67.898 C1048.297 76.297 1039.117 72.391 1030.719 65.75 C1018.219 56.18 1006.109 56.18 994 67.703 Z" fill="#ff9d56" fill-rule="evenodd"/>
+      <path d="M1019 132.156 C1028.766 109.5 1050.445 104.031 1070.562 115.945 C1083.844 123.562 1092.047 127.469 1104.938 121.219 C1091.852 134.5 1077.398 133.914 1061.188 124.539 C1044.391 115.75 1028.57 119.07 1019 132.156 Z" fill="#d95c1e" fill-rule="evenodd"/>
+      <path d="M1138.727 102.078 C1139.312 106.18 1140.094 106.961 1144.195 107.547 C1140.094 108.133 1139.312 108.914 1138.727 113.016 C1138.141 108.914 1137.359 108.133 1133.258 107.547 C1137.359 106.961 1138.141 106.18 1138.727 102.078 Z" fill="#ff9d56" fill-rule="evenodd"/>
     </g>
-    <g fill="#1F3A5F">
-      <polygon points="368,205 356,198 356,212"/>
-      <polygon points="368,325 356,318 356,332"/>
-      <polygon points="368,445 356,438 356,452"/>
-    </g>
-
-    <!-- Shared recorded Lite loop -->
-    <rect x="370" y="160" width="260" height="330" rx="16" fill="#1F3A5F"/>
-    <text x="500" y="204" font-size="22" font-weight="700" fill="#FFFFFF" text-anchor="middle">Shared recorded</text>
-    <text x="500" y="234" font-size="22" font-weight="700" fill="#FFFFFF" text-anchor="middle">Lite loop</text>
-    <line x1="395" y1="256" x2="605" y2="256" stroke="#8FA6C4" stroke-width="1.5"/>
-    <g font-size="19" fill="#FFFFFF">
-      <circle cx="406" cy="290" r="14" fill="#E3AE55"/>
-      <text x="406" y="297" text-anchor="middle" font-weight="700" fill="#1F3A5F">1</text>
-      <text x="430" y="297">Prompt</text>
-      <circle cx="406" cy="330" r="14" fill="#E3AE55"/>
-      <text x="406" y="337" text-anchor="middle" font-weight="700" fill="#1F3A5F">2</text>
-      <text x="430" y="337">Model attempt</text>
-      <circle cx="406" cy="370" r="14" fill="#E3AE55"/>
-      <text x="406" y="377" text-anchor="middle" font-weight="700" fill="#1F3A5F">3</text>
-      <text x="430" y="377">Approve tools</text>
-      <circle cx="406" cy="410" r="14" fill="#E3AE55"/>
-      <text x="406" y="417" text-anchor="middle" font-weight="700" fill="#1F3A5F">4</text>
-      <text x="430" y="417">Settle, record</text>
-      <circle cx="406" cy="450" r="14" fill="#E3AE55"/>
-      <text x="406" y="457" text-anchor="middle" font-weight="700" fill="#1F3A5F">5</text>
-      <text x="430" y="457">Continue or close</text>
-    </g>
-
-    <!-- Support services -->
-    <rect x="690" y="160" width="270" height="90" rx="12" fill="#F8ECD2" stroke="#C98A1B" stroke-width="2"/>
-    <text x="710" y="198" font-size="22" font-weight="700" fill="#1C2533">Confy</text>
-    <text x="710" y="228" font-size="19" fill="#7A500A">configuration</text>
-
-    <rect x="690" y="280" width="270" height="90" rx="12" fill="#F8ECD2" stroke="#C98A1B" stroke-width="2"/>
-    <text x="710" y="318" font-size="22" font-weight="700" fill="#1C2533">Grimoire</text>
-    <text x="710" y="348" font-size="19" fill="#7A500A">skills and roles</text>
-
-    <rect x="690" y="400" width="270" height="90" rx="12" fill="#FBF4E4" stroke="#C98A1B" stroke-width="2" stroke-dasharray="8 6"/>
-    <text x="710" y="438" font-size="22" font-weight="700" fill="#1C2533">Semantiscan</text>
-    <text x="710" y="468" font-size="19" fill="#7A500A">optional retrieval</text>
-
-    <!-- Support arrows into loop -->
-    <g stroke="#C98A1B" stroke-width="2.5" fill="none">
-      <line x1="690" y1="205" x2="642" y2="205"/>
-      <line x1="690" y1="325" x2="642" y2="325"/>
-      <line x1="690" y1="445" x2="642" y2="445" stroke-dasharray="7 5"/>
-    </g>
-    <g fill="#C98A1B">
-      <polygon points="632,205 644,198 644,212"/>
-      <polygon points="632,325 644,318 644,332"/>
-      <polygon points="632,445 644,438 644,452"/>
-    </g>
-
-    <!-- Routes from loop to execution row -->
-    <g stroke="#1D6F6B" stroke-width="2.5" fill="none">
-      <path d="M400 490 V540 H175 V578"/>
-      <line x1="310" y1="655" x2="358" y2="655"/>
-      <line x1="500" y1="590" x2="500" y2="502"/>
-      <path d="M600 490 V540 H825 V578"/>
-    </g>
-    <g fill="#1D6F6B">
-      <polygon points="175,588 168,576 182,576"/>
-      <polygon points="368,655 356,648 356,662"/>
-      <polygon points="500,492 493,504 507,504"/>
-      <polygon points="825,588 818,576 832,576"/>
-    </g>
-    <g font-size="19" fill="#7A500A">
-      <text x="287" y="528" text-anchor="middle">model request</text>
-      <text x="490" y="528" text-anchor="end">results</text>
-      <text x="712" y="528" text-anchor="middle">commit + evidence</text>
-    </g>
-
-    <!-- Execution row -->
-    <rect x="40" y="590" width="270" height="130" rx="12" fill="#FFFFFF" stroke="#1D6F6B" stroke-width="2"/>
-    <text x="175" y="630" font-size="22" font-weight="700" fill="#1C2533" text-anchor="middle" font-family="'DejaVu Sans Mono', Menlo, Consolas, ui-monospace, monospace">llmcore</text>
-    <text x="175" y="664" font-size="19" fill="#4A5363" text-anchor="middle">sends model requests,</text>
-    <text x="175" y="692" font-size="19" fill="#4A5363" text-anchor="middle">gets native tool calls</text>
-
-    <rect x="370" y="590" width="260" height="130" rx="12" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="2"/>
-    <text x="500" y="626" font-size="21" font-weight="700" fill="#1C2533" text-anchor="middle">Permission and</text>
-    <text x="500" y="652" font-size="21" font-weight="700" fill="#1C2533" text-anchor="middle">execution layer</text>
-    <text x="500" y="690" font-size="19" fill="#4A5363" text-anchor="middle">approves, runs, settles</text>
-
-    <rect x="690" y="590" width="270" height="130" rx="12" fill="#FFFFFF" stroke="#1D6F6B" stroke-width="2"/>
-    <text x="825" y="630" font-size="22" font-weight="700" fill="#1C2533" text-anchor="middle">Private journal</text>
-    <text x="825" y="664" font-size="19" fill="#4A5363" text-anchor="middle">keeps committed work</text>
-    <text x="825" y="692" font-size="19" fill="#4A5363" text-anchor="middle">and its evidence</text>
-
-    <!-- Legend -->
-    <rect x="40" y="752" width="40" height="24" rx="5" fill="#FBF4E4" stroke="#C98A1B" stroke-width="2" stroke-dasharray="6 4"/>
-    <text x="92" y="771" font-size="19" fill="#4A5363">optional component</text>
-    <line x1="330" y1="764" x2="372" y2="764" stroke="#1D6F6B" stroke-width="2.5"/>
-    <polygon points="382,764 370,757 370,771" fill="#1D6F6B"/>
-    <text x="394" y="771" font-size="19" fill="#4A5363">request, call or settled result</text>
+    <line x1="50" y1="750" x2="1150" y2="750" fill="none" stroke="#dabfbb" stroke-width="2"/>
+    <path d="M66 771 C67.607 782.25 69.75 784.393 81 786 C69.75 787.607 67.607 789.75 66 801 C64.393 789.75 62.25 787.607 51 786 C62.25 784.393 64.393 782.25 66 771 Z" fill="#a43713" fill-rule="evenodd"/>
+    <text transform="matrix(1 0 0 1 98 794)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" font-weight="bold" fill="#300822"><tspan x="0" y="0">The journal keeps the decisions. A client can reconnect and inspect the last committed result.</tspan></text>
+    <path d="M65 190 L283 190 C291.284 190 298 196.716 298 205 L298 271 C298 279.284 291.284 286 283 286 L65 286 C56.716 286 50 279.284 50 271 L50 205 C50 196.716 56.716 190 65 190 Z" fill="#ffffff"/>
+    <text transform="matrix(1 0 0 1 73 231)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="28" font-weight="bold" fill="#300822"><tspan x="0" y="0">Terminal</tspan></text>
+    <text transform="matrix(1 0 0 1 73 267)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">AVUI or classic</tspan></text>
+    <line x1="174" y1="290" x2="174" y2="323" fill="none" stroke="#a43713" stroke-width="3"/>
+    <polygon points="174,332 181,318 167,318" fill="#a43713" fill-rule="evenodd"/>
+    <path d="M335 190 L553 190 C561.284 190 568 196.716 568 205 L568 271 C568 279.284 561.284 286 553 286 L335 286 C326.716 286 320 279.284 320 271 L320 205 C320 196.716 326.716 190 335 190 Z" fill="#ffffff"/>
+    <text transform="matrix(1 0 0 1 343 231)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="28" font-weight="bold" fill="#300822"><tspan x="0" y="0">Headless</tspan></text>
+    <text transform="matrix(1 0 0 1 343 267)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">One prompt over CLI</tspan></text>
+    <line x1="444" y1="290" x2="444" y2="323" fill="none" stroke="#a43713" stroke-width="3"/>
+    <polygon points="444,332 451,318 437,318" fill="#a43713" fill-rule="evenodd"/>
+    <path d="M605 190 L823 190 C831.284 190 838 196.716 838 205 L838 271 C838 279.284 831.284 286 823 286 L605 286 C596.716 286 590 279.284 590 271 L590 205 C590 196.716 596.716 190 605 190 Z" fill="#ffffff"/>
+    <text transform="matrix(1 0 0 1 613 231)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="28" font-weight="bold" fill="#300822"><tspan x="0" y="0">Editor</tspan></text>
+    <text transform="matrix(1 0 0 1 613 267)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">ACP over stdio</tspan></text>
+    <line x1="714" y1="290" x2="714" y2="323" fill="none" stroke="#a43713" stroke-width="3"/>
+    <polygon points="714,332 721,318 707,318" fill="#a43713" fill-rule="evenodd"/>
+    <path d="M66 337 L822 337 C830.837 337 838 344.163 838 353 L838 437 C838 445.837 830.837 453 822 453 L66 453 C57.163 453 50 445.837 50 437 L50 353 C50 344.163 57.163 337 66 337 Z" fill="#300822"/>
+    <text transform="matrix(1 0 0 1 75 382)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="34" font-weight="bold" fill="#ff9d56"><tspan x="0" y="0">Wairu</tspan></text>
+    <text transform="matrix(1 0 0 1 75 421)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="24" fill="#fff7ed"><tspan x="0" y="0">Context / Lite or Darwin / validation / approvals</tspan></text>
+    <line x1="240" y1="458" x2="240" y2="503" fill="none" stroke="#a43713" stroke-width="3"/>
+    <polygon points="240,512 247,498 233,498" fill="#a43713" fill-rule="evenodd"/>
+    <line x1="646" y1="458" x2="646" y2="503" fill="none" stroke="#a43713" stroke-width="3"/>
+    <polygon points="646,512 653,498 639,498" fill="#a43713" fill-rule="evenodd"/>
+    <path d="M65 518 L411 518 C419.284 518 426 524.716 426 533 L426 687 C426 695.284 419.284 702 411 702 L65 702 C56.716 702 50 695.284 50 687 L50 533 C50 524.716 56.716 518 65 518 Z" fill="#dcf5fd"/>
+    <text transform="matrix(1 0 0 1 73 559)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="28" font-weight="bold" fill="#300822"><tspan x="0" y="0">llmcore</tspan></text>
+    <text transform="matrix(1 0 0 1 73 595)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">Provider adapters and routing</tspan></text>
+    <text transform="matrix(1 0 0 1 73 624)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">Model attempts and usage</tspan></text>
+    <text transform="matrix(1 0 0 1 73 653)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">Darwin reasoning cycle</tspan></text>
+    <path d="M473 518 L823 518 C831.284 518 838 524.716 838 533 L838 687 C838 695.284 831.284 702 823 702 L473 702 C464.716 702 458 695.284 458 687 L458 533 C458 524.716 464.716 518 473 518 Z" fill="#ffe3ca"/>
+    <text transform="matrix(1 0 0 1 481 559)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="28" font-weight="bold" fill="#300822"><tspan x="0" y="0">Tool execution</tspan></text>
+    <text transform="matrix(1 0 0 1 481 595)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">Files, shell and jobs</tspan></text>
+    <text transform="matrix(1 0 0 1 481 624)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">Plugin tools and MCP</tspan></text>
+    <text transform="matrix(1 0 0 1 481 653)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">Results sent back to the loop</tspan></text>
+    <path d="M897 190 L1132 190 C1141.941 190 1150 198.059 1150 208 L1150 684 C1150 693.941 1141.941 702 1132 702 L897 702 C887.059 702 879 693.941 879 684 L879 208 C879 198.059 887.059 190 897 190 Z" fill="#170f26"/>
+    <text transform="matrix(1 0 0 1 905 237)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="18" font-weight="bold" fill="#a7e7fa"><tspan x="0" y="0">LOCAL STATE</tspan></text>
+    <text transform="matrix(1 0 0 1 905 293)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="29" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">SQLite journal</tspan></text>
+    <circle cx="911" cy="340" r="4" fill="#ff9d56"/>
+    <text transform="matrix(1 0 0 1 928 348)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#fff7ed"><tspan x="0" y="0">Requests</tspan></text>
+    <circle cx="911" cy="380" r="4" fill="#ff9d56"/>
+    <text transform="matrix(1 0 0 1 928 388)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#fff7ed"><tspan x="0" y="0">Approvals</tspan></text>
+    <circle cx="911" cy="420" r="4" fill="#ff9d56"/>
+    <text transform="matrix(1 0 0 1 928 428)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#fff7ed"><tspan x="0" y="0">Tool outcomes</tspan></text>
+    <circle cx="911" cy="460" r="4" fill="#ff9d56"/>
+    <text transform="matrix(1 0 0 1 928 468)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#fff7ed"><tspan x="0" y="0">Checks and usage</tspan></text>
+    <line x1="905" y1="505" x2="1126" y2="505" fill="none" stroke="#61304e" stroke-width="2"/>
+    <text transform="matrix(1 0 0 1 905 553)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="25" font-weight="bold" fill="#ff9d56"><tspan x="0" y="0">Companion host</tspan></text>
+    <text transform="matrix(1 0 0 1 905 596)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#fff7ed"><tspan x="0" y="0">Inspect or control</tspan></text>
+    <text transform="matrix(1 0 0 1 905 625)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#fff7ed"><tspan x="0" y="0">recorded work from</tspan></text>
+    <text transform="matrix(1 0 0 1 905 654)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#fff7ed"><tspan x="0" y="0">another client.</tspan></text>
+    <line x1="838" y1="395" x2="870" y2="395" fill="none" stroke="#a43713" stroke-width="3"/>
+    <polygon points="879,395 865,388 865,402" fill="#a43713" fill-rule="evenodd"/>
   </g>
 </svg>

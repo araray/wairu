@@ -1,130 +1,61 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1090" width="1000" height="1090" role="img" aria-labelledby="sc-title sc-desc">
-  <title id="sc-title">Swarm review to Council evidence in Wairu NEXT</title>
-  <desc id="sc-desc">Parallel Swarm reviewer workers each produce a report and native read receipts. The operator selects findings and scoped passages. A Council preview pins the roster and the evidence digests. Independent seats, each with its own model identity, see only their scoped sources and produce ballots. The Council memo retains votes, objections and citations. A report and a verified exact source citation are distinct evidence types. A formal recommendation requires agreement across distinct model identities.</desc>
-  <rect x="0" y="0" width="1000" height="1090" fill="#FAF7F0"/>
-
-  <g font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, 'DejaVu Sans', sans-serif">
-    <!-- Title -->
-    <text x="40" y="58" font-size="32" font-weight="700" fill="#1F3A5F">Swarm review to Council evidence</text>
-    <text x="40" y="92" font-size="20" fill="#4A5363">Parallel findings become a pinned, independently judged record</text>
-
-    <text x="40" y="140" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B">SWARM REVIEWERS, IN PARALLEL</text>
-
-    <!-- Workers -->
+<?xml version="1.0" encoding="UTF-8"?>
+<svg role="img" aria-labelledby="title description" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="863" viewBox="0 0 1200 863">
+  <title id="title">From two reviews to a decision</title>
+  <desc id="description">Workers submit evidence. The owner previews and pins the packet and its roster. Council seats receive scoped passages, vote, and preserve disagreement in a sealed memo.</desc>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect x="0" y="0" width="1200" height="863" fill="#fff7ed"/>
+    <rect x="0" y="0" width="1200" height="148" fill="#300822"/>
+    <text transform="matrix(1 0 0 1 52 49)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#ff9d56"><tspan x="0" y="0">WAIRU / 05 / COORDINATION</tspan></text>
+    <text transform="matrix(1 0 0 1 50 112)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="46" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">From two reviews to a decision</tspan></text>
     <g>
-      <rect x="40" y="160" width="280" height="110" rx="12" fill="#FFFFFF" stroke="#1F3A5F" stroke-width="2"/>
-      <text x="60" y="198" font-size="21" font-weight="700" fill="#1C2533">Reviewer worker 1</text>
-      <rect x="360" y="160" width="280" height="110" rx="12" fill="#FFFFFF" stroke="#1F3A5F" stroke-width="2"/>
-      <text x="380" y="198" font-size="21" font-weight="700" fill="#1C2533">Reviewer worker 2</text>
-      <rect x="680" y="160" width="280" height="110" rx="12" fill="#FFFFFF" stroke="#1F3A5F" stroke-width="2"/>
-      <text x="700" y="198" font-size="21" font-weight="700" fill="#1C2533">Reviewer worker 3</text>
+      <path d="M1010.602 30.398 C1026.617 18.875 1045.758 19.07 1059.625 31.766 C1070.758 41.531 1077.398 48.172 1093.805 51.688 C1106.891 54.422 1118.414 56.57 1123.883 66.922 C1126.422 71.609 1126.812 76.102 1126.227 81.766 C1126.031 86.844 1129.547 91.922 1132.672 96.023 C1134.039 98.172 1132.477 99.148 1130.133 99.734 C1127.594 100.32 1127.984 102.273 1129.352 103.836 C1130.523 105.203 1129.156 106.766 1127.398 107.352 C1129.352 108.328 1129.547 110.086 1127.789 110.867 C1125.836 111.844 1126.617 113.992 1126.617 115.75 C1127.203 122 1122.125 122 1116.461 120.633 C1110.211 119.266 1106.891 116.922 1100.25 118.094 C1088.336 120.438 1078.57 112.625 1066.461 109.5 C1087.555 105.594 1086.969 85.672 1103.766 81.375 C1088.531 83.133 1077.984 102.078 1056.109 103.25 C1041.07 104.617 1032.477 96.609 1018.414 99.734 C1011.969 101.102 1006.109 105.008 1002.203 111.453 C1004.352 94.266 1017.242 82.547 1036.578 83.523 C1046.734 84.109 1053.375 85.477 1065.289 78.055 C1082.281 68.094 1088.336 71.023 1099.273 69.461 C1110.406 68.094 1116.852 69.461 1122.906 73.562 C1119.586 66.922 1112.164 64.578 1100.836 65.164 C1091.852 65.75 1085.797 65.555 1079.742 63.602 C1080.784 61.388 1082.411 60.737 1084.625 61.648 C1085.406 59.826 1084.625 58.719 1082.281 58.328 C1080.523 55.984 1077.203 56.57 1075.25 58.133 C1069.781 61.062 1061.188 51.297 1056.109 44.656 C1048.102 33.914 1039.312 27.273 1029.742 26.492 C1034.82 29.487 1039.247 33.003 1043.023 37.039 C1029.352 28.055 1020.172 26.492 1010.602 30.398 Z M1106.5 86.648 C1112.359 87.43 1117.698 86.714 1122.516 84.5 C1123.167 87.234 1122.906 88.927 1121.734 89.578 C1118.219 91.531 1112.164 89.969 1106.5 86.648 Z" fill="#ff9d56" fill-rule="evenodd"/>
+      <path d="M994 67.703 C997.711 38.016 1017.047 23.953 1040.094 40.555 C1034.365 38.862 1028.505 37.56 1022.516 36.648 C1026.422 39.904 1031.956 42.638 1039.117 44.852 C1033.128 44.461 1027.854 44.005 1023.297 43.484 C1026.292 46.219 1031.695 48.107 1039.508 49.148 C1035.602 49.799 1031.435 50.19 1027.008 50.32 C1029.742 52.534 1034.43 53.445 1041.07 53.055 C1038.727 54.096 1036.448 54.812 1034.234 55.203 C1036.318 57.156 1039.117 57.872 1042.633 57.352 L1039.117 59.109 C1041.201 61.323 1043.479 62.234 1045.953 61.844 L1044.391 62.82 C1049.078 65.555 1053.44 67.247 1057.477 67.898 C1048.297 76.297 1039.117 72.391 1030.719 65.75 C1018.219 56.18 1006.109 56.18 994 67.703 Z" fill="#ff9d56" fill-rule="evenodd"/>
+      <path d="M1019 132.156 C1028.766 109.5 1050.445 104.031 1070.562 115.945 C1083.844 123.562 1092.047 127.469 1104.938 121.219 C1091.852 134.5 1077.398 133.914 1061.188 124.539 C1044.391 115.75 1028.57 119.07 1019 132.156 Z" fill="#d95c1e" fill-rule="evenodd"/>
+      <path d="M1138.727 102.078 C1139.312 106.18 1140.094 106.961 1144.195 107.547 C1140.094 108.133 1139.312 108.914 1138.727 113.016 C1138.141 108.914 1137.359 108.133 1133.258 107.547 C1137.359 106.961 1138.141 106.18 1138.727 102.078 Z" fill="#ff9d56" fill-rule="evenodd"/>
     </g>
-    <g font-family="'DejaVu Sans Mono', Menlo, Consolas, ui-monospace, monospace" font-size="19" text-anchor="middle">
-      <rect x="54" y="214" width="88" height="36" rx="8" fill="#E6ECF4" stroke="#1F3A5F" stroke-width="1.5"/>
-      <text x="98" y="239" fill="#1F3A5F">report</text>
-      <rect x="150" y="214" width="160" height="36" rx="8" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="1.5"/>
-      <text x="230" y="239" fill="#155652">read receipts</text>
-
-      <rect x="374" y="214" width="88" height="36" rx="8" fill="#E6ECF4" stroke="#1F3A5F" stroke-width="1.5"/>
-      <text x="418" y="239" fill="#1F3A5F">report</text>
-      <rect x="470" y="214" width="160" height="36" rx="8" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="1.5"/>
-      <text x="550" y="239" fill="#155652">read receipts</text>
-
-      <rect x="694" y="214" width="88" height="36" rx="8" fill="#E6ECF4" stroke="#1F3A5F" stroke-width="1.5"/>
-      <text x="738" y="239" fill="#1F3A5F">report</text>
-      <rect x="790" y="214" width="160" height="36" rx="8" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="1.5"/>
-      <text x="870" y="239" fill="#155652">read receipts</text>
-    </g>
-
-    <!-- Converge to operator -->
-    <g stroke="#1F3A5F" stroke-width="2.5" fill="none">
-      <path d="M180 270 V298 H820 V270"/>
-      <line x1="500" y1="270" x2="500" y2="326"/>
-    </g>
-    <polygon points="500,336 493,324 507,324" fill="#1F3A5F"/>
-
-    <!-- Operator -->
-    <text x="40" y="384" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B">OPERATOR</text>
-    <rect x="250" y="338" width="500" height="82" rx="12" fill="#FFFFFF" stroke="#C98A1B" stroke-width="2"/>
-    <text x="500" y="372" font-size="21" font-weight="700" fill="#1C2533" text-anchor="middle">Operator selects</text>
-    <text x="500" y="402" font-size="19" fill="#4A5363" text-anchor="middle">findings and scoped passages</text>
-
-    <line x1="500" y1="420" x2="500" y2="448" stroke="#1F3A5F" stroke-width="2.5"/>
-    <polygon points="500,458 493,446 507,446" fill="#1F3A5F"/>
-
-    <!-- Council preview -->
-    <text x="40" y="510" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B">COUNCIL</text>
-    <rect x="250" y="460" width="500" height="90" rx="12" fill="#1F3A5F"/>
-    <text x="500" y="496" font-size="21" font-weight="700" fill="#FFFFFF" text-anchor="middle">Council preview</text>
-    <text x="500" y="528" font-size="19" fill="#F2C66D" text-anchor="middle">pins roster and evidence digests</text>
-
-    <!-- Fan out to seats -->
-    <g stroke="#1D6F6B" stroke-width="2.5" fill="none">
-      <line x1="500" y1="550" x2="500" y2="576"/>
-      <path d="M180 598 V576 H820 V598"/>
-      <line x1="500" y1="576" x2="500" y2="598"/>
-    </g>
-    <g fill="#1D6F6B">
-      <polygon points="180,608 173,596 187,596"/>
-      <polygon points="500,608 493,596 507,596"/>
-      <polygon points="820,608 813,596 827,596"/>
-    </g>
-
-    <!-- Seats -->
-    <rect x="40" y="610" width="280" height="130" rx="12" fill="#FFFFFF" stroke="#1D6F6B" stroke-width="2"/>
-    <text x="60" y="648" font-size="21" font-weight="700" fill="#1C2533">Seat 1 · model A</text>
-    <text x="60" y="678" font-size="19" fill="#4A5363">sees its scoped sources</text>
-
-    <rect x="360" y="610" width="280" height="130" rx="12" fill="#FFFFFF" stroke="#1D6F6B" stroke-width="2"/>
-    <text x="380" y="648" font-size="21" font-weight="700" fill="#1C2533">Seat 2 · model B</text>
-    <text x="380" y="678" font-size="19" fill="#4A5363">sees its scoped sources</text>
-
-    <rect x="680" y="610" width="280" height="130" rx="12" fill="#FFFFFF" stroke="#1D6F6B" stroke-width="2"/>
-    <text x="700" y="648" font-size="21" font-weight="700" fill="#1C2533">Seat 3 · model C</text>
-    <text x="700" y="678" font-size="19" fill="#4A5363">sees its scoped sources</text>
-
-    <g font-family="'DejaVu Sans Mono', Menlo, Consolas, ui-monospace, monospace" font-size="19" text-anchor="middle">
-      <rect x="60" y="692" width="90" height="34" rx="8" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="1.5"/>
-      <text x="105" y="716" fill="#155652">ballot</text>
-      <rect x="380" y="692" width="90" height="34" rx="8" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="1.5"/>
-      <text x="425" y="716" fill="#155652">ballot</text>
-      <rect x="700" y="692" width="90" height="34" rx="8" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="1.5"/>
-      <text x="745" y="716" fill="#155652">ballot</text>
-    </g>
-
-    <!-- Converge to memo -->
-    <g stroke="#1D6F6B" stroke-width="2.5" fill="none">
-      <path d="M180 740 V766 H820 V740"/>
-      <line x1="500" y1="740" x2="500" y2="788"/>
-    </g>
-    <polygon points="500,798 493,786 507,786" fill="#1D6F6B"/>
-
-    <!-- Memo -->
-    <text x="40" y="850" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B">RECORD</text>
-    <rect x="250" y="800" width="500" height="90" rx="12" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="2"/>
-    <text x="500" y="836" font-size="21" font-weight="700" fill="#1C2533" text-anchor="middle">Council memo</text>
-    <text x="500" y="868" font-size="19" fill="#4A5363" text-anchor="middle">votes · objections · citations</text>
-
-    <!-- Memo to recommendation -->
-    <path d="M750 845 H795 V916" fill="none" stroke="#C98A1B" stroke-width="2.5"/>
-    <polygon points="795,926 788,914 802,914" fill="#C98A1B"/>
-
-    <!-- Evidence types -->
-    <rect x="40" y="928" width="560" height="132" rx="12" fill="#FFFFFF" stroke="#D8D0BF" stroke-width="1.5"/>
-    <text x="60" y="960" font-size="19" font-weight="700" letter-spacing="1.5" fill="#1D6F6B">TWO DISTINCT EVIDENCE TYPES</text>
-    <g font-family="'DejaVu Sans Mono', Menlo, Consolas, ui-monospace, monospace" font-size="19" text-anchor="middle">
-      <rect x="60" y="974" width="110" height="34" rx="8" fill="#E6ECF4" stroke="#1F3A5F" stroke-width="1.5"/>
-      <text x="115" y="998" fill="#1F3A5F">report</text>
-      <rect x="60" y="1014" width="110" height="34" rx="8" fill="#E3F0EE" stroke="#1D6F6B" stroke-width="1.5"/>
-      <text x="115" y="1038" fill="#155652">citation</text>
-    </g>
-    <text x="186" y="998" font-size="19" fill="#4A5363">a worker's account of findings</text>
-    <text x="186" y="1038" font-size="19" fill="#4A5363">exact source passage, verified</text>
-
-    <!-- Recommendation rule -->
-    <rect x="630" y="928" width="330" height="132" rx="12" fill="#F8ECD2" stroke="#C98A1B" stroke-width="2"/>
-    <text x="795" y="966" font-size="21" font-weight="700" fill="#1C2533" text-anchor="middle">Formal recommendation</text>
-    <text x="795" y="1000" font-size="19" fill="#7A500A" text-anchor="middle">requires agreement across</text>
-    <text x="795" y="1028" font-size="19" fill="#7A500A" text-anchor="middle">distinct model identities</text>
+    <line x1="50" y1="791" x2="1150" y2="791" fill="none" stroke="#dabfbb" stroke-width="2"/>
+    <path d="M66 812 C67.607 823.25 69.75 825.393 81 827 C69.75 828.607 67.607 830.75 66 842 C64.393 830.75 62.25 828.607 51 827 C62.25 825.393 64.393 823.25 66 812 Z" fill="#a43713" fill-rule="evenodd"/>
+    <text transform="matrix(1 0 0 1 98 835)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" font-weight="bold" fill="#300822"><tspan x="0" y="0">A vote recommends a course of action. Review the plan and approve each effect separately.</tspan></text>
+    <text transform="matrix(1 0 0 1 51 209)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="18" font-weight="bold" fill="#a43713"><tspan x="0" y="0">01 / SWARM</tspan></text>
+    <text transform="matrix(1 0 0 1 456 209)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="18" font-weight="bold" fill="#a43713"><tspan x="0" y="0">02 / EVIDENCE</tspan></text>
+    <text transform="matrix(1 0 0 1 847 209)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="18" font-weight="bold" fill="#a43713"><tspan x="0" y="0">03 / COUNCIL</tspan></text>
+    <path d="M65 240 L346 240 C354.284 240 361 246.716 361 255 L361 368 C361 376.284 354.284 383 346 383 L65 383 C56.716 383 50 376.284 50 368 L50 255 C50 246.716 56.716 240 65 240 Z" fill="#dcf5fd"/>
+    <text transform="matrix(1 0 0 1 73 281)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="28" font-weight="bold" fill="#300822"><tspan x="0" y="0">Worker 1</tspan></text>
+    <text transform="matrix(1 0 0 1 73 317)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">Find the arithmetic.</tspan></text>
+    <text transform="matrix(1 0 0 1 73 346)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">Save source ranges.</tspan></text>
+    <path d="M65 422 L346 422 C354.284 422 361 428.716 361 437 L361 550 C361 558.284 354.284 565 346 565 L65 565 C56.716 565 50 558.284 50 550 L50 437 C50 428.716 56.716 422 65 422 Z" fill="#dcf5fd"/>
+    <text transform="matrix(1 0 0 1 73 463)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="28" font-weight="bold" fill="#300822"><tspan x="0" y="0">Worker 2</tspan></text>
+    <text transform="matrix(1 0 0 1 73 499)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">Find a counterexample.</tspan></text>
+    <text transform="matrix(1 0 0 1 73 528)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">Save the test evidence.</tspan></text>
+    <line x1="361" y1="311" x2="396" y2="311" fill="none" stroke="#a43713" stroke-width="2"/>
+    <line x1="361" y1="493" x2="396" y2="493" fill="none" stroke="#a43713" stroke-width="2"/>
+    <line x1="396" y1="311" x2="396" y2="493" fill="none" stroke="#a43713" stroke-width="2"/>
+    <line x1="395" y1="403" x2="426" y2="403" fill="none" stroke="#a43713" stroke-width="3"/>
+    <polygon points="435,403 421,396 421,410" fill="#a43713" fill-rule="evenodd"/>
+    <path d="M453 240 L754 240 C762.837 240 770 247.163 770 256 L770 549 C770 557.837 762.837 565 754 565 L453 565 C444.163 565 437 557.837 437 549 L437 256 C437 247.163 444.163 240 453 240 Z" fill="#300822"/>
+    <text transform="matrix(1 0 0 1 463 286)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="28" font-weight="bold" fill="#ff9d56"><tspan x="0" y="0">Review the packet</tspan></text>
+    <text transform="matrix(1 0 0 1 463 340)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#fff7ed"><tspan x="0" y="0">Choose findings.</tspan></text>
+    <text transform="matrix(1 0 0 1 463 380)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#fff7ed"><tspan x="0" y="0">Check the cited lines.</tspan></text>
+    <text transform="matrix(1 0 0 1 463 420)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#fff7ed"><tspan x="0" y="0">Limit each seat’s sources.</tspan></text>
+    <text transform="matrix(1 0 0 1 463 460)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#fff7ed"><tspan x="0" y="0">Pin evidence and roster.</tspan></text>
+    <text transform="matrix(1 0 0 1 463 531)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="22" font-weight="bold" fill="#a7e7fa"><tspan x="0" y="0">--preview-roster</tspan></text>
+    <line x1="770" y1="311" x2="828" y2="311" fill="none" stroke="#a43713" stroke-width="3"/>
+    <polygon points="837,311 823,304 823,318" fill="#a43713" fill-rule="evenodd"/>
+    <line x1="770" y1="493" x2="828" y2="493" fill="none" stroke="#a43713" stroke-width="3"/>
+    <polygon points="837,493 823,486 823,500" fill="#a43713" fill-rule="evenodd"/>
+    <path d="M855 240 L1135 240 C1143.284 240 1150 246.716 1150 255 L1150 368 C1150 376.284 1143.284 383 1135 383 L855 383 C846.716 383 840 376.284 840 368 L840 255 C840 246.716 846.716 240 855 240 Z" fill="#ffe3ca"/>
+    <text transform="matrix(1 0 0 1 863 281)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="28" font-weight="bold" fill="#300822"><tspan x="0" y="0">Verifier</tspan></text>
+    <text transform="matrix(1 0 0 1 863 317)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">Does the test establish</tspan></text>
+    <text transform="matrix(1 0 0 1 863 346)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">the intended behavior?</tspan></text>
+    <path d="M855 422 L1135 422 C1143.284 422 1150 428.716 1150 437 L1150 550 C1150 558.284 1143.284 565 1135 565 L855 565 C846.716 565 840 558.284 840 550 L840 437 C840 428.716 846.716 422 855 422 Z" fill="#ffe3ca"/>
+    <text transform="matrix(1 0 0 1 863 463)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="28" font-weight="bold" fill="#300822"><tspan x="0" y="0">Skeptic</tspan></text>
+    <text transform="matrix(1 0 0 1 863 499)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">Which assumption could</tspan></text>
+    <text transform="matrix(1 0 0 1 863 528)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#524358"><tspan x="0" y="0">reverse this choice?</tspan></text>
+    <line x1="994" y1="565" x2="994" y2="607" fill="none" stroke="#a43713" stroke-width="3"/>
+    <polygon points="994,616 1001,602 987,602" fill="#a43713" fill-rule="evenodd"/>
+    <path d="M65 620 L1135 620 C1143.284 620 1150 626.716 1150 635 L1150 733 C1150 741.284 1143.284 748 1135 748 L65 748 C56.716 748 50 741.284 50 733 L50 635 C50 626.716 56.716 620 65 620 Z" fill="#170f26"/>
+    <text transform="matrix(1 0 0 1 77 671)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="30" font-weight="bold" fill="#ff9d56"><tspan x="0" y="0">Sealed decision</tspan></text>
+    <text transform="matrix(1 0 0 1 77 715)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="24" fill="#fff7ed"><tspan x="0" y="0">Read the split and dissent. Check the serving models. Keep an unresolved vote visible.</tspan></text>
+    <text transform="matrix(1 0 0 1 854 669)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="21" font-weight="bold" fill="#a7e7fa"><tspan x="0" y="0">council memo ID</tspan></text>
   </g>
 </svg>

@@ -30,6 +30,23 @@ wairu-next --record-turn --model INSTANCE:MODEL --preview-context --output-forma
 Both show the resolved route, context budget, message sources, tool schema
 size, and active tools, using local estimates and no provider call.
 
+### Read the estimate
+
+![The context window and the breakdown of the allocated portion](../diagrams/context-budget.svg)
+
+In one local `--record-turn --preview-context` example, the window was
+131,072 tokens. Subtracting 3,383 for tool schemas and 500 for the answer
+left 127,189 available input tokens. The prepared messages used an estimated
+335, leaving **126,854**. The lower bar expands the 4,218 allocated tokens
+so the small prompt is visible. This example used a zero safety margin.
+
+Look at `context.changes`, `context.sources`, `tools` and `omissions`
+together. A large catalog can dominate a short question. If you need to
+free space, compare two previews with the same route and draft, changing
+only `--tool-schema-budget`. Confirm that the needed tools are still
+available or discoverable. Credentials may be checked during setup even
+though a preview sends no chat request.
+
 ## After a turn: read the journal
 
 ```sh
