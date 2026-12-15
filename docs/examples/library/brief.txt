@@ -1,0 +1,8 @@
+Fictional case. The library can add six public hours per week for a pilot.
+Option sunday means one new six-hour Sunday opening.
+Option evenings means two extra hours on each of three weekdays.
+A desk survey collected 120 replies during current opening hours.
+72 selected Sunday, 36 evenings and 12 had no preference.
+Both plans require two staff during all public hours.
+The Sunday premium and opening or closing overheads are unknown.
+The aim is to reach residents who cannot use the present timetable.

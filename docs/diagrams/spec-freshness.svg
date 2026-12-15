@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg role="img" aria-labelledby="title description" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="810" viewBox="0 0 1200 810">
+  <title id="title">Three successful processes with different evidence</title>
+  <desc id="description">A stable revision passes. If inputs change during or after verification, the original zero exit is preserved but no longer proves the current files.</desc>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect x="0" y="0" width="1200" height="810" fill="#fff7ed"/>
+    <rect x="0" y="0" width="1200" height="148" fill="#300822"/>
+    <text transform="matrix(1 0 0 1 52 49)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#ff9d56"><tspan x="0" y="0">WAIRU / 14 / SPECIFICATIONS</tspan></text>
+    <text transform="matrix(1 0 0 1 50 112)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="46" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">Does a green check still apply?</tspan></text>
+    <g>
+      <path d="M1010.602 30.398 C1026.617 18.875 1045.758 19.07 1059.625 31.766 C1070.758 41.531 1077.398 48.172 1093.805 51.688 C1106.891 54.422 1118.414 56.57 1123.883 66.922 C1126.422 71.609 1126.812 76.102 1126.227 81.766 C1126.031 86.844 1129.547 91.922 1132.672 96.023 C1134.039 98.172 1132.477 99.148 1130.133 99.734 C1127.594 100.32 1127.984 102.273 1129.352 103.836 C1130.523 105.203 1129.156 106.766 1127.398 107.352 C1129.352 108.328 1129.547 110.086 1127.789 110.867 C1125.836 111.844 1126.617 113.992 1126.617 115.75 C1127.203 122 1122.125 122 1116.461 120.633 C1110.211 119.266 1106.891 116.922 1100.25 118.094 C1088.336 120.438 1078.57 112.625 1066.461 109.5 C1087.555 105.594 1086.969 85.672 1103.766 81.375 C1088.531 83.133 1077.984 102.078 1056.109 103.25 C1041.07 104.617 1032.477 96.609 1018.414 99.734 C1011.969 101.102 1006.109 105.008 1002.203 111.453 C1004.352 94.266 1017.242 82.547 1036.578 83.523 C1046.734 84.109 1053.375 85.477 1065.289 78.055 C1082.281 68.094 1088.336 71.023 1099.273 69.461 C1110.406 68.094 1116.852 69.461 1122.906 73.562 C1119.586 66.922 1112.164 64.578 1100.836 65.164 C1091.852 65.75 1085.797 65.555 1079.742 63.602 C1080.784 61.388 1082.411 60.737 1084.625 61.648 C1085.406 59.826 1084.625 58.719 1082.281 58.328 C1080.523 55.984 1077.203 56.57 1075.25 58.133 C1069.781 61.062 1061.188 51.297 1056.109 44.656 C1048.102 33.914 1039.312 27.273 1029.742 26.492 C1034.82 29.487 1039.247 33.003 1043.023 37.039 C1029.352 28.055 1020.172 26.492 1010.602 30.398 Z M1106.5 86.648 C1112.359 87.43 1117.698 86.714 1122.516 84.5 C1123.167 87.234 1122.906 88.927 1121.734 89.578 C1118.219 91.531 1112.164 89.969 1106.5 86.648 Z" fill="#ff9d56" fill-rule="evenodd"/>
+      <path d="M994 67.703 C997.711 38.016 1017.047 23.953 1040.094 40.555 C1034.365 38.862 1028.505 37.56 1022.516 36.648 C1026.422 39.904 1031.956 42.638 1039.117 44.852 C1033.128 44.461 1027.854 44.005 1023.297 43.484 C1026.292 46.219 1031.695 48.107 1039.508 49.148 C1035.602 49.799 1031.435 50.19 1027.008 50.32 C1029.742 52.534 1034.43 53.445 1041.07 53.055 C1038.727 54.096 1036.448 54.812 1034.234 55.203 C1036.318 57.156 1039.117 57.872 1042.633 57.352 L1039.117 59.109 C1041.201 61.323 1043.479 62.234 1045.953 61.844 L1044.391 62.82 C1049.078 65.555 1053.44 67.247 1057.477 67.898 C1048.297 76.297 1039.117 72.391 1030.719 65.75 C1018.219 56.18 1006.109 56.18 994 67.703 Z" fill="#ff9d56" fill-rule="evenodd"/>
+      <path d="M1019 132.156 C1028.766 109.5 1050.445 104.031 1070.562 115.945 C1083.844 123.562 1092.047 127.469 1104.938 121.219 C1091.852 134.5 1077.398 133.914 1061.188 124.539 C1044.391 115.75 1028.57 119.07 1019 132.156 Z" fill="#d95c1e" fill-rule="evenodd"/>
+      <path d="M1138.727 102.078 C1139.312 106.18 1140.094 106.961 1144.195 107.547 C1140.094 108.133 1139.312 108.914 1138.727 113.016 C1138.141 108.914 1137.359 108.133 1133.258 107.547 C1137.359 106.961 1138.141 106.18 1138.727 102.078 Z" fill="#ff9d56" fill-rule="evenodd"/>
+    </g>
+    <line x1="50" y1="738" x2="1150" y2="738" fill="none" stroke="#dabfbb" stroke-width="2"/>
+    <path d="M66 759 C67.607 770.25 69.75 772.393 81 774 C69.75 775.607 67.607 777.75 66 789 C64.393 777.75 62.25 775.607 51 774 C62.25 772.393 64.393 770.25 66 759 Z" fill="#a43713" fill-rule="evenodd"/>
+    <text transform="matrix(1 0 0 1 98 782)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" font-weight="bold" fill="#300822"><tspan x="0" y="0">A closed turn replays the old result. Use spec status to compare it with the files on disk now.</tspan></text>
+    <text transform="matrix(1 0 0 1 49 220)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="25" font-weight="bold" fill="#300822"><tspan x="0" y="0">Select inputs</tspan></text>
+    <text transform="matrix(1 0 0 1 313 220)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="25" font-weight="bold" fill="#300822"><tspan x="0" y="0">Observe before</tspan></text>
+    <text transform="matrix(1 0 0 1 628 220)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="25" font-weight="bold" fill="#300822"><tspan x="0" y="0">Run verifier</tspan></text>
+    <text transform="matrix(1 0 0 1 960 220)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="25" font-weight="bold" fill="#300822"><tspan x="0" y="0">Compare now</tspan></text>
+    <line x1="125" y1="302" x2="1044" y2="302" fill="none" stroke="#524358" stroke-width="2"/>
+    <circle cx="125" cy="302" r="21" fill="#0c566e"/>
+    <text transform="matrix(1 0 0 1 119 309)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <circle cx="416" cy="302" r="21" fill="#0c566e"/>
+    <text transform="matrix(1 0 0 1 410 309)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <circle cx="711" cy="302" r="21" fill="#0c566e"/>
+    <text transform="matrix(1 0 0 1 705 309)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <circle cx="1044" cy="302" r="21" fill="#0c566e"/>
+    <text transform="matrix(1 0 0 1 1038 309)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <text transform="matrix(1 0 0 1 833 281)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="20" font-weight="bold" fill="#524358"><tspan x="0" y="0">exit 0</tspan></text>
+    <text transform="matrix(1 0 0 1 122 364)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="23" font-weight="bold" fill="#300822"><tspan x="0" y="0">Same revision</tspan></text>
+    <text transform="matrix(1 0 0 1 502 364)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" font-weight="bold" fill="#0c566e"><tspan x="0" y="0">Current evidence</tspan></text>
+    <line x1="125" y1="447" x2="1044" y2="447" fill="none" stroke="#524358" stroke-width="2"/>
+    <circle cx="125" cy="447" r="21" fill="#0c566e"/>
+    <text transform="matrix(1 0 0 1 119 454)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <circle cx="416" cy="447" r="21" fill="#0c566e"/>
+    <text transform="matrix(1 0 0 1 410 454)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <circle cx="711" cy="447" r="21" fill="#a43713"/>
+    <text transform="matrix(1 0 0 1 705 454)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">B</tspan></text>
+    <circle cx="1044" cy="447" r="21" fill="#a43713"/>
+    <text transform="matrix(1 0 0 1 1038 454)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">B</tspan></text>
+    <text transform="matrix(1 0 0 1 833 426)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="20" font-weight="bold" fill="#524358"><tspan x="0" y="0">exit 0</tspan></text>
+    <text transform="matrix(1 0 0 1 122 509)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="23" font-weight="bold" fill="#300822"><tspan x="0" y="0">Changed while running</tspan></text>
+    <text transform="matrix(1 0 0 1 502 509)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" font-weight="bold" fill="#a43713"><tspan x="0" y="0">Inputs changed during verification</tspan></text>
+    <line x1="125" y1="592" x2="1044" y2="592" fill="none" stroke="#524358" stroke-width="2"/>
+    <circle cx="125" cy="592" r="21" fill="#0c566e"/>
+    <text transform="matrix(1 0 0 1 119 599)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <circle cx="416" cy="592" r="21" fill="#0c566e"/>
+    <text transform="matrix(1 0 0 1 410 599)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <circle cx="711" cy="592" r="21" fill="#0c566e"/>
+    <text transform="matrix(1 0 0 1 705 599)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <circle cx="1044" cy="592" r="21" fill="#a43713"/>
+    <text transform="matrix(1 0 0 1 1038 599)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">C</tspan></text>
+    <text transform="matrix(1 0 0 1 833 571)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="20" font-weight="bold" fill="#524358"><tspan x="0" y="0">exit 0</tspan></text>
+    <text transform="matrix(1 0 0 1 122 654)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="23" font-weight="bold" fill="#300822"><tspan x="0" y="0">Changed afterward</tspan></text>
+    <text transform="matrix(1 0 0 1 502 654)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" font-weight="bold" fill="#a43713"><tspan x="0" y="0">Saved exit, stale evidence today</tspan></text>
+    <text transform="matrix(1 0 0 1 52 701)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="18" font-weight="bold" fill="#0c566e"><tspan x="0" y="0">A, B, C / DIFFERENT INPUT REVISIONS</tspan></text>
+  </g>
+</svg>

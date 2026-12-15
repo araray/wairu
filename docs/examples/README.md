@@ -68,3 +68,7 @@ verify a claim about that line. Exit 4 means validation failed. Inspect
 `response_validation` before changing the schema or paying for another call.
 
 [Output contract](../reference/headless-output.md) · [Automation patterns](../guides/headless-automation.md) · [Agent guide](../AGENT_GUIDE.md)
+
+## Discuss a proposal with a team
+
+[Six more hours](library/README.md) includes three persona definitions, a two-worker review and a split Council decision. The [voting simulator](https://x-y.dev/projects/wairu/lab/) runs without a provider.

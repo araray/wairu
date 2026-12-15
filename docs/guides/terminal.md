@@ -2,10 +2,11 @@
 
 [Documentation](../README.md) / [REPL directory](../reference/repl.md) / Terminal guide
 
-Imagine a reviewer just asked why a three-item order costs 34 cents instead
-of 30. You want to understand the bug before authorizing an edit. Use the
-[two-file exercise](verified-fix.md#1-reproduce-a-small-failure) or substitute
-a small test and implementation from your own checkout.
+A shared CI wrapper allows `run_command`. One job adds `deny-all`. You
+need to tell the team whether the shell is available, then improve the CLI
+help so the next reader can find the answer. Use a working branch of
+Wairu with its development dependencies installed. For a smaller standalone
+practice project, use the [disposable edit lab](verified-fix.md).
 
 ## Set the boundary
 
@@ -18,26 +19,27 @@ a second slash, for example `/help permission`.
 /status
 /tools
 /permission ask
-/context Why does quote(12, 3, 2) return 34?
+/context Does deny-all override an explicitly allowed tool?
 ```
 
 Check the provider, working directory, recording state and effective tools.
 The last line previews the draft locally. To send the actual question,
-type it without `/context`. Start with “Read quote.py and verify.py. Explain
-the arithmetic and propose a test. Leave both files unchanged.” Deny an
+type it without `/context`. Try “Read HeadlessApprovalPolicy and its
+CLI tests. Explain whether an allowed shell tool can run under deny-all.
+Give me the relevant lines. Leave the working tree unchanged.” Deny an
 unexpected write. Plain-language instructions express intent, while
 the approval policy determines which tools can execute.
 
 ## Turn the explanation into a change
 
 ```text
-/verify python -B verify.py
+/verify python -m pytest -q tests/cli/test_headless.py
 /verify reserve
 ```
 
-Then ask “Apply the discount to each item, floor the discounted unit price
-at zero, and preserve verify.py.” Inspect the changed expression and the
-entire verifier command in the approval views. A shell command can execute
+Then ask “Improve the permission mode help in src/wairu/cli/main.py.
+Preserve the existing policy and its tests.” Inspect the new wording and
+the entire verifier command in the approval views. A shell command can execute
 project code. If a verifier will import a modified file, review that file
 before approving the command.
 
@@ -56,9 +58,9 @@ establish why before undoing anything. `/verify off` affects new turns.
 
 | Situation | Action | What happens |
 |---|---|---|
-| The active task needs a correction | `/steer Keep the function signature` | A recorded turn takes the correction at its next model boundary. A request already in flight keeps its original input |
-| The next task is independent | `/queue add Review the floor case` | AVUI keeps the follow-up for a later turn. Inspect with `/queue list` |
-| You need a short clarification | `/btw Why round in cents?` | A separate question uses recent completed exchanges. It can incur another model charge |
+| The active task needs a correction | `/steer Keep the policy unchanged` | A recorded turn takes the correction at its next model boundary. A request already in flight keeps its original input |
+| The next task is independent | `/queue add Check the new help against --allowed-tools` | AVUI keeps the follow-up for a later turn. Inspect with `/queue list` |
+| You need a short clarification | `/btw Which tools are ungated?` | A separate question uses recent completed exchanges. It can incur another model charge |
 | Work must stop | `/cancel` in the owning AVUI terminal | Stops the active turn and pauses queued follow-ups. Inspect existing effects before continuing |
 
 In AVUI, Escape hides the side pane, `/btw` reopens it, and `/close` in
@@ -67,7 +69,7 @@ Use `/queue manage` to review waiting prompts before resuming the queue.
 
 ## Keep a long investigation legible
 
-Use `/quote quote.py 1 2` in AVUI to stage the exact lines in an unsent
+Use `/quote src/wairu/sessions/approval_policy.py 65 75` in AVUI to stage the exact lines in an unsent
 draft. To reduce old context in Lite, first inspect what would be carried
 forward.
 

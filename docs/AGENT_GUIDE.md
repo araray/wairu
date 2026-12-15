@@ -14,8 +14,9 @@ start with the [README](../README.md).
    command from the directory that created the work, with the same
    `--config` profile.
 3. **Choose the tool policy for the task.** Use `--permission-mode deny-all`
-   for read-only review. To preapprove named tools, use the default policy
-   with `--allowed-tools`. Reserve `approve-all` for a disposable sandbox.
+   to exclude gated tools. Check which ungated readers remain. To
+   preapprove named tools, use `default` with `--allowed-tools`.
+   A shell grant can run other commands besides your intended verifier.
 4. **Record anything you may need to resume.** Use `--record-turn` (or a flag
    that implies it) and persist the turn ID.
 5. **Never resend blindly.** An unsettled provider request may already have
@@ -50,7 +51,7 @@ servers, `swarm commit`, `worktree` commands, and `mcp serve --allow`.
 | `wairu.host.client` (companion host) | Protocol 1.0 | Long-lived local integrations |
 | Other `wairu.*` Python modules | **Internal** | Don't |
 
-Full contracts: [Headless output](reference/headless-output.md),
+See [Headless output](reference/headless-output.md),
 [Python API](reference/python-api.md), [CLI](reference/cli.md).
 
 ## Safe automation recipes
@@ -62,13 +63,13 @@ wairu -p "Explain how retries work in src/. Cite file:line." \
   --model INSTANCE:MODEL --permission-mode deny-all --output-format json
 ```
 
-Change with proof, recoverable:
+For a project with the following parser and test, request an edit and a qualifying test. The shell grant below is broad. Use the supervised alternative when reviewing commands individually.
 
 ```sh
 wairu -p "Make tests/unit/test_parser.py pass without changing the tests." \
   --model INSTANCE:MODEL --record-turn \
   --allowed-tools read_file_lines,edit_file,run_command \
-  --require-check "python -m pytest -q tests/unit/test_parser.py" \
+  --require-edit src/parser.py --require-check "python -m pytest -q tests/unit/test_parser.py" \
   --max-tool-rounds 8 --reserve-check-round --budget BUDGET_ID \
   --output-format jsonl
 ```
@@ -80,6 +81,10 @@ wairu -p "Apply the migration." --review-tools --output-format jsonl
 ```
 
 ## Parsing JSONL
+
+[Exercise the stream reader](examples/README.md) against saved data
+first. Treat a missing final frame as incomplete evidence even if the
+last visible tool succeeded.
 
 - Read stdout line by line; each line is one JSON object.
 - Require `version == 1`. Ignore unknown `type` values and unknown fields.
@@ -153,4 +158,4 @@ Resume semantics:
 | `wairu acp` | Conditional: `acp` extra |
 | `wairu mcp …` | Conditional: `mcp` extra |
 | Memory, retrieval, indexed evidence, research ingestion | Conditional: `rag` / `index-evidence` / `research` extras and config |
-| Darwin engine (`--engine darwin`) | Opt-in; recorded resume and named routes use Lite |
+| Darwin engine (`--engine darwin`) | Opt-in. Recorded turns retain their engine. Check [Darwin recovery actions](guides/recover-a-turn.md) before retrying |

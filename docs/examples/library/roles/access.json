@@ -1,0 +1,11 @@
+{
+  "display_name": "Community outreach",
+  "description": "Examine who had the opportunity to answer and whose experience is missing.",
+  "modes": [
+    {
+      "purpose": "conversation",
+      "role_id": "library/access",
+      "output": "wairu.participant.advice.v1"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "display_name": "Staff planner",
+  "description": "Separate public hours from paid hours.",
+  "modes": [
+    {
+      "purpose": "conversation",
+      "role_id": "library/staff",
+      "output": "wairu.participant.advice.v1"
+    }
+  ]
+}

@@ -2,6 +2,8 @@
 
 [Documentation](../README.md) / Coordination / [Personas](personas.md) · Swarm · [Council](council.md)
 
+**Beyond software** · [Host a library discussion, inspect two independent reports and interpret a real split-vote record](research-and-deliberation.md). [Try the voting lab](https://x-y.dev/projects/wairu/lab/).
+
 A Swarm gives each worker a separate assignment. Use one when you can
 check several claims independently. For a single missing fact, a numbered
 file read is often enough. For a disputed choice, collect the facts first
@@ -9,14 +11,15 @@ and [convene a Council](council.md) only if a decision remains.
 
 ## 1. Split the question
 
-Take the **unfixed** two-line `quote.py` from [the discount exercise](verified-fix.md#1-reproduce-a-small-failure).
-Work in that disposable directory. A useful split gives each reviewer a
-different way to disprove a claim.
+In the Wairu source checkout, imagine a proposed breaking change. Today
+a CI wrapper can pass `--allowed-tools run_command` even when a particular
+job adds `--permission-mode deny-all`. Should the CLI reject the pair?
+Before debating the design, find out exactly what would break.
 
-| Member | Assignment | Evidence to look for |
+| Member | Assignment | A convincing report must show |
 |---|---|---|
-| 1 · reader | Calculate the charge for a concrete basket | The expression on line 2 and the value `12 × 3 − 2 = 34` |
-| 2 · critic | Find an input that distinguishes the two contracts | A counterexample with quantity greater than one and a positive discount |
+| 1 · explorer | Trace the order in which the two options are evaluated | The early return in [approval_policy.py](../../src/wairu/sessions/approval_policy.py) and how it affects gated tools |
+| 2 · regression reviewer | Find existing compatibility promises | A [CLI test](../../tests/cli/test_headless.py) that supplies both flags, checks the process exit and checks the calls |
 
 Both can use the same model. This tests different questions, with no
 guarantee of independent errors. Neither assignment needs shell access.
@@ -31,14 +34,19 @@ reports, which can include code and model answers.
 ```sh
 reports=$(mktemp -d)
 route=deepseek:deepseek-chat
+policy=src/wairu/sessions/approval_policy.py
+first=$(awk '/^    def approves\(/ {print NR; exit}' "$policy")
+last=$(awk '/^    async def __call__/ {print NR-1; exit}' "$policy")
+printf 'Review %s lines %s through %s\n' "$policy" "$first" "$last"
+sed -n "$first,$last p" "$policy"
 wairu swarm roles
 wairu swarm run \
-  --task 'Compute the price for three units at 12 cents, with a discount of 2.' \
-  --task 'Find a boundary case where the order discount and unit discount disagree.' \
+  --task 'Trace deny-all and allowed tool precedence in HeadlessApprovalPolicy. Explain what readers can still do.' \
+  --task 'Find CLI tests for the two options together in tests/cli/test_headless.py. Describe what changes if we reject the combination.' \
   --model "$route" \
   --member-role 1=wairu/subagents/roles/explore \
   --member-role 2=wairu/subagents/roles/regression \
-  --require-workspace-read quote.py:1-2 --require-complete \
+  --require-workspace-read "$policy:$first-$last" --require-complete \
   > "$reports/batch.json"
 batch=$(jq -er '.batch_id' "$reports/batch.json")
 jq '.members[] | {ordinal, state, agent_id, required_reads}' "$reports/batch.json"
@@ -65,7 +73,7 @@ wairu swarm result "$batch" 1
 wairu swarm result "$batch" 2
 wairu swarm reads "$batch" --member 1 > "$reports/reads.json"
 jq '.reads[] | {id, source, generation, first, last, delivery}' "$reports/reads.json"
-read_id=$(jq -er '.reads[] | select(.source == "quote.py" and .delivery == "confirmed") | .id' \
+read_id=$(jq -er '.reads[] | select(.source == "src/wairu/sessions/approval_policy.py" and .delivery == "confirmed") | .id' \
   "$reports/reads.json" | head -n 1)
 wairu swarm read "$batch" "$read_id" --member 1
 wairu swarm timeline "$batch" --member 2
@@ -75,15 +83,26 @@ wairu swarm usage "$batch" --attempts
 `result` is a human-readable, paged report. `reads` is a JSON page.
 If the read is absent, follow `next_before` and check the member and
 generation. A confirmed receipt shows that the material reached the
-worker. Recompute the answer yourself. In the lab, `(12 − 2) × 3 = 30`
-is the intended contract, while `12 × 3 − 2 = 34` describes the current
-implementation. A report can state the second correctly and still miss
-the bug. A one-item test would accept either formula.
+worker. It cannot tell you whether the worker understood it. In particular,
+the common obligation covers the policy source. Check that the second
+reviewer also opened the test file it cites.
 
-In a local exercise using a scripted provider and the compatibility
-persona, both members read lines 1–2. That took four model requests.
-Previewing the two-seat Council added zero. Live models choose their own
-tool sequences. Use `usage --attempts` for actual counts.
+```sh
+wairu swarm reads "$batch" --member 2
+python -m pytest -q tests/cli/test_headless.py \
+  -k 'deny_all_mode_overrides_allowed_tools or catalog_keeps_ungated_tools'
+```
+
+**What the reports should establish.** The gated command is denied even
+when named. The CLI accepts the combination and the mocked invocation
+completes without a shell call. Ungated readers remain eligible. Rejecting
+the options at startup would change the exit behavior for an existing
+wrapper even though neither version executes the shell.
+
+**What the reports cannot establish.** A passing unit test does not tell
+you how many downstream users rely on that combination. Ask the maintainer
+for a sample of real invocations or plan a warning period. [Take that
+trade-off to Council](council.md#2-preview-a-decision).
 
 ![One worker finishes in the first generation. Only the interrupted member resumes in the next generation](../diagrams/swarm-generations.svg)
 
@@ -91,7 +110,7 @@ tool sequences. Use `usage --attempts` for actual counts.
 
 | Situation | Action | Check afterward |
 |---|---|---|
-| A good report missed one edge case | `swarm follow AGENT_ID 'Try a discount greater than the unit price.'` | Compare its new evidence with the original report |
+| A good report missed one edge case | `swarm follow AGENT_ID 'Show what this would do to the exit code of an existing wrapper.'` | Compare its new evidence with the original report |
 | Member 2 stopped | `swarm recovery BATCH --text` | Read the generation, last settled step and offered actions |
 | Recovery permits a restart | `swarm resume BATCH --generation G --member 2` | Check the new generation. Keep member 1’s original report |
 | A request has no known outcome | Inspect the timeline and usage before considering `--retry-unknown` | A second request may incur a second charge |
@@ -109,7 +128,7 @@ a finding. Retained reads can describe an earlier file revision.
   repeated `--item`, or version a JSON manifest. Estimate cost per worker
   and cap the batch with a configured `--budget`.
 - **Compare versions.** Use `--changes BASE..HEAD` and
-  `--require-read head:quote.py:1-2`. Keep base and head observations
+  `--require-read head:src/wairu/sessions/approval_policy.py:65-75`. Keep base and head observations
   separate. A workspace receipt cannot establish what a past commit held.
 - **Long sessions.** In `[wairu.swarm_compaction]`,
   `recall_source_reads` can reopen historical source under current

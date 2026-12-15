@@ -2,6 +2,8 @@
 
 [Documentation](../README.md) / [Build a persona](personas.md) → [Run a Swarm](swarm.md) → [Convene a Council](council.md)
 
+**Beyond software** · [Host a library discussion, inspect two independent reports and interpret a real split-vote record](research-and-deliberation.md). [Try the voting lab](https://x-y.dev/projects/wairu/lab/).
+
 > Swarm and Council are available in preview on `main`. Run
 > `wairu swarm run --help` and `wairu council run --help` to check
 > the options in your installed build before scripting them.
