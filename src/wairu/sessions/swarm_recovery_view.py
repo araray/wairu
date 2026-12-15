@@ -223,7 +223,7 @@ def _worker_action(roster, member, *, findings_required=False):
         reason = "The read feedback is saved. The next model request remains unsent."
     elif member.get("dispatch_state") == SAVED_WORKTREE_FEEDBACK:
         action = "resume"
-        reason = "The next model request remains unsent. Resume to verify and reuse the saved worktree effects."
+        reason = "The next model request remains unsent. Resume to verify saved worktree effects and finish any pending local calls."
     elif member.get("dispatch_state") == SAVED_DRAFT_REPAIR:
         action = "resume"
         reason = "The failed check is saved. Continue with the next admitted repair iteration."

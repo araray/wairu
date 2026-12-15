@@ -1139,42 +1139,55 @@ class RecordedWorkerTurn(CodingReceipts):
             and saved["result"]["result"]["status"] == "applied"
         )
 
-    def recoverable_worktree_edits(self, step: int, *, require_read_remainder=False) -> bool:
-        """Check the journal boundary, or check for a numbered read remainder during replay."""
+    def worktree_edit_recovery_prefix(self, step: int, *, require_latest=True) -> int | None:
+        """Return the prefix to replay before running the unfinished local calls."""
         checkout = self.worker.checkout
         calls = self.steps.get(step, {}).get("calls", ())
-        if not self.step_scoped or checkout is None or self.worker.engine is not None or not calls:
-            return False
+        names = {call["name"] for call in calls}
+        if (not self.step_scoped or checkout is None or self.worker.engine is not None
+                or not names & WORKTREE_EDITS or names - (WORKTREE_EDITS | WORKTREE_NUMBERED_READS)):
+            return None
         pending_effects = self.effects.keys() - self.results.keys()
+        adopted_effects = set()
         latest_sequence = self.step_sequences[step]
-        edited = False
-        pending_edit = None
-        pending_reads = set()
-        for call in calls:
+        prefix = len(calls)
+        reconciling_edit = False
+        for index, call in enumerate(calls):
             name = call["name"]
             key = self.call_key(step, call["id"])
             proof = self.effects.get(key, {}).get("proof") or {}
             saved = self.results.get(key)
+            if saved is None and key not in pending_effects:
+                if index == 0 or key in self.requests or key in self.approvals:
+                    return None
+                if name in WORKTREE_EDITS:
+                    arguments = call.get("arguments", {})
+                    path, revision = arguments.get("path"), arguments.get("expected_revision")
+                    if (not isinstance(path, str) or not path or "\0" in path
+                            or not checkout.owns(checkout.root / path)
+                            or not isinstance(revision, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", revision)):
+                        return None
+                prefix = min(prefix, index)
+                continue
+            if index >= prefix or reconciling_edit:
+                return None
             if name in WORKTREE_NUMBERED_READS:
-                if pending_edit is not None and (saved is not None or key in pending_effects):
-                    return False
                 if saved is None:
-                    if (not edited or key in self.requests or key in self.approvals
-                            or (key in pending_effects and proof != {"local_read": True})):
-                        return False
-                    pending_reads.add(key)
-                    latest_sequence = max(latest_sequence, self.effect_sequences.get(key, 0))
+                    if index == 0 or key in self.requests or key in self.approvals or proof != {"local_read": True}:
+                        return None
+                    prefix = index
+                    adopted_effects.add(key)
+                    latest_sequence = max(latest_sequence, self.effect_sequences[key])
                     continue
                 if (saved.get("executed") is not True or saved.get("pending") is not None
                         or saved["result"]["tool_name"] != name or not tool_outcome_ok(name, saved["result"])
                         or not (proof == {"local_read": True}
                                 or (name == "read_file_lines" and saved["result"].get("file_page") is True))):
-                    return False
+                    return None
                 latest_sequence = max(latest_sequence, self.result_sequences[key])
                 continue
             approval = self.approvals.get(key, {})
-            if (pending_edit is not None or pending_reads or name not in WORKTREE_EDITS
-                    or approval.get("approved") is not True
+            if (approval.get("approved") is not True
                     or set(proof) - {"path", "before", "after", "failed_edits"}
                     or not {"path", "before", "after"} <= set(proof)
                     or approval.get("file") != {field: proof[field] for field in ("path", "before", "after")}
@@ -1182,12 +1195,10 @@ class RecordedWorkerTurn(CodingReceipts):
                     or not re.fullmatch(r"sha256:[a-f0-9]{64}", proof["after"])
                     or proof["before"] == proof["after"]
                     or (name == "edit_file" and proof.get("failed_edits") != 0)):
-                return False
-            edited = True
+                return None
             if saved is None:
-                if key not in pending_effects:
-                    return False
-                pending_edit = key
+                reconciling_edit = True
+                adopted_effects.add(key)
                 latest_sequence = max(latest_sequence, self.effect_sequences[key])
                 continue
             result = saved["result"]
@@ -1196,11 +1207,11 @@ class RecordedWorkerTurn(CodingReceipts):
                     or result["tool_name"] != name or not tool_outcome_ok(name, result)
                     or not isinstance(payload, dict)
                     or (payload.get("path"), payload.get("revision")) != (proof["path"], proof["after"])):
-                return False
+                return None
             latest_sequence = max(latest_sequence, self.result_sequences[key])
-        if not edited or pending_effects - pending_reads - {pending_edit}:
-            return False
-        return bool(pending_reads) if require_read_remainder else latest_sequence == self.tail
+        if pending_effects != adopted_effects or (require_latest and latest_sequence != self.tail):
+            return None
+        return prefix
 
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,

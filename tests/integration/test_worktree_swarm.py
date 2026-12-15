@@ -30,15 +30,21 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 original = RecordedWorkerTurn.add
 
+async def cut_after_sibling(self):
+    while True:
+        events = self.worker.journal.replay(self.worker.workspace, "swarm", self.worker.batch)
+        if any(e["kind"] == "member.result" and e["body"]["ordinal"] == 1 for e in events):
+            os.killpg(os.getpid(), signal.SIGKILL)
+        await asyncio.sleep(0.02)
+
 async def add(self, kind, key, **body):
     if (os.getenv("CUT_WRITER_RESULT") and kind == "tool.result"
         and self.worker.member == 2 and body["result"]["tool_name"] == "patch_file"):
-        while True:
-            events = self.worker.journal.replay(self.worker.workspace, "swarm", self.worker.batch)
-            if any(e["kind"] == "member.result" and e["body"]["ordinal"] == 1 for e in events):
-                os.killpg(os.getpid(), signal.SIGKILL)
-            await asyncio.sleep(0.02)
+        await cut_after_sibling(self)
     await original(self, kind, key, **body)
+    if (os.getenv("CUT_WRITER_READ_RESULT") and kind == "tool.result" and self.worker.member == 2
+        and body["result"]["call_id"] == os.getenv("CUT_WRITER_READ_RESULT")):
+        await cut_after_sibling(self)
     if os.getenv("DRIFT_REVIEWED_FILES") and kind == "approval.decided" and body.get("approved"):
         if body.get("call_id") == "stale":
             for relative in os.environ["DRIFT_REVIEWED_FILES"].split(","):
@@ -1648,7 +1654,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
 
 @pytest.mark.parametrize("case", [
     "patch-result", "edit-written", "patch-drift", "edit-admitted",
-    "two-results", "two-last-written", "two-first-result",
+    "two-results", "two-last-written", "two-first-written", "two-first-result", "two-first-result-drift",
+    "two-first-result-unpinned",
 ])
 def test_resume_lite_single_file_edits(tmp_path, case):
     from benchmarks import replacement as fixture
@@ -1659,6 +1666,8 @@ def test_resume_lite_single_file_edits(tmp_path, case):
     checkout = tmp_path / "writer"
     paths = ("first.txt", "second.txt") if case.startswith("two-") else ("first.txt",)
     before, after = b"original\n", b"updated\n"
+    unpinned = case == "two-first-result-unpinned"
+    pending_drift = case == "two-first-result-drift"
     calls = []
     for index, path in enumerate(paths, 1):
         (origin / path).write_bytes(before)
@@ -1669,6 +1678,8 @@ def test_resume_lite_single_file_edits(tmp_path, case):
         else:
             name = "edit_file"
             arguments["edits"] = [{"old": "original", "new": "updated"}]
+        if unpinned and index == 2:
+            del arguments["expected_revision"]
         calls.append((f"edit-{index}", name, arguments))
     fixture.git(origin, "init", "-qb", "main")
     fixture.git(origin, "add", ".")
@@ -1683,15 +1694,16 @@ def test_resume_lite_single_file_edits(tmp_path, case):
                 catalog = {entry["function"]["name"] for entry in body["tools"]}
                 assert all(name in catalog for _, name, _ in calls)
                 return calls
-            assert len(self.requests) == 2 and case not in {"patch-drift", "edit-admitted"}
+            assert len(self.requests) == 2 and case not in {"patch-drift", "edit-admitted"} and not pending_drift
             for call_id, name, arguments in calls:
                 [proposal, reply] = fixture.native_feedback(body["messages"], call_id)
                 assert proposal == ("call", name)
                 result = json.loads(reply[1])
                 assert result["path"] == str(checkout / arguments["path"])
                 assert result["revision"] == byte_revision(after)
+                recovered_call = calls[0 if case == "two-first-written" else -1][0]
                 assert (result.get("recovery") == "post_image_observed") == (
-                    case.endswith("-written") and call_id == calls[-1][0]
+                    case.endswith("-written") and call_id == recovered_call
                 )
             return "Verified the approved edits. GOAL_COMPLETE"
 
@@ -1711,10 +1723,10 @@ def test_resume_lite_single_file_edits(tmp_path, case):
         code, assignment, error = run("worktree", "create", str(checkout), "--target", "main", *owned)
         assert code == 0, error
         if case.endswith("-written"):
-            cut = {"CUT_SINGLE_EDIT_WRITE": str(len(calls))}
+            cut = {"CUT_SINGLE_EDIT_WRITE": "1" if case == "two-first-written" else str(len(calls))}
         elif case == "edit-admitted":
             cut = {"CUT_SINGLE_EDIT_ADMISSION": "1"}
-        elif case == "two-first-result":
+        elif case.startswith("two-first-result"):
             cut = {"CUT_SINGLE_EDIT_RESULT": calls[0][0]}
         else:
             cut = {"CUT_SINGLE_EDIT_RESULT": calls[-1][0]}
@@ -1726,12 +1738,13 @@ def test_resume_lite_single_file_edits(tmp_path, case):
         assert code == 0, error
         code, recovery, error = run("swarm", "recovery", batch["id"])
         assert code == 0, error
-        unadmitted_call = case == "two-first-result"
-        assert recovery["workers"][0]["retry_unknown"] is unadmitted_call, recovery
+        assert recovery["workers"][0]["retry_unknown"] is unpinned, recovery
         if case == "patch-drift":
             (checkout / paths[0]).write_bytes(b"operator edit\n")
+        if pending_drift:
+            (checkout / paths[1]).write_bytes(b"operator edit\n")
         resume = ("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
-        if unadmitted_call:
+        if unpinned:
             assert any("--retry-unknown" in choice["command"] for choice in recovery["choices"])
             code, _, error = run(*resume)
             assert code == 2, error
@@ -1741,21 +1754,26 @@ def test_resume_lite_single_file_edits(tmp_path, case):
         [member] = result["members"]
         if case == "patch-drift":
             assert code == 1 and member["result"]["recovery_state"] == "worker_source_changed"
+        elif pending_drift:
+            assert code == 1 and member["result"]["recovery_state"] == "worker_source_changed"
         elif case == "edit-admitted":
             assert code == 1 and member["result"]["recovery_state"] == "outcome_unknown"
             assert "approved post-image is absent" in member["result"]["error"]
         else:
             assert code == 0 and member["state"] == "completed", (result, error)
-        assert len(script.requests) == (1 if case in {"patch-drift", "edit-admitted"} else 2)
+        assert len(script.requests) == (1 if case in {"patch-drift", "edit-admitted"} or pending_drift else 2)
         expected = {"patch-drift": b"operator edit\n", "edit-admitted": before}.get(case, after)
-        assert all((checkout / path).read_bytes() == expected for path in paths)
+        if pending_drift:
+            assert [(checkout / path).read_bytes() for path in paths] == [after, b"operator edit\n"]
+        else:
+            assert all((checkout / path).read_bytes() == expected for path in paths)
         assert all((origin / path).read_bytes() == before for path in paths)
 
         with sqlite3.connect(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal" / "sessions.sqlite3") as db:
             effects, = db.execute(
                 "SELECT count(*) FROM events WHERE kind='effect.started' AND json_type(body, '$.proof.path')='text'"
             ).fetchone()
-        assert effects == len(calls)
+        assert effects == len(calls) - int(pending_drift)
 
 
 @pytest.mark.parametrize("case", [
@@ -1763,6 +1781,7 @@ def test_resume_lite_single_file_edits(tmp_path, case):
     "trailing-line", "trailing-range", "trailing-drift", "trailing-cut-after-drift",
     "trailing-write", "trailing-write-range", "trailing-write-unapplied", "trailing-write-prior-drift",
     "trailing-write-two-cuts",
+    "read-before-edit-cut", "read-before-edit-drift", "read-before-edit-budget",
 ])
 def test_resume_a_mixed_read_and_edit_round(tmp_path, case):
     from benchmarks import replacement as fixture
@@ -1785,6 +1804,7 @@ def test_resume_a_mixed_read_and_edit_round(tmp_path, case):
     batch_read = case in {"batch-range", "trailing-range", "trailing-write-range"}
     unapplied = case == "trailing-write-unapplied"
     prior_drift = case == "trailing-write-prior-drift"
+    read_before_edit = case.startswith("read-before-edit-")
     read_path = "target.txt" if trailing or case == "read-last" else "source.txt"
     read = (("read", "read_file_ranges", {"ranges": [{"path": read_path, "offset": 1, "limit": 1}]})
             if batch_read else ("read", "read_file_lines", {"path": read_path}))
@@ -1797,7 +1817,7 @@ def test_resume_a_mixed_read_and_edit_round(tmp_path, case):
     if prior_drift:
         calls.insert(0, ("source-read", "read_file_lines", {"path": "source.txt"}))
     target_drift = case in {"trailing-drift", "trailing-cut-after-drift"}
-    drift = target_drift or prior_drift or case in {"read-drift", "interrupted-write-read-drift"}
+    drift = target_drift or prior_drift or case in {"read-drift", "interrupted-write-read-drift", "read-before-edit-drift"}
     interrupt_write = trailing_write or case in {"write-before-result", "interrupted-write-read-drift"}
 
     class Writer:
@@ -1845,7 +1865,7 @@ def test_resume_a_mixed_read_and_edit_round(tmp_path, case):
 
         assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "target.txt")["assignment"]
         budget = None
-        if case in {"budgeted", "trailing-range", "trailing-write-range"}:
+        if case in {"budgeted", "trailing-range", "trailing-write-range", "read-before-edit-budget"}:
             budget = run("budget", "create", "--usd", "1", "--max-output-tokens", "320")["budget_id"]
         if case == "trailing-range":
             cut = {"CUT_LOCAL_READ_EFFECT": "read"}
@@ -1854,10 +1874,11 @@ def test_resume_a_mixed_read_and_edit_round(tmp_path, case):
         elif interrupt_write:
             cut = {"CUT_SINGLE_EDIT_WRITE": "1"}
         else:
-            cut = {"CUT_SINGLE_EDIT_RESULT": "edit" if trailing else calls[-1][0]}
+            cut = {"CUT_SINGLE_EDIT_RESULT": "read" if read_before_edit else "edit" if trailing else calls[-1][0]}
         run("swarm", "run", "--task", "Update the target and check the source.", "--model", f"deepseek:{fixture.MODEL}",
             "--worktree", f"1={assignment}", *(("--budget", budget) if budget else ()), cut=cut, status=-signal.SIGKILL)
-        assert len(script.requests) == 1 and (checkout / "target.txt").read_bytes() == (before if unapplied else after)
+        initial_target = before if unapplied or read_before_edit else after
+        assert len(script.requests) == 1 and (checkout / "target.txt").read_bytes() == initial_target
         [batch] = run("swarm", "list")
         recovery = run("swarm", "recovery", batch["id"])
         [worker] = recovery["workers"]
@@ -1894,13 +1915,15 @@ def test_resume_a_mixed_read_and_edit_round(tmp_path, case):
             assert member["result"]["recovery_state"] == "outcome_unknown"
         else:
             assert member["state"] == "completed"
-        expected_target = b"operator edit\n" if target_drift else before if unapplied else after
+        expected_target = b"operator edit\n" if target_drift else before if unapplied or (read_before_edit and drift) else after
         assert (checkout / "target.txt").read_bytes() == expected_target
         assert (origin / "target.txt").read_bytes() == before
 
         [turn] = journal.streams(str(origin), "swarm-turn")
         events = journal.events(str(origin), "swarm-turn", turn["id"])
-        assert sum(row["kind"] == "effect.started" and row["body"].get("call_id") == "edit" for row in events) == 1
+        assert sum(row["kind"] == "effect.started" and row["body"].get("call_id") == "edit" for row in events) == (
+            0 if read_before_edit and drift else 1
+        )
         assert not any(row["kind"] == "attempt.owner_retry" for row in events)
         if trailing:
             reads = [row for row in events if row["kind"] == "tool.result" and row["body"]["result"]["call_id"] == "read"]
@@ -5610,8 +5633,8 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
             assert (fixture.snapshot(origin), fixture.git_state(origin)) == before
 
 
-@pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
-def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monkeypatch, guarded):
+@pytest.mark.parametrize("mode", ["buffered", "guarded", "guarded-pending"])
+def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monkeypatch, mode):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -5621,6 +5644,8 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
 
+    guarded = mode != "buffered"
+    pending = mode == "guarded-pending"
     origin = tmp_path / "origin"
     origin.mkdir()
     items = ("left.txt", "right.txt")
@@ -5709,6 +5734,9 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
                     "path": item, "old_string": f"committed {item}", "new_string": f"worker {item}",
                 })
                 if item == "right.txt":
+                    if pending:
+                        edit[2]["expected_revision"] = json.loads(result[-1][1])["revision"]
+                        return [(f"check-{item}", "read_file_lines", {"path": item}), edit]
                     return edit
                 return [edit, ("reject-sibling", "patch_file", {
                     "path": "right.txt", "old_string": "", "new_string": "outside the assignment",
@@ -5721,7 +5749,9 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             received = fixture.native_feedback(messages, f"patch-{item}")[-1][1]
             assert item in received
             if item == "right.txt":
-                assert "post_image_observed" in received
+                assert ("post_image_observed" in received) != pending
+                if pending:
+                    assert "committed right.txt" in fixture.native_feedback(messages, f"check-{item}")[-1][1]
             else:
                 for rejected in ("reject-sibling", "reject-git", "reject-origin"):
                     assert "denied" in fixture.native_feedback(messages, rejected)[-1][1].lower()
@@ -5780,8 +5810,9 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
         grant = "/swarm on " + " ".join("--worktree " + aid for aid in script.assignments)
         if guarded:
             grant += f" --budget {budget} --guarded-stream --route deepseek/{fixture.MODEL}"
+        cut = {"CUT_WRITER_READ_RESULT": "check-right.txt"} if pending else {"CUT_WRITER_RESULT": "1"}
         with Peer([str(host), *launch, "--record-turns", "--session", "owner"],
-                  {**env, "CUT_WRITER_RESULT": "1"}, origin, timeout, tmp_path / "original.log") as peer:
+                  {**env, **cut}, origin, timeout, tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(grant.encode() + b"\r")
             peer.terminal(b"Local swarm on.")
@@ -5797,7 +5828,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
         assert [m["state"] for m in inspection["members"]] == ["completed", "started"]
         assert [m["worktree"]["assignment"] for m in inspection["members"]] == script.assignments
         assert inspection["members"][1]["dispatch_state"] == "saved_worktree_feedback"
-        assert (worktrees[1] / "right.txt").read_text() == "worker right.txt\n"
+        assert (worktrees[1] / "right.txt").read_text() == ("committed" if pending else "worker") + " right.txt\n"
         count = len(script.requests)
         recovery = f"/swarm recover {batch_id} --generation 1 --member 2\r".encode()
         with Peer([str(host), *launch, "--resume-turn", turn["id"]],

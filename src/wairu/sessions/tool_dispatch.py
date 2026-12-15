@@ -167,6 +167,7 @@ from wairu.sessions.mutation_preview import (
     compute_mutation_preview,
     edit_rejection_feedback,
     literal_replacement_diff,
+    matches_mutation_revision,
     mutation_preview_is_current,
     mutation_target_path,
 )
@@ -5359,7 +5360,7 @@ class ToolDispatcher:
             historical_worktree_feedback = bool(
                 worker_turn and worker_turn.worker.checkout and cached and _round < saved_worker_step
             )
-            recover_worktree_reads = bool(worker_turn and cached and not recovered and not historical_worktree_feedback)
+            recover_worktree_calls = bool(worker_turn and cached and not recovered and not historical_worktree_feedback)
             with (
                 provider_tool_scope(
                     tool_route, guarded=self._spend_guard is not None,
@@ -5372,7 +5373,7 @@ class ToolDispatcher:
                     tool_calls, tool_entries, receipts=receipts, step=_round,
                     moderation_reason=moderation_reason, swarm_retry=swarm_retry,
                     question_prompt=question_prompt, native_read_advice_version=native_read_advice_version,
-                    verifier_preflight=verifier_preflight, recover_worktree_reads=recover_worktree_reads,
+                    verifier_preflight=verifier_preflight, recover_worktree_calls=recover_worktree_calls,
                     **round_options,
                 )
             if worker_turn and worker_turn.workflow_review_source_changed():
@@ -7235,21 +7236,37 @@ class ToolDispatcher:
             and (self._tool_catalog_permission is None or self._tool_catalog_permission(reader))
         )
 
-    async def _verify_worktree_read_remainder(self, turn, step, calls, entries, advertised):
-        saved, remaining = [], set()
-        for call in calls:
-            key = turn.call_key(step, call["id"])
-            if key in turn.results:
-                saved.append((call, turn.results[key]["result"]))
-            else:
-                remaining.add(call["name"])
-        for name in sorted(remaining):
-            trusted = self._focused_edit_reader if name == "read_file_lines" else self._focused_patch_range_reader
-            if ((self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
-                    or (advertised is not None and name not in advertised) or not trusted(entries, turn)):
+    def _verify_worktree_remainder(self, turn, calls, saved, prefix, entries, advertised):
+        from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
+
+        checkout = turn.worker.checkout
+        verify_worktree_feedback(checkout, calls[:prefix], saved, strict_read_revisions=True)
+        checked_targets = set()
+        for call in calls[prefix:]:
+            name, arguments = call["name"], call["arguments"]
+            if (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
+                    or (advertised is not None and name not in advertised) or not self._is_tool_allowed(name)):
                 raise UnsettledTurn("contract_changed", f"Current policy blocks resuming {name}")
-        saved_calls, saved_results = zip(*saved)
-        await asyncio.to_thread(verify_worktree_feedback, turn.worker.checkout, saved_calls, saved_results)
+            if name not in WORKTREE_EDITS:
+                trusted = self._focused_edit_reader if name == "read_file_lines" else self._focused_patch_range_reader
+                if not trusted(entries, turn):
+                    raise UnsettledTurn("contract_changed", f"Current policy blocks resuming {name}")
+                continue
+            definition, _ = self._resolve_tool(name, entries)
+            if (not local_edit(definition) or getattr(definition.handler.__self__, "worker_checkout", None) is not checkout
+                    or (self._tool_catalog_permission is not None and not self._tool_catalog_permission(definition))):
+                raise UnsettledTurn("contract_changed", f"Current policy blocks resuming {name}")
+            try:
+                target = mutation_target_path(name, arguments, definition=definition)
+            except ValueError:
+                target = None
+            if target is None or not checkout.owns(Path(target)):
+                raise UnsettledTurn("worker_source_changed", "A pending edit no longer resolves to its assigned file")
+            if target in checked_targets:
+                continue
+            if not matches_mutation_revision(Path(target), arguments["expected_revision"]):
+                raise UnsettledTurn("worker_source_changed", f"The pending edit source changed: {Path(target).name}")
+            checked_targets.add(target)
 
     @staticmethod
     def _focused_anchor_message(message, locations):
@@ -7398,7 +7415,7 @@ class ToolDispatcher:
     async def _run_tool_step(
         self, calls, entries, *, receipts, step, moderation_reason, swarm_retry, question_prompt,
         advertised_names, tools_executed, pending_approvals, native_read_advice_version=None,
-        verifier_preflight=False, recover_worktree_reads=False,
+        verifier_preflight=False, recover_worktree_calls=False,
     ):
         async def invoke(group, executed, pending):
             options = {"advertised_names": advertised_names, "tools_executed": executed, "pending_approvals": pending}
@@ -7416,17 +7433,14 @@ class ToolDispatcher:
                 return await self._moderation_blocked_round(group, moderation_reason)
             return await self._execute_tool_round(group, entries, **options)
 
-        if recover_worktree_reads and receipts.recoverable_worktree_edits(step, require_read_remainder=True):
-            from wairu.sessions.swarm_worktrees import WORKTREE_NUMBERED_READS
-
-            read_start = next(
-                index for index, call in enumerate(calls)
-                if call["name"] in WORKTREE_NUMBERED_READS and receipts.call_key(step, call["id"]) not in receipts.results
+        prefix = receipts.worktree_edit_recovery_prefix(step, require_latest=False) if recover_worktree_calls else None
+        if prefix is not None and prefix < len(calls):
+            # Reconcile the last started edit before admitting any remaining calls.
+            results = await invoke(calls[:prefix], tools_executed, pending_approvals)
+            await asyncio.to_thread(
+                self._verify_worktree_remainder, receipts, calls, results, prefix, entries, advertised_names,
             )
-            # Reconcile any pending edit before validating the images the remaining reads depend on.
-            results = await invoke(calls[:read_start], tools_executed, pending_approvals)
-            await self._verify_worktree_read_remainder(receipts, step, calls, entries, advertised_names)
-            results.extend(await invoke(calls[read_start:], tools_executed, pending_approvals))
+            results.extend(await invoke(calls[prefix:], tools_executed, pending_approvals))
             return results
 
         if (

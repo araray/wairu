@@ -216,7 +216,7 @@ def verify_buffered_feedback(worker, calls, results):
         raise UnsettledTurn("worker_source_changed", f"Restart the worker to refresh {path!r}")
 
 
-def verify_worktree_feedback(checkout, calls, results, *, ordered=False):
+def verify_worktree_feedback(checkout, calls, results, *, ordered=False, strict_read_revisions=False):
     """Validate the last recorded file image per path before resending a round."""
     from wairu.plugins.builtin.files import READ_FILE_RANGES
     from wairu.plugins.patch_files import PATCH_FILES, inspect_patch_files
@@ -236,7 +236,7 @@ def verify_worktree_feedback(checkout, calls, results, *, ordered=False):
     latest, latest_patches = {}, {}
 
     def remember_numbered_read(path, revision):
-        if numbered_edit_round and path in latest and latest[path] != revision:
+        if (numbered_edit_round or strict_read_revisions) and path in latest and latest[path] != revision:
             raise UnsettledTurn("worker_source_changed", f"Recorded worktree revisions disagree for {path.name}")
         latest[path] = revision
 
