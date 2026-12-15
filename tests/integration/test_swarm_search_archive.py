@@ -9,8 +9,9 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("mounted", [False, True], ids=["workspace", "worktree"])
-def test_continue_with_exact_earlier_keyword_search_excerpt(tmp_path, mounted):
+@pytest.mark.parametrize(("mounted", "cut"), [(False, None), (True, "feedback"), (True, "dispatch")],
+                         ids=["workspace", "worktree-feedback", "worktree-dispatch"])
+def test_continue_with_exact_earlier_keyword_search_excerpt(tmp_path, mounted, cut):
     from benchmarks import replacement
 
     workspace = tmp_path / "workspace"
@@ -96,10 +97,10 @@ def test_continue_with_exact_earlier_keyword_search_excerpt(tmp_path, mounted):
                          'opening_threshold_bytes=500\nrecall_search_hits=true\n')
         entry = Path(sys.executable).with_name("wairu")
 
-        def cli(*arguments):
+        def cli(*arguments, expected=0):
             code, expired, output, error = replacement.invoke(entry, [*flags[:2], *arguments], env, workspace, 70)
-            assert code == 0 and not expired and not script.failures, (output.decode(), error.decode(), script.failures)
-            return json.loads(output)
+            assert code == expected and not expired and not script.failures, (output.decode(), error.decode(), script.failures)
+            return json.loads(output) if output else error.decode()
 
         cli("index", "build", "--keyword-only", "--foreground", "--collection", "review")
         worktree_args = []
@@ -121,8 +122,8 @@ def test_continue_with_exact_earlier_keyword_search_excerpt(tmp_path, mounted):
             restricted.symlink_to(outside)
         script.following = True
         follow = ("swarm", "follow", initial["members"][0]["agent_id"], "Recover the exact earlier engine search.")
-        if mounted:
-            cut = """
+        if cut:
+            interruption = f"MODE = {cut!r}\n" + """
 import os
 from wairu.cli.main import main
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
@@ -130,19 +131,30 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 add = RecordedWorkerTurn.add
 async def cut_after_saved_excerpt(self, kind, key, **body):
     await add(self, kind, key, **body)
-    if kind == 'tool.result' and body['result']['call_id'] == 'excerpt' and body['result']['success']:
+    saved = kind == 'tool.result' and body['result']['call_id'] == 'excerpt' and body['result']['success']
+    started = kind == 'attempt.started' and body['step'] == 4
+    if (MODE == 'feedback' and saved) or (MODE == 'dispatch' and started):
         os._exit(74)
 
 RecordedWorkerTurn.add = cut_after_saved_excerpt
 main()
 """
             status, expired, output, error = replacement.invoke(
-                sys.executable, ["-B", "-c", cut, *flags[:2], *follow], env, workspace, 70,
+                sys.executable, ["-B", "-c", interruption, *flags[:2], *follow], env, workspace, 70,
             )
             assert status == 74 and not expired and not script.failures, (output.decode(), error.decode(), script.failures)
             [pending] = [batch for batch in cli("swarm", "list") if batch["id"] != initial["batch_id"]]
-            assert cli("swarm", "recovery", pending["id"])["workers"][0]["retry_unknown"] is True
-            result = cli("swarm", "resume", pending["id"], "--generation", "1", "--member", "1", "--retry-unknown")
+            row = cli("swarm", "recovery", pending["id"])["workers"][0]
+            assert row["retry_unknown"] is (cut == "dispatch")
+            resume = ("swarm", "resume", pending["id"], "--generation", "1", "--member", "1")
+            if cut == "dispatch":
+                requests = len(script.requests)
+                assert "Ineligible swarm members" in " ".join(cli(*resume, expected=2).split())
+                assert len(script.requests) == requests
+                result = cli(*resume, "--retry-unknown")
+            else:
+                assert "remains unsent" in row["reason"]
+                result = cli(*resume)
         else:
             result = cli(*follow, "--require-complete")
         assert result["members"][0]["result"]["summary"].startswith("Recovered the exact earlier keyword excerpt")

@@ -2012,6 +2012,13 @@ settled findings, to the original parent turn. Its restored swarm grant expires
 when the turn exits. Use `/swarm TASK` for another turn or `/swarm on` for a
 session-wide grant.
 
+When an entire native read round is saved and the next model request
+remains unsent, `swarm recovery` shows **saved read feedback**. Use its
+ordinary resume command. Wairu revalidates the saved reads, including
+historical file pages and keyword excerpts, and sends the pending feedback.
+If the next request has started and its outcome is unconfirmed, use the
+appropriate saved-reply lookup or explicit resend option.
+
 Recorded buffered swarms with `worker_checkpoint` in their status can retain
 an interrupted worker's native file results. Wairu verifies file revisions and
 rechecks the exact `grep` or `glob` page before sending saved feedback. A worker

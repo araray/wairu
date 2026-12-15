@@ -5,6 +5,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 from tests.integration.test_shared_spending import (
     DEEP,
     KIMI,
@@ -121,7 +123,8 @@ async def test_worker_recalls_confirmed_source_in_an_approved_continuation(pinne
         await client.close()
 
 
-def test_buffered_worker_recalls_an_original_range_in_its_mounted_worktree(tmp_path):
+@pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
+def test_worker_recalls_an_original_range_in_its_mounted_worktree(tmp_path, guarded):
     from benchmarks import replacement
     from tests.integration.test_operator_swarm import DirectReviews
 
@@ -141,7 +144,7 @@ def test_buffered_worker_recalls_an_original_range_in_its_mounted_worktree(tmp_p
 
         def answer(self, body):
             messages = body["messages"]
-            assert not body["stream"]
+            assert body["stream"] is guarded
             if not self.following:
                 if delivered := replacement.native_feedback(messages, "ranges"):
                     assert json.loads(delivered[-1][1])["results"][1]["lines"] == ["55|The original second range."]
@@ -178,8 +181,12 @@ def test_buffered_worker_recalls_an_original_range_in_its_mounted_worktree(tmp_p
             return json.loads(out)
 
         registered = cli("worktree", "create", str(checkout), "--target", "fixture-base", "--owns", "engine.txt")
+        spending = []
+        if guarded:
+            budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "320")["budget_id"]
+            spending = ["--budget", budget]
         batch = cli("swarm", "run", "--task", "Read the two engine ranges.", "--require-complete",
-                    "--worktree", "1=" + registered["assignment"], "--model", f"deepseek:{replacement.MODEL}")
+                    "--worktree", "1=" + registered["assignment"], "--model", f"deepseek:{replacement.MODEL}", *spending)
         [member] = batch["members"]
         assert member["file_reads"] == {"confirmed": 2, "unconfirmed": 0}
         script.following = True
@@ -202,7 +209,8 @@ main()
         assert code == 74 and not expired and not script.failures and len(script.requests) == 4, (out, err, script.failures)
         [pending] = [row for row in cli("swarm", "list") if row["id"] != batch["batch_id"]]
         recovery = cli("swarm", "recovery", pending["id"])
-        assert recovery["workers"][0]["retry_unknown"] is True
-        follow = cli("swarm", "resume", pending["id"], "--generation", "1", "--member", "1", "--retry-unknown")
+        assert recovery["workers"][0]["retry_unknown"] is False
+        assert "remains unsent" in recovery["workers"][0]["reason"]
+        follow = cli("swarm", "resume", pending["id"], "--generation", "1", "--member", "1")
         assert follow["members"][0]["result"]["summary"].startswith("Reopened the second range")
         assert len(script.requests) == 5

@@ -14,11 +14,12 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import WORKER_REPEATABLE_READS
 from wairu.sessions.context_retry_evidence import saved_context_stop
 from wairu.sessions.journal import JournalConflict, JournalWriter, SessionJournal, contract_digest, drain_write
+from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, worker_saved_text_enabled
 from wairu.sessions.spending import BUDGET_ADMISSION_BUSY, BudgetLedger, valid_budget_denial
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, member_ref, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops, read_dispatch_control
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
-from wairu.sessions.swarm_index import reviewed_index
+from wairu.sessions.swarm_index import INDEX_READER, MOUNTED_SEARCH_PROOF, reviewed_index
 from wairu.sessions.swarm_nested import (
     nested_binding,
     nested_parent_start,
@@ -44,7 +45,9 @@ from wairu.sessions.swarm_peer_wakes import (
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_presets import manifest_worker_profiles
 from wairu.sessions.swarm_darwin import member_engine, validate_member_engines
+from wairu.sessions.swarm_read_archive import READ_WORKER_HISTORY
 from wairu.sessions.swarm_reads import read_counts
+from wairu.sessions.swarm_search_archive import READ_WORKER_SEARCH
 from wairu.sessions.swarm_retry import (
     SAVED_ACCOUNTING_REPLY,
     SAVED_ARGUMENT_REPAIR,
@@ -59,6 +62,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_DRAFT_REPAIR,
     SAVED_FINDING_CHECK,
     SAVED_READ_CHECK,
+    SAVED_READ_FEEDBACK,
     SAVED_SYNTHESIS,
     SAVED_TOOL_REQUEST,
     SAVED_WORKER_COMPACTION,
@@ -729,6 +733,45 @@ def _settled_worker_turn(db, turn):
     )
 
 
+_SETTLED_READ_TOOLS = WORKER_REPEATABLE_READS | {SAVED_TEXT_READ_TOOL, READ_WORKER_HISTORY, READ_WORKER_SEARCH}
+
+
+def _settled_read_feedback(turn):
+    """Prove that a complete native read round precedes an unopened model step."""
+    if (turn.worker.engine is not None or not turn.step_scoped or not turn.steps or turn.inflight is not None
+            or turn.cancelled or turn.closed or turn.archive_request or turn.pending_provider_retry or turn.context_retry_stop
+            or turn.effects.keys() - turn.results.keys()):
+        return False
+    step = max(turn.steps)
+    started = turn.provider_attempt or {}
+    calls = turn.steps[step]["calls"]
+    if started.get("step") != step or not calls:
+        return False
+    tail = turn.step_sequences[step]
+    archive = {
+        SAVED_TEXT_READ_TOOL: worker_saved_text_enabled(turn),
+        READ_WORKER_HISTORY: "worker_read_archive_through" in turn.opened,
+        READ_WORKER_SEARCH: (turn.opened.get("compaction") or {}).get("recall_search_hits") is True,
+    }
+    for call in calls:
+        name = call["name"]
+        key = turn.call_key(step, call["id"])
+        saved = turn.results.get(key)
+        if (name not in _SETTLED_READ_TOOLS or not saved or saved.get("executed") is not True
+                or saved.get("pending") is not None or saved["result"]["tool_name"] != name):
+            return False
+        proof = turn.effects.get(key, {}).get("proof")
+        if not (
+            archive.get(name) is True
+            or (name in WORKER_REPEATABLE_READS and proof == {"local_read": True})
+            or (turn.worker.checkout is not None and name == INDEX_READER and proof == {MOUNTED_SEARCH_PROOF: True})
+            or (name == "read_file_lines" and saved["result"].get("file_page") is True)
+        ):
+            return False
+        tail = max(tail, turn.result_sequences[key])
+    return tail == turn.tail
+
+
 def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, preflight_only=False):
     from wairu.sessions.signals import worker_can_continue_after_hosted_limit
     from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin, settled_draft_feedback_in
@@ -741,6 +784,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             """SELECT e.kind,json_extract(e.body,'$.read_evidence.verified') AS read_evidence_verified,
                       json_extract(e.body,'$.finding_evidence') AS finding_evidence,
                       json_extract(e.body,'$.tool_stop') AS tool_stop,
+                      json_extract(e.body,'$.result.tool_name') AS tool_name,
                       json_type(e.body,'$.draft_repair') AS draft_repair,
                       json_type(e.body,'$.darwin_limit_reason') AS darwin_limit_reason
                FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
@@ -782,7 +826,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                         )):
                     pending = SAVED_DARWIN_PHASE
             continue
-        if preflight_only and (worker.engine is not None or last["kind"] != "context.retry.stopped"):
+        read_feedback = last["kind"] == "tool.result" and last["tool_name"] in _SETTLED_READ_TOOLS
+        if preflight_only and not read_feedback and (worker.engine is not None or last["kind"] != "context.retry.stopped"):
             # Check the request boundary before replaying a guarded worker's journal.
             latest = db.execute(
                 """SELECT kind, EXISTS(SELECT 1 FROM events refusal
@@ -826,6 +871,8 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
 
             refusal = next(reversed(turn.pool_input_refusals.values()))
             return {"dispatch_state": SAVED_PROVIDER_RETRY, "pool_input_preflight": input_refusal_status(refusal)}
+        if read_feedback and _settled_read_feedback(turn):
+            return {"dispatch_state": SAVED_READ_FEEDBACK}
         if preflight_only:
             return None
         if (
@@ -936,6 +983,8 @@ def _mark_saved_worker_requests(
                 routes[ordinal - 1] if routes else None,
                 forked=bool(opened.get("fork")) or ordinal <= source_count,
                 compaction=None if engine else compaction, steering=opened.get("steering") == 1,
+                wake_inputs=opened.get("guarded_wake_inputs") == GUARDED_WAKE_INPUTS,
+                peer_effects=opened.get("guarded_peer_effects") == GUARDED_PEER_EFFECTS,
                 required_reads=tuple(member.get("required_reads", ())),
                 finding_policy=member_finding_policy(opened, ordinal),
                 native_stream=opened.get("worker_checkpoint", {}).get("transport") == OPERATOR_WORKER_STREAM,
@@ -967,7 +1016,7 @@ def _mark_saved_worker_requests(
                 boundary = projection.get("dispatch_state")
                 if guarded_lite and boundary not in {
                     SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_WORKER_TURN,
-                    SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP,
+                    SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK,
                 } and "pool_input_preflight" not in projection:
                     continue
                 settled_at_cutoff = result.get("timed_out") is True and boundary in {
@@ -975,7 +1024,7 @@ def _mark_saved_worker_requests(
                 }
                 if "pending_buffered_reply" in projection or member["state"] == "started" or boundary in {
                     SAVED_ACCOUNTING_REPLY, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,
-                    SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP,
+                    SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK,
                 } or settled_at_cutoff:
                     member.update(projection)
 
