@@ -1,5 +1,6 @@
 """Continue a settled Swarm review with verified source pages after an edit."""
 
+import asyncio
 import json
 import os
 import sys
@@ -11,6 +12,7 @@ from tests.integration.test_shared_spending import (
     DEEP,
     KIMI,
     _create_llmcore,
+    cli,
     create,
     make_guarded_swarm,
     routes,  # noqa: F401 - fixture for pinned_routes
@@ -19,6 +21,7 @@ from tests.integration.test_shared_spending import pinned_routes as _pinned_rout
 from wairu.plugins.text_edits import file_revision
 from wairu.sessions.journal import default_journal
 from wairu.sessions.swarm_reads import read_receipts
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 pinned_routes = _pinned_routes
 
@@ -119,6 +122,71 @@ async def test_worker_recalls_confirmed_source_in_an_approved_continuation(pinne
         assert continued["members"][0]["agent_id"] == worker
         assert "recorded floor was 42" in continued["members"][0]["summary"]
         assert len(calls) == 11
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["same-revision", "changed-revision"])
+async def test_guarded_read_round_is_saved_before_the_next_send(pinned_routes, monkeypatch, changed):
+    config, calls = pinned_routes
+    journal, parent = default_journal(), "read-owner"
+    calls.stream_workers = True
+    paths = ("one.txt", "two.txt")
+    for path in paths:
+        (config.parent / path).write_text(f"Original {path}\n")
+
+    async def respond(wire, default):
+        if wire["model"] != "kimi-fixture":
+            return default
+        results = [message for message in wire["messages"] if message["role"] == "tool"]
+        if results:
+            assert [json.loads(row["content"])["lines"] for row in results] == [[f"1|Original {name}"] for name in paths]
+            return default
+        return {"role": "assistant", "content": None, "tool_calls": [
+            {"id": path, "type": "function", "function": {"name": "read_file_lines", "arguments": json.dumps({"path": path})}}
+            for path in paths
+        ]}
+
+    calls.scripted_reply = respond
+    budget = create("0.001")
+    client = await _create_llmcore(config, "kimi", "kimi-fixture")
+    feedback_saved = asyncio.Event()
+    add = RecordedWorkerTurn.add
+
+    async def cut_after_reads(self, kind, key, **body):
+        await add(self, kind, key, **body)
+        if kind == "tool.result" and self.worker.member == 1 and len(self.results) == 2:
+            feedback_saved.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(RecordedWorkerTurn, "add", cut_after_reads)
+    try:
+        swarm = await make_guarded_swarm(config, client, journal, budget, parent, "kimi", 2)
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, budget_id=budget, routes=[KIMI, DEEP], guarded_streams=True)
+        task = asyncio.create_task(swarm.run("source review", "Inspect {{item}}", ["both files", "another item"],
+                                             member_models=[KIMI, DEEP]))
+        try:
+            await asyncio.wait_for(feedback_saved.wait(), timeout=15)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        [batch] = journal.streams(str(config.parent), "swarm")
+        status = cli(["swarm", "status", batch["id"]])
+        assert status["members"][0]["dispatch_state"] == "saved_read_feedback"
+        recovery = cli(["swarm", "recovery", batch["id"], "--member", "1"])
+        assert recovery["workers"][0]["retry_unknown"] is False
+        sends = len([wire for _, wire in calls if wire["model"] == "kimi-fixture"])
+        assert sends == 1
+        if changed:
+            (config.parent / paths[1]).write_text("Replacement after the read round\n")
+        monkeypatch.setattr(RecordedWorkerTurn, "add", add)
+        resumed = await swarm.resume(batch["id"], members=[1], generation=1)
+        member = resumed["members"][0]
+        assert member["ok"] is not changed
+        if changed:
+            assert "worker_source_changed" in member["error"]
+        assert len([wire for _, wire in calls if wire["model"] == "kimi-fixture"]) == sends + int(not changed)
     finally:
         await client.close()
 
