@@ -164,7 +164,7 @@ def _verified_result(turn, step, call_id):
 
 
 def _source_paths(turn, execution):
-    if execution["tool_name"] == "search_code" and "search_index" in execution:
+    if "search_index_spans" in execution:
         return execution["local_search_sources"]
     if execution["tool_name"] != "read_file_ranges":
         source = execution.get("local_text_source")
@@ -277,6 +277,7 @@ def _matches_compacted_page(turn, step, call_id, execution, content):
 def match_saved_text_reads(turn, covered):
     """Bind covered native result messages to the original assistant and host receipt."""
     from wairu.sessions.saved_search_reads import (
+        ARCHIVED_SEARCH_TOOLS,
         SEARCH_INDEX,
         saved_search_index,
         search_index_digest,
@@ -285,11 +286,11 @@ def match_saved_text_reads(turn, covered):
 
     matched = {}
     for message, assistant, step, call in covered_tool_results(
-        turn, covered, "read_file", "read_file_lines", "read_file_ranges", "search_code",
+        turn, covered, "read_file", "read_file_lines", "read_file_ranges", *ARCHIVED_SEARCH_TOOLS,
     ):
         call_id = call["id"]
-        if call["name"] == "search_code":
-            if worker_saved_text_enabled(turn) or not (index := saved_search_index(turn, step, call_id)):
+        if call["name"] in ARCHIVED_SEARCH_TOOLS:
+            if not (index := saved_search_index(turn, step, call_id)):
                 continue
             key = turn.call_key(step, call_id)
             projection, _ = settled_search_projection(turn, step + 1, call_id)
@@ -598,7 +599,7 @@ def valid_saved_text_roster(turn, cut):
             return False
         if search:
             index = saved_search_index(turn, step, call_id)
-            if worker_saved_text_enabled(turn) or not index or search_index_digest(index) != entry["sha256"]:
+            if not index or search_index_digest(index) != entry["sha256"]:
                 return False
         elif not _verified_result(turn, step, call_id):
             return False
@@ -717,7 +718,7 @@ def _text_page(
     execution, entry, offset, limit, match=None, searchable=False, *, line=None, worker=False,
     batch_index=None, batch_pages=False, batch_byte_offset=None, batch_bytes=False, withheld_search_ranks=frozenset(),
 ):
-    if execution["tool_name"] == "search_code":
+    if "search_index_spans" in execution or "search_coordinates" in execution:
         if any(argument is not None for argument in (match, line, batch_index, batch_byte_offset)):
             raise ValueError("Use offset and limit to read saved search evidence")
         if "search_index" in execution:

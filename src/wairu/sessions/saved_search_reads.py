@@ -9,11 +9,31 @@ from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.code_search_receipt import MAX_SEARCH_RECEIPT_HITS
 from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.saved_text_reads import saved_text_page, valid_saved_text_source
+from wairu.sessions.saved_text_reads import (
+    saved_text_page,
+    saved_text_root,
+    valid_saved_text_source,
+    worker_saved_text_enabled,
+)
+from wairu.sessions.swarm_index import INDEX_READER, MOUNTED_SEARCH_PROOF
 from wairu.sessions.tool_outcomes import compact_search_feedback, search_excerpt_is_deferable
 
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 SEARCH_INDEX = "search_index"
+ARCHIVED_SEARCH_TOOLS = ("search_code", INDEX_READER)
+
+
+def _mounted_search_matches(turn, step, call_id, key, report):
+    worktree = turn.opened.get("worker", {}).get("worktree")
+    assignment = worktree.get("assignment") if isinstance(worktree, dict) else None
+    if (not worker_saved_text_enabled(turn) or not isinstance(assignment, str) or not assignment
+            or report.get("worktree") != assignment
+            or turn.effects.get(key, {}).get("proof") != {MOUNTED_SEARCH_PROOF: True}):
+        return False
+    return any(
+        call["id"] == call_id and call["name"] == INDEX_READER and call["arguments"].get("query") == report.get("query")
+        for call in turn.steps.get(step, {}).get("calls", ())
+    )
 
 
 def _search_hits(turn, step, call_id):
@@ -21,13 +41,19 @@ def _search_hits(turn, step, call_id):
     saved = turn.results.get(key, {})
     execution = saved.get("result", {})
     report = execution.get("result")
+    name = execution.get("tool_name")
     if (saved.get("executed") is not True or execution.get("success") is not True
-            or execution.get("workspace_search") is not True or execution.get("tool_name") != "search_code"
+            or name not in ARCHIVED_SEARCH_TOOLS
             or not isinstance(report, dict) or report.get("status") != "success"
             or not isinstance(rows := report.get("results"), list) or not 1 <= len(rows) <= MAX_SEARCH_RECEIPT_HITS
             or (receipt := turn.result_sequences.get(key)) is None):
         return
-    root = PurePath(turn.workspace)
+    if name == INDEX_READER:
+        if not _mounted_search_matches(turn, step, call_id, key, report):
+            return
+    elif execution.get("workspace_search") is not True or worker_saved_text_enabled(turn):
+        return
+    root = PurePath(saved_text_root(turn))
     for rank, row in enumerate(rows, 1):
         if not search_excerpt_is_deferable(row):
             continue
@@ -97,7 +123,8 @@ def saved_search_index(turn, step, call_id):
         start = end
     if not lines:
         return None
-    return {"tool_name": "search_code", "search_index": "".join(lines), "search_index_spans": tuple(spans),
+    name = turn.results[turn.call_key(step, call_id)]["result"]["tool_name"]
+    return {"tool_name": name, "search_index": "".join(lines), "search_index_spans": tuple(spans),
             "local_search_sources": tuple(dict.fromkeys(path for _, path, _, _ in spans)), "hits": len(lines)}
 
 
@@ -130,9 +157,10 @@ def search_index_digest(index):
 def _open_search_hit(turn, step, call_id, ref, origin):
     for rank, selector, receipt, hit in _search_hits(turn, step, call_id):
         if selector == ref:
+            name = turn.results[turn.call_key(step, call_id)]["result"]["tool_name"]
             return (
                 {"ref": ref, "receipt": receipt, "sha256": hit["excerpt_revision"][7:]},
-                {"tool_name": "search_code", "local_text_source": hit["file_path"], "search_excerpt": hit["content"],
+                {"tool_name": name, "local_text_source": hit["file_path"], "search_excerpt": hit["content"],
                  "search_coordinates": {"rank": rank, "path": hit["file_path"], "revision": hit["file_revision"],
                                         "start_line": hit["start_line"], "end_line": hit["end_line"],
                                         "excerpt_revision": hit["excerpt_revision"]}},

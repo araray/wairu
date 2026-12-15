@@ -1294,6 +1294,119 @@ app()
     assert len(requests) == 4
 
 
+@pytest.mark.skipif(os.name != "posix", reason="cuts a goal after a worktree history checkpoint")
+async def test_goal_recovers_a_mounted_search_excerpt_after_edit_and_restart(plan_host, candidate):
+    pytest.importorskip("semantiscan.indexing.passages")
+    workspace, _, model, transport, command, env = plan_host
+    cli, assignment, checkout, _, _ = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "240")
+    build = ("index", "build", "--collection", "goal-history", "--keyword-only", "--foreground")
+    generation = (await asyncio.to_thread(cli, *build))["generation"]
+    config = Path(command[-1])
+    original_config = config.read_text()
+    config.write_text(original_config + f'\n[wairu.goal]\ncode_index = "goal-history@{generation}"\n'
+                      '\n[wairu.swarm_compaction]\nauto = "literal"\nkeep_recent = 1\n'
+                      'rolling_threshold_bytes = 1800\nrolling_reopen_text_reads = true\n')
+    requests, observed = [], {}
+
+    def answer(body):
+        messages = body["messages"]
+        step = len(requests)
+        requests.append(step)
+        if step == 0:
+            return "indexed", "search_review_index", {"query": "value"}
+        if step == 1:
+            report = json.loads(transport.native_feedback(messages, "indexed")[-1][1])
+            assert report["generation"] == generation and report["worktree"] == assignment["assignment"]
+            hit = next(row for row in report["results"] if row["file_path"] == "answer.py")
+            assert hit["next_read"]["path"] == str(checkout / "answer.py")
+            observed["hit"] = hit
+            return "patch", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2",
+                                           "expected_revision": hit["file_revision"]}
+        if step == 2:
+            assert not transport.native_feedback(messages, "indexed")
+            quotes = [row for message in messages if message["role"] == "assistant"
+                      for line in (message.get("content") or "").splitlines() if line.startswith("{")
+                      and (row := json.loads(line)).get("result_for") == "indexed"]
+            [quote] = quotes
+            assert "saved_text" in quote, "The worktree history cut detached the native index result"
+            return "index-page", "read_saved_text", {"ref": quote["saved_text"]}
+        if step == 3:
+            page = json.loads(transport.native_feedback(messages, "index-page")[-1][1])
+            assert page["scope"] == "historical code search index"
+            match = next(row for line in page["data"].splitlines()
+                         if (row := json.loads(line))["path"] == "answer.py")
+            return "excerpt", "read_saved_text", {"ref": match["saved_text"]}
+        assert step == 4
+        excerpt = json.loads(transport.native_feedback(messages, "excerpt")[-1][1])
+        assert excerpt["scope"] == "historical code search excerpt"
+        assert excerpt["data"] == observed["hit"]["content"] and excerpt["revision"] == observed["hit"]["file_revision"]
+        observed["excerpt"] = excerpt
+        return "Repaired the candidate using the verified earlier evidence. GOAL_COMPLETE"
+
+    model.answer = answer
+    cut = """\
+import os
+from wairu.cli.main import app
+from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop_after_compaction(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == WORKER_COMPACTION_EVENT and kwargs['step'] == 2:
+        os._exit(74)
+RecordedWorkerTurn.add = stop_after_compaction
+app()
+"""
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", cut, *command[1:], "goal", "run", str(goal["at"]), "--session", session,
+        "--rounds", "1", "--route", f"deepseek:{transport.MODEL}", "--budget", budget["budget_id"], "--verify-rounds",
+        cwd=workspace, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(child.communicate(), 45)
+        assert child.returncode == 74, (out + err).decode(errors="replace")
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+    assert requests == [0, 1] and (checkout / "answer.py").read_text() == "value = 2\n"
+    (workspace / "answer.py").write_text("value = 99\n")
+    assert (await asyncio.to_thread(cli, *build))["generation"] != generation
+    config.write_text(original_config)
+    pending = await asyncio.to_thread(_goal_snapshot, plan_host, session)
+    result = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session)
+    assert result["outcome"] == "ready_for_review" and requests == list(range(5))
+    assert observed["excerpt"]["data"] == "value = 1"
+    assert (checkout / "answer.py").read_text() == "value = 2\n"
+    assert (workspace / "answer.py").read_text() == "value = 99\n"
+    batch = result["goal"]["execution"]["round"]["batch"]
+    timeline = await asyncio.to_thread(cli, "swarm", "timeline", batch)
+    [search] = [row for row in timeline["worker_events"]
+                if row["kind"] == "tool.result" and row.get("tool") == "search_review_index"]
+    pages = [row["saved_text_page"] for row in timeline["worker_events"] if "saved_text_page" in row]
+    assert len(pages) == 2 and all(page["source_result_sequence"] == search["sequence"] for page in pages)
+    from wairu.sessions.saved_search_reads import saved_search_index
+    from wairu.sessions.swarm_timeline import resolve_worker_tool_turn_in
+
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        turn, _ = resolve_worker_tool_turn_in(journal, db, str(workspace), batch, search["turn_id"])
+        turn.load_in(db)
+    key = turn.call_key(0, "indexed")
+    index = saved_search_index(turn, 0, "indexed")
+    assert index["tool_name"] == "search_review_index"
+    proof = turn.effects[key]["proof"]
+    turn.effects[key]["proof"] = {"local_read": True}
+    assert saved_search_index(turn, 0, "indexed") is None
+    turn.effects[key]["proof"] = proof
+    turn.results[key]["result"]["result"]["worktree"] = "0" * 32
+    assert saved_search_index(turn, 0, "indexed") is None
+
+
 async def test_acp_goal_driver_waits_for_a_conversation_owned_by_another_connection(plan_host, candidate):
     workspace, connect, model, transport, _, _ = plan_host
     cli, assignment, _, _, _ = candidate

@@ -3121,6 +3121,7 @@ class ToolDispatcher:
         if not receipts or not (worker or retains_whole_file_source(receipts)):
             return None
         from wairu.plugins.workspace import resolve_workspace_path
+        from wairu.sessions.swarm_index import INDEX_READER, is_mounted_index_reader
 
         if not self._can_bind_saved_text_reader(entries):
             if worker or saved_text_reads_enabled(policy):
@@ -3145,8 +3146,19 @@ class ToolDispatcher:
         session, root = self._session_id, Path(saved_text_root(receipts))
         checkout = receipts.worker.checkout if worker else None
         search, search_source = self._resolve_tool("search_code", entries)
+        index, index_source = self._resolve_tool(INDEX_READER, entries)
 
         def allowed(name, path):
+            if name == INDEX_READER:
+                if (index is None or index_source is not None or not is_mounted_index_reader(index, checkout)
+                        or not self._tool_is_advertisable(index) or not allowed("read_file_lines", path)
+                        or next((tool for tool in self._tools if tool.name == INDEX_READER), None) is not index):
+                    return False
+                owner = index.handler.__self__
+                target = root / path if path is not None else root
+                return path is None or (
+                    target.is_relative_to(root / owner.grant["source_root"]) and owner.source_view._allowed(target)
+                )
             if name == "search_code":
                 return bool(
                     not worker and search is not None and search_source is None and search.execution_target != "remote"

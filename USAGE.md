@@ -808,6 +808,12 @@ The worker gets `search_review_index`, which returns revision-bound
 matches from its assigned checkout. Files edited after the index was
 built remain searchable through `grep` and the native file reader.
 
+With `rolling_reopen_text_reads = true` and a Swarm rolling watermark in
+`[wairu.swarm_compaction]`, a later history cut can keep a
+`saved_text` link to a settled `search_review_index` result. Workers can
+use it to reopen the original ranked excerpts after an edit or restart.
+Use a fresh numbered read to see the assigned checkout's current bytes.
+
 ##### Waive a goal criterion
 
 Run `goal complete` to record the current check results. To accept the
