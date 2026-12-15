@@ -402,7 +402,8 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
                 verification = proof["verification"]
                 assert verification["state"] == "failed"
                 checks = verification["checks"]
-                assert len(inputs) == 1 and discarded not in json.dumps(messages)
+                assert all(f"Round {ordinal} of 4" in text for text in inputs)
+                assert discarded not in json.dumps(messages)
                 assert not transport.native_feedback(messages, "first-edit")
             else:
                 assert f"Previous candidate verifier checks:\n- syntax: passed\n- behavior: {failure_state}" in latest
