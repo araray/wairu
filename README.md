@@ -129,10 +129,13 @@ recovery. A one-shot command uses `--record-turn` instead.
 
 ## What if the question has no test suite?
 
-A public library has enough staff to add six opening hours a week. Should
-it open on Sunday or stay open two hours later on three weekdays?
+A public library can add six opening hours a week. Should it open on
+Sunday or stay open two hours later on three weekdays? In this fictional
+case, 72 of 120 visitors surveyed at the front desk chose Sunday. The
+branch wants to reach residents who **cannot visit during current hours**.
+That group is missing from the survey.
 
-Ask a community outreach specialist **who is missing from the survey**.
+Ask a community outreach specialist **how to reach those residents**.
 Ask an operations planner **what makes the two schedules cost different
 amounts**. Ask a research reviewer **what could change their mind**.
 These are useful conversations even if you never take a vote.
@@ -147,6 +150,13 @@ reasons and objections alongside the result.
 without an account or model call. Change a vote, remove an independent
 model or require the operations seat. Then [run the discussion in
 Wairu](docs/guides/research-and-deliberation.md) with the sample brief.
+
+In the [worked example](docs/examples/library/outcome.json), two reviewers
+read the same eight lines. The staffing review found that both plans need
+at least 12 staff-hours. The survey review challenged the assumption that
+current visitors represent new ones. Two scripted model replies then split
+the Council vote 1–1. Both asked the branch to measure first-time visits
+and paid hours. That gives the team a next step even with no winner.
 
 ### Research before deciding
 
@@ -173,6 +183,7 @@ passes `--allowed-tools run_command`. A particular job adds
 
 ```sh
 wairu --model deepseek:deepseek-chat --permission-mode deny-all \
+  --allowed-tools run_command \
   -p 'Trace HeadlessApprovalPolicy in src/wairu/sessions/approval_policy.py. If run_command is explicitly allowed and the mode is deny-all, can it execute? Find the test that proves your answer and explain what readers can still do.'
 ```
 
@@ -352,17 +363,21 @@ and [cheat sheet](docs/CHEATSHEET.md) nearby.
 
 ## Development
 
-Use an existing dedicated venv. In this workspace, that is `/av/venvs/wairu`.
+Activate a dedicated Python 3.11+ environment in the checkout. Install the development extras, then run the checks relevant to your change.
 
 ```sh
-WAIRU_VENV=/av/venvs/wairu
-"$WAIRU_VENV/bin/python" -m pip install -e ".[dev]"
+python -m pip install -e ".[dev]"
+python -m pytest -q tests/unit/test_documentation_examples.py
 
-"$WAIRU_VENV/bin/pytest" tests/                  # run the suite
-"$WAIRU_VENV/bin/pytest" tests/ --cov=wairu      # with coverage
-"$WAIRU_VENV/bin/ruff" check src/ tests/         # lint (must be clean)
-"$WAIRU_VENV/bin/mypy" src/wairu                 # type check
+python -m pytest tests/
+python -m pytest tests/ --cov=wairu
+ruff check src/ tests/
+mypy src/wairu
 ```
+
+The documentation tests exercise the example streams and SVG descriptions.
+With Node.js installed they also check all 108 voting lab combinations
+against Wairu’s ordinary Council rules. They work offline.
 
 Live-provider and sandbox end-to-end tests are behind opt-in markers
 (`live_llm`, `sandbox_e2e`) and do not run by default.

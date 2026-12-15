@@ -18,6 +18,7 @@ placeholders with values from your configuration or the current run.
 | Reopen or diagnose a run | [Recovery](docs/guides/recover-a-turn.md) · [Inspect context](docs/guides/inspect-context-and-traces.md) | [Traces](#trace-inspection-and-context) · [Host](#clients-and-companion-hosts) |
 | Give a reviewer a specific role | [Persona workshop](docs/guides/personas.md) | [Catalog and invitations](#personas-and-conversation-participants) |
 | Split work across reviewers | [Swarm](docs/guides/swarm.md) | [Worker history](#swarm-assignments-and-worker-history) · [Worktrees](#worktree--isolated-git-assignments) |
+| Investigate a question beyond code | [Six more hours](docs/guides/research-and-deliberation.md) · [Discussion kit](docs/examples/library/README.md) | [Research](#research--deep-research) · [Evidence](#deep-research-details) |
 | Resolve a disagreement | [Council](docs/guides/council.md) · [Handoff](docs/guides/swarm-and-council.md) | [Decisions](#council-decisions-and-evidence) · [Recovery](#council-recovery-and-source-audits) |
 | Automate checks | [Python examples](docs/examples/README.md) · [CI](docs/guides/headless-automation.md) | [JSONL](docs/reference/headless-output.md) · [API](docs/reference/python-api.md) |
 | Work from a specification | [OpenSpec and Spec Kit](docs/guides/spec-workflows.md) | [Spec-driven workflows](#spec-driven-workflows) |
@@ -92,7 +93,7 @@ Enter again to send the preserved draft.
 ```bash
 wairu status                                         # read-only: config + providers, no model call
 wairu -p "hello" --model deepseek:deepseek-chat      # one-shot smoke test
-wairu run --model deepseek:deepseek-chat             # interactive
+wairu run --record-turns --model deepseek:deepseek-chat   # recorded terminal
 ```
 
 `--model INSTANCE:MODEL` selects the configured provider instance and the
