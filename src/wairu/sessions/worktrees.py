@@ -102,7 +102,7 @@ def _valid_recovered_draft(provenance):
             and provenance["stream_origin"] <= provenance["generation"]
             and all(isinstance(value := provenance[key], str) and _OID.fullmatch(value) for key in commits)
             and isinstance(digest := provenance["evidence_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", digest)
-            and provenance["state"] in {"passed", *VERIFIER_FAILURE_STATES}
+            and isinstance(provenance["state"], str) and provenance["state"] in {"passed", *VERIFIER_FAILURE_STATES}
             and isinstance(provenance["check"], str) and bool(provenance["check"]))
 
 

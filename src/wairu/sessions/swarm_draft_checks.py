@@ -366,7 +366,7 @@ def draft_repair_pin(repair):
 def valid_draft_repair_pin(pin, *, allow_timeout=False):
     states = VERIFIER_FAILURE_STATES if allow_timeout else VERIFIER_EXIT_FAILURES
     return (isinstance(pin, dict) and pin.keys() == {"run", "check", "draft_commit", "state", "edit_receipt", "sha256"}
-            and pin["state"] in states
+            and isinstance(pin["state"], str) and pin["state"] in states
             and type(pin["edit_receipt"]) is int and pin["edit_receipt"] >= 1
             and isinstance(pin["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", pin["sha256"]) is not None
             and valid_draft_check_summary({key: pin[key] for key in ("run", "check", "draft_commit", "state")}))

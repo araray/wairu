@@ -363,7 +363,8 @@ def failed_check(events, profile, base, head, run_id):
     state = run.get("state")
     if (state not in VERIFIER_FAILURE_STATES or "seq" not in run
             or run.get("timed_out") is not (state == "timed_out")):
-        raise ValueError("Choose a settled failure, conflicting test summary, or timeout from the pinned verifier profile")
+        raise ValueError("Choose a finished failed check, conflicting test summary, "
+                         "or settled timeout from the pinned verifier profile")
     [selected] = check_profile_receipts(events, profile, base, head, [run["seq"]], approving=False, required=False)
     spec = next((check for check in profile["checks"] if check["name"] == selected["check"]), None)
     if (not spec or selected["argv"] != spec["argv"] or selected["timeout_seconds"] != spec["timeout_seconds"]
