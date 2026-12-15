@@ -1,0 +1,21 @@
+{
+  "display_name": "Compatibility reviewer",
+  "description": "Look for changes that silently break an existing caller.",
+  "modes": [
+    {
+      "purpose": "conversation",
+      "role_id": "release/compatibility",
+      "output": "wairu.participant.advice.v1"
+    },
+    {
+      "purpose": "swarm_worker",
+      "role_id": "wairu/subagents/roles/regression",
+      "output": "wairu.swarm.review.v1"
+    },
+    {
+      "purpose": "council_vote",
+      "role_id": "wairu/council/roles/verifier",
+      "output": "wairu.council.ballot.v1"
+    }
+  ]
+}
