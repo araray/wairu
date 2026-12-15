@@ -221,12 +221,25 @@ def verify_worktree_feedback(checkout, calls, results, *, ordered=False):
     from wairu.plugins.builtin.files import READ_FILE_RANGES
     from wairu.plugins.patch_files import PATCH_FILES, inspect_patch_files
     from wairu.sessions.swarm_index import INDEX_READER
-    from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_SEARCHES, WORKTREE_TOOLS
+    from wairu.sessions.swarm_worktrees import (
+        WORKTREE_EDITS,
+        WORKTREE_NUMBERED_READS,
+        WORKTREE_SEARCHES,
+        WORKTREE_TOOLS,
+    )
 
     def inspect_path(path, *, write):
         return checkout.resolve(path, [], write=write, inspect_entry=True)
 
+    names = {call["name"] for call in calls}
+    numbered_edit_round = bool(names & WORKTREE_EDITS) and names <= WORKTREE_EDITS | WORKTREE_NUMBERED_READS
     latest, latest_patches = {}, {}
+
+    def remember_numbered_read(path, revision):
+        if numbered_edit_round and path in latest and latest[path] != revision:
+            raise UnsettledTurn("worker_source_changed", f"Recorded worktree revisions disagree for {path.name}")
+        latest[path] = revision
+
     for call, result in zip(calls, results, strict=True):
         name, page = call["name"], result.get("result")
         if name == PATCH_FILES and result["success"]:
@@ -264,7 +277,8 @@ def verify_worktree_feedback(checkout, calls, results, *, ordered=False):
                             or (resolved in revisions and revisions[resolved] != revision)):
                         raise ValueError
                     revisions[resolved] = revision
-                latest.update(revisions)
+                for path, revision in revisions.items():
+                    remember_numbered_read(path, revision)
                 continue
             if name == INDEX_READER:
                 if page.get("worktree") != checkout.binding["assignment"]:
@@ -293,9 +307,13 @@ def verify_worktree_feedback(checkout, calls, results, *, ordered=False):
             resolved = checkout.resolve(call["arguments"]["path"], [], write=name in WORKTREE_EDITS)
             if str(resolved) != page.get("path") or not page.get("revision"):
                 raise ValueError
-            latest[resolved] = page["revision"]
             if name in WORKTREE_EDITS:
+                latest[resolved] = page["revision"]
                 latest_patches.pop(resolved, None)
+            else:
+                remember_numbered_read(resolved, page["revision"])
+        except UnsettledTurn:
+            raise
         except (KeyError, OSError, TypeError, ValueError) as exc:
             raise UnsettledTurn("worker_source_changed", "The recorded worktree effect no longer matches its path") from exc
     if latest_patches:

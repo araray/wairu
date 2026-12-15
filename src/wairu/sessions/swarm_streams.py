@@ -64,7 +64,7 @@ from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute
 from wairu.sessions.swarm_submissions import admitted_draft_check
 from wairu.sessions.swarm_worktrees import (
     WORKTREE_EDITS,
-    WORKTREE_READS,
+    WORKTREE_NUMBERED_READS,
     WorkerCheckout,
     _valid_checkpoint,
     required_edit_members,
@@ -1139,30 +1139,38 @@ class RecordedWorkerTurn(CodingReceipts):
             and saved["result"]["result"]["status"] == "applied"
         )
 
-    def recoverable_worktree_edits(self, step: int) -> bool:
-        """Recognize approved edits alongside settled native numbered reads."""
+    def recoverable_worktree_edits(self, step: int, *, require_read_remainder=False) -> bool:
+        """Check the journal boundary, or check for a numbered read remainder during replay."""
         checkout = self.worker.checkout
         calls = self.steps.get(step, {}).get("calls", ())
         if not self.step_scoped or checkout is None or self.worker.engine is not None or not calls:
             return False
         pending_effects = self.effects.keys() - self.results.keys()
-        latest_result = self.step_sequences[step]
+        latest_sequence = self.step_sequences[step]
         edited = False
+        pending_reads = set()
         for position, call in enumerate(calls):
             name = call["name"]
             key = self.call_key(step, call["id"])
             proof = self.effects.get(key, {}).get("proof") or {}
             saved = self.results.get(key)
-            if name in WORKTREE_READS or name == "read_file_ranges":
-                if (not saved or saved.get("executed") is not True or saved.get("pending") is not None
+            if name in WORKTREE_NUMBERED_READS:
+                if saved is None:
+                    if (not edited or key in self.requests or key in self.approvals
+                            or (key in pending_effects and proof != {"local_read": True})):
+                        return False
+                    pending_reads.add(key)
+                    latest_sequence = max(latest_sequence, self.effect_sequences.get(key, 0))
+                    continue
+                if (saved.get("executed") is not True or saved.get("pending") is not None
                         or saved["result"]["tool_name"] != name or not tool_outcome_ok(name, saved["result"])
                         or not (proof == {"local_read": True}
                                 or (name == "read_file_lines" and saved["result"].get("file_page") is True))):
                     return False
-                latest_result = max(latest_result, self.result_sequences[key])
+                latest_sequence = max(latest_sequence, self.result_sequences[key])
                 continue
             approval = self.approvals.get(key, {})
-            if (name not in WORKTREE_EDITS or approval.get("approved") is not True
+            if (pending_reads or name not in WORKTREE_EDITS or approval.get("approved") is not True
                     or set(proof) - {"path", "before", "after", "failed_edits"}
                     or not {"path", "before", "after"} <= set(proof)
                     or approval.get("file") != {field: proof[field] for field in ("path", "before", "after")}
@@ -1172,7 +1180,7 @@ class RecordedWorkerTurn(CodingReceipts):
                     or (name == "edit_file" and proof.get("failed_edits") != 0)):
                 return False
             if saved is None:
-                return (position == len(calls) - 1 and pending_effects == {key}
+                return (not require_read_remainder and position == len(calls) - 1 and pending_effects == {key}
                         and self.effect_sequences.get(key) == self.tail)
             result = saved["result"]
             payload = result.get("result")
@@ -1182,8 +1190,10 @@ class RecordedWorkerTurn(CodingReceipts):
                     or (payload.get("path"), payload.get("revision")) != (proof["path"], proof["after"])):
                 return False
             edited = True
-            latest_result = max(latest_result, self.result_sequences[key])
-        return edited and not pending_effects and latest_result == self.tail
+            latest_sequence = max(latest_sequence, self.result_sequences[key])
+        if not edited or pending_effects - pending_reads:
+            return False
+        return bool(pending_reads) if require_read_remainder else latest_sequence == self.tail
 
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,

@@ -5354,6 +5354,15 @@ class ToolDispatcher:
                 "tools_executed": tools_executed,
                 "pending_approvals": pending_approvals,
             }
+            # A settled successor already consumed this round's feedback.
+            # Later recorded edits may legitimately replace its file image.
+            historical_worktree_feedback = bool(
+                worker_turn and worker_turn.worker.checkout and cached and _round < saved_worker_step
+            )
+            if worker_turn and cached and not recovered and not historical_worktree_feedback:
+                await self._verify_worktree_read_remainder(
+                    worker_turn, _round, tool_calls, tool_entries, round_options["advertised_names"],
+                )
             with (
                 provider_tool_scope(
                     tool_route, guarded=self._spend_guard is not None,
@@ -5474,11 +5483,6 @@ class ToolDispatcher:
                 llmcore_tools = None
             if limit_synthesis and _round + 1 == max_tool_rounds:
                 limit_reached = max_tool_rounds
-            # A settled successor already consumed this round's feedback.
-            # Later recorded edits may legitimately replace its file image.
-            historical_worktree_feedback = bool(
-                worker_turn and worker_turn.worker.checkout and cached and _round < saved_worker_step
-            )
             if worker_turn and worker_turn.worker.draft_check:
                 from wairu.sessions.swarm_draft_checks import with_draft_check
 
@@ -7232,6 +7236,24 @@ class ToolDispatcher:
             and getattr(reader.handler.__self__, "worker_checkout", None) is receipts.worker.checkout
             and (self._tool_catalog_permission is None or self._tool_catalog_permission(reader))
         )
+
+    async def _verify_worktree_read_remainder(self, turn, step, calls, entries, advertised):
+        if not turn.recoverable_worktree_edits(step, require_read_remainder=True):
+            return
+        saved, remaining = [], set()
+        for call in calls:
+            key = turn.call_key(step, call["id"])
+            if key in turn.results:
+                saved.append((call, turn.results[key]["result"]))
+            else:
+                remaining.add(call["name"])
+        for name in sorted(remaining):
+            trusted = self._focused_edit_reader if name == "read_file_lines" else self._focused_patch_range_reader
+            if ((self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
+                    or (advertised is not None and name not in advertised) or not trusted(entries, turn)):
+                raise UnsettledTurn("contract_changed", f"Current policy blocks resuming {name}")
+        saved_calls, saved_results = zip(*saved)
+        await asyncio.to_thread(verify_worktree_feedback, turn.worker.checkout, saved_calls, saved_results)
 
     @staticmethod
     def _focused_anchor_message(message, locations):

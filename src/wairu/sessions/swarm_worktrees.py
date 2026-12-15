@@ -40,9 +40,10 @@ from wairu.sessions.worktrees import (
 
 ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
 WORKTREE_READS = frozenset({"read_file_lines"})
+WORKTREE_NUMBERED_READS = WORKTREE_READS | {"read_file_ranges"}
 WORKTREE_SEARCHES = frozenset({"glob", "grep"})
 WORKTREE_EDITS = frozenset({"patch_file", "edit_file"})
-WORKTREE_TOOLS = WORKTREE_READS | WORKTREE_SEARCHES | WORKTREE_EDITS | {"read_file_ranges"}
+WORKTREE_TOOLS = WORKTREE_NUMBERED_READS | WORKTREE_SEARCHES | WORKTREE_EDITS
 REQUIRED_EDIT_MISSING = "The follow-up required an edit, but the worktree matches its admitted checkout"
 FRESH_EDIT_MISSING = "The assignment required an edit, but the worktree matches its admitted checkout"
 MISSING_REQUIRED_EDIT = (REQUIRED_EDIT_MISSING, FRESH_EDIT_MISSING)
