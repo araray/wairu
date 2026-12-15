@@ -17,6 +17,7 @@ SAVED_TEXT_READ_TOOL = "read_saved_text"
 SAVED_TEXT_NOTICE = "Use read_saved_text with a saved_text selector to reopen historical feedback from this turn."
 SAVED_TEXT_ORIGIN_LABELS = {
     "context_cut_sequence": "cut", "context_retry_sequence": "retry", "feedback_offload_sequence": "offload",
+    "feedback_compacted_sequence": "feedback cut",
 }
 SAVED_TEXT_READ_POLICY = 3
 SAVED_NUMBERED_READ_POLICY = 4
@@ -262,7 +263,7 @@ def _matches_compacted_page(turn, step, call_id, execution, content):
     if execution["tool_name"] != "read_file_lines" or not isinstance(page, dict) or not isinstance(content, str):
         return False
     preflight = turn.compact_feedback.get(step, {})
-    reactive = turn.settled_retry_feedback.get(step, {})
+    reactive = turn.settled_retry_feedback.get(step, {}).get("feedback", {})
     if content not in (preflight.get(call_id), reactive.get(call_id)):
         return False
     try:
@@ -312,9 +313,14 @@ def retained_saved_text_pages(turn, covered):
     for message, _, step, call in reversed(candidates):
         key = turn.call_key(step, call["id"])
         page = turn.saved_text_pages.get(key)
-        if page is None or message.content != _saved_feedback(turn.results[key]["result"]):
+        if page is None:
             continue
-        span = (page["source_result_sequence"], page.get("batch_index"), page["start"], page["end"], "first_line" in page)
+        execution = turn.results[key]["result"]
+        if message.content != _saved_feedback(execution):
+            continue
+        search_rank = execution["result"].get("rank")
+        span = (page["source_result_sequence"], page.get("batch_index"), search_rank,
+                page["start"], page["end"], "first_line" in page)
         # Price the extra escaping when the stored native JSON becomes a quote.
         size = len(json.dumps(message.content, ensure_ascii=False).encode())
         if span in seen or size > remaining:
@@ -481,7 +487,9 @@ def _saved_text_source(turn, ref):
                 if source:
                     return ({"ref": ref, "receipt": receipt, "sha256": sha256(_saved_feedback(source).encode()).hexdigest()},
                             source, {"feedback_offload_sequence": projection["sequence"]})
-    return None
+    from wairu.sessions.saved_search_reads import saved_search_source
+
+    return saved_search_source(turn, ref)
 
 
 def saved_text_prefix(text, refs):
@@ -675,6 +683,14 @@ def _text_page(
     execution, entry, offset, limit, match=None, searchable=False, *, line=None, worker=False,
     batch_index=None, batch_pages=False, batch_byte_offset=None, batch_bytes=False,
 ):
+    if execution["tool_name"] == "search_code":
+        if any(argument is not None for argument in (match, line, batch_index, batch_byte_offset)):
+            raise ValueError("Use offset and limit to read a saved search excerpt")
+        excerpt = execution["search_excerpt"].encode()
+        if sha256(excerpt).hexdigest() != entry["sha256"]:
+            raise ValueError("Saved search text differs from its recorded excerpt")
+        return {"ref": entry["ref"], "scope": "historical code search excerpt", **execution["search_coordinates"],
+                **saved_text_page(excerpt, offset, limit)}
     if batch_byte_offset is not None:
         if not batch_bytes or batch_index is None:
             raise ValueError("batch_byte_offset requires an admitted saved batch index")

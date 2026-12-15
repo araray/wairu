@@ -592,7 +592,20 @@ def tool_error_summary(result: dict) -> dict[str, str]:
     return {}
 
 
-def compact_search_feedback(saved: dict) -> str | None:
+def search_excerpt_is_deferable(match):
+    if not isinstance(match, dict):
+        return False
+    revision = match.get("file_revision")
+    next_read = match.get("next_read")
+    return (
+        match.get("status") == "current" and match.get("source_kind") == "working_tree"
+        and isinstance(match.get("content"), str) and bool(match["content"])
+        and isinstance(revision, str) and revision.startswith("sha256:")
+        and isinstance(next_read, dict) and next_read.get("expected_revision") == revision
+    )
+
+
+def compact_search_feedback(saved: dict, *, archived_refs=None) -> str | None:
     """Keep verified search citations while deferring their text to revision-checked reads."""
     if saved.get("workspace_search") is not True or saved.get("tool_name") != "search_code":
         return None
@@ -604,25 +617,25 @@ def compact_search_feedback(saved: dict) -> str | None:
         return None
     projected = []
     omitted = 0
-    for match in matches:
-        if isinstance(match, dict):
-            revision = match.get("file_revision")
-            next_read = match.get("next_read")
-            if (
-                match.get("status") == "current" and match.get("source_kind") == "working_tree"
-                and isinstance(match.get("content"), str) and match["content"]
-                and isinstance(revision, str) and revision.startswith("sha256:")
-                and isinstance(next_read, dict) and next_read.get("expected_revision") == revision
-            ):
-                projected.append({key: value for key, value in match.items() if key != "content"})
-                omitted += 1
-                continue
-        projected.append(match)
+    for rank, match in enumerate(matches, 1):
+        if not search_excerpt_is_deferable(match):
+            projected.append(match)
+            continue
+        row = {key: value for key, value in match.items() if key != "content"}
+        if ref := (archived_refs or {}).get(rank):
+            # next_read.expected_revision already identifies the same file revision.
+            row.pop("file_revision")
+            row["saved_text"] = ref
+        projected.append(row)
+        omitted += 1
     if not omitted:
         return None
+    hint = "Use read_file_lines with a match's next_read arguments to see its text."
+    if archived_refs:
+        hint = "Use read_saved_text for a saved_text excerpt and read_file_lines for a revision-pinned next_read."
     return json.dumps({
         **report, "results": projected, "omitted_excerpts": omitted,
-        "hint": "Use read_file_lines with a match's next_read arguments to see its text.",
+        "hint": hint,
     }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 

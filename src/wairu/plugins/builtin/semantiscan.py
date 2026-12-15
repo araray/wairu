@@ -230,6 +230,11 @@ class SemantiscanPlugin(WairuPlugin):
         if api is not None:
             await api.close()
 
+    def allows_saved_workspace_excerpt(self, workspace: Path, path: str | None) -> bool:
+        index = self._workspace_index
+        return bool(index is not None and index.root == workspace
+                    and (path is None or index._allowed(workspace / path)))
+
     def _resolve_strategy(self) -> str:
         """Resolve the effective retrieval strategy from plugin config.
 

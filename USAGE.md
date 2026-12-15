@@ -13453,9 +13453,22 @@ feedback, including the numbered pages' recorded revisions and rows, through
 the corresponding active read grant. This includes numbered pages shortened
 to fit an earlier model request. Rolling cuts can continue after a settled
 retry that only shortened feedback. A batch gets one reference when every
-page has a verified workspace source. Use a live reader to check current file
-contents. The recorded policy and references survive restart.
-JSONL and `turn watch` show the number of references without their contents.
+page has a verified workspace source. The recorded policy and references
+survive restart.
+
+If Wairu shortens native workspace `search_code` feedback, each eligible
+hit can include a `saved_text` selector for its original excerpt. Pass the
+selector to `read_saved_text` with an optional byte `offset` and `limit`.
+The result includes the hit's rank, path, line span and recorded revisions.
+Use the hit's `next_read` with `read_file_lines` to check the working copy
+at the recorded revision, or start a new live read to inspect the latest
+revision. With an explicit tool allowlist, include `search_code`,
+`read_file_lines` and `read_saved_text`. Both the search and file-read
+grants must cover the source when Wairu reopens it.
+
+For rolling cuts, JSONL and `turn watch` show the number of references
+without their contents. For shortened search feedback, the private trace
+timeline counts the saved excerpts.
 `turn usage` reports settled historical pages, their byte count, and their
 source results. In the JSON output each recent page links the original
 result, the cut, and the page's own result receipt. `turn tools` shows the

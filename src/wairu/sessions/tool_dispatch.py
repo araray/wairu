@@ -3144,8 +3144,17 @@ class ToolDispatcher:
                 readers[name] = (reader, source)
         session, root = self._session_id, Path(saved_text_root(receipts))
         checkout = receipts.worker.checkout if worker else None
+        search, search_source = self._resolve_tool("search_code", entries)
 
         def allowed(name, path):
+            if name == "search_code":
+                return bool(
+                    not worker and search is not None and search_source is None and search.execution_target != "remote"
+                    and _is_builtin_code_tool(search, "search_code") and self._tool_is_advertisable(search)
+                    and next((tool for tool in self._tools if tool.name == "search_code"), None) is search
+                    and search.handler.__self__.allows_saved_workspace_excerpt(root, path)
+                    and allowed("read_file_lines", path)
+                )
             reader, source = readers.get(name, (None, None))
             if (reader is None or self._session_id != session or not self._is_tool_allowed(name)
                     or not self._is_tool_allowed(SAVED_TEXT_READ_TOOL) or reader.execution_target == "remote"
@@ -5809,7 +5818,7 @@ class ToolDispatcher:
             if not projection and receipts.rejections.get(step) and options.get("required_tool_result_ids"):
                 projection = await asyncio.to_thread(
                     self._compact_recorded_feedback, receipts, step, options,
-                    output_reader=output_reader, file_reader=file_reader, mcp_reader=mcp_reader,
+                    output_reader=output_reader, file_reader=file_reader, mcp_reader=mcp_reader, text_reader=text_reader,
                 )
                 if projection:
                     await receipts.add("feedback.compacted", str(step), step=step, feedback=projection)
@@ -5989,7 +5998,7 @@ class ToolDispatcher:
                 if (receipts.feedback_context_retry or worker_feedback) and input_options.get("required_tool_result_ids"):
                     compact_feedback = partial(
                         self._compact_recorded_feedback, receipts, step, input_options,
-                        output_reader=output_reader, file_reader=file_reader, mcp_reader=mcp_reader,
+                        output_reader=output_reader, file_reader=file_reader, mcp_reader=mcp_reader, text_reader=text_reader,
                         require_shell_reader=worker_feedback,
                     )
                 prepared_options = await recovery_options(
@@ -6933,9 +6942,12 @@ class ToolDispatcher:
 
     def _compact_recorded_feedback(
         self, receipts: CodingReceipts, step: int, options: dict[str, Any],
-        *, output_reader: bool, file_reader: bool, mcp_reader=None, complete_shell_only=False, shell_success_only=False,
-        require_shell_reader=False,
+        *, output_reader: bool, file_reader: bool, mcp_reader=None, text_reader=None, complete_shell_only=False,
+        shell_success_only=False, require_shell_reader=False,
     ) -> dict[str, str]:
+        from wairu.sessions.saved_search_reads import search_archive_refs
+
+        search_reader = text_reader if any(tool.name == SAVED_TEXT_READ_TOOL for tool in options.get("tools") or ()) else None
         projected = {}
         for message in options["extra_messages"][1:]:
             saved = receipts.results[receipts.call_key(step - 1, message.tool_call_id)]["result"]
@@ -6960,7 +6972,11 @@ class ToolDispatcher:
             elif file_reader and saved.get("file_page") is True:
                 compact = compact_line_feedback(saved["result"])
             elif file_reader:
-                compact = compact_search_feedback(saved)
+                refs = (search_archive_refs(receipts, step - 1, message.tool_call_id, search_reader.allowed)
+                        if search_reader and saved.get("workspace_search") is True else None)
+                compact = compact_search_feedback(saved, archived_refs=refs)
+                if refs and compact and len(compact.encode("utf-8")) >= len(message.content.encode("utf-8")):
+                    compact = compact_search_feedback(saved)
             if compact is not None and len(compact.encode("utf-8")) < len(message.content.encode("utf-8")):
                 projected[message.tool_call_id] = compact
         return projected

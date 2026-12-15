@@ -954,10 +954,11 @@ def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids(r
         projected = full.model_copy(update={"content": compact})
         assert match_saved_text_reads(turn, [covered[0], projected]) == {}
         for projections in (turn.compact_feedback, turn.settled_retry_feedback):
-            projections[1] = {"read-again": compact}
+            feedback = {"read-again": compact}
+            projections[1] = feedback if projections is turn.compact_feedback else {"feedback": feedback}
             assert match_saved_text_reads(turn, [covered[0], projected]) == original
             forged = compact + " "
-            projections[1]["read-again"] = forged
+            feedback["read-again"] = forged
             assert match_saved_text_reads(turn, [covered[0], full.model_copy(update={"content": forged})]) == {}
             projections.clear()
     turn.coding_rolling_policy["rolling_read_evidence"] = SAVED_TEXT_READ_POLICY
@@ -1049,7 +1050,9 @@ main()
         turn.load()
         if reactive:
             assert turn.context_retry["step"] == 1 and "evidence" in turn.context_retry["feedback"]
-            assert turn.settled_retry_feedback[1] == turn.context_retry["feedback"]
+            assert turn.settled_retry_feedback[1] == {
+                "sequence": turn.context_retry["sequence"], "feedback": turn.context_retry["feedback"],
+            }
         else:
             assert "evidence" in turn.compact_feedback[1]
         source.write_text("CHANGED-WORKING-COPY\n")
@@ -1068,6 +1071,91 @@ main()
         "read_file_lines", "read_file_lines", "read_saved_text",
     ]
     assert source.read_text() == "CHANGED-WORKING-COPY\n"
+
+
+def test_headless_reopens_a_search_excerpt_after_a_native_context_retry(tmp_path):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    pytest.importorskip("semantiscan")
+    workspace = tmp_path / "checkout"
+    source = workspace / "code"
+    source.mkdir(parents=True)
+    for index in range(16):
+        (source / f"evidence_{index:02d}.py").write_text(f"fixtureMarker {index} " + "z!" * 480 + "\n")
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            position = len(self.requests)
+            messages = body["messages"]
+            if position == 1:
+                return "search", "search_code", {"query": "fixtureMarker", "top_k": 16}
+            if position == 2:
+                projection = json.loads(fixture.native_feedback(messages, "search")[-1][1])
+                assert projection["omitted_excerpts"] == 16
+                return "archived", "read_saved_text", {"ref": projection["results"][0]["saved_text"], "limit": 1024}
+            assert position == 3
+            page = json.loads(fixture.native_feedback(messages, "archived")[-1][1])
+            assert page["scope"] == "historical code search excerpt" and page["data"].startswith("fixtureMarker ")
+            return "Reopened the original search excerpt."
+
+    cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+record = CodingReceipts.add
+async def stop(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == 'context.retry.prepared' and kwargs['step'] == 1:
+        os._exit(74)
+
+CodingReceipts.add = stop
+main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            'tool_loop="coding"', 'tool_loop="coding"\ndirect_input_window_preflight=true',
+        ) + '\n[providers.local-vllm]\ntype="vllm"\ntransport="httpx"\n'
+            f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\nfallback_context_length=9216\n'
+            '\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="lexical"\ntarget_path="code"\n'
+            '\n[wairu.compaction]\nauto="literal"\nreactive=true\n'
+            'headless_threshold_bytes=65536\nheadless_reopen_text_reads=true\n')
+        common = [*flags[:2], "--engine", "lite", "--provider", "local-vllm", "--model", fixture.MODEL,
+                  "--allowed-tools", "search_code,read_file_lines,read_saved_text", "--output-format", "jsonl"]
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-B", "-c", cut, *common, "--record-turn", "-p", "Search for fixtureMarker and recover the original excerpt."],
+            env, workspace, 60,
+        )
+        assert (code, expired, script.failures, len(script.requests)) == (74, False, [], 1), (output, error)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        hit = turn.results[turn.call_key(0, "search")]["result"]["result"]["results"][0]
+        Path(hit["next_read"]["path"]).write_text("CHANGED-WORKING-COPY\n")
+        retry_sequence = turn.context_retry["sequence"]
+        code, expired, output, error = fixture.invoke(
+            Path(sys.executable).with_name("wairu"), [*common, "--resume-turn", turn.id], env, workspace, 60,
+        )
+        assert (code, expired, script.failures, len(script.requests)) == (0, False, [], 3), (output, error)
+    turn.load()
+    assert turn.settled_retry_feedback[1]["sequence"] == retry_sequence
+    [page] = turn.saved_text_pages.values()
+    assert page["context_retry_sequence"] == retry_sequence
+    assert page["source_result_sequence"] == turn.result_sequences[turn.call_key(0, "search")]
+    recovered = turn.results[turn.call_key(1, "archived")]["result"]["result"]
+    assert recovered["data"] == hit["content"] and recovered["excerpt_revision"] == hit["excerpt_revision"]
 
 
 @pytest.mark.parametrize("archive", [False, True], ids=["literal-cut", "archive-cut"])

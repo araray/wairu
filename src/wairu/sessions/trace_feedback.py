@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 
+from wairu.sessions.saved_search_reads import projected_search_refs
 from wairu.sessions.saved_text_reads import format_saved_text_range
 from wairu.sessions.tool_outcomes import compact_search_feedback, feedback_offload_metadata
 from wairu.sessions.trace_worker_inputs import MAX_FEEDBACK, _match, _number
@@ -110,14 +111,17 @@ def _search_basis(saved, projection, verified):
     excerpts = sum(_has_excerpt(row) for row in rows)
     result = {"recorded_hits": len(rows), "recorded_excerpts": excerpts}
     submitted = None
+    archived = projected_search_refs(projection) if verified else {}
     if verified and projection is None:
         submitted = rows
         result["submitted_excerpts"] = excerpts
-    elif verified and projection == (compact := compact_search_feedback(saved)) and compact is not None:
+    elif verified and projection == (compact := compact_search_feedback(saved, archived_refs=archived)) and compact is not None:
         packet = json.loads(compact)
         submitted = [row for row in packet["results"] if isinstance(row, dict)]
         deferred = packet["omitted_excerpts"]
         result.update(submitted_excerpts=excerpts - deferred, revision_pinned_references=deferred)
+        if archived:
+            result["archived_excerpts"] = len(archived)
     hits = []
     for index, row in enumerate(rows[:MAX_FEEDBACK]):
         hit = {"ordinal": index + 1}

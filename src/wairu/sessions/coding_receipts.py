@@ -766,7 +766,7 @@ class CodingReceipts(JournalWriter):
         self.context_rejections: dict[int, int] = {}
         self.last_context_rejection: dict[str, Any] | None = None
         self.context_retry: dict[str, Any] | None = None
-        self.settled_retry_feedback: dict[int, dict[str, str]] = {}
+        self.settled_retry_feedback: dict[int, dict[str, Any]] = {}
         self.context_retry_handoff: dict[str, Any] | None = None
         self.context_retry_active_handoff: dict[str, Any] | None = None
         self.context_retry_count = 0
@@ -2408,7 +2408,7 @@ class CodingReceipts(JournalWriter):
             retry = self.context_retry or {}
             if (retry.get("step") == body["step"] and retry["sequence"] == model_attempt.get("context_retry_sequence")
                     and (feedback := retry.get("feedback"))):
-                self.settled_retry_feedback[body["step"]] = feedback
+                self.settled_retry_feedback[body["step"]] = {"feedback": feedback, "sequence": retry["sequence"]}
             if inventory := (self.provider_attempt or {}).get("tool_inventory"):
                 self.settled_tool_catalogs[body["step"]] = inventory["request_sha256"]
             self.step_sequences[body["step"]] = sequence
@@ -4513,6 +4513,8 @@ class CodingReceipts(JournalWriter):
                 and proof.get("preparation_source") in (None, "tool_feedback"))
 
     def _has_compact_feedback_sources(self, step, projection, *, file_offload=False):
+        from wairu.sessions.saved_search_reads import valid_search_projection
+
         if type(step) is not int or step < 1 or not isinstance(projection, dict) or not projection:
             return False
         for call_id, content in projection.items():
@@ -4523,6 +4525,8 @@ class CodingReceipts(JournalWriter):
                 or (file_offload and (result.get("local_text_read") is True or result.get("compact_range_feedback") is True))
                 or content == compact_mcp_feedback(result)
                 or content == compact_search_feedback(result)
+                or (result.get("workspace_search") is True
+                    and valid_search_projection(self, step - 1, call_id, result, content))
             ):
                 return False
         return True

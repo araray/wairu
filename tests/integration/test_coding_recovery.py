@@ -281,6 +281,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     reject_compact = (workspace / "reject-compact").exists()
     search_feedback = (workspace / "search-feedback").exists()
     search_full = (workspace / "search-feedback-full").exists()
+    search_archive = (workspace / "search-feedback-archive").exists()
+    saved_search_ref = None
     changed_search_source = (workspace / "search-source-changed").exists()
     reader_config = workspace / "reader-case"
     reader_case = reader_config.read_text() if reader_config.exists() else ""
@@ -410,7 +412,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         actions = workspace / "handlers"
         if search_feedback and not search_full and actions.exists():
             # Allow the current tool catalog and all revision references while rejecting the original excerpts.
-            return 5120
+            return 6144 if search_archive else 5120
         if file_case and actions.exists():
             # Leave room for the schemas, bounded page and absolute continuation path.
             return 4608
@@ -445,6 +447,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             out.write(value + "\n")
 
     async def respond(*, context, tools, **kwargs):
+        nonlocal saved_search_ref
         append_line("requests", "request")
         if (workspace / "required-edit-case").exists():
             mode = (workspace / "required-edit-case").read_text()
@@ -788,14 +791,27 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 match = compact["results"][0]
                 assert match["citation"]["start_line"] == match["next_read"]["offset"]
                 assert "content" not in match
+                if search_archive:
+                    saved_search_ref = match["saved_text"]
+                    assert "read_saved_text" in compact["hint"]
                 name, wire_id, args = "read_file_lines", "excerpt", match["next_read"]
-            else:
-                assert feedback[-1].tool_call_id == "excerpt"
+            elif feedback[-1].tool_call_id == "excerpt":
                 if changed_search_source:
                     assert "File revision changed" in json.loads(feedback[-1].content)["error"]
                 else:
                     assert json.loads(feedback[-1].content)["lines"][0].startswith("1|fixtureMarker payload")
-                return {"message": {"role": "assistant", "content": "Handled the search continuation."}}
+                if not search_archive:
+                    return {"message": {"role": "assistant", "content": "Handled the search continuation."}}
+                name, wire_id, args = "read_saved_text", "unissued-excerpt", {"ref": "0" * 32}
+            elif feedback[-1].tool_call_id == "unissued-excerpt":
+                assert "failed while executing" in feedback[-1].content and "fixtureMarker" not in feedback[-1].content
+                name, wire_id, args = "read_saved_text", "archived-excerpt", {"ref": saved_search_ref}
+            else:
+                assert feedback[-1].tool_call_id == "archived-excerpt"
+                page = json.loads(feedback[-1].content)
+                assert page["scope"] == "historical code search excerpt" and page["rank"] == 1
+                assert page["data"].startswith("fixtureMarker payload") and "replacement content" not in page["data"]
+                return {"message": {"role": "assistant", "content": "Compared the live revision with the recorded search excerpt."}}
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": wire_id, "type": "function",
                 "function": {"name": name, "arguments": json.dumps(args)},
@@ -1755,6 +1771,8 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, ou
     allowed = "run_command,patch_file"
     if (workspace / "historic-search").exists():
         allowed += ",glob,grep"
+    if (workspace / "search-feedback-archive").exists():
+        allowed += ",search_code,read_file_lines,read_saved_text"
     if (workspace / "patch-group.json").exists():
         allowed += ",patch_files"
     if (workspace / "legacy-edit-batch").exists():
@@ -5358,10 +5376,12 @@ def test_spilled_feedback_reduces_once_and_reuses_settled_command(workspace, cut
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
 
 
-@pytest.mark.parametrize("changed", [False, True])
-def test_compact_search_feedback_replays_without_searching_again(workspace, changed):
+@pytest.mark.parametrize(("changed", "archived"), [(False, False), (True, False), (True, True)],
+                         ids=["current-file", "changed-file", "archived-excerpt"])
+def test_compact_search_feedback_replays_without_searching_again(workspace, changed, archived):
     from llmcore.api import LLMCore
     from llmcore.routing.context_manifest import AttemptContextPolicy
+    from wairu.sessions.saved_search_reads import valid_search_projection
     from wairu.sessions.trace_timeline import format_timeline, inspect_timeline
 
     if "required_tool_result_ids" not in inspect.signature(LLMCore.chat).parameters:
@@ -5369,18 +5389,30 @@ def test_compact_search_feedback_replays_without_searching_again(workspace, chan
     pytest.importorskip("semantiscan")
     with (workspace / "fixture.toml").open("a") as config:
         config.write('\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="lexical"\ntarget_path="code"\n')
+        if archived:
+            config.write('\n[wairu.compaction]\nheadless_threshold_bytes=65536\nheadless_reopen_text_reads=true\n')
     (workspace / "search-feedback").touch()
+    if archived:
+        (workspace / "search-feedback-archive").touch()
     source = workspace / "code"
     source.mkdir()
     for index in range(32):
-        (source / f"source_{index:02d}.py").write_text("fixtureMarker " + "payload " * 130 + "\n")
+        (source / f"source_{index:02d}.py").write_text("fixtureMarker " + "payload " * 130 + f"file_{index:02d}\n")
 
     turn = interrupted(workspace, "feedback.compacted")
     assert turn.rejections == {1: 1} and turn.inflight is None
+    projection_sequence = turn.compact_sequences[1]
     original = turn.results[turn.call_key(0, "search")]["result"]["result"]
     assert sum(len(row["content"]) for row in original["results"]) > 15000
     projection = json.loads(turn.compact_feedback[1]["search"])
     assert [row["next_read"] for row in projection["results"]] == [row["next_read"] for row in original["results"]]
+    assert len({row["saved_text"] for row in projection["results"] if "saved_text" in row}) == (32 if archived else 0)
+    if archived:
+        first, second = projection["results"][:2]
+        first["saved_text"], second["saved_text"] = second["saved_text"], first["saved_text"]
+        swapped = json.dumps(projection, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        saved = turn.results[turn.call_key(0, "search")]["result"]
+        assert not valid_search_projection(turn, 0, "search", saved, swapped)
     assert (workspace / "requests").read_text().splitlines() == ["request"]
     if changed:
         (workspace / "search-source-changed").touch()
@@ -5388,9 +5420,20 @@ def test_compact_search_feedback_replays_without_searching_again(workspace, chan
 
     capture = workspace / "search-resume.jsonl"
     code, result, stderr = run_host(workspace, ["--resume-turn", turn.id, "--trace-file", str(capture), "--trace-context"])
-    assert code == 0 and result["response"] == "Handled the search continuation.", (result, stderr)
-    assert (workspace / "handlers").read_text().splitlines() == ["search_code", "read_file_lines"]
-    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+    expected = "Compared the live revision with the recorded search excerpt." if archived else "Handled the search continuation."
+    assert code == 0 and result["response"] == expected, (result, stderr)
+    assert (workspace / "handlers").read_text().splitlines() == ["search_code", "read_file_lines"] + ["read_saved_text"] * (2 if archived else 0)
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * (5 if archived else 3)
+    if archived:
+        turn.load()
+        [page] = turn.saved_text_pages.values()
+        assert page["source_result_sequence"] == turn.result_sequences[turn.call_key(0, "search")]
+        assert page["feedback_compacted_sequence"] == projection_sequence
+        read = turn.results[turn.call_key(3, "archived-excerpt")]["result"]["result"]
+        hit = original["results"][0]
+        assert read["data"] == hit["content"] and read["excerpt_revision"] == hit["excerpt_revision"]
+        assert read["revision"] == hit["file_revision"] and read["path"] == hit["file_path"]
+        assert "replacement content" in Path(hit["next_read"]["path"]).read_text()
     timeline = inspect_timeline([capture], journal=turn.journal, workspace=turn.workspace)
     [request] = [obs for event in timeline["events"] if event.get("step") == 1 and event["kind"] == "attempt.started"
                  for obs in event.get("observed_in", ())]
@@ -5398,10 +5441,11 @@ def test_compact_search_feedback_replays_without_searching_again(workspace, chan
     assert basis["status"] == "verified" and basis["count"] == 1
     [source] = basis["selection"]
     assert source["result_sequence"] == turn.result_sequences[turn.call_key(0, "search")]
-    assert source["projection_sequence"] == turn.compact_sequences[1]
+    assert source["projection_sequence"] == projection_sequence
     search = source["search"]
     assert search["recorded_excerpts"] == len(original["results"])
     assert search["submitted_excerpts"] == 0 and search["revision_pinned_references"] == len(original["results"])
+    assert search.get("archived_excerpts", 0) == (32 if archived else 0)
     [route] = request["routes"]
     if hasattr(AttemptContextPolicy, "feedback_probes"):
         [feedback] = route["prepared_feedback"]["selection"]
