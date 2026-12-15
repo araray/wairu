@@ -2,6 +2,8 @@
 
 [Documentation](README.md) / [Cheat sheet](CHEATSHEET.md) / [CLI](reference/cli.md) / [REPL](reference/repl.md)
 
+[Print A4](diagrams/reference-card.pdf) · [Save SVG](diagrams/reference-card.svg) · [Save PNG](diagrams/reference-card.png)
+
 **At the shell** use `wairu`. **At the Wairu prompt** use `/help`.
 Run recovery commands from the same directory with the same profile and
 data home. Capitalized words stand for values from your own run.

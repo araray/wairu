@@ -164,6 +164,8 @@ members completed and both read receipts showed `brief.txt`, lines 1–8,
 | Survey | `72 / 120 = 60%`. The 12 indifferent responses belong in the denominator. | “60% of residents prefer Sunday.” Nobody sampled all residents. |
 | Staffing | `2 × 6 = 12` staff-hours. Three extensions also require at least `3 × 2 × 2 = 12`. | “Both options cost the same.” Premiums and opening or closing duties remain unknown. |
 
+![Of 120 replies, 72 preferred Sunday, 36 evenings and 12 had no preference](../diagrams/survey.svg)
+
 If the survey worker reports 67%, it probably used 108 as the denominator.
 Ask it to label the population with `wairu swarm follow AGENT_ID
 'Report both percentages and name the denominator for each.'` That is

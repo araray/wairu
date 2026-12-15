@@ -51,7 +51,7 @@ another user and, with `workspace=`, a host bound to a different directory.
 | `hello: dict` | Negotiated `major`, `minor`, `max_frame`, `instance_id`, `workspace`, and `capabilities` (list of method names). Check capabilities before calling optional methods. |
 | `await call(method, **params) -> dict` | Raw request. Raises `HostError` (from `wairu.host.protocol`) for protocol errors and `HostConnectionError` when the connection is unusable; reconnect and re-read state after the latter. |
 | `transcript_pages(turn_id, *, after_seq=0, through_seq=None, limit=50, follow=False, include_tool_text=False)` | Async iterator over committed turn records. |
-| `conversation_pages(anchor_turn_id, ...)` | Same across a whole conversation. |
+| `conversation_pages(anchor_turn_id, *, after_position=0, through_position=None, limit=50, follow=False, include_tool_text=False, include_darwin=False, include_controls=False)` | Conversation-wide positions. Mixed controls require Darwin support. |
 | `browse_conversations(...)`, `read_conversation_history(session_id, ...)`, `read_conversation_usage(anchor_turn_id)` | Conversation discovery and usage. |
 | `read_live_response(turn_id, *, conversation=False)` | Transient streaming text and tool progress. |
 | `turn_tools(turn_id, *, attempt=None)`, `read_turn_attempts(...)`, `read_tool_receipt(...)`, `turn_diff(...)` | Recorded request and tool evidence. |
@@ -84,26 +84,73 @@ async def main() -> None:
             print("No recorded turns in this workspace.")
             return
         turn_id = latest[0]["id"]
-        snapshot = await host.call("session.load", turn_id=turn_id)
-        page = await host.call("session.read", turn_id=turn_id, after_seq=snapshot["through_seq"])
-        print(turn_id, snapshot["through_seq"], page)
+        async for page in host.transcript_pages(turn_id, limit=10):
+            print(turn_id, page["turn_state"], page["next_after"], len(page["records"]))
 
 
 asyncio.run(main())
 ```
 
-Save `next_after` from a page and pass it as `after_seq` when you reconnect.
+[Run this client against a workspace](../examples/inspect_turn.py). The
+reader starts at zero so an existing turn produces a transcript. Requesting
+only events after the latest snapshot tail can give an empty page for
+a fully completed turn.
+
+![The client pages up to a fixed tail and reconnects after its last processed record](../diagrams/host-pages.svg)
+
+### Cursor contract
+
+| Operation | Position you store | Why it matters |
+|---|---|---|
+| Read a turn | `next_after` for that turn, passed back as `after_seq` | A journal sequence belongs to one stream |
+| Read a conversation | `next_after` for the conversation, passed back as `after_position` | Two turns can both contain a record with `seq=5` |
+| Display live progress | No durable cursor from the temporary text | Replace it with committed records on reconnect |
+| Answer a pending approval | `through_seq` on the reviewed request, supplied as `at` | A later cursor could describe different arguments |
+
+For a finite view, the iterator holds the first page’s tail while fetching
+the remaining pages. With `follow=True` it then polls for later commits
+until a terminal state. A paused turn can remain open to following.
+For bounded requests, cancel the consumer or use a deadline around the
+iteration. A request timeout applies to an individual RPC.
+
+Write the processed rows and checkpoint together. If they live in different
+stores, make the destination idempotent by workspace, turn ID and journal
+sequence. Persisting the cursor first risks a gap. Persisting the records
+first can produce duplicates after a crash. A JSONL event counter from a
+separate CLI invocation cannot replace this cursor.
+
+### Failures and recovery
+
+| Signal | Meaning | Client action |
+|---|---|---|
+| `HostError` | A protocol error was returned | Read `exc.error["code"]` and `exc.error["message"]`. Correct bad parameters or reload the reviewed state |
+| `HostConnectionError` | The reply or connection is unusable | Open a new connection and look for a receipt before repeating a control |
+| `ValueError` before sending | A local value, identifier or frame size is invalid | Validate inputs, request a smaller page or use a range reader. Catch `HostError` first because it derives from `ValueError` |
+| Missing capability | The negotiated host lacks the required method or extension | Hide that action and use a supported read path. Preserve the recorded work |
+| Changed request digest | The proposed action differs from the one displayed | Read the replacement and ask for a fresh decision |
+
+Pass an explicit workspace to `attach_host` if you manage more than one
+repository. Treat command lines, model text and artifact bytes as private.
+Request `include_tool_text=True` only where the viewer needs it. See the
+[client implementation](../../src/wairu/host/client.py) and
+[protocol definitions](../../src/wairu/host/protocol.py).
 
 ### Example: approve one pending tool call
+
+This fragment belongs inside an async application. Supply `workspace`,
+`turn_id` and `request_id`. Implement `review_with_operator` to return a
+boolean only after the operator reviews the complete proposal. If the
+operator closes the view, stop before calling `interaction.decide`.
 
 ```python
 async with connect_host(workspace) as host:           # writable host
     record = await host.call("interaction.read", turn_id=turn_id, request_id=request_id)
     if record["state"] == "pending":
-        # Show record["arguments"] (and any file preview) to a human before deciding.
+        # Application callback. Display the entire record, including any diff.
+        approved = await review_with_operator(record)
         await host.call("interaction.decide", turn_id=turn_id, request_id=request_id,
                         arguments_sha256=record["arguments_sha256"],
-                        at=record["through_seq"], approved=True)
+                        at=record["through_seq"], approved=approved)
 ```
 
 `interaction.read` returns `state` = `pending`, `decided`, or `settled`, plus
