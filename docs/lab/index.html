@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Six more hours · A Wairu Council lab</title>
+<meta name="description" content="A hands-on public library debate. Change a ballot, share a model identity and see what a Wairu Council can recommend.">
+<style>
+:root{color-scheme:light;--ink:#210f24;--paper:#fff7ed;--clay:#a43713;--sky:#a7e7fa;--orange:#ff9d56;--wine:#300822;--teal:#08566a;--muted:#625467;--line:#dfc9be}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--paper);font:17px/1.56 system-ui,sans-serif}
+header,footer,.result{background:var(--ink);color:var(--paper)}
+.wrap{width:min(1110px,92%);margin:auto}
+nav, .pair, .options, .tally{display:flex;justify-content:space-between;align-items:center;gap:18px}
+nav{border-bottom:1px solid #604254;padding:15px 0}
+a{color:var(--teal);text-underline-offset:.22em}
+header a,footer a{color:var(--sky)}
+nav a{text-decoration:none}
+strong{font-weight:740}
+nav strong{color:var(--orange);font-size:1.1em}
+header .pair{padding:36px 0 48px;align-items:flex-end}
+h1,h2,h3,p{margin:0}
+h1{font:normal clamp(3.3rem,7.5vw,6.6rem)/1.05 Georgia,serif;letter-spacing:-.055em;margin:12px 0 19px}
+h2{font:normal clamp(2rem,4vw,3rem)/1.1 Georgia,serif;letter-spacing:-.035em}
+h3{font-size:1.16rem;margin:9px 0}
+.lead{max-width:60ch;font-size:1.13rem}
+header svg{width:23%;height:auto;margin-bottom:6px}
+small,.label{font:700 .8rem/1.5 ui-monospace,monospace;letter-spacing:.08em}
+.label{display:block;text-transform:uppercase;color:var(--clay)}
+header .label,.result .label{color:var(--orange)}
+p+p{margin-top:12px}
+article,section{margin-block:38px}
+section>p{max-width:78ch;margin-top:12px}
+.options{flex-wrap:wrap;margin:20px 0;justify-content:flex-start;gap:10px}
+button,select{font:inherit;color:var(--ink);border:1px solid #b99590;border-radius:9px;padding:10px 14px;background:#fff;cursor:pointer}
+button:hover,button[aria-pressed=true]{color:#fff;background:var(--wine);border-color:var(--wine)}
+:focus-visible{outline:3px solid #008ab4;outline-offset:4px}
+.seats{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.seat{background:#fff;border:1px solid var(--line);border-top:5px solid var(--clay);padding:19px;border-radius:12px;display:flex;flex-direction:column}
+.seat:nth-child(2){border-top-color:var(--teal)}
+.seat:nth-child(3){border-top-color:#733553}
+.seat p{color:var(--muted);font-size:.97rem;margin-bottom:14px}
+.seat label{margin-top:auto;display:grid;gap:7px;font-weight:650}
+.seat select{width:100%;font-weight:500}
+.seat small{margin-top:16px;letter-spacing:0;color:var(--muted)}
+.rules{display:flex;flex-wrap:wrap;gap:10px 34px;margin:19px 0}
+.rules label{display:flex;align-items:center;gap:10px;cursor:pointer}
+input{accent-color:var(--wine);width:20px;height:20px}
+.result{border-radius:16px;padding:28px;display:grid;grid-template-columns:1fr 1fr;gap:34px}
+.result h2{font-size:2.25rem;margin:8px 0 16px}
+.bar{height:10px;border-radius:6px;display:flex;gap:4px;margin-top:10px}
+.bar i{background:#6d5060;border-radius:6px;flex:1}
+.bar i.on{background:var(--sky)}
+.bar i.alt{background:var(--orange)}
+.tally{margin-top:12px;font-size:.93rem}
+.tally span{color:#eedbef}
+.result p{font-size:1rem}
+details{border-block-start:1px solid var(--line);margin-top:19px;padding:13px 0}
+summary{font-weight:700;cursor:pointer}
+details p{margin-top:12px;max-width:80ch}
+footer{padding:28px 0;margin-top:50px}
+footer .wrap{display:flex;gap:18px;flex-wrap:wrap}
+@media(max-width:820px){.seats,.result{grid-template-columns:1fr}.result{gap:20px;padding:22px}.seat{padding:16px}header svg{width:100px;order:-1}header .pair{flex-direction:column;align-items:start;padding:24px 0}nav{font-size:.89rem}.rules{font-size:.94rem}.tally{flex-wrap:wrap;gap:0}button{padding:9px;font-size:.93rem}}
+@media print{button,nav,footer{display:none}body{font-size:12pt}.result,header{background:white;color:black}.seat{break-inside:avoid}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<nav><strong>Wairu &nbsp; / &nbsp; Council lab</strong><a href="https://x-y.dev/projects/wairu/">Project overview ↗</a></nav>
+<div class="pair"><div>
+<span class="label">Interactive case study &nbsp; · &nbsp; Public library</span>
+<h1>Six more hours</h1>
+<p class="lead">Your library can open for six more hours each week. Would you add a Sunday shift or stay open two hours later on three weekdays?</p>
+</div>
+<svg role="img" aria-labelledby="title description" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="800" height="592" viewBox="0 0 800 592">
+  <title id="title">Wairu</title>
+  <desc id="description">The profile of a wind spirit. A condor appears in the space between two currents. A four-point star leaves the lips.</desc>
+  <g id="Layer_1" data-name="Layer 1">
+    <g>
+      <path d="M95.549 51.784 C179.044 -8.292 278.831 -7.273 351.125 58.911 C409.164 109.823 443.784 144.443 529.315 162.771 C597.536 177.026 657.612 188.227 686.122 242.193 C699.359 266.63 701.396 290.049 698.341 319.578 C697.323 346.052 715.651 372.526 731.943 393.909 C739.07 405.109 730.924 410.201 718.706 413.255 C705.469 416.31 707.505 426.492 714.633 434.638 C720.742 441.766 713.615 449.911 704.45 452.966 C714.633 458.057 715.651 467.221 706.487 471.294 C696.305 476.385 700.378 487.586 700.378 496.75 C703.432 529.333 676.958 529.333 647.43 522.206 C614.846 515.078 597.536 502.859 562.917 508.969 C500.805 521.187 449.893 480.458 386.763 464.167 C496.732 443.802 493.677 339.943 581.245 317.542 C501.823 326.706 446.839 425.474 332.797 431.583 C254.393 438.711 209.591 396.964 136.279 413.255 C102.677 420.383 72.13 440.747 51.766 474.349 C62.966 384.745 130.169 323.651 230.974 328.742 C283.922 331.797 318.542 338.924 380.654 300.232 C469.24 248.302 500.805 263.576 557.825 255.43 C615.865 248.302 649.466 255.43 681.031 276.812 C663.721 242.193 625.029 229.974 565.971 233.029 C519.133 236.083 487.568 235.065 456.003 224.883 C461.433 213.343 469.918 209.949 481.458 214.701 C485.531 205.197 481.458 199.427 469.24 197.391 C460.076 185.172 442.766 188.227 432.583 196.372 C404.073 211.646 359.271 160.734 332.797 126.115 C291.049 70.112 245.229 35.492 195.336 31.419 C221.81 47.032 244.89 65.36 264.576 86.404 C193.299 39.565 145.443 31.419 95.549 51.784 Z M595.5 345.034 C626.047 349.107 653.878 345.373 678.995 333.833 C682.389 348.089 681.031 356.913 674.922 360.307 C656.594 370.49 625.029 362.344 595.5 345.034 Z" fill="#ff9d56" fill-rule="evenodd"/>
+      <path d="M9 246.266 C28.346 91.495 129.151 18.182 249.302 104.732 C219.434 95.907 188.887 89.119 157.661 84.367 C178.026 101.338 206.876 115.593 244.211 127.133 C212.985 125.096 185.493 122.72 161.734 120.005 C177.347 134.26 205.518 144.103 246.247 149.534 C225.883 152.928 204.161 154.964 181.081 155.643 C195.336 167.183 219.773 171.935 254.393 169.898 C242.174 175.329 230.295 179.062 218.755 181.099 C229.616 191.281 244.211 195.015 262.539 192.299 L244.211 201.464 C255.072 213.003 266.951 217.755 279.849 215.719 L271.703 220.81 C296.141 235.065 318.881 243.89 339.924 247.284 C292.068 291.068 244.211 270.703 200.427 236.083 C135.26 186.19 72.13 186.19 9 246.266 Z" fill="#ff9d56" fill-rule="evenodd"/>
+      <path d="M139.333 582.281 C190.245 464.167 303.268 435.656 408.146 497.768 C477.385 537.479 520.151 557.844 587.354 525.26 C519.133 594.5 443.784 591.445 359.271 542.57 C271.703 496.75 189.227 514.06 139.333 582.281 Z" fill="#d95c1e" fill-rule="evenodd"/>
+      <path d="M763.508 425.474 C766.562 446.857 770.635 450.93 792.018 453.984 C770.635 457.039 766.562 461.112 763.508 482.495 C760.453 461.112 756.38 457.039 734.997 453.984 C756.38 450.93 760.453 446.857 763.508 425.474 Z" fill="#ff9d56" fill-rule="evenodd"/>
+    </g>
+  </g>
+</svg>
+
+</div></div></header>
+<main class="wrap">
+<section>
+<span class="label">01 &nbsp; / &nbsp; The brief</span>
+<h2>Who gets a say?</h2>
+<p>In this fictional branch, the front desk collected 120 responses. Seventy-two favor Sunday, 36 prefer evenings and 12 have no preference. The survey reached people who already visit during opening hours. Both options need staffing. Nobody has checked the Sunday premium yet.</p>
+<details><summary>Inspect the evidence before voting</summary>
+<p><strong>Survey.</strong> 72 of 120 respondents chose Sunday, or 60%. We cannot estimate support among people who cannot visit during current hours. A ballot can weigh that gap. It cannot fill it.</p>
+<p><strong>Staffing.</strong> Six public hours at two staff per hour require 12 staff-hours in either plan, before setup and closing. Each additional opening may change costs. Ask for the duty roster and pay rules.</p>
+<p><strong>Alternatives.</strong> Try a short pilot, collect door counts by hour and invite responses away from the branch. Define how to compare new visits with visits shifted from another day.</p>
+</details>
+</section>
+<section>
+<span class="label">02 &nbsp; / &nbsp; Ordinary vote</span>
+<h2>Change the ballots</h2>
+<p>These three personas offer different questions about the same brief. Choose a scenario or set each ballot yourself. This simulation runs in your browser. It uses no model or network requests.</p>
+<div class="options" aria-label="Example ballots" role="group">
+<button data-case="split">A majority</button><button data-case="alias">Two aliases</button><button data-case="abstain">One abstention</button><button data-case="required">Required voter</button>
+</div>
+<div class="seats">
+<div class="seat"><span class="label">01 &nbsp; / &nbsp; Access</span><h3>Community outreach</h3><p>“Would Sunday help residents who cannot get here after a late shift? Whose answers are missing?”</p><label>Access ballot<select id="access"><option>Sunday</option><option>Evenings</option><option>Abstain</option></select></label><small>Route A · Model 1</small></div>
+<div class="seat"><span class="label">02 &nbsp; / &nbsp; Evidence</span><h3>Research reviewer</h3><p>“The current survey favors Sunday. Would the same people come more often, or would new readers visit?”</p><label>Research ballot<select id="evidence"><option>Sunday</option><option>Evenings</option><option>Abstain</option></select></label><small id="identity">Route B · Model 2</small></div>
+<div class="seat"><span class="label">03 &nbsp; / &nbsp; Operations</span><h3>Staff planner</h3><p>“Can we cover another opening and closing? Show me the roster and the cost of Sunday staffing.”</p><label>Operations ballot<select id="operations"><option>Sunday</option><option selected>Evenings</option><option>Abstain</option></select></label><small>Route C · Model 3</small></div>
+</div>
+<div class="rules">
+<label><input id="alias" type="checkbox"> Routes A and B serve the same model</label>
+<label><input id="required" type="checkbox"> Require support from Operations</label>
+</div>
+<div class="result" role="status" aria-live="polite" aria-atomic="true">
+<div><span class="label">Advisory result</span><h2 id="outcome">Waiting for ballots</h2><p id="reason"></p></div>
+<div id="counts"></div>
+</div>
+<noscript>Enable JavaScript to change the result. The starting vote recommends Sunday by two distinct supporters out of three.</noscript>
+</section>
+<section>
+<span class="label">03 &nbsp; / &nbsp; Debrief</span>
+<h2>What would change your mind?</h2>
+<p id="debrief">A majority tells you where the voters stand. The branch still needs a feasible schedule and feedback from residents who could not answer.</p>
+<details><summary>How the result is calculated</summary>
+<p>For each option count the supporting seats, the routes that served them and their distinct model identities. This example has three seats and three routes. It needs at least two votes, two routes, two model identities and the support of any required seat. An abstention keeps the denominator at three. A persona changes the perspective, never the underlying model count.</p>
+<p>The exercise models a completed ordinary vote with default diversity thresholds and an optional required seat. Wairu also supports stricter quorum policies and fixed decision methods with other rules.</p></details>
+<details><summary>Try this in a real discussion</summary><p>Ask a participant to critique the survey before opening a vote. Give every seat the same brief. Record the strongest objection and a condition for revisiting the result. If the schedule is unknown, bring it back as new evidence in a follow-up poll. AI participants cannot speak on behalf of library staff or residents.</p></details>
+</section>
+</main>
+<footer><div class="wrap"><a href="https://x-y.dev/projects/wairu/discussions/">Run this discussion in Wairu ↗</a><a href="https://github.com/araray/wairu/blob/main/src/wairu/sessions/council_decision.py">Inspect the voting rules ↗</a></div></footer>
+<script>
+const byId = id => document.getElementById(id);
+const seats = ['access','evidence','operations'].map(byId);
+const scenarios = {split:[0,0,1,false,false],alias:[0,0,1,true,false],abstain:[0,2,1,false,false],required:[0,0,1,false,true]};
+function tally(votes, alias, required) {
+  const ids = [1,alias?1:2,3];
+  return ['Sunday','Evenings'].map((label, index)=>{
+    const supporters = ids.filter((_,i)=>votes[i]===index);
+    const models = new Set(supporters).size;
+    const eligible = !required || votes[2]===index;
+    return {label, votes:supporters.length, models, eligible, passed:supporters.length>=2 && models>=2 && eligible};
+  });
+}
+function refresh() {
+  const votes = seats.map(s=>s.selectedIndex);
+  const alias=byId('alias').checked, required=byId('required').checked;
+  const rows = tally(votes,alias,required);
+  const choice = rows.find(row=>row.passed);
+  const lead = rows.find(row=>row.votes>=2);
+  byId('identity').textContent = alias?'Route B · Model 1 (alias)':'Route B · Model 2';
+  byId('outcome').textContent = 'Unresolved';
+  if(choice) byId('outcome').textContent = choice.label==='Sunday'?'Recommend Sunday':'Recommend evenings';
+  const reasons = [];
+  if (!lead) reasons.push('Neither option has two votes. Abstentions still count toward the size of the roster.');
+  if (lead && lead.models<2) reasons.push('The majority comes from one model under two route names. The vote needs a second model identity.');
+  if (lead && !lead.eligible) reasons.push('Operations must support the winning option. Its current ballot withholds that support.');
+  if (choice) reasons.push(choice.votes+' of 3 seats agree across '+choice.models+' model identities.'+(required?' Operations supports the choice.':' All default thresholds are met.'));
+  byId('reason').textContent=reasons.join(' ');
+  byId('counts').replaceChildren();
+  for (const [index,row] of rows.entries()) {
+    const title=document.createElement('div');title.className='tally';
+    const label=document.createElement('strong'), detail=document.createElement('span');
+    label.textContent=row.label;
+    detail.textContent=row.votes+' of 3 votes · '+row.models+' model'+(row.models===1?'':'s');
+    title.append(label,detail);
+    const bar=document.createElement('div');bar.className='bar';bar.setAttribute('aria-hidden','true');
+    for(let i=0;i<3;i++){const part=document.createElement('i');if(i<row.votes)part.className=index?'alt':'on';bar.append(part);}
+    byId('counts').append(title,bar);
+  }
+  byId('debrief').textContent=choice?(choice.label==='Sunday'?'Price a Sunday shift and ask non-visitors what hours they could use. If the premium exceeds the budget, bring the cost estimate to a follow-up poll.':'Test the evening plan against transit schedules and count new visitors. Would three late closings reach residents who have no free weekdays?'):'Read the objections before asking again. Which uncertainty needs a new source, and which is a value judgment that belongs to the community?';
+  for(const b of document.querySelectorAll('[data-case]'))b.setAttribute('aria-pressed',String(scenarios[b.dataset.case].every((v,i)=>v===[...votes,alias,required][i])));
+}
+for(const b of document.querySelectorAll('[data-case]')) b.addEventListener('click',()=>{
+  const vals=scenarios[b.dataset.case];
+  seats.forEach((s,i)=>s.selectedIndex=vals[i]);byId('alias').checked=vals[3];byId('required').checked=vals[4];refresh();
+});
+document.addEventListener('change',refresh);
+refresh();
+</script>
+</body></html>

@@ -17,7 +17,7 @@ under `/av/repos`. The builder uses the Python that will run Wairu. It needs
         --python /av/venvs/wairu/bin/python
     /av/venvs/wairu/bin/python deploy/preview.py install-existing "$preview_root/bundle"
 )
-/av/venvs/wairu/bin/wairu-next
+/av/venvs/wairu/bin/wairu run --record-turns
 ```
 
 The bundle contains the installer, source commit manifest, SHA-256 lock,
@@ -39,7 +39,7 @@ machine with the same Python minor version and architecture.
 $PreviewPython = py -3.11 -c "import sys; print(sys.executable)"
 & $PreviewPython .\deploy\preview.py build C:\Dev\WairuBundle --repos C:\Dev\src --python $PreviewPython
 & $PreviewPython C:\Dev\WairuBundle\preview.py install C:\Dev\WairuBundle C:\Dev\WairuPreview --python $PreviewPython
-& C:\Dev\WairuPreview\Scripts\wairu-next.exe --version
+& C:\Dev\WairuPreview\Scripts\wairu.exe --version
 ```
 
 Build resolves dependencies online. Install verifies the wheel hashes
