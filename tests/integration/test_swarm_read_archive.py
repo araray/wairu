@@ -174,7 +174,7 @@ def test_buffered_worker_recalls_an_original_range_in_its_mounted_worktree(tmp_p
 
         def cli(*arguments):
             code, expired, out, err = replacement.invoke(entry, [*flags[:2], *arguments], env, workspace, 70)
-            assert code == 0 and not expired and not script.failures, (out, err, script.failures)
+            assert code == 0 and not expired and not script.failures, (out.decode(), err.decode(), script.failures)
             return json.loads(out)
 
         registered = cli("worktree", "create", str(checkout), "--target", "fixture-base", "--owns", "engine.txt")
@@ -183,6 +183,26 @@ def test_buffered_worker_recalls_an_original_range_in_its_mounted_worktree(tmp_p
         [member] = batch["members"]
         assert member["file_reads"] == {"confirmed": 2, "unconfirmed": 0}
         script.following = True
-        follow = cli("swarm", "follow", member["agent_id"], "Recover the saved second engine range.", "--require-complete")
+        cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+add = RecordedWorkerTurn.add
+async def stop_after_reopen(self, kind, key, **body):
+    await add(self, kind, key, **body)
+    if kind == 'tool.result' and body['result']['call_id'] == 'reopen' and body['result']['success']:
+        os._exit(74)
+
+RecordedWorkerTurn.add = stop_after_reopen
+main()
+"""
+        follow_args = [*flags[:2], "swarm", "follow", member["agent_id"], "Recover the saved second engine range."]
+        code, expired, out, err = replacement.invoke(sys.executable, ["-B", "-c", cut, *follow_args], env, workspace, 70)
+        assert code == 74 and not expired and not script.failures and len(script.requests) == 4, (out, err, script.failures)
+        [pending] = [row for row in cli("swarm", "list") if row["id"] != batch["batch_id"]]
+        recovery = cli("swarm", "recovery", pending["id"])
+        assert recovery["workers"][0]["retry_unknown"] is True
+        follow = cli("swarm", "resume", pending["id"], "--generation", "1", "--member", "1", "--retry-unknown")
         assert follow["members"][0]["result"]["summary"].startswith("Reopened the second range")
         assert len(script.requests) == 5
