@@ -1131,9 +1131,9 @@ class CouncilReview:
                                                   if key in activity})
                     if phase["seq"] in phase_retries:
                         item["phase"]["retry_authorized_at"] = phase_retries[phase["seq"]]
-                    elif charge and charge["state"] in {"started", "unknown"} and not charge.get("completion_saved"):
-                        if council_phase_retry(self, [item], phase["seq"], last["seq"], preview=True):
-                            item["phase"]["retryable"] = True
+                    elif (charge and not charge.get("completion_saved")
+                          and council_phase_retry(self, [item], phase["seq"], last["seq"], preview=True)):
+                        item["phase"]["retryable"] = True
                     if charge and charge.get("completion_saved"):
                         item["completion_saved"] = True
         if pause:
