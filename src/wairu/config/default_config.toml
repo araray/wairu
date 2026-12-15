@@ -702,6 +702,8 @@ output_budget_fit = "answer_first"
 # Reject replies whose provider-reported tokens exceed the effective generation budget.
 enforce_output_budget = true
 context_preflight = true
+# Fit optional hosted Darwin advice beside the intact ballot brief on direct routes.
+fit_darwin_advice = true
 # Serving tokenizer cutoff as a fraction of the seat deadline. Zero skips measurement.
 tokenizer_seat_time_fraction = 0.25
 # Reserve the fitted generation allowance in direct seat context preparation.

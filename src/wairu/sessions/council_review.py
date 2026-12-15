@@ -244,7 +244,7 @@ class CouncilReview:
             roster = self.opened.get("roster_preview")
             if (not isinstance(generation, dict) or generation.keys() - {
                     "max_output_tokens", "count_reasoning_tokens", "reasoning_tokens", "output_budget_fit",
-                    "context_preflight", "structured_ballots",
+                    "context_preflight", "structured_ballots", "fit_darwin_advice",
                     "line_citations", "constrain_line_citations", "strict_numbered_ballots", "reserve_output_context",
                     "refit_output_on_context_refusal", "tokenizer_seat_time_fraction",
                     "prior_ballot_field_bytes", "peer_ballot_field_bytes", "facilitator_ballot_field_bytes",

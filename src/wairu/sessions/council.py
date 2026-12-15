@@ -393,7 +393,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
                               ballot_field_chars=None, ballot_max_citations=None,
                               constrain_finding_lines=None, constrain_question_quotes=None, verified_reply_max_bytes=None,
                               stop_on_transport_failure=None, enforce_output_budget=None, hold_read_timeouts=None,
-                              stop_after_stable_rounds=None, output_budget_fit=None):
+                              stop_after_stable_rounds=None, output_budget_fit=None, fit_darwin_advice=None):
     from wairu.config import load_default_config
 
     defaults = load_default_config()["wairu"]["council"]
@@ -421,6 +421,10 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
     reasoning = configured["reasoning_tokens"] if reasoning_tokens is None else reasoning_tokens
     count = configured["count_reasoning_tokens"] if count_reasoning_tokens is None else count_reasoning_tokens
     preflight = configured["context_preflight"] if context_preflight is None else context_preflight
+    if fit_darwin_advice is None:
+        fit_darwin_advice = settings is not None and configured["fit_darwin_advice"]
+    if type(fit_darwin_advice) is not bool:
+        raise ValueError("Council fit_darwin_advice must be boolean")
     if tokenizer_seat_time_fraction is None and settings is not None:
         tokenizer_seat_time_fraction = configured["tokenizer_seat_time_fraction"]
     if tokenizer_seat_time_fraction is not None and (
@@ -526,6 +530,7 @@ def council_generation_policy(max_output_tokens=None, count_reasoning_tokens=Non
         raise ValueError(f"Council ballot_max_citations must be between 0 and {MAX_BALLOT_CITATIONS}")
     return {"max_output_tokens": output, "count_reasoning_tokens": count, "reasoning_tokens": reasoning,
             "context_preflight": preflight, **({"structured_ballots": structured} if structured else {}),
+            **({"fit_darwin_advice": True} if preflight and fit_darwin_advice else {}),
             **({"output_budget_fit": output_budget_fit} if output_budget_fit is not None else {}),
             **({"fit_model_output": True} if fit_model else {}),
             **({"line_citations": True} if lines else {}),
@@ -574,6 +579,10 @@ def _structured_ballot_for(policy, name):
 
 
 def _admit_ballot_routes(llm, seats, policy, *, settled=()):
+    if (policy or {}).get("fit_darwin_advice") and not any(
+        seat.engine == "darwin" and not seat.openrouter_quote for seat in seats
+    ):
+        policy = {key: value for key, value in policy.items() if key != "fit_darwin_advice"}
     mode = (policy or {}).get("structured_ballots")
     if not mode:
         return policy
@@ -657,6 +666,14 @@ def _fit_model_generation(generation, card, policy):
         cap = getattr(getattr(card, "context", None), "max_output_tokens", None)
         if type(cap) is int and 0 < cap < generation["max_output_tokens"]:
             return {**_fit_generation(generation, cap, policy.get("output_budget_fit")), "model_output_limit": cap}
+    return generation
+
+
+def _request_generation(llm, seat, output_limit, policy, guard):
+    generation = _seat_generation(llm, seat, output_limit, policy, guard.output_limit if guard is not None else None)
+    if (policy or {}).get("fit_model_output") and not seat.pool:
+        card, tariff = _council_cards(llm, seat)
+        generation = _fit_model_generation(generation, tariff if guard is not None else card, policy)
     return generation
 
 
@@ -1352,11 +1369,7 @@ async def _ask(
                 output_options = {"openrouter_quote": OpenRouterTextQuote.from_record(seat.openrouter_quote)}
             else:
                 context = rendered_window = None
-                generation = _seat_generation(llm, seat, output_limit, generation_policy,
-                                              guard.output_limit if guard is not None else None)
-                if (generation_policy or {}).get("fit_model_output") and not seat.pool:
-                    card, tariff = _council_cards(llm, seat)
-                    generation = _fit_model_generation(generation, tariff if guard is not None else card, generation_policy)
+                generation = _request_generation(llm, seat, output_limit, generation_policy, guard)
                 if generation_policy and generation_policy["context_preflight"]:
                     fraction = generation_policy.get("tokenizer_seat_time_fraction")
                     tokenizer_deadline = None if fraction is None else deadline.when() - seat_seconds * (1 - fraction)
@@ -1924,6 +1937,7 @@ async def deliberate(
     reasoning_tokens: int | None = None,
     output_budget_fit: str | None = None,
     context_preflight: bool | None = None,
+    fit_darwin_advice: bool | None = None,
     structured_ballots: bool | str | list[str] | None = None,
     line_citations: bool | None = None,
     constrain_line_citations: bool | None = None,
@@ -2115,7 +2129,7 @@ async def deliberate(
                               CITATION_OFFSET_POLICY if source_packet else None)
     generation_requested = any(value is not None for value in (
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, output_budget_fit, context_preflight,
-        structured_ballots, line_citations,
+        fit_darwin_advice, structured_ballots, line_citations,
         constrain_line_citations, strict_numbered_ballots, constrain_finding_lines, constrain_question_quotes,
         reserve_output_context, refit_output_on_context_refusal, tokenizer_seat_time_fraction,
         verified_reply_max_bytes,
@@ -2143,6 +2157,7 @@ async def deliberate(
                          council_generation_policy(max_output_tokens, count_reasoning_tokens, reasoning_tokens,
                                                    context_preflight, structured_ballots, line_citations,
                                                    output_budget_fit=output_budget_fit,
+                                                   fit_darwin_advice=fit_darwin_advice,
                                                    constrain_line_citations=constrain_line_citations,
                                                    strict_numbered_ballots=strict_numbered_ballots,
                                                    constrain_finding_lines=constrain_finding_lines,
@@ -3225,9 +3240,21 @@ async def deliberate(
                             phase_owners[source] = (owner, body["phase"], phase_attempt)
                         return source
 
-                    reply = (await darwin_ballot(llm, seat, question, brief, seat_system, seat_seconds,
-                                                 guard, request, phase_event, response_format) if hosted else
-                             await request(brief, seat_system, started, response_format))
+                    if hosted:
+                        advice_reserve = None
+                        if not hosted_managed and (generation_policy or {}).get("fit_darwin_advice"):
+                            generation = _request_generation(
+                                llm, seat, output_limit or _LEGACY_OUTPUT_TOKENS, generation_policy, guard,
+                            )
+                            advice_reserve = generation["max_output_tokens"]
+                            if generation_policy.get("output_budget_fit") == "answer_first":
+                                advice_reserve = generation.get("answer_token_allowance", advice_reserve)
+                        reply = await darwin_ballot(
+                            llm, seat, question, brief, seat_system, seat_seconds, guard, request, phase_event,
+                            response_format, advice_reserve=advice_reserve,
+                        )
+                    else:
+                        reply = await request(brief, seat_system, started, response_format)
                 if memory_changed:
                     reply = {**reply, "status": "memory_changed"}
                 elif memory and reply["status"] == "returned" and not guard.admissions and not hosted_managed:

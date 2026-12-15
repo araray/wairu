@@ -112,6 +112,7 @@ def enroll_council(client, ledger, preset, runtime, budget: str, *, live_efforts
         count_reasoning_tokens=settings.get("count_reasoning_tokens"),
         reasoning_tokens=settings.get("reasoning_tokens"),
         context_preflight=settings.get("context_preflight"),
+        fit_darwin_advice=settings.get("fit_darwin_advice", defaults["fit_darwin_advice"]),
         output_budget_fit=settings.get("output_budget_fit"),
         enforce_output_budget=settings.get("enforce_output_budget", True),
         verified_reply_max_bytes=settings.get("verified_reply_max_bytes", defaults["verified_reply_max_bytes"]),

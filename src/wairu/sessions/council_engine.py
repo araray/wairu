@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+from functools import partial
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.participant_engine import run_darwin_advice
@@ -34,7 +36,46 @@ def _model_usage(calls):
     return usage
 
 
-async def darwin_ballot(client, seat, question, brief, system, seat_seconds, guard, request, phase_event, response_format):
+async def _fit_ballot_advice(client, seat, material, advice, instructions, output_reserve):
+    from llmcore.exceptions import ContextLengthError
+
+    prompt = json.dumps({**material, "darwin_advice": advice}, ensure_ascii=False)
+    preview = getattr(client, "preview_context_for_chat", None)
+    if not advice or not callable(preview) or not {"local_only", "response_token_reserve"} <= (
+        inspect.signature(preview).parameters.keys()
+    ):
+        return prompt, {}
+    prepare = partial(
+        preview, local_only=True, enable_rag=False, provider_name=seat.instance or seat.provider,
+        model_name=seat.model, system_message=instructions,
+        response_token_reserve=max(client.default_response_token_reserve, output_reserve),
+    )
+
+    async def fits(candidate):
+        try:
+            context = await prepare(candidate)
+        except ContextLengthError:
+            return False
+        messages = context["prepared_messages"]
+        return (any(row["role"] == "system" and row["content"] == instructions for row in messages)
+                and any(row["role"] == "user" and row["content"] == candidate for row in messages))
+
+    if await fits(prompt):
+        return prompt, {}
+
+    # The ordinary dispatch still checks the chosen prompt. An empty excerpt
+    # gives it the intact brief even when the local estimate rejects everything.
+    prefix = advice
+    while prefix:
+        prefix = prefix[:len(prefix) // 2].rstrip()
+        prompt = json.dumps({**material, "darwin_advice": prefix, "darwin_advice_truncated": True}, ensure_ascii=False)
+        if not prefix or await fits(prompt):
+            break
+    return prompt, {"original_bytes": len(advice.encode("utf-8")), "retained_bytes": len(prefix.encode("utf-8"))}
+
+
+async def darwin_ballot(client, seat, question, brief, system, seat_seconds, guard, request, phase_event, response_format,
+                         *, advice_reserve=None):
     phases = []
     latest = {"requested": seat.target, "resolved": None}
     managed = bool(seat.openrouter_quote)
@@ -65,14 +106,17 @@ async def darwin_ballot(client, seat, question, brief, system, seat_seconds, gua
 
     async def vote(advice):
         material = json.loads(brief)
-        material["darwin_advice"] = advice
-        prompt = json.dumps(material, ensure_ascii=False)
         instructions = system + "\n\n" + _BALLOT_SYSTEM
+        fit = {}
+        if advice_reserve is not None:
+            prompt, fit = await _fit_ballot_advice(client, seat, material, advice, instructions, advice_reserve)
+        else:
+            prompt = json.dumps({**material, "darwin_advice": advice}, ensure_ascii=False)
         inputs = {"prompt": prompt, "system": instructions}
-        if managed and response_format is not None:
+        if (managed or fit) and response_format is not None:
             inputs["response_format"] = response_format
         identity = {"engine": "darwin", "phase": "council.ballot", "model_call": len(phases) + 1,
-                    "input_sha256": contract_digest(inputs)}
+                    "input_sha256": contract_digest(inputs), **({"advice_context": fit} if fit else {})}
         started = await observe("started", identity)
         if started is False:
             return "paused"

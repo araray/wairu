@@ -313,10 +313,10 @@ def test_new_generation_options_are_canonical_only_when_admitted():
         "strict_numbered_ballots": False, "tokenizer_seat_time_fraction": 0.0,
         "include_prior_citation_feedback": False, "deduplicate_citations": False, "verified_reply_max_bytes": 0,
         "include_prior_output_feedback": False, "stop_on_transport_failure": False, "enforce_output_budget": False,
-        "peer_ballot_field_bytes": 0, "facilitator_ballot_field_bytes": 0,
+        "peer_ballot_field_bytes": 0, "facilitator_ballot_field_bytes": 0, "fit_darwin_advice": False,
     }, fit_model_output=False)
     assert new == {**legacy, "constrain_line_citations": True, "reserve_output_context": True,
-                   "refit_output_on_context_refusal": True,
+                   "refit_output_on_context_refusal": True, "fit_darwin_advice": True,
                    "tokenizer_seat_time_fraction": defaults["tokenizer_seat_time_fraction"],
                    "strict_numbered_ballots": True,
                    "peer_ballot_field_bytes": defaults["peer_ballot_field_bytes"],
@@ -331,6 +331,7 @@ def test_new_generation_options_are_canonical_only_when_admitted():
     without_preflight = council_generation_policy(context_preflight=False, settings={})
     assert "reserve_output_context" not in without_preflight
     assert "tokenizer_seat_time_fraction" not in without_preflight
+    assert "fit_darwin_advice" not in without_preflight
     assert council_generation_policy(**legacy) == legacy
     assert council_generation_policy(**disabled) == disabled
     assert council_generation_policy(**new) == new

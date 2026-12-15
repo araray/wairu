@@ -101,6 +101,11 @@ class CouncilTimeline:
                          attempt=body.get("attempt", 1), phase=body["phase"], model_call=body["model_call"])
             if "phase_attempt" in body:
                 entry.update(phase_attempt=body["phase_attempt"], retry_of=body["retry_of"])
+            if (body["phase"] == "council.ballot" and isinstance(fit := body.get("advice_context"), dict)
+                    and fit.keys() == {"original_bytes", "retained_bytes"}
+                    and _positive(fit["original_bytes"]) and type(fit["retained_bytes"]) is int
+                    and 0 <= fit["retained_bytes"] < fit["original_bytes"]):
+                entry["advice_context"] = fit
             key = (body["started_seq"], body["model_call"], body.get("phase_attempt", 1))
             if kind == "seat.phase_started":
                 entry["phase_sequence"] = sequence

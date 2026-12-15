@@ -7068,6 +7068,12 @@ an unconfirmed outcome, inspect its cursor with `wairu council show` and
 use the existing retry authorization to rerun that seat. Settled siblings
 retain their votes.
 
+If a direct Darwin seat's advice is too long for its ballot, Wairu keeps a
+shorter excerpt alongside the complete question, role instructions, evidence
+and ballot schema. Use `wairu council timeline ID --tree` to see how many
+advice bytes reached the ballot. Set `fit_darwin_advice = false` in
+`[wairu.council]` to require the full advice in new Councils.
+
 Set **Voting order** to **fixed** to send requests one at a time. Select a seat
 and use **Move seat earlier** or **Move seat later** to change its position.
 The CLI equivalent is `--order fixed`, where the order of `--seat` flags is the
