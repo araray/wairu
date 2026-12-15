@@ -1,0 +1,40 @@
+{
+  "reads": [
+    {
+      "source": "brief.txt",
+      "generation": 1,
+      "first": 1,
+      "last": 8,
+      "delivery": "confirmed"
+    },
+    {
+      "source": "brief.txt",
+      "generation": 1,
+      "first": 1,
+      "last": 8,
+      "delivery": "confirmed"
+    }
+  ],
+  "ballots": [
+    {
+      "choice": "sunday",
+      "rationale": "Test demand beyond current hours.",
+      "strongest_objection": "Sunday premiums are unknown.",
+      "verification": "Measure first-time visits and log paid hours."
+    },
+    {
+      "choice": "evenings",
+      "rationale": "Cost the simpler extension first.",
+      "strongest_objection": "Current visitors prefer Sunday.",
+      "verification": "Measure first-time visits and log paid hours."
+    }
+  ],
+  "decision": {
+    "votes": {
+      "evenings": 1,
+      "sunday": 1
+    },
+    "status": "unresolved",
+    "recommendation": null
+  }
+}

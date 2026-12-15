@@ -1,0 +1,11 @@
+{
+  "display_name": "Research reviewer",
+  "description": "Distinguish a survey response from observed behavior.",
+  "modes": [
+    {
+      "purpose": "conversation",
+      "role_id": "library/methods",
+      "output": "wairu.participant.advice.v1"
+    }
+  ]
+}

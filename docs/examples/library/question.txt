@@ -1,0 +1,4 @@
+Which six-hour pilot should the library investigate first to reach residents
+who cannot use the current timetable? We are choosing a plan to cost and
+test, not approving a permanent change. Use the supplied reports. Identify
+one uncertainty that could reverse your choice and how to test it.
