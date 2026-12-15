@@ -88,6 +88,8 @@ def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_pat
 
     terminal = scenario.startswith("terminal-")
     if terminal:
+        if os.name != "posix":
+            pytest.skip("requires a POSIX terminal")
         pytest.importorskip("avui")
         scenario = scenario.removeprefix("terminal-")
     if not hasattr(LLMCore, "run_hosted_advice_engine"):
