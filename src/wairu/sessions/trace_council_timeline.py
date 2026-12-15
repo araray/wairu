@@ -179,6 +179,19 @@ class CouncilTimeline:
         if phase == "returned":
             if record.get("completion_recovered") is True:
                 entry["completion_recovered"] = True
+            recovered = []
+            phases = record.get("engine_phases")
+            for receipt in phases if isinstance(phases, list) else ():
+                if not isinstance(receipt, dict) or receipt.get("completion_recovered") is not True:
+                    continue
+                number, retry_attempt = receipt.get("model_call"), receipt.get("phase_attempt", 1)
+                if not _positive(number) or not _positive(retry_attempt):
+                    continue
+                key = (entry.get("start_sequence"), number, retry_attempt)
+                if start_phase := self.phase_starts.get(key):
+                    recovered.append({"phase": start_phase["phase"], "sequence": start_phase["sequence"]})
+            if recovered:
+                entry["recovered_engine_phases"] = recovered
             if rejection := recorded_context_rejection(record):
                 entry["preflight_context_rejection"] = rejection
             if refit := recorded_context_refit(record):

@@ -7063,10 +7063,14 @@ profile defaults under `[wairu.council]` with `darwin_max_iterations`,
 override them with `?engine=darwin&iterations=2&attempts=3&planning=first`.
 The attempt ceiling across the complete seat includes one additional slot
 for the final ballot. The seat timeout covers all phases together. Council
-records each phase's route, outcome, and usage. If an interrupted seat has
-an unconfirmed outcome, inspect its cursor with `wairu council show` and
-use the existing retry authorization to rerun that seat. Settled siblings
-retain their votes.
+records each phase's route, outcome, and usage. On supported direct routes,
+`wairu council resume ID` reuses verified phase replies and continues from
+the first unsent phase. If the last phase reached the provider and its
+reply could not be verified, inspect `wairu council show ID` and use the
+current journal cursor with `--retry-unknown-at CURSOR --retry-request
+PHASE_START`. Settled siblings retain their votes. The terminal timeline
+links reused phases to their original starts. Set
+`[wairu.council].verified_reply_max_bytes` to control reply retention.
 
 If a direct Darwin seat's advice is too long for its ballot, Wairu keeps a
 shorter excerpt alongside the complete question, role instructions, evidence

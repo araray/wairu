@@ -27,6 +27,7 @@ from wairu.sessions.council_text_recovery import recover_council_replies
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.spending import (
     BUDGET_ADMISSION_BUSY, BudgetLedger, council_budget_output_limit, require_guarded_chat, valid_budget_denial,
+    workspace_funds_changed,
 )
 from wairu.sessions.trace_capture import CouncilCapture
 from wairu.sessions.trace_catalog import index_workflow_council_capture
@@ -208,15 +209,11 @@ def _unreserved_starts(db, requests, *, review, writer):
     proved = set()
     for request in requests:
         sequence = request["started_seq"]
-        if (denial := waiting.get(sequence)) and not _funds_changed(balance, denial):
+        if (denial := waiting.get(sequence)) and not workspace_funds_changed(balance, denial):
             continue
         if unreserved_council_request_in(db, writer, budget, starts.get(sequence), request):
             proved.add(sequence)
     return proved
-
-
-def _funds_changed(balance, denial):
-    return balance["limit"] > denial["limit_nusd"] or balance["available"] >= denial["required_nusd"]
 
 
 async def run_council(
@@ -250,7 +247,7 @@ async def run_council(
                 if replacement and (waiting := previous.waiting_for_budget([replacement])):
                     ledger = BudgetLedger(writer.journal, writer.workspace)
                     balance = await asyncio.to_thread(ledger.status, roster["budget_id"])
-                    if not _funds_changed(balance, waiting[0]["denial"]):
+                    if not workspace_funds_changed(balance, waiting[0]["denial"]):
                         return _pending(previous, previous.unconfirmed(), authorized=authorized)
                     if retry_request is None:
                         retry_request = original

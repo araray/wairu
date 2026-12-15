@@ -6,6 +6,10 @@ import inspect
 from wairu.sessions.journal import contract_digest
 
 
+class AdviceReplayConflict(ValueError):
+    """The host cannot match a saved phase to the current request."""
+
+
 def participant_engine(client, name, *, replayable=False, reflect_initial_context=None):
     if name == "lite":
         return None
@@ -74,12 +78,24 @@ async def run_darwin_advice(client, descriptor, question, seat, brief, system, l
         usage = receipt["usage"] or {}
         return AdviceModelReply(reply["response"], usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0)
 
+    conflict = None
+
+    async def guarded_dispatch(intent):
+        nonlocal conflict
+        try:
+            return await dispatch(intent)
+        except AdviceReplayConflict as exc:
+            conflict = exc
+            raise AdviceModelRefused("replay_conflict") from exc
+
     result = await client.run_hosted_advice_engine(
         "darwin", descriptor=descriptor, question=question, context=brief if brief != question else "",
         provider=seat.instance or seat.provider, model=seat.model,
         max_iterations=limits["darwin_max_iterations"], max_model_attempts=limits["darwin_max_model_attempts"],
-        planning_mode=limits["darwin_planning_mode"], request_model=dispatch,
+        planning_mode=limits["darwin_planning_mode"], request_model=guarded_dispatch,
     )
+    if conflict is not None:
+        raise conflict
     return result.status, result.response
 
 

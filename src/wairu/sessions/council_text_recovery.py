@@ -10,9 +10,9 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.council_catalog import VLLM_IDENTITY, VLLM_IDENTITY_POLICY, vllm_identity_fields
 from wairu.sessions.council_usage import OUTPUT_BUDGET_EXCEEDED, measured_output_overrun
 from wairu.sessions.journal import contract_digest, drain_write
-from wairu.sessions.openrouter_recovery import RecoveredCouncilReply
+from wairu.sessions.openrouter_recovery import RecoveredCouncilReply, council_phase_history
 from wairu.sessions.private_council import CouncilDeliveryRevoked
-from wairu.sessions.spending import BudgetLedger, _has_table, require_pool_quote
+from wairu.sessions.spending import BudgetLedger, _has_table, require_pool_quote, workspace_funds_changed
 
 
 def _usage(reply):
@@ -148,6 +148,56 @@ def _read(ledger, budget, start, seat):
         return attempt, reply, row["state"], offer
 
 
+def uses_direct_phase_replay(seat):
+    return (seat.get("engine") == "darwin" and not seat.get("openrouter_quote")
+            and (seat.get("engine_descriptor") or {}).get("recovery") == "phase_prefix")
+
+
+def _phase_has_attempt(ledger, budget, phase):
+    with ledger.journal.transaction() as db:
+        return ledger.has_owner_attempts(db, budget, phase["body"]["budget_owner"])
+
+
+def direct_phases_replayable(ledger, budget, phases, seat, replacement=None):
+    for phase in phases:
+        saved = _read(ledger, budget, phase, seat)
+        if phase["seq"] == replacement:
+            return saved is None and _phase_has_attempt(ledger, budget, phase)
+        if saved is None:
+            if replacement is not None or phase != phases[-1] or _phase_has_attempt(ledger, budget, phase):
+                return False
+        elif saved[2] not in {"started", "unknown", "settled"}:
+            return False
+    return replacement is None
+
+
+def recover_direct_council_phase(ledger, budget, phase, seat, requested, policy, *, check=None):
+    saved = _read(ledger, budget, phase, seat)
+    if saved is None:
+        return {"status": "reply_unconfirmed"} if _phase_has_attempt(ledger, budget, phase) else None
+    attempt, reply, state, offer = saved
+    if check is not None:
+        with ledger.journal.transaction() as db:
+            check(db)
+    owner = phase["body"]["budget_owner"]
+    usage, model = _usage(reply), reply["model"]
+    if state in {"started", "unknown"}:
+        guard = ledger.bind(budget, owner)
+        ledger.finish(budget, owner, attempt, usage, model, write_timeout=guard.settlement_wait_seconds)
+    ledger.require_settled(budget, owner, attempt, model, usage)
+    measured = {**usage, "total_tokens": sum(usage.values()), "token_source": "provider"}
+    if (cached := reply.get("cached_prompt_tokens")) is not None:
+        measured["cached_tokens"] = cached
+    evidence = _output_evidence(reply, measured, policy)
+    return {
+        "requested": requested,
+        "resolved": f"{offer['provider']}:{model}", "configured_instance": offer["instance"],
+        "destination_revision": reply["destination_revision"], "reported_model": model, "budget_owner": owner,
+        "spend_attempt": attempt, "status": "returned", "response": reply["text"],
+        "finish_reason": reply["finish_reason"], "usage": measured, **evidence,
+    }
+
+
 def recover_council_replies(review, *, check=None):
     """Commit the original verified usage before admitting a recovered reply."""
     writer = review.writer
@@ -158,7 +208,14 @@ def recover_council_replies(review, *, check=None):
     budget = review.opened["budget_id"]
     starts = {event["seq"]: event for event in review.eligible_events()}
     seats = {seat["name"]: seat for seat in review.opened["pinned_seats"]}
-    for item in review.unconfirmed():
+    pending = review.unconfirmed()
+    waiting = {row["started_seq"]: row["denial"] for row in review.waiting_for_budget(pending)}
+    balance = ledger.status(budget) if waiting else {}
+    terminal_phases = {
+        event["body"]["started_seq"] for event in starts.values()
+        if event["kind"] == "seat.phase_returned" and event["body"]["status"] not in {"returned", "phase_output_limit"}
+    }
+    for item in pending:
         role, name = item["role"], item["seat"]
         seat = seats.get(name) if role == "seat" else review.opened["pinned_facilitator"]
         if not seat or not (seat.get("destination_revision") or seat.get("pool")):
@@ -170,6 +227,15 @@ def recover_council_replies(review, *, check=None):
         number = body.get("round" if role == "seat" else "for_round")
         if (number != boundary["round"] or body.get("brief_revision") != boundary["brief_revision"]
                 or not body.get("budget_owner") or "memory_selection" in body):
+            continue
+        if uses_direct_phase_replay(seat):
+            denial = waiting.get(start["seq"])
+            if start["seq"] in terminal_phases or (denial and not workspace_funds_changed(balance, denial)):
+                continue
+            phases, retry = council_phase_history(starts.values(), start)
+            replacement = retry["body"]["retry_of"] if retry else None
+            if direct_phases_replayable(ledger, budget, phases, seat, replacement):
+                review.replayable_phase_roots.add(start["seq"])
             continue
         saved = _read(ledger, budget, start, seat)
         if saved is None:

@@ -110,7 +110,7 @@ from wairu.sessions.council_usage import (
     measured_output_overrun,
 )
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
-from wairu.sessions.participant_engine import participant_engine
+from wairu.sessions.participant_engine import AdviceReplayConflict, participant_engine
 from wairu.sessions.provider_failure import provider_failure_metadata
 from wairu.sessions.recorded_provider import (
     DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE, batch_provider_checkpoints, observe_provider_options, record_provider_outcomes,
@@ -258,7 +258,7 @@ class Seat:
 
     def pin(
         self, llm, output_limit: int | None, *, guarded_stream: bool = False, bind_destinations: bool | None = False,
-        live_efforts: dict | None = None,
+        live_efforts: dict | None = None, retain_direct_phases: bool = False,
     ) -> Seat:
         from llmcore.exceptions import ConfigError
 
@@ -266,8 +266,12 @@ class Seat:
 
         descriptor = self.engine_descriptor
         if self.engine == "darwin":
+            describe = getattr(llm, "describe_hosted_advice_engine", None)
+            direct_replay = retain_direct_phases and callable(describe) and "replayable" in inspect.signature(describe).parameters
+            replayable = (descriptor.get("recovery") == "phase_prefix" if descriptor is not None
+                          else bool(self.openrouter_quote or direct_replay))
             available = participant_engine(
-                llm, self.engine, replayable=bool(self.openrouter_quote),
+                llm, self.engine, replayable=replayable,
                 reflect_initial_context=descriptor.get("reflect_initial_context", False) if descriptor is not None else None,
             )
             if descriptor is not None and descriptor != available:
@@ -994,7 +998,8 @@ def council_roster(
     retained_rows = retained_rows or {}
     settled = {name for role, name in retained_rows if role == "voter"}
     pin = partial(Seat.pin, llm=llm, output_limit=output_limit if budget_id else None, guarded_stream=guarded_stream,
-                  bind_destinations=bind_destinations, live_efforts=live_efforts)
+                  bind_destinations=bind_destinations, live_efforts=live_efforts,
+                  retain_direct_phases=bool(budget_id and (generation_policy or {}).get("verified_reply_max_bytes")))
     pinned = [seat if seat.name in carried_seats or seat.name in settled else pin(seat) for seat in seats]
     moderator = facilitator
     if facilitator and ("facilitator", facilitator.name) not in retained_rows:
@@ -2434,7 +2439,9 @@ async def deliberate(
             pinned = [
                 seat.pin(llm, output_limit if budget_id else None, guarded_stream=guarded_stream, live_efforts=live_efforts,
                          bind_destinations=bind_decision_destinations or bool(seat.destination_bindings())
-                         or optional_destination)
+                         or optional_destination, retain_direct_phases=bool(
+                             not previous and budget_id and (generation_policy or {}).get("verified_reply_max_bytes")
+                         ))
                 if seat.name in route_checks else seat
                 for seat in seats
             ]
@@ -2723,6 +2730,8 @@ async def deliberate(
                     if previous_check:
                         previous_check(db)
                     ledger.discard_text_completions(db, budget_id, owner)
+                    if body.get("record", {}).get("engine") == "darwin":
+                        ledger.discard_text_completions(db, budget_id, owner + "/phase/", by_prefix=True)
 
                 before_insert = cleanup_verified_reply
             if (managed or retain_verified_reply) and kind == "council.closed":
@@ -3035,6 +3044,9 @@ async def deliberate(
             http_read_timeout = retry_timeout if number == first_round and retry_target == ("seat", seat.name) else None
             hosted = seat.engine == "darwin"
             hosted_managed = hosted and bool(seat.openrouter_quote)
+            hosted_direct = (hosted and not hosted_managed and not memory and bool(retain_verified_reply)
+                             and seat.engine_descriptor.get("recovery") == "phase_prefix")
+            replay_phases = hosted_managed or hosted_direct
             pins = []
             memory_changed = False
             if memory:
@@ -3154,28 +3166,55 @@ async def deliberate(
                     schedule = schedule_for(ordinals[seat.name])
                     if schedule is not None and type(started) is int:
                         schedule = replace(schedule, request_start_seq=started, track_dispatch=True)
-                    phase_owners = {}
+                    phase_starts = {}
+                    phase_returns = {}
+                    original_phase_sequences = set()
                     phase_history, phase_retry = [], None
-                    if hosted_managed and previous:
+                    if replay_phases and previous:
                         from wairu.sessions.openrouter_recovery import council_phase_history
 
                         events = previous.eligible_events()
                         root = next((event for event in events if event["seq"] == started), None)
                         if root is not None:
                             phase_history, phase_retry = council_phase_history(events, root)
+                            if hosted_direct:
+                                original_phase_sequences = {row["seq"] for row in phase_history}
+                                phase_returns = {
+                                    (event["body"]["model_call"], event["body"].get("phase_attempt", 1)): event
+                                    for event in events if event["kind"] == "seat.phase_returned"
+                                    and event["body"]["started_seq"] == started
+                                }
 
                     async def request(prompt, instructions, source, schema):
                         start_kind = "seat.phase_started" if hosted else "seat.started"
                         request_guard, request_schedule = guard, schedule
                         reply = None
-                        if hosted_managed:
-                            from wairu.sessions.openrouter_recovery import recover_managed_council_phase
+                        if replay_phases:
+                            phase = phase_starts[source]
+                            owner, operation = phase["budget_owner"], phase["phase"]
+                            phase_attempt = phase.get("phase_attempt", 1)
+                            if hosted_managed:
+                                from wairu.sessions.openrouter_recovery import recover_managed_council_phase
 
-                            owner, operation, phase_attempt = phase_owners[source]
-                            reply = await recover_managed_council_phase(
-                                llm, ledger, budget_id, owner, source, seat,
-                                min(seat_seconds, guard.accounting_wait_seconds),
-                            )
+                                reply = await recover_managed_council_phase(
+                                    llm, ledger, budget_id, owner, source, seat,
+                                    min(seat_seconds, guard.accounting_wait_seconds),
+                                )
+                            elif source in original_phase_sequences:
+                                from wairu.sessions.council_text_recovery import recover_direct_council_phase
+
+                                try:
+                                    reply = await asyncio.to_thread(
+                                        recover_direct_council_phase, ledger, budget_id,
+                                        {"seq": source, "body": phase}, seat.record(), seat.target, generation_policy or {},
+                                        check=check_reply_authority,
+                                    )
+                                except ValueError as exc:
+                                    raise AdviceReplayConflict(str(exc)) from exc
+                                if reply and reply["status"] == "returned":
+                                    reply["completion_recovered"] = True
+                                elif (phase["model_call"], phase_attempt) in phase_returns:
+                                    raise AdviceReplayConflict("The recorded Darwin outcome has no verified reply")
                             if reply is None:
                                 def admit_phase(db):
                                     check_model_admission(db, prior=admit_memory if memory else admit_darwin)
@@ -3186,6 +3225,13 @@ async def deliberate(
                                     ledger.bind, budget_id, owner, output_limit=budget_limit, attempt_limit=1,
                                     check_admission=admit_phase,
                                 )
+                                if hosted_direct:
+                                    from wairu.sessions.council_text_recovery import retain_council_reply
+
+                                    retain_council_reply(
+                                        request_guard, writer, source, seat.record(), retain_verified_reply,
+                                        start_kind=start_kind, check=check_reply_authority,
+                                    )
                                 if schedule is not None:
                                     request_schedule = replace(schedule, request_start_seq=source)
                         if reply is None:
@@ -3207,7 +3253,11 @@ async def deliberate(
                                 reply["status"] == "returned" and not request_guard.openrouter_completion_staged
                             )):
                                 reply = {**reply, "status": "reply_unconfirmed"}
-                        if hosted_managed:
+                        if hosted_direct and reply["status"] in {"budget_unconfirmed", BUDGET_ADMISSION_BUSY}:
+                            reply = {**reply, "status": "reply_unconfirmed"}
+                        if hosted_direct and workflow_owned and await park_budget(started, request_guard, reply):
+                            reply = {**reply, "status": "reply_unconfirmed"}
+                        if replay_phases:
                             if phase_attempt > 1:
                                 reply = {**reply, "phase_attempt": phase_attempt}
                             if operation != "council.ballot" and reply.get("finish_reason") == "length":
@@ -3216,13 +3266,13 @@ async def deliberate(
 
                     async def phase_event(kind, body):
                         command = f"phase:{number}:{seat.name}:{body['model_call']}:{kind}"
-                        if hosted_managed:
+                        if replay_phases:
                             from wairu.sessions.openrouter_recovery import council_phase_owner
 
                             ordinal = body["model_call"]
                             prior = phase_history[ordinal - 1]["body"] if ordinal <= len(phase_history) else {}
                             if prior and any(body[key] != prior[key] for key in ("phase", "input_sha256")):
-                                raise ValueError("The managed Darwin phase input changed before replay")
+                                raise AdviceReplayConflict("The Darwin phase input changed before replay")
                             selected = prior
                             if phase_retry and phase_retry["body"]["model_call"] == ordinal:
                                 selected = phase_retry["body"]
@@ -3232,12 +3282,17 @@ async def deliberate(
                             if phase_attempt > 1:
                                 body.update(phase_attempt=phase_attempt, retry_of=selected["retry_of"])
                                 command += f":phase-attempt-{phase_attempt}"
+                            if kind == "returned" and (recorded := phase_returns.get((ordinal, phase_attempt))):
+                                saved = recorded["body"]
+                                if any(body.get(key) != saved.get(key) for key in ("status", "resolved", "input_sha256")):
+                                    raise AdviceReplayConflict("The recovered Darwin phase disagrees with the original outcome")
+                                return recorded["seq"]
                         source = await publish(
                             command, f"seat.phase_{kind}",
                             {**body, "round": number, "seat": seat.name, "started_seq": started},
                         )
-                        if hosted_managed and kind == "started" and type(source) is int:
-                            phase_owners[source] = (owner, body["phase"], phase_attempt)
+                        if replay_phases and kind == "started" and type(source) is int:
+                            phase_starts[source] = body
                         return source
 
                     if hosted:
@@ -3251,7 +3306,9 @@ async def deliberate(
                                 advice_reserve = generation.get("answer_token_allowance", advice_reserve)
                         reply = await darwin_ballot(
                             llm, seat, question, brief, seat_system, seat_seconds, guard, request, phase_event,
-                            response_format, advice_reserve=advice_reserve,
+                            response_format, advice_reserve=advice_reserve, direct_replay=hosted_direct,
+                            prior_ballot=next((row["body"] for row in phase_history
+                                               if row["body"]["phase"] == "council.ballot"), None) if hosted_direct else None,
                         )
                     else:
                         reply = await request(brief, seat_system, started, response_format)
@@ -3263,7 +3320,7 @@ async def deliberate(
                 return None
             if workflow_owned and reply["status"] in {"budget_unconfirmed", BUDGET_ADMISSION_BUSY}:
                 return None
-            if workflow_owned and await park_budget(started, guard, reply):
+            if workflow_owned and not hosted_direct and await park_budget(started, guard, reply):
                 return None
             if (hold_read_timeouts and reply["status"] in {"failed", "timed_out"}
                     and (reply.get("provider_diagnostics") or {}).get("failure") == READ_TRANSPORT_TIMEOUT):
@@ -3597,8 +3654,8 @@ async def deliberate(
             try:
                 async with asyncio.TaskGroup() as group:
                     tasks = [group.create_task(consult(seat, briefs[seat.name], number)) for seat in seats]
-            except* CouncilChargeChanged as charges:
-                raise charges.exceptions[0] from None
+            except* (CouncilChargeChanged, AdviceReplayConflict) as errors:
+                raise errors.exceptions[0] from None
             records = [task.result() for task in tasks]
         if pause_seq is not None or any(record is None for record in records):
             return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()

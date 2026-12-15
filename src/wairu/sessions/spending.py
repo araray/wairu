@@ -167,6 +167,10 @@ def valid_budget_denial(value):
     return value["available_nusd"] == max(0, available) and value["required_nusd"] > available
 
 
+def workspace_funds_changed(balance, denial):
+    return balance["limit"] > denial["limit_nusd"] or balance["available"] >= denial["required_nusd"]
+
+
 def budget_denial(error):
     """Recover only amounts produced by our ledger, including through an adapter error."""
     for _ in range(6):

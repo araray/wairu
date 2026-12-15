@@ -2410,7 +2410,7 @@ def resume(
     ),
     retry_request: int | None = typer.Option(
         None, "--retry-request", min=1, metavar="STARTED_SEQ",
-        help="Retry the unconfirmed seat or managed Darwin phase with this start sequence.",
+        help="Retry the unconfirmed seat or replayable Darwin phase with this start sequence.",
     ),
     retry_read_timeout: int | None = typer.Option(
         None, "--retry-read-timeout", min=1, max=2**31 - 1, metavar="SECONDS",

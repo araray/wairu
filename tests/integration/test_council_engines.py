@@ -17,28 +17,62 @@ from wairu.sessions.spending import BudgetLedger
 
 _CUT = """
 import asyncio
+import os
+import threading
 from pathlib import Path
 from wairu.cli.main import main
 from wairu.sessions.journal import JournalWriter
+from wairu.sessions import council_text_recovery
 
 record = JournalWriter.record
+stage = council_text_recovery._stage
+boundary = os.environ['COUNCIL_FIXTURE_CUT']
 
 async def cut(self, command, kind, body, **options):
     sequence = await record(self, command, kind, body, **options)
-    if kind == 'seat.phase_started' and body['phase'] == 'cognitive.think':
+    if kind == 'seat.phase_started' and body['phase'] == boundary:
         assert any(e['kind'] == 'seat.returned' and e['body']['record']['seat'] == 'lite'
                    for e in self.journal.replay(self.workspace, self.category, self.id))
         Path('cut').write_text(self.id)
         await asyncio.Future()
     return sequence
 
+def cut_settlement(guard, writer, start_seq, start_kind, *args):
+    saved = stage(guard, writer, start_seq, start_kind, *args)
+    if boundary == 'settlement' and start_kind == 'seat.phase_started':
+        assert saved
+        Path('cut').write_text(writer.id)
+        threading.Event().wait()
+    return saved
+
 JournalWriter.record = cut
+council_text_recovery._stage = cut_settlement
+main()
+"""
+
+_RESUME_FITTED = """
+from wairu.cli.main import main
+from wairu.sessions import council_engine
+
+async def reject_refitting(*args, **kwargs):
+    raise AssertionError('A started ballot must reuse its recorded advice fit')
+
+council_engine._fit_ballot_advice = reject_refitting
+main()
+"""
+
+_CHANGE_PHASE_INPUT = """
+from wairu.cli.main import main
+from wairu.sessions import council_engine
+
+council_engine._ADVICE_SYSTEM += " A changed instruction for the resumed phase."
 main()
 """
 
 
 @pytest.mark.parametrize("scenario", [
     "structured-ballot", "owner-retry", "transport-lost", "long-advice", "preserve-advice",
+    "automatic-resume", "stream-resume", "settlement-resume", "fitted-ballot-resume", "phase-retry",
 ])
 def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_path, scenario):
     from llmcore.api import LLMCore
@@ -57,9 +91,11 @@ def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_pat
     fixture.git(workspace, "add", ".")
     fixture.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "sources")
     settled_advice = "Check the byte projection independently."
-    interrupt = scenario == "owner-retry"
+    auto_resume = scenario in ("automatic-resume", "stream-resume", "settlement-resume", "fitted-ballot-resume")
+    interrupt = scenario == "owner-retry" or auto_resume
     disconnect = scenario == "transport-lost"
-    long_advice = scenario in ("long-advice", "preserve-advice")
+    phase_retry = scenario == "phase-retry"
+    long_advice = scenario in ("long-advice", "preserve-advice", "fitted-ballot-resume")
     preserve_advice = scenario == "preserve-advice"
     if long_advice:
         settled_advice += " Compare the exact résumé and resulting signed projection." * 380
@@ -83,7 +119,7 @@ def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_pat
                     self.calls.append("plan")
                     return "Plan:\n1. Compare the original receipt to the rebuilt receipt."
                 self.calls.append("think")
-                if disconnect:
+                if disconnect or phase_retry and self.calls.count("think") == 1:
                     return None
                 return f"Final Answer: {settled_advice}"
             brief = json.loads(prompt)
@@ -117,6 +153,7 @@ def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_pat
         ).replace(f'default_model="{fixture.MODEL}"\nthinking="disabled"', 'default_model="qwen4"')
         config.write_text(profile + f"\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n"
                           '\n[wairu.council]\ndarwin_max_model_attempts=2\ndarwin_planning_mode="first"\n'
+                          + ("verified_reply_max_bytes=0\n" if scenario in ("owner-retry", "transport-lost") else "")
                           + ("fit_darwin_advice=false\n" if preserve_advice else ""))
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         ledger = BudgetLedger(journal, str(workspace))
@@ -128,14 +165,17 @@ def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_pat
                   "--max-output-tokens", "256"]
         if interrupt:
             launch.extend(("--order", "fixed"))
+        if scenario == "stream-resume":
+            launch.append("--guarded-stream")
 
-        def invoke(*args, error=None):
-            result = subprocess.run([str(entry), *base, *args], cwd=workspace, env=env,
+        def invoke(*args, error=None, code=0, wrapper=None):
+            command = [sys.executable, "-B", "-c", wrapper] if wrapper else [str(entry)]
+            result = subprocess.run([*command, *base, *args], cwd=workspace, env=env,
                                     capture_output=True, text=True, timeout=90)
             if error:
                 assert result.returncode == 2 and error in result.stderr, (result.stdout, result.stderr)
                 return None
-            assert result.returncode == 0, (result.stdout[-4000:], result.stderr[-4000:])
+            assert result.returncode == code, (result.stdout[-4000:], result.stderr[-4000:])
             return json.loads(result.stdout)
 
         roster = invoke(*launch, "--preview-roster")["roster_preview"]
@@ -145,7 +185,11 @@ def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_pat
         assert roster["seats"][1]["calls"] == 3 and roster["seats"][1]["ballots"] == 1
         launch += ["--expect-roster", roster["sha256"]]
         if interrupt:
-            with subprocess.Popen([sys.executable, "-B", "-c", _CUT, *base, *launch], cwd=workspace, env=env,
+            boundary = {"settlement-resume": "settlement", "fitted-ballot-resume": "council.ballot"}.get(
+                scenario, "cognitive.think",
+            )
+            cut_env = {**env, "COUNCIL_FIXTURE_CUT": boundary}
+            with subprocess.Popen([sys.executable, "-B", "-c", _CUT, *base, *launch], cwd=workspace, env=cut_env,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
                 try:
                     deadline = time.monotonic() + 75
@@ -162,14 +206,34 @@ def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_pat
                 finally:
                     if process.poll() is None:
                         process.kill()
-            assert sorted(model.calls) == ["lite", "plan"]
+            before_resume = ["lite", "plan"] + (["think"] if scenario == "fitted-ballot-resume" else [])
+            assert sorted(model.calls) == before_resume
             record = invoke("show", council_id)
             [pending] = record["unconfirmed"]
             assert pending["seat"] == "darwin"
+            if auto_resume:
+                assert pending["phase"]["accounting"] == ("started" if scenario == "settlement-resume" else "unreserved")
+                if scenario == "settlement-resume":
+                    assert pending["completion_saved"] is True
+                if scenario == "automatic-resume":
+                    invoke("resume", council_id, error="phase input changed", wrapper=_CHANGE_PHASE_INPUT)
+                    assert sorted(model.calls) == before_resume
+                wrapper = _RESUME_FITTED if scenario == "fitted-ballot-resume" else None
+                memo = invoke("resume", council_id, wrapper=wrapper)
+            else:
+                invoke("resume", council_id, error="unconfirmed outcome")
+                assert sorted(model.calls) == ["lite", "plan"]
+                memo = invoke("resume", council_id, "--retry-unknown-at", str(record["through_seq"]),
+                              "--retry-request", str(pending["started_seq"]))
+        elif phase_retry:
+            incomplete = invoke(*launch, code=1)
+            council_id = incomplete["council_id"]
+            [pending] = incomplete["unconfirmed"]
+            assert pending["phase"]["name"] == "cognitive.think" and pending["phase"]["accounting"] == "unknown"
             invoke("resume", council_id, error="unconfirmed outcome")
-            assert sorted(model.calls) == ["lite", "plan"]
-            memo = invoke("resume", council_id, "--retry-unknown-at", str(record["through_seq"]),
-                          "--retry-request", str(pending["started_seq"]))
+            assert sorted(model.calls) == ["lite", "plan", "think"]
+            memo = invoke("resume", council_id, "--retry-unknown-at", str(incomplete["through_seq"]),
+                          "--retry-request", str(pending["phase"]["started_seq"]))
         else:
             trace = tmp_path / "council.jsonl"
             memo = invoke(*launch, "--trace-file", str(trace), "--trace-http")
@@ -191,7 +255,10 @@ def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_pat
         assert [seat.engine for seat in reused.seats] == ["lite", "darwin"]
         assert reused.seats[1].engine_limits == roster["seats"][1]["engine_limits"]
         expected_calls = ["lite", "plan", "think"] + ([] if disconnect or preserve_advice else ["darwin"])
-        assert sorted(model.calls) == sorted(expected_calls + (["plan"] if interrupt else []))
+        extra = ["plan"] if scenario == "owner-retry" else ["think"] if phase_retry else []
+        assert sorted(model.calls) == sorted(expected_calls + extra)
+        if scenario == "stream-resume":
+            assert all(row["body"].get("stream") is True for row in model.requests)
         assert memo["seats"][0]["status"] == "voted"
         darwin = memo["seats"][1]
         events = list(journal.replay(str(workspace), "council", council_id))
@@ -204,7 +271,10 @@ def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_pat
             assert darwin["engine_phases"][-1]["advice_context"] == {
                 "original_bytes": len(settled_advice.encode()), "retained_bytes": len(advice.encode()),
             }
-            ballot_phase = next(row for row in stages if row["phase"] == "council.ballot")
+            if interrupt:
+                timeline = invoke("timeline", council_id)
+                stages = [row for row in timeline["events"] if row["kind"] == "seat.phase_started"]
+            [ballot_phase] = [row for row in stages if row["phase"] == "council.ballot"]
             assert ballot_phase["advice_context"] == darwin["engine_phases"][-1]["advice_context"]
             fit = ballot_phase["advice_context"]
             assert f"Darwin advice retained · {fit['retained_bytes']:,} of {fit['original_bytes']:,} bytes" in (
@@ -226,6 +296,20 @@ def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_pat
             assert "darwin_advice_truncated" not in model.ballot
         charges = ledger.status(budget, attempts=True)["attempts"]
         assert len(charges) == len(model.calls)
+        if auto_resume or phase_retry:
+            stages = [row["body"] for row in events if row["kind"] == "seat.phase_started"]
+            assert len([row for row in stages if row["phase"] == "cognitive.plan"]) == 1
+            recovered = [row["phase"] for row in darwin["engine_phases"] if row.get("completion_recovered")]
+            assert recovered == ["cognitive.plan"] + (["cognitive.think"] if scenario == "fitted-ballot-resume" else [])
+            timeline = invoke("timeline", council_id)
+            [projection] = [row for row in timeline["events"] if "recovered_engine_phases" in row]
+            assert [row["phase"] for row in projection["recovered_engine_phases"]] == recovered
+            assert "Reused Darwin replies · cognitive.plan" in format_timeline(timeline)
+            assert not any(row.get("completion_saved") for row in charges)
+            if phase_retry:
+                [original, replacement] = [row for row in stages if row["phase"] == "cognitive.think"]
+                assert original["input_sha256"] == replacement["input_sha256"]
+                assert replacement["phase_attempt"] == 2
         if disconnect:
             assert darwin["status"] == darwin["engine_phases"][-1]["status"] == "budget_unconfirmed"
             assert darwin["provider_diagnostics"]["failure"]["kind"] == "transport_connection"
@@ -239,5 +323,6 @@ def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_pat
             assert [(row["phase"], row["status"]) for row in darwin["engine_phases"]] == [
                 ("cognitive.plan", "returned"), ("cognitive.think", "returned"), ("council.ballot", "returned"),
             ]
-            assert all(row["state"] == "settled" for row in charges)
+            expected_states = ["settled"] * len(expected_calls) + (["unknown"] if phase_retry else ["settled"] * len(extra))
+            assert sorted(row["state"] for row in charges) == expected_states
         assert "Check the byte projection independently." not in json.dumps(events, ensure_ascii=False)

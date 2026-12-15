@@ -1351,6 +1351,9 @@ def format_timeline_entry(entry):
         lines.append(f"  Model call {entry['model_call']} · {entry['phase']}")
     if entry["kind"] == "seat.phase_started" and (fit := entry.get("advice_context")):
         lines.append(f"  Darwin advice retained · {fit['retained_bytes']:,} of {fit['original_bytes']:,} bytes")
+    if recovered := entry.get("recovered_engine_phases"):
+        details = ", ".join(f"{row['phase']} (#{row['sequence']})" for row in recovered)
+        lines.append(f"  Reused Darwin replies · {details}")
     if entry["kind"] in ("seat.started", "seat.phase_started", "facilitator.started") and "return_sequence" not in entry:
         lines.append("  Council result unconfirmed")
     for key, label in (("authorized_starts", "Authorized starts"), ("recovered_starts", "Recovered starts"),

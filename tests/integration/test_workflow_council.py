@@ -64,6 +64,7 @@ async def interrupt(self, command, kind, body, **kwargs):
         os.killpg(os.getpid(), signal.SIGKILL)
     if ((cut == "after_first_ballot" and kind == "seat.returned")
         or (cut == "after_first_round" and kind == "round.sealed")
+        or (cut == "after_darwin_plan" and kind == "seat.phase_returned" and body["phase"] == "cognitive.plan")
         or (cut == "after_budget_wait" and kind == "request.awaiting_budget")):
         os.killpg(os.getpid(), signal.SIGKILL)
     return sequence
@@ -87,8 +88,8 @@ main()
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
 @pytest.mark.parametrize(("participant", "route_drift"), [
-    ("seat", False), ("facilitator", False), ("seat", True), ("facilitator", True),
-], ids=("seat", "facilitator", "seat-route", "facilitator-route"))
+    ("seat", False), ("facilitator", False), ("seat", True), ("facilitator", True), ("darwin", False),
+], ids=("seat", "facilitator", "seat-route", "facilitator-route", "darwin-phase"))
 def test_scheduled_council_waits_for_shared_budget(tmp_path, participant, route_drift):
     from benchmarks import replacement as fixture
     from llmcore.routing.reservations import SpendQuote
@@ -99,6 +100,8 @@ def test_scheduled_council_waits_for_shared_budget(tmp_path, participant, route_
     from wairu.sessions.workflow_schedules import WorkflowSchedules
     from wairu.sessions.workflows import Workflows
 
+    darwin = participant == "darwin"
+
     class Provider:
         def __init__(self):
             self.lock = threading.Lock()
@@ -106,7 +109,13 @@ def test_scheduled_council_waits_for_shared_budget(tmp_path, participant, route_
 
         def answer(self, body):
             assert body["stream"] and not body.get("tools")
-            brief = json.loads(next(row["content"] for row in body["messages"] if row["role"] == "user"))
+            prompt = next(row["content"] for row in body["messages"] if row["role"] == "user")
+            if darwin and not prompt.startswith("{"):
+                assert "Recorded check passed." in prompt
+                if "This hosted run has no tools" in body["messages"][0]["content"]:
+                    return "Final Answer: Confirm the recorded check."
+                return "Plan:\n1. Confirm the recorded check."
+            brief = json.loads(prompt)
             if "source_round" in brief:
                 assert participant == "facilitator" and brief["source_round"] == 1
                 return '{"challenges":[]}'
@@ -125,15 +134,17 @@ def test_scheduled_council_waits_for_shared_budget(tmp_path, participant, route_
     harness = tmp_path / "wairu"
     harness.write_text(f"#!{sys.executable}\n" + CLI)
     harness.chmod(0o700)
-    rounds = 1 if participant == "seat" else 2
+    rounds = 2 if participant == "facilitator" else 1
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = Path(flags[1])
+        first = f"first=deepseek:{fixture.MODEL}" + ("?engine=darwin" if darwin else "")
         with config.open("a") as profile:
             profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n'
+                          '[wairu.council]\ndarwin_planning_mode="first"\ndarwin_max_model_attempts=2\n'
                           '[wairu.council.presets.release]\nrevision=1\norder="fixed"\n'
-                          f'max_rounds={rounds}\nseats=["first=deepseek:{fixture.MODEL}", "second=deepseek:{fixture.MODEL}"]\n')
+                          f'max_rounds={rounds}\nseats=[{json.dumps(first)}, "second=deepseek:{fixture.MODEL}"]\n')
             if participant == "facilitator":
                 profile.write(f'facilitator="deepseek:{fixture.MODEL}"\n')
             profile.write('[wairu.council.presets.release.quorum]\nminimum_serving_routes=1\nminimum_model_identities=1\n')
@@ -156,13 +167,14 @@ def test_scheduled_council_waits_for_shared_budget(tmp_path, participant, route_
         offer = offered["steps"]["vote"]
         child = offer["call_id"]
         cli("workflow", "decide", run, offer["approval"], "approve")
-        cli(*worker, status=-signal.SIGKILL, cut="after_first_ballot" if participant == "seat" else "after_first_round")
+        cut = {"seat": "after_first_ballot", "facilitator": "after_first_round", "darwin": "after_darwin_plan"}[participant]
+        cli(*worker, status=-signal.SIGKILL, cut=cut)
         before = len(script.requests)
         assert before == rounds
 
         council_ballots = [event for event in journal.replay(str(workspace), "council", child)
                            if event["kind"] == "seat.returned"]
-        assert len(council_ballots) == before
+        assert len(council_ballots) == (0 if darwin else before)
         held = ledger.status(budget)["available"] - 1_000
         unrelated = SpendQuote("fixture", "other-work", "fixture", held, 1, 1, 0)
         ledger.reserve(budget, "other-work", "hold", unrelated)
@@ -174,7 +186,8 @@ def test_scheduled_council_waits_for_shared_budget(tmp_path, participant, route_
         (request,) = waiting["service"]["budget_waiting"]
         denial = request["denial"]
         assert parked["state"] == "recovery_pending" and waiting["reason"] == "council_budget_wait"
-        assert request["role"] == participant and request["seat"] == ("second" if participant == "seat" else None)
+        assert request["role"] == ("seat" if darwin else participant)
+        assert request["seat"] == {"seat": "second", "facilitator": None, "darwin": "first"}[participant]
         assert waiting["approval"] == offer["approval"] and waiting["service"]["unconfirmed"] == []
         assert denial["scope"] == "workspace" and denial["available_nusd"] == 1_000 and denial["held_nusd"] == held
         assert parked["yielded"]["waiting_budget_extensions"] == {budget: 10**9}
@@ -182,7 +195,7 @@ def test_scheduled_council_waits_for_shared_budget(tmp_path, participant, route_
         assert parked["steps"]["record"]["state"] == "pending"
         assert schedules.due(int(time.time())) == []
         native = council_watch_snapshot(journal, str(workspace), child)
-        blocked = native["seats"][1] if participant == "seat" else native["facilitator"]
+        blocked = native["facilitator"] if participant == "facilitator" else native["seats"][0 if darwin else 1]
         assert blocked["state"] == "waiting_for_budget" and blocked["budget_denial"] == denial
         watch = ("workflow", "watch", run, "--step", "vote", "--once")
         assert cli(*watch, "--json")["steps"][0]["budget_waiting"] == [request]
@@ -202,7 +215,10 @@ def test_scheduled_council_waits_for_shared_budget(tmp_path, participant, route_
         ledger.extend(budget, 10**9 + 1_000)
         reparked = cli(*worker)
         (latest,) = reparked["steps"]["vote"]["service"]["budget_waiting"]
-        assert latest["attempt"] == request["attempt"] + 1 and latest["started_seq"] != request["started_seq"]
+        if darwin:
+            assert latest["attempt"] == request["attempt"] and latest["started_seq"] == request["started_seq"]
+        else:
+            assert latest["attempt"] == request["attempt"] + 1 and latest["started_seq"] != request["started_seq"]
         assert latest["denial"]["available_nusd"] == 2_000 and len(script.requests) == before
         assert reparked["yielded"]["waiting_budget_extensions"] == {budget: 1_000_001_000}
         assert schedules.due(int(time.time())) == []
@@ -229,9 +245,15 @@ def test_scheduled_council_waits_for_shared_budget(tmp_path, participant, route_
         assert recovered["id"] == run and result["state"] == "succeeded"
         assert result["approval"] == offer["approval"] and result["call_id"] == child
         assert result["outputs"]["rounds"] == rounds and result["outputs"]["recommendation"] == "accept"
-        assert len(script.requests) == 2 * rounds + int(participant == "facilitator")
-        assert [event for event in journal.replay(str(workspace), "council", child)
-                if event["kind"] == "seat.returned"][:before] == council_ballots
+        assert len(script.requests) == 2 * rounds + int(participant == "facilitator") + (2 if darwin else 0)
+        ballots = [event for event in journal.replay(str(workspace), "council", child) if event["kind"] == "seat.returned"]
+        assert ballots[:len(council_ballots)] == council_ballots
+        if darwin:
+            record = ballots[0]["body"]["record"]
+            assert record["seat"] == "first" and record["status"] == "voted"
+            assert [phase["phase"] for phase in record["engine_phases"] if phase.get("completion_recovered")] == [
+                "cognitive.plan",
+            ]
         attempts = ledger.status(budget, attempts=True)["attempts"]
         assert len(attempts) == 1 + len(script.requests) and sum(row["state"] == "settled" for row in attempts) == len(script.requests)
         assert recovered["steps"]["record"]["state"] == "awaiting_approval" and decision.read_text() == "Pending\n"

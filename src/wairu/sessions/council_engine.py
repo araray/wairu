@@ -36,10 +36,16 @@ def _model_usage(calls):
     return usage
 
 
+def _ballot_prompt(material, advice, *, truncated=False):
+    return json.dumps({
+        **material, "darwin_advice": advice, **({"darwin_advice_truncated": True} if truncated else {}),
+    }, ensure_ascii=False)
+
+
 async def _fit_ballot_advice(client, seat, material, advice, instructions, output_reserve):
     from llmcore.exceptions import ContextLengthError
 
-    prompt = json.dumps({**material, "darwin_advice": advice}, ensure_ascii=False)
+    prompt = _ballot_prompt(material, advice)
     preview = getattr(client, "preview_context_for_chat", None)
     if not advice or not callable(preview) or not {"local_only", "response_token_reserve"} <= (
         inspect.signature(preview).parameters.keys()
@@ -68,14 +74,14 @@ async def _fit_ballot_advice(client, seat, material, advice, instructions, outpu
     prefix = advice
     while prefix:
         prefix = prefix[:len(prefix) // 2].rstrip()
-        prompt = json.dumps({**material, "darwin_advice": prefix, "darwin_advice_truncated": True}, ensure_ascii=False)
+        prompt = _ballot_prompt(material, prefix, truncated=True)
         if not prefix or await fits(prompt):
             break
     return prompt, {"original_bytes": len(advice.encode("utf-8")), "retained_bytes": len(prefix.encode("utf-8"))}
 
 
 async def darwin_ballot(client, seat, question, brief, system, seat_seconds, guard, request, phase_event, response_format,
-                         *, advice_reserve=None):
+                         *, advice_reserve=None, direct_replay=False, prior_ballot=None):
     phases = []
     latest = {"requested": seat.target, "resolved": None}
     managed = bool(seat.openrouter_quote)
@@ -90,7 +96,9 @@ async def darwin_ballot(client, seat, question, brief, system, seat_seconds, gua
 
     async def observe(kind, body):
         if kind == "returned":
-            if managed and latest["status"] in {"accounting_pending", "reply_unconfirmed"}:
+            if (managed or direct_replay) and latest["status"] in {
+                "accounting_pending", "reply_unconfirmed", "verified_reply_pending",
+            }:
                 return None
             if managed and "openrouter_spend" in latest:
                 body = {**body, "managed_charge": {
@@ -99,8 +107,12 @@ async def darwin_ballot(client, seat, question, brief, system, seat_seconds, gua
                         "reported_model", "openrouter_spend",
                     )
                 }, "response_sha256": contract_digest(latest["response"])}
-            if managed and "phase_attempt" in latest:
+            if "phase_attempt" in latest:
                 body = {**body, "phase_attempt": latest["phase_attempt"]}
+            if direct_replay and "spend_attempt" in latest:
+                body = {**body, "spend_attempt": latest["spend_attempt"]}
+            if direct_replay and latest.get("completion_recovered"):
+                body = {**body, "completion_recovered": True}
             phases.append(body)
         return await phase_event(kind, body)
 
@@ -108,12 +120,20 @@ async def darwin_ballot(client, seat, question, brief, system, seat_seconds, gua
         material = json.loads(brief)
         instructions = system + "\n\n" + _BALLOT_SYSTEM
         fit = {}
-        if advice_reserve is not None:
+        if prior_ballot is not None:
+            fit = prior_ballot.get("advice_context", {})
+            if fit:
+                encoded = advice.encode("utf-8")
+                if fit["original_bytes"] != len(encoded) or not 0 <= fit["retained_bytes"] < len(encoded):
+                    raise ValueError("Saved Darwin advice length differs from the original ballot")
+                advice = encoded[:fit["retained_bytes"]].decode("utf-8")
+            prompt = _ballot_prompt(material, advice, truncated=bool(fit))
+        elif advice_reserve is not None:
             prompt, fit = await _fit_ballot_advice(client, seat, material, advice, instructions, advice_reserve)
         else:
-            prompt = json.dumps({**material, "darwin_advice": advice}, ensure_ascii=False)
+            prompt = _ballot_prompt(material, advice)
         inputs = {"prompt": prompt, "system": instructions}
-        if (managed or fit) and response_format is not None:
+        if (managed or direct_replay or fit) and response_format is not None:
             inputs["response_format"] = response_format
         identity = {"engine": "darwin", "phase": "council.ballot", "model_call": len(phases) + 1,
                     "input_sha256": contract_digest(inputs), **({"advice_context": fit} if fit else {})}
@@ -133,7 +153,7 @@ async def darwin_ballot(client, seat, question, brief, system, seat_seconds, gua
             if status == "returned":
                 status = await vote(advice)
     except TimeoutError:
-        status = "reply_unconfirmed" if managed else (
+        status = "reply_unconfirmed" if managed or direct_replay else (
             "budget_unconfirmed" if await guard.has_unconfirmed() else "timed_out"
         )
 
@@ -141,8 +161,12 @@ async def darwin_ballot(client, seat, question, brief, system, seat_seconds, gua
         latest.pop("response", None)
     if managed:
         latest.pop("openrouter_spend", None)
+    if managed or direct_replay:
         latest.pop("phase_attempt", None)
         latest["budget_owner"] = guard.owner
+    if direct_replay:
+        latest.pop("spend_attempt", None)
+        latest.pop("completion_recovered", None)
     return {**latest, "status": status, "usage": _model_usage([row["usage"] for row in phases]),
             "engine": "darwin", "engine_phases": phases,
             **({"budget_waits": budget_waits, "budget_wait_ms": budget_wait_ms} if budget_waits else {})}
