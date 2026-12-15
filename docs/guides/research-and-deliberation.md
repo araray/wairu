@@ -77,7 +77,7 @@ for role in access staff methods; do
   python -c 'import uuid; print(uuid.uuid4().hex)' > "$reports/$role.op"
   wairu --config "$profile" persona publish "$kit/roles/$role.json" \
     --operation "$(cat "$reports/$role.op")" > "$reports/$role.json"
-  jq -r '.display_name, .selector' "$reports/$role.json"
+  jq -r '.draft.display_name, .selector' "$reports/$role.json"
 done
 ```
 

@@ -4,8 +4,8 @@
 
 **Beyond software** · [Host a library discussion, inspect two independent reports and interpret a real split-vote record](research-and-deliberation.md). [Try the voting lab](https://x-y.dev/projects/wairu/lab/).
 
-A maintainer wants to know if changing a discount calculation breaks a
-caller. In chat, the reviewer should suggest a test. In a Swarm, it should
+A maintainer wants to know if rejecting a pair of CLI flags breaks an
+existing wrapper. In chat, the reviewer should suggest a test. In a Swarm, it should
 inspect source. In Council, it should cast a ballot on the supplied evidence.
 Use a versioned persona to connect these jobs while keeping their
 instructions, permissions and outputs distinct.
@@ -98,7 +98,7 @@ selected routes and may incur charges.
 ```sh
 selector='persona:ID@SHA256'
 wairu --config "$profile" swarm run \
-  --task 'Which callers assume a discount applies once per order?' \
+  --task 'Which CLI tests rely on deny-all overriding an explicit tool allowance?' \
   --member-role "1=$selector" --model INSTANCE:MODEL
 ```
 
@@ -119,7 +119,7 @@ and budget ID at the prompt.
 /participants personas
 /participants invite auditor persona:ID@SHA256 --route INSTANCE:MODEL --budget BUDGET_ID
 /participants list
-@auditor We charge 34 cents for three 12-cent items with a 2-cent discount. What would distinguish a per-item rule?
+@auditor Our wrapper allows run_command and a job adds deny-all. Who could break if the CLI rejects the pair?
 /participants history @auditor
 ```
 
@@ -127,7 +127,7 @@ The answer belongs to the invited participant. To bring it to the main
 assistant, choose the reply ID explicitly.
 
 ```text
-/participants use REPLY_ID Verify the proposed test against quote.py and verify.py.
+/participants use REPLY_ID Verify the proposed test against tests/cli/test_headless.py.
 /participants suspend @auditor
 /participants resume @auditor
 /participants leave @auditor
@@ -141,13 +141,13 @@ For a second opinion, invite a second persona under another name and use
 ### When two advisors disagree
 
 With both invitations active, run a bounded discussion. The last example
-requires `quote.py` in the selected Git commit.
+requires `src/wairu/sessions/approval_policy.py` in the selected Git commit.
 
 ```text
 /participants discuss @maintainer,@auditor 2 Which caller would see the largest change?
 /participants discussions
 /participants discussion DISCUSSION_ID
-/participants discuss @maintainer,@auditor 2 --cite quote.py:1-2 --source-ref HEAD -- What does this implementation guarantee?
+/participants discuss @maintainer,@auditor 2 --cite src/wairu/sessions/approval_policy.py:65-75 --source-ref HEAD -- What does this implementation guarantee?
 ```
 
 Use `/participants use --with-sources REPLY_ID,OTHER_ID QUESTION` to carry

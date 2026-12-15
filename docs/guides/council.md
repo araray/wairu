@@ -42,16 +42,16 @@ configuration and can require credentials. They do not dispatch ballots.
 Use a shell function to keep the question, options and evidence identical.
 
 ```sh
-discount_council() {
+policy_council() {
   wairu council run \
-    --question 'Which interpretation fits a per-item discount?' \
-    --option per-item --option per-order \
+    --question 'Should a CLI reject deny-all with an explicit allowlist, or keep the current precedence and document it? Consider existing CI wrappers.' \
+    --option keep-and-document --option reject-combination \
     --seat reader=deepseek:deepseek-chat \
     --seat critic=openai:gpt-4o-mini \
     --seat-role critic=wairu/council/roles/skeptic \
     --swarm-evidence "$batch" --member 1 --member 2 "$@"
 }
-discount_council --preview-roster > "$reports/preview.json"
+policy_council --preview-roster > "$reports/preview.json"
 jq '{question, options, roster_preview, evidence_preview}' "$reports/preview.json"
 ```
 
@@ -82,7 +82,7 @@ preview. Stop if either digest is missing or the preview failed.
 ```sh
 roster=$(jq -er '.roster_preview.sha256' "$reports/preview.json") &&
 evidence=$(jq -er '.evidence_preview.sha256' "$reports/preview.json") &&
-discount_council --expect-roster "$roster" --expect-evidence "$evidence" \
+policy_council --expect-roster "$roster" --expect-evidence "$evidence" \
   --record > "$reports/decision.json"
 ```
 
@@ -109,15 +109,27 @@ leave a unanimous-looking vote unresolved.
 
 | Three-seat record | Interpretation |
 |---|---|
-| Two distinct models support per-item, one supports per-order | A majority. Preserve the objection and add a regression test for it |
+| Two distinct models favor documentation, one favors rejection | A majority. Preserve the objection and add a regression test for it |
 | One each and an abstention | No majority. Ask what evidence would discriminate |
 | Two supporters are aliases for the same model, third abstains | The count alone cannot establish independent model support |
 | A required assessment failed in a fixed method | Inspect the incomplete stage before considering another request |
 
 `--require-recommendation` makes unresolved, incomplete and owner-pending
 outcomes exit 1. A preview can still exit 0. Preserve the memo even when a
-CI gate fails. For the lab, calculate the 30-cent result and run the test.
-No vote substitutes for that check.
+CI gate fails. Compare the objections with the two
+[regression tests](swarm.md#3-separate-delivery-from-correctness). “An invalid
+combination should be obvious” is a design argument. “The CLI already
+rejects this combination” is a factual claim you can disprove. Keep the
+first in the memo and correct the second before relying on the outcome.
+
+### How to act on the result
+
+| If the Council returns… | Evidence to preserve | Next reversible action |
+|---|---|---|
+| `keep-and-document` | The example of a wrapper that supplies both flags | Draft the help text, run the two CLI tests and show the help to a new reader |
+| `reject-combination` | The strongest argument against breaking existing automation | Propose a warning period and add a compatibility test before changing the parser |
+| `unresolved` | One objection from each side | Ask an owner whether changing exit status is allowed in the next release |
+| An invalid ballot or missing required assessment | Raw status and the affected seat’s reason | Inspect its constraints and recovery options before spending on another call |
 
 ## 5. Intervene at a boundary
 
@@ -131,9 +143,9 @@ operation. A redirect opens new paid work.
 seal=$(jq -er '.boundary.seal_seq' "$reports/decision.json")
 rev=$(jq -er '.boundary.brief_revision' "$reports/decision.json")
 wairu council review "$id" redirect --seal "$seal" --revision "$rev" \
-  --question 'Which rule guarantees a zero floor for every discounted unit?' \
-  --reason 'We now need to cover discounts above the price.' \
-  --operation discount-floor
+  --question 'Which option preserves the current exit behavior for wrappers during a deprecation period?' \
+  --reason 'The release must remain compatible for one minor version.' \
+  --operation compatibility-window
 ```
 
 Use `pass` for another round on the existing question or `end` to close
