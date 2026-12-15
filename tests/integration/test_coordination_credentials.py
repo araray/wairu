@@ -117,7 +117,8 @@ def test_saved_swarm_retry_remains_untouched_until_its_key_is_restored(tmp_path)
         assert len(script.requests) == 3 and script.second_calls == 2
 
 
-def test_council_selective_retry_works_with_an_unconfirmed_provider_key_missing(tmp_path):
+@pytest.mark.parametrize("owner_review", [False, True], ids=["single-round", "owner-review"])
+def test_council_selective_retry_works_with_an_unconfirmed_provider_key_missing(tmp_path, owner_review):
     workspace = tmp_path / "work"
     workspace.mkdir()
     lead_model = "deepseek-lead"
@@ -148,7 +149,9 @@ def test_council_selective_retry_works_with_an_unconfirmed_provider_key_missing(
         command = [*flags[:2], "council"]
         opening = [*command, "run", "--question", "Which option?", "--option", "A", "--option", "B",
                    "--seat", f"lead=lead:{lead_model}", "--seat", f"peer=deepseek:{replacement.MODEL}",
-                   "--prompt-ballots", "--max-rounds", "2", "--review-between-rounds"]
+                   "--record", "--prompt-ballots"]
+        if owner_review:
+            opening.extend(("--max-rounds", "2", "--review-between-rounds"))
         with subprocess.Popen([entry, *opening], cwd=workspace, env=full_env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             try:
@@ -166,6 +169,7 @@ def test_council_selective_retry_works_with_an_unconfirmed_provider_key_missing(
         code, expired, out, err = replacement.invoke(entry, [*command, "show", identifier], env, workspace, 40)
         assert code == 0 and not expired, err
         state = json.loads(out)
+        assert "unconfirmed" in state, "A recorded Council must expose resumable starts after a process cut"
         pending = {row["seat"]: row for row in state["unconfirmed"]}
         assert set(pending) == {"lead", "peer"}
         resume = [*command, "resume", identifier]
@@ -186,7 +190,8 @@ def test_council_selective_retry_works_with_an_unconfirmed_provider_key_missing(
         )
         assert code == 0 and not expired and not script.failures, err
         memo = json.loads(out)
-        assert memo["status"] == "awaiting_owner" and memo["recommendation"] == "A" and memo["votes"] == {"A": 2, "B": 0}
+        assert memo["status"] == ("awaiting_owner" if owner_review else "advisory")
+        assert memo["recommendation"] == "A" and memo["votes"] == {"A": 2, "B": 0}
         assert [(row["seat"], row["attempt"]) for row in memo["seats"]] == [("lead", 2), ("peer", 2)]
         assert len(script.requests) == 4 and script.requests[-1]["body"]["model"] == lead_model
 

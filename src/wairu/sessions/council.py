@@ -2188,14 +2188,7 @@ async def deliberate(
         from wairu.sessions.council_sources import require_display_windows
 
         require_display_windows()
-    recorded_rounds = writer is not None and rounds > 1
-    owner_review = (
-        previous is not None or recorded_rounds or hold_read_timeouts or ballot_retry is not None
-        or evidence_requests or require_citations or review_between_rounds or pooled or profiled or workflow_owned or finding_owned
-        or blind_swarm is not None or (ordered and writer is not None)
-        or (quorum is not None and writer is not None)
-        or ((git_revisions or research_sources) and writer is not None) or private_call is not None or uses_darwin
-    )
+    owner_review = writer is not None
     pause_between_rounds = (
         False if profiled or workflow_owned or finding_owned
         else previous.opened.get("pause_between_rounds", review_between_rounds) if previous
@@ -2203,7 +2196,7 @@ async def deliberate(
     )
     stable_rounds = (generation_policy or {}).get("stop_after_stable_rounds", 0)
     if stable_rounds and (
-        not recorded_rounds or pause_between_rounds or profiled or workflow_owned or finding_owned
+        not owner_review or rounds < 2 or pause_between_rounds or profiled or workflow_owned or finding_owned
         or private_call or consultation or decision_method or ballot_retry or poll
     ):
         raise ValueError("Stable-round stopping requires an automatic recorded standalone voting council")
@@ -2337,7 +2330,6 @@ async def deliberate(
             if profiled or workflow_owned or finding_owned:
                 raise ValueError("Managed OpenRouter streams require a direct council opening")
             transport = MANAGED_OPENROUTER_STREAM_TRANSPORT
-        owner_review = True
         sort_brief_keys = True
     replay_only = previous is not None and (
         previous.needs_no_provider() or (stop_after_current_round and previous.ready_to_seal())
@@ -2421,7 +2413,7 @@ async def deliberate(
                 llm, [seat for seat in seats if seat.name in route_checks], live_facilitator if not source_refresh else None,
             )
             optional_destination = (
-                None if previous is None and ((recorded_rounds and not pause_between_rounds) or hold_read_timeouts)
+                None if previous is None and owner_review and not pause_between_rounds
                 and callable(getattr(llm, "preview_chat_destination", None)) else False
             )
             pinned = [

@@ -149,8 +149,8 @@ def test_automatic_council_stops_on_matching_sealed_rounds(workspace, monkeypatc
     assert export["stop_reason"] == memo["stop_reason"] and export["round_stability"] == {"round_count": 3}
 
 
-def open_args():
-    return [
+def open_args(*, owner_review=True):
+    seats = [
         "council",
         "run",
         "--question",
@@ -163,6 +163,11 @@ def open_args():
         "lead=alpha/one",
         "--seat",
         "reviewer=beta/two",
+    ]
+    if not owner_review:
+        return [*seats, "--record"]
+    return [
+        *seats,
         "--facilitator",
         "beta/mod",
         "--max-rounds",
@@ -774,13 +779,15 @@ def test_resume_at_a_durable_boundary_sends_only_outstanding_requests(
     assert sorted(sent(workspace)) == ["moderator", "one", "one", "two", "two"]
 
 
-@pytest.mark.parametrize("boundary", ["council.opened", "first-one", "votes-complete"])
-def test_resume_first_round_reaches_its_original_owner_boundary(workspace, monkeypatch, boundary):
-    with stopped_command(workspace, open_args(), boundary):
+@pytest.mark.parametrize("boundary", ["council.opened", "first-one", "votes-complete", "round.sealed"])
+@pytest.mark.parametrize("owner_review", [True, False], ids=["owner-review", "single-round"])
+def test_resume_first_round_reaches_its_original_owner_boundary(workspace, monkeypatch, boundary, owner_review):
+    with stopped_command(workspace, open_args(owner_review=owner_review), boundary):
         [record] = invoke(["council", "list"])
         identifier = record["id"]
         resume = ["council", "resume", identifier]
-        assert invoke(resume)["status"] == "running"
+        active_status = "awaiting_owner" if owner_review and boundary == "round.sealed" else "running"
+        assert invoke(resume)["status"] == active_status
         if boundary == "first-one":
             deadline = time.monotonic() + 8
             while True:
@@ -793,16 +800,20 @@ def test_resume_first_round_reaches_its_original_owner_boundary(workspace, monke
         invoke(resume, error="unconfirmed")
         assert [u["seat"] for u in display["unconfirmed"]] == ["lead"]
         args = [*resume, "--retry-unknown-at", str(display["through_seq"])]
-    if boundary == "votes-complete":
+    if boundary in {"votes-complete", "round.sealed"}:
         monkeypatch.setattr(
             print_cmd, "_create_llmcore", install_provider(workspace, offline=True)[0]
         )
     first = invoke(args)
-    assert first["status"] == "awaiting_owner" and first["boundary"]["round"] == 1
     assert sorted(sent(workspace)) == (
         ["one", "one", "two"] if boundary == "first-one" else ["one", "two"]
     )
     assert first == invoke(resume)
+    if not owner_review:
+        assert first["status"] == "advisory" and len(first["rounds"]) == 1
+        assert first == invoke(["council", "show", identifier])
+        return
+    assert first["status"] == "awaiting_owner" and first["boundary"]["round"] == 1
     end = invoke(
         [
             "council",

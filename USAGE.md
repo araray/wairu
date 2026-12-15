@@ -8126,7 +8126,9 @@ earlier objections.
 
 If the process stops, use `wairu council show "$id"` to inspect it. Use
 `wairu council resume "$id"` to finish the admitted round, including an
-interrupted opening round. This stops again at the next owner boundary.
+interrupted opening round. `--record` saves recovery state even for a single
+round. The command seals a finished single round or stops at the next review
+boundary when the run uses `--review-between-rounds`.
 When a submitted request has no recorded outcome, `show` lists each affected
 seat or facilitator and the current `through_seq`. To pay for another attempt
 for **all of those requests**, run `wairu council resume "$id"

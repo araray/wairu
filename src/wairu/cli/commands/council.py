@@ -1693,13 +1693,6 @@ async def consult_options(
         or (quorum is not None and any(key in quorum for key in DIVERSITY_MINIMA))
         or getattr(session, "_record_coding_turns", False) is True
     )
-    parent = (
-        review_owner(session)
-        if (recording and rounds > 1) or evidence_requests or require_citations or review_between_rounds or pooled
-        or order != "concurrent" or blind_swarm or quorum
-        or research_grants or hold_read_timeouts or any(item.engine == "darwin" for item in seats)
-        else (getattr(session, "llmcore_session_id", None) or "operator")
-    )
     if private_call:
         effect = private_call.effect
         if (private_call.resumed_from is not None or session is None or effect["parent"] != session.session_id
@@ -1711,7 +1704,7 @@ async def consult_options(
     elif policy:
         writer = JournalWriter(default_journal(), policy["workspace"], "local-cli", "council", pinned_council_id(evidence))
     elif recording:
-        writer = JournalWriter(default_journal(), str(Path.cwd().resolve()), parent, "council")
+        writer = JournalWriter(default_journal(), str(Path.cwd().resolve()), review_owner(session), "council")
     else:
         writer = None
     options_for_run = dict(
