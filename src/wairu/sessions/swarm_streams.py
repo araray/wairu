@@ -28,6 +28,7 @@ from wairu.sessions.coding_receipts import (
     GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION,
     GUARDED_WORKER_STEERING_TURN_VERSION,
     GUARDED_WORKER_STEERING_VERSIONS,
+    GUARDED_WORKER_WAKE_CONTEXT_TURN_VERSION,
     POOLED_CODING_RECEIPT_VERSION,
     CodingReceipts,
     UnsettledTurn,
@@ -442,6 +443,10 @@ class RecordedWorkerTurn(CodingReceipts):
         return (isinstance(self.worker.route, MemberRoute) and self.worker.engine is None
                 and self.opened.get("compaction", {}).get("direct_input_window_preflight") is True)
 
+    @property
+    def pin_wake_assignment(self) -> bool:
+        return "guarded_wake_context_version" in self.opened
+
     def _receipt_version(self):
         if isinstance(self.worker.route, CodingPool):
             return POOLED_CODING_RECEIPT_VERSION
@@ -495,6 +500,15 @@ class RecordedWorkerTurn(CodingReceipts):
         if kind == "turn.opened":
             version = guarded_worker_context_version(body)
             capped = body.get("version") == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION
+            pinned_wake = (
+                body.get("guarded_worker_context_version" if capped else "version")
+                == GUARDED_WORKER_WAKE_CONTEXT_TURN_VERSION
+            )
+            if pinned_wake != ("guarded_wake_context_version" in body) or (pinned_wake and (
+                not self._wake_step(0) or not self.worker.steering
+                or version not in (GUARDED_WORKER_FEEDBACK_TURN_VERSION, *GUARDED_WORKER_STEERING_VERSIONS)
+            )):
+                raise ValueError("Saved wake input requires an admitted guarded wake opening")
             cap_fields = ("pool_input_limit", "pool_input_policy", "guarded_worker_context_version")
             if any((key in body) != capped for key in cap_fields) or (capped and (
                 pool is None or not pool.destination_bindings() or self.worker.engine is not None
@@ -1234,6 +1248,9 @@ class RecordedWorkerTurn(CodingReceipts):
             if inherited:
                 version = GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION
                 context["inherited_operator_instructions"] = inherited
+        if guarded_context and require_guarded_feedback_input and self._wake_step(0):
+            context["guarded_wake_context_version"] = version
+            version = GUARDED_WORKER_WAKE_CONTEXT_TURN_VERSION
         if pool_input_limit:
             if not guarded_context or pool is None or not pool.destination_bindings():
                 raise ValueError("A native input cap requires a guarded Lite pool with pinned destinations")
@@ -1406,7 +1423,9 @@ class RecordedWorkerTurn(CodingReceipts):
             for previous, settled in sorted(self.steps.items()):
                 binding = self._step_inputs.get(previous)
                 # An opening composed entirely from steering is already pinned as the assignment.
-                if previous >= step or not binding or (previous == 0 and not self.opened["prompt"]):
+                if previous >= step or not binding or (previous == 0 and (
+                    self.pin_wake_assignment or not self.opened["prompt"]
+                )):
                     continue
                 actual, instructions = self._read_input(db, previous, binding)
                 if actual != binding:

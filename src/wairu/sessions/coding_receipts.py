@@ -256,6 +256,7 @@ GUARDED_WORKER_FEEDBACK_TURN_VERSION = 49
 GUARDED_WORKER_STEERING_TURN_VERSION = 50
 GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION = 51
 GUARDED_WORKER_CAPPED_POOL_TURN_VERSION = 52
+GUARDED_WORKER_WAKE_CONTEXT_TURN_VERSION = 56
 GUARDED_WORKER_STEERING_VERSIONS = (
     GUARDED_WORKER_STEERING_TURN_VERSION, GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION,
 )
@@ -267,7 +268,9 @@ GUARDED_WORKER_CONTEXT_VERSIONS = (
 def guarded_worker_context_version(opening):
     version = opening.get("version")
     if version == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION:
-        return opening.get("guarded_worker_context_version")
+        version = opening.get("guarded_worker_context_version")
+    if version == GUARDED_WORKER_WAKE_CONTEXT_TURN_VERSION:
+        return opening.get("guarded_wake_context_version")
     return version
 
 

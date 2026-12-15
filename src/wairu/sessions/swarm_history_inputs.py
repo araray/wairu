@@ -34,14 +34,26 @@ def _has_occurrences(db):
 
 def steered_opening_message(turn, messages, *, required=False):
     """Find the exact saved user message when steering supplied the entire turn."""
+    from wairu.sessions.coding_receipts import UnsettledTurn
+
     rows = []
     with turn.journal.transaction() as db:
         if _has_occurrences(db):
-            rows = db.execute("""SELECT DISTINCT x.query_id,x.query_digest FROM swarm_input_occurrences x
+            db.execute("BEGIN")
+            rows = db.execute("""SELECT DISTINCT x.query_id,x.query_digest,e.body AS attempt FROM swarm_input_occurrences x
                 JOIN swarm_deliveries d ON d.message=x.message AND d.generation=x.generation AND d.delivered=1
                 JOIN events e ON e.stream=x.turn AND e.seq=x.attempt AND e.kind='attempt.started'
                 WHERE x.turn=? AND x.session=? AND json_extract(e.body,'$.step')=0""",
                 (turn.id, turn.opened["llmcore_session_id"])).fetchall()
+            if turn.pin_wake_assignment and len(rows) == 1:
+                try:
+                    attempt = json.loads(rows[0]["attempt"])
+                    count = len(attempt["guarded_input"]["sequences"])
+                    proof = turn.trace_input_delivery(db, attempt, limit=count)
+                    if len(proof["entries"]) != count or any(row["state"] != "delivered" for row in proof["entries"]):
+                        raise ValueError("Incomplete wake delivery")
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise UnsettledTurn("worker_input_changed", "The saved wake input lost its delivery receipt") from exc
     if not rows and not required:
         return None
     if len(rows) == 1:
@@ -52,8 +64,6 @@ def steered_opening_message(turn, messages, *, required=False):
             if (message.role == "user" and isinstance(message.content, str) and message.content
                     and contract_digest({"text": message.content}) == query["query_digest"]):
                 return message
-    from wairu.sessions.coding_receipts import UnsettledTurn
-
     detail = ("The saved opening instruction differs from its delivery receipt" if rows
               else "The saved opening instruction is unavailable")
     raise UnsettledTurn("worker_input_changed", detail)

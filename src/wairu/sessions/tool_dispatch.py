@@ -5707,7 +5707,7 @@ class ToolDispatcher:
         if step and (receipts.guarded_feedback_context
                      or (isinstance(receipts, RecordedWorkerTurn) and receipts.direct_input_window)):
             task = receipts.opened.get("guarded_feedback_assignment", receipts.opened["prompt"])
-            steered = not task
+            steered = not task or (isinstance(receipts, RecordedWorkerTurn) and receipts.pin_wake_assignment)
             if steered:
                 from wairu.sessions.swarm_history_inputs import steered_opening_message
 

@@ -9,8 +9,10 @@ import pytest
 from typer.testing import CliRunner
 
 from tests.integration.test_shared_spending import (
+    DEEP,
     KIMI,
     _create_llmcore,
+    cli,
     create,
     make_guarded_swarm,
     routes,  # noqa: F401 - fixture dependency
@@ -275,6 +277,96 @@ async def test_wake_blocks_changed_history_and_preserves_budget_denial(pinned_ro
             {"generation": 1, "state": "budget_denied"}, {"generation": 2, "state": "delivered"},
         ]
         assert ledger.status(budget)["held"] == 0
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("retain", [True, False], ids=["default", "opt-out"])
+async def test_guarded_wake_retains_opening_instructions_in_worker_followup(pinned_routes, monkeypatch, retain):
+    from llmcore.memory.manager import MemoryManager
+
+    config, calls = pinned_routes
+    workspace, parent, journal = str(config.parent), "owner", default_journal()
+    evidence = "The release manifest identifies revision cobalt."
+    (config.parent / "evidence.txt").write_text(evidence + "\n")
+    if not retain:
+        with config.open("a") as stream:
+            stream.write("\n[wairu.protocol]\nretain_delivered_worker_steering=false\n")
+    calls.stream_workers = True
+    calls.usage_override = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
+
+    def worker_wires():
+        return [body["messages"] for _, body in calls if body["model"] == "kimi-fixture"]
+
+    def mandatory(messages):
+        return "\n".join([m["content"] for m in messages if m["role"] == "system"] + [messages[-1]["content"]])
+
+    prepare = MemoryManager.prepare_context
+    trimmed = set()
+
+    async def omit_optional_wake(manager, session, *args, **kwargs):
+        if len(worker_wires()) >= 2:
+            omitted = {message.id: False for message in session.messages if message.role == "user"
+                       and (FIRST in message.content or SECOND in message.content)}
+            trimmed.update(omitted)
+            kwargs["message_inclusion_map"] = {**(kwargs.get("message_inclusion_map") or {}), **omitted}
+        return await prepare(manager, session, *args, **kwargs)
+
+    monkeypatch.setattr(MemoryManager, "prepare_context", omit_optional_wake)
+
+    async def respond(payload, _default):
+        if payload["model"] == "kimi-fixture" and len(worker_wires()) == 2:
+            return {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "wake-source", "type": "function", "function": {
+                    "name": "read_file_lines", "arguments": '{"path":"evidence.txt"}',
+                },
+            }]}
+        return {"role": "assistant", "content": "Reviewed. GOAL_COMPLETE"}
+
+    calls.scripted_reply = respond
+    budget = create("0.001")
+    client = await _create_llmcore(config, "kimi", "kimi-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, journal, budget, parent, "kimi")
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, budget_id=budget, routes=[KIMI, DEEP], guarded_streams=True)
+        original = await swarm.run("source review", "Check {{item}}", ["alpha", "beta"], member_models=[KIMI, DEEP])
+        assert original["ok"], original
+        worker = original["members"][0]["agent_id"]
+        posted = [request_wake(journal, workspace, parent, worker, worker, 1, label, instruction)
+                  for label, instruction in (("first", FIRST), ("second", SECOND))]
+        woke = await swarm.accept_wake(posted[0]["id"])
+        assert woke["ok"], woke
+        assert all(read_wake(journal, workspace, parent, request["id"])["delivery"] == "delivered"
+                   for request in posted)
+        assert len(worker_wires()) == 3 and trimmed
+        for opening in worker_wires()[1:]:
+            assert mandatory(opening).count(FIRST) == mandatory(opening).count(SECOND) == 1
+        assert any(row["role"] == "tool" and evidence in row["content"] for row in worker_wires()[-1])
+
+        followup = "Verify the earlier reading against the next revision."
+        continued = await swarm.run(
+            "follow-up", "Check {{item}}", ["unrelated fresh review"], member_models=[DEEP],
+            resume_agent_ids={worker: followup},
+        )
+        assert continued["ok"], continued
+        assert continued["members"][0]["agent_id"] == worker
+        assert len(worker_wires()) == 4 and trimmed
+        wire = worker_wires()[-1]
+        optional = "\n".join(row["content"] or "" for row in wire[:-1] if row["role"] != "system")
+        assert FIRST not in optional and SECOND not in optional
+        guidance = mandatory(wire)
+        assert followup in guidance
+        assert guidance.count(FIRST) == guidance.count(SECOND) == int(retain)
+        if retain:
+            assert guidance.index(FIRST) < guidance.index(SECOND) < guidance.index(followup)
+        fresh = [body for _, body in calls if body["model"] == "deepseek-fixture"]
+        assert len(fresh) == 2 and "unrelated fresh review" in json.dumps(fresh[-1])
+        assert FIRST not in json.dumps(fresh[-1]) and SECOND not in json.dumps(fresh[-1])
+        timeline = cli(["swarm", "timeline", continued["batch_id"], "--member", "1"])
+        assert [row["inherited_operator_instruction_count"] for row in timeline["worker_events"]
+                if "inherited_operator_instruction_count" in row] == ([2] if retain else [])
+        assert FIRST not in json.dumps(timeline) and SECOND not in json.dumps(timeline)
     finally:
         await client.close()
 

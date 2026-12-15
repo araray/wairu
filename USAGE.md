@@ -4165,7 +4165,9 @@ A guarded Lite worker carries confirmed operator corrections into its next
 iteration or an approved follow-up of the same worker. The timeline shows
 the number of inherited corrections. Set
 `[wairu.protocol] retain_delivered_worker_steering = false` to disable this
-behavior for new turns.
+behavior for new turns. A guarded wake with feedback protection keeps the
+current wake assignment through its tool calls even with historical steering
+retention disabled. Peer observations in the wake remain evidence.
 
 Enter `/swarm timeline BATCH_ID [--member N]` from the lite composer. In AVUI,
 use the arrow keys and Enter to inspect a receipt, Tab to read the detail and
