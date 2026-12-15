@@ -37,11 +37,20 @@ class CouncilRetryView(Stack):
         rows = []
 
         def offer(request, through_seq, *, authorized=False, timeout=None):
-            sequence = request["started_seq"]
+            root_sequence = request["started_seq"]
             participant = plain_output(request["seat"] or "facilitator")
-            route = plain_output(starts.get(sequence, {}).get("requested") or "")
+            route = plain_output(starts.get(root_sequence, {}).get("requested") or "")
             verb = "Continue authorized retry for" if authorized else "Retry"
-            label = f"{verb} {participant} · request #{sequence} · attempt {request['attempt'] + 1}"
+            phase = request.get("phase") or {}
+            if phase.get("retryable"):
+                sequence = phase["started_seq"]
+                name = plain_output(phase["name"])
+                attempt = phase.get("phase_attempt", 1) + 1
+                label = f"{verb} {participant} · {name} · phase request #{sequence} · attempt {attempt}"
+            else:
+                sequence = root_sequence
+                scope = "whole seat" if phase else "request"
+                label = f"{verb} {participant} · {scope} #{sequence} · attempt {request['attempt'] + 1}"
             if route:
                 label += f" · {route}"
             args = [
@@ -52,7 +61,7 @@ class CouncilRetryView(Stack):
                 label += f" · read timeout {timeout}s"
             self.actions[sequence] = partial(self.close, shlex.join(args))
             rows.append({"id": sequence, "label": label})
-            if not authorized and request.get("read_timeout_override") is True:
+            if not authorized and not phase and request.get("read_timeout_override") is True:
                 key = f"timeout:{sequence}"
                 label = f"Extend HTTP read timeout for {participant} · request #{sequence}"
                 self.actions[key] = partial(self._edit_timeout, args, label)

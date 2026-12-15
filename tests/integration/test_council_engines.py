@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import threading
@@ -34,6 +35,8 @@ async def cut(self, command, kind, body, **options):
         assert any(e['kind'] == 'seat.returned' and e['body']['record']['seat'] == 'lite'
                    for e in self.journal.replay(self.workspace, self.category, self.id))
         Path('cut').write_text(self.id)
+        if os.isatty(1):
+            os.write(1, b'COUNCIL_FIXTURE_REACHED')
         await asyncio.Future()
     return sequence
 
@@ -42,6 +45,8 @@ def cut_settlement(guard, writer, start_seq, start_kind, *args):
     if boundary == 'settlement' and start_kind == 'seat.phase_started':
         assert saved
         Path('cut').write_text(writer.id)
+        if os.isatty(1):
+            os.write(1, b'COUNCIL_FIXTURE_REACHED')
         threading.Event().wait()
     return saved
 
@@ -73,13 +78,18 @@ main()
 @pytest.mark.parametrize("scenario", [
     "structured-ballot", "owner-retry", "transport-lost", "long-advice", "preserve-advice",
     "automatic-resume", "stream-resume", "settlement-resume", "fitted-ballot-resume", "phase-retry",
+    "terminal-automatic-resume", "terminal-settlement-resume", "terminal-phase-retry",
 ])
-def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_path, scenario):
+def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_path, scenario, monkeypatch):
     from llmcore.api import LLMCore
 
     from wairu.sessions.council_history import read_recorded_council_roster
     from wairu.sessions.trace_timeline import format_timeline
 
+    terminal = scenario.startswith("terminal-")
+    if terminal:
+        pytest.importorskip("avui")
+        scenario = scenario.removeprefix("terminal-")
     if not hasattr(LLMCore, "run_hosted_advice_engine"):
         pytest.skip("requires llmcore hosted Darwin")
     entry = Path(sys.executable).with_name("wairu")
@@ -137,6 +147,8 @@ def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_pat
     model = Model()
     with fixture.serve(model) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if terminal:
+            env.update(TERM="xterm-256color", LANG="C.UTF-8")
         if "PYTHONPATH" in os.environ:
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         config = Path(flags[1])
@@ -184,7 +196,53 @@ def test_mixed_engines_use_scoped_evidence_and_preserve_settled_siblings(tmp_pat
         assert roster["seats"][1]["engine_descriptor"]["context"] == "supplied_only"
         assert roster["seats"][1]["calls"] == 3 and roster["seats"][1]["ballots"] == 1
         launch += ["--expect-roster", roster["sha256"]]
-        if interrupt:
+        cut_env = None
+        if terminal and auto_resume:
+            cut_env = {**env, "COUNCIL_FIXTURE_CUT": "settlement" if scenario == "settlement-resume" else "cognitive.think"}
+        if terminal:
+            monkeypatch.syspath_prepend(str(Path(fixture.__file__).parent))
+            from replacement_interactive import Peer
+
+            run = ["--config", str(config), "run", "--engine", "lite", "--tui-backend", "avui", "--session", "owner"]
+            original = [sys.executable, "-B", "-c", _CUT] if cut_env else [str(entry)]
+            with Peer([*original, *run], cut_env or env, workspace, 80, tmp_path / "original.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send((shlex.join(["/council", *launch]) + "\r").encode())
+                if cut_env:
+                    peer.terminal(b"COUNCIL_FIXTURE_REACHED")
+                    council_id = (workspace / "cut").read_text()
+                    peer.kill()
+                else:
+                    peer.terminal(b"cognitive.think \xc2\xb7 phase request")
+                    peer.send(b"/quit\r")
+                    assert peer.process.wait(timeout=15) == 0
+                    [identity] = invoke("list")
+                    council_id = identity["id"]
+            record = invoke("show", council_id)
+            [pending] = record["unconfirmed"]
+            phase = pending["phase"]
+            before_resume = ["lite", "plan", "think"] if phase_retry else ["lite", "plan"]
+            assert sorted(model.calls) == before_resume
+            with Peer([str(entry), *run], env, workspace, 80, tmp_path / "recovery.log", screen=True) as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(f"/council resume {council_id}\r".encode())
+                recovery = peer.terminal(b"Council request recovery", b"Recommendation")
+                if phase_retry:
+                    assert recovery == b"Council request recovery"
+                    peer.visible("Council request recovery", "Retry darwin")
+                    assert f"cognitive.think · phase request #{phase['started_seq']}" in peer.screen.plain_text()
+                    peer.send(b"\r")
+                    peer.terminal(b"Council retry ready. Enter sends it.")
+                    assert sorted(model.calls) == before_resume
+                    assert invoke("show", council_id)["through_seq"] == record["through_seq"]
+                    peer.send(b"\r")
+                    peer.terminal(b"Recommendation")
+                else:
+                    assert recovery == b"Recommendation"
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=15) == 0
+            memo = invoke("show", council_id)
+        elif interrupt:
             boundary = {"settlement-resume": "settlement", "fitted-ballot-resume": "council.ballot"}.get(
                 scenario, "cognitive.think",
             )

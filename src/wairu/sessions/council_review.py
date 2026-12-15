@@ -1087,7 +1087,7 @@ class CouncilReview:
         if (self.pooled or self.managed_openrouter or (
             self.opened.get("budget_id") and (self.opened.get("generation_policy") or {}).get("verified_reply_max_bytes")
         )) and self.writer:
-            from wairu.sessions.openrouter_recovery import COUNCIL_PHASE_RETRY
+            from wairu.sessions.openrouter_recovery import COUNCIL_PHASE_RETRY, council_phase_retry
             from wairu.sessions.recorded_provider import provider_activity_fields, provider_outcomes_for_turn_in
 
             report["pending_round_charges"] = self._pending_charges()
@@ -1131,6 +1131,9 @@ class CouncilReview:
                                                   if key in activity})
                     if phase["seq"] in phase_retries:
                         item["phase"]["retry_authorized_at"] = phase_retries[phase["seq"]]
+                    elif charge and charge["state"] in {"started", "unknown"} and not charge.get("completion_saved"):
+                        if council_phase_retry(self, [item], phase["seq"], last["seq"], preview=True):
+                            item["phase"]["retryable"] = True
                     if charge and charge.get("completion_saved"):
                         item["completion_saved"] = True
         if pause:

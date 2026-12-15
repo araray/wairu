@@ -2198,7 +2198,7 @@ async def _continue_council(
                 for event in saved.pending_events()
             )
             if (saved.opened.get("budget_id") and (saved.opened.get("generation_policy") or {}).get("verified_reply_max_bytes")
-                    and not review_unknown and continuing_brief
+                    and continuing_brief
                     and ((control is None and saved.pause is None) or continuing_pause)):
                 from wairu.sessions.council_text_recovery import recover_council_replies
 
@@ -2207,7 +2207,7 @@ async def _continue_council(
                         private_call.require_current(db, writer.workspace)
 
                 await asyncio.to_thread(recover_council_replies, saved, check=check_authority)
-            if (managed_budget and not review_unknown and continuing_brief
+            if (managed_budget and continuing_brief
                     and ((control is None and saved.pause is None) or continuing_pause)):
                 from wairu.sessions.openrouter_recovery import recover_openrouter_council
 
@@ -3209,9 +3209,12 @@ def format_memo(report: dict) -> str:
                     lines.append("The phase is ready to start under the original admission.")
                 else:
                     command.extend(("--retry-unknown-at", str(report["through_seq"])))
-                    if phase:
+                    if phase and phase.get("retryable"):
                         command.extend(("--retry-request", str(phase["started_seq"])))
                         lines.append("Retry this phase using the saved replies from earlier phases.")
+                    elif phase:
+                        command.extend(("--retry-request", str(pending[0]["started_seq"])))
+                        lines.append("This retry starts the whole seat again.")
                     elif len(pending) == 1 and pending[0]["started_seq"] in held_reads:
                         command.extend(("--retry-request", str(pending[0]["started_seq"])))
                     else:

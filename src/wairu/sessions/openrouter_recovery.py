@@ -269,8 +269,8 @@ def _replayable_council_phases(ledger, budget, phases, seat, replacement=None):
     return replacement is None
 
 
-def council_phase_retry(review, pending, request, cursor):
-    """Authorize a replacement for the current unsaved phase of a pending seat."""
+def council_phase_retry(review, pending, request, cursor, *, preview=False):
+    """Build a replacement receipt only when the saved phase prefix can be replayed."""
     events = review.eligible_events()
     selected = next((row for row in events if row["seq"] == request and row["kind"] == "seat.phase_started"), None)
     if not selected or not selected["body"].get("budget_owner"):
@@ -283,6 +283,8 @@ def council_phase_retry(review, pending, request, cursor):
     from wairu.sessions.council_text_recovery import direct_phases_replayable, uses_direct_phase_replay
 
     if not seat or seat.get("engine") != "darwin" or not (seat.get("openrouter_quote") or uses_direct_phase_replay(seat)):
+        if preview:
+            return None
         raise ValueError("Select a phase from a recorded replayable Darwin seat")
     phases, authorization = council_phase_history(events, root)
     if authorization or not phases or phases[-1]["seq"] != request:
@@ -292,6 +294,8 @@ def council_phase_retry(review, pending, request, cursor):
     ledger = BudgetLedger(writer.journal, writer.workspace)
     replayable = _replayable_council_phases if seat.get("openrouter_quote") else direct_phases_replayable
     if not replayable(ledger, budget, phases, seat, request):
+        if preview:
+            return None
         raise ValueError("This phase cannot be retried. Its reply is saved or an earlier phase is unavailable.")
     body = selected["body"]
     return {
