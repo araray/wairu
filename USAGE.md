@@ -1,56 +1,51 @@
 # Wairu Usage Guide
 
-Complete reference for wairu's commands, REPL slash commands, tools, headless
-mode, execution engines, and configuration.
+[Documentation](docs/README.md) · [Manual](docs/MANUAL.md) · [FAQ](docs/FAQ.md) · [Cheat sheet](docs/CHEATSHEET.md) · [Printable card](docs/REFERENCE-CARD.md)
+
+This is the detailed operating reference for the source checkout. Examples
+use `wairu` or `wairu-next`. Both expose the same commands with
+[different defaults](docs/reference/cli.md#entry-points). Check the
+installed build with `wairu-next COMMAND --help` before scripting a preview
+feature. An instance and a model are separated by a colon. Replace uppercase
+placeholders with values from your configuration or the current run.
 
 ## Find what you need
 
-This file is the long-form reference. For a task, start with a shorter page:
-
-| I want to… | Read |
-|---|---|
-| Install, connect a provider, run a first task | [Getting started](docs/guides/getting-started.md) |
-| Understand how Wairu works | [Manual](docs/MANUAL.md) |
-| Look up a command, flag or exit code quickly | [Cheat sheet](docs/CHEATSHEET.md), [CLI reference](docs/reference/cli.md) |
-| Script Wairu or parse its output | [Automate Wairu](docs/guides/headless-automation.md), [headless output and exit codes](docs/reference/headless-output.md) |
-| Supervise Wairu from another agent | [AI agent operating guide](docs/AGENT_GUIDE.md) |
-| Resume, approve, steer or pause recorded work | [Recover a turn](docs/guides/recover-a-turn.md) |
-| Run reviewer swarms or a model council | [Swarm and Council](docs/guides/swarm-and-council.md) |
-| See context, usage and traces | [Inspect context and traces](docs/guides/inspect-context-and-traces.md) |
-| Configure profiles, keys and integrations | [Configuration](docs/reference/configuration.md), [Providers and secrets](docs/guides/providers-and-secrets.md), [Python API](docs/reference/python-api.md) |
-
-All guides and references are listed in the [documentation index](docs/README.md).
-When this file and `wairu-next COMMAND --help` disagree, the installed help is
-authoritative.
+| If you are here to… | Follow a guide | Jump to the details |
+|---|---|---|
+| Get a first answer | [Install](docs/guides/getting-started.md) · [Terminal](docs/guides/terminal.md) | [First run](#first-run) · [REPL](#repl-slash-commands) |
+| Fix a bug under supervision | [Worked example](docs/guides/verified-fix.md) | [Approval policy](#tool-approval-policy) · [Exit codes](#exit-codes) |
+| Reopen or diagnose a run | [Recovery](docs/guides/recover-a-turn.md) · [Inspect context](docs/guides/inspect-context-and-traces.md) | [Traces](#trace-inspection-and-context) · [Host](#clients-and-companion-hosts) |
+| Give a reviewer a specific role | [Persona workshop](docs/guides/personas.md) | [Catalog and invitations](#personas-and-conversation-participants) |
+| Split work across reviewers | [Swarm](docs/guides/swarm.md) | [Worker history](#swarm-assignments-and-worker-history) · [Worktrees](#worktree--isolated-git-assignments) |
+| Resolve a disagreement | [Council](docs/guides/council.md) · [Handoff](docs/guides/swarm-and-council.md) | [Decisions](#council-decisions-and-evidence) · [Recovery](#council-recovery-and-source-audits) |
+| Automate checks | [Python examples](docs/examples/README.md) · [CI](docs/guides/headless-automation.md) | [JSONL](docs/reference/headless-output.md) · [API](docs/reference/python-api.md) |
+| Work from a specification | [OpenSpec and Spec Kit](docs/guides/spec-workflows.md) | [Spec-driven workflows](#spec-driven-workflows) |
 
 ## Table of Contents
 
-1. [Getting Started](#getting-started)
-2. [Global Options](#global-options)
-3. [Commands](#commands)
-   - [run — interactive REPL](#run--interactive-repl)
-   - [fly — autonomous mode](#fly--autonomous-mode)
-   - [research — deep research](#research--deep-research)
-   - [workflow — typed Grimoire rituals](#workflow)
-   - [worktree — isolated Git assignments](#worktree--isolated-git-assignments)
-   - [goal](#goal) · [status](#status) · [config](#config) ·
-     [plugin](#plugin) · [mcp](#mcp) · [daemon](#daemon) · [init](#init)
-4. [REPL Slash Commands](#repl-slash-commands)
-5. [Headless / Scripting Mode](#headless--scripting-mode)
-6. [Execution Engines (lite vs darwin)](#execution-engines-lite-vs-darwin)
-7. [Plugin & Tool Catalog](#plugin--tool-catalog)
-8. [Personas & Skills](#personas--skills)
-9. [Long-Term Memory](#long-term-memory)
-10. [MCP: Client & Server](#mcp-client--server)
-11. [Multimodal I/O](#multimodal-io)
-12. [Content Moderation](#content-moderation)
-13. [Smart Model Router](#smart-model-router)
-14. [Project Intelligence & Hooks](#project-intelligence--hooks)
-15. [Configuration Reference](#configuration-reference)
-16. [Troubleshooting](#troubleshooting)
+**Use Wairu** · [Getting Started](#getting-started) ·
+[Global Options](#global-options) · [Commands](#commands) ·
+[REPL Slash Commands](#repl-slash-commands) ·
+[Headless / Scripting Mode](#headless--scripting-mode) · [Troubleshooting](#troubleshooting)
 
-Capabilities marked **opt-in** are disabled or conservative by default; you
-enable them per run, per session, or in `~/.config/wairu/config.toml`.
+**Commands by name** · [run](#run--interactive-repl) · [fly](#fly--autonomous-mode) ·
+[research](#research--deep-research) · [workflow](#workflow) · [worktree](#worktree--isolated-git-assignments) ·
+[goal](#goal) · [status](#status) · [config](#config) · [plugin](#plugin) ·
+[mcp](#mcp) · [daemon](#daemon) · [init](#init) · [All commands](docs/reference/commands.md)
+
+**Follow work** · [Coding turns and recovery](#coding-turns-and-recovery) ·
+[Swarm](#swarm-assignments-and-worker-history) · [Workspace changes and jobs](#workspace-changes-and-jobs) ·
+[Trace inspection and context](#trace-inspection-and-context) ·
+[Council](#council-decisions-and-evidence) · [Participants](#personas-and-conversation-participants) ·
+[Source audits](#council-recovery-and-source-audits) · [Clients](#clients-and-companion-hosts)
+
+**Extend and configure** · [Execution engines](#execution-engines-lite-vs-darwin) ·
+[Plugins and tools](#plugin--tool-catalog) · [Personas and skills](#personas--skills) ·
+[Long-term memory](#long-term-memory) · [MCP](#mcp-client--server) ·
+[Multimodal I/O](#multimodal-io) · [Moderation](#content-moderation) ·
+[Model router](#smart-model-router) · [Project intelligence and hooks](#project-intelligence--hooks) ·
+[Configuration](#configuration-reference) · [Spec-driven workflows](#spec-driven-workflows)
 
 ## Getting Started
 
@@ -67,12 +62,10 @@ the system keyring. Use `wairu auth list` in a shell or `/auth` in a conversatio
 to inspect the credential sources.
 
 ```bash
-export ANTHROPIC_API_KEY=sk-ant-...
-export OPENAI_API_KEY=sk-...
-export GOOGLE_API_KEY=...
-export DEEPSEEK_API_KEY=sk-...
-export OPENROUTER_API_KEY=sk-or-...
-# Ollama (local) needs no key; point at it with [llmcore.providers.ollama].
+# Use a configured instance. The keyring prompt hides the key.
+wairu auth add deepseek
+wairu auth list deepseek
+wairu status
 ```
 
 Inside Wairu, use `/auth session openrouter --env-file "/path/to/private.env" --env-var OPENROUTER_API_KEY_NEW`
@@ -105,6 +98,8 @@ wairu run --model deepseek:deepseek-chat             # interactive
 `--model INSTANCE:MODEL` selects the configured provider instance and the
 exact model in one value. `wairu-next` accepts the same commands with the NEXT
 default profile (see [CLI reference](docs/reference/cli.md#entry-points)).
+
+## Coding turns and recovery
 
 ### Dependent tool calls and local review swarms
 
@@ -1825,7 +1820,9 @@ acquisition. Set `WAIRU_JOURNAL_MAX_WRITE_WAIT_SECONDS` to change
 the total cap for the process. A value of `0` uses the fixed 7.5-second
 window. Operations with their own explicit timeout retain it.
 
-#### Local review workers
+## Swarm assignments and worker history
+
+### Local review workers
 
 In a Lite conversation, `/swarm Review the parser and formatter independently`
 enables swarm for that turn. The batch still goes through the usual approval
@@ -4737,6 +4734,8 @@ and original charge agree. If the paid request lost its reply, inspect the
 receipt before allowing another request with `/swarm resume BATCH_ID --member 1
 --retry-unknown`.
 
+## Workspace changes and jobs
+
 ### File revision checks
 
 Native `grep` searches live files and returns the revision, line and Unicode
@@ -5412,6 +5411,8 @@ Recorded headless JSONL emits `tool.shell_progress` during an approved local
 for supervised jobs. `output_basis` identifies the measurement. The stream
 reports the observation's elapsed time and shell state even during quiet
 periods. The final `tool.settled` frame reports the actual result.
+
+## Trace inspection and context
 
 ### Inspect a lite run offline
 
@@ -6436,6 +6437,8 @@ In AVUI, the slash menu completes flags and locally available preset names for
 `/swarm launch --model` or `/council run --seat reviewer=`, then type `?effort=`
 to browse supported effort levels for that route. Tab inserts the selection and
 preserves earlier arguments in the draft.
+
+## Council decisions and evidence
 
 ### Consult a model council
 
@@ -7653,6 +7656,8 @@ revision and role instructions alongside the explicitly chosen route.
 `/council roles --personas` lists the same choices in chat. A published
 edit or retirement blocks new admissions pinned to the earlier revision.
 
+## Personas and conversation participants
+
 ### Manage the persona catalog
 
 `wairu persona list` shows the effective built-in and user roles alongside
@@ -8094,6 +8099,8 @@ private findings. Readers stay inside the workspace, with the private
 journal and worker session store outside it. The run disables peer
 messaging, delegation, and steering. Launch a fresh review when a change to a pinned lesson
 blocks recovery.
+
+## Council recovery and source audits
 
 ### Resume a recorded council
 
@@ -14752,6 +14759,8 @@ prompt returns `_meta["wairu.dev/responseValidation"]` and sends the validated
 JSON or the validation failure as an assistant message. `resume` uses the
 schema already saved with the turn.
 
+## Clients and companion hosts
+
 ### Attach a companion client to a recorded turn
 
 Launch `wairu host` in the same workspace as a recorded turn. The process
@@ -14759,9 +14768,9 @@ accepts one JSON request per line on stdin and writes its reply on stdout.
 Use `--read-only` to inspect the workspace and pending proposals with
 approval and stop methods disabled.
 
-This Python client lists recorded turns, reads the latest turn's snapshot and
-prints the committed event headers after that snapshot. Save `next_after`
-as your cursor, and pass it as `after_seq` when you reconnect.
+This read-only client pages through the latest recorded transcript.
+Persist `next_after` after processing each page and pass it as `after_seq`
+when reconnecting. Starting at the snapshot tail would skip existing work.
 
 ```python
 import asyncio
@@ -14775,9 +14784,8 @@ async def inspect():
         latest = (await host.call("session.list", limit=1))["streams"]
         if latest:
             turn_id = latest[0]["id"]
-            snapshot = await host.call("session.load", turn_id=turn_id)
-            page = await host.call("session.read", turn_id=turn_id, after_seq=snapshot["through_seq"])
-            print(page)
+            async for page in host.transcript_pages(turn_id, limit=10):
+                print(turn_id, page["next_after"], page["turn_state"], len(page["records"]))
 
 
 asyncio.run(inspect())
@@ -15627,26 +15635,31 @@ Copy a link when you create it. A recipient can use it until it expires or
 you revoke it in **Share a record**. Stopping or restarting the bridge ends
 all its links.
 
+## Headless permissions and exit codes
+
 ### Tool approval policy
 
-There is no human to approve tools, so approval-gated tools
-(`requires_approval=True`) are decided by `--permission-mode`:
+Headless runs can wait for a reviewer. For a recorded Lite turn, use
+`--review-tools` and inspect `turn approval TURN_ID` from another terminal.
+Use `--review-only edit_file,run_command` with `--review-tools` to select
+specific tools for review. Check the remaining policy before assuming that
+every call will wait. [Walk through both decisions](docs/guides/verified-fix.md).
 
-| Mode | Behavior |
-|------|----------|
-| `default` | Approve tools that are low-risk **or** named in `--allowed-tools` |
-| `allow-low` | Approve only low-risk tools |
-| `deny-all` | Gated tools never run |
-| `approve-all` | Approve everything (trust the sandbox — CI use) |
+| Mode | What happens to approval-gated tools |
+|---|---|
+| `default` | Low-risk tools and those named in `--allowed-tools` can run |
+| `allow-low` | Low-risk tools and explicitly allowed names can run |
+| `deny-all` | Gated tools are excluded. Ungated readers remain available |
+| `approve-all` | Every available gated tool is approved. Use only where its full effects are acceptable |
+
+An allowance for `run_command` covers more than the specific check you
+requested. Approval settings do not isolate the process or prevent code
+from reaching a provider. Review the provider, workspace and catalog too.
 
 ```bash
-wairu -p "fix the lint errors" --allowed-tools run_command,write_file
 wairu -p "audit this repo" --permission-mode deny-all
-wairu -p "run the build" --permission-mode approve-all
+wairu-next --record-turn --review-tools -p "fix the lint errors"
 ```
-
-A denied tool does not crash the run — the model receives the standard "not
-approved" tool result and still produces a final answer.
 
 ### Exit codes
 
@@ -15663,6 +15676,7 @@ approved" tool result and still produces a final answer.
 | 8 | `incomplete` | The saved response is incomplete after reaching an output limit or returning blank at the tool round limit |
 | 9 | `required_check_failed` | A required local shell check lacks a qualifying successful exit |
 | 10 | `paused` | A recorded headless turn paused; continue with `--resume-turn TURN_ID` |
+| 11 | `required_edit_missing` | A required native edit is missing, reverted or superseded. Inspect `required_edits.missing` and `turn diff` |
 | 130 | `interrupted` or `cancelled` | Interrupted (Ctrl-C) or cancelled with `wairu turn cancel` |
 
 The [headless output reference](docs/reference/headless-output.md#exit-codes)
