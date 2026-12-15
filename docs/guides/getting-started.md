@@ -5,6 +5,47 @@ checkout.
 
 ## 1. Install
 
+### Release or linked source checkouts
+
+The released version is on PyPI. It needs Python 3.11 or newer:
+
+```sh
+python -m pip install wairu "namandu-llmcore[openai]"
+wairu --version
+```
+
+Each provider's SDK is an extra of `namandu-llmcore`; `openai` is the one
+used in the examples below.
+
+To work from the `main` branches instead, use the installer script. On
+Windows, run this from PowerShell with Python 3.11 or newer and Git
+available. If your GitHub access uses SSH, pass `--ssh`.
+
+```powershell
+py -3.11 .\scripts\install_next.py "C:\Dev\Wairu"
+& "C:\Dev\Wairu\.venv\Scripts\wairu-next.exe" --version
+```
+
+The script clones the `main` branches of Wairu, Confy, Grimoire, and llmcore
+from GitHub. It installs all four checkouts in editable mode in the
+destination's `.venv`. Run it again to fast-forward existing checkouts and
+refresh the environment. A clean Wairu checkout on the retired NEXT branch
+moves to `main` when its commits are already included there. The
+`openai` extra supplies the SDK used by OpenAI, DeepSeek, and Kimi. Pass
+`--llmcore-extras openai,anthropic` to include Anthropic or
+`--llmcore-extras=` for a base install.
+
+The installer checks the runtime APIs used by recorded turns, research,
+and personas before it prints the launcher path. If a branch is too
+old, the installer lists the missing capabilities. Use `--help` for the
+per-repository branch options. Some qualified and published checkouts
+report the same package versions, so the installer checks the actual
+capabilities. Use the pinned preview while the GitHub branches lack
+these APIs. [Build the pinned preview](../../deploy/README.md#install-the-pinned-preview)
+[Windows preview setup](../../deploy/README.md#windows-pinned-preview)
+
+### From an existing checkout
+
 Use the virtual environment you already have for Wairu. In the shared
 development workspace it is `/av/venvs/wairu`. Elsewhere, set
 `WAIRU_VENV` to a dedicated environment on your machine and create it with
@@ -42,19 +83,20 @@ wairu-next status
 
 ## 2. Connect a provider
 
-Pick one. Keys always come from the environment, the system keyring, or a
-dotenv file you name explicitly; never put them in the profile.
+Use a provider you have access to. Set its environment variable through
+your secret manager or use the hidden keyring prompt below. Keep secrets
+out of the command line, profile and shell history. Skip `auth add` if
+the provider is already configured.
 
 ```sh
-# Remote provider: export its key in this shell (placeholder value shown).
-export DEEPSEEK_API_KEY='sk-your-key-here'
+wairu-next auth add deepseek
 
 # Confirm Wairu sees it, then make one bounded test call.
 wairu-next auth list deepseek
 wairu-next status --check-provider deepseek --check-chat
 ```
 
-No key? The shipped default provider is local `ollama` at
+The shipped default provider is local `ollama` at
 `http://localhost:11434`. For any OpenAI-compatible gateway, run `/provider
 add` inside the terminal. Details: [Providers and secrets](providers-and-secrets.md).
 
@@ -94,6 +136,8 @@ reopened later with `wairu-next run --continue`.
 
 | I want to… | Read |
 |---|---|
+| Fix a small bug under supervision | [Verify a change](verified-fix.md) |
+| Explore the terminal | [A first session](terminal.md) |
 | Script Wairu or use it in CI | [Automate Wairu](headless-automation.md) |
 | Reopen interrupted or stuck work | [Recover a turn](recover-a-turn.md) |
 | Get several models to review a change | [Swarm and Council](swarm-and-council.md) |
