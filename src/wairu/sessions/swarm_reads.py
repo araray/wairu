@@ -28,7 +28,7 @@ WORKER_READ_PAGE = "wairu.swarm.read-page.v1"
 READ_PAGE_SIZE = 12
 
 
-def _read_page_receipt(inbox, page, feedback, *, committed):
+def _read_page_receipt(inbox, page, feedback, *, committed, checkout=None):
     rows = page.get("lines") if isinstance(page, dict) and "error" not in page else None
     if not rows or not page.get("revision") or not page.get("path"):
         return None
@@ -38,7 +38,7 @@ def _read_page_receipt(inbox, page, feedback, *, committed):
         source = workspace_path(page["path"])
     else:
         try:
-            source = Path(page["path"]).relative_to(inbox.workspace).as_posix()
+            source = Path(page["path"]).relative_to(checkout.root if checkout else inbox.workspace).as_posix()
         except ValueError:
             return None
     first, column = page["offset"], page.get("column_offset", 0)
@@ -51,6 +51,8 @@ def _read_page_receipt(inbox, page, feedback, *, committed):
     }
     if committed:
         body["committed_source"] = {key: page[key] for key in ("side", "commit", "blob")}
+    elif checkout is not None:
+        body.update(source_root=str(checkout.root), source_checkout=checkout.binding["assignment"])
     bound = getattr(inbox, "workflow_review_file", None) or {}
     if "workflow_git" in page or "git" in bound:
         expected = {key: bound["git"][key] for key in ("head", "blob")} if "git" in bound else None
@@ -67,7 +69,7 @@ def _read_page_receipt(inbox, page, feedback, *, committed):
 
 
 def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: str, results, messages,
-                  *, guarded=False, reader_tools=None) -> dict:
+                  *, guarded=False, reader_tools=None, checkout=None) -> dict:
     """Bind each readable page to the exact native message that carried it."""
     pending, archived, committed_feedback = {}, {}, []
     for result, message in zip(results, messages, strict=True):
@@ -92,7 +94,8 @@ def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: st
         records = []
         for index, page in pages:
             position = {} if index is None else {"range_index": index}
-            if record := _read_page_receipt(inbox, page, {**feedback, **position}, committed=committed):
+            if record := _read_page_receipt(inbox, page, {**feedback, **position}, committed=committed,
+                                            checkout=checkout):
                 records.append(record)
         if records:
             pending[message.id] = records
@@ -583,7 +586,7 @@ def _verify_feedback(receipt, content):
             raise ValueError("Archived worker feedback lacks its recorded range")
         page = pages[index]
         if (not isinstance(page, dict) or "error" in page or page.get("revision") != receipt["revision"]
-                or page.get("path") != str(Path(receipt["workspace"]) / receipt["source"])
+                or page.get("path") != str(Path(receipt.get("source_root", receipt["workspace"])) / receipt["source"])
                 or page.get("offset") != receipt["first"] or page.get("column_offset", 0) != receipt["first_column"]):
             raise ValueError("Archived worker range differs from its receipt")
     if not isinstance(page, dict) or not isinstance(page.get("lines"), list):

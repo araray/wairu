@@ -3964,6 +3964,16 @@ window, or `match` to find a case-insensitive literal in those lines. The
 result identifies the historical revision. It requires the current
 reader grant, and the timeline links it to the source receipt and cut.
 
+Set `recall_source_reads = true` under `[wairu.swarm_compaction]` to
+give a continued recorded Lite worker the `read_worker_history` tool.
+It lists the worker's own confirmed numbered reads from earlier work,
+with an optional workspace-relative `path` and the listing's `next_before`
+cursor. Pass a listed `receipt` with `line` or `byte_offset` to retrieve
+the exact rows or bytes. The saved revision identifies the original file
+even after the current file changes. Reopening requires the current read
+grant and the original source root. Each fresh worker starts with its own
+receipts. Read the current file before making an edit.
+
 Set `rolling_reopen_batch_reads = true` alongside `rolling_reopen_text_reads`
 to reopen a compacted `read_file_ranges` batch. Every path in the batch
 must remain within the worker's reader grants. For a batch selector,

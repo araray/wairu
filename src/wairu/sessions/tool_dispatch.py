@@ -3115,22 +3115,26 @@ class ToolDispatcher:
                 and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
                 and all(tool.name != SAVED_TEXT_READ_TOOL for tool, _ in entries))
 
-    def _saved_text_reader(self, receipts, entries):
+    def _saved_text_reader(self, receipts, entries, *, archive=False):
         policy = receipts.coding_rolling_policy if receipts else None
-        worker = isinstance(receipts, RecordedWorkerTurn) and worker_saved_text_enabled(receipts)
+        worker = isinstance(receipts, RecordedWorkerTurn) and (archive or worker_saved_text_enabled(receipts))
         if not receipts or not (worker or retains_whole_file_source(receipts)):
             return None
         from wairu.plugins.workspace import resolve_workspace_path
         from wairu.sessions.swarm_index import INDEX_READER, is_mounted_index_reader
+        from wairu.sessions.swarm_read_archive import READ_WORKER_HISTORY, WorkerReadArchive
 
-        if not self._can_bind_saved_text_reader(entries):
+        tool_name = READ_WORKER_HISTORY if archive else SAVED_TEXT_READ_TOOL
+
+        if (not self._can_bind_saved_text_reader(entries)
+                or (archive and any(tool.name == tool_name for tool, _ in entries))):
             if worker or saved_text_reads_enabled(policy):
                 raise UnsettledTurn("saved_text_reader_unavailable", "Saved text requires the direct native file reader without hooks")
             return None
         reader_types = {} if worker else {"read_file": _is_builtin_whole_file_reader}
         if worker or saved_numbered_reads_enabled(policy):
             reader_types["read_file_lines"] = _is_builtin_file_reader
-        if worker_saved_batch_reads_enabled(receipts) or saved_batch_reads_enabled(policy):
+        if archive or worker_saved_batch_reads_enabled(receipts) or saved_batch_reads_enabled(policy):
             reader_types["read_file_ranges"] = _is_builtin_range_reader
         readers = {}
         for name, is_direct in reader_types.items():
@@ -3169,7 +3173,8 @@ class ToolDispatcher:
                 )
             reader, source = readers.get(name, (None, None))
             if (reader is None or self._session_id != session or not self._is_tool_allowed(name)
-                    or not self._is_tool_allowed(SAVED_TEXT_READ_TOOL) or reader.execution_target == "remote"
+                    or not self._is_tool_allowed(tool_name) or reader.execution_target == "remote"
+                    or (archive and not self._tool_is_advertisable(reader))
                     or (source is None and next((tool for tool in self._tools if tool.name == name), None) is not reader)
                     or (source is not None and (source not in self._sources or source.direct_handler(name) is not reader.handler))
                     or not reader_types[name](reader)
@@ -3192,7 +3197,7 @@ class ToolDispatcher:
             if saved_text_reads_enabled(policy):
                 raise UnsettledTurn("saved_text_reader_unavailable", "The saved and live file readers require the active persona grant")
             return None
-        return SavedTextReader(receipts, allowed)
+        return WorkerReadArchive(receipts, allowed) if archive else SavedTextReader(receipts, allowed)
 
     def _saved_command_reader(self, receipts, entries):
         if not receipts or not saved_commands_enabled(receipts.coding_rolling_policy):
@@ -3979,8 +3984,15 @@ class ToolDispatcher:
         output_reader = None if planning else self._output_reader(receipts, tool_entries)
         if output_reader:
             tool_entries.append((output_reader.definition(), None))
+        history_reader = None
+        if worker_turn and "worker_read_archive_through" in worker_turn.opened and (
+            worker_turn.iteration or worker_turn.worker.forked
+        ):
+            history_reader = self._saved_text_reader(worker_turn, tool_entries, archive=True)
         if saved_reader := self._saved_text_reader(receipts, tool_entries):
             tool_entries.append((saved_reader.definition(), None))
+        if history_reader:
+            tool_entries.append((history_reader.definition(), None))
         if not planning and (command_reader := self._saved_command_reader(receipts, tool_entries)):
             tool_entries.append((command_reader.definition(), None))
         mcp_reader = None
@@ -5472,7 +5484,9 @@ class ToolDispatcher:
                     from wairu.sessions.swarm_index import INDEX_READER
                     from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_SEARCHES
 
-                    recheck = {SAVED_TEXT_READ_TOOL}
+                    from wairu.sessions.swarm_read_archive import READ_WORKER_HISTORY
+
+                    recheck = {SAVED_TEXT_READ_TOOL, READ_WORKER_HISTORY}
                     if not any(call["name"] in WORKTREE_EDITS | {PATCH_FILES} for call in tool_calls):
                         recheck |= WORKTREE_SEARCHES | {INDEX_READER}
                     reads = [(call, result) for call, result in zip(tool_calls, round_results, strict=True)
@@ -7043,18 +7057,21 @@ class ToolDispatcher:
     async def _verify_worker_read_feedback(self, turn, step, entries, calls, results, *, guarded, checkout=None):
         from wairu.plugins.builtin.files import FilesPlugin
         from wairu.sessions.swarm_index import INDEX_READER, is_mounted_index_reader
+        from wairu.sessions.swarm_read_archive import READ_WORKER_HISTORY, WorkerReadArchive
         from wairu.sessions.swarm_worktrees import WORKTREE_SEARCHES
 
         numbered_reads = []
         for call, result in zip(calls, results, strict=True):
             key = turn.call_key(step, call["id"])
             name = call["name"]
-            if name == SAVED_TEXT_READ_TOOL and worker_saved_text_enabled(turn):
+            if ((name == SAVED_TEXT_READ_TOOL and worker_saved_text_enabled(turn))
+                    or (name == READ_WORKER_HISTORY and "worker_read_archive_through" in turn.opened)):
                 if not result["success"]:
                     continue
                 definition, source = self._resolve_tool(name, entries)
                 reader = getattr(getattr(definition, "handler", None), "__self__", None)
-                if (source is not None or type(reader) is not SavedTextReader or reader.turn is not turn
+                expected_reader = WorkerReadArchive if name == READ_WORKER_HISTORY else SavedTextReader
+                if (source is not None or type(reader) is not expected_reader or reader.turn is not turn
                         or not self._is_tool_allowed(name)):
                     raise UnsettledTurn("contract_changed", "The historical worker reader grant changed")
                 current = await execute_tool(definition, call["arguments"])

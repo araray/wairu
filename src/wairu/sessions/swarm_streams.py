@@ -499,6 +499,12 @@ class RecordedWorkerTurn(CodingReceipts):
             raise ValueError("Invalid buffered worker retry authorization")
         if kind == "turn.opened":
             version = guarded_worker_context_version(body)
+            archive = body.get("worker_read_archive_through")
+            recall_reads = self.worker.engine is None and (body.get("compaction") or {}).get("recall_source_reads") is True
+            if recall_reads != ("worker_read_archive_through" in body) or (recall_reads and (
+                type(archive) is not int or not 0 <= archive < 2**63
+            )):
+                raise ValueError("Invalid saved worker read archive cursor")
             capped = body.get("version") == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION
             pinned_wake = (
                 body.get("guarded_worker_context_version" if capped else "version")
@@ -1220,6 +1226,10 @@ class RecordedWorkerTurn(CodingReceipts):
         if self.worker.compaction or inherit_steering:
             from wairu.sessions.coding_handoff import handoff_pin
             from wairu.sessions.swarm_history_inputs import earlier_operator_instructions
+            from wairu.sessions.swarm_read_archive import archive_cursor
+
+            policy = (self.worker.compaction or {}).get("policy", {})
+            recall_reads = self.worker.engine is None and policy.get("recall_source_reads") is True
 
             def read_context(db):
                 pin = handoff_pin(db, self.workspace, self.parent, self.worker.session) if self.worker.compaction else None
@@ -1232,9 +1242,9 @@ class RecordedWorkerTurn(CodingReceipts):
             def read():
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    return read_context(db)
+                    return (*read_context(db), archive_cursor(db) if recall_reads else None)
 
-            pin, inherited = await asyncio.to_thread(read)
+            pin, inherited, archive = await asyncio.to_thread(read)
 
             def admit(db):
                 if read_context(db) != (pin, inherited):
@@ -1245,6 +1255,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 context["compaction"] = self.worker.compaction["policy"]
             if pin:
                 context["history_handoff"] = pin
+            if archive is not None:
+                context["worker_read_archive_through"] = archive
             if inherited:
                 version = GUARDED_WORKER_INHERITED_STEERING_TURN_VERSION
                 context["inherited_operator_instructions"] = inherited
@@ -1921,7 +1933,8 @@ class RecordedWorkerTurn(CodingReceipts):
         for retry in (True, False):
             try:
                 pending = prepare_reads(self.worker, self.worker.session, request, results, feedback,
-                                        guarded=True, reader_tools=observe)
+                                        guarded=True, reader_tools=observe,
+                                        checkout=self.worker.checkout if "worker_read_archive_through" in self.opened else None)
                 return [messages[0], *feedback], pending
             except sqlite3.OperationalError as exc:
                 if not _is_contention(exc):
