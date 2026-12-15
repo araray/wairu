@@ -602,6 +602,7 @@ warn_usd = 0.0
 # continuation_threshold_tokens = 6000  # default for managed Lite writers with literal compaction; false uses the route watermark only
 # rolling_reopen_text_reads = true  # reopen exact numbered results from the active worker turn
 # recall_source_reads = true  # recall verified source pages from earlier work by the same recorded Lite worker
+# recall_search_hits = true  # reopen earlier keyword excerpts under the worker's active code index grant
 # rolling_reopen_batch_reads = true # also reopen read_file_ranges feedback from the active worker turn
 # rolling_reopen_partial_batches = false # require all archived batch ranges to succeed
 # rolling_reopen_batch_bytes = false    # restrict indexed reads to whole numbered rows

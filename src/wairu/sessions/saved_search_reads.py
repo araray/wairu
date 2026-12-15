@@ -45,7 +45,6 @@ def _search_hits(turn, step, call_id):
     if (saved.get("executed") is not True or execution.get("success") is not True
             or name not in ARCHIVED_SEARCH_TOOLS
             or not isinstance(report, dict) or report.get("status") != "success"
-            or not isinstance(rows := report.get("results"), list) or not 1 <= len(rows) <= MAX_SEARCH_RECEIPT_HITS
             or (receipt := turn.result_sequences.get(key)) is None):
         return
     if name == INDEX_READER:
@@ -53,7 +52,17 @@ def _search_hits(turn, step, call_id):
             return
     elif execution.get("workspace_search") is not True or worker_saved_text_enabled(turn):
         return
-    root = PurePath(saved_text_root(turn))
+    for rank, row in verified_search_excerpts(report, saved_text_root(turn)):
+        selector = contract_digest({"turn": turn.id, "receipt": receipt, "rank": rank, "kind": "saved_search"})[:32]
+        yield rank, selector, receipt, row
+
+
+def verified_search_excerpts(report, source_root):
+    """Keep original ranks while checking exact excerpt and file revision pointers."""
+    rows = report.get("results")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_SEARCH_RECEIPT_HITS:
+        return
+    root = PurePath(source_root)
     for rank, row in enumerate(rows, 1):
         if not search_excerpt_is_deferable(row):
             continue
@@ -65,8 +74,7 @@ def _search_hits(turn, step, call_id):
             continue
         if row["next_read"].get("path") != str(root / path):
             continue
-        selector = contract_digest({"turn": turn.id, "receipt": receipt, "rank": rank, "kind": "saved_search"})[:32]
-        yield rank, selector, receipt, row
+        yield rank, row
 
 
 def search_archive_refs(turn, step, call_id, allowed):

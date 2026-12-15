@@ -164,37 +164,44 @@ def is_mounted_index_reader(definition, checkout):
             and getattr(definition.handler.__self__.source_view, "checkout", None) is checkout)
 
 
+def verified_review_search_in(db, turn, starts, batch, sequence):
+    """Bind earlier search evidence to its native call and admitted index."""
+    from wairu.sessions.swarm_timeline import require_worker_result_admission
+    from wairu.sessions.tool_inventory_receipts import _event_body, verified_tool_result_in
+
+    metadata, step, call, result = verified_tool_result_in(db, turn, sequence)
+    require_worker_result_admission(db, turn, starts, sequence)
+    key = turn.call_key(step, call["id"])
+    report = result.get("result")
+    proof = {MOUNTED_SEARCH_PROOF: True} if turn.worker.checkout else {"local_read": True}
+    if (call["name"] != INDEX_READER or metadata["state"] != "succeeded"
+            or turn.effects.get(key, {}).get("proof") != proof
+            or not isinstance(report, dict) or report.get("status") != "success"):
+        raise ValueError("Choose a successful native search_review_index result receipt.")
+    opening = db.execute(
+        "SELECT kind, body, digest FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (batch,),
+    ).fetchone()
+    grant = reviewed_index(_event_body(opening, label="swarm admission"))
+    if grant is None or any(report.get(field) != value for field, value in grant.items()):
+        raise ValueError("The search report differs from the swarm's admitted index.")
+    assignment = turn.worker.checkout.binding["assignment"] if turn.worker.checkout else None
+    if report.get("worktree") != assignment or report.get("query") != call["arguments"].get("query"):
+        raise ValueError("The search report differs from its recorded tool call.")
+    return report, grant, step, metadata
+
+
 def recorded_search_receipt(journal, directory: Path, batch, turn_id, sequence):
     """Reopen one settled, native keyword search without running the index again."""
     from wairu.sessions.code_search_receipt import code_search_receipt
     from wairu.sessions.journal import UninitializedJournal
-    from wairu.sessions.swarm_timeline import require_worker_result_admission, resolve_worker_tool_turn_in
-    from wairu.sessions.tool_inventory_receipts import _event_body, verified_tool_result_in
+    from wairu.sessions.swarm_timeline import resolve_worker_tool_turn_in
 
     workspace, batch, turn_id = str(directory), UUID(batch).hex, UUID(turn_id).hex
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
             turn, starts = resolve_worker_tool_turn_in(journal, db, workspace, batch, turn_id)
-            metadata, step, call, result = verified_tool_result_in(db, turn, sequence)
-            require_worker_result_admission(db, turn, starts, sequence)
-            key = turn.call_key(step, call["id"])
-            report = result.get("result")
-            proof = {MOUNTED_SEARCH_PROOF: True} if turn.worker.checkout else {"local_read": True}
-            if (call["name"] != INDEX_READER or metadata["state"] != "succeeded"
-                    or turn.effects.get(key, {}).get("proof") != proof
-                    or not isinstance(report, dict) or report.get("status") != "success"):
-                raise ValueError("Choose a successful native search_review_index result receipt.")
-            opening = db.execute(
-                "SELECT kind, body, digest FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'",
-                (batch,),
-            ).fetchone()
-            grant = reviewed_index(_event_body(opening, label="swarm admission"))
-            if grant is None or any(report.get(field) != value for field, value in grant.items()):
-                raise ValueError("The search report differs from the swarm's admitted index.")
-            assignment = turn.worker.checkout.binding["assignment"] if turn.worker.checkout else None
-            if report.get("worktree") != assignment or report.get("query") != call["arguments"].get("query"):
-                raise ValueError("The search report differs from its recorded tool call.")
+            report, _, _, metadata = verified_review_search_in(db, turn, starts, batch, sequence)
             row = db.execute("SELECT at FROM events WHERE stream=? AND seq=?", (turn_id, sequence)).fetchone()
             observed_at = datetime.fromisoformat(row["at"])
             elapsed_ms = metadata.get("effect_to_result_us", 0) // 1000

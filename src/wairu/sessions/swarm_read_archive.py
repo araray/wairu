@@ -30,6 +30,22 @@ def archive_cursor(db):
     return db.execute("SELECT coalesce(max(seq), 0) FROM swarm_file_reads").fetchone()[0]
 
 
+def archive_positions(db, turn):
+    """Resolve the exact source sessions and generation ceilings in this continuation."""
+    worker = turn.worker
+    manifest = db.execute(
+        "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (worker.batch,),
+    ).fetchone()
+    lineage = _worker_lineage(db, worker, json.loads(manifest["body"]))
+    positions = [
+        [previous.batch, previous.member, successor.source["history"]["session_id"], successor.source["generation"]]
+        for previous, successor in pairwise(lineage)
+    ]
+    if turn.iteration:
+        positions.append([worker.batch, worker.member, worker.session, worker.generation])
+    return positions
+
+
 class WorkerReadArchive:
     def __init__(self, turn, allowed):
         self.turn = turn
@@ -55,19 +71,10 @@ class WorkerReadArchive:
         )
 
     def _rows(self, db, *, before, path, receipt):
-        turn, worker = self.turn, self.turn.worker
+        turn = self.turn
         if not turn.opened["worker_read_archive_through"] or not _read_table(db, "swarm_read_feedback"):
             return []
-        manifest = db.execute(
-            "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (worker.batch,),
-        ).fetchone()
-        lineage = _worker_lineage(db, worker, json.loads(manifest["body"]))
-        positions = [
-            [previous.batch, previous.member, successor.source["history"]["session_id"], successor.source["generation"]]
-            for previous, successor in pairwise(lineage)
-        ]
-        if turn.iteration:
-            positions.append([worker.batch, worker.member, worker.session, worker.generation])
+        positions = archive_positions(db, turn)
         if not positions:
             return []
         return db.execute(

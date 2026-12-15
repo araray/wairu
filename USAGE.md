@@ -3974,6 +3974,15 @@ even after the current file changes. Reopening requires the current read
 grant and the original source root. Each fresh worker starts with its own
 receipts. Read the current file before making an edit.
 
+For workers with a pinned keyword index, `recall_search_hits = true`
+under the same section enables `read_worker_search`. It lists the
+continuing worker's earlier settled searches. Use `path` to filter or
+`before` with the listing's `next_before` cursor. Pass a search `receipt`
+to see its authorized hits in their original rank order. Pass the receipt
+and `rank` with optional byte `offset` and `limit` to get the exact
+historical excerpt. The current index and numbered reader grants apply.
+This setting can be used independently of `recall_source_reads`.
+
 Set `rolling_reopen_batch_reads = true` alongside `rolling_reopen_text_reads`
 to reopen a compacted `read_file_ranges` batch. Every path in the batch
 must remain within the worker's reader grants. For a batch selector,

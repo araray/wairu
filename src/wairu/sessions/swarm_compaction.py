@@ -52,6 +52,11 @@ def _base_policy(settings):
         raise ValueError("recall_source_reads requires a boolean and a Swarm compaction mode")
     if recall:
         policy["recall_source_reads"] = True
+    recall_search = settings.get("recall_search_hits", False)
+    if type(recall_search) is not bool or (recall_search and policy is None):
+        raise ValueError("recall_search_hits requires a boolean and a Swarm compaction mode")
+    if recall_search:
+        policy["recall_search_hits"] = True
     reopen_batches = settings.get("rolling_reopen_batch_reads", False)
     if type(reopen_batches) is not bool or (reopen_batches and not reopen):
         raise ValueError("rolling_reopen_batch_reads requires a boolean and rolling_reopen_text_reads")
