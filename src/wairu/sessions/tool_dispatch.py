@@ -5359,10 +5359,7 @@ class ToolDispatcher:
             historical_worktree_feedback = bool(
                 worker_turn and worker_turn.worker.checkout and cached and _round < saved_worker_step
             )
-            if worker_turn and cached and not recovered and not historical_worktree_feedback:
-                await self._verify_worktree_read_remainder(
-                    worker_turn, _round, tool_calls, tool_entries, round_options["advertised_names"],
-                )
+            recover_worktree_reads = bool(worker_turn and cached and not recovered and not historical_worktree_feedback)
             with (
                 provider_tool_scope(
                     tool_route, guarded=self._spend_guard is not None,
@@ -5375,7 +5372,8 @@ class ToolDispatcher:
                     tool_calls, tool_entries, receipts=receipts, step=_round,
                     moderation_reason=moderation_reason, swarm_retry=swarm_retry,
                     question_prompt=question_prompt, native_read_advice_version=native_read_advice_version,
-                    verifier_preflight=verifier_preflight, **round_options,
+                    verifier_preflight=verifier_preflight, recover_worktree_reads=recover_worktree_reads,
+                    **round_options,
                 )
             if worker_turn and worker_turn.workflow_review_source_changed():
                 return ToolTurnResult(
@@ -7238,8 +7236,6 @@ class ToolDispatcher:
         )
 
     async def _verify_worktree_read_remainder(self, turn, step, calls, entries, advertised):
-        if not turn.recoverable_worktree_edits(step, require_read_remainder=True):
-            return
         saved, remaining = [], set()
         for call in calls:
             key = turn.call_key(step, call["id"])
@@ -7402,7 +7398,7 @@ class ToolDispatcher:
     async def _run_tool_step(
         self, calls, entries, *, receipts, step, moderation_reason, swarm_retry, question_prompt,
         advertised_names, tools_executed, pending_approvals, native_read_advice_version=None,
-        verifier_preflight=False,
+        verifier_preflight=False, recover_worktree_reads=False,
     ):
         async def invoke(group, executed, pending):
             options = {"advertised_names": advertised_names, "tools_executed": executed, "pending_approvals": pending}
@@ -7419,6 +7415,19 @@ class ToolDispatcher:
             if moderation_reason is not None:
                 return await self._moderation_blocked_round(group, moderation_reason)
             return await self._execute_tool_round(group, entries, **options)
+
+        if recover_worktree_reads and receipts.recoverable_worktree_edits(step, require_read_remainder=True):
+            from wairu.sessions.swarm_worktrees import WORKTREE_NUMBERED_READS
+
+            read_start = next(
+                index for index, call in enumerate(calls)
+                if call["name"] in WORKTREE_NUMBERED_READS and receipts.call_key(step, call["id"]) not in receipts.results
+            )
+            # Reconcile any pending edit before validating the images the remaining reads depend on.
+            results = await invoke(calls[:read_start], tools_executed, pending_approvals)
+            await self._verify_worktree_read_remainder(receipts, step, calls, entries, advertised_names)
+            results.extend(await invoke(calls[read_start:], tools_executed, pending_approvals))
+            return results
 
         if (
             not self.coding_loop or len(calls) < 2 or moderation_reason is not None

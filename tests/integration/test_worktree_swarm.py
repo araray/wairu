@@ -1761,6 +1761,8 @@ def test_resume_lite_single_file_edits(tmp_path, case):
 @pytest.mark.parametrize("case", [
     "read-first", "read-last", "batch-range", "write-before-result", "read-drift", "interrupted-write-read-drift", "budgeted",
     "trailing-line", "trailing-range", "trailing-drift", "trailing-cut-after-drift",
+    "trailing-write", "trailing-write-range", "trailing-write-unapplied", "trailing-write-prior-drift",
+    "trailing-write-two-cuts",
 ])
 def test_resume_a_mixed_read_and_edit_round(tmp_path, case):
     from benchmarks import replacement as fixture
@@ -1779,15 +1781,24 @@ def test_resume_a_mixed_read_and_edit_round(tmp_path, case):
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
 
     trailing = case.startswith("trailing-")
-    batch_read = case in {"batch-range", "trailing-range"}
+    trailing_write = case.startswith("trailing-write")
+    batch_read = case in {"batch-range", "trailing-range", "trailing-write-range"}
+    unapplied = case == "trailing-write-unapplied"
+    prior_drift = case == "trailing-write-prior-drift"
     read_path = "target.txt" if trailing or case == "read-last" else "source.txt"
     read = (("read", "read_file_ranges", {"ranges": [{"path": read_path, "offset": 1, "limit": 1}]})
             if batch_read else ("read", "read_file_lines", {"path": read_path}))
     edit = "edit", "patch_file", {"path": "target.txt", "old_string": "original", "new_string": "updated",
                                     "expected_revision": byte_revision(before)}
+    if case == "trailing-write-range":
+        edit = "edit", "edit_file", {"path": "target.txt", "edits": [{"old": "original", "new": "updated"}],
+                                       "expected_revision": byte_revision(before)}
     calls = [edit, read] if read_path == "target.txt" else [read, edit]
-    drift = case in {"read-drift", "interrupted-write-read-drift", "trailing-drift", "trailing-cut-after-drift"}
-    interrupt_write = case in {"write-before-result", "interrupted-write-read-drift"}
+    if prior_drift:
+        calls.insert(0, ("source-read", "read_file_lines", {"path": "source.txt"}))
+    target_drift = case in {"trailing-drift", "trailing-cut-after-drift"}
+    drift = target_drift or prior_drift or case in {"read-drift", "interrupted-write-read-drift"}
+    interrupt_write = trailing_write or case in {"write-before-result", "interrupted-write-read-drift"}
 
     class Writer:
         def __init__(self):
@@ -1796,7 +1807,7 @@ def test_resume_a_mixed_read_and_edit_round(tmp_path, case):
         def answer(self, body):
             if len(self.requests) == 1:
                 return calls
-            assert not drift and len(self.requests) == 2
+            assert not (drift or unapplied) and len(self.requests) == 2
             messages = body["messages"]
             replies = [row["tool_call_id"] for row in messages if row["role"] == "tool"]
             assert replies == [call_id for call_id, _, _ in calls]
@@ -1834,17 +1845,19 @@ def test_resume_a_mixed_read_and_edit_round(tmp_path, case):
 
         assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "target.txt")["assignment"]
         budget = None
-        if case in {"budgeted", "trailing-range"}:
+        if case in {"budgeted", "trailing-range", "trailing-write-range"}:
             budget = run("budget", "create", "--usd", "1", "--max-output-tokens", "320")["budget_id"]
         if case == "trailing-range":
             cut = {"CUT_LOCAL_READ_EFFECT": "read"}
+        elif unapplied:
+            cut = {"CUT_SINGLE_EDIT_ADMISSION": "1"}
         elif interrupt_write:
             cut = {"CUT_SINGLE_EDIT_WRITE": "1"}
         else:
             cut = {"CUT_SINGLE_EDIT_RESULT": "edit" if trailing else calls[-1][0]}
         run("swarm", "run", "--task", "Update the target and check the source.", "--model", f"deepseek:{fixture.MODEL}",
             "--worktree", f"1={assignment}", *(("--budget", budget) if budget else ()), cut=cut, status=-signal.SIGKILL)
-        assert len(script.requests) == 1 and (checkout / "target.txt").read_bytes() == after
+        assert len(script.requests) == 1 and (checkout / "target.txt").read_bytes() == (before if unapplied else after)
         [batch] = run("swarm", "list")
         recovery = run("swarm", "recovery", batch["id"])
         [worker] = recovery["workers"]
@@ -1865,16 +1878,23 @@ def test_resume_a_mixed_read_and_edit_round(tmp_path, case):
                 cut={"DRIFT_BEFORE_TRAILING_READ": "1", "CUT_SINGLE_EDIT_RESULT": "read"})
             generation = "2"
             assert len(script.requests) == 1
+        elif case == "trailing-write-two-cuts":
+            run(*resume, "--generation", generation, status=-signal.SIGKILL, cut={"CUT_SINGLE_EDIT_RESULT": "edit"})
+            generation = "2"
+            assert len(script.requests) == 1
         elif drift:
             (checkout / "source.txt").write_text("Changed since the original read.\n")
-        result = run(*resume, "--generation", generation, status=int(drift))
+        stopped = drift or unapplied
+        result = run(*resume, "--generation", generation, status=int(stopped))
         [member] = result["members"]
-        assert len(script.requests) == (1 if drift else 2)
+        assert len(script.requests) == (1 if stopped else 2)
         if drift:
             assert member["result"]["recovery_state"] == "worker_source_changed"
+        elif unapplied:
+            assert member["result"]["recovery_state"] == "outcome_unknown"
         else:
             assert member["state"] == "completed"
-        expected_target = b"operator edit\n" if trailing and drift else after
+        expected_target = b"operator edit\n" if target_drift else before if unapplied else after
         assert (checkout / "target.txt").read_bytes() == expected_target
         assert (origin / "target.txt").read_bytes() == before
 
@@ -1884,7 +1904,7 @@ def test_resume_a_mixed_read_and_edit_round(tmp_path, case):
         assert not any(row["kind"] == "attempt.owner_retry" for row in events)
         if trailing:
             reads = [row for row in events if row["kind"] == "tool.result" and row["body"]["result"]["call_id"] == "read"]
-            assert len(reads) == (0 if case == "trailing-drift" else 1)
+            assert len(reads) == (0 if unapplied or prior_drift or case == "trailing-drift" else 1)
         if case == "trailing-range":
             assert sum(row["kind"] == "effect.started" and row["body"].get("call_id") == "read" for row in events) == 1
         if budget:

@@ -1148,13 +1148,16 @@ class RecordedWorkerTurn(CodingReceipts):
         pending_effects = self.effects.keys() - self.results.keys()
         latest_sequence = self.step_sequences[step]
         edited = False
+        pending_edit = None
         pending_reads = set()
-        for position, call in enumerate(calls):
+        for call in calls:
             name = call["name"]
             key = self.call_key(step, call["id"])
             proof = self.effects.get(key, {}).get("proof") or {}
             saved = self.results.get(key)
             if name in WORKTREE_NUMBERED_READS:
+                if pending_edit is not None and (saved is not None or key in pending_effects):
+                    return False
                 if saved is None:
                     if (not edited or key in self.requests or key in self.approvals
                             or (key in pending_effects and proof != {"local_read": True})):
@@ -1170,7 +1173,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 latest_sequence = max(latest_sequence, self.result_sequences[key])
                 continue
             approval = self.approvals.get(key, {})
-            if (pending_reads or name not in WORKTREE_EDITS or approval.get("approved") is not True
+            if (pending_edit is not None or pending_reads or name not in WORKTREE_EDITS
+                    or approval.get("approved") is not True
                     or set(proof) - {"path", "before", "after", "failed_edits"}
                     or not {"path", "before", "after"} <= set(proof)
                     or approval.get("file") != {field: proof[field] for field in ("path", "before", "after")}
@@ -1179,9 +1183,13 @@ class RecordedWorkerTurn(CodingReceipts):
                     or proof["before"] == proof["after"]
                     or (name == "edit_file" and proof.get("failed_edits") != 0)):
                 return False
+            edited = True
             if saved is None:
-                return (not require_read_remainder and position == len(calls) - 1 and pending_effects == {key}
-                        and self.effect_sequences.get(key) == self.tail)
+                if key not in pending_effects:
+                    return False
+                pending_edit = key
+                latest_sequence = max(latest_sequence, self.effect_sequences[key])
+                continue
             result = saved["result"]
             payload = result.get("result")
             if (saved.get("executed") is not True or saved.get("pending") is not None
@@ -1189,9 +1197,8 @@ class RecordedWorkerTurn(CodingReceipts):
                     or not isinstance(payload, dict)
                     or (payload.get("path"), payload.get("revision")) != (proof["path"], proof["after"])):
                 return False
-            edited = True
             latest_sequence = max(latest_sequence, self.result_sequences[key])
-        if not edited or pending_effects - pending_reads:
+        if not edited or pending_effects - pending_reads - {pending_edit}:
             return False
         return bool(pending_reads) if require_read_remainder else latest_sequence == self.tail
 
