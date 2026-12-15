@@ -1,4 +1,6 @@
-# wairu — brand assets
+# Wairu legacy assets
+
+For new work, use the [current Wairu identity and artwork](../../docs/brand/README.md). This directory preserves the previous ecosystem assets for existing links.
 
 Part of the wairu ecosystem family (llmcore · wairu · semantiscan · grimoire · confy):
 one construction grid, a shared slate tile, one accent per project.
