@@ -72,6 +72,8 @@ writer after an interruption, select its ordinal and the inspected
 generation in `swarm resume`. The existing phase and edit receipts decide
 which operations can continue. Shared workspace budgets currently use Lite.
 
+![Branch a worktree, verify base and head, review and preview the fast-forward](../diagrams/worktree-delivery.svg)
+
 ### Give a writer source at admission
 
 Use `--opening-source` to supply the numbered lines a managed writer

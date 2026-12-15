@@ -23,6 +23,8 @@ for a complete plan without retries, extra evidence steps or audits.
 | `--method paired` | 2 | 3 | Two distinct models draft independently. The first synthesizes both drafts |
 | `--method facilitated` | 2–16 + facilitator | 2N + 1 | A facilitator asks questions between two rounds |
 
+![Independent drafts, critique and facilitator stages shown by their actual number of scheduled calls](../diagrams/council-methods.svg)
+
 An ordinary three-seat vote costs three model calls per complete round.
 Three voters plus a facilitator schedule seven calls for the fixed
 facilitated method. For paired synthesis, grant both seats identical
@@ -100,6 +102,8 @@ For an ordinary vote, a recommendation requires a majority of **all**
 seats and support from at least two distinct routes and provider-qualified
 model identities. Two names that resolve to the same serving model can
 leave a unanimous-looking vote unresolved.
+
+![Three outcomes from three seats. A supporting pair must have distinct routes and model identities](../diagrams/council-quorum.svg)
 
 | Three-seat record | Interpretation |
 |---|---|

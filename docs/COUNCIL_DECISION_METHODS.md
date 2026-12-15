@@ -18,6 +18,8 @@ method and emits the recorded stage and reason. An incomplete draft round
 closes at its seal. A failed facilitator remains visible and ends the run
 before follow-up ballots are sent.
 
+![Call counts by method, using three voters for the ordinary and facilitated examples](diagrams/council-methods.svg)
+
 ## Scope and spending
 
 Supply explicit voting seats. Wairu pins the serving destinations and uses

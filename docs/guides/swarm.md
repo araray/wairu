@@ -85,6 +85,8 @@ persona, both members read lines 1–2. That took four model requests.
 Previewing the two-seat Council added zero. Live models choose their own
 tool sequences. Use `usage --attempts` for actual counts.
 
+![One worker finishes in the first generation. Only the interrupted member resumes in the next generation](../diagrams/swarm-generations.svg)
+
 ## 4. Pick the next operation
 
 | Situation | Action | Check afterward |

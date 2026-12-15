@@ -8,6 +8,8 @@ inspect source. In Council, it should cast a ballot on the supplied evidence.
 Use a versioned persona to connect these jobs while keeping their
 instructions, permissions and outputs distinct.
 
+![A versioned compatibility reviewer supplies different output contracts for conversation, Swarm and Council](../diagrams/persona-contracts.svg)
+
 ## Which kind of persona do I need?
 
 | Need | Mechanism | What it controls |

@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg role="img" aria-labelledby="title description" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="805" viewBox="0 0 1200 805">
+  <title id="title">Verify a commit pair before landing</title>
+  <desc id="description">A worktree starts at the target base. Commit the patch, verify the base and head pair and review. Preview integration and apply the reviewed digest only while the pair is current.</desc>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect x="0" y="0" width="1200" height="805" fill="#fff7ed"/>
+    <rect x="0" y="0" width="1200" height="148" fill="#300822"/>
+    <text transform="matrix(1 0 0 1 52 49)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#ff9d56"><tspan x="0" y="0">WAIRU / 10 / WORKTREES</tspan></text>
+    <text transform="matrix(1 0 0 1 50 112)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="46" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">Which commit did you actually test?</tspan></text>
+    <g>
+      <path d="M1010.602 30.398 C1026.617 18.875 1045.758 19.07 1059.625 31.766 C1070.758 41.531 1077.398 48.172 1093.805 51.688 C1106.891 54.422 1118.414 56.57 1123.883 66.922 C1126.422 71.609 1126.812 76.102 1126.227 81.766 C1126.031 86.844 1129.547 91.922 1132.672 96.023 C1134.039 98.172 1132.477 99.148 1130.133 99.734 C1127.594 100.32 1127.984 102.273 1129.352 103.836 C1130.523 105.203 1129.156 106.766 1127.398 107.352 C1129.352 108.328 1129.547 110.086 1127.789 110.867 C1125.836 111.844 1126.617 113.992 1126.617 115.75 C1127.203 122 1122.125 122 1116.461 120.633 C1110.211 119.266 1106.891 116.922 1100.25 118.094 C1088.336 120.438 1078.57 112.625 1066.461 109.5 C1087.555 105.594 1086.969 85.672 1103.766 81.375 C1088.531 83.133 1077.984 102.078 1056.109 103.25 C1041.07 104.617 1032.477 96.609 1018.414 99.734 C1011.969 101.102 1006.109 105.008 1002.203 111.453 C1004.352 94.266 1017.242 82.547 1036.578 83.523 C1046.734 84.109 1053.375 85.477 1065.289 78.055 C1082.281 68.094 1088.336 71.023 1099.273 69.461 C1110.406 68.094 1116.852 69.461 1122.906 73.562 C1119.586 66.922 1112.164 64.578 1100.836 65.164 C1091.852 65.75 1085.797 65.555 1079.742 63.602 C1080.784 61.388 1082.411 60.737 1084.625 61.648 C1085.406 59.826 1084.625 58.719 1082.281 58.328 C1080.523 55.984 1077.203 56.57 1075.25 58.133 C1069.781 61.062 1061.188 51.297 1056.109 44.656 C1048.102 33.914 1039.312 27.273 1029.742 26.492 C1034.82 29.487 1039.247 33.003 1043.023 37.039 C1029.352 28.055 1020.172 26.492 1010.602 30.398 Z M1106.5 86.648 C1112.359 87.43 1117.698 86.714 1122.516 84.5 C1123.167 87.234 1122.906 88.927 1121.734 89.578 C1118.219 91.531 1112.164 89.969 1106.5 86.648 Z" fill="#ff9d56" fill-rule="evenodd"/>
+      <path d="M994 67.703 C997.711 38.016 1017.047 23.953 1040.094 40.555 C1034.365 38.862 1028.505 37.56 1022.516 36.648 C1026.422 39.904 1031.956 42.638 1039.117 44.852 C1033.128 44.461 1027.854 44.005 1023.297 43.484 C1026.292 46.219 1031.695 48.107 1039.508 49.148 C1035.602 49.799 1031.435 50.19 1027.008 50.32 C1029.742 52.534 1034.43 53.445 1041.07 53.055 C1038.727 54.096 1036.448 54.812 1034.234 55.203 C1036.318 57.156 1039.117 57.872 1042.633 57.352 L1039.117 59.109 C1041.201 61.323 1043.479 62.234 1045.953 61.844 L1044.391 62.82 C1049.078 65.555 1053.44 67.247 1057.477 67.898 C1048.297 76.297 1039.117 72.391 1030.719 65.75 C1018.219 56.18 1006.109 56.18 994 67.703 Z" fill="#ff9d56" fill-rule="evenodd"/>
+      <path d="M1019 132.156 C1028.766 109.5 1050.445 104.031 1070.562 115.945 C1083.844 123.562 1092.047 127.469 1104.938 121.219 C1091.852 134.5 1077.398 133.914 1061.188 124.539 C1044.391 115.75 1028.57 119.07 1019 132.156 Z" fill="#d95c1e" fill-rule="evenodd"/>
+      <path d="M1138.727 102.078 C1139.312 106.18 1140.094 106.961 1144.195 107.547 C1140.094 108.133 1139.312 108.914 1138.727 113.016 C1138.141 108.914 1137.359 108.133 1133.258 107.547 C1137.359 106.961 1138.141 106.18 1138.727 102.078 Z" fill="#ff9d56" fill-rule="evenodd"/>
+    </g>
+    <line x1="50" y1="733" x2="1150" y2="733" fill="none" stroke="#dabfbb" stroke-width="2"/>
+    <path d="M66 754 C67.607 765.25 69.75 767.393 81 769 C69.75 770.607 67.607 772.75 66 784 C64.393 772.75 62.25 770.607 51 769 C62.25 767.393 64.393 765.25 66 754 Z" fill="#a43713" fill-rule="evenodd"/>
+    <text transform="matrix(1 0 0 1 98 777)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" font-weight="bold" fill="#300822"><tspan x="0" y="0">If the target moves, inspect the rebase, verify the new pair and review again before landing.</tspan></text>
+    <text transform="matrix(1 0 0 1 52 219)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="18" font-weight="bold" fill="#a43713"><tspan x="0" y="0">TARGET BRANCH</tspan></text>
+    <text transform="matrix(1 0 0 1 52 461)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="18" font-weight="bold" fill="#a43713"><tspan x="0" y="0">ASSIGNMENT</tspan></text>
+    <line x1="66" y1="280" x2="261" y2="280" fill="none" stroke="#300822" stroke-width="6"/>
+    <line x1="269" y1="280" x2="280" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="291" y1="280" x2="302" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="313" y1="280" x2="324" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="335" y1="280" x2="346" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="357" y1="280" x2="368" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="379" y1="280" x2="390" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="401" y1="280" x2="412" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="423" y1="280" x2="434" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="445" y1="280" x2="456" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="467" y1="280" x2="478" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="489" y1="280" x2="500" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="511" y1="280" x2="522" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="533" y1="280" x2="544" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="555" y1="280" x2="566" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="577" y1="280" x2="588" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="599" y1="280" x2="610" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="621" y1="280" x2="632" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="643" y1="280" x2="654" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="665" y1="280" x2="676" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="687" y1="280" x2="698" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="709" y1="280" x2="720" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="731" y1="280" x2="742" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="753" y1="280" x2="764" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="775" y1="280" x2="786" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="797" y1="280" x2="808" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="819" y1="280" x2="830" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="841" y1="280" x2="852" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="863" y1="280" x2="874" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="885" y1="280" x2="896" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="907" y1="280" x2="918" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="929" y1="280" x2="940" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="951" y1="280" x2="962" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="973" y1="280" x2="984" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="995" y1="280" x2="1006" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="1017" y1="280" x2="1028" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <line x1="1039" y1="280" x2="1050" y2="280" fill="none" stroke="#a98281" stroke-width="3"/>
+    <path d="M249 280 C335.68 280 351.44 469 446 469" fill="none" stroke="#0c566e" stroke-width="6" stroke-linecap="round"/>
+    <line x1="446" y1="469" x2="745" y2="469" fill="none" stroke="#0c566e" stroke-width="6"/>
+    <path d="M745 469 C879.2 469 903.6 280 1050 280" fill="none" stroke="#0c566e" stroke-width="6" stroke-linecap="round"/>
+    <circle cx="249" cy="280" r="18" fill="#300822"/>
+    <circle cx="249" cy="280" r="13" fill="#fff7ed"/>
+    <circle cx="446" cy="469" r="18" fill="#0c566e"/>
+    <circle cx="446" cy="469" r="13" fill="#fff7ed"/>
+    <circle cx="745" cy="469" r="18" fill="#0c566e"/>
+    <circle cx="745" cy="469" r="13" fill="#fff7ed"/>
+    <circle cx="1050" cy="280" r="18" fill="#0c566e"/>
+    <circle cx="1050" cy="280" r="13" fill="#fff7ed"/>
+    <text transform="matrix(1 0 0 1 218 237)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="20" font-weight="bold" fill="#a43713"><tspan x="0" y="0">BASE</tspan></text>
+    <text transform="matrix(1 0 0 1 420 422)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="20" font-weight="bold" fill="#0c566e"><tspan x="0" y="0">EDIT</tspan></text>
+    <text transform="matrix(1 0 0 1 714 422)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="20" font-weight="bold" fill="#0c566e"><tspan x="0" y="0">HEAD</tspan></text>
+    <text transform="matrix(1 0 0 1 970 237)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="18" font-weight="bold" fill="#0c566e"><tspan x="0" y="0">FAST-FORWARD</tspan></text>
+    <text transform="matrix(1 0 0 1 52 341)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="26" font-weight="bold" fill="#300822"><tspan x="0" y="0">Own a path</tspan></text>
+    <text transform="matrix(1 0 0 1 52 375)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="21" fill="#524358"><tspan x="0" y="0">Create a worktree.</tspan></text>
+    <text transform="matrix(1 0 0 1 356 535)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="25" font-weight="bold" fill="#300822"><tspan x="0" y="0">Commit the draft</tspan></text>
+    <text transform="matrix(1 0 0 1 356 567)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="21" fill="#524358"><tspan x="0" y="0">Review the diff.</tspan></text>
+    <text transform="matrix(1 0 0 1 655 535)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="25" font-weight="bold" fill="#300822"><tspan x="0" y="0">Verify base + head</tspan></text>
+    <text transform="matrix(1 0 0 1 655 567)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="21" fill="#524358"><tspan x="0" y="0">Keep the review ID.</tspan></text>
+    <text transform="matrix(1 0 0 1 963 388)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="25" font-weight="bold" fill="#300822"><tspan x="0" y="0">Preview land</tspan></text>
+    <text transform="matrix(1 0 0 1 963 422)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="21" fill="#524358"><tspan x="0" y="0">Apply by digest.</tspan></text>
+    <path d="M64 610 L1135 610 C1141.627 610 1147 615.373 1147 622 L1147 686 C1147 692.627 1141.627 698 1135 698 L64 698 C57.373 698 52 692.627 52 686 L52 622 C52 615.373 57.373 610 64 610 Z" fill="#170f26"/>
+    <text transform="matrix(1 0 0 1 79 664)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="22" font-weight="bold" fill="#8bdef0"><tspan x="0" y="0">worktree verify ID --base BASE --head HEAD -- python -m pytest -q</tspan></text>
+  </g>
+</svg>

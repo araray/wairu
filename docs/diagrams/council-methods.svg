@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg role="img" aria-labelledby="title description" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="935" viewBox="0 0 1200 935">
+  <title id="title">Planned calls for five Council methods</title>
+  <desc id="description">Three independent ballots cost three calls. With the same three voters and a facilitator the two rounds and questions cost seven calls. Dots represent calls and stars indicate an outcome.</desc>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect x="0" y="0" width="1200" height="935" fill="#fff7ed"/>
+    <rect x="0" y="0" width="1200" height="148" fill="#300822"/>
+    <text transform="matrix(1 0 0 1 52 49)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#ff9d56"><tspan x="0" y="0">WAIRU / 07 / COUNCIL</tspan></text>
+    <text transform="matrix(1 0 0 1 50 112)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="46" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">How much deliberation do you need?</tspan></text>
+    <g>
+      <path d="M1010.602 30.398 C1026.617 18.875 1045.758 19.07 1059.625 31.766 C1070.758 41.531 1077.398 48.172 1093.805 51.688 C1106.891 54.422 1118.414 56.57 1123.883 66.922 C1126.422 71.609 1126.812 76.102 1126.227 81.766 C1126.031 86.844 1129.547 91.922 1132.672 96.023 C1134.039 98.172 1132.477 99.148 1130.133 99.734 C1127.594 100.32 1127.984 102.273 1129.352 103.836 C1130.523 105.203 1129.156 106.766 1127.398 107.352 C1129.352 108.328 1129.547 110.086 1127.789 110.867 C1125.836 111.844 1126.617 113.992 1126.617 115.75 C1127.203 122 1122.125 122 1116.461 120.633 C1110.211 119.266 1106.891 116.922 1100.25 118.094 C1088.336 120.438 1078.57 112.625 1066.461 109.5 C1087.555 105.594 1086.969 85.672 1103.766 81.375 C1088.531 83.133 1077.984 102.078 1056.109 103.25 C1041.07 104.617 1032.477 96.609 1018.414 99.734 C1011.969 101.102 1006.109 105.008 1002.203 111.453 C1004.352 94.266 1017.242 82.547 1036.578 83.523 C1046.734 84.109 1053.375 85.477 1065.289 78.055 C1082.281 68.094 1088.336 71.023 1099.273 69.461 C1110.406 68.094 1116.852 69.461 1122.906 73.562 C1119.586 66.922 1112.164 64.578 1100.836 65.164 C1091.852 65.75 1085.797 65.555 1079.742 63.602 C1080.784 61.388 1082.411 60.737 1084.625 61.648 C1085.406 59.826 1084.625 58.719 1082.281 58.328 C1080.523 55.984 1077.203 56.57 1075.25 58.133 C1069.781 61.062 1061.188 51.297 1056.109 44.656 C1048.102 33.914 1039.312 27.273 1029.742 26.492 C1034.82 29.487 1039.247 33.003 1043.023 37.039 C1029.352 28.055 1020.172 26.492 1010.602 30.398 Z M1106.5 86.648 C1112.359 87.43 1117.698 86.714 1122.516 84.5 C1123.167 87.234 1122.906 88.927 1121.734 89.578 C1118.219 91.531 1112.164 89.969 1106.5 86.648 Z" fill="#ff9d56" fill-rule="evenodd"/>
+      <path d="M994 67.703 C997.711 38.016 1017.047 23.953 1040.094 40.555 C1034.365 38.862 1028.505 37.56 1022.516 36.648 C1026.422 39.904 1031.956 42.638 1039.117 44.852 C1033.128 44.461 1027.854 44.005 1023.297 43.484 C1026.292 46.219 1031.695 48.107 1039.508 49.148 C1035.602 49.799 1031.435 50.19 1027.008 50.32 C1029.742 52.534 1034.43 53.445 1041.07 53.055 C1038.727 54.096 1036.448 54.812 1034.234 55.203 C1036.318 57.156 1039.117 57.872 1042.633 57.352 L1039.117 59.109 C1041.201 61.323 1043.479 62.234 1045.953 61.844 L1044.391 62.82 C1049.078 65.555 1053.44 67.247 1057.477 67.898 C1048.297 76.297 1039.117 72.391 1030.719 65.75 C1018.219 56.18 1006.109 56.18 994 67.703 Z" fill="#ff9d56" fill-rule="evenodd"/>
+      <path d="M1019 132.156 C1028.766 109.5 1050.445 104.031 1070.562 115.945 C1083.844 123.562 1092.047 127.469 1104.938 121.219 C1091.852 134.5 1077.398 133.914 1061.188 124.539 C1044.391 115.75 1028.57 119.07 1019 132.156 Z" fill="#d95c1e" fill-rule="evenodd"/>
+      <path d="M1138.727 102.078 C1139.312 106.18 1140.094 106.961 1144.195 107.547 C1140.094 108.133 1139.312 108.914 1138.727 113.016 C1138.141 108.914 1137.359 108.133 1133.258 107.547 C1137.359 106.961 1138.141 106.18 1138.727 102.078 Z" fill="#ff9d56" fill-rule="evenodd"/>
+    </g>
+    <line x1="50" y1="863" x2="1150" y2="863" fill="none" stroke="#dabfbb" stroke-width="2"/>
+    <path d="M66 884 C67.607 895.25 69.75 897.393 81 899 C69.75 900.607 67.607 902.75 66 914 C64.393 902.75 62.25 900.607 51 899 C62.25 897.393 64.393 895.25 66 884 Z" fill="#a43713" fill-rule="evenodd"/>
+    <text transform="matrix(1 0 0 1 98 907)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" font-weight="bold" fill="#300822"><tspan x="0" y="0">Each colored dot is one planned model call. Retries, evidence requests and audits can add calls.</tspan></text>
+    <text transform="matrix(1 0 0 1 54 197)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="17" font-weight="bold" fill="#a43713"><tspan x="0" y="0">METHOD</tspan></text>
+    <text transform="matrix(1 0 0 1 411 197)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="17" font-weight="bold" fill="#a43713"><tspan x="0" y="0">DRAFT</tspan></text>
+    <text transform="matrix(1 0 0 1 646 197)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="17" font-weight="bold" fill="#a43713"><tspan x="0" y="0">REVIEW</tspan></text>
+    <text transform="matrix(1 0 0 1 873 197)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="17" font-weight="bold" fill="#a43713"><tspan x="0" y="0">FINAL</tspan></text>
+    <text transform="matrix(1 0 0 1 1041 197)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="17" font-weight="bold" fill="#a43713"><tspan x="0" y="0">CALLS</tspan></text>
+    <line x1="51" y1="216" x2="1148" y2="216" fill="none" stroke="#e9dcd7" stroke-width="2"/>
+    <text transform="matrix(1 0 0 1 52 258)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="29" font-weight="bold" fill="#300822"><tspan x="0" y="0">Single</tspan></text>
+    <text transform="matrix(1 0 0 1 52 290)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="21" fill="#524358"><tspan x="0" y="0">One assessment</tspan></text>
+    <text transform="matrix(1 0 0 1 1051 272)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="39" font-weight="bold" fill="#300822"><tspan x="0" y="0">1</tspan></text>
+    <circle cx="446" cy="261" r="21" fill="#300822"/>
+    <text transform="matrix(1 0 0 1 440 268)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <line x1="478" y1="261" x2="859" y2="261" fill="none" stroke="#524358" stroke-width="3"/>
+    <polygon points="868,261 854,254 854,268" fill="#524358" fill-rule="evenodd"/>
+    <path d="M902 238 C904.464 255.25 907.75 258.536 925 261 C907.75 263.464 904.464 266.75 902 284 C899.536 266.75 896.25 263.464 879 261 C896.25 258.536 899.536 255.25 902 238 Z" fill="#a43713" fill-rule="evenodd"/>
+    <line x1="51" y1="311" x2="1148" y2="311" fill="none" stroke="#e9dcd7" stroke-width="2"/>
+    <text transform="matrix(1 0 0 1 52 358)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="29" font-weight="bold" fill="#300822"><tspan x="0" y="0">Self-critique</tspan></text>
+    <text transform="matrix(1 0 0 1 52 390)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="21" fill="#524358"><tspan x="0" y="0">Reconsider the first answer</tspan></text>
+    <text transform="matrix(1 0 0 1 1051 372)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="39" font-weight="bold" fill="#300822"><tspan x="0" y="0">2</tspan></text>
+    <line x1="475" y1="361" x2="637" y2="361" fill="none" stroke="#a43713" stroke-width="3"/>
+    <polygon points="646,361 632,354 632,368" fill="#a43713" fill-rule="evenodd"/>
+    <circle cx="446" cy="361" r="21" fill="#300822"/>
+    <text transform="matrix(1 0 0 1 440 368)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <circle cx="679" cy="361" r="21" fill="#300822"/>
+    <text transform="matrix(1 0 0 1 673 368)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <line x1="711" y1="361" x2="859" y2="361" fill="none" stroke="#524358" stroke-width="3"/>
+    <polygon points="868,361 854,354 854,368" fill="#524358" fill-rule="evenodd"/>
+    <path d="M902 338 C904.464 355.25 907.75 358.536 925 361 C907.75 363.464 904.464 366.75 902 384 C899.536 366.75 896.25 363.464 879 361 C896.25 358.536 899.536 355.25 902 338 Z" fill="#a43713" fill-rule="evenodd"/>
+    <line x1="51" y1="411" x2="1148" y2="411" fill="none" stroke="#e9dcd7" stroke-width="2"/>
+    <text transform="matrix(1 0 0 1 52 477)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="29" font-weight="bold" fill="#300822"><tspan x="0" y="0">Paired</tspan></text>
+    <text transform="matrix(1 0 0 1 52 509)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="21" fill="#524358"><tspan x="0" y="0">Two drafts, A synthesizes</tspan></text>
+    <text transform="matrix(1 0 0 1 1051 491)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="39" font-weight="bold" fill="#300822"><tspan x="0" y="0">3</tspan></text>
+    <path d="M446 454 C548.52 454 567.16 480 679 480" fill="none" stroke="#0c566e" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="446" cy="454" r="21" fill="#300822"/>
+    <text transform="matrix(1 0 0 1 440 461)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <path d="M446 506 C548.52 506 567.16 480 679 480" fill="none" stroke="#0c566e" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="446" cy="506" r="21" fill="#0c566e"/>
+    <text transform="matrix(1 0 0 1 440 513)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">B</tspan></text>
+    <circle cx="679" cy="480" r="21" fill="#300822"/>
+    <text transform="matrix(1 0 0 1 673 487)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <line x1="711" y1="480" x2="859" y2="480" fill="none" stroke="#524358" stroke-width="3"/>
+    <polygon points="868,480 854,473 854,487" fill="#524358" fill-rule="evenodd"/>
+    <path d="M902 457 C904.464 474.25 907.75 477.536 925 480 C907.75 482.464 904.464 485.75 902 503 C899.536 485.75 896.25 482.464 879 480 C896.25 477.536 899.536 474.25 902 457 Z" fill="#a43713" fill-rule="evenodd"/>
+    <line x1="51" y1="547" x2="1148" y2="547" fill="none" stroke="#e9dcd7" stroke-width="2"/>
+    <text transform="matrix(1 0 0 1 52 602)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="29" font-weight="bold" fill="#300822"><tspan x="0" y="0">Ordinary vote</tspan></text>
+    <text transform="matrix(1 0 0 1 52 634)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="21" fill="#524358"><tspan x="0" y="0">Three independent voters</tspan></text>
+    <text transform="matrix(1 0 0 1 1051 616)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="39" font-weight="bold" fill="#300822"><tspan x="0" y="0">3</tspan></text>
+    <path d="M446 563 C646.64 563 683.12 605 902 605" fill="none" stroke="#300822" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="446" cy="563" r="21" fill="#300822"/>
+    <text transform="matrix(1 0 0 1 440 570)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <path d="M446 605 C646.64 605 683.12 605 902 605" fill="none" stroke="#0c566e" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="446" cy="605" r="21" fill="#0c566e"/>
+    <text transform="matrix(1 0 0 1 440 612)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">B</tspan></text>
+    <path d="M446 647 C646.64 647 683.12 605 902 605" fill="none" stroke="#a43713" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="446" cy="647" r="21" fill="#a43713"/>
+    <text transform="matrix(1 0 0 1 440 654)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">C</tspan></text>
+    <circle cx="902" cy="605" r="27" fill="#fff7ed"/>
+    <path d="M902 582 C904.464 599.25 907.75 602.536 925 605 C907.75 607.464 904.464 610.75 902 628 C899.536 610.75 896.25 607.464 879 605 C896.25 602.536 899.536 599.25 902 582 Z" fill="#a43713" fill-rule="evenodd"/>
+    <line x1="51" y1="667" x2="1148" y2="667" fill="none" stroke="#e9dcd7" stroke-width="2"/>
+    <text transform="matrix(1 0 0 1 52 760)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="29" font-weight="bold" fill="#300822"><tspan x="0" y="0">Facilitated</tspan></text>
+    <text transform="matrix(1 0 0 1 52 792)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="21" fill="#524358"><tspan x="0" y="0">Three voters, one facilitator</tspan></text>
+    <text transform="matrix(1 0 0 1 1051 774)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="39" font-weight="bold" fill="#300822"><tspan x="0" y="0">7</tspan></text>
+    <path d="M446 721 C548.52 721 567.16 763 679 763" fill="none" stroke="#300822" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="446" cy="721" r="21" fill="#300822"/>
+    <text transform="matrix(1 0 0 1 440 728)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <path d="M680 763 C777.68 763 795.44 721 902 721" fill="none" stroke="#300822" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="902" cy="721" r="21" fill="#300822"/>
+    <text transform="matrix(1 0 0 1 896 728)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A</tspan></text>
+    <path d="M446 763 C548.52 763 567.16 763 679 763" fill="none" stroke="#0c566e" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="446" cy="763" r="21" fill="#0c566e"/>
+    <text transform="matrix(1 0 0 1 440 770)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">B</tspan></text>
+    <path d="M680 763 C777.68 763 795.44 763 902 763" fill="none" stroke="#0c566e" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="902" cy="763" r="21" fill="#0c566e"/>
+    <text transform="matrix(1 0 0 1 896 770)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">B</tspan></text>
+    <path d="M446 805 C548.52 805 567.16 763 679 763" fill="none" stroke="#a43713" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="446" cy="805" r="21" fill="#a43713"/>
+    <text transform="matrix(1 0 0 1 440 812)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">C</tspan></text>
+    <path d="M680 763 C777.68 763 795.44 805 902 805" fill="none" stroke="#a43713" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="902" cy="805" r="21" fill="#a43713"/>
+    <text transform="matrix(1 0 0 1 896 812)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">C</tspan></text>
+    <circle cx="679" cy="763" r="21" fill="#096557"/>
+    <text transform="matrix(1 0 0 1 673 770)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="19" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">F</tspan></text>
+  </g>
+</svg>
