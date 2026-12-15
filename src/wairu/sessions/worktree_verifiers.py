@@ -15,6 +15,7 @@ PROFILED_WORKTREE_CATEGORY = "worktree-profiled"
 ROUND_STARTED = "worktree.verification_round_started"
 VERIFIER_STARTED = "worktree.verification_started"
 VERIFIER_FINISHED = "worktree.verification_finished"
+VERIFIER_FAILURE_STATES = frozenset({"failed", "timed_out"})
 _PROFILE_FILE_LIMIT = 32_768
 _CHECK_NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 ALL_DRAFT_CHECKS = "@all"
@@ -273,7 +274,7 @@ def verifier_output(run, *, head_bytes=0, diagnostic_bytes=None):
 
 def failed_diagnostic_locations(diagnostics, *, include_timeout=False):
     """Read source coordinates from the bounded diagnostic text."""
-    states = ("failed", "timed_out") if include_timeout else ("failed",)
+    states = VERIFIER_FAILURE_STATES if include_timeout else {"failed"}
     if not isinstance(diagnostics, dict) or diagnostics.get("state") not in states:
         return []
     text = "\n".join(str(diagnostics.get(key, "")) for key in ("stderr", "stdout"))
@@ -326,15 +327,17 @@ def check_profile_receipts(events, profile, base, head, sequences, *, approving,
 
 def failed_check(events, profile, base, head, run_id):
     run = verifier_runs(events).get(run_id, {})
-    if run.get("state") != "failed" or run.get("timed_out") is not False or "seq" not in run:
-        raise ValueError("Choose a finished failed check from the pinned verifier profile")
+    state = run.get("state")
+    if (state not in VERIFIER_FAILURE_STATES or "seq" not in run
+            or run.get("timed_out") is not (state == "timed_out")):
+        raise ValueError("Choose a finished failed check or a settled timeout from the pinned verifier profile")
     [selected] = check_profile_receipts(events, profile, base, head, [run["seq"]], approving=False, required=False)
     spec = next((check for check in profile["checks"] if check["name"] == selected["check"]), None)
     if (not spec or selected["argv"] != spec["argv"] or selected["timeout_seconds"] != spec["timeout_seconds"]
             or selected.get("diagnostic_head_bytes") != spec.get("diagnostic_head_bytes")
             or selected.get("diagnostic_bytes") != spec.get("diagnostic_bytes")
             or type(selected.get("returncode")) is not int or selected["returncode"] == 0):
-        raise ValueError("The failed receipt differs from its pinned check")
+        raise ValueError("The verifier receipt differs from its pinned check")
     return selected
 
 

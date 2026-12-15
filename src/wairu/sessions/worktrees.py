@@ -53,6 +53,7 @@ from wairu.sessions.worktree_verifiers import (
     DEFAULT_DIAGNOSTIC_BYTES,
     PROFILED_WORKTREE_CATEGORY,
     ROUND_STARTED,
+    VERIFIER_FAILURE_STATES,
     VERIFIER_FINISHED,
     VERIFIER_STARTED,
     collect_verifier_counters,
@@ -979,7 +980,7 @@ class Worktrees:
             base, head, _, _ = self._committed_submission(manifest, checkpoint, source=source)
             run_ids = [run_id] if run_id is not None else [
                 check["run"] for check in _profile_verification(events, profile, base, head)["checks"]
-                if check["state"] == "failed"
+                if check["state"] in VERIFIER_FAILURE_STATES
             ]
             return [(failure_pin(assignment, run), run) for run in (
                 failed_check(events, profile, base, head, selected) for selected in run_ids
@@ -1219,7 +1220,7 @@ class Worktrees:
             )
             if preserved:
                 collect_verifier_counters(result, report_path)
-                if state in {"failed", "timed_out"} and failure_source is not None:
+                if state in VERIFIER_FAILURE_STATES and failure_source is not None:
                     result["source_excerpts"] = failure_source(checkout, result)
             return result
 

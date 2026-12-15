@@ -11470,7 +11470,7 @@ to inspect a retained timeout and choose how to continue.
 #### Send a failed check back to its writer
 
 After committing a swarm writer's candidate and running its pinned verifier,
-copy the failed check's `run` ID from `worktree verify-profile`.
+copy the failed or timed-out check's `run` ID from `worktree verify-profile`.
 
 ```sh
 wairu swarm follow "$worker" "Repair the regression reported by the check." \
@@ -11479,8 +11479,9 @@ wairu swarm follow "$worker" "Repair the regression reported by the check." \
 
 Wairu checks that the receipt belongs to the latest verification round for
 the exact committed worktree and that the checkout matches the writer's
-settled result. The model receives the check name, exit code, and up to
-2 KiB from each recorded output stream. Wairu redacts recognized secrets.
+settled result. The model receives the check name, outcome, and bounded
+diagnostics. The default preview retains up to 2 KiB per output stream.
+A timeout includes the original deadline. Wairu redacts recognized secrets.
 The roster and `swarm timeline` show the check name, checked commit and
 receipt coordinates. Open the recorded output with `wairu worktree
 verification ASSIGNMENT RUN`. Use the same `--request-id` to reopen the

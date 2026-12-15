@@ -197,11 +197,11 @@ def _diagnostic_locations(prompt):
     # The original verifier can run in a disposable checkout. Its path can
     # prioritize already saved rows, but never grants a file read.
     marker, _, footer = prompt.rpartition("\n")
-    if not marker.endswith(("Wairu reruns the selected check after edits.",
-                            "Use these observations to diagnose the failed check.")):
+    committed_check = marker.endswith("Use these observations to diagnose the failed check.")
+    if not committed_check and not marker.endswith("Wairu reruns the selected check after edits."):
         return []
     evidence = _object(footer)
-    return failed_diagnostic_locations(evidence.get("diagnostics", evidence))
+    return failed_diagnostic_locations(evidence.get("diagnostics", evidence), include_timeout=committed_check)
 
 
 def _focus_line(checkout, page, diagnostics):

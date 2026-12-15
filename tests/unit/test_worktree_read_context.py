@@ -158,7 +158,8 @@ def test_worktree_continuation_keeps_diagnostic_lines_inside_byte_budget(tmp_pat
     assert bounded_worktree_read_pages(checkout, pages, prompt, 30) == ({}, {}, 0)
 
 
-def test_batched_read_handoff_keeps_result_position_revision_and_cursors(tmp_path):
+@pytest.mark.parametrize("state", ["failed", "timed_out"])
+def test_batched_read_handoff_keeps_result_position_revision_and_cursors(tmp_path, state):
     checkout = WorkerCheckout(None, {"path": str(tmp_path), "owned_paths": ["src", "tests"]})
 
     def page(path, offset, rows, *, revision="a", clipped=False):
@@ -186,7 +187,7 @@ def test_batched_read_handoff_keeps_result_position_revision_and_cursors(tmp_pat
     unowned = page("unowned.py", 1, ["outside grant"])
     earlier, latest = read("earlier", [old]), read("current", [other, diagnostic, {"error": "unavailable"}, unowned])
     messages = [*earlier, *latest]
-    failure = {"state": "failed", "stderr": "tests/test_cli.py:255: Syntax error"}
+    failure = {"state": state, "stderr": "tests/test_cli.py:255: Syntax error"}
     prompt = "Use these observations to diagnose the failed check.\n" + json.dumps(failure)
     budget = 1900
     full, focus, batches = opening_worktree_read_evidence(checkout, messages, messages, prompt, budget, batches=True)
@@ -367,7 +368,7 @@ async def test_worker_rolling_uses_provider_rendered_counts_and_preserves_pendin
 @pytest.mark.asyncio
 async def test_steering_only_worker_turn_compacts_with_the_saved_opening_input():
     import sqlite3
-    from contextlib import closing, nullcontext
+    from contextlib import closing, contextmanager
 
     from wairu.sessions.coding_receipts import UnsettledTurn, history_receipt
     from wairu.sessions.swarm_history_inputs import record_input_occurrences
@@ -398,7 +399,7 @@ async def test_steering_only_worker_turn_compacts_with_the_saved_opening_input()
             assert session_id == session.id
             return session
 
-    with closing(sqlite3.connect(":memory:", check_same_thread=False)) as db:
+    with closing(sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)) as db:
         db.row_factory = sqlite3.Row
         db.executescript("""
             CREATE TABLE events(stream,seq,kind,body);
@@ -408,7 +409,13 @@ async def test_steering_only_worker_turn_compacts_with_the_saved_opening_input()
         """)
         record_input_occurrences(db, session.id, "turn", {"worker_generation": 1, "sequence": 2},
                                  [{"sequence": 1}], instruction)
-        turn = SimpleNamespace(id="turn", journal=SimpleNamespace(transaction=lambda: nullcontext(db)),
+
+        @contextmanager
+        def transaction():
+            with db:
+                yield db
+
+        turn = SimpleNamespace(id="turn", journal=SimpleNamespace(transaction=transaction), pin_wake_assignment=False,
                                opened={"prompt": "", "llmcore_session_id": session.id}, rolling_cut=None,
                                rolling_skip=None, context_retry=None, provider_attempt=None,
                                steps={0: {"history": history_receipt(session.messages)["digest"]}})

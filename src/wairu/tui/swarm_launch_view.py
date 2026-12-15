@@ -26,6 +26,13 @@ def _assignments(draft):
     return tuple(task for part in re.split(r"\n[ \t]*\n", text) if (task := part.strip()))
 
 
+def _check_outcome(evidence):
+    if evidence.get("state") == "timed_out":
+        seconds = evidence.get("timeout_seconds")
+        return f"timed out after {seconds}s" if seconds is not None else "timed out"
+    return f"exit {evidence['exit_code']}"
+
+
 class SwarmLaunchView(Stack):
     def __init__(self, launch, close):
         self.launch, self.close = launch, close
@@ -503,7 +510,7 @@ class SwarmLaunchView(Stack):
         title = "Failed check for the settled draft" if draft else "Failed checks for the committed writer result"
         back = "result" if self.saved_reviewers is None else "saved workers"
         self._show_options(title, f"Enter previews check · Esc {back}",
-                           [f"{data['check']} · exit {data['exit_code']} · receipt {data.get('edit_receipt', data.get('seq'))}"
+                           [f"{data['check']} · {_check_outcome(data)} · receipt {data.get('edit_receipt', data.get('seq'))}"
                             for _, data in self.failed_checks])
         self._show_page(self.options, self.roster)
 
@@ -557,7 +564,7 @@ class SwarmLaunchView(Stack):
         if self.selected_failure is not None:
             _, evidence = self.selected_failure
             head = evidence.get("draft_commit") or evidence["head"]
-            self.follow_source.set_text(f"Repair {evidence['check']} · exit {evidence['exit_code']} · {head[:12]}")
+            self.follow_source.set_text(f"Repair {evidence['check']} · {_check_outcome(evidence)} · {head[:12]}")
             output = [f"{name.upper()}" + (" · tail" if evidence.get(f"{name}_truncated") else "") + f"\n{evidence[name]}"
                       for name in ("stderr", "stdout") if name in evidence]
             self.follow_summary.set_text(plain_output("\n\n".join(output) or "The check produced no diagnostic output."))
