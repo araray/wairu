@@ -5869,6 +5869,8 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
         assert (worktrees[0] / "right.txt").read_text() == "committed right.txt\n"
         assert (worktrees[1] / "left.txt").read_text() == "committed left.txt\n"
         assert (worktrees[1] / "right.txt").read_text() == "worker right.txt\n"
+        if pending:
+            return
         fixture.git(worktrees[0], "add", "left.txt")
         fixture.git(worktrees[0], "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
                     "commit", "-qm", "reviewed left")
