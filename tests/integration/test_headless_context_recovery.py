@@ -1073,7 +1073,8 @@ main()
     assert source.read_text() == "CHANGED-WORKING-COPY\n"
 
 
-def test_headless_reopens_a_search_excerpt_after_a_native_context_retry(tmp_path):
+@pytest.mark.parametrize("history", ["pending-retry", "rolling-retry", "rolling-full"])
+def test_headless_reopens_a_search_excerpt_after_a_native_context_retry(tmp_path, history):
     from benchmarks import replacement as fixture
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
@@ -1084,6 +1085,9 @@ def test_headless_reopens_a_search_excerpt_after_a_native_context_retry(tmp_path
     source.mkdir(parents=True)
     for index in range(16):
         (source / f"evidence_{index:02d}.py").write_text(f"fixtureMarker {index} " + "z!" * 480 + "\n")
+    (workspace / "recent.txt").write_text("A subsequent file observation.\n")
+    rolling = history != "pending-retry"
+    full = history == "rolling-full"
 
     class Script:
         def __init__(self):
@@ -1094,12 +1098,31 @@ def test_headless_reopens_a_search_excerpt_after_a_native_context_retry(tmp_path
             position = len(self.requests)
             messages = body["messages"]
             if position == 1:
-                return "search", "search_code", {"query": "fixtureMarker", "top_k": 16}
+                return "search", "search_code", {"query": "fixtureMarker", "top_k": 2 if full else 16}
             if position == 2:
                 projection = json.loads(fixture.native_feedback(messages, "search")[-1][1])
-                assert projection["omitted_excerpts"] == 16
-                return "archived", "read_saved_text", {"ref": projection["results"][0]["saved_text"], "limit": 1024}
-            assert position == 3
+                if not full:
+                    assert projection["omitted_excerpts"] == 16
+                    self.original_ref = projection["results"][0]["saved_text"]
+                if rolling:
+                    return "recent", "read_file_lines", {"path": "recent.txt", "limit": 1}
+                return "archived", "read_saved_text", {"ref": self.original_ref, "limit": 1024}
+            if rolling and position == 3:
+                assert not fixture.native_feedback(messages, "search")
+                [quote] = [row for message in messages if message["role"] == "assistant"
+                           for line in (message.get("content") or "").splitlines() if line.startswith("{")
+                           and (row := json.loads(line)).get("result_for") == "search"]
+                assert "saved_text" in quote, "The context cut detached the search result"
+                return "search-index", "read_saved_text", {"ref": quote["saved_text"], "limit": 1024}
+            if rolling and position == 4:
+                index = json.loads(fixture.native_feedback(messages, "search-index")[-1][1])
+                assert index["scope"] == "historical code search index" and index["hits"] == (2 if full else 16)
+                hit = json.loads(index["data"].splitlines()[0])
+                assert hit["rank"] == 1 and hit["path"].startswith("code/")
+                if not full:
+                    assert hit["saved_text"] == self.original_ref
+                return "archived", "read_saved_text", {"ref": hit["saved_text"], "limit": 1024}
+            assert position == (5 if rolling else 3)
             page = json.loads(fixture.native_feedback(messages, "archived")[-1][1])
             assert page["scope"] == "historical code search excerpt" and page["data"].startswith("fixtureMarker ")
             return "Reopened the original search excerpt."
@@ -1112,12 +1135,13 @@ from wairu.sessions.coding_receipts import CodingReceipts
 record = CodingReceipts.add
 async def stop(self, kind, *args, **kwargs):
     await record(self, kind, *args, **kwargs)
-    if kind == 'context.retry.prepared' and kwargs['step'] == 1:
+    if (kind, kwargs.get('step')) == __BOUNDARY__:
         os._exit(74)
 
 CodingReceipts.add = stop
 main()
 """
+    cut = cut.replace("__BOUNDARY__", repr(("context.headless_compacted", 2) if rolling else ("context.retry.prepared", 1)))
     script = Script()
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
@@ -1130,32 +1154,49 @@ main()
             f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\nfallback_context_length=9216\n'
             '\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="lexical"\ntarget_path="code"\n'
             '\n[wairu.compaction]\nauto="literal"\nreactive=true\n'
-            'headless_threshold_bytes=65536\nheadless_reopen_text_reads=true\n')
+            f'headless_threshold_bytes={4096 if rolling else 65536}\nheadless_reopen_text_reads=true\nkeep_recent=1\n')
         common = [*flags[:2], "--engine", "lite", "--provider", "local-vllm", "--model", fixture.MODEL,
                   "--allowed-tools", "search_code,read_file_lines,read_saved_text", "--output-format", "jsonl"]
         code, expired, output, error = fixture.invoke(
             sys.executable, ["-B", "-c", cut, *common, "--record-turn", "-p", "Search for fixtureMarker and recover the original excerpt."],
             env, workspace, 60,
         )
-        assert (code, expired, script.failures, len(script.requests)) == (74, False, [], 1), (output, error)
+        assert (code, expired, script.failures, len(script.requests)) == (74, False, [], 2 if rolling else 1), (output, error)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         [stream] = journal.streams(str(workspace), "coding")
         turn = CodingReceipts(journal, str(workspace), stream["id"])
         turn.load()
         hit = turn.results[turn.call_key(0, "search")]["result"]["result"]["results"][0]
         Path(hit["next_read"]["path"]).write_text("CHANGED-WORKING-COPY\n")
-        retry_sequence = turn.context_retry["sequence"]
+        origin = turn.rolling_cut["sequence"] if rolling else turn.context_retry["sequence"]
         code, expired, output, error = fixture.invoke(
             Path(sys.executable).with_name("wairu"), [*common, "--resume-turn", turn.id], env, workspace, 60,
         )
-        assert (code, expired, script.failures, len(script.requests)) == (0, False, [], 3), (output, error)
+        assert (code, expired, script.failures, len(script.requests)) == (0, False, [], 5 if rolling else 3), (output, error)
     turn.load()
-    assert turn.settled_retry_feedback[1]["sequence"] == retry_sequence
-    [page] = turn.saved_text_pages.values()
-    assert page["context_retry_sequence"] == retry_sequence
-    assert page["source_result_sequence"] == turn.result_sequences[turn.call_key(0, "search")]
-    recovered = turn.results[turn.call_key(1, "archived")]["result"]["result"]
+    if not rolling:
+        assert turn.settled_retry_feedback[1]["sequence"] == origin
+    pages = list(turn.saved_text_pages.values())
+    assert len(pages) == (2 if rolling else 1)
+    origin_field = "context_cut_sequence" if rolling else "context_retry_sequence"
+    assert all(page[origin_field] >= origin for page in pages)
+    assert all(page["source_result_sequence"] == turn.result_sequences[turn.call_key(0, "search")] for page in pages)
+    recovered = turn.results[turn.call_key(3 if rolling else 1, "archived")]["result"]["result"]
     assert recovered["data"] == hit["content"] and recovered["excerpt_revision"] == hit["excerpt_revision"]
+    if rolling:
+        from wairu.sessions.saved_text_reads import SavedTextReader, active_saved_evidence_cut, valid_saved_text_roster
+
+        cut, _ = active_saved_evidence_cut(turn)
+        [entry] = [item for item in cut["saved_text_reads"] if item.get("kind") == "search_index"]
+        original = turn.results[turn.call_key(0, "search")]["result"]["result"]["results"]
+        denied = original[1]["file_path"]
+        reader = SavedTextReader(turn, lambda tool, path: tool == "search_code" and path != denied)
+        with pytest.raises(ValueError, match="Saved text access was withdrawn"):
+            asyncio.run(reader.read(entry["ref"]))
+        forged = [{**item, "sha256": "0" * 64} if item is entry else item for item in cut["saved_text_reads"]]
+        assert not valid_saved_text_roster(turn, {**cut, "saved_text_reads": forged})
+        if not full:
+            assert pages[0][origin_field] == origin < pages[1][origin_field]
 
 
 @pytest.mark.parametrize("archive", [False, True], ids=["literal-cut", "archive-cut"])

@@ -1,16 +1,19 @@
-"""Reopen an exact workspace search excerpt from delivered native feedback."""
+"""Reopen workspace search evidence from a delivered projection or settled history."""
 
 import json
 import re
+from hashlib import sha256
 from pathlib import PurePath
 
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.code_search_receipt import MAX_SEARCH_RECEIPT_HITS
+from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.saved_text_reads import valid_saved_text_source
 from wairu.sessions.tool_outcomes import compact_search_feedback, search_excerpt_is_deferable
 
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
+SEARCH_INDEX = "search_index"
 
 
 def _search_hits(turn, step, call_id):
@@ -68,32 +71,66 @@ def valid_search_projection(turn, step, call_id, execution, content):
     return all(issued.get(rank) == ref for rank, ref in refs.items())
 
 
-def saved_search_source(turn, ref):
-    """Resolve only selectors present in a settled model step's projection."""
+def settled_search_projection(turn, step, call_id):
+    """Return the recorded projection delivered with the search continuation."""
+    if step not in turn.steps:
+        return None, {}
+    retry = turn.settled_retry_feedback.get(step, {})
+    if call_id in retry.get("feedback", {}):
+        return retry["feedback"][call_id], {"context_retry_sequence": retry["sequence"]}
+    compact = turn.compact_feedback.get(step, {})
+    if call_id in compact:
+        return compact[call_id], {"feedback_compacted_sequence": turn.compact_sequences[step]}
+    return None, {}
+
+
+def saved_search_index(turn, step, call_id):
+    """Build a bounded index into native excerpts from one search receipt."""
+    hits = []
+    for rank, selector, _, row in _search_hits(turn, step, call_id):
+        hits.append({"rank": rank, "path": row["file_path"], "start_line": row["start_line"],
+                     "end_line": row["end_line"], "saved_text": selector})
+    if not hits:
+        return None
+    return {"tool_name": "search_code", "search_index": "\n".join(json_line(hit) for hit in hits) + "\n",
+            "local_search_sources": tuple(dict.fromkeys(hit["path"] for hit in hits)), "hits": len(hits)}
+
+
+def search_index_digest(index):
+    return sha256(index["search_index"].encode()).hexdigest()
+
+
+def _open_search_hit(turn, step, call_id, ref, origin):
+    for rank, selector, receipt, hit in _search_hits(turn, step, call_id):
+        if selector == ref:
+            return (
+                {"ref": ref, "receipt": receipt, "sha256": hit["excerpt_revision"][7:]},
+                {"tool_name": "search_code", "local_text_source": hit["file_path"], "search_excerpt": hit["content"],
+                 "search_coordinates": {"rank": rank, "path": hit["file_path"], "revision": hit["file_revision"],
+                                        "start_line": hit["start_line"], "end_line": hit["end_line"],
+                                        "excerpt_revision": hit["excerpt_revision"]}},
+                origin,
+            )
+    return None
+
+
+def saved_search_source(turn, ref, cut, cut_origin):
+    """Resolve selectors bound to an active history index or a settled projection."""
     if not isinstance(ref, str) or len(ref) != 32:
         return None
+    for entry in cut.get("saved_text_reads", ()):
+        if entry.get("kind") == SEARCH_INDEX and (opened := _open_search_hit(
+            turn, entry["step"], entry["call_id"], ref, {cut_origin: cut["sequence"]},
+        )):
+            return opened
     through = (turn.provider_attempt or {}).get("step", -1)
     for step in reversed(turn.steps):
         if not 1 <= step <= through:
             continue
         projection = turn.compact_feedback.get(step, {})
-        retry = turn.settled_retry_feedback.get(step, {})
-        for call_id, content in {**projection, **retry.get("feedback", {})}.items():
-            if ref not in content or ref not in projected_search_refs(content).values():
-                continue
-            for rank, selector, receipt, hit in _search_hits(turn, step - 1, call_id):
-                if selector != ref:
-                    continue
-                if call_id in retry.get("feedback", {}):
-                    origin = {"context_retry_sequence": retry["sequence"]}
-                else:
-                    origin = {"feedback_compacted_sequence": turn.compact_sequences[step]}
-                return (
-                    {"ref": ref, "receipt": receipt, "sha256": hit["excerpt_revision"][7:]},
-                    {"tool_name": "search_code", "local_text_source": hit["file_path"], "search_excerpt": hit["content"],
-                     "search_coordinates": {"rank": rank, "path": hit["file_path"], "revision": hit["file_revision"],
-                                            "start_line": hit["start_line"], "end_line": hit["end_line"],
-                                            "excerpt_revision": hit["excerpt_revision"]}},
-                    origin,
-                )
+        retry = turn.settled_retry_feedback.get(step, {}).get("feedback", {})
+        for call_id in projection.keys() | retry.keys():
+            content, origin = settled_search_projection(turn, step, call_id)
+            if ref in content and ref in projected_search_refs(content).values():
+                return _open_search_hit(turn, step - 1, call_id, ref, origin)
     return None

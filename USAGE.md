@@ -13466,6 +13466,14 @@ revision. With an explicit tool allowlist, include `search_code`,
 `read_file_lines` and `read_saved_text`. Both the search and file-read
 grants must cover the source when Wairu reopens it.
 
+After a later history cut, the search's quote can carry one `saved_text`
+selector for a paged index of the original hits. The index returns JSON lines
+with each hit's rank, path, line span and excerpt selector. Follow
+`next_offset` to continue the index or pass a hit's selector to
+`read_saved_text` to open its original excerpt. Opening the index requires
+current read access to all indexed paths. An excerpt read checks the grants
+for its own path.
+
 For rolling cuts, JSONL and `turn watch` show the number of references
 without their contents. For shortened search feedback, the private trace
 timeline counts the saved excerpts.

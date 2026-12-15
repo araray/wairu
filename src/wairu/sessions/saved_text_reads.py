@@ -164,6 +164,8 @@ def _verified_result(turn, step, call_id):
 
 
 def _source_paths(turn, execution):
+    if execution["tool_name"] == "search_code" and "search_index" in execution:
+        return execution["local_search_sources"]
     if execution["tool_name"] != "read_file_ranges":
         source = execution.get("local_text_source")
         return (source,) if valid_saved_text_source(source) else ()
@@ -274,11 +276,32 @@ def _matches_compacted_page(turn, step, call_id, execution, content):
 
 def match_saved_text_reads(turn, covered):
     """Bind covered native result messages to the original assistant and host receipt."""
+    from wairu.sessions.saved_search_reads import (
+        SEARCH_INDEX,
+        saved_search_index,
+        search_index_digest,
+        settled_search_projection,
+    )
+
     matched = {}
     for message, assistant, step, call in covered_tool_results(
-        turn, covered, "read_file", "read_file_lines", "read_file_ranges",
+        turn, covered, "read_file", "read_file_lines", "read_file_ranges", "search_code",
     ):
         call_id = call["id"]
+        if call["name"] == "search_code":
+            if worker_saved_text_enabled(turn) or not (index := saved_search_index(turn, step, call_id)):
+                continue
+            key = turn.call_key(step, call_id)
+            projection, _ = settled_search_projection(turn, step + 1, call_id)
+            if message.content != projection and message.content != _saved_feedback(turn.results[key]["result"]):
+                continue
+            sequence = turn.result_sequences[key]
+            matched[message.id] = {
+                "kind": SEARCH_INDEX, "ref": _selector(turn, message.id, sequence), "source": message.id,
+                "assistant": assistant, "step": step, "call_id": call_id, "receipt": sequence,
+                "sha256": search_index_digest(index),
+            }
+            continue
         execution = _verified_result(turn, step, call_id)
         if execution is None:
             continue
@@ -471,9 +494,14 @@ def active_saved_evidence_cut(turn):
 
 
 def _saved_text_source(turn, ref):
+    from wairu.sessions.saved_search_reads import SEARCH_INDEX, saved_search_index, saved_search_source
+
     cut, origin = active_saved_evidence_cut(turn)
     for entry in cut.get("saved_text_reads", ()):
-        if entry["ref"] == ref and (source := _verified_result(turn, entry["step"], entry["call_id"])):
+        if entry["ref"] != ref:
+            continue
+        resolve = saved_search_index if entry.get("kind") == SEARCH_INDEX else _verified_result
+        if source := resolve(turn, entry["step"], entry["call_id"]):
             return entry, source, {origin: cut["sequence"]}
     attempt = turn.provider_attempt or {}
     for step, projection in turn.offloaded_feedback.items():
@@ -487,9 +515,7 @@ def _saved_text_source(turn, ref):
                 if source:
                     return ({"ref": ref, "receipt": receipt, "sha256": sha256(_saved_feedback(source).encode()).hexdigest()},
                             source, {"feedback_offload_sequence": projection["sequence"]})
-    from wairu.sessions.saved_search_reads import saved_search_source
-
-    return saved_search_source(turn, ref)
+    return saved_search_source(turn, ref, cut, origin)
 
 
 def saved_text_prefix(text, refs):
@@ -541,6 +567,8 @@ def inherited_saved_text_roster(previous, cut):
 
 
 def valid_saved_text_roster(turn, cut):
+    from wairu.sessions.saved_search_reads import SEARCH_INDEX, saved_search_index, search_index_digest
+
     roster = cut.get("saved_text_reads")
     if not isinstance(roster, list) or len(roster) > MAX_SAVED_TEXT_READS:
         return False
@@ -554,7 +582,8 @@ def valid_saved_text_roster(turn, cut):
     positions = {source: index for index, source in enumerate(cut["source_ids"])}
     seen, last = set(), -1
     for entry in roster:
-        if (not isinstance(entry, dict) or entry.keys() != fields
+        search = isinstance(entry, dict) and entry.get("kind") == SEARCH_INDEX
+        if (not isinstance(entry, dict) or entry.keys() != (fields | {"kind"} if search else fields)
                 or not all(isinstance(entry[field], str) for field in ("ref", "source", "assistant", "call_id", "sha256"))
                 or not _DIGEST.fullmatch(entry["sha256"])):
             return False
@@ -565,8 +594,13 @@ def valid_saved_text_roster(turn, cut):
                 or type(sequence) is not int or sequence in seen
                 or turn.steps.get(step, {}).get("request_id") != entry["assistant"]
                 or turn.result_sequences.get(turn.call_key(step, call_id)) != sequence
-                or not _verified_result(turn, step, call_id)
                 or _selector(turn, entry["source"], sequence) != entry["ref"]):
+            return False
+        if search:
+            index = saved_search_index(turn, step, call_id)
+            if worker_saved_text_enabled(turn) or not index or search_index_digest(index) != entry["sha256"]:
+                return False
+        elif not _verified_result(turn, step, call_id):
             return False
         seen.add(sequence)
         last = source
@@ -685,12 +719,15 @@ def _text_page(
 ):
     if execution["tool_name"] == "search_code":
         if any(argument is not None for argument in (match, line, batch_index, batch_byte_offset)):
-            raise ValueError("Use offset and limit to read a saved search excerpt")
-        excerpt = execution["search_excerpt"].encode()
-        if sha256(excerpt).hexdigest() != entry["sha256"]:
-            raise ValueError("Saved search text differs from its recorded excerpt")
-        return {"ref": entry["ref"], "scope": "historical code search excerpt", **execution["search_coordinates"],
-                **saved_text_page(excerpt, offset, limit)}
+            raise ValueError("Use offset and limit to read saved search evidence")
+        if "search_index" in execution:
+            scope, text, details = "historical code search index", execution["search_index"], {"hits": execution["hits"]}
+        else:
+            scope, text, details = "historical code search excerpt", execution["search_excerpt"], execution["search_coordinates"]
+        payload = text.encode()
+        if sha256(payload).hexdigest() != entry["sha256"]:
+            raise ValueError("Saved search text differs from its recorded evidence")
+        return {"ref": entry["ref"], "scope": scope, **details, **saved_text_page(payload, offset, limit)}
     if batch_byte_offset is not None:
         if not batch_bytes or batch_index is None:
             raise ValueError("batch_byte_offset requires an admitted saved batch index")
