@@ -29,6 +29,14 @@ def require_workflow_council_retry(db, writer, opened, cursor, request):
         raise ValueError("The workflow Council request changed. Reopen the workflow to inspect recovery.")
 
 
+def workflow_phase_request(request, phase):
+    return {
+        **request, "seat_started_seq": request["started_seq"], "started_seq": phase["seq"],
+        "phase": {"name": phase["body"]["phase"], "model_call": phase["body"]["model_call"],
+                  "phase_attempt": phase["body"].get("phase_attempt", 1)},
+    }
+
+
 def unreserved_council_request_in(db, writer, budget, start, request):
     """Prove this native request and its hosted phases have never reserved funds."""
     role = request["role"]

@@ -171,6 +171,30 @@ def direct_phases_replayable(ledger, budget, phases, seat, replacement=None):
     return replacement is None
 
 
+def workflow_retry_requests(review, requests):
+    """Offer the exact paid phase when its earlier replies are still available."""
+    from wairu.sessions.workflow_council_binding import workflow_phase_request
+
+    if not requests:
+        return []
+    events = review.eligible_events()
+    starts = {row["seq"]: row for row in events if row["kind"] == "seat.started"}
+    seats = {seat["name"]: seat for seat in review.opened["pinned_seats"]}
+    ledger = BudgetLedger(review.writer.journal, review.writer.workspace)
+    budget = review.opened["budget_id"]
+    projected = []
+    for request in requests:
+        seat = seats.get(request["seat"])
+        root = starts.get(request["started_seq"])
+        if seat and root and uses_direct_phase_replay(seat) and "memory_selection" not in root["body"]:
+            phases, authorization = council_phase_history(events, root)
+            if (phases and authorization is None
+                    and direct_phases_replayable(ledger, budget, phases, seat, phases[-1]["seq"])):
+                request = workflow_phase_request(request, phases[-1])
+        projected.append(request)
+    return projected
+
+
 def recover_direct_council_phase(ledger, budget, phase, seat, requested, policy, *, check=None):
     saved = _read(ledger, budget, phase, seat)
     if saved is None:

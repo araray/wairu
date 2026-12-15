@@ -39,7 +39,9 @@ from wairu.sessions.tool_artifacts import ArtifactExpired
 from wairu.sessions.trace_follow import start_trace_follow
 from wairu.sessions.workflow_model_recovery import MODEL_BUDGET_WAIT, MODEL_RUNTIME_BLOCKS
 from wairu.sessions.workflow_plan import COUNCIL, PATCH, REVIEW
-from wairu.sessions.workflow_watch import format_prior_unconfirmed, native_budget_wait_active, workflow_runtime_notice
+from wairu.sessions.workflow_watch import (
+    format_prior_unconfirmed, format_unconfirmed_council_request, native_budget_wait_active, workflow_runtime_notice,
+)
 from wairu.sessions.workflows import Workflows
 from wairu.tui.trace_browser import TraceBrowser
 from wairu.tui.trace_timeline_view import TraceTimelineView
@@ -179,8 +181,7 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
             lines.append(f"Use --retry-review {step['id']}:{unknown[0]} to authorize one reviewer resend.")
     if requests := service.get("unconfirmed"):
         for request in requests:
-            participant = request["seat"] or "Facilitator"
-            lines.append(f"{participant} · unconfirmed request #{request['started_seq']}")
+            lines.append(format_unconfirmed_council_request(request))
         if record.get("recovery_pending"):
             waiting = selected_retry and any(
                 row["started_seq"] == selected_retry["replacement_seq"] for row in service.get("budget_waiting", ())

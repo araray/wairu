@@ -411,7 +411,7 @@ def run(
         help="Allow a new provider request for one unconfirmed reviewer as STEP:MEMBER.",
     )] = None,
     retry_council: Annotated[str | None, typer.Option(
-        help="Allow a new attempt for one unconfirmed Council request as STEP:START.",
+        help="Allow a new attempt for one unconfirmed Council seat or phase as STEP:START.",
     )] = None,
     retry_model: Annotated[str | None, typer.Option(
         help="Allow a resend of a pending model request as STEP:ATTEMPT.",

@@ -211,6 +211,7 @@ def workflow_runtime_notice(reason):
     return {
         SWARM_DESTINATION_CHANGED: "Approved Swarm route changed. Restore it and run this workflow again.",
         "council_roster_changed": "Approved Council roster changed. Restore it and run this workflow again.",
+        "council_phase_changed": "Council phase input or verified reply changed. Inspect the saved Council before retrying.",
         "swarm_client_unavailable": "The Swarm client is unavailable. Restore it and run this workflow again.",
         "council_client_unavailable": "The Council client is unavailable. Restore it and run this workflow again.",
         "swarm_store_changed": "Approved Swarm session storage changed. Restore it and run this workflow again.",
@@ -221,6 +222,13 @@ def workflow_runtime_notice(reason):
         "model_store_changed": "Approved model session storage changed. Restore it and run this workflow again.",
         "model_policy_changed": "Approved model request policy changed. Restore it and run this workflow again.",
     }.get(reason)
+
+
+def format_unconfirmed_council_request(request):
+    participant = request["seat"] or "Facilitator"
+    if phase := request.get("phase"):
+        participant += f" · {phase['name']}"
+    return f"{participant} · unconfirmed request #{request['started_seq']}"
 
 
 def native_budget_wait_active(reason):
@@ -263,8 +271,7 @@ def format_workflow_watch(record):
         for member in row.get("pending_reviewers", ()):
             lines.append(f"    Reviewer {member['ordinal']} · {member['state'].replace('_', ' ')}")
         for request in row.get("unconfirmed", ()):
-            participant = request["seat"] or "Facilitator"
-            lines.append(f"    {participant} · unconfirmed request #{request['started_seq']}")
+            lines.append("    " + format_unconfirmed_council_request(request))
         if (selected := row.get("authorized_retry")) and row.get("recovery_pending"):
             lines.append(f"    Resend authorized for request #{selected['selected_seq']}")
         if resend := row.get("review_resend"):

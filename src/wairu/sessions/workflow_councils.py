@@ -19,12 +19,14 @@ from wairu.sessions.council import (
     deliberate,
 )
 from wairu.sessions.council_decision import completed_recommendation, terminal_seal
+from wairu.sessions.council_engine import DARWIN_COUNCIL_PHASES
 from wairu.sessions.council_presets import restore_preset
 from wairu.sessions.council_review import QUEUE_RECOVERY, CouncilReview
 from wairu.sessions.council_roles import facilitator_system, voter_roles, voter_system
 from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
-from wairu.sessions.council_text_recovery import recover_council_replies
+from wairu.sessions.council_text_recovery import recover_council_replies, workflow_retry_requests
 from wairu.sessions.journal import JournalWriter
+from wairu.sessions.participant_engine import AdviceReplayConflict
 from wairu.sessions.spending import (
     BUDGET_ADMISSION_BUSY, BudgetLedger, council_budget_output_limit, require_guarded_chat, valid_budget_denial,
     workspace_funds_changed,
@@ -57,6 +59,23 @@ def waiting_council_budget(record):
 
 
 def validate_council_recovery(service, reason):
+    unconfirmed = service.get("unconfirmed", [])
+    if not isinstance(unconfirmed, list):
+        raise ValueError("Invalid pending Workflow Council requests")
+    for row in unconfirmed:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid pending Workflow Council request")
+        if "phase" not in row:
+            continue
+        phase = row["phase"]
+        if (row.get("role") != "seat" or type(row.get("seat_started_seq")) is not int
+                or type(row.get("started_seq")) is not int
+                or not 1 < row["seat_started_seq"] < row["started_seq"] <= service["through_seq"]
+                or not isinstance(phase, dict) or phase.keys() != {"name", "model_call", "phase_attempt"}
+                or not isinstance(phase["name"], str) or phase["name"] not in DARWIN_COUNCIL_PHASES
+                or type(phase["model_call"]) is not int or phase["model_call"] < 1
+                or type(phase["phase_attempt"]) is not int or phase["phase_attempt"] < 1):
+            raise ValueError("Invalid unconfirmed Workflow Council phase")
     if "authorized_retry" in service:
         selected = service["authorized_retry"]
         original = service.get("unconfirmed", [])
@@ -248,21 +267,23 @@ async def run_council(
                     ledger = BudgetLedger(writer.journal, writer.workspace)
                     balance = await asyncio.to_thread(ledger.status, roster["budget_id"])
                     if not workspace_funds_changed(balance, waiting[0]["denial"]):
-                        return _pending(previous, previous.unconfirmed(), authorized=authorized)
+                        return await asyncio.to_thread(_pending, previous, previous.unconfirmed(), authorized=authorized)
                     if retry_request is None:
                         retry_request = original
                 if retry_request != original:
-                    return _pending(previous, previous.unconfirmed(), authorized=authorized)
+                    return await asyncio.to_thread(_pending, previous, previous.unconfirmed(), authorized=authorized)
                 retry_cursor = authorized["through_seq"]
             elif previous.unconfirmed():
-                proof = partial(_unreserved_starts, review=previous, writer=writer)
-                await previous.recover_queued(writer, before_dispatch=proof)
                 unresolved = previous.unconfirmed()
-                if retry_request is not None and any(row["started_seq"] == retry_request for row in unresolved):
+                targets = await asyncio.to_thread(workflow_retry_requests, previous, unresolved) if retry_request else ()
+                if any(row["started_seq"] == retry_request for row in targets):
                     retry_cursor = writer.tail
                 else:
+                    proof = partial(_unreserved_starts, review=previous, writer=writer)
+                    await previous.recover_queued(writer, before_dispatch=proof)
+                    unresolved = previous.unconfirmed()
                     if unresolved:
-                        return _pending(previous, unresolved)
+                        return await asyncio.to_thread(_pending, previous, unresolved)
                     retry_request = None
         try:
             capture_options = {"workspace": writer.workspace} if isinstance(capture, CouncilCapture) else {}
@@ -324,19 +345,24 @@ async def run_council(
                                 if (resumed.events[-1]["kind"] != "council.closed"
                                         and not resumed.unconfirmed() and not resumed.undispatched_retry):
                                     await drive(client, None, previous=resumed, retry_unknown_at=None, retry_request=None)
-        except (CouncilRosterChanged, LLMCoreError) as exc:
-            changed = isinstance(exc, CouncilRosterChanged)
-            reason = "council_roster_changed" if changed else "council_client_unavailable"
+        except (CouncilRosterChanged, AdviceReplayConflict, LLMCoreError) as exc:
+            if isinstance(exc, AdviceReplayConflict):
+                reason = "council_phase_changed"
+            elif isinstance(exc, CouncilRosterChanged):
+                reason = "council_roster_changed"
+            else:
+                reason = "council_client_unavailable"
             saved = await asyncio.to_thread(_load, writer, effect)
             if saved is not None:
                 if saved.events[-1]["kind"] == "council.closed":
                     return _result(saved, recovered=True, require_recommendation=required)
                 authorized = await asyncio.to_thread(saved.unadmitted_workflow_retry)
-                return _pending(saved, saved.unconfirmed(), authorized=authorized, reason=reason)
+                return await asyncio.to_thread(_pending, saved, saved.unconfirmed(), authorized=authorized, reason=reason)
             return {
                 "state": "failed",
                 "reason": reason,
-                "service": {"council": call_id, "error": str(exc)[:1024] if changed else type(exc).__name__},
+                "service": {"council": call_id,
+                            "error": type(exc).__name__ if isinstance(exc, LLMCoreError) else str(exc)[:1024]},
             }
         return await asyncio.to_thread(
             _result, await asyncio.to_thread(_load, writer, effect), recovered=previous is not None,
@@ -352,11 +378,19 @@ def _pending(saved: CouncilReview, unresolved: list[dict], *, reason=COUNCIL_UNC
             waiting.extend(saved.waiting_for_budget(last["body"]["requests"]))
     if authorized:
         unresolved = [authorized["request"]]
+        if phase_seq := authorized.get("replacement_phase_seq"):
+            root = authorized["replacement"]["started_seq"]
+            waiting = [
+                {**row, "started_seq": phase_seq, "attempt": authorized["request"]["phase"]["phase_attempt"] + 1}
+                if row["started_seq"] == root else row for row in waiting
+            ]
     if waiting:
         starts = {row["started_seq"] for row in waiting}
         unresolved = [row for row in unresolved if row["started_seq"] not in starts]
         if not unresolved and reason == COUNCIL_UNCONFIRMED:
             reason = COUNCIL_BUDGET_WAIT
+    if not authorized:
+        unresolved = workflow_retry_requests(saved, unresolved)
     return {
         "state": "running",
         "recovery_pending": True,
@@ -366,7 +400,8 @@ def _pending(saved: CouncilReview, unresolved: list[dict], *, reason=COUNCIL_UNC
             "through_seq": saved.events[-1]["seq"],
             "unconfirmed": unresolved,
             **({"authorized_retry": {"selected_seq": authorized["request"]["started_seq"],
-                                    "replacement_seq": (authorized.get("replacement") or {}).get("started_seq")}}
+                                    "replacement_seq": authorized.get("replacement_phase_seq") or
+                                    (authorized.get("replacement") or {}).get("started_seq")}}
                if authorized else {}),
             **({"budget_waiting": waiting} if waiting else {}),
         },

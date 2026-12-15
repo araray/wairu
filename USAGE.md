@@ -11037,16 +11037,19 @@ the original council. Recovery reuses verified replies and restarts
 requests with proof that they reached no provider. If an unconfirmed
 request is still blocking the Council, the step shows `recovery_pending`
 and keeps dependent steps waiting. Use `workflow watch` or
-`workflow attach` to find the unconfirmed voter's or facilitator's
-request sequence. Pass that sequence to the retry command.
+`workflow attach` to find the request sequence. A direct Darwin seat
+with a verified prefix shows the specific unconfirmed phase and its
+start sequence. Pass the displayed sequence to the retry command.
 
 ```sh
 wairu workflow run "$run" --retry-council review:14
 ```
 
-The retry uses the same brief, roster, route and budget. The original
-spending entry stays in the ledger. A saved reply takes precedence
-over any resend. The native memo keeps every round, including
+The retry uses the same brief, roster, route and budget. A phase retry
+also keeps the verified replies from earlier phases. The original
+spending entry stays in the ledger. If the selected phase has to wait
+for workspace funds, the scheduled worker can continue that same
+authorization when funds return. The native memo keeps every round, including
 minority opinions. A completed split exports `status: unresolved` and an
 empty recommendation. Add `require_recommendation: true` under the
 step's `arguments` to fail that step and skip dependent steps when the

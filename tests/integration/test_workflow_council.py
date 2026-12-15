@@ -57,10 +57,11 @@ async def interrupt(self, command, kind, body, **kwargs):
     ):
         os.killpg(os.getpid(), signal.SIGKILL)
     sequence = await record(self, command, kind, body, **kwargs)
-    if cut == "after_retry_authorized" and kind == "owner.retry_authorized":
+    if cut == "after_retry_authorized" and kind in {"owner.retry_authorized", "owner.phase_retry_authorized"}:
         os.killpg(os.getpid(), signal.SIGKILL)
     if (cut == "after_retry_started" and kind in {"seat.started", "facilitator.started"}
-        and body.get("attempt") == 2):
+        and body.get("attempt") == 2) or (cut == "after_retry_started" and kind == "seat.phase_started"
+        and body.get("phase_attempt") == 2):
         os.killpg(os.getpid(), signal.SIGKILL)
     if ((cut == "after_first_ballot" and kind == "seat.returned")
         or (cut == "after_first_round" and kind == "round.sealed")
@@ -513,7 +514,8 @@ main()
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery after a process kill")
 @pytest.mark.parametrize(("participant", "retry_budget"), [
     ("seat", False), ("facilitator", False), ("seat", True), ("facilitator", True),
-], ids=("seat", "facilitator", "seat-funds", "facilitator-funds"))
+    ("darwin", False), ("darwin", True),
+], ids=("seat", "facilitator", "seat-funds", "facilitator-funds", "darwin", "darwin-funds"))
 def test_workflow_council_resends_one_parked_request(tmp_path, participant, retry_budget):
     from benchmarks import replacement as fixture
     from llmcore.routing.reservations import SpendQuote
@@ -525,6 +527,7 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant, retr
 
     ballot = json.dumps({"choice": "accept", "rationale": "The check passed.",
                          "strongest_objection": "Verify the boundary.", "verification": "Repeat the check."})
+    darwin = participant == "darwin"
     workspace, grimoire = tmp_path / "workspace", tmp_path / "grimoire"
     workspace.mkdir()
     (workspace / "evidence.txt").write_text("Recorded check passed.\n")
@@ -545,9 +548,19 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant, retr
 
         def answer(self, body):
             assert body["stream"] and not body.get("tools")
-            brief = json.loads(next(row["content"] for row in body["messages"] if row["role"] == "user"))
+            prompt = next(row["content"] for row in body["messages"] if row["role"] == "user")
+            if darwin and not prompt.startswith("{"):
+                assert "Recorded check passed." in prompt
+                if "This hosted run has no tools" not in body["messages"][0]["content"]:
+                    return "Plan:\n1. Confirm the recorded check."
+                self.targeted.append(body)
+                if len(self.targeted) == 1:
+                    return None
+                assert len(self.targeted) == 2 and self.targeted[0] == self.targeted[1]
+                return "Final Answer: Confirm the recorded check."
+            brief = json.loads(prompt)
             facilitator = "source_round" in brief
-            selected = facilitator if participant == "facilitator" else body["model"] == "deepseek-chat"
+            selected = not darwin and (facilitator if participant == "facilitator" else body["model"] == "deepseek-chat")
             reply = '{"challenges":[]}' if facilitator else ballot
             if selected:
                 self.targeted.append(body["messages"])
@@ -566,13 +579,16 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant, retr
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = Path(flags[1])
         rounds = 2 if participant == "facilitator" else 1
+        second = "second=deepseek:deepseek-chat" + ("?engine=darwin" if darwin else "")
         with config.open("a") as profile:
             profile.write(
                 f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n"
-                "[wairu.council]\nworkflow_seat_seconds=18\n"
+                '[wairu.council]\nworkflow_seat_seconds=18\ndarwin_planning_mode="first"\ndarwin_max_model_attempts=2\n'
                 f"[wairu.council.presets.release]\nrevision=1\nmax_rounds={rounds}\n"
-                f'seats=["first=deepseek:{fixture.MODEL}", "second=deepseek:deepseek-chat"]\n'
+                f'seats=["first=deepseek:{fixture.MODEL}", {json.dumps(second)}]\n'
             )
+            if darwin:
+                profile.write('order="fixed"\n')
             if participant == "facilitator":
                 profile.write(f'facilitator="deepseek:{fixture.MODEL}"\n')
 
@@ -599,28 +615,36 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant, retr
             release.set()
         assert parked["state"] == "recovery_pending" and parked["steps"]["record"]["state"] == "pending"
         [selected] = parked["steps"]["vote"]["service"]["unconfirmed"]
-        assert selected["role"] == participant
+        role = "seat" if darwin else participant
+        assert selected["role"] == role
+        if darwin:
+            assert selected["phase"]["name"] == "cognitive.think"
         before = len(script.requests)
-        assert before == (3 if participant == "facilitator" else 2)
+        assert before == (3 if participant in ("facilitator", "darwin") else 2)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         child = vote["call_id"]
         preserved = [event for event in journal.replay(str(workspace), "council", child)
                      if event["kind"] == "seat.returned"]
-        assert len(preserved) == before - 1
+        assert len(preserved) == (1 if darwin else before - 1)
         watched = cli("workflow", "watch", run, "--step", "vote", "--once", "--json")["steps"][0]
         assert watched["recovery_pending"] and watched["unconfirmed"] == [selected]
         sequence = selected["started_seq"]
         retry = ("--retry-council", f"vote:{sequence}")
-        if participant == "seat" and not retry_budget and importlib.util.find_spec("avui") is not None:
+        if participant != "facilitator" and not retry_budget and importlib.util.find_spec("avui") is not None:
             from tests.unit.test_avui_app import run_terminal_case
 
+            expected = f"--retry-council vote:{sequence}".encode()
+            if darwin:
+                expected = (b"cognitive.think", expected)
             run_terminal_case(
                 [str(harness), *flags[:2], "workflow", "attach", run],
                 {**env, "TERM": "xterm-256color"},
-                [(b"Recovery pending", b"\x1b[B"), (f"--retry-council vote:{sequence}".encode(), b"\x11")],
+                [(b"Recovery pending", b"\x1b[B"), (expected, b"\x11")],
                 cwd=workspace, dimensions=(28, 100), line_input=False, visible=True,
             )
         cli("workflow", "run", run, "--retry-council", f"vote:{preserved[0]['seq']}", status=2)
+        if darwin:
+            cli("workflow", "run", run, "--retry-council", f"vote:{selected['seat_started_seq']}", status=2)
         cli("workflow", "run", run, status=1)
         assert len(script.requests) == before
         if retry_budget:
@@ -641,7 +665,7 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant, retr
             service = waiting_for_funds["steps"]["vote"]["service"]
             (waiter,) = service["budget_waiting"]
             denial = waiter["denial"]
-            assert service["unconfirmed"] == [selected] and waiter["attempt"] == 2 and waiter["role"] == participant
+            assert service["unconfirmed"] == [selected] and waiter["attempt"] == 2 and waiter["role"] == role
             assert service["authorized_retry"] == {"selected_seq": sequence, "replacement_seq": waiter["started_seq"]}
             assert denial["available_nusd"] == 1_000 and denial["held_nusd"] == ledger.status(budget)["held"]
             assert waiting_for_funds["yielded"]["waiting_budget_funds"] == {budget: denial["required_nusd"]}
@@ -665,7 +689,7 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant, retr
             assert schedules.due(int(time.time())) == []
             ledger.transition_reserved(budget, "background", "hold", release=True)
             assert len(schedules.due(int(time.time()))) == 1
-        elif participant == "seat":
+        elif participant != "facilitator":
             cli("workflow", "run", run, *retry, cut="after_retry_authorized", status=-signal.SIGKILL)
             cli("workflow", "run", run, status=1)
             assert len(script.requests) == before
@@ -685,14 +709,26 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant, retr
         assert finished["steps"]["vote"]["outputs"]["rounds"] == rounds
         assert finished["steps"]["record"]["state"] == "awaiting_approval"
         assert decision.read_text() == "Pending\n"
-        assert len(script.requests) == (6 if participant == "facilitator" else 3)
+        assert len(script.requests) == {"facilitator": 6, "seat": 3, "darwin": 5}[participant]
         events = list(journal.replay(str(workspace), "council", child))
         assert all(event in events for event in preserved)
-        [authorization] = [event["body"] for event in events if event["kind"] == "owner.retry_authorized"]
-        assert authorization["requests"] == [selected] and authorization["selected_request"] == sequence
-        [attempt] = [event["body"] for event in events
-                     if event["kind"] == f"{participant}.started" and event["body"]["attempt"] == 2]
-        assert attempt["brief_sha256"] == events[sequence - 1]["body"]["brief_sha256"]
+        if darwin:
+            [authorization] = [event["body"] for event in events if event["kind"] == "owner.phase_retry_authorized"]
+            assert authorization["retry_of"] == sequence and authorization["started_seq"] == selected["seat_started_seq"]
+            [replacement] = [event["body"] for event in events
+                             if event["kind"] == "seat.phase_started" and event["body"].get("phase_attempt") == 2]
+            assert replacement["input_sha256"] == events[sequence - 1]["body"]["input_sha256"]
+            [returned] = [event["body"]["record"] for event in events if event["kind"] == "seat.returned"
+                          and event["body"]["record"].get("engine") == "darwin"]
+            assert [row["phase"] for row in returned["engine_phases"] if row.get("completion_recovered")] == [
+                "cognitive.plan",
+            ]
+        else:
+            [authorization] = [event["body"] for event in events if event["kind"] == "owner.retry_authorized"]
+            assert authorization["requests"] == [selected] and authorization["selected_request"] == sequence
+            [attempt] = [event["body"] for event in events
+                         if event["kind"] == f"{participant}.started" and event["body"]["attempt"] == 2]
+            assert attempt["brief_sha256"] == events[sequence - 1]["body"]["brief_sha256"]
         attempts = [row for row in cli("budget", "show", budget, "--attempts")["attempts"]
                     if row["id"] != "hold"]
         assert len(attempts) == len(script.requests)

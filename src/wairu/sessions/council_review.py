@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import re
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING
 
 from wairu.sessions.council_blind import (
@@ -1300,7 +1301,7 @@ class CouncilReview:
             return stable_round_evidence([*history, {**history[-1], "seats": records}], stable) is not None
         return False
 
-    def unconfirmed(self) -> list[dict]:
+    def unconfirmed(self, *, include_replayable=False) -> list[dict]:
         pending = {}
         for event in self.pending_events():
             kind, body = event["kind"], event["body"]
@@ -1324,7 +1325,7 @@ class CouncilReview:
                         raise ValueError("Queue recovery does not match a pending council request")
                     pending.pop(key, None)
         return [item for key, item in pending.items()
-                if item["started_seq"] not in self.replayable_phase_roots
+                if (include_replayable or item["started_seq"] not in self.replayable_phase_roots)
                 and (key not in self.recovered or self.recovered[key].start["seq"] != item["started_seq"])]
 
     def waiting_for_budget(self, pending: list[dict]) -> list[dict]:
@@ -1370,16 +1371,50 @@ class CouncilReview:
         """Recover the exact selected replacement on either side of its start receipt."""
         if not self.workflow_owned or self.writer is None:
             return None
-        from wairu.sessions.workflow_council_binding import require_council_open, unreserved_council_request_in
+        from wairu.sessions.openrouter_recovery import COUNCIL_PHASE_RETRY, council_phase_history
+        from wairu.sessions.spending import BudgetLedger
+        from wairu.sessions.workflow_council_binding import (
+            require_council_open, unreserved_council_request_in, workflow_phase_request,
+        )
 
         writer, opened = self.writer, self.opened
         events = self.eligible_events()
-        pending = {(row["role"], row["seat"]): row for row in self.unconfirmed()}
+        requests = self.unconfirmed(include_replayable=True)
+        pending = {(row["role"], row["seat"]): row for row in requests
+                   if row["started_seq"] not in self.replayable_phase_roots}
+        phase_roots = {row["started_seq"]: row for row in requests if row["role"] == "seat"}
         starts = {event["seq"]: event for event in events}
+        returned = [event["body"] for event in events if event["kind"] == "seat.phase_returned"]
+        finished_phases = {(body["started_seq"], body["model_call"], body.get("phase_attempt", 1)) for body in returned}
         with writer.journal.transaction() as db:
             db.execute("BEGIN")
             for event in reversed(events):
                 authorization = event["body"]
+                if event["kind"] == COUNCIL_PHASE_RETRY:
+                    if cursor is not None and authorization["through_seq"] != cursor:
+                        continue
+                    root_request = phase_roots.get(authorization["started_seq"])
+                    if root_request is None:
+                        continue
+                    phases, outstanding = council_phase_history(events, starts[root_request["started_seq"]])
+                    result = {
+                        "through_seq": authorization["through_seq"],
+                        "request": workflow_phase_request(root_request, starts[authorization["retry_of"]]),
+                    }
+                    if outstanding is not None and outstanding["seq"] == event["seq"]:
+                        require_council_open(db, writer, opened["workflow"], opened)
+                        return result
+                    candidate = phases[-1]
+                    if candidate["body"].get("retry_of") != authorization["retry_of"]:
+                        continue
+                    if (root_request["started_seq"], authorization["model_call"],
+                            authorization["phase_attempt"]) in finished_phases:
+                        continue
+                    ledger = BudgetLedger(writer.journal, writer.workspace)
+                    if ledger.has_owner_attempts(db, opened["budget_id"], candidate["body"]["budget_owner"]):
+                        continue
+                    require_council_open(db, writer, opened["workflow"], opened)
+                    return {**result, "replacement": root_request, "replacement_phase_seq": candidate["seq"]}
                 if (event["kind"] != "owner.retry_authorized" or not authorization.get("selected_request")
                         or (cursor is not None and authorization["through_seq"] != cursor)):
                     continue
@@ -1483,8 +1518,13 @@ class CouncilReview:
                 raise ValueError("Retry requires the original accepted pass or redirect command")
         for event in self.pending_events():
             if event["kind"] == COUNCIL_PHASE_RETRY and event["body"]["through_seq"] == cursor:
-                if event["body"]["retry_of"] != request or event["seq"] != writer.tail:
+                if event["body"]["retry_of"] != request:
                     raise ValueError("Stale phase retry cursor. Inspect the current outcome before retrying.")
+                if event["seq"] != writer.tail and not await asyncio.to_thread(
+                    self.unadmitted_workflow_retry, cursor=cursor,
+                ):
+                    raise ValueError("Stale phase retry cursor. Inspect the current outcome before retrying.")
+                self.replayable_phase_roots.add(event["body"]["started_seq"])
                 return "seat", event["body"]["seat"]
             if event["kind"] == "owner.retry_authorized" and event["body"]["through_seq"] == cursor:
                 if event["body"].get("selected_request") != request:
@@ -1513,11 +1553,23 @@ class CouncilReview:
         ):
             raise ValueError("A retry read timeout requires a selected seat with a recorded provider read timeout")
         if request is not None:
-            phase = None if self.workflow_owned else await asyncio.to_thread(
+            phase = await asyncio.to_thread(
                 council_phase_retry, self, pending, request, cursor,
             )
             if phase:
-                at = await writer.record(f"retry-phase-{cursor}", COUNCIL_PHASE_RETRY, phase)
+                before_insert = None
+                if self.workflow_owned:
+                    from wairu.sessions.workflow_council_binding import (
+                        require_workflow_council_retry, workflow_phase_request,
+                    )
+
+                    selected = next(row for row in self.eligible_events() if row["seq"] == request)
+                    root = next(item for item in pending if item["started_seq"] == phase["started_seq"])
+                    before_insert = partial(
+                        require_workflow_council_retry, writer=writer, opened=self.opened, cursor=cursor,
+                        request=workflow_phase_request(root, selected),
+                    )
+                at = await writer.record(f"retry-phase-{cursor}", COUNCIL_PHASE_RETRY, phase, before_insert=before_insert)
                 self.events.append({"kind": COUNCIL_PHASE_RETRY, "body": phase, "seq": at})
                 self.replayable_phase_roots.add(phase["started_seq"])
                 return "seat", phase["seat"]
