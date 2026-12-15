@@ -15,34 +15,43 @@
 
 # Wairu
 
-Wairu is a terminal coding agent for Python 3.11+. Give it a repository
-and a task. You can inspect the context it will send, approve an exact
-edit, require a check, and pick up a recorded turn after an interruption.
-Drive the same work from an interactive terminal, a script or an editor.
+**Wairu is an open-source AI coding agent that works in your repository.**
+Ask it to trace a bug across files, implement a feature from a specification,
+run the test suite or review a branch before you merge. Work alongside it
+in a terminal, connect an editor, or run it from a script.
 
-**Try a small case.** A checkout charges 34 cents for three items that
-should cost 30. [Reproduce the bug and supervise the fix](docs/guides/verified-fix.md),
-[ask two reviewers to read the source](docs/guides/swarm.md), or
-[put the disputed interpretation to a vote](docs/guides/council.md).
+You choose the models and how much authority to give them. One model can
+implement a change, two others can review it independently, and a fourth
+can challenge the assumptions behind the design. Wairu keeps the proposed
+edits, source references, commands, test results and disagreements available
+for you to inspect. You can stop after any of those steps.
+
+[Get started](#quickstart) · [Follow a real investigation](#which-flag-wins) ·
+[Meet the reviewers](#one-question-three-kinds-of-help) ·
+[Use Wairu in CI](#from-a-terminal-to-a-pipeline) ·
+[Explore the architecture](docs/architecture/README.md)
 
 ## What it does
 
-| When you need to… | What makes the difference in Wairu |
-|---|---|
-| Define what “done” means | [Require an edit and a passing check](docs/guides/verified-fix.md). Review the proposed tool calls from another terminal and inspect a structured stop if evidence is missing. |
-| Recover after a disconnect | [Read the journal](docs/guides/recover-a-turn.md) to distinguish a saved result from a request whose outcome is unknown. Replay a closed turn locally. |
-| Understand a model’s blind spots | [Preview the context budget](docs/guides/inspect-context-and-traces.md) and compare selected material with tool receipts from the run. |
-| Reuse a specialist | [Pin a persona revision](docs/guides/personas.md) with separate contracts for invited advice, source review and voting. |
-| Divide a review | [Swarm](docs/guides/swarm.md) can require each worker to read specific lines and preserve those reads alongside its answer. Follow up with one member. |
-| Decide under disagreement | [Council](docs/guides/council.md) can vote on a frozen selection of Swarm evidence. Inspect dissent, audit a ballot and keep an unresolved result. |
+Imagine you maintain a library. You want to retire a flag, but you have a
+few thousand lines of tests, a CLI wrapper and years of callers to consider.
+Here is how you could approach the change with Wairu.
 
-[Feature status](docs/MANUAL.md#9-feature-status) distinguishes core,
-conditional and experimental paths. This guide tracks the checkout.
-The published package may have a different command set.
+| What you need | What Wairu lets you do |
+|---|---|
+| **Understand the old behavior** | [Preview the model’s context](docs/guides/inspect-context-and-traces.md). Ask for a trace from the parser to the implementation and compare it with the actual lines a worker read. |
+| **Put a specialist on the case** | [Publish a persona](docs/guides/personas.md) for compatibility reviews. Invite it into a conversation, assign it a source review or give it a vote, with separate instructions for each job. |
+| **Review more than one angle** | Let a [Swarm](docs/guides/swarm.md) inspect callers and regression tests in parallel. Require source ranges, follow up with one worker or give a writer its own Git worktree. |
+| **Choose between designs** | Give a [Council](docs/guides/council.md) competing migration plans and a fixed set of evidence. Inspect votes and dissent, ask for missing evidence or leave the question open. |
+| **Define a successful change** | Require [a native edit and a passing command](docs/guides/verified-fix.md). Review the proposed patch separately from the command that will run against it. |
+| **Finish after an interruption** | [Resume recorded work](docs/guides/recover-a-turn.md) from the saved state. Check whether a command ran, a reviewer is waiting or a model request may already have been charged. |
 
 ## Quickstart
 
-### Install and check locally
+### Install
+
+Use Python 3.11 or newer in a dedicated environment. The release and the
+SDK for OpenAI-compatible routes can be installed together.
 
 ```sh
 python -m pip install wairu "namandu-llmcore[openai]"
@@ -50,55 +59,249 @@ wairu --version
 wairu-next status
 ```
 
-`wairu` follows your profile. `wairu-next` uses the same program with
-recorded Lite turns in the interactive terminal, scoped workspace
-instructions and batched reads. On a TTY it prefers AVUI and falls back
-to the classic terminal if AVUI is absent. Headless recording is explicit
-with `--record-turn`. The plain status command makes no model call.
+`status` reads local configuration without a model call. These docs follow
+the main branch. Features in the release can differ. Check your installed
+`--help` and the [feature status table](docs/MANUAL.md#9-feature-status).
 
-For the current branches, the installer links Wairu, llmcore, Confy and
-Grimoire in a dedicated environment and checks the capabilities they
-provide. From this checkout on Windows with Git available, run
+<details>
+<summary><strong>Current source, Windows and the pinned preview</strong></summary>
+
+From a Wairu checkout on Windows with Git available, the installer links
+Wairu, llmcore, Confy and Grimoire in a dedicated environment and checks
+their runtime capabilities.
 
 ```powershell
 py -3.11 .\scripts\install_next.py "C:\Dev\Wairu"
 & "C:\Dev\Wairu\.venv\Scripts\wairu-next.exe" --version
 ```
 
-[Installation options and provider extras](docs/guides/getting-started.md) ·
+[Source install and SDK choices](docs/guides/getting-started.md) ·
 [Pinned preview with AVUI](deploy/README.md#install-the-pinned-preview) ·
 [Windows preview](deploy/README.md#windows-pinned-preview)
 
-### Ask a question
+</details>
 
-Use a configured `INSTANCE:MODEL`. This example uses the OpenAI-compatible
-SDK installed above. If needed, run `wairu-next auth add deepseek` to enter
-the key at a hidden prompt. The following commands use a live provider and
-may incur charges. Start in a directory you are comfortable sharing with it.
+### Pick a model and open a repository
+
+Wairu uses [llmcore](https://github.com/araray/llmcore) to talk to
+providers. You can use a hosted model, your own OpenAI-compatible endpoint
+or a locally served model. A route like `deepseek:deepseek-chat` names the
+configured instance on the left and the model on the right. The model
+portion can contain slashes. Choose a tool-capable model for coding tasks.
 
 ```sh
-# One answer. Gated tools such as shell and edit are unavailable.
-wairu-next -p "Summarize the packages in src/ and cite their paths." \
-  --model deepseek:deepseek-chat --permission-mode deny-all
+# If the key isn't already available, enter it at a hidden keyring prompt.
+wairu-next auth add deepseek
 
-# A conversation. Try /help, /model, /tools and /quit.
+# Run this from the project you want to work on.
 wairu-next run --model deepseek:deepseek-chat
 ```
 
-Ungated readers can still send content to the model. Check
-[provider routing and secrets](docs/guides/providers-and-secrets.md)
-before sharing private code. For an offline exercise,
-[parse a saved JSONL stream](docs/examples/README.md).
+The first three lines below are terminal commands. The last is a request
+to the model. Replace it with a question about your own code.
+
+```text
+/status
+/tools
+/permission ask
+Trace one CLI option from its declaration to the code that acts on it. Show me the files and tests. Leave the workspace unchanged.
+```
+
+Use `/context` followed by your draft to preview what will be sent. Live
+requests can incur charges and disclose file contents to your provider.
+For a first look without a provider, try the [offline examples](docs/examples/README.md).
+
+**Why two launchers?** `wairu` follows your profile. `wairu-next` runs the
+same program with recorded interactive Lite turns, scoped workspace
+instructions and batched reads. It prefers AVUI on a TTY and falls back
+to the classic terminal when AVUI is absent. Add `--record-turn` for a
+headless recording. [Provider setup](docs/guides/providers-and-secrets.md) ·
+[Terminal guide](docs/guides/terminal.md)
+
+## Which flag wins?
+
+Here is a real question you can answer in this checkout. A CI wrapper
+passes `--allowed-tools run_command`. A particular job adds
+`--permission-mode deny-all`. **Can the model still run the shell?**
+
+```sh
+wairu-next --model deepseek:deepseek-chat --permission-mode deny-all \
+  -p 'Trace HeadlessApprovalPolicy in src/wairu/sessions/approval_policy.py. If run_command is explicitly allowed and the mode is deny-all, can it execute? Find the test that proves your answer and explain what readers can still do.'
+```
+
+Check the answer against two independent pieces of evidence.
+
+1. [`HeadlessApprovalPolicy.approves`](src/wairu/sessions/approval_policy.py)
+   returns false for `deny-all` before checking the allowlist. The gated
+   shell tool cannot run. The adjacent `can_advertise` check still admits
+   ungated readers.
+2. [The CLI tests](tests/cli/test_headless.py) exercise the combination
+   and check the actual calls. Run these in a development environment
+   without a paid model.
+
+```sh
+python -m pytest -q tests/cli/test_headless.py \
+  -k 'deny_all_mode_overrides_allowed_tools or catalog_keeps_ungated_tools'
+```
+
+Both tests pass on the checkout used for this guide. One detail matters
+for privacy. Removing shell and edit access still leaves the model able
+to request file contents. Choose the workspace and provider accordingly.
+
+### Turn the finding into a patch
+
+Suppose you want the CLI help to explain that precedence. Start an
+interactive session on a working branch and enter the following. The
+first line sets the command Wairu must run successfully.
+
+```text
+/verify python -m pytest -q tests/cli/test_headless.py
+Clarify the help for --permission-mode in src/wairu/cli/main.py. Explain which setting wins when an allowlist is present. Preserve behavior. Show the proposed wording before editing and run the required check.
+```
+
+Inspect the wording and proposed diff. If the agent starts changing the
+policy itself, send `/steer Keep the change to CLI help only`. Check the
+next shell proposal, including redirections and chained commands. After
+the run, inspect `/diff workspace --unstaged` and the test output. Verify
+the help with `wairu-next --help`. Passing policy tests alone cannot tell
+you whether anyone can understand the new wording.
+
+**Prefer to experiment outside this repository?** The
+[disposable two-file lab](docs/guides/verified-fix.md) walks through two
+approvals, the recorded edit, the test and a replay that uses no new
+model requests.
+
+## One question, three kinds of help
+
+The policy tests answer what the flags **do**. Whether a future release
+should reject that combination is a different question. A strict error
+could catch a mistake. It could also break every wrapper that sets a
+shared allowlist. Wairu gives you three ways to investigate that trade-off.
+
+### Personas · Keep a specialist’s expertise
+
+A persona can serve as a colleague you address by name. You can ask a
+compatibility reviewer for an opinion and decide which reply to carry into
+the main conversation. Publish a versioned persona when you want to use
+the same specialist again with a particular set of instructions.
+
+![One persona maps to three contracts for advice, investigation and voting](docs/diagrams/persona-contracts.svg)
+
+[Build the compatibility reviewer](docs/guides/personas.md) using the
+[persona definition](docs/examples/roles/compatibility.json) and
+[role instructions](docs/examples/roles/compatibility.spell.md). The
+workshop covers invitations, budgets, revision pins and handoffs.
+
+### Swarm · Split the investigation
+
+Give one reviewer the policy and another the tests. The reviewers can
+use different models. In this first run both use the same route, so the
+difference is what you ask each to investigate.
+
+```sh
+wairu-next swarm run \
+  --task 'Trace allowlist precedence in src/wairu/sessions/approval_policy.py. Cite the relevant branch.' \
+  --task 'Read tests/cli/test_headless.py. Identify the behavior a CI wrapper can rely on.' \
+  --member-role 1=wairu/subagents/roles/explore \
+  --member-role 2=wairu/subagents/roles/regression \
+  --model deepseek:deepseek-chat --require-complete
+```
+
+Replace `BATCH` with the returned `batch_id`. Read each result with
+`wairu-next swarm result BATCH 1` and `wairu-next swarm result BATCH 2`.
+Use `wairu-next swarm reads BATCH --member 2` to check whether the second
+worker actually saw the regression tests. For a patch review you can
+also start from `--staged`, `--unstaged` or `--changes main..HEAD`.
+
+### Council · Compare solutions and keep the objections
+
+Preview how two models would evaluate the trade-off. This step resolves
+the routes and selected reports without sending ballots. It can require
+configured credentials for both providers.
+
+```sh
+wairu-next council run --preview-roster \
+  --question 'Which behavior best protects existing CI wrappers when deny-all and an allowlist appear together?' \
+  --option keep-and-document --option reject-combination \
+  --seat maintainer=deepseek:deepseek-chat \
+  --seat critic=openai:gpt-4o-mini \
+  --seat-role critic=wairu/council/roles/skeptic \
+  --swarm-evidence BATCH --member 1 --member 2
+```
+
+Review who receives which reports. You can attach exact passages, pin
+the roster and evidence by digest, and inspect the ballots afterward.
+In an ordinary two-seat Council, a split leaves the question open. You
+can request more evidence, invite a workgroup for a later poll, or record
+why you chose a different course.
+
+![Two independent models, two aliases and an abstention can lead to different recommendations](docs/diagrams/council-quorum.svg)
+
+[Run a Council](docs/guides/council.md) ·
+[Choose a decision method](docs/COUNCIL_DECISION_METHODS.md) ·
+[Follow the evidence](docs/guides/swarm-and-council.md) ·
+[Try the interactive voting lab](https://x-y.dev/projects/wairu/lab/)
+
+## Pick up where you stopped
+
+A recorded turn keeps track of model requests, tool proposals, approvals
+and outcomes. After an interruption, open the same workspace and profile.
+
+```sh
+wairu-next session list --pending
+wairu-next turn recovery TURN_ID
+wairu-next turn diff TURN_ID
+wairu-next turn usage TURN_ID --attempts
+```
+
+If an edit completed but verification did not, check the diff and continue
+from the saved boundary. If a shell action has an unknown outcome, inspect
+its effects first. Repeating a deployment or migration can do more harm
+than waiting. If a provider reply went missing, a retry can cost money
+even if the original answer never reached your screen.
+
+[Recovery decision tree](docs/diagrams/recorded-turn-recovery.svg) ·
+[Recovery and approval recipes](docs/guides/recover-a-turn.md)
+
+## From a terminal to a pipeline
+
+The interactive terminal is one client. The same repository can be
+worked on through an ACP editor, a headless process or a companion client.
+
+```sh
+wairu-next --model deepseek:deepseek-chat --record-turn \
+  --permission-mode deny-all --output-format jsonl \
+  -p 'Review the public API for incompatible changes. Cite sources and label uncertainty.' \
+  > review.jsonl
+```
+
+Keep stderr separate. Check both the process exit and the final event.
+A script can refuse incomplete work, distinguish a failed verifier
+(exit 9) from a missing required edit (exit 11), or require a structured
+answer with `--response-schema`. Keep output files private. The
+[Python stream reader](docs/examples/read_stream.py) includes fixtures
+you can run without a provider.
+
+| If you want to… | Use |
+|---|---|
+| Work inside an editor | [ACP setup](docs/guides/editor-acp.md) with the optional `acp` package extra |
+| Build a client that inspects or supervises work | [Companion protocol and Python API](docs/reference/python-api.md) · [Runnable reader](docs/examples/inspect_turn.py) |
+| Connect external tools or expose Wairu tools | [MCP client and server, skills and hooks](docs/guides/customize.md) |
+| Start with a plan and track current verification | [OpenSpec and Spec Kit](docs/guides/spec-workflows.md) · [Grimoire workflows](USAGE.md#workflow) |
+| Isolate a writer’s changes before landing | [Git worktrees](USAGE.md#worktree--isolated-git-assignments) · [Review and delivery diagram](docs/diagrams/worktree-delivery.svg) |
+| Explore longer tasks | [Goals](USAGE.md#goal) · [Fly](USAGE.md#fly--autonomous-mode) · [Research](USAGE.md#research--deep-research) · [Execution engines](USAGE.md#execution-engines-lite-vs-darwin) |
 
 ## Documentation
 
-| Your next task | Start here |
-|---|---|
-| Work in a terminal | [First session](docs/guides/terminal.md) · [Slash commands](docs/reference/repl.md) · [Cheat sheet](docs/CHEATSHEET.md) |
-| Automate and supervise | [Headless guide](docs/guides/headless-automation.md) · [Events and exits](docs/reference/headless-output.md) · [Agent guide](docs/AGENT_GUIDE.md) |
-| Coordinate a team | [Personas](docs/guides/personas.md) · [Swarm → Council](docs/guides/swarm-and-council.md) · [Decision methods](docs/COUNCIL_DECISION_METHODS.md) |
-| Integrate and deploy | [Python client](docs/reference/python-api.md) · [ACP](docs/guides/editor-acp.md) · [MCP, skills and hooks](docs/guides/customize.md) · [Services](deploy/README.md) |
-| Investigate behavior | [Architecture](docs/architecture/README.md) · [CLI](docs/reference/cli.md) · [Command map](docs/reference/commands.md) · [Configuration](docs/reference/configuration.md) · [Full usage guide](USAGE.md) |
+Start with the [documentation map](docs/README.md) or the
+[manual](docs/MANUAL.md). Keep the [reference card](docs/REFERENCE-CARD.md)
+and [cheat sheet](docs/CHEATSHEET.md) nearby.
+
+[CLI](docs/reference/cli.md) · [All commands](docs/reference/commands.md) ·
+[REPL](docs/reference/repl.md) · [Events and exits](docs/reference/headless-output.md) ·
+[Configuration](docs/reference/configuration.md) · [Agent guide](docs/AGENT_GUIDE.md) ·
+[Automation](docs/guides/headless-automation.md) · [Full usage guide](USAGE.md) ·
+[Deployment](deploy/README.md)
 
 ## The name
 
