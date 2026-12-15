@@ -1542,13 +1542,15 @@ async def run_darwin_worker(dispatcher, receipts):
         HostedPhaseReceipt.model_validate_json(json.dumps(row["darwin_reply"], allow_nan=False))
         for row in receipts.steps.values()
     )
+    approval_step = len(prior) - 1
+    approval_prefix = receipts.darwin_worktree_approval_prefix(approval_step)
     executed = []
     phase_usage = {}
     completed_phase = None
     await dispatcher.restore_worker_usage(receipts)
 
     recovered_phase = False
-    verifier_failure = None
+    local_failure = None
     budget_wait = None
     handoff_repair = None
 
@@ -1800,7 +1802,7 @@ async def run_darwin_worker(dispatcher, receipts):
         return ToolResult(tool_call_id=call["id"], content=content, is_error=is_error or revision_changed)
 
     async def checked_feedback(step, calls, results):
-        nonlocal verifier_failure
+        nonlocal local_failure
         from wairu.sessions.swarm_draft_checks import with_draft_check
 
         historical = step + 1 < len(receipts.steps) or receipts.inflight is not None
@@ -1809,18 +1811,32 @@ async def run_darwin_worker(dispatcher, receipts):
         except StopBeforeDispatch:
             raise asyncio.CancelledError(MEMBER_STOP) from None
         except UnsettledTurn as exc:
-            verifier_failure = exc
+            local_failure = exc
             raise HostedToolDeferred("effect_unconfirmed") from None
 
     checked = binding.get("draft_check_feedback") == DRAFT_CHECK_FEEDBACK
 
     async def effect(request):
+        nonlocal local_failure
         step, proposal = matches_request(request)
         proposals = receipts.steps[step]["calls"]
         batched = len(proposals) > 1
         if batched and _batch_blocker(receipts, step, proposal["id"]) is not None:
             raise HostedToolDeferred("effect_unconfirmed")
         await asyncio.to_thread(worker.check_worktree_input)
+        if approval_prefix is not None and step == approval_step and proposal == proposals[approval_prefix]:
+            saved = [
+                receipts.results[receipts.call_key(step, call["id"])]["result"]
+                for call in proposals[:approval_prefix]
+            ]
+            try:
+                await asyncio.to_thread(
+                    dispatcher._verify_worktree_remainder, receipts, step, proposals[:approval_prefix + 1],
+                    saved, approval_prefix, entries, names,
+                )
+            except UnsettledTurn as exc:
+                local_failure = exc
+                raise HostedToolDeferred("effect_unconfirmed") from None
         result = await dispatcher._recorded_call(
             receipts, step, proposal, entries,
             await dispatcher._moderate_model_output(receipts.steps[step]["text"], [proposal]), advertised_names=names,
@@ -1885,8 +1901,8 @@ async def run_darwin_worker(dispatcher, receipts):
         **({"select_tool_names": select_tool_names} if scope_edits else {}),
         **({"request_handoff": request_handoff} if descriptor.get("allow_host_handoff") else {}), **policy,
     )
-    if verifier_failure is not None:
-        raise verifier_failure
+    if local_failure is not None:
+        raise local_failure
     if budget_wait is not None and result.status == WORKER_BUDGET_WAIT:
         raise budget_wait
     if workflow_reader and receipts.workflow_review_source_changed():

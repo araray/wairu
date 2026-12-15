@@ -7240,7 +7240,9 @@ class ToolDispatcher:
         from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
 
         checkout = turn.worker.checkout
-        verify_worktree_feedback(checkout, calls[:prefix], saved, strict_read_revisions=True)
+        verify_worktree_feedback(
+            checkout, calls[:prefix], saved, ordered=turn.worker.engine is not None, strict_read_revisions=True,
+        )
         checked_targets = set()
         for call in calls[prefix:]:
             name, arguments = call["name"], call["arguments"]

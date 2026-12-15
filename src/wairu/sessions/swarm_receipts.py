@@ -913,7 +913,9 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                     if last["kind"] == "tool.result" and settled_draft_feedback_in(db, turn, step):
                         return {"dispatch_state": SAVED_DRAFT_FEEDBACK}
                     if (attempt or {}).get("step") == step and (
-                        turn.recoverable_worktree_patch(step) or turn.worktree_edit_recovery_prefix(step) is not None
+                        turn.recoverable_worktree_patch(step)
+                        or turn.worktree_edit_recovery_prefix(step) is not None
+                        or turn.darwin_worktree_approval_prefix(step) is not None
                     ):
                         return {"dispatch_state": SAVED_WORKTREE_FEEDBACK}
                     if last["kind"] == "tool.result" and (

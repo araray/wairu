@@ -35,9 +35,11 @@ async def cut(self, kind, key, **options):
     patch_effect = kind == "tool.result" and options["result"]["tool_name"] == "patch_file"
     patch_reply = kind == "attempt.settled" and any(call["name"] == "patch_file" for call in options["calls"])
     final_reply = kind == "attempt.settled" and options["text"].startswith("Final Answer:")
-    if boundary in {"queued", "recovery", "context-cut", "context-local-cut", "context-excerpt-cut", "pool-input-cut"}:
+    if boundary in {"approval", "queued", "recovery", "context-cut", "context-local-cut", "context-excerpt-cut", "pool-input-cut"}:
         result = await original(self, kind, key, **options)
-        if self.worker.engine and boundary == "pool-input-cut" and kind == "attempt.pool_input_refused":
+        approval = boundary == "approval" and kind == "approval.decided" and options.get("approved") and options.get("file")
+        pool_cut = boundary == "pool-input-cut" and kind == "attempt.pool_input_refused"
+        if self.worker.engine and (approval or pool_cut):
             while not any(event["kind"] == "member.result" and event["body"]["ordinal"] == 1
                           for event in self.journal.replay(self.workspace, "swarm", self.worker.batch)):
                 await asyncio.sleep(0.02)
@@ -71,6 +73,7 @@ main()
     [("effect", "on_action", None), ("model", "on_action", None), ("effect", "on_failure", None),
      ("final", "on_failure", None), ("steered-model", "on_failure", None), ("queued", "on_failure", None),
      ("sent", "on_failure", None),
+     pytest.param("approval", "on_failure", "direct", id="budget-saved-approval"),
      pytest.param("model", "on_action", "direct", id="budget-saved-reply"),
      pytest.param("queued", "on_failure", "direct", id="budget-queued-retry"),
      pytest.param("sent", "on_failure", "direct", id="budget-unconfirmed-resend"),
@@ -450,7 +453,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         else:
             command(*launch, cut=True)
         assert (checkout / "assigned.txt").read_text() == (
-            "state=pending\n" if boundary in ("model", "steered-model") or (pool_input and model.phases < patch_phase)
+            "state=pending\n" if boundary in ("approval", "model", "steered-model") or (pool_input and model.phases < patch_phase)
             else "state=done\n"
         )
         stopped_at = (
@@ -466,7 +469,7 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         generation = 2
         if context_live:
             roster, generation = live_roster, 1
-        elif boundary in {"context-cut", "context-local-cut", "context-excerpt-cut", "pool-input-cut"}:
+        elif boundary in {"approval", "context-cut", "context-local-cut", "context-excerpt-cut", "pool-input-cut"}:
             _, writer_action = command("swarm", "recovery", batch["id"])["workers"]
             assert writer_action["action"] == "resume" and writer_action["retry_unknown"] is False
             if pool_input:
@@ -620,6 +623,12 @@ def test_darwin_resumes_a_managed_patch_and_preserves_the_lite_sibling(tmp_path,
         assert len(recovered) == 1 and recovered[0]["result"].get("recovery") == (
             "post_image_observed" if boundary == "effect" else None
         )
+        if boundary == "approval":
+            call_id = recovered[0]["result"]["call_id"]
+            assert sum(event["kind"] == "approval.decided" and event["body"]["call_id"] == call_id
+                       for event in events) == 1
+            assert sum(event["kind"] == "effect.started" and event["body"]["call_id"] == call_id
+                       for event in events) == 1
         timeline = command("swarm", "timeline", batch["id"], "--member", "2")
         phases = [event for event in timeline["worker_events"]
                   if event.get("darwin_phase") and event["kind"] == "attempt.started"]
@@ -1844,6 +1853,11 @@ original = RecordedWorkerTurn.add
 
 async def cut(self, kind, key, **options):
     boundary = os.environ["DARWIN_BATCH_CUT"]
+    if kind == "approval.decided" and options["approved"]:
+        approved_position = {"approved-first": "2", "approved-second": "3", "approved-second-drift": "3"}.get(boundary)
+        if approved_position and options["call_id"].endswith(f"/tool/2/{approved_position}"):
+            await original(self, kind, key, **options)
+            os.kill(os.getpid(), signal.SIGKILL)
     if boundary == "repair-cut" and kind == "attempt.settled" and options["darwin_reply"].get("proposal_rejection"):
         await original(self, kind, key, **options)
         os.kill(os.getpid(), signal.SIGKILL)
@@ -1957,7 +1971,7 @@ def test_unchanged_numbered_group_reuses_saved_pages_before_a_new_native_read(tm
 
 @pytest.mark.parametrize("boundary", [
     "after-first", "second-post-image", "failed-read", "invalid-args", "reverted", "repair-cut", "repair-unknown",
-    "unconfirmed-stream",
+    "unconfirmed-stream", "approved-first", "approved-second", "approved-second-drift",
 ])
 def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boundary, monkeypatch):
     from llmcore.agents.cognitive.hosted_replay import HostedReplay
@@ -1979,7 +1993,10 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
     invalid = boundary == "invalid-args"
     reverted = boundary == "reverted"
     repair = boundary in {"repair-cut", "repair-unknown"}
-    interrupted = boundary in {"after-first", "second-post-image", "repair-cut"}
+    approved = boundary.startswith("approved-")
+    drift = boundary == "approved-second-drift"
+    intermediate = boundary == "after-first" or boundary.startswith("approved-second")
+    interrupted = approved or boundary in {"after-first", "second-post-image", "repair-cut"}
     unconfirmed = boundary == "unconfirmed-stream"
     if unconfirmed:
         complete = fixture.completion
@@ -2029,7 +2046,7 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
                 edits = [{"path": "first.txt", "expected_revision": expected,
                           "edits": [{"old": "pending", "new": "done"}]}]
                 middle = "pending"
-                if boundary == "after-first":
+                if intermediate:
                     middle = "intermediate"
                     edits.append({"path": "second.txt", "expected_revision": expected,
                                   "edits": [{"old": "pending", "new": middle}]})
@@ -2062,7 +2079,7 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
             if failure and phase == 6:
                 return "Verified the first file edit. GOAL_COMPLETE"
             [history] = [json.loads(line) for line in text.splitlines() if line.startswith('{"recent_iterations"')]
-            if boundary == "after-first":
+            if intermediate:
                 [revision_line] = [line for line in text.splitlines() if line.startswith('{"draft_check":')]
                 revisions = json.loads(revision_line)
                 observed = {row["path"]: row for row in revisions["files"]}
@@ -2080,7 +2097,7 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
             )
             if not failure:
                 assert ("1|pending" if reverted else "1|done") in calls[3]["content"]
-                if boundary == "after-first":
+                if intermediate:
                     assert '"draft_check"' in calls[2]["content"] and '"passed"' in calls[2]["content"]
             return "Final Answer: The observed batch outcomes are recorded. GOAL_COMPLETE"
 
@@ -2093,40 +2110,53 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
         config = Path(flags[1])
         with config.open("a") as stream:
             stream.write(f"\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n")
-            if boundary == "after-first":
+            if intermediate:
                 stream.write("\n[wairu.swarm_darwin.history_limits]\niterations=2\n")
             if invalid:
                 stream.write("\n[wairu.swarm_darwin]\nmax_proposal_repairs=0\n")
 
-        def command(*args, cut=False):
+        def command(*args, cut=False, expected=0):
             code, expired, stdout, stderr = fixture.invoke(
                 wrapper if cut else entry, [*flags[:2], *args], env, origin, 90,
             )
-            assert not expired and code == (-signal.SIGKILL if cut else 0), (stdout + stderr).decode(errors="replace")
+            assert not expired and code == (-signal.SIGKILL if cut else expected), (stdout + stderr).decode(errors="replace")
             assert not writer.failures, writer.failures
             return None if cut else json.loads(stdout)
 
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "first.txt",
                              "--owns", "second.txt", "--verifier-profile", str(profile))["assignment"]
-        checked = ("--draft-check", "1=candidate") if boundary == "after-first" else ()
+        checked = ("--draft-check", "1=candidate") if intermediate else ()
         result = command("swarm", "run", "--task", "Exercise the ordered assigned files",
                          "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}",
                          "--member-engine", "1=darwin", "--require-edit", "1", *checked, cut=interrupted)
         if interrupted:
             assert len(writer.requests) == 2 and not counter.exists()
-            assert (checkout / "first.txt").read_text() == ("pending\n" if repair else "done\n")
+            before_first_write = repair or boundary == "approved-first"
+            assert (checkout / "first.txt").read_text() == ("pending\n" if before_first_write else "done\n")
             assert (checkout / "second.txt").read_text() == (
-                "pending\n" if repair else "intermediate\n" if boundary == "after-first" else "done\n"
+                "pending\n" if before_first_write else "intermediate\n" if intermediate else "done\n"
             )
             [prior] = command("swarm", "list")
             # A new profile policy cannot shrink an already admitted batch.
-            if boundary == "after-first":
+            if intermediate:
                 config.write_text(config.read_text().replace("iterations=2", "iterations=1"))
             with config.open("a") as stream:
                 stream.write("\n[wairu.swarm_darwin]\nmax_calls_per_reply=1\nmax_proposal_repairs=0\n"
                              "revision_context_paths=0\ncompact_observation_actions=false\n")
-            result = command("swarm", "resume", prior["id"], "--generation", "1", "--retry-unknown", "--member", "1")
+            if approved:
+                [recovery] = command("swarm", "recovery", prior["id"])["workers"]
+                assert recovery["action"] == "resume" and recovery["retry_unknown"] is False
+            if drift:
+                (checkout / "first.txt").write_text("operator edit\n")
+            result = command("swarm", "resume", prior["id"], "--generation", "1", "--member", "1",
+                             *(() if approved else ("--retry-unknown",)), expected=int(drift))
         [member] = result["members"]
+        if drift:
+            assert member["state"] == "failed" and member["result"]["recovery_state"] == "worker_source_changed"
+            assert len(writer.requests) == 2 and not counter.exists()
+            assert (checkout / "first.txt").read_text() == "operator edit\n"
+            assert (checkout / "second.txt").read_text() == "intermediate\n"
+            return
         if invalid or unconfirmed:
             state = "provider_outcome_unknown" if unconfirmed else "invalid_tool_arguments"
             assert member["state"] == "failed" and member["result"]["recovery_state"] == state

@@ -66,6 +66,7 @@ from wairu.sessions.swarm_submissions import admitted_draft_check
 from wairu.sessions.swarm_worktrees import (
     WORKTREE_EDITS,
     WORKTREE_NUMBERED_READS,
+    WORKTREE_TOOLS,
     WorkerCheckout,
     _valid_checkpoint,
     required_edit_members,
@@ -1162,6 +1163,30 @@ class RecordedWorkerTurn(CodingReceipts):
             return None
         revision = call["arguments"].get("expected_revision")
         return approval if revision is None or revision == file["before"] else None
+
+    def darwin_worktree_approval_prefix(self, step: int) -> int | None:
+        """Locate the approved, unstarted write in the last settled ACT phase."""
+        if (not self.step_scoped or self.worker.engine is None or self.worker.checkout is None or self.inflight is not None
+                or step != max(self.steps, default=-1)
+                or self.closed or self.cancelled or self.archive_request or self.pending_provider_retry
+                or self.context_retry_stop or self.effects.keys() - self.results.keys()):
+            return None
+        phase = self.steps.get(step, {})
+        if phase.get("darwin_input", {}).get("operation") != "cognitive.think" or "darwin_reply" not in phase:
+            return None
+        for index, call in enumerate(phase["calls"]):
+            key = self.call_key(step, call["id"])
+            saved = self.results.get(key)
+            if saved is None:
+                if (self.approval_sequences.get(key) == self.tail
+                        and self.pending_worktree_write_approval(step, call)):
+                    return index
+                return None
+            if (call["name"] not in WORKTREE_TOOLS | {PATCH_FILES} or saved.get("executed") is not True
+                    or saved.get("pending") is not None or saved["result"]["tool_name"] != call["name"]
+                    or not tool_outcome_ok(call["name"], saved["result"])):
+                return None
+        return None
 
     def worktree_edit_recovery_prefix(self, step: int, *, require_latest=True) -> int | None:
         """Return the prefix to replay before running the unfinished local calls."""
