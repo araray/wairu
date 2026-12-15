@@ -79,6 +79,7 @@ from wairu.tui.worker_read_view import WorkerReadDialog
 _STATES = {
     "queued": AgentTaskState.PENDING,
     "saved tool request": AgentTaskState.PENDING,
+    "saved worktree feedback": AgentTaskState.PENDING,
     "result settlement pending": AgentTaskState.PENDING,
     "open": AgentTaskState.RUNNING,
     "started": AgentTaskState.RUNNING,

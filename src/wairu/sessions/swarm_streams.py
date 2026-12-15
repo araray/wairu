@@ -62,7 +62,13 @@ from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, re
 from wairu.sessions.swarm_retry import WORKER_BUDGET_WAIT, WORKER_FEEDBACK_PENDING, parent_retry_admission
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute
 from wairu.sessions.swarm_submissions import admitted_draft_check
-from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WorkerCheckout, _valid_checkpoint, required_edit_members
+from wairu.sessions.swarm_worktrees import (
+    WORKTREE_EDITS,
+    WORKTREE_READS,
+    WorkerCheckout,
+    _valid_checkpoint,
+    required_edit_members,
+)
 from wairu.sessions.tool_outcomes import (
     BATCH_PATCH_REVISION_POLICY,
     FOCUSED_ANCHOR_READ,
@@ -1134,16 +1140,28 @@ class RecordedWorkerTurn(CodingReceipts):
         )
 
     def recoverable_worktree_edits(self, step: int) -> bool:
-        """Recognize an edit group with approved postimages and no unadmitted calls."""
+        """Recognize approved edits alongside settled native numbered reads."""
         checkout = self.worker.checkout
         calls = self.steps.get(step, {}).get("calls", ())
         if not self.step_scoped or checkout is None or self.worker.engine is not None or not calls:
             return False
+        pending_effects = self.effects.keys() - self.results.keys()
+        latest_result = self.step_sequences[step]
+        edited = False
         for position, call in enumerate(calls):
             name = call["name"]
             key = self.call_key(step, call["id"])
-            approval = self.approvals.get(key, {})
             proof = self.effects.get(key, {}).get("proof") or {}
+            saved = self.results.get(key)
+            if name in WORKTREE_READS or name == "read_file_ranges":
+                if (not saved or saved.get("executed") is not True or saved.get("pending") is not None
+                        or saved["result"]["tool_name"] != name or not tool_outcome_ok(name, saved["result"])
+                        or not (proof == {"local_read": True}
+                                or (name == "read_file_lines" and saved["result"].get("file_page") is True))):
+                    return False
+                latest_result = max(latest_result, self.result_sequences[key])
+                continue
+            approval = self.approvals.get(key, {})
             if (name not in WORKTREE_EDITS or approval.get("approved") is not True
                     or set(proof) - {"path", "before", "after", "failed_edits"}
                     or not {"path", "before", "after"} <= set(proof)
@@ -1153,9 +1171,9 @@ class RecordedWorkerTurn(CodingReceipts):
                     or proof["before"] == proof["after"]
                     or (name == "edit_file" and proof.get("failed_edits") != 0)):
                 return False
-            saved = self.results.get(key)
             if saved is None:
-                return position == len(calls) - 1 and self.effect_sequences.get(key) == self.tail
+                return (position == len(calls) - 1 and pending_effects == {key}
+                        and self.effect_sequences.get(key) == self.tail)
             result = saved["result"]
             payload = result.get("result")
             if (saved.get("executed") is not True or saved.get("pending") is not None
@@ -1163,7 +1181,9 @@ class RecordedWorkerTurn(CodingReceipts):
                     or not isinstance(payload, dict)
                     or (payload.get("path"), payload.get("revision")) != (proof["path"], proof["after"])):
                 return False
-        return self.result_sequences.get(key) == self.tail
+            edited = True
+            latest_result = max(latest_result, self.result_sequences[key])
+        return edited and not pending_effects and latest_result == self.tail
 
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False,
                    output_limit=None, response_token_reserve=None, edit_focus_read_rounds=None,

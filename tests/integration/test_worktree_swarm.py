@@ -1743,6 +1743,116 @@ def test_resume_lite_single_file_edits(tmp_path, case):
         assert effects == len(calls)
 
 
+@pytest.mark.parametrize("case", [
+    "read-first", "read-last", "batch-range", "write-before-result", "read-drift", "interrupted-write-read-drift", "budgeted",
+])
+def test_resume_a_mixed_read_and_edit_round(tmp_path, case):
+    from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    before, after, source = b"original\n", b"updated\n", b"Reference for the edit.\n"
+    (origin / "target.txt").write_bytes(before)
+    (origin / "source.txt").write_bytes(source)
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+
+    read_path = "target.txt" if case == "read-last" else "source.txt"
+    read = (("read", "read_file_ranges", {"ranges": [{"path": read_path, "offset": 1, "limit": 1}]})
+            if case == "batch-range" else ("read", "read_file_lines", {"path": read_path}))
+    edit = "edit", "patch_file", {"path": "target.txt", "old_string": "original", "new_string": "updated",
+                                    "expected_revision": byte_revision(before)}
+    calls = [edit, read] if case == "read-last" else [read, edit]
+    drift = case in {"read-drift", "interrupted-write-read-drift"}
+    interrupt_write = case in {"write-before-result", "interrupted-write-read-drift"}
+
+    class Writer:
+        def __init__(self):
+            self.lock, self.requests, self.failures = threading.Lock(), [], []
+
+        def answer(self, body):
+            if len(self.requests) == 1:
+                return calls
+            assert not drift and len(self.requests) == 2
+            messages = body["messages"]
+            replies = [row["tool_call_id"] for row in messages if row["role"] == "tool"]
+            assert replies == [call_id for call_id, _, _ in calls]
+            for call_id, name, _ in calls:
+                proposal, reply = fixture.native_feedback(messages, call_id)
+                payload = json.loads(reply[1])
+                path = read_path if call_id == "read" else "target.txt"
+                expected = after if path == "target.txt" else source
+                if name == "read_file_ranges":
+                    [payload] = payload["results"]
+                assert proposal == ("call", name)
+                assert payload["path"] == str(checkout / path)
+                assert payload["revision"] == byte_revision(expected)
+                if call_id == "read":
+                    assert payload["lines"] == ["1|" + expected.decode().strip()]
+                if interrupt_write and call_id == "edit":
+                    assert payload["recovery"] == "post_image_observed"
+            return "Verified the update and its source. GOAL_COMPLETE"
+
+    host = tmp_path / "host"
+    host.write_text(f"#!{sys.executable}\n" + HOST)
+    host.chmod(0o700)
+    with fixture.serve(script := Writer()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        if case == "batch-range":
+            with Path(flags[1]).open("a") as profile:
+                profile.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\nbatch_reads=true\n')
+
+        def run(*args, cut=None, status=0):
+            code, expired, out, err = fixture.invoke(host, [*flags[:2], *args], {**env, **(cut or {})}, origin, 65)
+            assert code == status and not expired and not script.failures, (out, err, script.failures)
+            return json.loads(out) if out else None
+
+        assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "target.txt")["assignment"]
+        budget = run("budget", "create", "--usd", "1", "--max-output-tokens", "320")["budget_id"] if case == "budgeted" else None
+        cut = ({"CUT_SINGLE_EDIT_WRITE": "1"} if interrupt_write
+               else {"CUT_SINGLE_EDIT_RESULT": calls[-1][0]})
+        run("swarm", "run", "--task", "Update the target and check the source.", "--model", f"deepseek:{fixture.MODEL}",
+            "--worktree", f"1={assignment}", *(("--budget", budget) if budget else ()), cut=cut, status=-signal.SIGKILL)
+        assert len(script.requests) == 1 and (checkout / "target.txt").read_bytes() == after
+        [batch] = run("swarm", "list")
+        recovery = run("swarm", "recovery", batch["id"])
+        [worker] = recovery["workers"]
+        assert worker["retry_unknown"] is False, recovery
+        assert "next model request remains unsent" in worker["reason"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        roster = read_swarm_roster(journal, str(origin), batch["id"])
+        view = project_swarm_view(batch["id"], roster)
+        worker_id = f"{batch['id']}/1"
+        assert view["retryable"][worker_id] == [1, False]
+        assert next(row for row in view["nodes"] if row["id"] == worker_id)["state"] == "saved worktree feedback"
+        if drift:
+            (checkout / "source.txt").write_text("Changed since the original read.\n")
+        result = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", status=int(drift))
+        [member] = result["members"]
+        assert len(script.requests) == (1 if drift else 2)
+        if drift:
+            assert member["result"]["recovery_state"] == "worker_source_changed"
+        else:
+            assert member["state"] == "completed"
+        assert (checkout / "target.txt").read_bytes() == after
+        assert (origin / "target.txt").read_bytes() == before
+
+        [turn] = journal.streams(str(origin), "swarm-turn")
+        events = journal.events(str(origin), "swarm-turn", turn["id"])
+        assert sum(row["kind"] == "effect.started" and row["body"].get("call_id") == "edit" for row in events) == 1
+        assert not any(row["kind"] == "attempt.owner_retry" for row in events)
+        if budget:
+            charges = BudgetLedger(journal, str(origin)).status(budget, attempts=True)["attempts"]
+            assert [charge["state"] for charge in charges] == ["settled", "settled"]
+
+
 @pytest.mark.parametrize(("reason", "retry", "recover"), [
     ("Tool round limit reached before edit could be applied.", True, False),
     ("Tool round limit reached — the assigned patch still needs to be applied.", True, False),
@@ -5591,9 +5701,10 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
         inspection = cli("swarm", "status", batch_id)
         assert [m["state"] for m in inspection["members"]] == ["completed", "started"]
         assert [m["worktree"]["assignment"] for m in inspection["members"]] == script.assignments
+        assert inspection["members"][1]["dispatch_state"] == "saved_worktree_feedback"
         assert (worktrees[1] / "right.txt").read_text() == "worker right.txt\n"
         count = len(script.requests)
-        recovery = f"/swarm recover {batch_id} --generation 1 --member 2 --retry-unknown\r".encode()
+        recovery = f"/swarm recover {batch_id} --generation 1 --member 2\r".encode()
         with Peer([str(host), *launch, "--resume-turn", turn["id"]],
                   env, origin, timeout, tmp_path / "reopened.log") as peer:
             peer.terminal(b"swarm_pending")

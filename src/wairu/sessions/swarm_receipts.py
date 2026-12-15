@@ -68,6 +68,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_WORKER_COMPACTION,
     SAVED_WORKER_OPENING,
     SAVED_WORKER_TURN,
+    SAVED_WORKTREE_FEEDBACK,
     WORKER_ACCOUNTING_PENDING,
     WORKER_BUDGET_WAIT,
     admit_retry,
@@ -911,10 +912,12 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                 try:
                     if last["kind"] == "tool.result" and settled_draft_feedback_in(db, turn, step):
                         return {"dispatch_state": SAVED_DRAFT_FEEDBACK}
-                    if turn.recoverable_worktree_patch(step) or turn.recoverable_worktree_edits(step) or (
-                        last["kind"] == "tool.result" and (
-                            turn.focused_edit_read_paths(step + 1) or turn.settled_focused_patch_read(step)
-                        )
+                    if (attempt or {}).get("step") == step and (
+                        turn.recoverable_worktree_patch(step) or turn.recoverable_worktree_edits(step)
+                    ):
+                        return {"dispatch_state": SAVED_WORKTREE_FEEDBACK}
+                    if last["kind"] == "tool.result" and (
+                        turn.focused_edit_read_paths(step + 1) or turn.settled_focused_patch_read(step)
                     ):
                         return {"dispatch_state": SAVED_TOOL_REQUEST}
                 except (KeyError, TypeError, ValueError):
@@ -1016,7 +1019,7 @@ def _mark_saved_worker_requests(
                 boundary = projection.get("dispatch_state")
                 if guarded_lite and boundary not in {
                     SAVED_ACCOUNTING_REPLY, SAVED_DRAFT_FEEDBACK, SAVED_DRAFT_REPAIR, SAVED_WORKER_TURN,
-                    SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK,
+                    SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK,
                 } and "pool_input_preflight" not in projection:
                     continue
                 settled_at_cutoff = result.get("timed_out") is True and boundary in {
@@ -1024,7 +1027,7 @@ def _mark_saved_worker_requests(
                 }
                 if "pending_buffered_reply" in projection or member["state"] == "started" or boundary in {
                     SAVED_ACCOUNTING_REPLY, SAVED_CAPACITY_REQUEST, SAVED_PROVIDER_RETRY, SAVED_DRAFT_REPAIR,
-                    SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK,
+                    SAVED_CONTEXT_PREFLIGHT, SAVED_CONTEXT_STOP, SAVED_READ_FEEDBACK, SAVED_WORKTREE_FEEDBACK,
                 } or settled_at_cutoff:
                     member.update(projection)
 
