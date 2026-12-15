@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg role="img" aria-labelledby="title description" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1280" height="640" viewBox="0 0 1280 640">
-  <title id="title">Wairu coding agent</title>
-  <desc id="description">Review the edit. Verify the result. Resume where you left off.</desc>
+  <title id="title">Wairu agent harness</title>
+  <desc id="description">A general-purpose harness for AI agents</desc>
   <g id="Layer_1" data-name="Layer 1">
     <rect x="0" y="0" width="1280" height="640" fill="#300822"/>
     <g>
@@ -24,6 +24,6 @@
       </g>
     </g>
     <line x1="110" y1="458" x2="1170" y2="458" fill="none" stroke="#61304e" stroke-width="2"/>
-    <text transform="matrix(1 0 0 1 116 542)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="38" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">Review the edit. Verify the result. Resume where you left off.</tspan></text>
+    <text transform="matrix(1 0 0 1 116 542)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="38" font-weight="bold" fill="#fff7ed"><tspan x="0" y="0">A general-purpose harness for AI agents</tspan></text>
   </g>
 </svg>

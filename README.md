@@ -15,21 +15,26 @@
 
 # Wairu
 
-**Wairu is an open-source AI coding agent that works in your repository.**
-Ask it to trace a bug across files, implement a feature from a specification,
-run the test suite or review a branch before you merge. Work alongside it
-in a terminal, connect an editor, or run it from a script.
+**Wairu is an open-source, general-purpose AI agent harness with a
+primary focus on software development.** It connects the models you
+choose to tools, files and each other. Give an agent a goal, decide
+what it may do, and follow the work from the first question to the
+evidence behind its answer.
 
-You choose the models and how much authority to give them. One model can
-implement a change, two others can review it independently, and a fourth
-can challenge the assumptions behind the design. Wairu keeps the proposed
-edits, source references, commands, test results and disagreements available
-for you to inspect. You can stop after any of those steps.
+In a repository, Wairu can trace a bug across files, propose a patch,
+run tests and ask independent reviewers to challenge the change. At a
+research desk, it can collect sources, compare claims and produce a
+cited report. In a discussion, you can invite specialists with different
+perspectives, question their assumptions and ask a Council to weigh
+options without losing the minority view.
 
-[Get started](#quickstart) · [Follow a real investigation](#which-flag-wins) ·
-[Meet the reviewers](#one-question-three-kinds-of-help) ·
-[Use Wairu in CI](#from-a-terminal-to-a-pipeline) ·
-[Explore the architecture](docs/architecture/README.md)
+![From the same harness, software work leads to a patch and tests, research to a cited report, and deliberation to a decision memo](docs/diagrams/harness.svg)
+
+[Get started](#quickstart) · [Investigate a real codebase](#which-flag-wins) ·
+[Host a discussion](#what-if-the-question-has-no-test-suite) ·
+[Work with reviewers](#one-question-three-kinds-of-help) ·
+[Automate](#from-a-terminal-to-a-pipeline) ·
+[Architecture](docs/architecture/README.md)
 
 ## What it does
 
@@ -43,6 +48,7 @@ Here is how you could approach the change with Wairu.
 | **Put a specialist on the case** | [Publish a persona](docs/guides/personas.md) for compatibility reviews. Invite it into a conversation, assign it a source review or give it a vote, with separate instructions for each job. |
 | **Review more than one angle** | Let a [Swarm](docs/guides/swarm.md) inspect callers and regression tests in parallel. Require source ranges, follow up with one worker or give a writer its own Git worktree. |
 | **Choose between designs** | Give a [Council](docs/guides/council.md) competing migration plans and a fixed set of evidence. Inspect votes and dissent, ask for missing evidence or leave the question open. |
+| **Check a research claim** | Pair a [cited Markdown report](docs/guides/research-and-deliberation.md) with its evidence record. Reopen retained artifacts by digest and trace a conclusion back to a source. |
 | **Define a successful change** | Require [a native edit and a passing command](docs/guides/verified-fix.md). Review the proposed patch separately from the command that will run against it. |
 | **Finish after an interruption** | [Resume recorded work](docs/guides/recover-a-turn.md) from the saved state. Check whether a command ran, a reviewer is waiting or a model request may already have been charged. |
 
@@ -117,6 +123,44 @@ instructions and batched reads. It prefers AVUI on a TTY and falls back
 to the classic terminal when AVUI is absent. Add `--record-turn` for a
 headless recording. [Provider setup](docs/guides/providers-and-secrets.md) ·
 [Terminal guide](docs/guides/terminal.md)
+
+## What if the question has no test suite?
+
+A public library has enough staff to add six opening hours a week. Should
+it open on Sunday or stay open two hours later on three weekdays?
+
+Ask a community outreach specialist **who is missing from the survey**.
+Ask an operations planner **what makes the two schedules cost different
+amounts**. Ask a research reviewer **what could change their mind**.
+These are useful conversations even if you never take a vote.
+
+With Wairu, a persona defines each perspective. You can address one
+invited participant by name, ask another to respond to its argument, and
+choose which replies to bring back to the main conversation. When you
+need a decision, preview the Council’s sources and voters, then keep the
+reasons and objections alongside the result.
+
+**[Try the library debate in your browser](https://x-y.dev/projects/wairu/lab/)**
+without an account or model call. Change a vote, remove an independent
+model or require the operations seat. Then [run the discussion in
+Wairu](docs/guides/research-and-deliberation.md) with the sample brief.
+
+### Research before deciding
+
+A vote cannot establish how many residents would actually visit on
+Sunday. Use research to identify what other libraries measured, then
+check whether their methods apply to your branch.
+
+```sh
+wairu-next research "How have public libraries evaluated Sunday opening hours? Compare study designs, cite primary reports and identify limits." \
+  --depth shallow --max-iterations 5 --output hours.md \
+  --evidence-output hours-evidence.json
+```
+
+Research uses your configured route and available search or retrieval
+tools. Check credentials and costs first. Review the sources before
+passing excerpts to a Council. Its members represent analytical
+perspectives. Only actual readers and staff can report their needs.
 
 ## Which flag wins?
 

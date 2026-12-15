@@ -14,7 +14,9 @@ Each section links to the guide or reference for that part of Wairu.
 
 ## 1. What Wairu is
 
-Wairu is a coding agent for the terminal. It sends your request and the
+Wairu is a general-purpose agent harness. Software development is its
+main focus. You can also use it to investigate a question, compare sources,
+run a repeatable workflow or moderate a discussion. It sends your request and the
 permitted tool catalog to a model through [llmcore](https://github.com/araray/llmcore),
 runs the tools the model asks for (subject to approval), feeds results back,
 and repeats until the model answers or a limit is reached.
