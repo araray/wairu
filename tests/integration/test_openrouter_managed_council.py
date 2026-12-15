@@ -1,9 +1,11 @@
 """Qualify a guarded council from roster preview to the exact OpenRouter account charge."""
 
+import asyncio
 import hashlib
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
@@ -248,9 +250,26 @@ async def test_managed_participant_recovers_original_training_reply(tmp_path, ma
     with profile.open("a") as config:
         config.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n")
         config.write('\n[wairu.coordination.participants]\ndarwin_planning_mode="first"\ndarwin_max_model_attempts=2\n')
-        if cut == "host_deadline":
-            config.write("timeout_seconds=4\n")
-            monkeypatch.setattr("wairu.sessions.managed_accounting._RECOVERY_DELAYS", (6.0,))
+    if cut == "host_deadline":
+        from wairu.sessions import openrouter_recovery, participant_darwin
+
+        deadline = None
+        read_managed = openrouter_recovery.read_managed_text_reply
+
+        def host_timeout(seconds):
+            nonlocal deadline
+            deadline = asyncio.timeout(seconds)
+            return deadline
+
+        async def expire_after_staging(*args, **kwargs):
+            if kwargs.get("initial_pending") is not None:
+                assert deadline is not None
+                deadline.reschedule(asyncio.get_running_loop().time())
+                await asyncio.Future()
+            return await read_managed(*args, **kwargs)
+
+        monkeypatch.setattr(participant_darwin, "asyncio", SimpleNamespace(timeout=host_timeout, to_thread=asyncio.to_thread))
+        monkeypatch.setattr(openrouter_recovery, "read_managed_text_reply", expire_after_staging)
 
     def check_brief(brief):
         assert set(brief) == {"task", "artifact_excerpt"}
