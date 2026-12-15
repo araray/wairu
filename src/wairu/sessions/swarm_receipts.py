@@ -907,7 +907,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                     and not (turn.cancelled or turn.pending_provider_retry or turn.context_retry_stop)
                     and "darwin_reply" in turn.steps.get(step, {}) and not turn.steps[step]["calls"]):
                 return {"dispatch_state": SAVED_DARWIN_PHASE}
-            if (last["kind"] in {"effect.started", "tool.result"} and turn.inflight is None
+            if (last["kind"] in {"approval.decided", "effect.started", "tool.result"} and turn.inflight is None
                     and not (turn.cancelled or turn.pending_provider_retry or turn.archive_request or turn.context_retry_stop)):
                 try:
                     if last["kind"] == "tool.result" and settled_draft_feedback_in(db, turn, step):

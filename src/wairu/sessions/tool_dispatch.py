@@ -7236,7 +7236,7 @@ class ToolDispatcher:
             and (self._tool_catalog_permission is None or self._tool_catalog_permission(reader))
         )
 
-    def _verify_worktree_remainder(self, turn, calls, saved, prefix, entries, advertised):
+    def _verify_worktree_remainder(self, turn, step, calls, saved, prefix, entries, advertised):
         from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
 
         checkout = turn.worker.checkout
@@ -7247,6 +7247,20 @@ class ToolDispatcher:
             if (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
                     or (advertised is not None and name not in advertised) or not self._is_tool_allowed(name)):
                 raise UnsettledTurn("contract_changed", f"Current policy blocks resuming {name}")
+            approval = turn.pending_worktree_write_approval(step, call)
+            if name == PATCH_FILES:
+                definition, source = self._resolve_tool(name, entries)
+                batch = bound_patch(definition)
+                if (not approval or source is not None or batch is None or batch.worker_checkout is not checkout
+                        or (self._tool_catalog_permission is not None and not self._tool_catalog_permission(definition))):
+                    raise UnsettledTurn("contract_changed", "Current policy blocks resuming the approved patch")
+                try:
+                    current = batch.confirm_scope(approval["files"]) and not batch.unconfirmed_preimages(approval["files"])
+                except (OSError, ValueError):
+                    current = False
+                if not current:
+                    raise UnsettledTurn("worker_source_changed", "The approved patch file images changed before dispatch")
+                continue
             if name not in WORKTREE_EDITS:
                 trusted = self._focused_edit_reader if name == "read_file_lines" else self._focused_patch_range_reader
                 if not trusted(entries, turn):
@@ -7262,9 +7276,12 @@ class ToolDispatcher:
                 target = None
             if target is None or not checkout.owns(Path(target)):
                 raise UnsettledTurn("worker_source_changed", "A pending edit no longer resolves to its assigned file")
+            if approval is not None and target != approval["file"]["path"]:
+                raise UnsettledTurn("worker_source_changed", "An approved edit no longer resolves to its reviewed file")
             if target in checked_targets:
                 continue
-            if not matches_mutation_revision(Path(target), arguments["expected_revision"]):
+            revision = approval["file"]["before"] if approval else arguments["expected_revision"]
+            if not matches_mutation_revision(Path(target), revision):
                 raise UnsettledTurn("worker_source_changed", f"The pending edit source changed: {Path(target).name}")
             checked_targets.add(target)
 
@@ -7438,7 +7455,7 @@ class ToolDispatcher:
             # Reconcile the last started edit before admitting any remaining calls.
             results = await invoke(calls[:prefix], tools_executed, pending_approvals)
             await asyncio.to_thread(
-                self._verify_worktree_remainder, receipts, calls, results, prefix, entries, advertised_names,
+                self._verify_worktree_remainder, receipts, step, calls, results, prefix, entries, advertised_names,
             )
             results.extend(await invoke(calls[prefix:], tools_executed, pending_approvals))
             return results

@@ -45,6 +45,9 @@ async def add(self, kind, key, **body):
     if (os.getenv("CUT_WRITER_READ_RESULT") and kind == "tool.result" and self.worker.member == 2
         and body["result"]["call_id"] == os.getenv("CUT_WRITER_READ_RESULT")):
         await cut_after_sibling(self)
+    if (kind == "approval.decided" and body["approved"]
+        and body["call_id"] == os.getenv("CUT_WORKTREE_APPROVAL")):
+        os.killpg(os.getpid(), signal.SIGKILL)
     if os.getenv("DRIFT_REVIEWED_FILES") and kind == "approval.decided" and body.get("approved"):
         if body.get("call_id") == "stale":
             for relative in os.environ["DRIFT_REVIEWED_FILES"].split(","):
@@ -1655,7 +1658,8 @@ def test_focused_worker_can_reread_the_rejected_edit_target(tmp_path, case):
 @pytest.mark.parametrize("case", [
     "patch-result", "edit-written", "patch-drift", "edit-admitted",
     "two-results", "two-last-written", "two-first-written", "two-first-result", "two-first-result-drift",
-    "two-first-result-unpinned",
+    "two-first-result-unpinned", "single-approved", "single-approved-two-cuts",
+    "two-last-approved", "two-last-approved-drift",
 ])
 def test_resume_lite_single_file_edits(tmp_path, case):
     from benchmarks import replacement as fixture
@@ -1667,7 +1671,9 @@ def test_resume_lite_single_file_edits(tmp_path, case):
     paths = ("first.txt", "second.txt") if case.startswith("two-") else ("first.txt",)
     before, after = b"original\n", b"updated\n"
     unpinned = case == "two-first-result-unpinned"
-    pending_drift = case == "two-first-result-drift"
+    approved = "-approved" in case
+    two_cuts = case == "single-approved-two-cuts"
+    pending_drift = case in {"two-first-result-drift", "two-last-approved-drift"}
     calls = []
     for index, path in enumerate(paths, 1):
         (origin / path).write_bytes(before)
@@ -1678,7 +1684,7 @@ def test_resume_lite_single_file_edits(tmp_path, case):
         else:
             name = "edit_file"
             arguments["edits"] = [{"old": "original", "new": "updated"}]
-        if unpinned and index == 2:
+        if (unpinned or approved) and index == len(paths):
             del arguments["expected_revision"]
         calls.append((f"edit-{index}", name, arguments))
     fixture.git(origin, "init", "-qb", "main")
@@ -1694,7 +1700,7 @@ def test_resume_lite_single_file_edits(tmp_path, case):
                 catalog = {entry["function"]["name"] for entry in body["tools"]}
                 assert all(name in catalog for _, name, _ in calls)
                 return calls
-            assert len(self.requests) == 2 and case not in {"patch-drift", "edit-admitted"} and not pending_drift
+            assert len(self.requests) == 2 and case not in {"patch-drift", "edit-admitted"} and not (pending_drift or two_cuts)
             for call_id, name, arguments in calls:
                 [proposal, reply] = fixture.native_feedback(body["messages"], call_id)
                 assert proposal == ("call", name)
@@ -1726,6 +1732,8 @@ def test_resume_lite_single_file_edits(tmp_path, case):
             cut = {"CUT_SINGLE_EDIT_WRITE": "1" if case == "two-first-written" else str(len(calls))}
         elif case == "edit-admitted":
             cut = {"CUT_SINGLE_EDIT_ADMISSION": "1"}
+        elif approved:
+            cut = {"CUT_WORKTREE_APPROVAL": calls[-1][0]}
         elif case.startswith("two-first-result"):
             cut = {"CUT_SINGLE_EDIT_RESULT": calls[0][0]}
         else:
@@ -1734,6 +1742,8 @@ def test_resume_lite_single_file_edits(tmp_path, case):
                              "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
                              cut=cut)
         assert code == -signal.SIGKILL and len(script.requests) == 1, error
+        if approved:
+            assert (checkout / paths[-1]).read_bytes() == before
         code, [batch], error = run("swarm", "list")
         assert code == 0, error
         code, recovery, error = run("swarm", "recovery", batch["id"])
@@ -1744,6 +1754,11 @@ def test_resume_lite_single_file_edits(tmp_path, case):
         if pending_drift:
             (checkout / paths[1]).write_bytes(b"operator edit\n")
         resume = ("swarm", "resume", batch["id"], "--generation", "1", "--member", "1")
+        if two_cuts:
+            code, _, error = run(*resume, cut={"CUT_SINGLE_EDIT_ADMISSION": "1"})
+            assert code == -signal.SIGKILL, error
+            assert len(script.requests) == 1 and (checkout / paths[0]).read_bytes() == before
+            resume = ("swarm", "resume", batch["id"], "--generation", "2", "--member", "1")
         if unpinned:
             assert any("--retry-unknown" in choice["command"] for choice in recovery["choices"])
             code, _, error = run(*resume)
@@ -1756,13 +1771,13 @@ def test_resume_lite_single_file_edits(tmp_path, case):
             assert code == 1 and member["result"]["recovery_state"] == "worker_source_changed"
         elif pending_drift:
             assert code == 1 and member["result"]["recovery_state"] == "worker_source_changed"
-        elif case == "edit-admitted":
+        elif case == "edit-admitted" or two_cuts:
             assert code == 1 and member["result"]["recovery_state"] == "outcome_unknown"
             assert "approved post-image is absent" in member["result"]["error"]
         else:
             assert code == 0 and member["state"] == "completed", (result, error)
-        assert len(script.requests) == (1 if case in {"patch-drift", "edit-admitted"} or pending_drift else 2)
-        expected = {"patch-drift": b"operator edit\n", "edit-admitted": before}.get(case, after)
+        assert len(script.requests) == (1 if case in {"patch-drift", "edit-admitted"} or pending_drift or two_cuts else 2)
+        expected = {"patch-drift": b"operator edit\n", "edit-admitted": before}.get(case, before if two_cuts else after)
         if pending_drift:
             assert [(checkout / path).read_bytes() for path in paths] == [after, b"operator edit\n"]
         else:
@@ -1773,6 +1788,12 @@ def test_resume_lite_single_file_edits(tmp_path, case):
             effects, = db.execute(
                 "SELECT count(*) FROM events WHERE kind='effect.started' AND json_type(body, '$.proof.path')='text'"
             ).fetchone()
+            if approved:
+                decisions, = db.execute(
+                    "SELECT count(*) FROM events WHERE kind='approval.decided' AND json_extract(body, '$.call_id')=?",
+                    (calls[-1][0],),
+                ).fetchone()
+                assert decisions == 1
         assert effects == len(calls) - int(pending_drift)
 
 
@@ -4780,8 +4801,8 @@ main()
                 assert anchor not in output.decode()
 
 
-@pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
-def test_managed_worker_recovers_a_move_after_the_destination_link(tmp_path, monkeypatch, guarded):
+@pytest.mark.parametrize("mode", ["buffered", "guarded", "guarded-approved"])
+def test_managed_worker_recovers_a_move_after_the_destination_link(tmp_path, monkeypatch, mode):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -4790,6 +4811,8 @@ def test_managed_worker_recovers_a_move_after_the_destination_link(tmp_path, mon
 
     from wairu.sessions.journal import SessionJournal
 
+    guarded = mode != "buffered"
+    approved = mode == "guarded-approved"
     origin, checkout = tmp_path / "origin", tmp_path / "assignment"
     origin.mkdir()
     (origin / "source.txt").write_bytes(b"old\r\n")
@@ -4843,6 +4866,10 @@ def test_managed_worker_recovers_a_move_after_the_destination_link(tmp_path, mon
                 return "move", "patch_files", {"files": [{**source, "move_to": "moved.txt",
                                                            "edits": [{"old": "old", "new": "new"}]}]}
             outcome = json.loads(pair[-1][1])
+            if approved:
+                assert outcome["status"] == "applied"
+                assert [row["state"] for row in outcome["files"]] == ["after", "after"]
+                return "Completed the exact approved move. GOAL_COMPLETE"
             assert outcome["recovery"] == "observed" and [row["state"] for row in outcome["files"]] == ["after", "before"]
             assert not list(checkout.glob(".wairu-patch-*"))
             if not (removal := fixture.native_feedback(messages, "finish-move")):
@@ -4870,7 +4897,8 @@ def test_managed_worker_recovers_a_move_after_the_destination_link(tmp_path, mon
         if guarded:
             budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
             grant += f" --budget {budget} --guarded-stream --route deepseek/{fixture.MODEL}"
-        with Peer([*launch, "--record-turns", "--session", "owner"], {**env, "CUT_WORKTREE_MOVE_LINK": "1"},
+        cut = {"CUT_WORKTREE_APPROVAL": "move"} if approved else {"CUT_WORKTREE_MOVE_LINK": "1"}
+        with Peer([*launch, "--record-turns", "--session", "owner"], {**env, **cut},
                   origin, 60, tmp_path / "cut.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(grant.encode() + b"\r")
@@ -4881,13 +4909,20 @@ def test_managed_worker_recovers_a_move_after_the_destination_link(tmp_path, mon
             assert peer.process.wait(timeout=50) == -signal.SIGKILL
 
         moved = checkout / "moved.txt"
-        assert moved.read_bytes() == b"new\r\n" and moved.stat().st_nlink == 2
+        if approved:
+            assert not moved.exists()
+        else:
+            assert moved.read_bytes() == b"new\r\n" and moved.stat().st_nlink == 2
         assert (checkout / "source.txt").read_bytes() == b"old\r\n"
         [turn] = cli("turn", "list")
         [batch] = cli("swarm", "list")
+        if approved:
+            roster = cli("swarm", "status", batch["id"])
+            assert roster["members"][0]["dispatch_state"] == "saved_worktree_feedback"
         with Peer([*launch, "--resume-turn", turn["id"]], env, origin, 60, tmp_path / "resume.log") as peer:
             peer.terminal(b"swarm_pending")
-            peer.send(f"/swarm recover {batch['id']} --generation 1 --retry-unknown\r".encode())
+            retry = "" if approved else " --retry-unknown"
+            peer.send(f"/swarm recover {batch['id']} --generation 1{retry}\r".encode())
             peer.terminal(finish.encode())
 
         assert not script.failures and not (checkout / "source.txt").exists()
@@ -4906,9 +4941,14 @@ def test_managed_worker_recovers_a_move_after_the_destination_link(tmp_path, mon
         events = journal.events(str(origin), "swarm-turn", worker_turn["id"])
         patches = [event["body"]["proof"]["patch_files"] for event in events if event["kind"] == "effect.started"
                    and (event["body"].get("proof") or {}).get("patch_files")]
-        assert [[Path(row["path"]).name for row in effect["files"]] for effect in patches] == [
-            ["moved.txt", "source.txt"], ["source.txt"],
-        ]
+        expected_patches = [["moved.txt", "source.txt"]]
+        if approved:
+            approvals = [event for event in events if event["kind"] == "approval.decided"
+                         and event["body"]["call_id"] == "move"]
+            assert len(approvals) == 1
+        else:
+            expected_patches.append(["source.txt"])
+        assert [[Path(row["path"]).name for row in effect["files"]] for effect in patches] == expected_patches
 
 
 @pytest.mark.parametrize(("restart", "checked"), [(False, False), (True, False), (False, True), (True, True)],

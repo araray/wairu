@@ -17,6 +17,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.plugins.text_edits import byte_revision
+from wairu.sessions.batch_patch import valid_patch_manifest
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import (
     BUDGETED_CODING_RECEIPT_VERSION,
@@ -1139,15 +1140,46 @@ class RecordedWorkerTurn(CodingReceipts):
             and saved["result"]["result"]["status"] == "applied"
         )
 
+    def pending_worktree_write_approval(self, step, call):
+        """Return the exact saved file review before any write admission."""
+        key = self.call_key(step, call["id"])
+        approval = self.approvals.get(key, {})
+        sequence = self.approval_sequences.get(key, 0)
+        if (approval.get("approved") is not True or key in self.requests or key in self.effects
+                or key in self.results or sequence <= self.step_sequences[step]):
+            return None
+        if call["name"] == PATCH_FILES:
+            files = approval.get("files")
+            if approval.get("file") is None and valid_patch_manifest(files) and self.allows_patch_targets(files):
+                return approval
+            return None
+        file = approval.get("file")
+        if (call["name"] not in WORKTREE_EDITS or "files" in approval or not isinstance(file, dict)
+                or file.keys() != {"path", "before", "after"} or not isinstance(file["path"], str)
+                or not self.allows_patch_targets([file]) or file["before"] == file["after"]
+                or not all(isinstance(revision, str) and re.fullmatch(r"sha256:[a-f0-9]{64}", revision)
+                           for revision in (file["before"], file["after"]))):
+            return None
+        revision = call["arguments"].get("expected_revision")
+        return approval if revision is None or revision == file["before"] else None
+
     def worktree_edit_recovery_prefix(self, step: int, *, require_latest=True) -> int | None:
         """Return the prefix to replay before running the unfinished local calls."""
         checkout = self.worker.checkout
         calls = self.steps.get(step, {}).get("calls", ())
-        names = {call["name"] for call in calls}
-        if (not self.step_scoped or checkout is None or self.worker.engine is not None
-                or not names & WORKTREE_EDITS or names - (WORKTREE_EDITS | WORKTREE_NUMBERED_READS)):
+        if not self.step_scoped or checkout is None or self.worker.engine is not None:
             return None
         pending_effects = self.effects.keys() - self.results.keys()
+        if len(calls) == 1 and calls[0]["name"] == PATCH_FILES:
+            call = calls[0]
+            key = self.call_key(step, call["id"])
+            if (not pending_effects and self.pending_worktree_write_approval(step, call)
+                    and (not require_latest or self.approval_sequences[key] == self.tail)):
+                return 0
+            return None
+        names = {call["name"] for call in calls}
+        if not names & WORKTREE_EDITS or names - (WORKTREE_EDITS | WORKTREE_NUMBERED_READS):
+            return None
         adopted_effects = set()
         latest_sequence = self.step_sequences[step]
         prefix = len(calls)
@@ -1158,7 +1190,14 @@ class RecordedWorkerTurn(CodingReceipts):
             proof = self.effects.get(key, {}).get("proof") or {}
             saved = self.results.get(key)
             if saved is None and key not in pending_effects:
-                if index == 0 or key in self.requests or key in self.approvals:
+                if key in self.approvals:
+                    if (index >= prefix or reconciling_edit
+                            or not self.pending_worktree_write_approval(step, call)):
+                        return None
+                    prefix = index
+                    latest_sequence = max(latest_sequence, self.approval_sequences[key])
+                    continue
+                if index == 0 or key in self.requests:
                     return None
                 if name in WORKTREE_EDITS:
                     arguments = call.get("arguments", {})
