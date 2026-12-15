@@ -2,6 +2,8 @@
 
 [Documentation](../README.md) / Coordination / [Personas](personas.md) · Swarm · [Council](council.md)
 
+**Beyond software** · [Host a library discussion, inspect two independent reports and interpret a real split-vote record](research-and-deliberation.md). [Try the voting lab](https://x-y.dev/projects/wairu/lab/).
+
 A Swarm gives each worker a separate assignment. Use one when you can
 check several claims independently. For a single missing fact, a numbered
 file read is often enough. For a disputed choice, collect the facts first

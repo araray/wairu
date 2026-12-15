@@ -2,6 +2,8 @@
 
 [Documentation](../README.md) / Coordination / [Personas](personas.md) · [Swarm](swarm.md) · Council
 
+**Beyond software** · [Host a library discussion, inspect two independent reports and interpret a real split-vote record](research-and-deliberation.md). [Try the voting lab](https://x-y.dev/projects/wairu/lab/).
+
 Council answers a bounded decision question. A **seat** is a named route
 with a role and evidence grants. A **ballot** records the seat's choice,
 reasons and objections. A **seal** closes a stage so later work can refer to

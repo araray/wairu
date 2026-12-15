@@ -2,6 +2,8 @@
 
 [Documentation](../README.md) / Coordination / Personas · [Swarm](swarm.md) · [Council](council.md)
 
+**Beyond software** · [Host a library discussion, inspect two independent reports and interpret a real split-vote record](research-and-deliberation.md). [Try the voting lab](https://x-y.dev/projects/wairu/lab/).
+
 A maintainer wants to know if changing a discount calculation breaks a
 caller. In chat, the reviewer should suggest a test. In a Swarm, it should
 inspect source. In Council, it should cast a ballot on the supplied evidence.
