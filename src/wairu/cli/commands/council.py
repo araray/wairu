@@ -1756,6 +1756,14 @@ def review_owner(session: REPLSession | None) -> str:
     return f"session/{identifier}"
 
 
+def _recorded_conversation_owner(opened: dict, session: REPLSession | None) -> str | None:
+    if session is None or not (conversation := opened.get("conversation_id")):
+        return None
+    if getattr(session, "session_id", None) != conversation:
+        raise ValueError("This council belongs to a different parent session")
+    return opened["owner_parent"]
+
+
 async def _create_seat_client(config: Path | None, seat: Seat | None, runtime: GrimoireRuntime | None):
     """Open the Council client using its first explicit route."""
     from wairu.cli.commands.print_cmd import _create_llmcore
@@ -2136,6 +2144,10 @@ async def _continue_council(
         parent = f"session/{session.session_id}"
         if writer.parent != parent:
             writer = JournalWriter(writer.journal, writer.workspace, parent, "council", council_id)
+    elif (owner := _recorded_conversation_owner(initial.opened, session)) is not None:
+        parent = owner
+        if writer.parent != parent:
+            writer = JournalWriter(writer.journal, writer.workspace, parent, "council", council_id)
     elif session is None and initial.opened.get("owner_parent") == "operator":
         # Earlier standalone citation councils used the generic operator journal parent.
         parent = "operator"
@@ -2357,8 +2369,12 @@ async def pause_options(*, council_id, number, revision, seal, after=0, operatio
     writer = JournalWriter(
         default_journal(), str(Path.cwd().resolve()), review_owner(session), "council", council_id,
     )
-    if session is None and (await asyncio.to_thread(CouncilReview.read, writer)).opened.get("owner_parent") == "operator":
-        writer = JournalWriter(writer.journal, writer.workspace, "operator", "council", council_id)
+    opened = (await asyncio.to_thread(CouncilReview.read, writer)).opened
+    owner = _recorded_conversation_owner(opened, session)
+    if session is None and opened.get("owner_parent") == "operator":
+        owner = "operator"
+    if owner and owner != writer.parent:
+        writer = JournalWriter(writer.journal, writer.workspace, owner, "council", council_id)
     return await asyncio.to_thread(pause_council, writer, number, revision, seal, after, operation)
 
 

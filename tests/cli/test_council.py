@@ -123,7 +123,7 @@ def test_worktree_focus_pins_literal_patches_as_advisory_only(tmp_path, monkeypa
     assert run_check.exit_code == 0, run_check.output
     [receipt] = json.loads(run_check.stdout)["checks"]
     (root / path).write_text("LIVE_CHECKOUT_ONLY\n")
-    provider = Provider({"p:m1": ("approve", "m1", "m1"), "q:m2": ("approve", "m2", "m2")})
+    provider = Provider({"p:m1#p": ("approve", "m1", "m1"), "q:m2#q": ("approve", "m2", "m2")})
 
     async def create(*args, **kwargs):
         return provider
@@ -150,17 +150,17 @@ def test_worktree_focus_pins_literal_patches_as_advisory_only(tmp_path, monkeypa
     report = json.loads(result.stdout)
     assert report["status"] == "advisory"
     reviewed = {target: json.loads(prompt)["review_evidence"] for prompt, target, _ in provider.calls}
-    assert reviewed["p:m1"]["focus"]["omitted_paths"] == ["other.txt"]
-    assert "+focused bytes\n" in reviewed["p:m1"]["diff"]
-    assert "+other bytes\n" not in reviewed["p:m1"]["diff"]
-    assert f" {declarations[path]}\n" in reviewed["p:m1"]["diff"]
-    assert declarations["other.txt"] not in reviewed["p:m1"]["diff"]
-    assert f" {declarations['other.txt']}\n" in reviewed["q:m2"]["diff"]
+    assert reviewed["p:m1#p"]["focus"]["omitted_paths"] == ["other.txt"]
+    assert "+focused bytes\n" in reviewed["p:m1#p"]["diff"]
+    assert "+other bytes\n" not in reviewed["p:m1#p"]["diff"]
+    assert f" {declarations[path]}\n" in reviewed["p:m1#p"]["diff"]
+    assert declarations["other.txt"] not in reviewed["p:m1#p"]["diff"]
+    assert f" {declarations['other.txt']}\n" in reviewed["q:m2#q"]["diff"]
     for sent in reviewed.values():
         assert sent["verifications"] == packet["worktree"]["verifications"]
         assert "LIVE_CHECKOUT_ONLY" not in json.dumps(sent) and "PRIVATE_VERIFIER_OUTPUT" not in json.dumps(sent)
-    assert reviewed["q:m2"]["diff"] == report["review_evidence"]["diff"]
-    assert "focus" not in reviewed["q:m2"]
+    assert reviewed["q:m2#q"]["diff"] == report["review_evidence"]["diff"]
+    assert "focus" not in reviewed["q:m2#q"]
     assert report["seats"][0]["worktree_delivery"]["focused_paths"] == [path]
     assert "focused_paths" not in report["seats"][1]["worktree_delivery"]
     refused = runner.invoke(app, ["worktree", "review", *identity, "--reviewer", "fixture",
@@ -222,7 +222,7 @@ def test_council_displays_preflight_budget_refusal_without_generation(tmp_path, 
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    client = Client({"q:wide": ("A", "wide")})
+    client = Client({"q:wide#q": ("A", "wide")})
 
     async def create(*args, **kwargs):
         return client
@@ -239,7 +239,7 @@ def test_council_displays_preflight_budget_refusal_without_generation(tmp_path, 
     assert failed["context_rejection"] == {
         "context_window": 8192, "required_input_tokens": 12000, "input_token_allowance": 8100,
     }
-    assert failed["status"] == "failed" and [target for _, target, _ in client.calls] == ["q:wide"]
+    assert failed["status"] == "failed" and [target for _, target, _ in client.calls] == ["q:wide#q"]
     shown = runner.invoke(app, ["council", "show", report["council_id"]])
     assert shown.exit_code == 0, shown.output
     recorded = json.loads(shown.stdout)
@@ -448,7 +448,7 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
     )
     (tmp_path / "first.txt").write_text("Evidence for the first seat only.\n\nOne more observation.\n")
     (tmp_path / "second.txt").write_text("Evidence for the second seat only.\n")
-    client = Client({"p:m1": ("A", "m1"), "q:m2": ("A", "m2")})
+    client = Client({"p:m1#p": ("A", "m1"), "q:m2#q": ("A", "m2")})
 
     async def create(*args, **kwargs):
         return client
@@ -474,7 +474,8 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
     assert result.exit_code == 0, (result.stdout, result.exception)
     assert [source["source"] for source in contexts["m1"]["source_passages"]] == ["first.txt"]
     assert [source["source"] for source in contexts["m2"]["source_passages"]] == ["second.txt"]
-    limits = {target: (kwargs["max_tokens"], kwargs["thinking_token_budget"]) for _, target, kwargs in client.calls}
+    limits = {target.partition("#")[0]: (kwargs["max_tokens"], kwargs["thinking_token_budget"])
+              for _, target, kwargs in client.calls}
     if output_fit == "answer_first":
         first = (11000, 1000) if rendered_tokenizer and not reserve_output_context else (10500, 500)
         second = (8000, 0) if rendered_tokenizer else (9000, 0)
@@ -494,12 +495,13 @@ def test_council_sizes_each_seats_prepared_context_and_keeps_reasoning_separate(
         expected = limits[target][0] if reserve_output_context else None
         assert row["request_context"].get("response_token_reserve") == expected
     for _, target, kwargs in client.calls:
-        expected = limits[target][0] if reserve_output_context else None
+        expected = limits[target.partition("#")[0]][0] if reserve_output_context else None
         assert kwargs.get("response_token_reserve") == expected
     assert memo["generation_policy"].get("structured_ballots", False) is structured_ballots
     assert memo["generation_policy"].get("constrain_line_citations", False) is numbered
     models = {"p:m1": "m1", "q:m2": "m2"}
     for _, target, kwargs in client.calls:
+        target = target.partition("#")[0]
         if structured_ballots:
             response_format = kwargs["response_format"]
             assert response_format["type"] == "json_schema"
@@ -945,8 +947,9 @@ def test_first_round_ballot_ranking_reveals_authors_only_after_a_complete_submis
     result, provider = run_council(
         tmp_path, monkeypatch, ["advocate=secret-route/primary-model", "skeptic=other-route/second-model",
                                "missing=third-route/offline-model"],
-        {"secret-route:primary-model": ("A", "primary-model"), "other-route:second-model": (None, "second-model"),
-         "third-route:offline-model": RuntimeError("offline")}, "--record",
+        {"secret-route:primary-model#secret-route": ("A", "primary-model"),
+         "other-route:second-model#other-route": (None, "second-model"),
+         "third-route:offline-model#third-route": RuntimeError("offline")}, "--record",
     )
     assert result.exit_code == 0, (result.output, result.exception)
     memo = json.loads(result.stdout)
@@ -1002,7 +1005,7 @@ def test_mismatch_failure_and_abstention_cannot_vote(tmp_path, monkeypatch):
         tmp_path,
         monkeypatch,
         ["one=p/a", "two=p/b", "three=p/c"],
-        {"p:a": ("A", "fallback"), "p:b": ProviderError("p", detail, status_code=401), "p:c": (None, "c")},
+        {"p:a#p": ("A", "fallback"), "p:b#p": ProviderError("p", detail, status_code=401), "p:c#p": (None, "c")},
         "--record",
     )
     assert result.exit_code == 0, result.output
@@ -1010,7 +1013,7 @@ def test_mismatch_failure_and_abstention_cannot_vote(tmp_path, monkeypatch):
     assert [s["status"] for s in report["seats"]] == ["route_mismatch", "failed", "abstained"]
     assert report["recommendation"] is None and report["votes"] == {"A": 0, "B": 0}
     rendered = format_memo(report)
-    assert "one (p:a) · route_mismatch\n  Served by p:fallback" in rendered
+    assert "one (p:a) · route_mismatch\n  Served by p · p:fallback" in rendered
     assert rendered.count("Served by") == 2
     assert "two (p:b) · failed\n  Provider diagnosis · Authentication rejected (HTTP 401)" in rendered
     assert detail not in result.stdout and detail not in rendered
@@ -2048,7 +2051,8 @@ def test_two_aliases_of_one_reported_model_do_not_form_council_quorum(tmp_path, 
         "p:latest": ("A", "latest", "family/review:17"),
     }
     specs = ["first=p/fast", "second=p/latest"]
-    run, provider = run_council(tmp_path, monkeypatch, specs, same_build, "--record")
+    run, provider = run_council(tmp_path, monkeypatch, specs,
+                                {f"{route}#p": answer for route, answer in same_build.items()}, "--record")
     assert run.exit_code == 0
     memo = json.loads(run.stdout)
     assert memo["votes"]["A"] == 2 and memo["recommendation"] is None
@@ -2109,8 +2113,8 @@ def test_vllm_ballots_count_catalog_models_instead_of_wire_aliases(tmp_path, mon
     endpoint = Endpoint()
     monkeypatch.setattr(Provider, "get_provider", lambda self, name: endpoint, raising=False)
     run, provider = run_council(tmp_path, monkeypatch, ["first=lan/fast", "second=lan/latest"], {
-        "lan:fast": lambda *_: served("fast", "fast"),
-        "lan:latest": lambda *_: served("latest", reported_model),
+        "lan:fast#lan": lambda *_: served("fast", "fast"),
+        "lan:latest#lan": lambda *_: served("latest", reported_model),
     }, "--record")
     assert run.exit_code == 0, (run.output, run.exception)
     assert "/private/cache" not in run.stdout
@@ -2477,7 +2481,7 @@ async def test_classic_repl_run_and_offline_memo_reuse_the_parent(tmp_path, monk
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
-    client = Provider({"p:a": ("A", "a"), "p:b": ("B", "b")})
+    client = Provider({"p:a#p": ("A", "a"), "p:b#p": ("B", "b")})
     host = SimpleNamespace(_llmcore=client, _require_grimoire_runtime=bundled_runtime,
                            llmcore_session_id="ongoing", session_id="owner", _record_coding_turns=True,
                            get_session_info=lambda: {"session_id": "owner"})
@@ -2496,6 +2500,14 @@ async def test_classic_repl_run_and_offline_memo_reuse_the_parent(tmp_path, monk
     with console.capture() as captured:
         assert await handler.handle("/council show " + council_id)
     assert captured.get() == text
+    with console.capture() as captured:
+        assert await handler.handle("/council resume " + council_id)
+    assert captured.get() == text
+    with monkeypatch.context() as patch, console.capture() as captured:
+        patch.setattr(host, "session_id", "unrelated")
+        patch.setattr(host, "llmcore_session_id", "ongoing")
+        assert await handler.handle("/council resume " + council_id)
+    assert "different parent session" in captured.get()
     with console.capture() as captured:
         assert await handler.handle('/council discuss --focus "Which failure should we reproduce?"')
     draft = captured.get()
@@ -2706,10 +2718,8 @@ def test_sealed_recommendation_explains_omitted_seats_and_model_aliases(tmp_path
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     flags = ["--record", "--require-seat", "verifier"] if required else ["--record"]
-    outcomes = {"p:a": ("A", "a", "same-model"), "p:b": ("A", "b", "same-model"), "q:c": ("A", "c"),
-                "r:d": ("A", "d"), "q:e": ("B", "e")}
-    if required:
-        outcomes = {f"{route}#{route.partition(':')[0]}": reply for route, reply in outcomes.items()}
+    outcomes = {"p:a#p": ("A", "a", "same-model"), "p:b#p": ("A", "b", "same-model"), "q:c#q": ("A", "c"),
+                "r:d#r": ("A", "d"), "q:e#q": ("B", "e")}
     run, provider = run_council(
         tmp_path, monkeypatch, ["one=p/a", "two=p/b", "peer=q/c", "verifier=r/d", "dissent=q/e"],
         outcomes, *flags,
@@ -2760,8 +2770,8 @@ def test_sealed_recommendation_can_depend_on_one_distinct_model(tmp_path, monkey
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     run, _ = run_council(
         tmp_path, monkeypatch, ["one=p/a", "two=p/b", "three=p/c", "four=q/d", "dissent=q/e"],
-        {"p:a": ("A", "a", "shared"), "p:b": ("A", "b", "shared"), "p:c": ("A", "c", "shared"),
-         "q:d": ("A", "d"), "q:e": ("B", "e")}, "--record",
+        {"p:a#p": ("A", "a", "shared"), "p:b#p": ("A", "b", "shared"), "p:c#p": ("A", "c", "shared"),
+         "q:d#q": ("A", "d"), "q:e#q": ("B", "e")}, "--record",
     )
     assert run.exit_code == 0, run.output
     decision = json.loads(run.stdout)
