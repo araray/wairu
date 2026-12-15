@@ -8,14 +8,14 @@
 
 **Wairu is a neologism.** The creator adapted *Waira* or *Wayra*, drawing
 on South American Indigenous mythology and the Quechua word *wayra*,
-meaning wind. In the project’s own story, Wairu is a wind-like spirit that
-whispers knowledge to people.
+meaning wind. We imagined a spirit that carries knowledge on the wind,
+whispering an idea from one person to another.
 
 The [Cusco Quechua glossary, p. 83](https://www.culturacusco.gob.pe/wp-content/uploads/2025/07/Material_linguistico_QUECHUA_GLOSARIO_BASICO.pdf#page=83)
 gives the meaning of *wayra*. The spelling *Waira* also appears in
 [Universidad Nacional de Córdoba’s account of Waira Puka](https://editoriales.facultades.unc.edu.ar/index.php/publicacionesffyh/es/catalog/book/228).
-The spirit, the name **Wairu** and the emblem are creative interpretations
-for this project. Attribute the story to the project when retelling it.
+The name **Wairu** and the spirit in the emblem are original to this
+project. Keep that distinction clear when describing the inspiration.
 
 ## The mark
 

@@ -28,6 +28,11 @@ cited report. In a discussion, you can invite specialists with different
 perspectives, question their assumptions and ask a Council to weigh
 options without losing the minority view.
 
+> **Why Wairu?** We coined the name from *Wayra* (also written *Waira*),
+> the Quechua word for wind. Drawing on South American Indigenous mythology,
+> we imagined a spirit that carries knowledge on the wind, whispering an
+> idea from one person to another. [Name, sources and visual identity](docs/brand/README.md)
+
 ![From the same harness, software work leads to a patch and tests, research to a cited report, and deliberation to a decision memo](docs/diagrams/harness.svg)
 
 [Get started](#quickstart) · [Investigate a real codebase](#which-flag-wins) ·
@@ -344,13 +349,6 @@ and [cheat sheet](docs/CHEATSHEET.md) nearby.
 [Configuration](docs/reference/configuration.md) · [Agent guide](docs/AGENT_GUIDE.md) ·
 [Automation](docs/guides/headless-automation.md) · [Full usage guide](USAGE.md) ·
 [Deployment](deploy/README.md)
-
-## The name
-
-Wairu is a neologism inspired by South American Indigenous mythology and
-the Quechua word *wayra* (wind). The project imagines a wind-like spirit
-that whispers knowledge to people. [Read the story, sources and visual
-identity guide](docs/brand/README.md).
 
 ## Development
 
