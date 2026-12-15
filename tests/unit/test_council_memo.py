@@ -2,11 +2,15 @@
 
 import asyncio
 import json
-from pathlib import Path
 
 import pytest
 
-from wairu.sessions.council_memo import format_council_discussion, format_council_memo, read_council_ballots, read_council_memo
+from wairu.sessions.council_memo import (
+    format_council_discussion,
+    format_council_memo,
+    read_council_ballots,
+    read_council_memo,
+)
 from wairu.sessions.council_round_diff import read_council_round_diff
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
 
@@ -73,7 +77,11 @@ async def test_sealed_council_history_pages_by_completion_within_its_scope(tmp_p
 
 
 async def test_private_and_shareable_memos_use_the_same_closed_roster(tmp_path):
-    from wairu.cli.commands.council import council_ballots_command, council_discussion_command, council_memo_command
+    from wairu.cli.commands.council import (
+        council_ballots_command,
+        council_discussion_command,
+        council_memo_command,
+    )
     from wairu.repl.artifact_commands import parse_artifact_command
     from wairu.sessions.produced_artifacts import produced_catalog_page
 
@@ -262,9 +270,7 @@ async def test_avui_compares_sealed_council_rounds_during_a_pending_approval(tmp
     await writer.record("open", "council.opened", {})
     await writer.record("seal1", "round.sealed", {"round": 1, "decision": decision("Earlier question", 1)})
     await writer.record("seal2", "round.sealed", {"round": 2, "decision": decision("Revised question", 2)})
-    program = f"""import asyncio
-import sys
-sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
+    program = """import asyncio
 from tests.unit.test_avui_app import ReviewSession
 from wairu.tui.avui_app import WairuAvui
 asyncio.run(WairuAvui(ReviewSession()).run())
@@ -292,9 +298,7 @@ async def test_avui_compares_council_decisions_selected_from_history(tmp_path):
         await writer.record("open", "council.opened", {"question": question, "conversation_id": "owner"})
         await writer.record("seal", "round.sealed", {"round": 1, "decision": saved})
         await writer.record("close", "council.closed", {**saved, "council_id": writer.id, "rounds": [saved]})
-    program = f"""import asyncio
-import sys
-sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
+    program = """import asyncio
 from tests.unit.test_avui_app import ReviewSession
 from wairu.tui.avui_app import WairuAvui
 
