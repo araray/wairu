@@ -5376,6 +5376,29 @@ def test_spilled_feedback_reduces_once_and_reuses_settled_command(workspace, cut
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
 
 
+def test_native_input_preflight_refusal_stops_a_replayable_turn(workspace):
+    from wairu.sessions.turn_recovery import read_turn_recovery
+
+    with (workspace / "fixture.toml").open("a") as profile:
+        profile.write('\n[wairu.protocol]\ndirect_input_window_preflight=true\n'
+                      '\n[wairu.compaction]\nauto="literal"\nreactive=true\n')
+    code, initial, stderr = run_host(workspace, ["--record-turn", "-p", PROMPT])
+    assert code == 1 and initial["state"] == "context_recovery_stopped", (initial, stderr)
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    turn = CodingReceipts(journal, str(workspace), initial["turn_id"])
+    turn.load()
+    stop = turn.context_retry_stop
+    assert turn.inflight is None and turn.last_context_rejection is None
+    assert stop["code"] == "retry_refused" and stop["not_sent"] is True
+    assert stop["attempt_sequence"] == turn.provider_attempt["sequence"] < stop["sequence"]
+    assert "native retry evidence" in stop["reason"]
+    recovery = read_turn_recovery(journal, turn.workspace, turn.id)
+    assert recovery["context"]["state"] == "stopped"
+    code, resumed, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 1 and resumed["state"] == initial["state"], (resumed, stderr)
+    assert not (workspace / "requests").exists()
+
+
 @pytest.mark.parametrize(("changed", "archived"), [(False, False), (True, False), (True, True)],
                          ids=["current-file", "changed-file", "archived-excerpt"])
 def test_compact_search_feedback_replays_without_searching_again(workspace, changed, archived):

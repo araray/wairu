@@ -2059,9 +2059,14 @@ class CodingReceipts(JournalWriter):
             )
             image_route_refusal = (not self.last_context_rejection and self.image_limits
                                    and type(step) is int and self.inflight == step and body.get("not_sent") is True)
+            # Native input preflight can refuse an adapter before producing rejection evidence.
+            native_input_refusal = (
+                self.direct_input_window and type(step) is int and attempt_sequence is not None
+                and body.get("code") == "retry_refused"
+            )
             if (
                 self.context_retry_stop
-                or (not image_route_refusal and (not self.last_context_rejection or (
+                or (not (image_route_refusal or native_input_refusal) and (not self.last_context_rejection or (
                     step != self.last_context_rejection["step"] and not bound_continuation
                 )))
                 or not isinstance(body.get("reason"), str)
