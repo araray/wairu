@@ -9,7 +9,7 @@ from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.code_search_receipt import MAX_SEARCH_RECEIPT_HITS
 from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.saved_text_reads import valid_saved_text_source
+from wairu.sessions.saved_text_reads import saved_text_page, valid_saved_text_source
 from wairu.sessions.tool_outcomes import compact_search_feedback, search_excerpt_is_deferable
 
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
@@ -86,14 +86,41 @@ def settled_search_projection(turn, step, call_id):
 
 def saved_search_index(turn, step, call_id):
     """Build a bounded index into native excerpts from one search receipt."""
-    hits = []
+    lines, spans = [], []
+    start = 0
     for rank, selector, _, row in _search_hits(turn, step, call_id):
-        hits.append({"rank": rank, "path": row["file_path"], "start_line": row["start_line"],
-                     "end_line": row["end_line"], "saved_text": selector})
-    if not hits:
+        line = json_line({"rank": rank, "path": row["file_path"], "start_line": row["start_line"],
+                          "end_line": row["end_line"], "saved_text": selector}) + "\n"
+        end = start + len(line.encode())
+        lines.append(line)
+        spans.append((rank, row["file_path"], start, end))
+        start = end
+    if not lines:
         return None
-    return {"tool_name": "search_code", "search_index": "\n".join(json_line(hit) for hit in hits) + "\n",
-            "local_search_sources": tuple(dict.fromkeys(hit["path"] for hit in hits)), "hits": len(hits)}
+    return {"tool_name": "search_code", "search_index": "".join(lines), "search_index_spans": tuple(spans),
+            "local_search_sources": tuple(dict.fromkeys(path for _, path, _, _ in spans)), "hits": len(lines)}
+
+
+def redact_search_index_page(payload, page, spans, withheld_ranks):
+    """Drop any withheld row bytes while preserving the original continuation offset."""
+    if not withheld_ranks:
+        return page
+    start, end = page["start"], page["end"]
+    visible, omitted = [], []
+    for rank, _, first, last in spans:
+        left, right = max(start, first), min(end, last)
+        if left >= right:
+            continue
+        if rank in withheld_ranks:
+            omitted.append(rank)
+        else:
+            visible.append(payload[left:right])
+    if not omitted:
+        return page
+    data = b"".join(visible)
+    disclosed = saved_text_page(data, 0, max(1, len(data)))
+    return {**page, "data": disclosed["data"], "encoding": disclosed["encoding"],
+            "disclosed_bytes": len(data), "withheld_ranks": omitted}
 
 
 def search_index_digest(index):

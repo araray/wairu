@@ -1073,7 +1073,7 @@ main()
     assert source.read_text() == "CHANGED-WORKING-COPY\n"
 
 
-@pytest.mark.parametrize("history", ["pending-retry", "rolling-retry", "rolling-full"])
+@pytest.mark.parametrize("history", ["pending-retry", "rolling-retry", "rolling-full", "rolling-restricted"])
 def test_headless_reopens_a_search_excerpt_after_a_native_context_retry(tmp_path, history):
     from benchmarks import replacement as fixture
     from wairu.sessions.coding_receipts import CodingReceipts
@@ -1083,11 +1083,13 @@ def test_headless_reopens_a_search_excerpt_after_a_native_context_retry(tmp_path
     workspace = tmp_path / "checkout"
     source = workspace / "code"
     source.mkdir(parents=True)
+    restricted = history == "rolling-restricted"
+    stem = "evidência" if restricted else "evidence"
     for index in range(16):
-        (source / f"evidence_{index:02d}.py").write_text(f"fixtureMarker {index} " + "z!" * 480 + "\n")
+        (source / f"{stem}_{index:02d}.py").write_text(f"fixtureMarker {index} " + "z!" * 480 + "\n")
     (workspace / "recent.txt").write_text("A subsequent file observation.\n")
     rolling = history != "pending-retry"
-    full = history == "rolling-full"
+    full = history in {"rolling-full", "rolling-restricted"}
 
     class Script:
         def __init__(self):
@@ -1116,7 +1118,11 @@ def test_headless_reopens_a_search_excerpt_after_a_native_context_retry(tmp_path
                 return "search-index", "read_saved_text", {"ref": quote["saved_text"], "limit": 1024}
             if rolling and position == 4:
                 index = json.loads(fixture.native_feedback(messages, "search-index")[-1][1])
-                assert index["scope"] == "historical code search index" and index["hits"] == (2 if full else 16)
+                assert index.get("scope") == "historical code search index", "The saved search index became unavailable"
+                assert index["hits"] == (2 if full else 16)
+                if restricted:
+                    assert index["withheld_ranks"] == [2]
+                    assert len(index["data"].splitlines()) == 1 and self.withdrawn_path not in index["data"]
                 hit = json.loads(index["data"].splitlines()[0])
                 assert hit["rank"] == 1 and hit["path"].startswith("code/")
                 if not full:
@@ -1166,8 +1172,16 @@ main()
         [stream] = journal.streams(str(workspace), "coding")
         turn = CodingReceipts(journal, str(workspace), stream["id"])
         turn.load()
-        hit = turn.results[turn.call_key(0, "search")]["result"]["result"]["results"][0]
+        hits = turn.results[turn.call_key(0, "search")]["result"]["result"]["results"]
+        hit = hits[0]
         Path(hit["next_read"]["path"]).write_text("CHANGED-WORKING-COPY\n")
+        if restricted:
+            other = Path(hits[1]["next_read"]["path"])
+            outside = tmp_path / "outside-read-scope.py"
+            outside.write_text("outside private content\n")
+            other.unlink()
+            other.symlink_to(outside)
+            script.withdrawn_path = hits[1]["file_path"]
         origin = turn.rolling_cut["sequence"] if rolling else turn.context_retry["sequence"]
         code, expired, output, error = fixture.invoke(
             Path(sys.executable).with_name("wairu"), [*common, "--resume-turn", turn.id], env, workspace, 60,
@@ -1184,6 +1198,7 @@ main()
     recovered = turn.results[turn.call_key(3 if rolling else 1, "archived")]["result"]["result"]
     assert recovered["data"] == hit["content"] and recovered["excerpt_revision"] == hit["excerpt_revision"]
     if rolling:
+        from wairu.sessions.saved_search_reads import saved_search_index
         from wairu.sessions.saved_text_reads import SavedTextReader, active_saved_evidence_cut, valid_saved_text_roster
 
         cut, _ = active_saved_evidence_cut(turn)
@@ -1191,12 +1206,39 @@ main()
         original = turn.results[turn.call_key(0, "search")]["result"]["result"]["results"]
         denied = original[1]["file_path"]
         reader = SavedTextReader(turn, lambda tool, path: tool == "search_code" and path != denied)
+        filtered = asyncio.run(reader.read(entry["ref"]))
+        assert filtered["withheld_ranks"] == [2] and denied not in filtered["data"]
+        assert filtered["disclosed_bytes"] == len(filtered["data"].encode())
+        index = saved_search_index(turn, 0, "search")
+        denied_row = json.loads(index["search_index"].splitlines()[1])
         with pytest.raises(ValueError, match="Saved text access was withdrawn"):
-            asyncio.run(reader.read(entry["ref"]))
+            asyncio.run(reader.read(denied_row["saved_text"]))
         forged = [{**item, "sha256": "0" * 64} if item is entry else item for item in cut["saved_text_reads"]]
         assert not valid_saved_text_roster(turn, {**cut, "saved_text_reads": forged})
         if not full:
             assert pages[0][origin_field] == origin < pages[1][origin_field]
+        if restricted:
+            from wairu.sessions.tool_inventory_receipts import read_tool_inventory, valid_tool_execution
+            from wairu.sessions.turn_usage import read_turn_usage
+
+            raw = index["search_index"].encode()
+            _, denied_span = index["search_index_spans"]
+            start = raw.index("ê".encode()) + 1
+            split_page = asyncio.run(reader.read(entry["ref"], offset=start))
+            assert split_page["encoding"] == "base64" and split_page["withheld_ranks"] == [2]
+            assert b64decode(split_page["data"]) == raw[start:denied_span[2]]
+            empty = asyncio.run(reader.read(entry["ref"], offset=denied_span[2], limit=2))
+            assert empty["data"] == "" and empty["disclosed_bytes"] == 0
+            assert empty["withheld_ranks"] == [2] and empty["next_offset"] == denied_span[2] + 2
+            assert pages[0]["withheld_hits"] == 1 and pages[0]["disclosed_bytes"] == len(filtered["data"].encode())
+            usage = read_turn_usage(turn.journal, turn.workspace, turn.id)["tool_activity"]["saved_text_recovery"]
+            assert usage["bytes"] == pages[0]["disclosed_bytes"] + len(recovered["data"].encode())
+            inventory = read_tool_inventory(turn.journal, turn.workspace, turn.id)
+            [attempt] = [row["sequence"] for row in inventory["attempts"] if row["step"] == 2]
+            view = read_tool_inventory(turn.journal, turn.workspace, turn.id, attempt=attempt)
+            execution = view["tool_execution"]
+            assert valid_tool_execution(execution, proposal=execution["proposal_sequence"], through=view["through_seq"])
+            assert pages[0] in [row.get("saved_text_page") for row in execution["calls"]]
 
 
 @pytest.mark.parametrize("archive", [False, True], ids=["literal-cut", "archive-cut"])

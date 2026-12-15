@@ -351,7 +351,7 @@ def recorded_tool_activity_in(db, turn, *, live, stamps):
                        for row in rows if first in row["receipts"]]
                for field, (first, last) in _TOOL_TIMINGS.items()}
     pages = sorted(turn.saved_text_pages.values(), key=lambda page: page["result_sequence"])
-    recovery = {"pages": len(pages), "bytes": sum(page["end"] - page["start"] for page in pages),
+    recovery = {"pages": len(pages), "bytes": sum(page.get("disclosed_bytes", page["end"] - page["start"]) for page in pages),
                 "source_results": len({page["source_result_sequence"] for page in pages}),
                 "recent_pages": pages[-_READ_REPEAT_LIMIT:]}
     return {
@@ -509,6 +509,9 @@ def _valid_saved_text_page(row, proposal):
         fields.update(("first_line", "last_line"))
     if "batch_index" in page:
         fields.add("batch_index")
+    partial_search = "withheld_hits" in page or "disclosed_bytes" in page
+    if partial_search:
+        fields.update(("withheld_hits", "disclosed_bytes"))
     return (row["tool"] == SAVED_TEXT_READ_TOOL and row["state"] == "succeeded" and row.get("executed") is True
             and page.keys() == fields and all(type(value) is int for value in page.values())
             and page["result_sequence"] == row["receipts"].get("result")
@@ -516,7 +519,12 @@ def _valid_saved_text_page(row, proposal):
             and (not numbered or 1 <= page["first_line"] <= page["last_line"] < 2**53)
             and ("batch_index" not in page or 1 <= page["batch_index"] <= READ_FILE_RANGES_LIMIT)
             and 0 <= page["start"] <= page["end"] <= page["available_bytes"] < 2**63
-            and page["end"] - page["start"] <= MODEL_RANGE_LIMIT)
+            and page["end"] - page["start"] <= MODEL_RANGE_LIMIT
+            and (not partial_search or (
+                not numbered and "batch_index" not in page
+                and 0 <= page["disclosed_bytes"] < page["end"] - page["start"]
+                and 1 <= page["withheld_hits"] <= page["end"] - page["start"] - page["disclosed_bytes"]
+            )))
 
 
 def read_tool_inventory(journal, workspace: str, turn_id: str, attempt: int | None = None, *, include_timing=True) -> dict:

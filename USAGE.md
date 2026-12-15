@@ -13470,9 +13470,12 @@ After a later history cut, the search's quote can carry one `saved_text`
 selector for a paged index of the original hits. The index returns JSON lines
 with each hit's rank, path, line span and excerpt selector. Follow
 `next_offset` to continue the index or pass a hit's selector to
-`read_saved_text` to open its original excerpt. Opening the index requires
-current read access to all indexed paths. An excerpt read checks the grants
-for its own path.
+`read_saved_text` to open its original excerpt. Wairu skips rows whose
+paths have lost read access and reports their positions in `withheld_ranks`.
+Offsets still address the saved index. Follow `next_offset` even when a
+page has empty `data`. When rows are withheld, `disclosed_bytes` counts
+the original bytes returned before any Base64 encoding. An excerpt read
+checks the grants for its own path.
 
 For rolling cuts, JSONL and `turn watch` show the number of references
 without their contents. For shortened search feedback, the private trace

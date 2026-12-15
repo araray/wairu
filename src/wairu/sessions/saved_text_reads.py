@@ -715,7 +715,7 @@ def _numbered_window(page, line, limit, match, *, batch_bytes=False):
 
 def _text_page(
     execution, entry, offset, limit, match=None, searchable=False, *, line=None, worker=False,
-    batch_index=None, batch_pages=False, batch_byte_offset=None, batch_bytes=False,
+    batch_index=None, batch_pages=False, batch_byte_offset=None, batch_bytes=False, withheld_search_ranks=frozenset(),
 ):
     if execution["tool_name"] == "search_code":
         if any(argument is not None for argument in (match, line, batch_index, batch_byte_offset)):
@@ -727,7 +727,15 @@ def _text_page(
         payload = text.encode()
         if sha256(payload).hexdigest() != entry["sha256"]:
             raise ValueError("Saved search text differs from its recorded evidence")
-        return {"ref": entry["ref"], "scope": scope, **details, **saved_text_page(payload, offset, limit)}
+        page = saved_text_page(payload, offset, limit)
+        if withheld_search_ranks:
+            from wairu.sessions.saved_search_reads import redact_search_index_page
+
+            spans = execution.get("search_index_spans", ())
+            if not withheld_search_ranks <= {rank for rank, _, _, _ in spans}:
+                raise ValueError("Invalid withheld search ranks")
+            page = redact_search_index_page(payload, page, spans, withheld_search_ranks)
+        return {"ref": entry["ref"], "scope": scope, **details, **page}
     if batch_byte_offset is not None:
         if not batch_bytes or batch_index is None:
             raise ValueError("batch_byte_offset requires an admitted saved batch index")
@@ -787,6 +795,11 @@ def observe_saved_text_page(turn, body, sequence):
     if found is None:
         return None
     entry, source, origin = found
+    result = execution.get("result")
+    withheld = result.get("withheld_ranks", []) if isinstance(result, dict) else []
+    if (not isinstance(withheld, list) or len(withheld) > len(source.get("search_index_spans", ()))
+            or any(type(rank) is not int for rank in withheld)):
+        return None
     worker = worker_saved_text_enabled(turn)
     try:
         if partial_saved_batches_enabled(turn) and not _read_source_paths(turn, source, arguments.get("batch_index")):
@@ -795,15 +808,19 @@ def observe_saved_text_page(turn, body, sequence):
                           match=arguments.get("match"), line=arguments.get("line"), worker=worker,
                           searchable=worker or searchable_file_feedback(file_feedback_policy(turn.opened)),
                           batch_index=arguments.get("batch_index"), batch_pages=saved_batch_pages_enabled(turn),
-                          batch_byte_offset=arguments.get("batch_byte_offset"), batch_bytes=saved_batch_bytes_enabled(turn))
+                          batch_byte_offset=arguments.get("batch_byte_offset"), batch_bytes=saved_batch_bytes_enabled(turn),
+                          withheld_search_ranks=frozenset(withheld))
     except ValueError:
         return None
     if page.get("error") or execution.get("result") != page:
         return None
-    return {**origin, "source_result_sequence": entry["receipt"],
-            "result_sequence": sequence, "start": page["start"], "end": page["end"],
-            "available_bytes": page["available_bytes"],
-            **{key: page[key] for key in ("first_line", "last_line", "batch_index") if key in page}}
+    evidence = {**origin, "source_result_sequence": entry["receipt"],
+                "result_sequence": sequence, "start": page["start"], "end": page["end"],
+                "available_bytes": page["available_bytes"],
+                **{key: page[key] for key in ("first_line", "last_line", "batch_index") if key in page}}
+    if withheld:
+        evidence.update(disclosed_bytes=page["disclosed_bytes"], withheld_hits=len(withheld))
+    return evidence
 
 
 def _projected_cut(attempt):
@@ -816,7 +833,9 @@ def format_saved_text_range(page):
     span = (f"lines {page['first_line']:,}–{page['last_line']:,}" if "first_line" in page
             else f"bytes {page['start']:,}–{page['end']:,}")
     batch = f" · batch range {page['batch_index']}" if "batch_index" in page else ""
-    return f"Historical {span}{batch} · source #{page['source_result_sequence']} · {origin}"
+    withheld = (f" · withheld hits {page['withheld_hits']:,} · {page['disclosed_bytes']:,} bytes shown"
+                if "withheld_hits" in page else "")
+    return f"Historical {span}{batch}{withheld} · source #{page['source_result_sequence']} · {origin}"
 
 
 def saved_text_pages_in(db, journal, workspace, turn_id, *, through=None):
@@ -922,17 +941,32 @@ class SavedTextReader:
             raise ValueError("Saved text selector is unavailable")
         name = execution["tool_name"]
         sources = _read_source_paths(self.turn, execution, batch_index)
+        worker = worker_saved_text_enabled(self.turn)
+
+        def page(withheld=frozenset()):
+            return _text_page(execution, entry, offset, limit, match=match, line=line, worker=worker,
+                              searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)),
+                              batch_index=batch_index, batch_pages=saved_batch_pages_enabled(self.turn),
+                              batch_byte_offset=batch_byte_offset, batch_bytes=saved_batch_bytes_enabled(self.turn),
+                              withheld_search_ranks=withheld)
+
+        if spans := execution.get("search_index_spans"):
+            def withheld_paths():
+                return {source for source in sources if not self.allowed(name, source)}
+
+            before = await asyncio.to_thread(withheld_paths)
+            after = await asyncio.to_thread(withheld_paths)
+            if not self.allowed(name, None) or _saved_text_source(self.turn, ref) != found:
+                raise ValueError("Saved text access was withdrawn")
+            withheld = before | after
+            return page(frozenset(rank for rank, path, _, _ in spans if path in withheld))
 
         def allowed():
             return all(self.allowed(name, source) for source in sources)
 
         if not sources or not await asyncio.to_thread(allowed):
             raise ValueError("Saved text access was withdrawn")
-        worker = worker_saved_text_enabled(self.turn)
-        page = _text_page(execution, entry, offset, limit, match=match, line=line, worker=worker,
-                          searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)),
-                          batch_index=batch_index, batch_pages=saved_batch_pages_enabled(self.turn),
-                          batch_byte_offset=batch_byte_offset, batch_bytes=saved_batch_bytes_enabled(self.turn))
+        result = page()
         if not await asyncio.to_thread(allowed) or _saved_text_source(self.turn, ref) != (entry, execution, origin):
             raise ValueError("Saved text access was withdrawn")
-        return page
+        return result
