@@ -1377,7 +1377,12 @@ app()
     assert (await asyncio.to_thread(cli, *build))["generation"] != generation
     config.write_text(original_config)
     pending = await asyncio.to_thread(_goal_snapshot, plan_host, session)
-    result = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session)
+    status, expired, output, error = await asyncio.to_thread(
+        transport.invoke, command[0], [*command[1:], "goal", "run", str(pending["at"]), "--session", session],
+        env, workspace, 90,
+    )
+    assert not expired and status == 0, (output + error).decode(errors="replace")
+    result = json.loads(output)
     assert result["outcome"] == "ready_for_review" and requests == list(range(5))
     assert observed["excerpt"]["data"] == "value = 1"
     assert (checkout / "answer.py").read_text() == "value = 2\n"
