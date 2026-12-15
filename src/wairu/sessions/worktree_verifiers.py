@@ -10,12 +10,15 @@ from pathlib import Path
 from wairu.git_environment import repository_environment
 from wairu.plugins.workspace import open_canonical_file, supports_nofollow_reads
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.required_check import ShellTestPolicy, settled_shell_verdict
+from wairu.sessions.test_output import RUNNER_LABELS
 
 PROFILED_WORKTREE_CATEGORY = "worktree-profiled"
 ROUND_STARTED = "worktree.verification_round_started"
 VERIFIER_STARTED = "worktree.verification_started"
 VERIFIER_FINISHED = "worktree.verification_finished"
-VERIFIER_FAILURE_STATES = frozenset({"failed", "timed_out"})
+VERIFIER_EXIT_FAILURES = frozenset({"failed", "inconsistent"})
+VERIFIER_FAILURE_STATES = VERIFIER_EXIT_FAILURES | {"timed_out"}
 _PROFILE_FILE_LIMIT = 32_768
 _CHECK_NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 ALL_DRAFT_CHECKS = "@all"
@@ -90,7 +93,7 @@ def verifier_environment(directory: Path, report=None):
 
 
 def collect_verifier_counters(result, path):
-    if path is None or result["state"] not in ("passed", "failed"):
+    if path is None or result["state"] not in {"passed", *VERIFIER_EXIT_FAILURES}:
         return
     try:
         result["counters"] = read_verifier_counters(path)
@@ -100,6 +103,32 @@ def collect_verifier_counters(result, path):
         result["report_error"] = "invalid"
     if result["state"] == "passed" and "report_error" in result:
         result["state"] = "unavailable"
+
+
+def verifier_exit_outcome(result, *, test_summaries=True):
+    verdict = settled_shell_verdict(
+        {"success": True, "result": result}, summaries="all" if test_summaries else "none",
+        test_policy=ShellTestPolicy.VITEST,
+    )
+    return {"state": verdict["status"], **verifier_conflict_evidence(verdict)}
+
+
+def valid_verifier_conflicts(exit_code, runners):
+    return (type(exit_code) is int and exit_code == 0 and isinstance(runners, list)
+            and bool(runners) and runners == [runner for runner in RUNNER_LABELS if runner in runners])
+
+
+def verifier_conflict_evidence(result):
+    if "test_summary_conflicts" in result:
+        return {"test_summary_conflicts": result["test_summary_conflicts"]}
+    return {}
+
+
+def failed_verifier_exit(evidence):
+    exit_code = evidence.get("exit_code")
+    if evidence.get("state") == "inconsistent":
+        return valid_verifier_conflicts(exit_code, evidence.get("test_summary_conflicts"))
+    return evidence.get("state") == "failed" and type(exit_code) is int and exit_code != 0
 
 
 def _valid_diagnostic_bytes(value):
@@ -118,13 +147,15 @@ def _profile_payload(document):
     fields = {"name", "argv", "timeout_seconds"}
     optional = {
         "report", "goal_feedback", "goal_baseline", "diagnostic_source_bytes",
-        "diagnostic_context_lines", "diagnostic_head_bytes", "diagnostic_bytes", "review_purpose",
+        "diagnostic_context_lines", "diagnostic_head_bytes", "diagnostic_bytes", "review_purpose", "test_summaries",
     }
     for check in checks:
         if not isinstance(check, dict) or not fields <= check.keys() <= fields | optional:
             raise ValueError("Each verifier check requires name, argv and timeout_seconds")
         if "report" in check and check["report"] != COUNTER_REPORT:
             raise ValueError("The verifier report must use counters-v1")
+        if "test_summaries" in check and type(check["test_summaries"]) is not bool:
+            raise ValueError("Verifier test_summaries must be true or false")
         if "review_purpose" in check:
             purpose = check["review_purpose"]
             if (not isinstance(purpose, str) or not purpose.strip() or not purpose.isprintable()
@@ -269,12 +300,13 @@ def verifier_output(run, *, head_bytes=0, diagnostic_bytes=None):
             raise ValueError("Invalid saved verifier diagnostic preview")
     else:
         preview = verifier_diagnostic_preview(run, head_bytes, diagnostic_bytes=diagnostic_bytes)
-    return {"state": run["state"], "exit_code": run.get("returncode"), **counter_evidence(run), **preview}
+    return {"state": run["state"], "exit_code": run.get("returncode"),
+            **verifier_conflict_evidence(run), **counter_evidence(run), **preview}
 
 
 def failed_diagnostic_locations(diagnostics, *, include_timeout=False):
     """Read source coordinates from the bounded diagnostic text."""
-    states = VERIFIER_FAILURE_STATES if include_timeout else {"failed"}
+    states = VERIFIER_FAILURE_STATES if include_timeout else VERIFIER_EXIT_FAILURES
     if not isinstance(diagnostics, dict) or diagnostics.get("state") not in states:
         return []
     text = "\n".join(str(diagnostics.get(key, "")) for key in ("stderr", "stdout"))
@@ -294,7 +326,8 @@ def round_summary(profile, admission, runs, *, superseded=False):
         name = check["name"]
         run = by_name.get(name, {})
         checks.append({"name": name, "state": run.get("state", "pending"),
-                       **{key: run[key] for key in ("run", "seq") if key in run}, **counter_evidence(run)})
+                       **{key: run[key] for key in ("run", "seq") if key in run},
+                       **verifier_conflict_evidence(run), **counter_evidence(run)})
     states = {check["state"] for check in checks}
     if superseded:
         state = "superseded"
@@ -330,13 +363,16 @@ def failed_check(events, profile, base, head, run_id):
     state = run.get("state")
     if (state not in VERIFIER_FAILURE_STATES or "seq" not in run
             or run.get("timed_out") is not (state == "timed_out")):
-        raise ValueError("Choose a finished failed check or a settled timeout from the pinned verifier profile")
+        raise ValueError("Choose a settled failure, conflicting test summary, or timeout from the pinned verifier profile")
     [selected] = check_profile_receipts(events, profile, base, head, [run["seq"]], approving=False, required=False)
     spec = next((check for check in profile["checks"] if check["name"] == selected["check"]), None)
     if (not spec or selected["argv"] != spec["argv"] or selected["timeout_seconds"] != spec["timeout_seconds"]
             or selected.get("diagnostic_head_bytes") != spec.get("diagnostic_head_bytes")
             or selected.get("diagnostic_bytes") != spec.get("diagnostic_bytes")
-            or type(selected.get("returncode")) is not int or selected["returncode"] == 0):
+            or selected.get("test_summaries") != spec.get("test_summaries")
+            or not (failed_verifier_exit({**selected, "exit_code": selected.get("returncode")})
+                    or (state == "timed_out" and type(selected.get("returncode")) is int
+                        and selected["returncode"] != 0))):
         raise ValueError("The verifier receipt differs from its pinned check")
     return selected
 

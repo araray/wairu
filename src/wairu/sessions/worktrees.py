@@ -53,6 +53,7 @@ from wairu.sessions.worktree_verifiers import (
     DEFAULT_DIAGNOSTIC_BYTES,
     PROFILED_WORKTREE_CATEGORY,
     ROUND_STARTED,
+    VERIFIER_EXIT_FAILURES,
     VERIFIER_FAILURE_STATES,
     VERIFIER_FINISHED,
     VERIFIER_STARTED,
@@ -66,6 +67,7 @@ from wairu.sessions.worktree_verifiers import (
     validate_profile,
     verifier_diagnostic_preview,
     verifier_environment,
+    verifier_exit_outcome,
     verifier_runs,
 )
 
@@ -100,7 +102,7 @@ def _valid_recovered_draft(provenance):
             and provenance["stream_origin"] <= provenance["generation"]
             and all(isinstance(value := provenance[key], str) and _OID.fullmatch(value) for key in commits)
             and isinstance(digest := provenance["evidence_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", digest)
-            and provenance["state"] in ("passed", "failed", "timed_out")
+            and provenance["state"] in {"passed", *VERIFIER_FAILURE_STATES}
             and isinstance(provenance["check"], str) and bool(provenance["check"]))
 
 
@@ -348,6 +350,7 @@ def _profile_verification(events, profile, base, head):
         expected = {check["name"]: check for check in profile["checks"]}
         if any(run["argv"] != expected[run["check"]]["argv"]
                or run["timeout_seconds"] != expected[run["check"]]["timeout_seconds"]
+               or run.get("test_summaries") != expected[run["check"]].get("test_summaries")
                or run["returncode"] != 0 or run["timed_out"] is not False for run in runs):
             raise ValueError("The verifier receipts differ from the pinned checks")
     return summary
@@ -962,7 +965,7 @@ class Worktrees:
             self._check_revisions(manifest, base, head)
             runs = verifier_runs(events)
             selected = [runs.get(run, {}) for run in run_ids]
-            if any(run.get("state") not in {"passed", "failed"} or "seq" not in run for run in selected):
+            if any(run.get("state") not in {"passed", *VERIFIER_EXIT_FAILURES} or "seq" not in run for run in selected):
                 raise ValueError("Choose a finished passing or failing verifier run for this assignment")
             return _check_verifiers(events, base, head, [run["seq"] for run in selected], required=False, approving=False)
 
@@ -1103,13 +1106,13 @@ class Worktrees:
                     assignment, base, head, check["argv"], check["timeout_seconds"], run,
                     profile_fields={"round": round_id, "profile_sha256": digest, "check": name},
                     report=check.get("report"), diagnostic_head_bytes=check.get("diagnostic_head_bytes"),
-                    diagnostic_bytes=check.get("diagnostic_bytes"),
+                    diagnostic_bytes=check.get("diagnostic_bytes"), test_summaries=check.get("test_summaries"),
                 )
             return round_summary(profile, admission, verifier_runs(self._events(assignment)))
 
     def _verify(
         self, assignment, base, head, argv, timeout, run, *,
-        profile_fields=None, report=None, diagnostic_head_bytes=None, diagnostic_bytes=None,
+        profile_fields=None, report=None, diagnostic_head_bytes=None, diagnostic_bytes=None, test_summaries=None,
     ):
         if not _ASSIGNMENT_ID.fullmatch(run):
             raise ValueError("A verifier run ID must be 32 lowercase hexadecimal characters")
@@ -1119,6 +1122,7 @@ class Worktrees:
             raise ValueError("Choose verifier arguments and a timeout of 1 to 3600 seconds")
         options = {key: value for key, value in (
             ("report", report), ("diagnostic_head_bytes", diagnostic_head_bytes), ("diagnostic_bytes", diagnostic_bytes),
+            ("test_summaries", test_summaries),
         ) if value is not None}
         request = {"run": run, "base": base, "head": head, "argv": argv, "timeout_seconds": timeout,
                    **(profile_fields or {}), **options}
@@ -1173,7 +1177,7 @@ class Worktrees:
 
     def _execute_verifier(
         self, head: str, argv: list[str], timeout: int, *, report=None, failure_source=None,
-        diagnostic_head_bytes=None, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES,
+        diagnostic_head_bytes=None, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES, test_summaries=True,
     ) -> dict[str, Any]:
         from wairu.plugins.builtin.shell import run_local_command
 
@@ -1208,19 +1212,16 @@ class Worktrees:
                 preserved = unchanged()
             except ValueError:
                 preserved = False
-            if result["timed_out"]:
-                state = "timed_out"
-            elif result["returncode"] != 0:
-                state = "failed"
-            else:
-                state = "passed" if preserved else "snapshot_changed"
-            result["state"] = state
+            verdict = verifier_exit_outcome(result, test_summaries=test_summaries)
+            if not preserved and verdict["state"] in {"passed", "inconsistent"}:
+                verdict = {"state": "snapshot_changed"}
+            result.update(verdict)
             result["diagnostic_preview"] = verifier_diagnostic_preview(
                 result, diagnostic_head_bytes, diagnostic_bytes=diagnostic_bytes,
             )
             if preserved:
                 collect_verifier_counters(result, report_path)
-                if state in VERIFIER_FAILURE_STATES and failure_source is not None:
+                if result["state"] in VERIFIER_FAILURE_STATES and failure_source is not None:
                     result["source_excerpts"] = failure_source(checkout, result)
             return result
 

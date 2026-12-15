@@ -19,9 +19,12 @@ from wairu.sessions.verified_goals import GoalRevisionChanged, _goal_in, _requir
 from wairu.sessions.worktree_retirement import require_active_assignment
 from wairu.sessions.worktree_verifiers import (
     GOAL_DIAGNOSTICS,
+    VERIFIER_EXIT_FAILURES,
     collect_verifier_counters,
     counter_evidence,
+    verifier_conflict_evidence,
     verifier_environment,
+    verifier_exit_outcome,
     verifier_output,
 )
 from wairu.sessions.worktrees import (
@@ -203,9 +206,9 @@ async def _run_check(writer, goal, check, context):
             elif not await _inspect(_preserved, checkout, checkpoint["head"], inputs):
                 result["state"] = "snapshot_changed"
             else:
-                result["state"] = "passed" if result["returncode"] == 0 else "failed"
+                result.update(verifier_exit_outcome(result, test_summaries=check.get("test_summaries", True)))
                 collect_verifier_counters(result, report)
-                if result["state"] == "failed" and check.get("goal_feedback") == GOAL_DIAGNOSTICS:
+                if result["state"] in VERIFIER_EXIT_FAILURES and check.get("goal_feedback") == GOAL_DIAGNOSTICS:
                     diagnostic = {**result}
                     for stream in ("stdout", "stderr"):
                         text = diagnostic[stream].replace(str(checkout) + os.sep, "")
@@ -288,16 +291,16 @@ async def _verify_checks(journal, workspace, session, goal, context, *, names=No
             with check_lease(writer, name).claim():
                 result, seq = await _run_check(writer, goal, check, context)
         status = result["state"]
-        checks.append({"name": name, "state": status, **counter_evidence(result),
+        checks.append({"name": name, "state": status, **verifier_conflict_evidence(result), **counter_evidence(result),
                        **({"seq": seq} if seq is not None else {})})
-        if status not in {"passed", "failed"}:
+        if status not in {"passed", *VERIFIER_EXIT_FAILURES}:
             return {"id": identifier, **proof, "state": status, "checks": checks}
     try:
         await asyncio.to_thread(_require_candidate, worktrees, binding, manifest, checkpoint, proof["base"])
     except CandidateChanged:
         status = "candidate_changed"
     else:
-        status = "failed" if any(check["state"] == "failed" for check in checks) else "passed"
+        status = "failed" if any(check["state"] in VERIFIER_EXIT_FAILURES for check in checks) else "passed"
     return {"id": identifier, **proof, "state": status, "checks": checks}
 
 
@@ -305,8 +308,9 @@ def candidate_feedback_in(db, workspace, session, feedback):
     """Resolve opt-in worker diagnostics from the prior candidate's exact receipts."""
     checks = []
     for check in feedback["checks"]:
-        projection = {"name": check["name"], "state": check["state"], **counter_evidence(check)}
-        if check["state"] == "failed" and "seq" in check:
+        projection = {"name": check["name"], "state": check["state"],
+                      **verifier_conflict_evidence(check), **counter_evidence(check)}
+        if check["state"] in VERIFIER_EXIT_FAILURES and "seq" in check:
             row = db.execute("""
                 SELECT events.kind, events.digest, events.body FROM events JOIN streams ON streams.id=events.stream
                 WHERE streams.id=? AND streams.workspace=? AND streams.parent=? AND streams.category=?
@@ -315,7 +319,8 @@ def candidate_feedback_in(db, workspace, session, feedback):
             if row is None:
                 raise JournalConflict("The previous goal check receipt is unavailable")
             body = _event_body(row, label="goal candidate check")
-            if {"name": body.get("name"), "state": body.get("state"), **counter_evidence(body)} != projection:
+            if {"name": body.get("name"), "state": body.get("state"),
+                    **verifier_conflict_evidence(body), **counter_evidence(body)} != projection:
                 raise JournalConflict("The previous goal check differs from its saved outcome")
             if diagnostics := body.get("worker_feedback"):
                 projection.update(diagnostics=diagnostics, verification=feedback["id"], receipt=check["seq"])

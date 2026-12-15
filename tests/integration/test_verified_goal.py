@@ -61,6 +61,13 @@ def candidate(plan_host, request):
     git(workspace, "config", "user.email", "goal@example.invalid")
     (workspace / "check.py").write_text(_VERIFIER)
     mode = getattr(request, "param", None)
+    if mode == "masked":
+        (workspace / "check.py").write_text(_VERIFIER.replace(
+            'assert passed or state.read_text() == "missing",',
+            'if not passed and state.read_text() != "missing":\n'
+            '    print("============== 1 failed in 0.02s ==============")\n'
+            '    print("AssertionError:",',
+        ).rstrip() + ', file=sys.stderr)\n')
     tracked = ["answer.py", "check.py"]
     if mode == "compaction":
         (workspace / "answer.py").write_text("value = 1\n# candidate note\n")
@@ -84,7 +91,7 @@ def candidate(plan_host, request):
     profile.write_text("version = 1\n" + "".join(
         f'\n[[checks]]\nname = "{name}"\nargv = {json.dumps(argv)}\ntimeout_seconds = 30\n'
         + ('report = "counters-v1"\ngoal_feedback = "diagnostics"\n'
-           if mode in ("diagnostics", "baseline", "compaction") and name == "behavior" else "")
+           if mode in ("diagnostics", "baseline", "compaction", "masked") and name == "behavior" else "")
         + ('goal_baseline = true\n' if mode in ("baseline", "compaction") and name == "behavior" else "")
         for name, argv in checks
     ))
@@ -352,7 +359,7 @@ async def test_structured_plan_criteria_follow_exact_candidate_receipts_and_waiv
 
 @pytest.mark.parametrize("repair_round", [2, 3, None], ids=["repair", "repair-after-unchanged", "unchanged"])
 @pytest.mark.parametrize("fresh", [False, True], ids=["continuation", "fresh"])
-@pytest.mark.parametrize("candidate", [None, "diagnostics"], indirect=True, ids=["status", "diagnostics"])
+@pytest.mark.parametrize("candidate", [None, "diagnostics", "masked"], indirect=True, ids=["status", "diagnostics", "masked"])
 async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(plan_host, candidate, repair_round, fresh):
     workspace, connect, model, transport, command, env = plan_host
     cli, assignment, checkout, _, entered = candidate
@@ -361,6 +368,8 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
     sent = []
     discarded = "Earlier worker transcript marker."
     deliver_diagnostics = assignment["verification_profile"]["checks"][1].get("goal_feedback") == "diagnostics"
+    masked = "1 failed" in (workspace / "check.py").read_text()
+    failure_state = "inconsistent" if masked else "failed"
     capture_workers = fresh and repair_round == 2 and deliver_diagnostics
     trace_dir = workspace.parent / "acp-traces"
     if capture_workers:
@@ -388,7 +397,7 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
             assert entered.read_text().splitlines() == ["checked"]
             if fresh:
                 _, _, handoff = latest.partition("Previous round handoff (host evidence):\n")
-                proof = json.loads(handoff)
+                proof, _ = json.JSONDecoder().raw_decode(handoff)
                 assert proof["previous_round"] == ordinal - 1
                 verification = proof["verification"]
                 assert verification["state"] == "failed"
@@ -396,14 +405,17 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
                 assert len(inputs) == 1 and discarded not in json.dumps(messages)
                 assert not transport.native_feedback(messages, "first-edit")
             else:
-                assert "Previous candidate verifier checks:\n- syntax: passed\n- behavior: failed" in latest
+                assert f"Previous candidate verifier checks:\n- syntax: passed\n- behavior: {failure_state}" in latest
                 _, _, evidence = latest.partition("Previous check evidence:\n")
-                checks = json.loads(evidence) if evidence else []
+                checks = json.JSONDecoder().raw_decode(evidence)[0] if evidence else []
             if deliver_diagnostics:
                 syntax, behavior = checks
                 assert syntax == {"name": "syntax", "state": "passed"}
                 assert behavior["counters"] == {"tests_passed": 0}
-                assert behavior["diagnostics"]["exit_code"] == 1
+                assert behavior["state"] == failure_state
+                assert behavior["diagnostics"]["exit_code"] == (0 if masked else 1)
+                if masked:
+                    assert behavior["test_summary_conflicts"] == behavior["diagnostics"]["test_summary_conflicts"] == ["pytest"]
                 assert "Expected value 2, authorization: Bearer [REDACTED]" in behavior["diagnostics"]["stderr"]
                 assert "sk-test-fixture" not in latest
             else:
@@ -469,7 +481,7 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
         [plan_turn] = journal.streams(workspace_path, "coding")
         assert read_conversation_swarm_usage(journal, workspace_path, session, turn_id=plan_turn["id"]) is None
         assert read_conversation_swarm_usage(journal, workspace_path, "different-session") is None
-    assert first["state"] == "failed" and first["checks"][1]["state"] == "failed"
+    assert first["state"] == "failed" and first["checks"][1]["state"] == failure_state
     if deliver_diagnostics:
         assert first["checks"][1]["counters"] == {"tests_passed": 0}
         assert "worker_feedback" not in json.dumps(history) and "Expected value 2" not in json.dumps(history)

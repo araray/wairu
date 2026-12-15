@@ -764,6 +764,37 @@ def test_unqualified_verifier_outcomes_remain_inspectable(workspace, tmp_path, s
     assert (path / "left.txt").read_text() == "new file contents\n"
 
 
+@pytest.mark.parametrize("test_summaries", [True, False])
+def test_verifier_profile_handles_masked_pytest_failure(workspace, tmp_path, test_summaries):
+    origin, _ = workspace
+    write_commit(origin, "test_candidate.py", "def test_candidate():\n    assert False\n")
+    # This wrapper reproduces a lost exit status while preserving pytest's real output.
+    argv = [sys.executable, "-B", "-c", "import subprocess, sys; subprocess.run("
+            "[sys.executable, '-B', '-m', 'pytest', '-q', '-p', 'no:cacheprovider', 'test_candidate.py'])"]
+    profile = tmp_path / "checks.toml"
+    profile.write_text(f'version=1\n[[checks]]\nname="tests"\nargv={json.dumps(argv)}\ntimeout_seconds=30\n'
+                       + ("" if test_summaries else "test_summaries=false\n"))
+    checkout = tmp_path / "candidate"
+    assignment = command("create", checkout, "--target", "main", "--owns", "left.txt", "--verifier-profile", profile)
+    aid, base = assignment["assignment"], assignment["base"]
+    head = write_commit(checkout, "left.txt", "changed\n")
+    args = ("verify-profile", aid, "--base", base, "--head", head)
+    result = call(*args)
+    assert result.exit_code == int(test_summaries), result.output
+    round_ = json.loads(result.output)
+    [check] = round_["checks"]
+    receipt = command("verification", aid, check["run"])
+    assert receipt["returncode"] == 0 and "test_candidate.py::test_candidate" in receipt["stdout"]
+    assert check["state"] == receipt["state"] == ("inconsistent" if test_summaries else "passed")
+    if test_summaries:
+        assert round_["state"] == "failed" and check["test_summary_conflicts"] == ["pytest"]
+        assert verifier_output(receipt)["test_summary_conflicts"] == ["pytest"]
+    else:
+        assert round_["state"] == "passed" and "test_summary_conflicts" not in receipt
+    assert json.loads(call(*args).output) == round_
+    assert (call(*approval_args(aid, base, head, check["seq"])).exit_code != 0) == test_summaries
+
+
 def test_profile_counter_report_preserves_only_admitted_results(workspace, tmp_path, monkeypatch):
     inherited = tmp_path / "inherited.json"
     monkeypatch.setenv("WAIRU_VERIFIER_REPORT", str(inherited))

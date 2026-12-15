@@ -11,7 +11,7 @@ from wairu.sessions.swarm_timeline import (
 )
 from wairu.sessions.swarm_worktrees import _valid_checkpoint
 from wairu.sessions.worktree_retirement import worktree_owner
-from wairu.sessions.worktree_verifiers import require_draft_verifier
+from wairu.sessions.worktree_verifiers import failed_verifier_exit, require_draft_verifier
 from wairu.sessions.worktrees import Worktrees, _git
 
 
@@ -87,8 +87,8 @@ def _checked_draft(receipt, manager, member, *, run, output, require_recoverable
         check = draft["evidence"]
         diagnostics = check.get("diagnostics", {})
         exit_code = diagnostics.get("exit_code")
-        exited = (check["state"] in ("passed", "failed") and type(exit_code) is int
-                  and (exit_code == 0) == (check["state"] == "passed"))
+        exited = ((check["state"] == "passed" and type(exit_code) is int and exit_code == 0)
+                  or failed_verifier_exit(diagnostics))
         if not exited and check["state"] != "timed_out":
             selection = "selected" if run else "latest"
             raise ValueError(f"The {selection} edited draft has no settled verifier exit or timeout")

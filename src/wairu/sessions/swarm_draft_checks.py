@@ -25,10 +25,14 @@ from wairu.sessions.worktree_verifiers import (
     DEFAULT_DIAGNOSTIC_BYTES,
     DIAGNOSTIC_STREAM_FIELDS,
     MAX_VERIFIER_TIMEOUT_SECONDS,
+    VERIFIER_EXIT_FAILURES,
+    VERIFIER_FAILURE_STATES,
+    failed_verifier_exit,
     format_verifier_counters,
     require_draft_verifier,
     valid_check_name,
     valid_draft_check_name,
+    valid_verifier_conflicts,
     valid_verifier_counters,
     valid_verifier_diagnostic_streams,
     verifier_output,
@@ -38,9 +42,10 @@ from wairu.sessions.worktrees import _OID, _check_committed_content, _exact_oid,
 _CATEGORY = "swarm-draft-check"
 _BASE_STEP = -1
 _EDITS = WORKTREE_EDITS | {PATCH_FILES}
-_STATES = frozenset({"passed", "failed", "timed_out", "snapshot_changed", "unavailable", "unconfirmed"})
+_STATES = VERIFIER_FAILURE_STATES | {"passed", "snapshot_changed", "unavailable", "unconfirmed"}
 _DIAGNOSTIC_FIELDS = {
     "state", "exit_code", "counters", "report_error", "source_excerpts", "checks", "timeout_seconds",
+    "test_summary_conflicts",
     *DIAGNOSTIC_STREAM_FIELDS,
 }
 
@@ -62,11 +67,13 @@ def _valid_profile_checks(checks):
         return False
     fields = {"name", "state", "exit_code"}
     if any(
-        not isinstance(check, dict) or not fields <= check.keys() <= fields | {"counters", "report_error"}
+        not isinstance(check, dict)
+        or not fields <= check.keys() <= fields | {"counters", "report_error", "test_summary_conflicts"}
         or not valid_check_name(check["name"])
         or not isinstance(check["state"], str) or check["state"] not in _STATES or check["state"] == "unconfirmed"
         or (check["exit_code"] is not None and type(check["exit_code"]) is not int)
         or (check["state"] == "passed" and check["exit_code"] != 0)
+        or not _valid_summary_conflicts(check)
         or ("counters" in check and not valid_verifier_counters(check["counters"]))
         or ("report_error" in check and (
             check["report_error"] not in ("missing", "invalid")
@@ -82,6 +89,12 @@ def _principal_check(checks):
     return next((check for check in checks if check["state"] != "passed"), checks[-1])
 
 
+def _valid_summary_conflicts(check):
+    if check["state"] == "inconsistent":
+        return valid_verifier_conflicts(check["exit_code"], check.get("test_summary_conflicts"))
+    return "test_summary_conflicts" not in check
+
+
 def _valid_profile_diagnostics(output, selection, names):
     if selection != ALL_DRAFT_CHECKS:
         return names is None and "checks" not in output
@@ -89,7 +102,8 @@ def _valid_profile_diagnostics(output, selection, names):
     if not _valid_profile_checks(checks) or [check["name"] for check in checks] != names:
         return False
     principal = _principal_check(checks)
-    return (output["state"], output["exit_code"]) == (principal["state"], principal["exit_code"])
+    fields = ("state", "exit_code", "test_summary_conflicts")
+    return all(output.get(field) == principal.get(field) for field in fields)
 
 
 def valid_verified_draft(check):
@@ -156,13 +170,14 @@ def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=Fals
                         or diagnostics["state"] != state
                         or not _valid_profile_diagnostics(diagnostics, source["check"], admitted.get("profile_checks"))
                         or (diagnostics["exit_code"] is not None and type(diagnostics["exit_code"]) is not int)
+                        or not _valid_summary_conflicts(diagnostics)
                         or ("counters" in diagnostics and not valid_verifier_counters(diagnostics["counters"]))
                         or ("timeout_seconds" in diagnostics and (
                             state != "timed_out" or type(diagnostics["timeout_seconds"]) is not int
                             or not 1 <= diagnostics["timeout_seconds"] <= MAX_VERIFIER_TIMEOUT_SECONDS
                         ))
                         or ("source_excerpts" in diagnostics and
-                            (state not in {"failed", "timed_out"}
+                            (state not in VERIFIER_FAILURE_STATES
                              or not valid_diagnostic_source(diagnostics["source_excerpts"])))
                         or ("report_error" in diagnostics and (
                             diagnostics["report_error"] not in ("missing", "invalid") or "counters" in diagnostics
@@ -290,7 +305,7 @@ def draft_repair_for_turn(turn, *, db=None):
     if repair is not None:
         evidence = repair["evidence"]
         diagnostics = evidence.get("diagnostics", {})
-        if evidence["state"] == "failed" and diagnostics.get("exit_code"):
+        if failed_verifier_exit(diagnostics):
             return repair
         if (evidence["state"] == "timed_out" and turn.opened.get("repair_timed_out_draft") is True
                 and diagnostics.get("timeout_seconds") and diagnostics.get("source_excerpts")):
@@ -349,7 +364,7 @@ def draft_repair_pin(repair):
 
 
 def valid_draft_repair_pin(pin, *, allow_timeout=False):
-    states = ("failed", "timed_out") if allow_timeout else ("failed",)
+    states = VERIFIER_FAILURE_STATES if allow_timeout else VERIFIER_EXIT_FAILURES
     return (isinstance(pin, dict) and pin.keys() == {"run", "check", "draft_commit", "state", "edit_receipt", "sha256"}
             and pin["state"] in states
             and type(pin["edit_receipt"]) is int and pin["edit_receipt"] >= 1
@@ -377,7 +392,7 @@ def seal_failed_draft(worker, iterations, *, inherited=None):
         if not turn.load_if_started() or turn.closed is None:
             return None
         if draft := latest_draft_for_turn(turn):
-            if draft["evidence"]["state"] != "failed" or not draft["evidence"]["diagnostics"]["exit_code"]:
+            if not failed_verifier_exit(draft["evidence"]["diagnostics"]):
                 return None
             require_repair_checkpoint(worker, draft)
             return {"turn": turn.id, "checkpoint": draft["checkpoint"], "failure": draft_repair_pin(draft)}
@@ -458,7 +473,7 @@ def preceding_failed_draft_in(db, receipt, member, origin, source, passing_run):
         raise ValueError("The preceding failed draft has no admitted edit")
     call = admitted["calls"][-1]
     checked = draft_check_at(db, receipt.workspace, turn, step, call, source, output=True)
-    if not checked or checked["state"] != "failed" or not checked["diagnostics"]["exit_code"]:
+    if not checked or not failed_verifier_exit(checked["diagnostics"]):
         return None
     edit = db.execute("""
         SELECT e.kind,e.body,e.digest,e.seq FROM events e
@@ -680,7 +695,9 @@ def _check_round(turn, step, calls, *, historical=False, edits=()):
 
 def _run_draft_verifier(manager, checkout, head, run, edits):
     def execute(check):
-        options = {key: check[key] for key in ("report", "diagnostic_head_bytes", "diagnostic_bytes") if key in check}
+        options = {key: check[key] for key in (
+            "report", "diagnostic_head_bytes", "diagnostic_bytes", "test_summaries",
+        ) if key in check}
         diagnostic_bytes = check.get("diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES)
         if check.get("diagnostic_source_bytes") and edits:
             def failure_source(checked_root, result):
@@ -700,14 +717,14 @@ def _run_draft_verifier(manager, checkout, head, run, edits):
         return execute(run)
     # Each command gets a fresh copy of the same retained Git object.
     outputs = [execute(check) for check in run["profile_checks"]]
-    stages = [{"name": check["name"], **{k: result[k] for k in ("state", "exit_code", "counters", "report_error")
-                                       if k in result}}
+    stage_fields = ("state", "exit_code", "counters", "report_error", "test_summary_conflicts")
+    stages = [{"name": check["name"], **{key: result[key] for key in stage_fields if key in result}}
               for check, result in zip(run["profile_checks"], outputs, strict=True)]
     principal = _principal_check(outputs)
     # Retain one detailed diagnostic within the usual model-feedback bound.
     fields = {"state", "exit_code"}
     if principal["state"] != "passed":
-        fields |= DIAGNOSTIC_STREAM_FIELDS | {"source_excerpts", "timeout_seconds"}
+        fields |= DIAGNOSTIC_STREAM_FIELDS | {"source_excerpts", "timeout_seconds", "test_summary_conflicts"}
     return {**{key: principal[key] for key in fields if key in principal}, "checks": stages}
 
 

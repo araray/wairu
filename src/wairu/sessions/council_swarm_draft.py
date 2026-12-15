@@ -18,6 +18,7 @@ from wairu.sessions.swarm_draft_checks import (
 from wairu.sessions.swarm_submissions import admitted_draft_check, bound_verifications
 from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader
 from wairu.sessions.swarm_worktrees import member_worktrees, worker_settlement
+from wairu.sessions.worktree_verifiers import failed_verifier_exit, verifier_conflict_evidence
 from wairu.sessions.worktrees import Worktrees
 
 DRAFT_SCHEMA = "wairu.council.swarm-draft-passages.v1"
@@ -148,6 +149,7 @@ def _repair_check_metadata(turn, failure, diagnostics):
     return {
         "turn": turn, "failure": failure,
         "exit_code": diagnostics["exit_code"],
+        **verifier_conflict_evidence(diagnostics),
         **{key: diagnostics[key] for key in ("counters", "checks") if key in diagnostics},
     }
 
@@ -339,12 +341,13 @@ def _valid_path_scope(scope):
 def _valid_private_repair_base(repair, head):
     fields = {"batch_id", "member", "generation", "turn", "failure", "exit_code"}
     return (
-        isinstance(repair, dict) and fields <= repair.keys() <= fields | {"result_receipt", "checks", "counters"}
+        isinstance(repair, dict)
+        and fields <= repair.keys() <= fields | {"result_receipt", "checks", "counters", "test_summary_conflicts"}
         and all(isinstance(repair[key], str) and re.fullmatch(r"[a-f0-9]{32}", repair[key]) for key in ("batch_id", "turn"))
         and all(type(repair[key]) is int and repair[key] > 0 for key in ("member", "generation"))
         and ("result_receipt" not in repair or (type(repair["result_receipt"]) is int and repair["result_receipt"] > 0))
-        and type(repair["exit_code"]) is int and repair["exit_code"] != 0
         and valid_draft_repair_pin(repair["failure"]) and len(repair["failure"]["draft_commit"]) == len(head)
+        and failed_verifier_exit({**repair, "state": repair["failure"]["state"]})
     )
 
 

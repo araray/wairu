@@ -16,6 +16,7 @@ from wairu.sessions.worktree_verifiers import (
     COUNTER_REPORT,
     counter_evidence,
     format_verifier_counters,
+    verifier_conflict_evidence,
 )
 
 if TYPE_CHECKING:
@@ -166,6 +167,7 @@ def _review_check(run, check):
         "executable": Path(run["argv"][0]).name,
         "argv_sha256": contract_digest({"argv": run["argv"]}),
         **({"check": run["check"]} if "check" in run else {}),
+        **verifier_conflict_evidence(run),
     }
     if check is not None and "review_purpose" in check:
         if (run["argv"] != check["argv"] or run["timeout_seconds"] != check["timeout_seconds"]

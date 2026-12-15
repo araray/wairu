@@ -3592,16 +3592,18 @@ main()
 
 @pytest.mark.parametrize("surface", [
     "cli", "recheck-recovery", "recheck-failed", "recheck-continue", "recheck-capped", "recheck-capped-resolvable", "avui",
-    "recheck-timeout", "avui-timeout",
+    "recheck-timeout", "avui-timeout", "recheck-masked", "avui-masked",
 ])
 def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatch, surface):
     from benchmarks import replacement as fixture
 
     avui = surface.startswith("avui")
     timed_out = surface.endswith("-timeout")
+    masked = surface.endswith("-masked")
+    failure_state, exit_code = ("inconsistent", 0) if masked else (("timed_out", -1) if timed_out else ("failed", 9))
     recheck = surface.startswith("recheck-") or avui
     capped = surface.startswith("recheck-capped")
-    continue_repair = capped or surface == "recheck-continue"
+    continue_repair = capped or surface in {"recheck-continue", "recheck-masked"}
     broken_edit = surface == "recheck-failed" or continue_repair
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
@@ -3632,6 +3634,12 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatc
         "    __import__('sys').stderr.flush()\n"
         "    __import__('time').sleep(30)\n",
     )
+    if masked:
+        checker = checker.replace(
+            "    raise SystemExit(9)\n",
+            "    print('============== 1 failed in 0.02s ==============', file=__import__('sys').stderr)\n"
+            "    raise SystemExit(0)\n",
+        )
     timeout_seconds = 2
 
     def check_profile_entry(name, *, expires=False):
@@ -3671,9 +3679,11 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatc
                 assert secret not in request
                 failure = json.loads(request.splitlines()[-1])
                 assert failure["run"] == self.selection
-                assert (failure["state"], failure["exit_code"]) == (("timed_out", -1) if timed_out else ("failed", 9))
+                assert (failure["state"], failure["exit_code"]) == (failure_state, exit_code)
                 if timed_out:
                     assert failure["timeout_seconds"] == timeout_seconds and "verifier timeout" in request
+                if masked:
+                    assert failure["test_summary_conflicts"] == ["pytest"] and "test output conflicts with exit 0" in request
                 assert "[REDACTED]" in failure["stderr"] and failure["stdout_truncated"]
                 assert failure["stdout"].endswith("The committed text should be verified.\n")
                 assert len(failure["stdout"].encode()) <= 2048
@@ -3689,7 +3699,9 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatc
                 assert label in prompt and secret not in prompt
                 evidence = json.loads(prompt.splitlines()[-1])
                 assert evidence["run"] == self.first_failure["run"] and evidence["draft_commit"] == self.first_failure["draft_commit"]
-                assert evidence["diagnostics"]["exit_code"] == 9 and "[REDACTED]" in evidence["diagnostics"]["stderr"]
+                assert evidence["diagnostics"]["exit_code"] == exit_code and "[REDACTED]" in evidence["diagnostics"]["stderr"]
+                if masked:
+                    assert evidence["diagnostics"]["test_summary_conflicts"] == ["pytest"]
                 edit = fixture.native_feedback(messages, "fix")
                 return "finish-repair", "patch_file", {"path": "source.txt", "old_string": "still broken",
                                                         "new_string": "verified",
@@ -3701,7 +3713,7 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatc
                 assert self.draft["check"] == ("second_check" if avui else "candidate")
                 if broken_edit and step == 5:
                     self.first_failure = self.draft
-                    assert self.draft["state"] == "failed" and self.draft["exit_code"] == 9
+                    assert (self.draft["state"], self.draft["exit_code"]) == (failure_state, exit_code)
                     assert "[REDACTED]" in self.draft["stderr"] and self.draft["stdout_truncated"]
                     assert secret not in pair[-1][1]
                     if capped:
@@ -3754,7 +3766,7 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatc
         before = run(*verify, "--head", head, status=1)
         older = before["checks"][0]["run"]
         latest = run(*verify, "--head", head, "--round-id", uuid.uuid4().hex, status=1)
-        assert latest["checks"][-1]["state"] == ("timed_out" if timed_out else "failed")
+        assert latest["checks"][-1]["state"] == failure_state
         script.selection = latest["checks"][-1]["run"]
         follow = ("swarm", "follow", agent, "Repair the failed check")
         stale = run(*follow, "--verification", older, status=2)
@@ -3858,7 +3870,10 @@ main()
                 peer.terminal(b"F Failed checks")
                 peer.send(b"F")
                 peer.terminal(b"Failed checks for the committed")
-                peer.terminal(b"second_check \xc2\xb7 timed out after 2s" if timed_out else b"second_check")
+                if masked:
+                    peer.terminal(b"second_check \xc2\xb7 test output conflicts with exit 0")
+                else:
+                    peer.terminal(b"second_check \xc2\xb7 timed out after 2s" if timed_out else b"second_check")
                 assert not jobs.list() and len(script.requests) == 3
                 peer.send(b"\x1b[B\r")
                 peer.terminal(b"Repair second_check")
@@ -6279,8 +6294,8 @@ def test_worktree_recovers_a_timed_out_draft_without_resending_to_the_writer(tmp
         assert (origin / "source.txt").read_text() == "original\n"
 
 
-@pytest.mark.parametrize("profile_default", [False, True], ids=["explicit", "profile-default"])
-def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(tmp_path, profile_default):
+@pytest.mark.parametrize("selection", ["explicit", "profile-default", "masked"])
+def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(tmp_path, selection):
     from benchmarks import replacement as fixture
 
     origin = tmp_path / "origin"
@@ -6291,11 +6306,17 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
     profile = tmp_path / "verifier.toml"
     check_log = tmp_path / "checks.log"
+    profile_default = selection != "explicit"
+    masked = selection == "masked"
+    failure_state = "inconsistent" if masked else "failed"
     checks = {
         "smoke": "Path('test-cache').write_text('a local build artifact')",
         "acceptance": (
             "assert not Path('test-cache').exists(), 'different snapshot required'\n"
-            "assert Path('source.txt').read_text() == 'verified\\n', 'expected verified'"
+            + ("if Path('source.txt').read_text() != 'verified\\n':\n"
+               "    print('expected verified', file=__import__('sys').stderr)\n"
+               "    print('============== 1 failed in 0.02s ==============')\n"
+               if masked else "assert Path('source.txt').read_text() == 'verified\\n', 'expected verified'")
         ),
     }
     entries = ["version=1"]
@@ -6319,13 +6340,15 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
 
         def answer(self, body):
             messages = body["messages"]
-            expected = ["passed", "passed" if self.after_recovery else "failed"]
+            expected = ["passed", "passed" if self.after_recovery else failure_state]
             if edit := fixture.native_feedback(messages, "edit"):
                 evidence = json.loads(edit[-1][1])["draft_check"]
                 assert evidence["check"] == "@all"
                 assert [row["state"] for row in evidence["checks"]] == expected
                 if not self.after_recovery:
                     assert "expected verified" in evidence["stderr"]
+                    if masked:
+                        assert evidence["test_summary_conflicts"] == evidence["checks"][1]["test_summary_conflicts"] == ["pytest"]
                 return "Delivered the assignment. GOAL_COMPLETE"
             if read := fixture.native_feedback(messages, "read"):
                 copied = json.loads(read[-1][1])
@@ -6358,9 +6381,9 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
             profile.write_text(profile.read_text().replace('writer_check="@all"', 'writer_check="smoke"'))
 
         def launch(assignment):
-            selection = () if profile_default else ("--draft-check", "1=@all", "--check-base")
+            check_args = () if profile_default else ("--draft-check", "1=@all", "--check-base")
             return run("swarm", "run", "--task", "Write the verified text.", "--model", f"deepseek:{fixture.MODEL}",
-                       "--worktree", f"1={assignment}", "--require-edit", "1", *selection)
+                       "--worktree", f"1={assignment}", "--require-edit", "1", *check_args)
 
         first = launch(assignment)
         [member] = first["members"]
@@ -6369,7 +6392,7 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
         recovery = run("swarm", "recover-draft", first["batch_id"], "1", "--output",
                        "--worktree", str(tmp_path / "recovered"))
         assert recovery["worktree"]["draft_check"] == "@all"
-        assert recovery["check"]["state"] == "failed"
+        assert recovery["check"]["state"] == failure_state
         script.after_recovery = True
         repaired = launch(recovery["worktree"]["assignment"])
         [member] = repaired["members"]

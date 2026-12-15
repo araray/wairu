@@ -30,6 +30,8 @@ def _check_outcome(evidence):
     if evidence.get("state") == "timed_out":
         seconds = evidence.get("timeout_seconds")
         return f"timed out after {seconds}s" if seconds is not None else "timed out"
+    if evidence.get("state") == "inconsistent":
+        return "test output conflicts with exit 0"
     return f"exit {evidence['exit_code']}"
 
 
