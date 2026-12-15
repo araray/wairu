@@ -47,6 +47,7 @@ from wairu.sessions.headless_compaction import (
     WORKER_COMPACTION_SKIPPED,
     WORKER_TOKENIZER_FALLBACK_EVENT,
     prior_worker_prompt_tokens,
+    rolling_after_context_retry,
     valid_headless_compaction_policy,
     valid_rolling_cut,
     valid_rolling_skip,
@@ -765,6 +766,7 @@ class CodingReceipts(JournalWriter):
         self.context_rejections: dict[int, int] = {}
         self.last_context_rejection: dict[str, Any] | None = None
         self.context_retry: dict[str, Any] | None = None
+        self.settled_retry_feedback: dict[int, dict[str, str]] = {}
         self.context_retry_handoff: dict[str, Any] | None = None
         self.context_retry_active_handoff: dict[str, Any] | None = None
         self.context_retry_count = 0
@@ -2403,6 +2405,10 @@ class CodingReceipts(JournalWriter):
             elif "review_notice_cursor" in body:
                 raise ValueError("The model request did not bind a reviewer notice cursor")
             self.steps[body["step"]] = body
+            retry = self.context_retry or {}
+            if (retry.get("step") == body["step"] and retry["sequence"] == model_attempt.get("context_retry_sequence")
+                    and (feedback := retry.get("feedback"))):
+                self.settled_retry_feedback[body["step"]] = feedback
             if inventory := (self.provider_attempt or {}).get("tool_inventory"):
                 self.settled_tool_catalogs[body["step"]] = inventory["request_sha256"]
             self.step_sequences[body["step"]] = sequence
@@ -3575,11 +3581,10 @@ class CodingReceipts(JournalWriter):
                   self.opened.get("interactive_compaction" if interactive else "headless_compaction"))
         step = body.get("step")
         prior = self.steps.get(step - 1) if type(step) is int else None
-        retry = self.context_retry
         if (
             worker != (self.stream_category == "swarm-turn") or (worker and self.context_pressure is None)
             or not policy or not prior or self.inflight is not None or self.closed or self.cancelled
-            or (retry and (not interactive or retry["step"] >= step))
+            or not rolling_after_context_retry(self, step, interactive=interactive, worker=worker)
             or (self.provider_attempt or {}).get("step", -1) >= step
             or (self.rolling_cut or {}).get("step", -1) >= step
             or ((interactive or skipped) and (self.rolling_skip or {}).get("step", -1) >= step)

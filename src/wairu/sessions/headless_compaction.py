@@ -395,6 +395,18 @@ def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False
     )
 
 
+def rolling_after_context_retry(receipts, step, *, worker=False, interactive=False):
+    retry = receipts.context_retry
+    if retry is None:
+        return True
+    if retry["step"] >= step or receipts.context_retry_stop:
+        return False
+    return interactive or (
+        not worker and retry["step"] in receipts.settled_retry_feedback
+        and receipts.context_retry_handoff is None and "target" not in retry
+    )
+
+
 async def rolling_compaction_options(client, receipts, step, request, options, policy, *, worker=False, interactive=False,
                                      assignment_pinned=False, reserved_output_tokens=0, prepare_feedback=None,
                                      project_feedback=None):
@@ -413,11 +425,10 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
     store = storage_binding(client)
     if current and current["store"] != store:
         raise UnsettledTurn("handoff_changed", "The rolling compaction session store changed")
-    retry = receipts.context_retry
     skipped = (receipts.rolling_skip or {}).get("step") == step
     should_measure = (
         options.get("required_tool_result_ids")
-        and (not retry or (interactive and retry["step"] < step))
+        and rolling_after_context_retry(receipts, step, interactive=interactive, worker=worker)
         and not (skipped and (interactive or policy.get("native_tokenizer")))
         and (receipts.provider_attempt or {}).get("step", -1) < step
         and (current is None or current["step"] < step)

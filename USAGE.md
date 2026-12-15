@@ -13450,7 +13450,9 @@ native Lite turn reopen abbreviated `read_file`, `read_file_lines` or `read_file
 feedback. The handoff can publish up to 32 `saved_text` references from
 trusted reads inside the workspace. `read_saved_text` pages the original
 feedback, including the numbered pages' recorded revisions and rows, through
-the corresponding active read grant. A batch gets one reference when every
+the corresponding active read grant. This includes numbered pages shortened
+to fit an earlier model request. Rolling cuts can continue after a settled
+retry that only shortened feedback. A batch gets one reference when every
 page has a verified workspace source. Use a live reader to check current file
 contents. The recorded policy and references survive restart.
 JSONL and `turn watch` show the number of references without their contents.

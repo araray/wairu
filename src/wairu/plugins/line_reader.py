@@ -322,6 +322,11 @@ def compact_line_page(page: dict) -> dict | None:
     }
 
 
+def compact_line_feedback(page: dict) -> str | None:
+    projected = compact_line_page(page)
+    return json.dumps(projected, ensure_ascii=False, sort_keys=True, separators=(",", ":")) if projected else None
+
+
 def line_page_handoff(content: str) -> dict | None:
     """Keep bounded excerpts and runnable coordinates from a saved numbered page."""
     try:

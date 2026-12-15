@@ -893,7 +893,7 @@ def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids(r
     turn = SimpleNamespace(
         id="f" * 32, workspace="/work", steps={}, results={}, result_sequences={}, call_key=lambda step, call: (step, call),
         coding_rolling_policy={"rolling_read_evidence": SAVED_BATCH_READ_POLICY},
-        offloaded_feedback={},
+        offloaded_feedback={}, compact_feedback={}, settled_retry_feedback={},
     )
     covered = []
     for step, content in enumerate(("old evidence", "new evidence")):
@@ -942,8 +942,132 @@ def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids(r
         assert match_saved_text_reads(turn, [covered[0], projected, *covered[2:]]) == matched
         mismatched = projected.model_copy(update={"content": excerpt + " "})
         assert match_saved_text_reads(turn, [covered[0], mismatched, *covered[2:]]) == {covered[3].id: matched[covered[3].id]}
+    if reader == "read_file_lines":
+        from wairu.plugins.line_reader import compact_line_feedback
+
+        execution = turn.results[0, "read-again"]["result"]
+        page = execution["result"]
+        page.update(offset=1, limit=1, total_lines=1, revision="sha256:" + "a" * 64, lines=["1|" + "old evidence " * 100])
+        full = covered[1].model_copy(update={"content": format_tool_result_content(json.loads(contract_bytes(execution)))})
+        original = match_saved_text_reads(turn, [covered[0], full])
+        compact = compact_line_feedback(page)
+        projected = full.model_copy(update={"content": compact})
+        assert match_saved_text_reads(turn, [covered[0], projected]) == {}
+        for projections in (turn.compact_feedback, turn.settled_retry_feedback):
+            projections[1] = {"read-again": compact}
+            assert match_saved_text_reads(turn, [covered[0], projected]) == original
+            forged = compact + " "
+            projections[1]["read-again"] = forged
+            assert match_saved_text_reads(turn, [covered[0], full.model_copy(update={"content": forged})]) == {}
+            projections.clear()
     turn.coding_rolling_policy["rolling_read_evidence"] = SAVED_TEXT_READ_POLICY
     assert match_saved_text_reads(turn, covered) == (matched if reader == "read_file" else {})
+
+
+@pytest.mark.parametrize("reactive", [False, True], ids=["local-preflight", "reactive-retry"])
+def test_headless_reopens_a_numbered_page_compacted_before_the_history_cut(tmp_path, reactive):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal, contract_bytes
+    from wairu.sessions.tool_dispatch import format_tool_result_content
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "evidence.txt"
+    marker = "ORIGINAL-NUMBERED-PAGE"
+    source.write_text("z!" * 600 + marker + "z!" * 11_000 + "\n")
+    (workspace / "recent.txt").write_text("new observation " * 256 + "\n")
+    task = "Read the evidence and recent observation. Verify the original source from the recorded evidence."
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            position = len(self.requests)
+            if position == 1:
+                return "evidence", "read_file_lines", {"path": "evidence.txt", "limit": 1}
+            if position == 2:
+                delivered = fixture.native_feedback(messages, "evidence")[-1][1]
+                assert json.loads(delivered)["compacted"] is True and marker not in delivered
+                return "recent", "read_file_lines", {"path": "recent.txt", "limit": 1}
+            if position == 3:
+                assert fixture.native_feedback(messages, "recent")
+                assert not fixture.native_feedback(messages, "evidence")
+                [quote] = [row for message in messages if message["role"] == "assistant"
+                           for line in (message.get("content") or "").splitlines() if line.startswith("{")
+                           and (row := json.loads(line)).get("result_for") == "evidence"]
+                assert "saved_text" in quote, "The history cut detached the original numbered page"
+                return "original", "read_saved_text", {"ref": quote["saved_text"], "limit": 2000}
+            assert position == 4
+            restored = fixture.native_feedback(messages, "original")[-1][1]
+            assert marker in json.loads(restored)["data"] and "CHANGED-WORKING-COPY" not in restored
+            return "Reopened the original numbered evidence."
+
+    cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+record = CodingReceipts.add
+async def stop(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == 'context.headless_compacted' and kwargs['step'] == 2:
+        os._exit(74)
+
+CodingReceipts.add = stop
+main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile_path = Path(flags[1])
+        if reactive:
+            profile_path.write_text(profile_path.read_text().replace(
+                'tool_loop="coding"', 'tool_loop="coding"\ndirect_input_window_preflight=true',
+            ))
+        with profile_path.open("a") as profile:
+            profile.write('\n[providers.local-vllm]\ntype="vllm"\ntransport="httpx"\n'
+                          f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\nfallback_context_length=8192\n'
+                          '\n[wairu.compaction]\nkeep_recent=1\nheadless_threshold_bytes=4096\n'
+                          'headless_reopen_text_reads=true\n')
+            if reactive:
+                profile.write('auto="literal"\nreactive=true\n')
+        common = [*flags[:2], "--engine", "lite", "--provider", "local-vllm", "--model", fixture.MODEL,
+                  "--allowed-tools", "read_file_lines,read_saved_text", "--output-format", "jsonl"]
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-B", "-c", cut, *common, "--record-turn", "-p", task], env, workspace, 60,
+        )
+        assert (code, expired, script.failures, len(script.requests)) == (74, False, [], 2), (output, error)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        if reactive:
+            assert turn.context_retry["step"] == 1 and "evidence" in turn.context_retry["feedback"]
+            assert turn.settled_retry_feedback[1] == turn.context_retry["feedback"]
+        else:
+            assert "evidence" in turn.compact_feedback[1]
+        source.write_text("CHANGED-WORKING-COPY\n")
+        entry = Path(sys.executable).with_name("wairu")
+        code, expired, output, error = fixture.invoke(entry, [*common, "--resume-turn", turn.id], env, workspace, 60)
+        assert (code, expired, script.failures, len(script.requests)) == (0, False, [], 4), (output, error)
+    turn.load()
+    original = turn.results[turn.call_key(0, "evidence")]["result"]
+    raw = format_tool_result_content(json.loads(contract_bytes(original))).encode()
+    [page] = turn.saved_text_pages.values()
+    assert page["source_result_sequence"] == turn.result_sequences[turn.call_key(0, "evidence")]
+    assert page["context_cut_sequence"] > page["source_result_sequence"] and marker in original["result"]["lines"][0]
+    [result] = [row["result"]["result"] for row in turn.results.values() if row["result"]["tool_name"] == "read_saved_text"]
+    assert result["encoding"] == "utf-8" and result["data"].encode() == raw[page["start"]:page["end"]]
+    assert [row["result"]["tool_name"] for row in turn.results.values()] == [
+        "read_file_lines", "read_file_lines", "read_saved_text",
+    ]
+    assert source.read_text() == "CHANGED-WORKING-COPY\n"
 
 
 @pytest.mark.parametrize("archive", [False, True], ids=["literal-cut", "archive-cut"])

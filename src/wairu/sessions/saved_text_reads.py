@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import PurePath, PurePosixPath
 
 from wairu.plugins.base import ToolDefinition
-from wairu.plugins.line_reader import READ_FILE_RANGES_LIMIT, numbered_page_handoff
+from wairu.plugins.line_reader import READ_FILE_RANGES_LIMIT, compact_line_feedback, numbered_page_handoff
 from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK
 from wairu.sessions.journal import contract_bytes, contract_digest
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
@@ -257,6 +257,20 @@ def _saved_feedback(execution):
     return format_tool_result_content(json.loads(contract_bytes(execution)))
 
 
+def _matches_compacted_page(turn, step, call_id, execution, content):
+    page = execution.get("result")
+    if execution["tool_name"] != "read_file_lines" or not isinstance(page, dict) or not isinstance(content, str):
+        return False
+    preflight = turn.compact_feedback.get(step, {})
+    reactive = turn.settled_retry_feedback.get(step, {})
+    if content not in (preflight.get(call_id), reactive.get(call_id)):
+        return False
+    try:
+        return content == compact_line_feedback(page)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def match_saved_text_reads(turn, covered):
     """Bind covered native result messages to the original assistant and host receipt."""
     matched = {}
@@ -270,8 +284,9 @@ def match_saved_text_reads(turn, covered):
         full = _saved_feedback(execution)
         if message.content != full:
             projection = turn.offloaded_feedback.get(step + 1, {})
-            if (call_id not in projection.get("saved_text_calls", ())
-                    or message.content != projection["feedback"].get(call_id)):
+            offloaded = (call_id in projection.get("saved_text_calls", ())
+                         and message.content == projection["feedback"].get(call_id))
+            if not offloaded and not _matches_compacted_page(turn, step + 1, call_id, execution, message.content):
                 continue
         sequence = turn.result_sequences[turn.call_key(step, call_id)]
         matched[message.id] = {
