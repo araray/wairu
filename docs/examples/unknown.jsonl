@@ -1,0 +1,2 @@
+{"version":1,"seq":1,"type":"start","mode":"resume"}
+{"version":1,"seq":2,"type":"result","status":"unsettled","exit_code":1,"turn_id":"0123456789abcdef0123456789abcdef","state":"provider_outcome_unknown","recovery":{"action":"retry_provider","through_seq":42}}

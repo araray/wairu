@@ -1,0 +1,2 @@
+{"version":1,"seq":1,"type":"start","mode":"print"}
+{"version":1,"seq":2,"type":"result","status":"ok","exit_code":0,"replayed":false,"result":{"response":"The boundary is inclusive.","engine":"lite","turns":1,"tool_calls":[]}}
