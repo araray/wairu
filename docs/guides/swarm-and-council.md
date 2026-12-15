@@ -3,7 +3,7 @@
 [Documentation](../README.md) / [Build a persona](personas.md) → [Run a Swarm](swarm.md) → [Convene a Council](council.md)
 
 > Swarm and Council are available in preview on `main`. Run
-> `wairu-next swarm run --help` and `wairu-next council run --help` to check
+> `wairu swarm run --help` and `wairu council run --help` to check
 > the options in your installed build before scripting them.
 
 - A **swarm** runs independent reviewer workers in parallel. Each worker
@@ -24,7 +24,7 @@ pinned to that digest. Workers never vote, and seats only see what you granted.
 ## 1. Run a review swarm
 
 ```sh
-wairu-next swarm run \
+wairu swarm run \
   --template 'Review {{item}} for regressions. Cite file and line ranges.' \
   --item src/parser.py --item src/formatter.py \
   --model INSTANCE:MODEL
@@ -141,7 +141,7 @@ this contract as `findings.json` for a review of a pagination limit.
 ```
 
 ```sh
-wairu-next swarm run --task "Review the pagination default." \
+wairu swarm run --task "Review the pagination default." \
   --model INSTANCE:MODEL --require-workspace-read src/api.py:40-45 \
   --findings findings.json
 ```
@@ -167,20 +167,20 @@ the next eligible iteration receives the failed checks and approved
 excerpts from recorded reads. `correction_excerpt_bytes` controls those
 excerpts. The worker keeps its original iteration limit, deadline and
 budget. Read `finding_evidence` in the member result or inspect the counts
-with `wairu-next swarm timeline BATCH_ID --member 1`. An exact quote
+with `wairu swarm timeline BATCH_ID --member 1`. An exact quote
 with a wrong value counts as cited and leaves the check unverified. A
 passing computed answer appears as `checked_value` in the report.
 
 The command prints a JSON report including `batch_id`. Follow and read it:
 
 ```sh
-wairu-next swarm list                         # recent batches (JSON)
-wairu-next swarm status BATCH_ID              # every member's last committed state
-wairu-next swarm watch BATCH_ID --json        # one JSON line per changed snapshot
-wairu-next swarm result BATCH_ID 1            # worker 1's saved report, paged
-wairu-next swarm reads BATCH_ID --help        # numbered file-read receipts
-wairu-next swarm brief BATCH_ID               # synthesis prompt with exact receipts
-wairu-next swarm usage BATCH_ID --text        # tokens, charges, worker tool activity
+wairu swarm list                         # recent batches (JSON)
+wairu swarm status BATCH_ID              # every member's last committed state
+wairu swarm watch BATCH_ID --json        # one JSON line per changed snapshot
+wairu swarm result BATCH_ID 1            # worker 1's saved report, paged
+wairu swarm reads BATCH_ID --help        # numbered file-read receipts
+wairu swarm brief BATCH_ID               # synthesis prompt with exact receipts
+wairu swarm usage BATCH_ID --text        # tokens, charges, worker tool activity
 ```
 
 Usage shows recorded tool results and any rejected native tool proposals.
@@ -196,10 +196,10 @@ from scripts. To recover a pending headless Darwin batch, start with
 ### Recover a swarm
 
 ```sh
-wairu-next swarm recovery BATCH_ID --text     # what can be resumed, without starting workers
-wairu-next swarm resume BATCH_ID --generation 1 --member 2
-wairu-next swarm resume BATCH_ID --generation 1 --failed
-wairu-next swarm stop BATCH_ID --member 2     # or --all
+wairu swarm recovery BATCH_ID --text     # what can be resumed, without starting workers
+wairu swarm resume BATCH_ID --generation 1 --member 2
+wairu swarm resume BATCH_ID --generation 1 --failed
+wairu swarm stop BATCH_ID --member 2     # or --all
 ```
 
 Add `--retry-unknown` only when you accept that an earlier request may
@@ -222,8 +222,8 @@ shown by `swarm recovery`. If the original deadline was too short, pin
 a replacement profile in the new assignment.
 
 ```sh
-wairu-next swarm recover-draft BATCH_ID MEMBER --run RUN_ID --worktree DIR --verifier-profile PROFILE.toml
-wairu-next worktree verify-profile ASSIGNMENT --base TARGET_HEAD --head HEAD
+wairu swarm recover-draft BATCH_ID MEMBER --run RUN_ID --worktree DIR --verifier-profile PROFILE.toml
+wairu worktree verify-profile ASSIGNMENT --base TARGET_HEAD --head HEAD
 ```
 
 Use `assignment`, `target_head` and `head` from the recovered worktree.
@@ -236,7 +236,7 @@ follow`, give paths relative to the saved worktree. Every listed file must
 have a settled native edit whose contents are still present at delivery.
 
 ```sh
-wairu-next swarm run --task 'Fix the feed and add its regression' \
+wairu swarm run --task 'Fix the feed and add its regression' \
   --worktree 1=ASSIGNMENT --require-edit-path 1=feed.py \
   --require-edit-path 1=tests/test_feed.py
 ```
@@ -258,7 +258,7 @@ uniquely named seats or a configured `--preset`. For one seat, consider
 [single or self-critique](../COUNCIL_DECISION_METHODS.md).
 
 ```sh
-wairu-next council run \
+wairu council run \
   --question-file decision.md \
   --option expand-first --option cutover \
   --seat analyst=INSTANCE_A:MODEL_A --seat 'reviewer=INSTANCE_B:MODEL_B?effort=low' \
@@ -302,11 +302,11 @@ if you need to accept replies from a provider with different token
 accounting.
 
 ```sh
-wairu-next council list
-wairu-next council show COUNCIL_ID            # memo or partial seat receipts, no model call
-wairu-next council memo COUNCIL_ID --help     # export Markdown or JSON
-wairu-next council usage COUNCIL_ID
-wairu-next council resume COUNCIL_ID          # finish an interrupted owner-reviewed round
+wairu council list
+wairu council show COUNCIL_ID            # memo or partial seat receipts, no model call
+wairu council memo COUNCIL_ID --help     # export Markdown or JSON
+wairu council usage COUNCIL_ID
+wairu council resume COUNCIL_ID          # finish an interrupted owner-reviewed round
 ```
 
 ### Let the assistant call Swarm and Council
@@ -341,7 +341,7 @@ keeps the original pool members and their destinations.
 Preview first. Nothing is sent to a model:
 
 ```sh
-wairu-next council run --preview-roster \
+wairu council run --preview-roster \
   --question 'Does the evidence support the regression finding?' \
   --option supported --option needs-verification \
   --seat reader=INSTANCE_A:MODEL_A --seat skeptic=INSTANCE_B:MODEL_B \
@@ -352,7 +352,7 @@ The preview shows seats, prices, and an `evidence_preview` whose `sha256`
 pins the exact packet. Run with the same flags plus both digests:
 
 ```sh
-wairu-next council run ...same flags... \
+wairu council run ...same flags... \
   --expect-roster ROSTER_SHA256 --expect-evidence EVIDENCE_SHA256 --record
 ```
 
@@ -375,7 +375,7 @@ For a completed review with a required finding named `pagination-default`,
 preview the quotation grant to the `reader` seat.
 
 ```sh
-wairu-next council run --preview-roster --blind-swarm \
+wairu council run --preview-roster --blind-swarm \
   --question 'Does the saved source establish the default page size?' \
   --option supported --option needs-verification \
   --seat reader=INSTANCE_A:MODEL_A --seat skeptic=INSTANCE_B:MODEL_B \

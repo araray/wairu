@@ -33,7 +33,7 @@ Avoid concatenating a replay onto its original stream. Both start at frame 1.
 ## 2. Page through a recorded Lite turn
 
 [inspect_turn.py](inspect_turn.py) uses the [Python host client](../reference/python-api.md).
-Activate Wairu’s environment and put `wairu-next` on `PATH`. Set `workspace`
+Activate Wairu’s environment and put `wairu` on `PATH`. Set `workspace`
 to the exact directory where the turn ran. Use the same private data home.
 
 ```sh
@@ -56,7 +56,7 @@ file and line. Set `route` to a configured provider and model first.
 
 ```sh
 route='deepseek:deepseek-chat'
-wairu-next -p 'Review docs/examples/read_stream.py. Return change, keep or unsure with evidence. Cite only lines you read.' \
+wairu -p 'Review docs/examples/read_stream.py. Return change, keep or unsure with evidence. Cite only lines you read.' \
   --engine lite --model "$route" --permission-mode deny-all \
   --record-turn --response-schema docs/examples/review.schema.json \
   --output-format json

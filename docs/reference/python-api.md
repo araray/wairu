@@ -40,7 +40,7 @@ attach_host(socket_path, *, workspace=None, request_timeout=10.0)
 ```
 
 `connect_host` runs `wairu host` from `PATH` by default; pass
-`command=("wairu-next", "host")` or an absolute path if needed. Both helpers
+an absolute command path if needed. Both helpers
 negotiate `hello` before yielding. `attach_host` refuses sockets owned by
 another user and, with `workspace=`, a host bound to a different directory.
 

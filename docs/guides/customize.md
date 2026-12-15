@@ -55,16 +55,16 @@ system_prompt = "You are a meticulous code reviewer. Do not modify files."
 tool_allow = ["read_file_lines", "glob", "grep", "list_dir"]
 ```
 
-Use with `wairu-next run --persona reviewer`, `wairu fly ... --persona
+Use with `wairu run --persona reviewer`, `wairu fly ... --persona
 reviewer`, or `/persona use reviewer`.
 
 ## MCP servers (needs the `mcp` extra)
 
 ```sh
-wairu-next mcp add files uvx -- mcp-server-filesystem /path/to/data
-wairu-next mcp add remote --transport http --url https://mcp.example.net/mcp --allow search
-wairu-next mcp test files
-wairu-next mcp list
+wairu mcp add files uvx -- mcp-server-filesystem /path/to/data
+wairu mcp add remote --transport http --url https://mcp.example.net/mcp --allow search
+wairu mcp test files
+wairu mcp list
 ```
 
 Server tools appear as `SERVER__TOOL` and need approval unless listed with
@@ -72,7 +72,7 @@ Server tools appear as `SERVER__TOOL` and need approval unless listed with
 directly. The `--env` and `--header` flags put supplied values in the
 process arguments and save them to your profile.
 
-Expose Wairu's own tools to another agent: `wairu-next mcp serve` (read-only
+Expose Wairu's own tools to another agent: `wairu mcp serve` (read-only
 by default; `--allow TOOL` to expose a mutating tool).
 
 ## Hooks, moderation, routing

@@ -6,8 +6,8 @@ start with the [README](../README.md).
 
 ## Rules of engagement
 
-1. **Discover, don't guess.** Run `wairu-next --help` and
-   `wairu-next COMMAND [SUB] --help` before using a flag. Help output on the
+1. **Discover, don't guess.** Run `wairu --help` and
+   `wairu COMMAND [SUB] --help` before using a flag. Help output on the
    installed build overrides every document, including this one.
 2. **Stay in the workspace.** Recorded work is keyed to the resolved current
    directory. Run every `turn`, `session`, `swarm`, `council`, `budget`
@@ -58,14 +58,14 @@ Full contracts: [Headless output](reference/headless-output.md),
 Read-only analysis:
 
 ```sh
-wairu-next -p "Explain how retries work in src/. Cite file:line." \
+wairu -p "Explain how retries work in src/. Cite file:line." \
   --model INSTANCE:MODEL --permission-mode deny-all --output-format json
 ```
 
 Change with proof, recoverable:
 
 ```sh
-wairu-next -p "Make tests/unit/test_parser.py pass without changing the tests." \
+wairu -p "Make tests/unit/test_parser.py pass without changing the tests." \
   --model INSTANCE:MODEL --record-turn \
   --allowed-tools read_file_lines,edit_file,run_command \
   --require-check "python -m pytest -q tests/unit/test_parser.py" \
@@ -76,7 +76,7 @@ wairu-next -p "Make tests/unit/test_parser.py pass without changing the tests." 
 Human-gated change (operator decides each gated call in another terminal):
 
 ```sh
-wairu-next -p "Apply the migration." --review-tools --output-format jsonl
+wairu -p "Apply the migration." --review-tools --output-format jsonl
 ```
 
 ## Parsing JSONL
@@ -117,8 +117,8 @@ wairu-next -p "Apply the migration." --review-tools --output-format jsonl
 
 | Concept | Identifier | Continue with |
 |---|---|---|
-| Recorded turn (one prompt and its tool loop) | `turn_id` (32 hex) | `wairu-next --resume-turn TURN_ID` (headless) / `run --resume-turn` |
-| Conversation (sequence of turns) | `session_id` | `wairu-next run --resume SESSION_ID`, `--continue` for the latest |
+| Recorded turn (one prompt and its tool loop) | `turn_id` (32 hex) | `wairu --resume-turn TURN_ID` (headless) / `run --resume-turn` |
+| Conversation (sequence of turns) | `session_id` | `wairu run --resume SESSION_ID`, `--continue` for the latest |
 | Swarm batch | `batch_id`, member ordinal, `generation` | `swarm resume BATCH --generation G [--member N]` |
 | Council | council ID | `council resume ID` |
 | Journal cursor | `at` / `through_seq` | Required as `--at N` by control commands; re-read if rejected |
@@ -137,11 +137,11 @@ Resume semantics:
 
 | Question | Look at |
 |---|---|
-| Flags and their constraints | `wairu-next … --help`; flag-combination rules in `src/wairu/cli/main.py` (`main_callback`) |
+| Flags and their constraints | `wairu … --help`; flag-combination rules in `src/wairu/cli/main.py` (`main_callback`) |
 | JSONL frame fields | `src/wairu/cli/headless_jsonl.py` |
 | Result payload | `_publish_headless_result` in `src/wairu/cli/commands/print_cmd.py` |
 | Exit constants | `print_cmd.py`, `sessions/tool_outcomes.py`, `sessions/response_schema.py`, `sessions/required_check.py`, `sessions/turn_pausing.py`, `sessions/coding_program_contract.py` |
-| Config keys and defaults | `src/wairu/config/default_config.toml`, `wairu-next config explain KEY` |
+| Config keys and defaults | `src/wairu/config/default_config.toml`, `wairu config explain KEY` |
 | Long-form behavior | [USAGE.md](../USAGE.md) |
 
 ## Experimental and conditional features

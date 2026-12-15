@@ -45,7 +45,7 @@ completion criteria, and the review flag controls permission.
 
 ```sh
 route='deepseek:deepseek-chat'
-wairu-next --engine lite --model "$route" --record-turn \
+wairu --engine lite --model "$route" --record-turn \
   --require-edit quote.py --require-check 'python -B verify.py' \
   --reserve-check-round --review-tools --output-format jsonl \
   -p 'Fix quote.py so each item receives the per-item discount, with a floor of zero per item. Make the smallest change, run verify.py, and preserve other files.'
@@ -64,8 +64,8 @@ values below. Use the same installation, profile and data home.
 ```sh
 cd /path/printed/by/pwd
 turn='TURN_ID'
-wairu-next turn watch "$turn" --once
-wairu-next turn approval "$turn"
+wairu turn watch "$turn" --once
+wairu turn approval "$turn"
 ```
 
 Read `state`, `tool`, `arguments` and the file preview when present.
@@ -82,13 +82,13 @@ Approve only the request you just inspected. Copy `request_id` and
 `through_seq` from that pending review.
 
 ```sh
-wairu-next turn decide "$turn" REQUEST_ID allow --at THROUGH_SEQ
+wairu turn decide "$turn" REQUEST_ID allow --at THROUGH_SEQ
 ```
 
 If the scope is wrong, use the following alternative for that request.
 
 ```sh
-wairu-next turn decide "$turn" REQUEST_ID deny --at THROUGH_SEQ \
+wairu turn decide "$turn" REQUEST_ID deny --at THROUGH_SEQ \
   --reason 'Keep verify.py unchanged. Edit only quote.py.'
 ```
 
@@ -106,10 +106,10 @@ In a controlled run of this example, the edit settled at journal sequence
 own `result_sequence` when looking up the tool result.
 
 ```sh
-wairu-next turn show "$turn"
-wairu-next turn diff "$turn"
-wairu-next turn receipt "$turn" SEQUENCE --json
-wairu-next turn usage "$turn" --attempts
+wairu turn show "$turn"
+wairu turn diff "$turn"
+wairu turn receipt "$turn" SEQUENCE --json
+wairu turn usage "$turn" --attempts
 git diff
 git status --short
 python -B verify.py
@@ -134,8 +134,8 @@ PY
 After terminal A has closed the turn successfully, run this in terminal B.
 
 ```sh
-wairu-next turn recovery "$turn" --json
-wairu-next --resume-turn "$turn" --output-format jsonl
+wairu turn recovery "$turn" --json
+wairu --resume-turn "$turn" --output-format jsonl
 ```
 
 The final frame should include `"replayed":true`. The saved answer describes

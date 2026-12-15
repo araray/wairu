@@ -75,7 +75,7 @@ master, even when a poster crops it.
 
 Lead with what the person can do. Name the command, describe what they
 will see, and show how to check it. A useful recovery message says
-“The edit was saved. Run `wairu-next turn diff TURN` to review it before
+“The edit was saved. Run `wairu turn diff TURN` to review it before
 resuming.” When an outcome is unknown, say what remains uncertain and
 what a retry could repeat.
 

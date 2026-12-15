@@ -62,7 +62,7 @@ SDK for OpenAI-compatible routes can be installed together.
 ```sh
 python -m pip install wairu "namandu-llmcore[openai]"
 wairu --version
-wairu-next status
+wairu status
 ```
 
 `status` reads local configuration without a model call. These docs follow
@@ -78,7 +78,7 @@ their runtime capabilities.
 
 ```powershell
 py -3.11 .\scripts\install_next.py "C:\Dev\Wairu"
-& "C:\Dev\Wairu\.venv\Scripts\wairu-next.exe" --version
+& "C:\Dev\Wairu\.venv\Scripts\wairu.exe" --version
 ```
 
 [Source install and SDK choices](docs/guides/getting-started.md) ·
@@ -97,10 +97,10 @@ portion can contain slashes. Choose a tool-capable model for coding tasks.
 
 ```sh
 # If the key isn't already available, enter it at a hidden keyring prompt.
-wairu-next auth add deepseek
+wairu auth add deepseek
 
 # Run this from the project you want to work on.
-wairu-next run --model deepseek:deepseek-chat
+wairu run --record-turns --model deepseek:deepseek-chat
 ```
 
 The first three lines below are terminal commands. The last is a request
@@ -117,11 +117,9 @@ Use `/context` followed by your draft to preview what will be sent. Live
 requests can incur charges and disclose file contents to your provider.
 For a first look without a provider, try the [offline examples](docs/examples/README.md).
 
-**Why two launchers?** `wairu` follows your profile. `wairu-next` runs the
-same program with recorded interactive Lite turns, scoped workspace
-instructions and batched reads. It prefers AVUI on a TTY and falls back
-to the classic terminal when AVUI is absent. Add `--record-turn` for a
-headless recording. [Provider setup](docs/guides/providers-and-secrets.md) ·
+Use `wairu run --record-turns` to keep interactive Lite turns for
+recovery. A one-shot command uses `--record-turn` instead.
+[Provider setup](docs/guides/providers-and-secrets.md) ·
 [Terminal guide](docs/guides/terminal.md)
 
 ## What if the question has no test suite?
@@ -152,7 +150,7 @@ Sunday. Use research to identify what other libraries measured, then
 check whether their methods apply to your branch.
 
 ```sh
-wairu-next research "How have public libraries evaluated Sunday opening hours? Compare study designs, cite primary reports and identify limits." \
+wairu research "How have public libraries evaluated Sunday opening hours? Compare study designs, cite primary reports and identify limits." \
   --depth shallow --max-iterations 5 --output hours.md \
   --evidence-output hours-evidence.json
 ```
@@ -169,7 +167,7 @@ passes `--allowed-tools run_command`. A particular job adds
 `--permission-mode deny-all`. **Can the model still run the shell?**
 
 ```sh
-wairu-next --model deepseek:deepseek-chat --permission-mode deny-all \
+wairu --model deepseek:deepseek-chat --permission-mode deny-all \
   -p 'Trace HeadlessApprovalPolicy in src/wairu/sessions/approval_policy.py. If run_command is explicitly allowed and the mode is deny-all, can it execute? Find the test that proves your answer and explain what readers can still do.'
 ```
 
@@ -207,7 +205,7 @@ Inspect the wording and proposed diff. If the agent starts changing the
 policy itself, send `/steer Keep the change to CLI help only`. Check the
 next shell proposal, including redirections and chained commands. After
 the run, inspect `/diff workspace --unstaged` and the test output. Verify
-the help with `wairu-next --help`. Passing policy tests alone cannot tell
+the help with `wairu --help`. Passing policy tests alone cannot tell
 you whether anyone can understand the new wording.
 
 **Prefer to experiment outside this repository?** The
@@ -243,7 +241,7 @@ use different models. In this first run both use the same route, so the
 difference is what you ask each to investigate.
 
 ```sh
-wairu-next swarm run \
+wairu swarm run \
   --task 'Trace allowlist precedence in src/wairu/sessions/approval_policy.py. Cite the relevant branch.' \
   --task 'Read tests/cli/test_headless.py. Identify the behavior a CI wrapper can rely on.' \
   --member-role 1=wairu/subagents/roles/explore \
@@ -252,8 +250,8 @@ wairu-next swarm run \
 ```
 
 Replace `BATCH` with the returned `batch_id`. Read each result with
-`wairu-next swarm result BATCH 1` and `wairu-next swarm result BATCH 2`.
-Use `wairu-next swarm reads BATCH --member 2` to check whether the second
+`wairu swarm result BATCH 1` and `wairu swarm result BATCH 2`.
+Use `wairu swarm reads BATCH --member 2` to check whether the second
 worker actually saw the regression tests. For a patch review you can
 also start from `--staged`, `--unstaged` or `--changes main..HEAD`.
 
@@ -264,7 +262,7 @@ the routes and selected reports without sending ballots. It can require
 configured credentials for both providers.
 
 ```sh
-wairu-next council run --preview-roster \
+wairu council run --preview-roster \
   --question 'Which behavior best protects existing CI wrappers when deny-all and an allowlist appear together?' \
   --option keep-and-document --option reject-combination \
   --seat maintainer=deepseek:deepseek-chat \
@@ -292,10 +290,10 @@ A recorded turn keeps track of model requests, tool proposals, approvals
 and outcomes. After an interruption, open the same workspace and profile.
 
 ```sh
-wairu-next session list --pending
-wairu-next turn recovery TURN_ID
-wairu-next turn diff TURN_ID
-wairu-next turn usage TURN_ID --attempts
+wairu session list --pending
+wairu turn recovery TURN_ID
+wairu turn diff TURN_ID
+wairu turn usage TURN_ID --attempts
 ```
 
 If an edit completed but verification did not, check the diff and continue
@@ -313,7 +311,7 @@ The interactive terminal is one client. The same repository can be
 worked on through an ACP editor, a headless process or a companion client.
 
 ```sh
-wairu-next --model deepseek:deepseek-chat --record-turn \
+wairu --model deepseek:deepseek-chat --record-turn \
   --permission-mode deny-all --output-format jsonl \
   -p 'Review the public API for incompatible changes. Cite sources and label uncertainty.' \
   > review.jsonl

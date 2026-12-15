@@ -8,7 +8,7 @@ from wairu.host.client import connect_host
 
 
 async def inspect(workspace: Path, turn_id: str | None) -> None:
-    async with connect_host(workspace, read_only=True, command=("wairu-next", "host")) as host:
+    async with connect_host(workspace, read_only=True, command=("wairu", "host")) as host:
         if turn_id is None:
             streams = (await host.call("session.list", limit=1))["streams"]
             if not streams:

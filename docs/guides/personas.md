@@ -27,10 +27,10 @@ versioned specialist.
 ## 1. Inspect what is already installed
 
 ```sh
-wairu-next persona list
-wairu-next persona show wairu/council/roles/verifier
-wairu-next swarm roles wairu/subagents/roles/regression
-wairu-next council roles --personas
+wairu persona list
+wairu persona show wairu/council/roles/verifier
+wairu swarm roles wairu/subagents/roles/regression
+wairu council roles --personas
 ```
 
 Read the instructions, output name, effects and source layer. A local pack
@@ -71,11 +71,11 @@ reply. A different publication gets a new ID.
 
 ```sh
 draft="$reviewer_home/compatibility.json"
-wairu-next --config "$profile" persona preview "$draft"
+wairu --config "$profile" persona preview "$draft"
 operation=$(python -c 'import uuid; print(uuid.uuid4().hex)')
-wairu-next --config "$profile" persona publish "$draft" --operation "$operation"
-wairu-next --config "$profile" swarm roles
-wairu-next --config "$profile" council roles --personas
+wairu --config "$profile" persona publish "$draft" --operation "$operation"
+wairu --config "$profile" swarm roles
+wairu --config "$profile" council roles --personas
 ```
 
 Save `persona_id`, `revision`, `sha256` and the full `selector` from
@@ -95,7 +95,7 @@ selected routes and may incur charges.
 
 ```sh
 selector='persona:ID@SHA256'
-wairu-next --config "$profile" swarm run \
+wairu --config "$profile" swarm run \
   --task 'Which callers assume a discount applies once per order?' \
   --member-role "1=$selector" --model INSTANCE:MODEL
 ```
@@ -108,9 +108,9 @@ required readers merits a new preview.
 ## 4. Invite the reviewer into a recorded conversation
 
 Use a configured direct route and a workspace budget. Inspect a budget
-with `wairu-next budget show BUDGET_ID`. Creating one with
-`wairu-next budget create --usd 2.00` sets an example workspace limit.
-Launch `wairu-next --config "$profile" run` and use the actual selector
+with `wairu budget show BUDGET_ID`. Creating one with
+`wairu budget create --usd 2.00` sets an example workspace limit.
+Launch `wairu --config "$profile" run --record-turns` and use the actual selector
 and budget ID at the prompt.
 
 ```text
@@ -163,9 +163,9 @@ dependencies. If rebinding to changed roles, inspect the new dependencies
 before publishing.
 
 ```sh
-wairu-next --config "$profile" persona show PERSONA_ID --revision 1
-wairu-next --config "$profile" persona preview revised.json
-wairu-next --config "$profile" persona publish revised.json --id PERSONA_ID --expect CURRENT_SHA256
+wairu --config "$profile" persona show PERSONA_ID --revision 1
+wairu --config "$profile" persona preview revised.json
+wairu --config "$profile" persona publish revised.json --id PERSONA_ID --expect CURRENT_SHA256
 ```
 
 On a digest conflict, inspect the newer revision before editing again.

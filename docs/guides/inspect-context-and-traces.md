@@ -23,7 +23,7 @@ In the terminal (Lite, classic or AVUI):
 Headless:
 
 ```sh
-wairu-next --record-turn --model INSTANCE:MODEL --preview-context --output-format json \
+wairu --record-turn --model INSTANCE:MODEL --preview-context --output-format json \
   -p "Verify the project and report the results."
 ```
 
@@ -50,14 +50,14 @@ though a preview sends no chat request.
 ## After a turn: read the journal
 
 ```sh
-wairu-next turn show TURN_ID                    # call states; add --events for private prompt/tool content
-wairu-next turn usage TURN_ID --json            # model, tool, timing and worker usage
-wairu-next turn usage TURN_ID --attempts        # per-request usage and transport observations
-wairu-next turn tools TURN_ID                   # tool inventory offered to one model attempt
-wairu-next turn attempts TURN_ID --help         # every recorded model request
-wairu-next turn output TURN_ID --help           # read retained tool output bytes
-wairu-next session usage --help                 # per conversation or whole checkout
-wairu-next session tool-profile --help          # tool outcomes and timing
+wairu turn show TURN_ID                    # call states; add --events for private prompt/tool content
+wairu turn usage TURN_ID --json            # model, tool, timing and worker usage
+wairu turn usage TURN_ID --attempts        # per-request usage and transport observations
+wairu turn tools TURN_ID                   # tool inventory offered to one model attempt
+wairu turn attempts TURN_ID --help         # every recorded model request
+wairu turn output TURN_ID --help           # read retained tool output bytes
+wairu session usage --help                 # per conversation or whole checkout
+wairu session tool-profile --help          # tool outcomes and timing
 ```
 
 In the terminal, `/status` shows the live route, phase, and context packing of
@@ -72,7 +72,7 @@ content. Do not paste their output into public places.
 Headless (one file per run):
 
 ```sh
-wairu-next -p "Fix the test and verify it" --record-turn \
+wairu -p "Fix the test and verify it" --record-turn \
   --trace-file run.jsonl --trace-context --trace-http
 ```
 
@@ -80,7 +80,7 @@ Interactive or ACP (one file per recorded turn, directory must exist):
 
 ```sh
 mkdir -p ~/wairu-traces && chmod 700 ~/wairu-traces
-wairu-next run --trace-dir ~/wairu-traces --trace-context
+wairu run --trace-dir ~/wairu-traces --trace-context
 ```
 
 | Flag | Adds |
@@ -95,20 +95,20 @@ wairu-next run --trace-dir ~/wairu-traces --trace-context
 Read a capture:
 
 ```sh
-wairu-next trace show run.jsonl --tree           # summary
-wairu-next trace timing run.jsonl --tree         # where the time went
-wairu-next trace context run.jsonl --tree        # context progression
-wairu-next trace loops --turn TURN_ID --tree     # why tools stalled (exit 6)
-wairu-next trace timeline first.jsonl resumed.jsonl --tree   # join a restart
-wairu-next trace follow run.jsonl                # stream frames as they are written
-wairu-next trace metrics --session SESSION_ID --limit 8 --tree
+wairu trace show run.jsonl --tree           # summary
+wairu trace timing run.jsonl --tree         # where the time went
+wairu trace context run.jsonl --tree        # context progression
+wairu trace loops --turn TURN_ID --tree     # why tools stalled (exit 6)
+wairu trace timeline first.jsonl resumed.jsonl --tree   # join a restart
+wairu trace follow run.jsonl                # stream frames as they are written
+wairu trace metrics --session SESSION_ID --limit 8 --tree
 ```
 
 Omit `--tree` for JSON. Share a capture only after exporting it:
 
 ```sh
-wairu-next trace export run.jsonl --profile shareable --output run.shareable.json
-wairu-next trace prune-bodies                    # drop expired retained bodies in this workspace
+wairu trace export run.jsonl --profile shareable --output run.shareable.json
+wairu trace prune-bodies                    # drop expired retained bodies in this workspace
 ```
 
 ## Related

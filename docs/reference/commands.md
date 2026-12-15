@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) / [CLI](cli.md) / Command directory
 
-**Start with `wairu-next` or `wairu`.** Append one invocation below. Capital
+**Start with `wairu`.** Append one invocation below. Capital
 letters stand for values, square brackets enclose optional arguments and
 `…` indicates a variable-length argument. Leave the brackets out when typing.
 The tables show positional arguments and parser-required flags. A command
@@ -10,7 +10,7 @@ can also require a choice of options, a matching profile or a reviewed ID.
 Use `--help` after the command name for those details.
 
 For example, `turn receipt TURN_ID SEQUENCE` becomes
-`wairu-next turn receipt "$turn" "$sequence" --json`. Get the tool result
+`wairu turn receipt "$turn" "$sequence" --json`. Get the tool result
 sequence from the recorded turn. A JSONL frame counter belongs to a different
 sequence. See the [identifier card](../REFERENCE-CARD.md).
 

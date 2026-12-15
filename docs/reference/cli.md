@@ -2,20 +2,19 @@
 
 [Documentation](../README.md) / [Full command directory](commands.md) / [REPL](repl.md) / [Reference card](../REFERENCE-CARD.md)
 
-Run `wairu-next COMMAND [SUBCOMMAND] --help` to see the exact options for
+Run `wairu COMMAND [SUBCOMMAND] --help` to see the exact options for
 your installed build.
 
 ## Entry points
 
-`pyproject.toml` installs three console scripts:
+The public CLI follows your selected profile.
 
 | Script | What it is |
 |---|---|
 | `wairu` | The CLI with the profile's own defaults. |
-| `wairu-next` | The same CLI with recorded Lite turns by default in the interactive terminal, plus scoped workspace instructions, batched reads and AVUI when stdin and stdout are TTYs. It falls back to the classic terminal if AVUI is unavailable. Use `--record-turn` to record a headless turn. |
 | `wairu-preview-check` | Self-check for the pinned preview bundle ([deploy/README.md](../../deploy/README.md)). |
 
-Running either CLI with no subcommand and no `-p` starts the interactive
+Running `wairu` with no subcommand and no `-p` starts the interactive
 terminal (same as `run`).
 
 ## Global options
@@ -84,7 +83,7 @@ For a new Lite turn, the following options enable recording — `--require-edit`
 The [command directory](commands.md) lists each registered command, its
 positional arguments and required flags. Put `--config` before the command
 and the command’s own options after it. For example, use
-`wairu-next --config ./team.toml run --model INSTANCE:MODEL`.
+`wairu --config ./team.toml run --model INSTANCE:MODEL`.
 
 
 ### Work with the agent
@@ -146,7 +145,7 @@ a language model or an embedder.
 
 | Command | Purpose | Notable subcommands |
 |---|---|---|
-| `swarm` | Read-only (and optional worktree) reviewer batches. Use `run --findings FILE` with required reads to check the worker's report. | `run`, `status`, `watch`, `attach`, `list`, `result`, `brief`, `recovery`, `resume`, `request-retry`, `stop`, `stop-worker`, `address`, `steer`, `broadcast`, `usage`, `timeline`, `reads`, `presets`, `roles`, `board`, `capacity` (40+ total; see `wairu-next swarm --help`) |
+| `swarm` | Read-only (and optional worktree) reviewer batches. Use `run --findings FILE` with required reads to check the worker's report. | `run`, `status`, `watch`, `attach`, `list`, `result`, `brief`, `recovery`, `resume`, `request-retry`, `stop`, `stop-worker`, `address`, `steer`, `broadcast`, `usage`, `timeline`, `reads`, `presets`, `roles`, `board`, `capacity` (40+ total; see `wairu swarm --help`) |
 | `council` | Operator-selected model council with a sealed memo. | `run`, `show`, `list`, `watch`, `timeline`, `resume`, `review`, `retry-ballots`, `pause`, `memo`, `ballots`, `rank`, `diff`, `compare`, `usage`, `poll`, `polls`, `workgroup(s)`, `requests`, `presets`, `roles`, `sources`, `index-register`, `index-search`, `discuss`, `plan`, `inspect`, `reads`. Use `--require-recommendation` on `run`, `show`, `resume`, `review` or `retry-ballots` to require a completed recommendation for exit 0. |
 | `budget` | Workspace USD budgets shared by turns, swarms and councils. | `create --usd N`, `extend`, `show ID [--attempts] [--by-workload] [--by-route]`, `list`, `quote`, `reconcile` |
 

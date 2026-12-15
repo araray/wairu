@@ -18,7 +18,7 @@ API keys without writing them into a profile or the shell history.
 
 | Where | How |
 |---|---|
-| Per launch | `wairu-next run --model INSTANCE:MODEL --effort low` or `wairu-next --model INSTANCE:MODEL -p "..."` |
+| Per launch | `wairu run --record-turns --model INSTANCE:MODEL --effort low` or `wairu --model INSTANCE:MODEL -p "..."` |
 | Instance default model | `--provider INSTANCE` alone uses that instance's default model |
 | Saved route | `/model save NAME` in the terminal, then `--route NAME` |
 | Interactive | `/provider` selects an instance; `/model` picks instance, model and effort |
@@ -27,10 +27,10 @@ API keys without writing them into a profile or the shell history.
 Check a route before relying on it:
 
 ```sh
-wairu-next status --providers                              # offline diagnostics
-wairu-next status --check-provider openrouter:vendor/model-id                 # catalog only
-wairu-next status --check-provider openrouter:vendor/model-id --check-tools   # bounded tool round trip
-wairu-next status --account openrouter --json              # balance / key limits, where supported
+wairu status --providers                              # offline diagnostics
+wairu status --check-provider openrouter:vendor/model-id                 # catalog only
+wairu status --check-provider openrouter:vendor/model-id --check-tools   # bounded tool round trip
+wairu status --account openrouter --json              # balance / key limits, where supported
 ```
 
 `--check-chat` and `--check-tools` make a real, bounded request and may be
@@ -65,17 +65,17 @@ Pick the narrowest source that fits.
 | Source | Lifetime | How |
 |---|---|---|
 | Exported environment variable | Shell session | `export OPENROUTER_API_KEY=...` |
-| System keyring | Persistent, bound to instance and endpoint | `wairu-next auth add openrouter` (hidden prompt) |
-| Keyring from a dotenv entry | Persistent | `wairu-next auth add openrouter --env-file ~/secrets/example.env --env-var OPENROUTER_API_KEY` |
+| System keyring | Persistent, bound to instance and endpoint | `wairu auth add openrouter` (hidden prompt) |
+| Keyring from a dotenv entry | Persistent | `wairu auth add openrouter --env-file ~/secrets/example.env --env-var OPENROUTER_API_KEY` |
 | One launch, one dotenv entry | That process only | `--key-from-dotenv ~/secrets/example.env OPENROUTER_API_KEY` |
 | Current terminal only | That process only | `/auth session openrouter --env-file PATH --env-var NAME` |
 
 Paths and variable names above are placeholders.
 
 ```sh
-wairu-next auth list                 # every instance: source, destination, variable
-wairu-next auth list openrouter --json
-wairu-next auth remove openrouter    # delete the saved key for the current endpoint
+wairu auth list                 # every instance: source, destination, variable
+wairu auth list openrouter --json
+wairu auth remove openrouter    # delete the saved key for the current endpoint
 ```
 
 Rules worth knowing:

@@ -15,9 +15,8 @@ to see the last settled boundary and the available recovery actions.
 
 | Surface | Recorded by default? | Turn on |
 |---|---|---|
-| `wairu-next run` (Lite) | Yes | `--no-record-turns` to opt out |
 | `wairu run` | Per profile (`[wairu.interactive] record_turns`) | `--record-turns` |
-| `wairu -p` / `wairu-next -p` | No | `--record-turn`, or any flag that implies it |
+| `wairu -p` | No | `--record-turn`, or any flag that implies it |
 | `wairu acp` | Yes (recorded Lite sessions) | |
 | Swarm batches, councils with `--record` | Yes | |
 
@@ -27,9 +26,9 @@ directory) with the **same profile**.
 ## Find the turn
 
 ```sh
-wairu-next turn list                      # newest first, JSON
-wairu-next session list --pending         # conversations with unfinished turns
-wairu-next status --workspace             # conversations and headless work here
+wairu turn list                      # newest first, JSON
+wairu session list --pending         # conversations with unfinished turns
+wairu status --workspace             # conversations and headless work here
 ```
 
 A headless run prints `Recorded coding turn TURN_ID` on stderr.
@@ -37,10 +36,10 @@ A headless run prints `Recorded coding turn TURN_ID` on stderr.
 ## Look before you continue
 
 ```sh
-wairu-next turn recovery TURN_ID          # next boundary, incomplete work, spending holds
-wairu-next turn show TURN_ID              # committed call states and through_seq
-wairu-next turn watch TURN_ID --once      # current cursor and activity
-wairu-next turn diff TURN_ID              # reviewed file changes and outcomes
+wairu turn recovery TURN_ID          # next boundary, incomplete work, spending holds
+wairu turn show TURN_ID              # committed call states and through_seq
+wairu turn watch TURN_ID --once      # current cursor and activity
+wairu turn diff TURN_ID              # reviewed file changes and outcomes
 ```
 
 The recovery view lists edits with a saved review, including edits still
@@ -57,9 +56,9 @@ submission safely.
 ### The process died or the terminal closed
 
 ```sh
-wairu-next run --continue                 # reopen the latest conversation here
-wairu-next run --resume-turn TURN_ID      # reopen one interactive turn
-wairu-next --resume-turn TURN_ID --output-format jsonl   # headless
+wairu run --continue                 # reopen the latest conversation here
+wairu run --resume-turn TURN_ID      # reopen one interactive turn
+wairu --resume-turn TURN_ID --output-format jsonl   # headless
 ```
 
 Settled tool results are reused. Completed turns replay their saved result
@@ -79,7 +78,7 @@ To retry the provider at this boundary, run with the same profile:
 Resending may incur a second provider charge.
 ```
 
-Equivalent two-step form: `wairu-next turn retry-provider TURN_ID --at
+Equivalent two-step form: `wairu turn retry-provider TURN_ID --at
 THROUGH_SEQ`, then `--resume-turn`. In the terminal: `/recovery`, then
 `/retry-provider CURSOR --resume`.
 
@@ -88,11 +87,11 @@ THROUGH_SEQ`, then `--resume-turn`. In the terminal: `/recovery`, then
 Start the run with `--review-tools` (optionally `--review-only TOOL,...`):
 
 ```sh
-wairu-next -p "Implement and verify the change" --review-tools --output-format jsonl
+wairu -p "Implement and verify the change" --review-tools --output-format jsonl
 # second terminal, same workspace
-wairu-next turn approval TURN_ID                          # private arguments and diff preview
-wairu-next turn decide TURN_ID REQUEST_ID allow --at SEQUENCE
-wairu-next turn decide TURN_ID REQUEST_ID deny --at SEQUENCE --reason "Add a depth limit first"
+wairu turn approval TURN_ID                          # private arguments and diff preview
+wairu turn decide TURN_ID REQUEST_ID allow --at SEQUENCE
+wairu turn decide TURN_ID REQUEST_ID deny --at SEQUENCE --reason "Add a depth limit first"
 ```
 
 `--review-tools` cannot be combined with `--permission-mode deny-all`.
@@ -102,10 +101,10 @@ wairu-next turn decide TURN_ID REQUEST_ID deny --at SEQUENCE --reason "Add a dep
 Start with `--allow-questions`, then:
 
 ```sh
-wairu-next turn question TURN_ID
-wairu-next turn answer TURN_ID QUESTION_ID --at REVISION --choice CHOICE_ID
-wairu-next turn answer TURN_ID QUESTION_ID --at REVISION --text "Use the 2D board"
-printf '%s' '{"text":"Use the 2D board"}' | wairu-next turn answer TURN_ID QUESTION_ID --at REVISION --answer-file -
+wairu turn question TURN_ID
+wairu turn answer TURN_ID QUESTION_ID --at REVISION --choice CHOICE_ID
+wairu turn answer TURN_ID QUESTION_ID --at REVISION --text "Use the 2D board"
+printf '%s' '{"text":"Use the 2D board"}' | wairu turn answer TURN_ID QUESTION_ID --at REVISION --answer-file -
 ```
 
 ### Correct the model mid-run
@@ -114,7 +113,7 @@ Start with `--allow-steering`, then:
 
 ```sh
 printf '%s\n' 'Cover the invalid-input case before finishing.' |
-  wairu-next turn steer TURN_ID - --at SEQUENCE
+  wairu turn steer TURN_ID - --at SEQUENCE
 ```
 
 Corrections join the next model request. Up to eight per turn, 4,096 UTF-8
@@ -123,9 +122,9 @@ bytes each. In the terminal use `/steer TEXT`.
 ### Pause or stop a headless turn
 
 ```sh
-wairu-next turn pause TURN_ID --at SEQUENCE     # original process exits 10 (paused)
-wairu-next --resume-turn TURN_ID                 # continue later
-wairu-next turn cancel TURN_ID --at SEQUENCE    # original process exits 130 (cancelled)
+wairu turn pause TURN_ID --at SEQUENCE     # original process exits 10 (paused)
+wairu --resume-turn TURN_ID                 # continue later
+wairu turn cancel TURN_ID --at SEQUENCE    # original process exits 130 (cancelled)
 ```
 
 Both work even if the owning process already exited.
@@ -133,8 +132,8 @@ Both work even if the owning process already exited.
 ### An interrupted shell command or MCP call left an unknown effect
 
 ```sh
-wairu-next turn resolve-shell --help
-wairu-next turn resolve-mcp --help
+wairu turn resolve-shell --help
+wairu turn resolve-mcp --help
 ```
 
 Inspect the workspace, then attach what you observed so the turn can
@@ -236,7 +235,7 @@ limit is zero, so retaining these pages is opt-in.
 ### Give up on the turn but keep the conversation
 
 ```sh
-wairu-next turn archive TURN_ID --session SESSION_ID --at SEQUENCE
+wairu turn archive TURN_ID --session SESSION_ID --at SEQUENCE
 ```
 
 The interrupted turn stays in the journal, workspace edits stay on disk, and

@@ -1,6 +1,6 @@
 # Automate Wairu from scripts and CI
 
-`wairu -p` (or `wairu-next -p`) runs **one** agentic turn with no UI and
+`wairu -p` (or `wairu -p`) runs **one** agentic turn with no UI and
 exits. This guide shows safe patterns; the exact output contract is in
 [Headless output and exit codes](../reference/headless-output.md).
 
@@ -35,7 +35,7 @@ answers. When an operator *is* available in another terminal, prefer
 
 ```sh
 git diff origin/main...HEAD |
-  wairu-next -p "Review this diff for correctness bugs. List file:line and severity." \
+  wairu -p "Review this diff for correctness bugs. List file:line and severity." \
     --model INSTANCE:MODEL --permission-mode deny-all --output-format json > review.json
 wairu_exit=$?
 [ "$wairu_exit" -eq 0 ] || { echo "wairu exited $wairu_exit" >&2; exit "$wairu_exit"; }
@@ -48,7 +48,7 @@ from stdin instead.
 ## Pattern 2: fix and prove it with a required check
 
 ```sh
-wairu-next -p "Fix the failing parser tests." \
+wairu -p "Fix the failing parser tests." \
   --model INSTANCE:MODEL \
   --allowed-tools read_file_lines,edit_file,run_command \
   --require-check "python -m pytest -q tests/unit/test_parser.py" \
@@ -71,7 +71,7 @@ against the saved native edit. A missing edit returns **11**. Read
 ## Pattern 3: follow progress as JSONL
 
 ```sh
-wairu-next --record-turn -p "Audit src/ for unsafe subprocess calls." \
+wairu --record-turn -p "Audit src/ for unsafe subprocess calls." \
   --model INSTANCE:MODEL --permission-mode deny-all --output-format jsonl > run.jsonl
 ```
 
@@ -81,7 +81,7 @@ A minimal Python consumer that tolerates new frame types:
 import json, subprocess, sys
 
 proc = subprocess.Popen(
-    ["wairu-next", "--record-turn", "-p", "Audit src/ for unsafe subprocess calls.",
+    ["wairu", "--record-turn", "-p", "Audit src/ for unsafe subprocess calls.",
      "--permission-mode", "deny-all", "--output-format", "jsonl"],
     stdout=subprocess.PIPE, text=True,
 )
@@ -98,7 +98,7 @@ for line in proc.stdout:
         result = frame
 code = proc.wait()
 if result is None:
-    sys.exit(f"stream ended without a result; inspect: wairu-next turn recovery {turn_id}")
+    sys.exit(f"stream ended without a result; inspect: wairu turn recovery {turn_id}")
 if result["status"] == "ok":
     print(result["result"]["response"])
 else:
@@ -109,10 +109,10 @@ else:
 ## Pattern 4: bounded spend
 
 ```sh
-budget=$(wairu-next budget create --usd 2.00 | jq -r .budget_id)
-wairu-next -p "Summarize open TODOs by module." --record-turn --budget "$budget" \
+budget=$(wairu budget create --usd 2.00 | jq -r .budget_id)
+wairu -p "Summarize open TODOs by module." --record-turn --budget "$budget" \
   --model INSTANCE:MODEL --permission-mode deny-all --output-format json
-wairu-next budget show "$budget" --by-workload
+wairu budget show "$budget" --by-workload
 ```
 
 `budget create` prints the budget status as JSON: `budget_id`, `limit` and
@@ -140,7 +140,7 @@ Session affinity follows the last confirmed serving member across restarts.
 ## Pattern 5: structured answers
 
 ```sh
-wairu-next -p "Return the release risks." --record-turn \
+wairu -p "Return the release risks." --record-turn \
   --response-schema ./risks.schema.json --output-format json
 ```
 
@@ -162,7 +162,7 @@ flags**. A finished turn replays its saved result without calling the model.
 ## Preview before you spend
 
 ```sh
-wairu-next --record-turn --model INSTANCE:MODEL --preview-context \
+wairu --record-turn --model INSTANCE:MODEL --preview-context \
   --output-format json -p "Verify the project and report the results."
 ```
 

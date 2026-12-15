@@ -41,7 +41,7 @@ Use a shell function to keep the question, options and evidence identical.
 
 ```sh
 discount_council() {
-  wairu-next council run \
+  wairu council run \
     --question 'Which interpretation fits a per-item discount?' \
     --option per-item --option per-order \
     --seat reader=deepseek:deepseek-chat \
@@ -92,10 +92,10 @@ would discard the point of reviewing it.
 
 ```sh
 id=$(jq -er '.council_id' "$reports/decision.json")
-wairu-next council show "$id"
-wairu-next council ballots "$id" critic
-wairu-next council usage "$id" --attempts
-wairu-next council show "$id" --require-recommendation
+wairu council show "$id"
+wairu council ballots "$id" critic
+wairu council usage "$id" --attempts
+wairu council show "$id" --require-recommendation
 ```
 
 For an ordinary vote, a recommendation requires a majority of **all**
@@ -128,7 +128,7 @@ operation. A redirect opens new paid work.
 ```sh
 seal=$(jq -er '.boundary.seal_seq' "$reports/decision.json")
 rev=$(jq -er '.boundary.brief_revision' "$reports/decision.json")
-wairu-next council review "$id" redirect --seal "$seal" --revision "$rev" \
+wairu council review "$id" redirect --seal "$seal" --revision "$rev" \
   --question 'Which rule guarantees a zero floor for every discounted unit?' \
   --reason 'We now need to cover discounts above the price.' \
   --operation discount-floor
@@ -145,11 +145,11 @@ See [recovery and audit procedures](../../USAGE.md#resume-a-recorded-council).
 
 | Goal | First step |
 |---|---|
-| Audit one ballot against its sources | `wairu-next council audit "$id" critic --reviewer INSTANCE:MODEL --preview`. Read the scope before removing `--preview` |
+| Audit one ballot against its sources | `wairu council audit "$id" critic --reviewer INSTANCE:MODEL --preview`. Read the scope before removing `--preview` |
 | See how much a round cost | [Council usage](../COUNCIL_USAGE.md) separates attempts and recorded spending |
 | Handle a request for missing material | [Evidence requests](../COUNCIL_EVIDENCE_REQUESTS.md) explain what can be granted and when |
 | Ask a narrower follow-up | [Name a poll](../COUNCIL_POLLS.md) on the closed parent so the new electorate and decision remain traceable |
 | Bring in a specialist for a later poll | [Appoint a workgroup](../COUNCIL_WORKGROUPS.md) and preview the changed roster |
-| Share the conclusion | `wairu-next council memo "$id" --format json --shareable`. Inspect the export for sensitive prose before distributing |
+| Share the conclusion | `wairu council memo "$id" --format json --shareable`. Inspect the export for sensitive prose before distributing |
 
 [Coordination recipes](swarm-and-council.md) · [Command map](../reference/commands.md)

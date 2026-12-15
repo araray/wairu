@@ -31,8 +31,8 @@ reports, which can include code and model answers.
 ```sh
 reports=$(mktemp -d)
 route=deepseek:deepseek-chat
-wairu-next swarm roles
-wairu-next swarm run \
+wairu swarm roles
+wairu swarm run \
   --task 'Compute the price for three units at 12 cents, with a discount of 2.' \
   --task 'Find a boundary case where the order discount and unit discount disagree.' \
   --model "$route" \
@@ -60,16 +60,16 @@ a specific revision. Keep it with the report.
 ## 3. Separate delivery from correctness
 
 ```sh
-wairu-next swarm status "$batch"
-wairu-next swarm result "$batch" 1
-wairu-next swarm result "$batch" 2
-wairu-next swarm reads "$batch" --member 1 > "$reports/reads.json"
+wairu swarm status "$batch"
+wairu swarm result "$batch" 1
+wairu swarm result "$batch" 2
+wairu swarm reads "$batch" --member 1 > "$reports/reads.json"
 jq '.reads[] | {id, source, generation, first, last, delivery}' "$reports/reads.json"
 read_id=$(jq -er '.reads[] | select(.source == "quote.py" and .delivery == "confirmed") | .id' \
   "$reports/reads.json" | head -n 1)
-wairu-next swarm read "$batch" "$read_id" --member 1
-wairu-next swarm timeline "$batch" --member 2
-wairu-next swarm usage "$batch" --attempts
+wairu swarm read "$batch" "$read_id" --member 1
+wairu swarm timeline "$batch" --member 2
+wairu swarm usage "$batch" --attempts
 ```
 
 `result` is a human-readable, paged report. `reads` is a JSON page.

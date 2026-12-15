@@ -1,6 +1,6 @@
 # Headless output and exit codes
 
-Reference for `wairu -p` / `wairu-next -p` output in `text`, `json`, and
+Reference for `wairu -p` output in `text`, `json`, and
 `jsonl` formats. Use this page when you parse Wairu from a script, CI job, or
 another agent. For a task-oriented walkthrough, see
 [Automate Wairu from scripts and CI](../guides/headless-automation.md).
@@ -140,7 +140,7 @@ Notes:
 |---|---|---|---|
 | 0 | `ok` | Turn completed. | Read `response`. |
 | 1 | `error` or `unsettled` | Runtime validation error, empty prompt, turn failure, or an unsettled recorded turn. | If `unsettled`, inspect `state` and `recovery`; see [Recover a turn](../guides/recover-a-turn.md). |
-| 2 | (no frames) | CLI usage error raised before the run: unknown command or option, or a rejected flag combination (for example `--swarm` without `-p`). Nothing is printed on stdout. | Read stderr; check `wairu-next --help`. |
+| 2 | (no frames) | CLI usage error raised before the run: unknown command or option, or a rejected flag combination (for example `--swarm` without `-p`). Nothing is printed on stdout. | Read stderr; check `wairu --help`. |
 | 3 | `provider_unavailable` | A provider or llmcore could not start. | Inspect `state` for missing credentials or an SDK, then rerun or resume after setup. [Providers and secrets](../guides/providers-and-secrets.md) |
 | 4 | `invalid_response` | Answer failed `--response-schema` after one correction. | Inspect `response_validation`. |
 | 5 | `approval_required` | A recorded coding program needs a workflow approval. | `wairu workflow approval ...`, decide, then `--resume-turn`. |

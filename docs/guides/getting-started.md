@@ -23,7 +23,7 @@ available. If your GitHub access uses SSH, pass `--ssh`.
 
 ```powershell
 py -3.11 .\scripts\install_next.py "C:\Dev\Wairu"
-& "C:\Dev\Wairu\.venv\Scripts\wairu-next.exe" --version
+& "C:\Dev\Wairu\.venv\Scripts\wairu.exe" --version
 ```
 
 The script clones the `main` branches of Wairu, Confy, Grimoire, and llmcore
@@ -77,8 +77,8 @@ without it Wairu uses the classic terminal.
 Check the install:
 
 ```sh
-wairu-next --version
-wairu-next status
+wairu --version
+wairu status
 ```
 
 ## 2. Connect a provider
@@ -89,11 +89,11 @@ out of the command line, profile and shell history. Skip `auth add` if
 the provider is already configured.
 
 ```sh
-wairu-next auth add deepseek
+wairu auth add deepseek
 
 # Confirm Wairu sees it, then make one bounded test call.
-wairu-next auth list deepseek
-wairu-next status --check-provider deepseek --check-chat
+wairu auth list deepseek
+wairu status --check-provider deepseek --check-chat
 ```
 
 The shipped default provider is local `ollama` at
@@ -103,7 +103,7 @@ add` inside the terminal. Details: [Providers and secrets](providers-and-secrets
 ## 3. First headless task (one turn, then exit)
 
 ```sh
-wairu-next -p "List the Python packages under src/ and summarize each in one line." \
+wairu -p "List the Python packages under src/ and summarize each in one line." \
   --model deepseek:deepseek-chat --permission-mode deny-all
 ```
 
@@ -115,7 +115,7 @@ shell) from the catalog; ungated readers stay available. Add
 ## 4. First interactive session
 
 ```sh
-wairu-next run --model deepseek:deepseek-chat
+wairu run --record-turns --model deepseek:deepseek-chat
 ```
 
 Useful first commands inside the terminal:
@@ -129,8 +129,8 @@ Useful first commands inside the terminal:
 | `/quit` | Exit |
 
 When the model asks to run a gated tool (edits, shell), you approve or deny
-it inline. `wairu-next` records each Lite turn, so an interrupted turn can be
-reopened later with `wairu-next run --continue`.
+it inline. `--record-turns` records each Lite turn, so an interrupted turn can be
+reopened later with `wairu run --continue`.
 
 ## 5. Where to go next
 

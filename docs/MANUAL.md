@@ -33,17 +33,15 @@ other clients. Darwin is available on the surfaces that offer engine selection.
 
 | You are | Use | Starts with |
 |---|---|---|
-| A person in a terminal | Interactive terminal (AVUI, Textual or classic) | `wairu-next` or `wairu-next run` |
-| A script or CI job | Headless one-shot turn | `wairu-next -p "…" --output-format json` |
+| A person in a terminal | Interactive terminal (AVUI, Textual or classic) | `wairu` or `wairu run` |
+| A script or CI job | Headless one-shot turn | `wairu -p "…" --output-format json` |
 | An agent supervising Wairu | Headless JSONL + `turn` commands | [AI agent guide](AGENT_GUIDE.md) |
-| An editor user | ACP agent (conditional) | `wairu-next acp` — [guide](guides/editor-acp.md) |
+| An editor user | ACP agent (conditional) | `wairu acp` — [guide](guides/editor-acp.md) |
 | A local tool or dashboard | Companion host | `wairu host`, `wairu.host.client` — [API](reference/python-api.md) |
 | Another agent wanting Wairu's tools | MCP server (conditional) | `wairu mcp serve` |
-| A long-running goal | Fly / daemon | `wairu-next fly "GOAL"`, `wairu daemon` |
+| A long-running goal | Fly / daemon | `wairu fly "GOAL"`, `wairu daemon` |
 
-`wairu` and `wairu-next` are the same program. `wairu-next` changes defaults:
-recorded Lite turns, scoped workspace instructions, batched reads, and AVUI on
-a TTY. See [CLI reference](reference/cli.md#entry-points).
+Use `wairu run --record-turns` to enable recoverable Lite conversations.
 
 ## 3. Engines and the tool loop
 
@@ -108,7 +106,6 @@ MCP servers and hooks. See [Configuration](reference/configuration.md),
 |---|---|
 | Interactive terminal, headless `-p`, recorded Lite turns, recovery | Core |
 | JSON / JSONL output v1, exit codes | Core, versioned |
-| `wairu-next` defaults | NEXT preview profile |
 | AVUI terminal | Conditional (`avui` package, pinned preview) |
 | ACP (`wairu acp`), MCP (`wairu mcp`) | Conditional (extras) |
 | Swarm, Council, budgets, workflows, worktrees, goal runs | Experimental |

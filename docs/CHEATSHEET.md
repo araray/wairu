@@ -9,23 +9,23 @@ After `run`, `fly`, `research` or `daemon` it selects the provider.
 ## Launch
 
 ```sh
-wairu-next --version
-wairu-next status
-wairu-next run --model INSTANCE:MODEL
-wairu-next run --continue
-wairu-next run --resume SESSION_ID
-wairu-next -p 'Summarize the public API' --model INSTANCE:MODEL --permission-mode deny-all
-wairu-next -p - --model INSTANCE:MODEL < prompt.txt
-wairu-next acp --workspace /path/to/project
+wairu --version
+wairu status
+wairu run --record-turns --model INSTANCE:MODEL
+wairu run --continue
+wairu run --resume SESSION_ID
+wairu -p 'Summarize the public API' --model INSTANCE:MODEL --permission-mode deny-all
+wairu -p - --model INSTANCE:MODEL < prompt.txt
+wairu acp --workspace /path/to/project
 ```
 
 ## Providers and keys
 
 ```sh
-wairu-next auth list INSTANCE --json
-wairu-next auth add INSTANCE
-wairu-next run --key-from-dotenv FILE VARIABLE --model INSTANCE:MODEL
-wairu-next status --check-provider INSTANCE:MODEL --check-chat
+wairu auth list INSTANCE --json
+wairu auth add INSTANCE
+wairu run --key-from-dotenv FILE VARIABLE --model INSTANCE:MODEL
+wairu status --check-provider INSTANCE:MODEL --check-chat
 ```
 
 `auth add` stores a key. The last line sends a live request. Use `/model`
@@ -33,7 +33,7 @@ to see the reasoning levels available for the selected route.
 
 ## Headless flags
 
-| Goal | Add to `wairu-next -p 'TASK'` |
+| Goal | Add to `wairu -p 'TASK'` |
 |---|---|
 | Preview without sending | `--preview-context --output-format json` |
 | Retain progress | `--record-turn --output-format jsonl` |
@@ -49,28 +49,28 @@ to see the reasoning levels available for the selected route.
 ## Recorded turns
 
 ```sh
-wairu-next turn list
-wairu-next turn recovery TURN --json
-wairu-next turn watch TURN --once
-wairu-next turn show TURN
-wairu-next turn diff TURN
-wairu-next turn tools TURN
-wairu-next turn receipt TURN RESULT_SEQUENCE --json
-wairu-next turn usage TURN --attempts
-wairu-next --resume-turn TURN --output-format jsonl
+wairu turn list
+wairu turn recovery TURN --json
+wairu turn watch TURN --once
+wairu turn show TURN
+wairu turn diff TURN
+wairu turn tools TURN
+wairu turn receipt TURN RESULT_SEQUENCE --json
+wairu turn usage TURN --attempts
+wairu --resume-turn TURN --output-format jsonl
 ```
 
 **For an open turn**, use the reviewed request ID and cursor from the
 current view. Each action below is independent. Do not reuse a stale cursor.
 
 ```sh
-wairu-next turn approval TURN
-wairu-next turn decide TURN REQUEST_ID allow --at THROUGH_SEQ
-wairu-next turn question TURN
-wairu-next turn answer TURN QUESTION_ID --at REVISION --text "Preserve the API"
-wairu-next turn steer TURN 'Keep the public signature' --at THROUGH_SEQ
-wairu-next turn pause TURN --at THROUGH_SEQ
-wairu-next turn cancel TURN --at THROUGH_SEQ
+wairu turn approval TURN
+wairu turn decide TURN REQUEST_ID allow --at THROUGH_SEQ
+wairu turn question TURN
+wairu turn answer TURN QUESTION_ID --at REVISION --text "Preserve the API"
+wairu turn steer TURN 'Keep the public signature' --at THROUGH_SEQ
+wairu turn pause TURN --at THROUGH_SEQ
+wairu turn cancel TURN --at THROUGH_SEQ
 ```
 
 [Unknown outcome or stale decision](guides/recover-a-turn.md) · [Exit codes](reference/headless-output.md#exit-codes)
@@ -78,25 +78,25 @@ wairu-next turn cancel TURN --at THROUGH_SEQ
 ## Conversations, budgets, traces
 
 ```sh
-wairu-next session list --pending
-wairu-next session search TEXT
-wairu-next session show SESSION_ID
-wairu-next budget create --usd 2.00
-wairu-next budget show BUDGET_ID --by-workload
-wairu-next trace loops --turn TURN
-wairu-next trace export FILE --profile shareable --output OUTPUT
+wairu session list --pending
+wairu session search TEXT
+wairu session show SESSION_ID
+wairu budget create --usd 2.00
+wairu budget show BUDGET_ID --by-workload
+wairu trace loops --turn TURN
+wairu trace export FILE --profile shareable --output OUTPUT
 ```
 
 ## Swarm and Council (experimental)
 
 ```sh
-wairu-next swarm run --template 'Review {{item}}' --item a.py --item b.py --model INSTANCE:MODEL
-wairu-next swarm status BATCH
-wairu-next swarm result BATCH 1
-wairu-next swarm recovery BATCH --text
-wairu-next council run --preview-roster --question 'Merge?' --option merge --option wait \
+wairu swarm run --template 'Review {{item}}' --item a.py --item b.py --model INSTANCE:MODEL
+wairu swarm status BATCH
+wairu swarm result BATCH 1
+wairu swarm recovery BATCH --text
+wairu council run --preview-roster --question 'Merge?' --option merge --option wait \
   --seat reader=INSTANCE:MODEL --seat skeptic=OTHER:MODEL --swarm-evidence BATCH
-wairu-next council memo COUNCIL_ID
+wairu council memo COUNCIL_ID
 ```
 
 [Review the packet and pin its digests before voting](guides/swarm-and-council.md#3-hand-swarm-evidence-to-the-council).
@@ -110,10 +110,10 @@ wairu-next council memo COUNCIL_ID
 ## Config
 
 ```sh
-wairu-next config path
-wairu-next config explain KEY
-wairu-next config validate
-wairu-next --config ./team.toml status
+wairu config path
+wairu config explain KEY
+wairu config validate
+wairu --config ./team.toml status
 ```
 
 See [configuration](reference/configuration.md) for precedence, locations and defaults.

@@ -2,10 +2,10 @@
 
 [Documentation](docs/README.md) · [Manual](docs/MANUAL.md) · [FAQ](docs/FAQ.md) · [Cheat sheet](docs/CHEATSHEET.md) · [Printable card](docs/REFERENCE-CARD.md)
 
-This is the detailed operating reference for the source checkout. Examples
-use `wairu` or `wairu-next`. Both expose the same commands with
-[different defaults](docs/reference/cli.md#entry-points). Check the
-installed build with `wairu-next COMMAND --help` before scripting a preview
+This is the detailed operating reference for the source checkout. The examples
+use `wairu`. Check the [profile settings](docs/reference/configuration.md)
+for recording and terminal preferences. Check the
+installed build with `wairu COMMAND --help` before scripting a preview
 feature. An instance and a model are separated by a colon. Replace uppercase
 placeholders with values from your configuration or the current run.
 
@@ -96,8 +96,7 @@ wairu run --model deepseek:deepseek-chat             # interactive
 ```
 
 `--model INSTANCE:MODEL` selects the configured provider instance and the
-exact model in one value. `wairu-next` accepts the same commands with the NEXT
-default profile (see [CLI reference](docs/reference/cli.md#entry-points)).
+exact model in one value. See [CLI entry points](docs/reference/cli.md#entry-points).
 
 ## Coding turns and recovery
 
@@ -370,8 +369,8 @@ by its exact ID. Read earlier settled Darwin turns with
 editor-bound Darwin turn in its original editor session.
 
 To reopen a settled, unbudgeted Lite conversation on another route for the current launch, use
-`wairu-next --resume SESSION_ID --model INSTANCE:MODEL --effort LEVEL` or
-`wairu-next --continue --route NAME`. A pending turn or a budget-bound
+`wairu --resume SESSION_ID --model INSTANCE:MODEL --effort LEVEL` or
+`wairu --continue --route NAME`. A pending turn or a budget-bound
 conversation reopens under its recorded route.
 
 If the provider client is unavailable, Wairu can still display and export the
@@ -461,7 +460,7 @@ DeepSeek Harness session export ZIP or its root `session.v4.jsonl`.
 wairu session inspect --from kimi "/path/to/kimi/session"
 wairu session import --from kimi "/path/to/kimi/session"
 wairu session import --from deepseek "./deepseek-session.zip"
-wairu-next --resume SESSION_ID
+wairu --resume SESSION_ID
 ```
 
 In an idle terminal, use `/import-sessions kimi PATH` or
@@ -969,9 +968,7 @@ receipt or through its permitted reader.
 
 #### Load nested workspace instructions
 
-`wairu-next` loads scoped guidance for new recorded Lite turns with a
-compatible llmcore. The regular `wairu` launcher can enable it with the
-following setting.
+Enable scoped guidance for new recorded Lite turns with a compatible llmcore.
 
 ```toml
 [wairu.project]
@@ -985,19 +982,15 @@ The chain prefers specific files within its byte budget and marks clipped
 sources. A turn keeps its original instruction policy and bytes when you
 resume it through either launcher. The next admitted turn reads the current
 files. Set `scoped_instructions = false` to use the startup project loader.
-`wairu-next` also keeps that loader by default when `context_file` names a
-custom file.
 
-Headless Lite in `wairu-next -p` uses the same launch-directory rules.
-Set `scoped_instructions = true` to enable them in `wairu -p` too.
+Headless Lite with `scoped_instructions = true` uses the same launch-directory rules.
 A headless `--record-turn` saves the instructions and can activate narrower
 rules after verified file operations. Resuming that turn uses the saved
 instructions. A fresh turn reads the current files.
 
 Headless Darwin uses the launch directory chain in planning, tool
 selection and final synthesis. This also applies when `--engine auto`
-selects Darwin. With a compatible llmcore, `wairu-next` enables the chain
-by default. Use the same setting shown above to enable it in `wairu`.
+selects Darwin. Enable the chain with the setting above.
 
 The interactive Darwin engine uses the same chain alongside the active
 persona's prompt. Classic Lite also receives the chain as request guidance.
@@ -8838,16 +8831,10 @@ with `--model INSTANCE:MODEL` and in headless Lite runs.
 
 #### Save an interactive profile
 
-`/av/venvs/wairu/bin/wairu-next` starts Lite with recoverable turns and opens
-AVUI when launched in a terminal. If AVUI is unavailable it opens the classic
-terminal. It uses the same configuration, credentials, and saved routes as
-`wairu`. Add `--continue` to reopen the latest recorded conversation, or
-`run --no-tui` for the classic terminal. `run --no-record-turns` disables
-recording for one session. Commands such as `-p`, `session`, and `acp` keep
-their usual options and defaults.
-
-Put these settings in your user config or an explicitly selected TOML profile
-to give the regular `wairu` command the same interactive defaults.
+Use `wairu run --record-turns` for recoverable Lite turns. Add
+`--continue` to reopen the latest recorded conversation or `--no-tui`
+for the classic terminal. `--no-record-turns` disables recording for one
+session. The following profile enables these interactive defaults.
 
 ```toml
 [wairu.interactive]
@@ -8867,7 +8854,7 @@ Headless `wairu -p` uses its own `--record-turn` option.
 #### Require verification in the terminal
 
 ```sh
-wairu-next run --require-check 'python -m pytest -q'
+wairu run --record-turns --require-check 'python -m pytest -q'
 ```
 
 This starts recorded Lite and asks the model to propose that exact local
@@ -8882,7 +8869,7 @@ check's retained output. Supply a turn ID to browse an earlier turn in the
 same conversation.
 
 The flag applies to new coding turns in this launch. Planning turns use their
-read-only catalog. Use `wairu-next run --resume-turn ID` to reopen an interrupted
+read-only catalog. Use `wairu run --resume-turn ID` to reopen an interrupted
 turn with its saved verifier and approval. A recorded shell exit is reused on
 recovery. The command is sent to the model and stored in the private journal.
 
@@ -8894,7 +8881,7 @@ reservation allows three ordinary rounds and one for verification. Normal
 tool approvals apply. Select the same policy at launch with this command.
 
 ```sh
-wairu-next run --require-check 'python -m pytest -q' --reserve-check-round --max-tool-rounds 4
+wairu run --record-turns --require-check 'python -m pytest -q' --reserve-check-round --max-tool-rounds 4
 ```
 
 Use `/verify save` to save the command and reservation for this checkout's
@@ -8920,11 +8907,11 @@ Run `/init` after selecting a model. Wairu inspects the project and proposes
 an `AGENTS.md` at the nearest checkout root, or in the current directory
 outside Git. It reads existing instructions before proposing an update. File
 changes use the session's normal edit permissions and approvals.
-`wairu-next` loads the saved guidance automatically for its next recorded turn.
+With scoped instructions enabled, a new recorded turn reads the saved guidance.
 
 #### Choose providers and models in the terminal
 
-Start the local build with `/av/venvs/wairu/bin/wairu-next` for the AVUI
+Use `wairu run --tui-backend avui` for the AVUI
 pickers. If the startup route is unavailable, use `/model INSTANCE:MODEL`
 to select a route with an exported key, or `/provider` to set up a key.
 `/status providers INSTANCE` shows the local configuration and key source.
@@ -9217,7 +9204,7 @@ saved turn uses the effort from its original admission.
 You can select the same route before opening the terminal:
 
 ```bash
-wairu-next --model deepseek:deepseek-v4-flash --effort max
+wairu --model deepseek:deepseek-v4-flash --effort max
 wairu run --model openrouter:thinkingmachines/inkling-2-mini
 wairu --record-turn -p 'Review the current changes' --model deepseek:deepseek-v4-flash --effort max
 ```
@@ -9259,7 +9246,7 @@ the name. Named routes stay available across workspaces using the same
 config profile. They keep a fingerprint of the provider configuration so
 selecting one after an endpoint change asks you to choose and save it again.
 
-Launch in Lite with a named route using `wairu-next --route deep` or
+Launch in Lite with a named route using `wairu --route deep` or
 `wairu run --route deep`. For one headless turn, use
 `wairu --route deep -p 'Review this change'`. The name supplies the provider,
 model and effort together. A recorded turn saves the resolved route, so resume
@@ -13164,8 +13151,7 @@ wairu run --tui-backend avui
 ```
 
 In the shared workspace, the launcher is
-`/av/venvs/wairu/bin/wairu`. Running `wairu-next` in a terminal also
-opens AVUI when its Python package is available. To make plain `wairu`
+`/av/venvs/wairu/bin/wairu`. To make `wairu`
 open AVUI from your profile, set these interactive options.
 
 ```toml
@@ -13331,7 +13317,7 @@ run. [Review an exact proposal](#review-one-tool-call-in-a-headless-run)
 ### Use a named dotenv key for an interactive launch
 
 ```sh
-wairu-next run --model openrouter:z-ai/glm-5.3-flash --effort low \
+wairu run --record-turns --model openrouter:z-ai/glm-5.3-flash --effort low \
   --key-from-dotenv /path/to/private.env OPENROUTER_API_KEY_NEW
 ```
 
@@ -13355,7 +13341,7 @@ receipt, reopen the terminal and use `/auth session`.
 ### Use a named dotenv key for one headless launch
 
 ```sh
-wairu-next --config profile.toml --model openrouter:z-ai/glm-5.3-flash \
+wairu --config profile.toml --model openrouter:z-ai/glm-5.3-flash \
   --key-from-dotenv /path/to/private.env OPENROUTER_API_KEY_NEW \
   --record-turn -p 'Verify the project and report the results.'
 ```
@@ -13377,7 +13363,7 @@ the selected provider and model, including at default effort. Add
 turns currently require Lite.
 
 ```sh
-wairu-next --config profile.toml --engine darwin --model openrouter:z-ai/glm-5.3-flash \
+wairu --config profile.toml --engine darwin --model openrouter:z-ai/glm-5.3-flash \
   --effort low --key-from-dotenv /path/to/private.env OPENROUTER_API_KEY_NEW \
   --permission-mode deny-all --allowed-tools read_file_lines \
   -p 'Review the project and cite the relevant source ranges.'
@@ -13428,7 +13414,7 @@ Recorded profiles include their opening tool declarations and project guidance.
 A named pool shows a separate estimate and guarded limits for each member.
 
 ```sh
-wairu-next --record-turn --model openrouter:namespace/model --preview-context \
+wairu --record-turn --model openrouter:namespace/model --preview-context \
   --output-format json -p 'Verify the project and report the results.'
 ```
 
@@ -13915,7 +13901,7 @@ in assignment order as native tool feedback. The normal headless approval
 policy applies, so name `agent_swarm` in `--allowed-tools` to let it run.
 
 ```sh
-wairu-next --swarm --allowed-tools agent_swarm --output-format jsonl \
+wairu --swarm --allowed-tools agent_swarm --output-format jsonl \
   -p 'Have reviewers inspect the parser and serializer independently, then summarize the findings.'
 ```
 
@@ -13940,7 +13926,7 @@ provider instance and model by default. It follows the saved Darwin
 tool approval policy.
 
 ```sh
-wairu-next --engine darwin --swarm --allowed-tools agent_swarm \
+wairu --engine darwin --swarm --allowed-tools agent_swarm \
   -p 'Delegate independent checks of the parser and its tests.'
 ```
 
@@ -13996,7 +13982,7 @@ For Darwin, start with `wairu turn recovery TURN`. If the parent approved a
 batch and stopped before opening it, run `wairu --resume-turn TURN --swarm-retry BATCH`.
 
 ```sh
-wairu-next --resume-turn TURN --allowed-tools agent_swarm --output-format jsonl \
+wairu --resume-turn TURN --allowed-tools agent_swarm --output-format jsonl \
   --swarm-retry 'BATCH --generation 1 --member 2'
 ```
 
@@ -15659,7 +15645,7 @@ from reaching a provider. Review the provider, workspace and catalog too.
 
 ```bash
 wairu -p "audit this repo" --permission-mode deny-all
-wairu-next --record-turn --review-tools -p "fix the lint errors"
+wairu --record-turn --review-tools -p "fix the lint errors"
 ```
 
 ### Exit codes

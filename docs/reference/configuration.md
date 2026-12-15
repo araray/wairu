@@ -59,7 +59,7 @@ default_provider = "openrouter"         # instance name from [llmcore.providers.
 default_model = "vendor/model-id"       # placeholder; use your provider's exact ID
 
 [wairu.interactive]
-record_turns = true                     # recoverable Lite conversations (wairu-next defaults to on)
+record_turns = true                     # recoverable Lite conversations
 tui = true
 tui_backend = "avui"                    # or "textual"
 # theme = "terminal"                    # terminal, dark, light, high-contrast

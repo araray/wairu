@@ -2,21 +2,21 @@
 
 [Documentation](README.md) / [Cheat sheet](CHEATSHEET.md) / [CLI](reference/cli.md) / [REPL](reference/repl.md)
 
-**At the shell** use `wairu-next`. **At the Wairu prompt** use `/help`.
+**At the shell** use `wairu`. **At the Wairu prompt** use `/help`.
 Run recovery commands from the same directory with the same profile and
 data home. Capitalized words stand for values from your own run.
 
 | Operation | Shell | Inside Wairu |
 |---|---|---|
-| Inspect configuration | `wairu-next status` | `/status` |
-| Choose a route | `wairu-next run --model INSTANCE:MODEL` | `/model` |
-| Preview input | `wairu-next -p "TASK" --preview-context` | `/context TASK` |
-| Require a test | `wairu-next run --require-check "CMD"` | `/verify CMD` |
-| Find pending work | `wairu-next session list --pending` | `/sessions --pending` |
-| Inspect a turn | `wairu-next turn recovery TURN` | `/recovery` |
-| Reopen a terminal turn | `wairu-next run --resume-turn TURN` | `/resume-turn` |
-| Inspect recorded edits | `wairu-next turn diff TURN` | `/diff TURN` |
-| Read measured usage | `wairu-next turn usage TURN --attempts` | `/usage turn TURN` |
+| Inspect configuration | `wairu status` | `/status` |
+| Choose a route | `wairu run --record-turns --model INSTANCE:MODEL` | `/model` |
+| Preview input | `wairu -p "TASK" --preview-context` | `/context TASK` |
+| Require a test | `wairu run --record-turns --require-check "CMD"` | `/verify CMD` |
+| Find pending work | `wairu session list --pending` | `/sessions --pending` |
+| Inspect a turn | `wairu turn recovery TURN` | `/recovery` |
+| Reopen a terminal turn | `wairu run --resume-turn TURN` | `/resume-turn` |
+| Inspect recorded edits | `wairu turn diff TURN` | `/diff TURN` |
+| Read measured usage | `wairu turn usage TURN --attempts` | `/usage turn TURN` |
 
 ## Keep the right identifier
 

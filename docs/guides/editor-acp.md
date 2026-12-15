@@ -20,7 +20,7 @@ placeholders):
   "agent_servers": {
     "Wairu": {
       "type": "custom",
-      "command": "/absolute/path/to/venv/bin/wairu-next",
+      "command": "/absolute/path/to/venv/bin/wairu",
       "args": ["--config", "/absolute/path/to/profile.toml", "acp", "--workspace", "/absolute/path/to/project"]
     }
   }

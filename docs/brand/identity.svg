@@ -72,7 +72,7 @@
     <text transform="matrix(1 0 0 1 66 1321)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="44" font-weight="bold" fill="#300822"><tspan x="0" y="0">Wairu</tspan></text>
     <text transform="matrix(1 0 0 1 206 1320)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="23" fill="#170f26"><tspan x="0" y="0">Lato Bold / Titles</tspan></text>
     <text transform="matrix(1 0 0 1 510 1321)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="26" fill="#300822"><tspan x="0" y="0">Check the recorded result.</tspan></text>
-    <text transform="matrix(1 0 0 1 995 1321)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="24" font-weight="bold" fill="#a43713"><tspan x="0" y="0">wairu-next turn diff</tspan></text>
+    <text transform="matrix(1 0 0 1 995 1321)" x="0" y="0" xml:space="preserve" font-family="&apos;DejaVu Sans Mono&apos;, monospace" font-size="24" font-weight="bold" fill="#a43713"><tspan x="0" y="0">wairu turn diff</tspan></text>
     <text transform="matrix(1 0 0 1 66 1365)" x="0" y="0" xml:space="preserve" font-family="Lato, sans-serif" font-size="22" fill="#61304e"><tspan x="0" y="0">Use the drawn wordmark in signatures. Set documentation on warm paper (#FFF7ED) with ink text.</tspan></text>
   </g>
 </svg>

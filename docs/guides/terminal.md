@@ -9,8 +9,8 @@ a small test and implementation from your own checkout.
 
 ## Set the boundary
 
-Start `wairu-next run --model INSTANCE:MODEL` in the project root.
-In a compatible terminal the NEXT profile uses AVUI when installed. The
+Start `wairu run --record-turns --model INSTANCE:MODEL` in the project root.
+Use `--tui-backend avui` to select AVUI when installed. The
 classic terminal also accepts slash commands. Use `/help COMMAND` without
 a second slash, for example `/help permission`.
 
@@ -85,8 +85,8 @@ recent context need to fit the next request.
 ## Leave and return
 
 `/quit --after-turn` waits for the current AVUI turn. At the shell,
-`wairu-next run --continue` reopens the latest conversation.
-For a particular one, use `wairu-next session list` and
-`wairu-next run --resume SESSION_ID`. Inside the conversation use
+`wairu run --continue` reopens the latest conversation.
+For a particular one, use `wairu session list` and
+`wairu run --resume SESSION_ID`. Inside the conversation use
 `/recovery` to inspect pending work. A provider retry is a separate
 decision that can cost money. [Recovery guide](recover-a-turn.md)
