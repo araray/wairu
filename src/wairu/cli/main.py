@@ -90,7 +90,7 @@ _silence_third_party_progress_bars()
 # Initialize Typer app with rich help formatting
 app = typer.Typer(
     name="wairu",
-    help="Agentic CLI for AI-assisted development",
+    help="General-purpose AI agent harness for software development, research and multi-model discussion.",
     add_completion=True,
     no_args_is_help=False,
     rich_markup_mode="rich",
@@ -449,7 +449,7 @@ def main_callback(
     ),
 ) -> None:
     """
-    Wairu - Agentic CLI for AI-assisted development.
+    Wairu connects models and tools for software development, research and discussion.
 
     [bold]Interactive Mode[/bold] (default):
         wairu run

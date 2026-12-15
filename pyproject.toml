@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "wairu"
 version = "0.3.1"
-description = "Agentic CLI for AI-assisted development with Darwin cognitive cycle"
+description = "General-purpose AI agent harness for software development, research and multi-model deliberation"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -106,9 +106,9 @@ wairu-next = "wairu.cli.main:next_main"
 wairu-preview-check = "wairu.preview_check:main"
 
 [project.urls]
-Homepage = "https://github.com/araray/wairu"
+Homepage = "https://x-y.dev/projects/wairu/"
 Repository = "https://github.com/araray/wairu"
-Documentation = "https://github.com/araray/wairu/blob/main/README.md"
+Documentation = "https://github.com/araray/wairu/tree/main/docs"
 
 [tool.setuptools.packages.find]
 where = ["src"]
