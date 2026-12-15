@@ -256,7 +256,8 @@ async def test_avui_compares_sealed_council_rounds_during_a_pending_approval(tmp
 
     from tests.unit.test_avui_app import run_terminal_case
 
-    journal, workspace = SessionJournal(tmp_path / ".local/share/wairu/journal"), str(tmp_path)
+    data_home = tmp_path / ".local/share"
+    journal, workspace = SessionJournal(data_home / "wairu/journal"), str(tmp_path)
     writer = JournalWriter(journal, workspace, "owner", "council")
     await writer.record("open", "council.opened", {})
     await writer.record("seal1", "round.sealed", {"round": 1, "decision": decision("Earlier question", 1)})
@@ -269,7 +270,8 @@ from wairu.tui.avui_app import WairuAvui
 asyncio.run(WairuAvui(ReviewSession()).run())
 """
     await asyncio.to_thread(
-        run_terminal_case, [sys.executable, "-c", program], {**os.environ, "TERM": "xterm-256color", "HOME": workspace},
+        run_terminal_case, [sys.executable, "-c", program],
+        {**os.environ, "TERM": "xterm-256color", "HOME": workspace, "XDG_DATA_HOME": str(data_home)},
         [(b"Enter sends", b"review edit\r"), (b"/allow 1", f"/council diff {writer.id}\r".encode()),
          (b"Council rounds 1", b"/deny 1\r"), (b"Denied.", b"/quit\r")],
         cwd=workspace, line_input=False,
@@ -282,7 +284,8 @@ async def test_avui_compares_council_decisions_selected_from_history(tmp_path):
 
     from tests.unit.test_avui_app import run_terminal_case
 
-    journal, workspace = SessionJournal(tmp_path / ".local/share/wairu/journal"), str(tmp_path)
+    data_home = tmp_path / ".local/share"
+    journal, workspace = SessionJournal(data_home / "wairu/journal"), str(tmp_path)
     for question in ("Should we expand first?", "Should we validate the rollback?"):
         writer = JournalWriter(journal, workspace, "owner", "council")
         saved = decision(question, 1)
@@ -301,7 +304,8 @@ class Session(ReviewSession):
 asyncio.run(WairuAvui(Session()).run())
 """
     await asyncio.to_thread(
-        run_terminal_case, [sys.executable, "-B", "-c", program], {**os.environ, "TERM": "xterm-256color", "HOME": workspace},
+        run_terminal_case, [sys.executable, "-B", "-c", program],
+        {**os.environ, "TERM": "xterm-256color", "HOME": workspace, "XDG_DATA_HOME": str(data_home)},
         [(b"Enter sends", b"/council history\r"), (b"Space marks", b" "), (b"1 marked", b"\x1b[B "),
          (b"[x] Advisory \xc2\xb7 Should we expand first?", b"d"),
          ((b"Compare council decisions", b"Question", b"different", b"private objection"), b"\x1b"),
