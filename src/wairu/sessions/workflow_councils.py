@@ -28,6 +28,7 @@ from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
 from wairu.sessions.council_text_recovery import recover_council_replies, workflow_retry_requests
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.participant_engine import AdviceReplayConflict
+from wairu.sessions.recorded_provider import batch_provider_checkpoints
 from wairu.sessions.spending import (
     BUDGET_ADMISSION_BUSY, BudgetLedger, council_budget_output_limit, require_guarded_chat, valid_budget_denial,
     workspace_funds_changed,
@@ -121,11 +122,16 @@ def enroll_council(client, ledger, preset, runtime, budget: str, *, live_efforts
     defaults = load_default_config()["wairu"]["council"]
     max_seats = settings.get("workflow_max_seats", defaults["workflow_max_seats"])
     seat_seconds = settings.get("workflow_seat_seconds", defaults["workflow_seat_seconds"])
+    batch_size = settings.get("provider_checkpoint_batch_size", defaults["provider_checkpoint_batch_size"])
     wait_setting = "workflow_wait_for_peer_reservations"
     wait_for_peers = settings.get(wait_setting, defaults[wait_setting])
     if type(wait_for_peers) is not bool:
         raise ValueError(f"[wairu.council] {wait_setting} must be a boolean")
-    for name, value in (("workflow_max_seats", max_seats), ("workflow_seat_seconds", seat_seconds)):
+    for name, value in (
+        ("workflow_max_seats", max_seats),
+        ("workflow_seat_seconds", seat_seconds),
+        ("provider_checkpoint_batch_size", batch_size),
+    ):
         if type(value) is not int or value < 1:
             raise ValueError(f"[wairu.council] {name} must be a positive integer")
     if len(preset.seats) > max_seats:
@@ -182,6 +188,7 @@ def enroll_council(client, ledger, preset, runtime, budget: str, *, live_efforts
         "prompts_sha256": reviewer_prompts_digest(system, facilitator_prompt),
         "seat_seconds": seat_seconds,
         "wait_for_peer_reservations": wait_for_peers,
+        "provider_checkpoint_batch_size": batch_size,
     }
 
 
@@ -281,6 +288,7 @@ async def run_council(
     )
     authority = request["council"]
     roster = authority["roster"]
+    batch_size = authority.get("provider_checkpoint_batch_size")
     required = request.get("require_recommendation") is True
     with writer.claim():
         previous = await asyncio.to_thread(_load, writer, effect)
@@ -325,7 +333,9 @@ async def run_council(
                     retry_request = None
         try:
             capture_options = {"workspace": writer.workspace} if isinstance(capture, CouncilCapture) else {}
-            async with capture(call_id, **capture_options) if capture else nullcontext() as trace:
+            capture_scope = capture(call_id, **capture_options) if capture else nullcontext()
+            checkpoints = batch_provider_checkpoints(writer.journal, batch_size) if batch_size is not None else nullcontext()
+            async with capture_scope as trace, checkpoints:
                 if trace is not None:
                     await asyncio.to_thread(index_workflow_council_capture, writer, effect, trace)
                 if sealed:
@@ -365,6 +375,7 @@ async def run_council(
                         workflow_effect=effect,
                         item_budget_nusd=request.get("item", {}).get("max_spend_nusd"),
                         wait_for_peer_reservations=authority.get("wait_for_peer_reservations", False),
+                        provider_checkpoint_batch_size=batch_size,
                         trace=trace,
                         **({} if previous else roster.get("generation_policy", {})),
                         **request["arguments"],

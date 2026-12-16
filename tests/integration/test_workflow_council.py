@@ -48,6 +48,10 @@ from wairu.sessions.journal import JournalWriter
 record = JournalWriter.record
 async def interrupt(self, command, kind, body, **kwargs):
     cut = os.getenv("COUNCIL_CUT")
+    if (batch_size := os.getenv("COUNCIL_EXPECT_CHECKPOINT_BATCH")) and kind == "seat.returned":
+        from wairu.sessions.recorded_provider import _checkpoint_batch
+
+        assert _checkpoint_batch.get().limit == int(batch_size)
     if (
         (cut == "before_seal" and kind == "round.sealed" and body["round"] == 2)
         or (cut == "before_memo" and kind == "council.closed")
@@ -821,8 +825,9 @@ def test_workflow_council_keeps_the_approved_decision_and_output_policy(
         config = Path(flags[1])
         with config.open("a") as profile:
             profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n')
+            profile.write('[wairu.council]\nprovider_checkpoint_batch_size=4\n')
             if requested is not None:
-                profile.write('[wairu.council]\nmax_output_tokens=9000\n')
+                profile.write('max_output_tokens=9000\n')
             if wide:
                 profile.write('workflow_max_seats=19\nworkflow_seat_seconds=125\nmax_parallel=5\n')
             models = (fixture.MODEL, "deepseek-chat")
@@ -847,6 +852,7 @@ def test_workflow_council_keeps_the_approved_decision_and_output_policy(
         assert roster["output_token_limit"] == (requested or 15000)
         assert roster["generation_policy"]["count_reasoning_tokens"] is False
         assert plan["council"]["seat_seconds"] == expected_timeout
+        assert plan["council"]["provider_checkpoint_batch_size"] == 4
         assert roster.get("max_parallel", 3) == expected_parallel
         assert roster["max_model_calls"] == seat_count
         run = cli("workflow", "open", *options, "--expect", plan["sha256"])["id"]
@@ -855,13 +861,17 @@ def test_workflow_council_keeps_the_approved_decision_and_output_policy(
         assert offered["request"].get("require_recommendation", False) is required
         cli("workflow", "decide", run, offered["approval"], "approve")
         profile = config.read_text()
-        settings = "[wairu.council]\nmax_output_tokens=9000\n"
+        settings = "[wairu.council]\nprovider_checkpoint_batch_size=4\n"
+        if requested is not None:
+            settings += "max_output_tokens=9000\n"
         if wide:
             settings += (f"workflow_max_seats={20 if seat_count == 20 else 19}\n"
                          "workflow_seat_seconds=125\nmax_parallel=5\n")
         config.write_text(profile.replace(settings, "") + "\n[wairu.council]\nmax_output_tokens=1111\n"
                           "count_reasoning_tokens=true\nworkflow_max_seats=2\nworkflow_seat_seconds=1\n"
-                          "max_parallel=1\nworkflow_wait_for_peer_reservations=false\n")
+                          "max_parallel=1\nworkflow_wait_for_peer_reservations=false\n"
+                          "provider_checkpoint_batch_size=1\n")
+        env["COUNCIL_EXPECT_CHECKPOINT_BATCH"] = "4"
         cli("workflow", "run", run, binary=harness, expected=-signal.SIGKILL, cut="after_memo")
         assert len(script.requests) == seat_count and not script.failures
         if wide and not tight:
@@ -901,6 +911,7 @@ def test_workflow_council_keeps_the_approved_decision_and_output_policy(
     journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
     events = list(journal.replay(str(workspace), "council", offered["call_id"]))
     assert events[0]["body"]["seat_seconds"] == expected_timeout
+    assert events[0]["body"]["provider_checkpoint_batch_size"] == 4
     if tight:
         assert events[0]["body"]["wait_for_peer_reservations"] is True
     assert sum(event["kind"] == "council.closed" for event in events) == 1
