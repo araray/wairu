@@ -463,6 +463,88 @@ def test_explicit_storage_failure_precedes_provider_credentials(tmp_path, monkey
         assert "credential_required" not in payload
 
 
+@pytest.mark.parametrize("surface", ["classic", "text", "json", "jsonl"])
+def test_routing_startup_reports_the_field_without_its_value(tmp_path, monkeypatch, surface):
+    from llmcore.exceptions import ConfigError
+    from llmcore.routing.settings import RoutingSettings
+
+    invalid_cooldown = "fixture-private-invalid-cooldown"
+    inputs = {"routing.cooldowns": {"rate_limit": invalid_cooldown}}
+    field = "routing.cooldowns.rate_limit"
+    # Older supported llmcore builds identify the stage only.
+    with pytest.raises((ConfigError, ValueError)) as routing_error:
+        RoutingSettings.from_config(inputs.get)
+    has_field = field in getattr(routing_error.value, "fields", ())
+    with replacement.serve(script := Script()) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="analysis", name="analysis",
+                                 adapter="openai", model="gpt-4.1-mini")
+        config.write_text(config.read_text() + f'\n[routing.cooldowns]\nrate_limit="{invalid_cooldown}"\n')
+        command = [sys.executable, "-B", "-c", "from wairu.cli.main import main; main()",
+                   "--debug", "--config", str(config)]
+        if surface == "classic":
+            command += ["run", "--no-tui", "--provider", "analysis", "--model", "gpt-4.1-mini"]
+        else:
+            command += ["-p", "Say hello.", "--provider", "analysis", "--engine", "lite",
+                        "--output-format", surface, "--record-turn"]
+        result = subprocess.run(command, input="/quit\n" if surface == "classic" else "", capture_output=True,
+                                text=True, timeout=30)
+        output = result.stdout + result.stderr
+        assert result.returncode == (0 if surface == "classic" else 3), output
+        assert invalid_cooldown not in output
+        assert "Could not initialize routing. Check [routing]" in " ".join(output.split())
+        assert (field in output) is has_field
+        log = tmp_path / "data" / "wairu" / "logs" / "wairu.log"
+        assert invalid_cooldown not in log.read_text(encoding="utf-8")
+        assert not script.requests and not script.failures
+        journal = default_journal()
+        if journal.path.exists():
+            assert not journal.streams(str(tmp_path.resolve()), "coding")
+        if surface in {"json", "jsonl"}:
+            payload = json.loads(result.stdout.splitlines()[-1])
+            assert payload["state"] == ("startup_configuration_invalid" if has_field else "startup_component_unavailable")
+            assert payload["stage"] == "routing"
+            assert payload.get("config_fields", []) == ([field] if has_field else [])
+            assert "turn_id" not in payload and "credential_required" not in payload
+        if surface == "jsonl":
+            config.write_text(config.read_text().replace(f'"{invalid_cooldown}"', "20.0"))
+            retried = subprocess.run(command, input="", capture_output=True, text=True, timeout=30)
+            assert retried.returncode == 0, retried.stdout + retried.stderr
+            assert "Wairu route verified." in retried.stdout and len(script.requests) == 1
+
+
+@pytest.mark.parametrize("fault", ["unreadable-dotenv", "unclassified"])
+def test_headless_bootstrap_failures_produce_safe_final_events(tmp_path, monkeypatch, fault):
+    config = setup_workspace(tmp_path, monkeypatch, "http://127.0.0.1:1", startup="analysis",
+                             name="analysis", adapter="openai", model="gpt-4.1-mini")
+    marker = "fixture-private-bootstrap-detail"
+    bootstrap = "from wairu.cli.main import main; main()"
+    options = []
+    if fault == "unreadable-dotenv":
+        monkeypatch.delenv("WAIRU_PICKER_FIXTURE_KEY")
+        options = ["--key-from-dotenv", str(tmp_path / marker), "WAIRU_PICKER_FIXTURE_KEY"]
+        expected_state = "provider_credential_source_unavailable"
+        expected_detail = "Unable to read the selected dotenv file."
+    else:
+        bootstrap = (
+            "from wairu.cli.commands import print_cmd\n"
+            f"async def fail(*args, **kwargs): raise OSError({marker!r})\n"
+            "print_cmd._create_llmcore = fail\n" + bootstrap
+        )
+        expected_state = "provider_unavailable"
+        expected_detail = "Could not start llmcore."
+    result = subprocess.run([
+        sys.executable, "-B", "-c", bootstrap, "--debug", "--config", str(config), "--provider", "analysis",
+        "-p", "Say hello.", "--engine", "lite", "--output-format", "jsonl", "--record-turn", *options,
+    ], input="", capture_output=True, text=True, timeout=30)
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert marker not in result.stdout + result.stderr
+    log = tmp_path / "data" / "wairu" / "logs" / "wairu.log"
+    assert marker not in log.read_text(encoding="utf-8")
+    payload = json.loads(result.stdout.splitlines()[-1])
+    assert payload["state"] == expected_state and expected_detail in payload["detail"]
+    assert "turn_id" not in payload and "credential_required" not in payload
+
+
 @pytest.mark.parametrize(("record", "drift", "adapter"), [
     (False, False, "deepseek"), (True, False, "deepseek"), (True, True, "deepseek"), (True, False, "gpuai"),
 ], ids=["interactive", "recorded", "changed-destination", "gpuai-tariff"])

@@ -63,6 +63,7 @@ from wairu.sessions.stream_idle import (
 )
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.plugins.mcp_bridge import build_mcp_sources, load_mcp_config
+from wairu.provider_status import llmcore_startup_diagnostic
 from wairu.repl.model_catalog import EFFORTS, provider_config_scope
 from wairu.repl.route_picker import parse_launch_model
 from wairu.repl.startup_route import (
@@ -1547,7 +1548,6 @@ async def _run_headless(
     # provider-unavailable condition.
     runtime = await asyncio.to_thread(build_grimoire_runtime, grimoire_config or {})
 
-    startup_error = None
     try:
         llmcore = await _create_llmcore(
             config, provider, model, **runtime.llmcore_options(),
@@ -1563,21 +1563,26 @@ async def _run_headless(
             fields = {"state": "provider_dependency_missing", "dependency_required": exc.dependency, "detail": str(exc)}
             _report_headless_provider_failure(fields, output_format, stream, receipts)
         else:
-            print(f"Error: {exc}", file=sys.stderr)
+            fields = {"state": "provider_unavailable", "detail": str(exc)}
+            _report_headless_provider_failure(fields, output_format, stream, receipts)
         return EXIT_PROVIDER_UNAVAILABLE
     except CredentialError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        fields = {"state": "provider_credential_source_unavailable", "detail": str(exc)}
+        _report_headless_provider_failure(fields, output_format, stream, receipts)
         return EXIT_PROVIDER_UNAVAILABLE
     except Exception as exc:
-        from wairu.provider_status import storage_startup_issue
-
-        if detail := storage_startup_issue(exc):
-            _report_headless_provider_failure({"state": "storage_unavailable", "detail": detail}, output_format, stream, receipts)
-            return EXIT_PROVIDER_UNAVAILABLE
-        llmcore, startup_error = None, exc
+        fields = llmcore_startup_diagnostic(exc)
+        if fields is None:
+            logger.debug("Headless bootstrap failed (%s)", type(exc).__name__)
+            fields = {"state": "provider_unavailable",
+                      "detail": "Could not start llmcore. Check the installation and the selected profile."}
+        _report_headless_provider_failure(fields, output_format, stream, receipts)
+        return EXIT_PROVIDER_UNAVAILABLE
     if llmcore is None:
         if key_from_dotenv is not None:
-            print("Error: Unable to initialize the selected provider with its dotenv key.", file=sys.stderr)
+            fields = {"state": "provider_unavailable",
+                      "detail": "Unable to initialize the selected provider with its dotenv key."}
+            _report_headless_provider_failure(fields, output_format, stream, receipts)
             return EXIT_PROVIDER_UNAVAILABLE
         from wairu.credentials import missing_provider_credential
 
@@ -1588,8 +1593,9 @@ async def _run_headless(
         if requirement:
             _report_missing_headless_key(requirement, output_format, stream, receipts)
         else:
-            detail = f": {startup_error}" if startup_error else ""
-            print(f"Error: llmcore/provider unavailable{detail}", file=sys.stderr)
+            fields = {"state": "provider_unavailable",
+                      "detail": "Could not start llmcore. Check the installation and the selected profile."}
+            _report_headless_provider_failure(fields, output_format, stream, receipts)
         return EXIT_PROVIDER_UNAVAILABLE
 
     # F3: session_start fires once at init, matching the REPL/fly seams

@@ -19,6 +19,20 @@ from wairu.credentials import (
 from wairu.repl.model_catalog import MODEL_ID, catalog_status, format_catalog_status
 
 
+_INITIALIZATION_COMPONENTS = {
+    "configuration": ("configuration", "Check the effective profile with `wairu config validate`."),
+    "storage": ("storage", "Check the configured session and vector backends and their dependencies."),
+    "search": ("search", "Check the configured search providers and their dependencies."),
+    "media": ("media", "Check the media settings and their provider configuration."),
+    "runtimes": ("runtimes", "Check the runtime settings and their dependencies."),
+    "routing": ("routing", "Check [routing] in the effective profile."),
+    "sessions": ("sessions", "Check the configured session storage backend."),
+    "embedding": ("embeddings", "Check the configured embedding backend and its dependencies."),
+    "memory": ("memory", "Check the memory and embedding settings in the effective profile."),
+    "grimoire": ("Grimoire", "Check the configured Grimoire packs and overlays."),
+}
+
+
 def _model_id(value):
     if (isinstance(value, str) and len(value) <= 256 and value != "default"
             and value.isprintable() and MODEL_ID.fullmatch(value) and "://" not in value):
@@ -31,16 +45,29 @@ def _route(provider, model):
     return {"provider": provider, "model": _model_id(model)} if provider else None
 
 
-def storage_startup_issue(failure: BaseException) -> str | None:
-    """Describe storage initialization failures without exposing backend settings."""
+def llmcore_startup_diagnostic(failure: BaseException) -> dict | None:
+    """Describe a known initialization stage using only schema metadata."""
     try:
         from llmcore.exceptions import InitializationError
     except ImportError:
         return None
 
-    if isinstance(failure, InitializationError) and failure.stage == "storage":
-        return "Could not initialize storage. Check the configured session and vector backends and their dependencies."
-    return None
+    if not isinstance(failure, InitializationError) or failure.stage not in _INITIALIZATION_COMPONENTS:
+        return None
+
+    stage = failure.stage
+    component, advice = _INITIALIZATION_COMPONENTS[stage]
+    fields = list(failure.fields)
+    detail = f"Could not initialize {component}. {advice}"
+    if fields:
+        detail += f" Review {', '.join(fields)}."
+    if stage == "storage":
+        state = "storage_unavailable"
+    elif fields or stage == "configuration":
+        state = "startup_configuration_invalid"
+    else:
+        state = "startup_component_unavailable"
+    return {"state": state, "stage": stage, "detail": detail, **({"config_fields": fields} if fields else {})}
 
 
 def provider_startup_issue(session, provider: str | None, failure: BaseException) -> str:
@@ -49,8 +76,8 @@ def provider_startup_issue(session, provider: str | None, failure: BaseException
         return format_missing_provider_credential(failure.requirement)
     if dependency := provider_dependency_failure(failure):
         return str(dependency)
-    if storage := storage_startup_issue(failure):
-        return storage
+    if diagnostic := llmcore_startup_diagnostic(failure):
+        return diagnostic["detail"]
     try:
         from llmcore.providers.manager import PROVIDER_MAP
     except ImportError:
