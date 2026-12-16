@@ -149,7 +149,7 @@ def _write(config_path, selection):
 
 
 def _write_route(journal, stream, workspace, parent, category, body, *, initial=None):
-    with journal.transaction(write=True) as db:
+    with journal.write_receipts() as db:
         row = _latest(db, stream, workspace, parent, category)
         if (json.loads(row["body"]) if row is not None else {}) == body:
             return

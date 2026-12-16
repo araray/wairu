@@ -239,6 +239,7 @@ async def test_retained_wal_keeps_an_idle_connection_without_pinning_a_snapshot(
 @pytest.mark.asyncio
 async def test_retained_append_connection_is_reused_and_closed_after_a_rejected_write(tmp_path):
     journal = SessionJournal(tmp_path)
+    same_file = SessionJournal(tmp_path)
     connections = []
 
     def inspect(db):
@@ -252,7 +253,7 @@ async def test_retained_append_connection_is_reused_and_closed_after_a_rejected_
 
     async with journal.retain_wal():
         assert await journal.run_write(append, journal, before_insert=inspect) == 1
-        assert await journal.run_write(append, journal, command="next", expected_tail=1, before_insert=inspect) == 2
+        assert await same_file.run_write(append, same_file, command="next", expected_tail=1, before_insert=inspect) == 2
         assert connections[0] is connections[1]
         with pytest.raises(JournalConflict, match="fixture rejected"):
             await journal.run_write(append, journal, stream="rejected", before_insert=reject)
@@ -264,6 +265,20 @@ async def test_retained_append_connection_is_reused_and_closed_after_a_rejected_
         assert [stream["id"] for stream in journal.streams("repo", "swarm")] == ["batch"]
     with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
         connections[3].execute("SELECT 1")
+
+
+@pytest.mark.asyncio
+async def test_wal_opt_out_uses_an_independent_writer_inside_a_retained_scope(tmp_path):
+    journal = SessionJournal(tmp_path)
+    same_file = SessionJournal(tmp_path)
+    async with journal.retain_wal():
+        with journal.write_receipts() as original:
+            pass
+        async with same_file.retain_wal(enabled=False):
+            with same_file.write_receipts() as opted_out:
+                assert opted_out is not original
+        with same_file.write_receipts() as restored:
+            assert restored is original
 
 
 def test_sync_retention_spans_async_phases_and_reuses_the_idle_connection(tmp_path, monkeypatch):

@@ -57,6 +57,7 @@ class _ReadyConversation:
     fresh: FreshConversation | None
     welcome: bool
     remember_reloaded_route: bool
+    keep_journal_open: bool
 
 
 async def _discard_conversation(session: REPLSession) -> None:
@@ -906,10 +907,13 @@ async def _prepare_interactive(
                 repl_session.listed_effort_required = fresh.listed_effort_required
             if fresh.persona is None and repl_session.active_persona is not None:
                 repl_session.clear_persona()
+        from wairu.sessions.tool_dispatch import keep_coding_journal_open_from_config
+
         return _ReadyConversation(
             repl_session, notices, "avui" if launch_avui else "textual" if launch_textual else "classic",
             resume_draft, fresh, display_after_initialize or staging,
             bool(fresh and fresh.reloading and launch_effort is not None and not repl_session.needs_model_selection),
+            keep_coding_journal_open_from_config(early_config.get("wairu", {}).get("protocol")),
         )
     except BaseException:
         await _discard_conversation(repl_session)
@@ -918,6 +922,7 @@ async def _prepare_interactive(
 
 async def _run_interactive(*, prepared=None, prepare_reload=None, **options) -> SessionSelection | FreshConversation | None:
     from wairu import __version__
+    from wairu.sessions.journal import default_journal
 
     ready = prepared or await _prepare_interactive(**options)
     session = ready.session
@@ -936,33 +941,34 @@ async def _run_interactive(*, prepared=None, prepare_reload=None, **options) -> 
                 console.print(Text(notice, style="yellow"))
             if fresh is not None and fresh.reloading:
                 console.print("Reloaded profile for this conversation.")
-        if ready.remember_reloaded_route:
-            from wairu.repl.route_picker import current_route
+        async with default_journal().retain_wal(enabled=ready.keep_journal_open):
+            if ready.remember_reloaded_route:
+                from wairu.repl.route_picker import current_route
 
-            await session.remember_route(current_route(session))
-        draft = {"draft": ready.draft} if ready.draft else {}
-        if ready.backend == "avui":
-            from wairu.tui.avui_app import WairuAvui
+                await session.remember_route(current_route(session))
+            draft = {"draft": ready.draft} if ready.draft else {}
+            if ready.backend == "avui":
+                from wairu.tui.avui_app import WairuAvui
 
-            av = WairuAvui(session)
-            for notice in ready.notices:
-                av.system(escape(notice))
-            if fresh is not None:
-                if fresh.reloading:
-                    report = "Reloaded profile for this conversation."
-                else:
-                    action = "Opened the rewound branch." if fresh.target_session else "Started a fresh conversation."
-                    report = f"{action} Previous session {fresh.previous_session} is saved."
-                    if fresh.pending_turn is not None:
-                        report += f" Pending turn {fresh.pending_turn} remains with that session."
-                av.system(escape(report))
-            await av.run(**draft)
-        elif ready.backend == "textual":
-            from wairu.tui.textual_app import run_textual_app
+                av = WairuAvui(session)
+                for notice in ready.notices:
+                    av.system(escape(notice))
+                if fresh is not None:
+                    if fresh.reloading:
+                        report = "Reloaded profile for this conversation."
+                    else:
+                        action = "Opened the rewound branch." if fresh.target_session else "Started a fresh conversation."
+                        report = f"{action} Previous session {fresh.previous_session} is saved."
+                        if fresh.pending_turn is not None:
+                            report += f" Pending turn {fresh.pending_turn} remains with that session."
+                    av.system(escape(report))
+                await av.run(**draft)
+            elif ready.backend == "textual":
+                from wairu.tui.textual_app import run_textual_app
 
-            await run_textual_app(session)
-        else:
-            await session.run(**draft)
+                await run_textual_app(session)
+            else:
+                await session.run(**draft)
         return session.fresh_conversation or session.session_selection
     except ConfigurationError as exc:
         display_error(f"Configuration error: {exc}")

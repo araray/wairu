@@ -35,7 +35,7 @@ _writer_locks = WeakValueDictionary()
 _writer_locks_guard = threading.Lock()
 _async_writer_locks = WeakKeyDictionary()
 _append_batch: ContextVar[_AppendBatch | None] = ContextVar("journal_append_batch", default=None)
-_retained_wals: ContextVar[dict[SessionJournal, _RetainedWal] | None] = ContextVar("journal_retained_wals", default=None)
+_retained_wals: ContextVar[dict[Path, _RetainedWal] | None] = ContextVar("journal_retained_wals", default=None)
 
 
 def _local_writer_lock(path: Path):
@@ -319,12 +319,22 @@ class SessionJournal:
     @contextmanager
     def _wal_scope(self, enabled: bool) -> Iterator[_RetainedWal | None]:
         scopes = _retained_wals.get() or {}
-        current = scopes.get(self)
+        path = self.path.absolute()
+        current = scopes.get(path)
+        if current is not None and not enabled:
+            isolated = scopes.copy()
+            del isolated[path]
+            token = _retained_wals.set(isolated)
+            try:
+                yield None
+            finally:
+                _retained_wals.reset(token)
+            return
         if not enabled or (current is not None and current.active):
             yield None
             return
         retention = _RetainedWal(self._idle_wal_connection)
-        token = _retained_wals.set({**scopes, self: retention})
+        token = _retained_wals.set({**scopes, path: retention})
         try:
             yield retention
         finally:
@@ -361,7 +371,7 @@ class SessionJournal:
     def write_receipts(self, *, timeout: float | None = None) -> AbstractContextManager[sqlite3.Connection]:
         """Commit internal receipts that leave the connection settings intact."""
         scopes = _retained_wals.get()
-        if timeout is None and scopes is not None and self in scopes:
+        if timeout is None and scopes is not None and self.path.absolute() in scopes:
             return self.transaction(write=True, _reuse_writer=True)
         return self.transaction(write=True, timeout=timeout)
 
@@ -382,7 +392,7 @@ class SessionJournal:
                 metadata = _create_private_database(self.path)
                 initially_empty = metadata.st_size == 0
                 scopes = _retained_wals.get()
-                retention = scopes.get(self) if scopes is not None else None
+                retention = scopes.get(self.path.absolute()) if scopes is not None else None
                 writer_scope = retention if _reuse_writer and default_caller else None
                 identity = (metadata.st_dev, metadata.st_ino)
                 db = self._acquire_write_transaction(
