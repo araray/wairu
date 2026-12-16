@@ -158,7 +158,7 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
         launch = [*argv, "run", "--session", "owner", "--trace-dir", str(captures), "--trace-http"]
         if backend == "native" and not fault:
             launch.extend(("--trace-context", "--trace-http-bodies", "5"))
-        with Peer(launch, env, workspace, 90, tmp_path / "before.log") as peer:
+        with Peer(launch, env, workspace, 90, tmp_path / "before.log", screen=True) as peer:
             peer.terminal(b"Enter sends")
             if use_picker:
                 peer.send(b"/model openrouter:\r")
@@ -220,15 +220,15 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                     assert pending["receipts"]["approval_request"] > response["host"]["outcome_sequence"]
                     assert "opaque-fixture-" not in wire.stdout and "quote.py" not in wire.stdout
                 peer.send(b"/usage last\r")
-                peer.terminal("Provider-reported fees · $0.000025 USD · 2/2 reported".encode())
+                peer.visible("Usage", "Provider-reported fees · $0.000025 USD · 2/2 reported")
                 peer.send(b"/status\r")
-                # The redraw may retain the label's existing terminal cells.
-                peer.terminal(f"{provider}:{MODEL} · effort {effort}".encode())
-                peer.terminal("This run · token sources · 2 provider-reported".encode())
-                peer.terminal("This run · cache read · 24 tokens · 2/2 calls · 60.0% of input where known".encode())
-                # AVUI can reuse the existing cells at the end of a line on redraw.
-                peer.terminal("This run · reasoning output · 4 tokens within output · 2/2".encode())
-                peer.terminal("This run · provider-reported fees · $0.000025 USD · 2/2 reported".encode())
+                peer.visible(
+                    f"{provider}:{MODEL} · effort {effort}",
+                    "This run · token sources · 2 provider-reported",
+                    "This run · cache read · 24 tokens · 2/2 calls · 60.0% of input where known",
+                    "This run · reasoning output · 4 tokens within output · 2/2",
+                    "This run · provider-reported fees · $0.000025 USD · 2/2 reported",
+                )
                 peer.kill()
             assert (workspace / "quote.py").read_text() == replacement.ORIGINAL and not executions.exists()
             assert len(script.requests) == 2

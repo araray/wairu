@@ -4446,8 +4446,18 @@ class WairuAvui:
                     observed += f" · {tally.unmetered_calls} unmetered"
                 rows.append(("Prompt prediction · this run", observed))
                 rows.append(("Prediction budget · USD", await budget_balance(prediction.budget)))
-            # Transcript blocks follow the bottom. Keep the outcome visible with long reports.
-            if self.streaming_block is None and not self._owns_live_report(owner):
+            live = self._owns_live_report(owner)
+            if live and (not scope or (token == "usage" and len(scope) == 1 and scope[0].casefold() in {"run", "last"})):
+                labels = {name for name, _ in rows}
+                priority = {name: order for order, name in enumerate((
+                    "Activity", "Recorded route" if "Recorded route" in labels else "Model route",
+                    "Provider-reported fees", "This run · provider-reported fees", "Current turn · provider-reported fees",
+                    "Recorded input / output", "This run · token sources", "This run · cache read", "This run · reasoning output",
+                    "This run · input / output", "This run · Darwin input / output", "Model requests",
+                ))}
+                rows.sort(key=lambda row: priority.get(row[0], len(priority)))
+            elif self.streaming_block is None and not live:
+                # Transcript blocks follow the bottom of the report.
                 summary_labels = {
                     "Local tool calls", "Tool round limit", "Tool stop", "Shell feedback offload", "File feedback offload",
                 }
