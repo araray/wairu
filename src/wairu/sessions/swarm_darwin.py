@@ -1656,11 +1656,11 @@ async def run_darwin_worker(dispatcher, receipts):
                 or scope.git_source != expected.get("git")):
             raise UnsettledTurn("tool_denied", "The approved Darwin review reader or file revision changed")
     active_tools = _TOOLS
-    archive = None
+    read_archive = None
     if binding.get("recall_source_reads"):
-        archive = dispatcher._saved_text_reader(receipts, entries, archive=READ_WORKER_HISTORY)
-        if archive is not None:
-            entries.append((archive.definition(), None))
+        read_archive = dispatcher._saved_text_reader(receipts, entries, archive=READ_WORKER_HISTORY)
+        if read_archive is not None:
+            entries.append((read_archive.definition(), None))
             active_tools |= {READ_WORKER_HISTORY}
     tools = convert_tools_to_llmcore([
         td for td, _ in entries if td.name in active_tools and dispatcher._is_tool_allowed(td.name)
@@ -1981,7 +1981,8 @@ async def run_darwin_worker(dispatcher, receipts):
             saved = receipts.results.get(receipts.call_key(step, proposal["id"]), {}).get("result")
             if saved and saved["success"]:
                 try:
-                    if archive is None or await archive.read_before(step, **proposal["arguments"]) != saved["result"]:
+                    if (read_archive is None
+                            or await read_archive.read_before(step, **proposal["arguments"]) != saved["result"]):
                         raise ValueError("The archived source scope changed")
                 except (OSError, ValueError) as exc:
                     local_failure = UnsettledTurn("worker_source_changed", str(exc))
