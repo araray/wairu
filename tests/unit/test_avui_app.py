@@ -471,9 +471,15 @@ async def test_ctrl_c_copies_selected_draft_then_stops_the_turn_and_confirms_qui
         await run
 
 
-async def test_composer_can_submit_review_and_decide_exact_pending_request():
+async def test_composer_can_submit_review_and_decide_exact_pending_request(monkeypatch):
     from avui.runtime import EventEmitter, VirtualClock
 
+    from wairu.repl import swarm_launch
+
+    async def fail_swarm_inspection(*args):
+        raise RuntimeError("private fixture provider detail")
+
+    monkeypatch.setattr(swarm_launch, "operator_swarm_command", fail_swarm_inspection)
     backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
     session = ReviewSession()
     host = WairuAvui(session, backend)
@@ -496,6 +502,11 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
         await submit("/swarm status")
         await wait_for(lambda: "Local swarm unavailable." in backend.plain_text())
         assert not host.pending.done()
+        pending = host.pending
+        await submit("/swarm list")
+        await wait_for(lambda: "/swarm list stopped unexpectedly (RuntimeError)" in backend.plain_text())
+        assert "private fixture provider detail" not in backend.plain_text()
+        assert host.pending is pending and not pending.done()
         await submit("/allow 99")
         await wait_for(lambda: not host.composer.submission_pending)
         assert not host.pending.done()

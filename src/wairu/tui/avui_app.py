@@ -4072,9 +4072,9 @@ class WairuAvui:
             self.notices.announce("Swarm brief added to draft · Enter sends")
 
     async def _operator_swarm(self, action: str, args: str) -> None:
-        from wairu.repl.swarm_launch import OperatorSwarmLaunch, operator_swarm_command
-
         try:
+            from wairu.repl.swarm_launch import OperatorSwarmLaunch, operator_swarm_command
+
             if action == "assignment":
                 await self._open_swarm_assignment(args)
                 return
@@ -4105,6 +4105,8 @@ class WairuAvui:
                 report = await operator_swarm_command(self.session, action, args)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self._show_report(str(exc), TranscriptStatus.FAILED)
+        except Exception as exc:
+            self._show_report(f"/swarm {action} stopped unexpectedly ({type(exc).__name__}).", TranscriptStatus.FAILED)
         else:
             self._show_report(report)
 
