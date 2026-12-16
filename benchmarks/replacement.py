@@ -463,9 +463,12 @@ def serve(script, *, responses=None, messages=None, tokenize=None, catalog=None,
                 if responses_request:
                     response = responses(body, answer)
                 elif chat_completions:
-                    if fragment_tools and not isinstance(answer, str) and body.get("stream") is not True:
-                        raise ValueError("The fragmented-tool trial requires streamed Chat Completions")
-                    response = completion(body, answer, fragment_tools=fragment_tools)
+                    if fragment_tools:
+                        if not isinstance(answer, str) and body.get("stream") is not True:
+                            raise ValueError("The fragmented-tool trial requires streamed Chat Completions")
+                        response = completion(body, answer, fragment_tools=True)
+                    else:
+                        response = completion(body, answer)
                 else:
                     response = (messages(body, answer) if messages is not None else
                                 messages_response(answer, fragment_tools=fragment_tools))
