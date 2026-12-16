@@ -2229,8 +2229,13 @@ async def test_steer_pinned_worker_after_file_read_with_shared_budget(pinned_rou
         await client.close()
 
 
-@pytest.mark.parametrize("retain", [True, False], ids=["default", "opt-out"])
-async def test_guarded_worker_retains_delivered_steering_outside_trimmed_history(pinned_routes, monkeypatch, retain):
+@pytest.mark.parametrize(
+    ("retain", "missing_request"), [(True, False), (False, False), (True, True)],
+    ids=["default", "opt-out", "missing-request"],
+)
+async def test_guarded_worker_retains_delivered_steering_outside_trimmed_history(
+    pinned_routes, monkeypatch, retain, missing_request,
+):
     from llmcore.memory.manager import MemoryManager
 
     config, calls = pinned_routes
@@ -2295,11 +2300,39 @@ async def test_guarded_worker_retains_delivered_steering_outside_trimmed_history
             assert mandatory.index(first) < mandatory.index(latest)
         member, _ = cli(["swarm", "status", result["batch_id"]])["members"]
         assert [delivery["state"] for delivery in member["messages"]] == ["delivered", "delivered"]
-        continued = await swarm.run(
-            "follow-up", "Inspect {{item}}", ["unrelated fresh review"], member_models=[DEEP],
-            resume_agent_ids={result["members"][0]["agent_id"]: "Continue the comparison with gamma."},
-        )
-        assert continued["ok"], continued
+        journal = swarm.journal
+        sequence = member["messages"][0]["sequence"]
+        before = cli(["budget", "show", budget, "--attempts"])["attempts"]
+        if missing_request:
+            with journal.transaction(write=True) as db:
+                [attempt] = db.execute("SELECT attempt FROM swarm_input_occurrences WHERE message=?", (sequence,)).fetchone()
+                db.execute("UPDATE swarm_input_occurrences SET attempt=0 WHERE message=?", (sequence,))
+        try:
+            continued = await swarm.run(
+                "follow-up", "Inspect {{item}}", ["unrelated fresh review"], member_models=[DEEP],
+                resume_agent_ids={result["members"][0]["agent_id"]: "Continue the comparison with gamma."},
+            )
+            if missing_request:
+                blocked, sibling = continued["members"]
+                assert not blocked["ok"], "The worker dispatched with incomplete operator guidance"
+                assert blocked["error"] == "worker_input_changed: A prior worker instruction could not be verified"
+                assert sibling["ok"] and len(worker_calls()) == 3
+                current = cli(["budget", "show", budget, "--attempts"])
+                assert len(current["attempts"]) == len(before) + 1
+                assert current["attempts"][:len(before)] == before and current["held"] == 0
+        finally:
+            if missing_request:
+                with journal.transaction(write=True) as db:
+                    db.execute("UPDATE swarm_input_occurrences SET attempt=? WHERE message=?", (attempt, sequence))
+        if missing_request:
+            resumed = await swarm.resume(continued["batch_id"], members=[1], generation=1)
+            assert resumed["ok"] and resumed["members"][0]["ok"], resumed
+            assert resumed["members"][0]["agent_id"] == result["members"][0]["agent_id"]
+            after = cli(["budget", "show", budget, "--attempts"])
+            assert after["attempts"][:len(before) + 1] == current["attempts"]
+            assert len(after["attempts"]) == len(before) + 2 and after["held"] == 0
+        else:
+            assert continued["ok"], continued
         assert len(worker_calls()) == 4
         opening = worker_calls()[-1]["messages"]
         assert "Continue the comparison with gamma." in opening[-1]["content"]

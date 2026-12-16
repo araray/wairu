@@ -167,19 +167,20 @@ def earlier_operator_instructions(db, worker, iteration):
     positions.append([worker.batch, worker.member, worker.session, worker.generation])
     fields, join = _cross_peer_fields(db)
     rows = db.execute(
-        f"""SELECT x.*,m.*,o.body AS opening,b.body AS manifest,e.body AS start{fields}
+        f"""SELECT x.*,m.*,o.body AS opening,b.body AS manifest,e.body AS start,
+            json_extract(o.body,'$.llmcore_session_id') AS source_session,
+            json_extract(o.body,'$.prompt') AS source_prompt,
+            json_extract(e.body,'$.step') AS source_step{fields}
             FROM json_each(?) p
             JOIN swarm_input_occurrences x ON x.session=json_extract(p.value,'$[2]')
               AND x.generation<=json_extract(p.value,'$[3]')
             JOIN swarm_messages m ON m.seq=x.message AND m.batch=json_extract(p.value,'$[0]')
               AND m.member=json_extract(p.value,'$[1]') {join}
             JOIN streams s ON s.id=x.turn AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'
-            JOIN events o ON o.stream=x.turn AND o.seq=1 AND o.kind='turn.opened'
-            JOIN events b ON b.stream=m.batch AND b.seq=1 AND b.kind='batch.opened'
-            JOIN events e ON e.stream=x.turn AND e.seq=x.attempt AND e.kind='attempt.started'
-            WHERE x.session=json_extract(o.body,'$.llmcore_session_id')
-            AND (m.batch<>? OR json_extract(o.body,'$.worker.iteration')<?)
-            AND (json_extract(e.body,'$.step')>0 OR json_extract(o.body,'$.prompt')<>'')
+            LEFT JOIN events o ON o.stream=x.turn AND o.seq=1 AND o.kind='turn.opened'
+            LEFT JOIN events b ON b.stream=m.batch AND b.seq=1 AND b.kind='batch.opened'
+            LEFT JOIN events e ON e.stream=x.turn AND e.seq=x.attempt AND e.kind='attempt.started'
+            WHERE (m.batch<>? OR o.body IS NULL OR json_extract(o.body,'$.worker.iteration')<?)
             AND EXISTS(SELECT 1 FROM events c WHERE c.stream=x.turn AND c.kind='turn.closed')
             ORDER BY x.message""",
         (json.dumps(positions), worker.workspace, worker.parent, worker.batch, iteration),
@@ -188,7 +189,12 @@ def earlier_operator_instructions(db, worker, iteration):
     for row in rows:
         if message_source(row):
             continue
+        if row["source_session"] != row["session"]:
+            raise ValueError("A prior worker instruction differs from its source session")
         proof = _original_delivery(db, worker, row)
+        # The source's steering-only assignment belongs to that turn.
+        if row["source_step"] == 0 and row["source_prompt"] == "":
+            continue
         if proof.get("source") or (retained and row["message"] <= retained[-1]["sequence"]):
             raise ValueError("A prior worker instruction differs from its confirmed delivery")
         retained.append({"sequence": row["message"], "text": row["text"]})
