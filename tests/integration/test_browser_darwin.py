@@ -78,7 +78,7 @@ async def test_browser_darwin_renders_timeline_and_answers_then_approves(tmp_pat
                            "repl_questions = true\nrepl_share_questions = true\nrepl_shared_steering = true\n")
         command = [launcher, "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "browser-owner"]
-        with Peer(command, env, workspace, 120, tmp_path / "owner.log") as owner:
+        with Peer(command, env, workspace, 120, tmp_path / "owner.log", screen=True) as owner:
             await asyncio.to_thread(owner.terminal, b"Enter sends")
             owner.send(b"Ask for the label and note, then make the reviewed edit.\r")
             await asyncio.to_thread(owner.terminal, b"Choose a label")
@@ -205,6 +205,7 @@ async def test_browser_darwin_renders_timeline_and_answers_then_approves(tmp_pat
                         await asyncio.to_thread(evaluate, "[...document.querySelectorAll('#approval-detail button')]"
                                                 ".find(b => b.textContent.startsWith('Approve')).click()")
                         await browser_expect(evaluate, "document.querySelector('#notice').innerText.includes('Approval recorded')")
+                        await asyncio.to_thread(owner.visible, "The reviewed edit is complete")
                         await browser_expect(evaluate, "document.querySelector('#records')"
                                              ".innerText.includes('The reviewed edit is complete')")
                         await browser_expect(evaluate, "document.querySelector('#steering-status')"
