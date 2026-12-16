@@ -1,6 +1,5 @@
 """Remove expired bytes independently of the workspace that produced them."""
 
-import json
 import os
 import re
 import sqlite3
@@ -15,10 +14,9 @@ from wairu.sessions.journal import (
     UninitializedJournal,
 )
 from wairu.sessions.tool_artifacts import (
-    _OUTPUT_CATEGORY_PARAMETERS,
-    _TURN_DIRECTORY,
-    OUTPUT_CATEGORIES,
     WorkspaceOutputQuota,
+    _retained_stream_ids,
+    _retained_stream_scopes,
     output_expiry,
 )
 from wairu.sessions.trace_bodies import _ACTIVE_RETRY, _check_private_file, _open_capture_directory
@@ -39,7 +37,7 @@ def _expires(directory_fd):
 
 
 def _inspect(journal, store_fd):
-    streams = [name for name in os.listdir(store_fd) if _TURN_DIRECTORY.fullmatch(name)]
+    streams = _retained_stream_ids(store_fd)
     if not streams:
         return []
 
@@ -47,15 +45,11 @@ def _inspect(journal, store_fd):
         allocations = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_output_allocations'"
         ).fetchone()
-        reserved = "EXISTS (SELECT 1 FROM tool_output_allocations WHERE turn=s.id)" if allocations else "0"
-        # Look up only streams that have retained directories, even in a large journal.
-        rows = db.execute(
-            f"""SELECT s.id, s.workspace, s.category, {reserved} AS reserved
-                FROM json_each(?) AS directory CROSS JOIN streams AS s ON s.id=directory.value
-                WHERE s.category IN ({_OUTPUT_CATEGORY_PARAMETERS}) ORDER BY directory.key""",
-            (json.dumps(streams), *OUTPUT_CATEGORIES),
-        )
-        return [(row["id"], row["workspace"], row["category"], bool(row["reserved"])) for row in rows]
+        rows = _retained_stream_scopes(db, streams, has_allocations=allocations is not None)
+        return [
+            (row["id"], row["workspace"], row["category"], row["reserved_bytes"] is not None)
+            for row in rows
+        ]
 
 
 def _reclaim(journal, store_fd, stream, workspace, category):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
@@ -34,6 +35,36 @@ _TURN_DIRECTORY = re.compile(r"[a-f0-9]{32}")
 PRODUCED_KINDS = ("decision", "media", "research")
 OUTPUT_CATEGORIES = ("coding", "workflow", *PRODUCED_KINDS)
 _OUTPUT_CATEGORY_PARAMETERS = ", ".join("?" for _ in OUTPUT_CATEGORIES)
+
+
+def _retained_stream_ids(directory: Path | int) -> list[str]:
+    return [name for name in os.listdir(directory) if _TURN_DIRECTORY.fullmatch(name)]
+
+
+def _retained_stream_scopes(
+    db: sqlite3.Connection, stream_ids: list[str], *, workspace: str | None = None, has_allocations: bool = True,
+) -> list[sqlite3.Row]:
+    if not stream_ids:
+        return []
+    if has_allocations:
+        allocation_fields = "a.base_bytes, a.reserved_bytes"
+        allocation_join = "LEFT JOIN tool_output_allocations AS a ON a.turn=s.id"
+    else:
+        allocation_fields = "NULL AS base_bytes, NULL AS reserved_bytes"
+        allocation_join = ""
+    workspace_filter = "AND s.workspace=?" if workspace is not None else ""
+    parameters = (json.dumps(stream_ids), *OUTPUT_CATEGORIES)
+    if workspace is not None:
+        parameters += (workspace,)
+    # Drive indexed lookups from the retained directories, preserving their scan order.
+    return db.execute(
+        f"""SELECT s.id, s.workspace, s.category, {allocation_fields}
+            FROM json_each(?) AS directory CROSS JOIN streams AS s ON s.id=directory.value
+            {allocation_join}
+            WHERE s.category IN ({_OUTPUT_CATEGORY_PARAMETERS}) {workspace_filter}
+            ORDER BY directory.key""",
+        parameters,
+    ).fetchall()
 
 
 def _sync_directory(path: Path) -> None:
@@ -199,17 +230,9 @@ class WorkspaceOutputQuota:
         self._prepare(db)
         now = time.time()
         used = current = removed_files = removed_bytes = 0
-        for directory in self.root.iterdir():
-            if not _TURN_DIRECTORY.fullmatch(directory.name):
-                continue
-            scoped = db.execute(
-                "SELECT s.category, a.base_bytes, a.reserved_bytes FROM streams AS s "
-                "LEFT JOIN tool_output_allocations AS a ON a.turn=s.id "
-                f"WHERE s.id=? AND s.workspace=? AND s.category IN ({_OUTPUT_CATEGORY_PARAMETERS})",
-                (directory.name, self.workspace, *OUTPUT_CATEGORIES),
-            ).fetchone()
-            if scoped is None:
-                continue
+        scopes = _retained_stream_scopes(db, _retained_stream_ids(self.root), workspace=self.workspace)
+        for scoped in scopes:
+            directory = self.root / scoped["id"]
             reservation = scoped["reserved_bytes"]
             files = _output_files(directory)
             total = sum(info.st_size for _, info in files)
