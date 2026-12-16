@@ -74,6 +74,7 @@ from wairu.sessions.swarm_retry import (
     admit_retry,
     resumed_fresh_members,
     select_retry_members,
+    settled_context_stop,
     supersede_queued_retries,
     validate_owner_recovery,
     worker_retry_timeout,
@@ -586,9 +587,13 @@ class SwarmReceipts(JournalWriter):
 
 
 def swarm_parent_report(roster, result, *, allow_pending=False):
+    # A validated context stop ends the worker's turn even if the provider
+    # received and definitively rejected the last request.
     unresolved = [member["ordinal"] for member in roster["members"] if (
         member["state"] not in {"completed", "failed", "cancelled", "stop_unconfirmed"}
-        or (member["state"] != "stop_unconfirmed" and (member.get("result") or {}).get("recovery_state"))
+        or (member["state"] != "stop_unconfirmed"
+            and (recovery := (member.get("result") or {}).get("recovery_state"))
+            and not (recovery == "context_recovery_stopped" and settled_context_stop(member)))
     )]
     if unresolved and not allow_pending:
         return None
