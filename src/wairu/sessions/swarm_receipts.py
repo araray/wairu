@@ -831,13 +831,23 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
         if preflight_only and not read_feedback and (worker.engine is not None or last["kind"] != "context.retry.stopped"):
             # Check the request boundary before replaying a guarded worker's journal.
             latest = db.execute(
-                """SELECT kind, EXISTS(SELECT 1 FROM events refusal
+                """SELECT kind,seq,json_extract(body,'$.worker_generation') AS generation,
+                          EXISTS(SELECT 1 FROM events refusal
                            WHERE refusal.stream=events.stream AND refusal.kind='attempt.pool_input_refused') AS pool_refused
                    FROM events WHERE stream=? AND kind IN ('attempt.started','attempt.not_sent')
                    ORDER BY seq DESC LIMIT 1""", (turn.id,),
             ).fetchone()
-            if latest is None or (latest["kind"] != "attempt.not_sent" and not latest["pool_refused"]):
+            if latest is None:
                 return None
+            if latest["kind"] != "attempt.not_sent" and not latest["pool_refused"]:
+                # A staged reply can survive a process cut before any accounting event reaches this turn.
+                generation = latest["generation"]
+                if not (turn.managed_budget_route and last["kind"] in {"attempt.started", "recovery.blocked"}
+                        and type(generation) is int and worker.origin <= generation <= worker.generation
+                        and BudgetLedger(worker.journal, worker.workspace).openrouter_native_request_state_in(
+                            db, worker.budget, worker.owner(generation), turn.id, latest["seq"],
+                        )):
+                    return None
         try:
             turn.load_in(db)
         except (KeyError, TypeError, ValueError):
@@ -858,7 +868,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             return {"dispatch_state": SAVED_CONTEXT_PREFLIGHT, "context_preflight": {
                 "at": turn.last_preflight_sequence, **preflight,
             }}
-        if not preflight_only and turn.pending_openrouter_reply_in(db):
+        if turn.pending_openrouter_reply_in(db):
             return {"dispatch_state": SAVED_ACCOUNTING_REPLY}
         no_send = (turn.provider_no_send_source(db)
                    if turn.provider_retry_eligible or (worker.engine and turn.inflight is not None) else None)
@@ -1130,9 +1140,14 @@ def _mark_pending_guarded_replies(
 ):
     workflow_review = (opened.get("parent_effect") or {}).get("review")
     states = {"failed", "started"} if inspect_interrupted or workflow_review else {"failed"}
-    candidates = [member for member in members if member["state"] in states and not member.get("stop_requested_at")]
+    candidates = [
+        member for member in members
+        if member["state"] in states and not member.get("stop_requested_at")
+        and member.get("dispatch_state") != SAVED_ACCOUNTING_REPLY
+    ]
     if not candidates:
         return
+    ledger = BudgetLedger(journal, workspace)
     with journal.transaction() as db:
         db.execute("BEGIN")
         for member in candidates:
@@ -1151,6 +1166,7 @@ def _mark_pending_guarded_replies(
             if not interrupted and result.get("session_id") != worker.session:
                 continue
             for iteration in count() if interrupted else (iterations - 1,):
+                turn_id = worker.turn_id(iteration)
                 attempt = db.execute(
                     """SELECT tail.kind, json_extract(tail.body,'$.state') AS state, started.seq, started.body,
                               json_extract(tail.body,'$.budget_denial') AS denial,
@@ -1164,7 +1180,7 @@ def _mark_pending_guarded_replies(
                                           'attempt.undispatched_retry','attempt.context_rejected','attempt.not_sent')
                        )
                        WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'""",
-                    (worker.turn_id(iteration), workspace, worker.parent),
+                    (turn_id, workspace, worker.parent),
                 ).fetchone()
                 if attempt is None or attempt["kind"] != "turn.closed":
                     break
@@ -1190,15 +1206,24 @@ def _mark_pending_guarded_replies(
                 denial = json.loads(attempt["denial"]) if attempt["denial"] else None
                 if (attempt["blocked_attempt"] == attempt["seq"] and valid_budget_denial(denial)
                         and denial["scope"] == "workspace"
-                        and not BudgetLedger(journal, workspace).has_admission(db, worker.budget, charge_ids)):
-                    member["budget_wait"] = {"turn_id": worker.turn_id(iteration), "step": step,
+                        and not ledger.has_admission(db, worker.budget, charge_ids)):
+                    member["budget_wait"] = {"turn_id": turn_id, "step": step,
                                              "attempt_sequence": attempt["seq"], "denial": denial}
                     prior = _unconfirmed_worker_retry_inputs(db, worker, iteration, step, attempt["seq"])
                     if prior:
                         member["prior_unconfirmed"] = prior
                 continue
-            if _unconfirmed_worker_charge(db, worker, generation, charge_ids):
-                member["pending_guarded_reply"] = {"generation": generation, "attempt_sequence": attempt["seq"], "step": step}
+            if not _unconfirmed_worker_charge(db, worker, generation, charge_ids):
+                continue
+            # The provider may stage the reply between the two roster reads.
+            if (isinstance(route, MemberRoute) and route.openrouter_quote and ledger.openrouter_native_request_state_in(
+                db, worker.budget, worker.owner(generation), turn_id, attempt["seq"],
+            )):
+                member["dispatch_state"] = SAVED_ACCOUNTING_REPLY
+            else:
+                member["pending_guarded_reply"] = {
+                    "generation": generation, "attempt_sequence": attempt["seq"], "step": step,
+                }
 
 
 def _guarded_peer_protocol(body: dict[str, Any]) -> int | None:

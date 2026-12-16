@@ -243,6 +243,11 @@ def test_managed_openrouter_requires_the_charge_before_a_worktree_edit(
         [choice] = recovery["choices"]
         assert choice["action"] == "resume" and choice["retry_unknown"] is False
         assert "original charge" in recovery["workers"][0]["reason"]
+        assert "pending_guarded_reply" not in recovery["workers"][0]
+        text = invoke("swarm", "recovery", batch, "--member", "2", "--text")
+        assert text.exit_code == 0, text.output
+        assert "original charge" in text.output
+        assert "--retry-unknown" not in text.output and "provider reply unconfirmed" not in text.output
         router_script.pop("unavailable_accounting", None)
 
         resumed = invoke("swarm", "resume", batch, "--generation", "1", "--member", "2")
@@ -720,8 +725,17 @@ def test_managed_worker_adopts_pending_final_with_the_original_read_after_host_l
     batch = stream["id"]
     [original_read] = read_receipts(journal, workspace, batch)
     assert not original_read["confirmation"]
+    [interrupted] = read_swarm(journal, workspace, batch)["members"]
+    assert interrupted["state"] == "started" and interrupted["dispatch_state"] == "saved_accounting_reply"
+    recovery = invoke("swarm", "recovery", batch, "--member", "1")
+    assert recovery.exit_code == 0, recovery.output
+    report = json.loads(recovery.stdout)
+    [choice] = report["choices"]
+    assert choice["action"] == "resume" and choice["retry_unknown"] is False
+    assert "pending_guarded_reply" not in report["workers"][0]
+    assert wire == before["wire"] and accounting == before["accounting"]
 
-    resumed = invoke("swarm", "resume", batch, "--generation", "1", "--member", "1", "--retry-unknown",
+    resumed = invoke("swarm", "resume", batch, "--generation", "1", "--member", "1",
                      "--trace-dir", str(trace_dir))
     assert resumed.exit_code == (0 if cutoff is None else 1), resumed.output
     [member] = read_swarm(journal, workspace, batch)["members"]
