@@ -46,6 +46,19 @@ def darwin_usage_recording_in(db, journal, workspace, turn_id, *, parent=None, i
     return recording
 
 
+def dispatched_darwin_attempts(turn):
+    """Select recorded provider requests, excluding local preparation refusals."""
+    return {number: row for number, row in turn.attempts.items() if number not in turn.input_preflights}
+
+
+def darwin_request_counts(turn, attempts):
+    outcomes = {"completed": "settled", "started": "unconfirmed"}
+    counts = Counter(outcomes.get(row["outcome"], row["outcome"]) for row in attempts.values())
+    if turn.input_preflights:
+        counts["not sent"] = len(turn.input_preflights)
+    return counts
+
+
 def _read_usage(db, recording, *, attempts, limit, before):
     from wairu.sessions.darwin_parent_spending import parent_usage_in
 

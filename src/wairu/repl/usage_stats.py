@@ -170,30 +170,18 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
     budget = _text(getattr(session, "_recorded_budget", None)) if scope in {"", "run"} else None
     if scope in {"", "session"}:
         client = getattr(session, "_llmcore", None)
-        parent = session.get_session_info().get("session_id")
+        parent = _text(session.get_session_info().get("session_id"))
         saved_id = _saved_session_id(session)
-        darwin_id = f"repl-darwin-{parent}" if isinstance(parent, str) and parent else None
         workspace = str(Path.cwd().resolve())
-        lite, darwin, coding, swarm, provider_tools, councils, speech = await asyncio.gather(
-            _read_session(client, saved_id),
-            _read_session(client, darwin_id if darwin_id != saved_id else None),
-            asyncio.to_thread(_saved_coding_rows, workspace, _text(parent)),
-            asyncio.to_thread(_saved_swarm_rows, workspace, _text(parent)),
-            _saved_provider_tool_rows(workspace, _text(parent), client),
-            asyncio.to_thread(_saved_council_rows, workspace, _text(parent)),
-            asyncio.to_thread(dictation_usage_rows, workspace, _text(parent)),
+        models, coding, swarm, provider_tools, councils, speech = await asyncio.gather(
+            _session_model_rows(session, client, saved_id, workspace, parent),
+            asyncio.to_thread(_saved_coding_rows, workspace, parent),
+            asyncio.to_thread(_saved_swarm_rows, workspace, parent),
+            _saved_provider_tool_rows(workspace, parent, client),
+            asyncio.to_thread(_saved_council_rows, workspace, parent),
+            asyncio.to_thread(dictation_usage_rows, workspace, parent),
         )
-        if lite_calls := _conversation_calls(lite):
-            rows.extend(_saved_usage_rows("Saved conversation", lite_calls, client))
-            rows.append(("Saved history scope", "Current conversation, including copied history if present"))
-            if getattr(session, "_record_coding_turns", False) is True:
-                rows.append(("Requested reasoning effort", "See /usage recorded for journaled model steps"))
-        else:
-            fallback = await _recorded_conversation_rows(workspace, _text(parent), client)
-            rows.extend(fallback or [("Saved conversation", "No persisted call usage available")])
-        darwin_calls = _darwin_calls(darwin)
-        if darwin_calls:
-            rows.extend(_saved_usage_rows("Saved Darwin attempts", darwin_calls, client))
+        rows.extend(models)
         rows.extend(coding)
         rows.extend(swarm)
         rows.extend(provider_tools)
@@ -804,6 +792,31 @@ async def _read_session(client, session_id):
     return await _read(client, "get_session", session_id) if session_id else None
 
 
+async def _session_model_rows(session, client, saved_id, workspace, parent) -> Rows:
+    try:
+        if report := await _read_conversation_usage(workspace, parent, include_related_usage=False, require_darwin=True):
+            return recorded_conversation_usage_rows(report, client=client)
+    except ValueError:
+        # The regular fallback below can present a readable model session or
+        # the journal diagnostic if this workspace's journal is unavailable.
+        pass
+
+    darwin_id = f"repl-darwin-{parent}" if parent else None
+    lite, darwin = await asyncio.gather(_read_session(client, saved_id),
+                                        _read_session(client, darwin_id if darwin_id != saved_id else None))
+    if lite_calls := _conversation_calls(lite):
+        rows = _saved_usage_rows("Saved conversation", lite_calls, client)
+        rows.append(("Saved history scope", "Current conversation, including copied history if present"))
+        if getattr(session, "_record_coding_turns", False) is True:
+            rows.append(("Requested reasoning effort", "See /usage recorded for journaled model steps"))
+    else:
+        fallback = await _recorded_conversation_rows(workspace, parent, client)
+        rows = fallback or [("Saved conversation", "No persisted call usage available")]
+    if darwin_calls := _darwin_calls(darwin):
+        rows.extend(_saved_usage_rows("Saved Darwin attempts", darwin_calls, client))
+    return rows
+
+
 async def _read_budget(budget: str) -> dict | None:
     from wairu.sessions.journal import default_journal
     from wairu.sessions.spending import BudgetLedger
@@ -1028,6 +1041,8 @@ class _Call:
     timestamp: datetime | None
     source: str
     requested_effort: str | None = None
+    explicit_total: int | None = None
+    saved_estimate: float | None = None
 
     @classmethod
     def from_record(cls, data: Mapping, timestamp, *, source: str, observed: Mapping | None = None) -> _Call:
@@ -1050,12 +1065,18 @@ class _Call:
             writes, write_included if type(write_included) is bool else None, extended,
             reasoning,
             nonnegative_usd(usage.get("reported_cost_usd")) if observed is not None else None,
-            _timestamp(timestamp), source,
+            _timestamp(timestamp), source, explicit_total=_nonnegative_int(usage.get("total_tokens")),
         )
 
     @property
     def counted(self) -> bool:
         return self.prompt is not None and self.completion is not None
+
+    @property
+    def measured_total(self) -> int | None:
+        if self.prompt is not None and self.completion is not None:
+            return self.prompt + self.completion
+        return self.explicit_total
 
     @property
     def route(self) -> UsageRoute | None:
@@ -1103,8 +1124,11 @@ class _SavedUsage:
     completion: int = 0
     prompt_coverage: int = 0
     completion_coverage: int = 0
+    total_tokens: int = 0
+    total_coverage: int = 0
     sources: dict[str, int] = field(default_factory=dict)
     reported_tokens: int = 0
+    reported_total_coverage: int = 0
     cache_read: int = 0
     cache_read_prompt: int = 0
     cache_read_coverage: int = 0
@@ -1125,8 +1149,12 @@ class _SavedUsage:
         self.completion += call.completion or 0
         self.prompt_coverage += int(call.prompt is not None)
         self.completion_coverage += int(call.completion is not None)
-        if call.source == "provider-reported":
-            self.reported_tokens += (call.prompt or 0) + (call.completion or 0)
+        if (total := call.measured_total) is not None:
+            self.total_tokens += total
+            self.total_coverage += 1
+            if call.source == "provider-reported":
+                self.reported_tokens += total
+                self.reported_total_coverage += 1
         if call.cache_read is not None:
             self.cache_read += call.cache_read
             self.cache_read_prompt += call.prompt or 0
@@ -1176,6 +1204,8 @@ class _SavedUsage:
 
 
 def _estimate(client, call: _Call) -> float | None:
+    if call.saved_estimate is not None:
+        return call.saved_estimate
     route = call.route
     if not call.counted or route is None:
         return None
@@ -1218,17 +1248,22 @@ def _effort_groups(by_effort, *, json_v1=False):
             yield label, route, effort, usage
 
 
-def _saved_usage_rows(label: str, calls: list[_Call], client) -> Rows:
+def _saved_usage_rows(label: str, calls: list[_Call], client, *, exact_totals=False) -> Rows:
     total, by_route, by_effort = _rollup_saved_calls(calls, client)
     rows = [(label, f"{_records(total.calls)} · {total.source_summary()}")]
     if total.prompt_coverage or total.completion_coverage:
         prompt, completion = total.token_pair()
         counts = f"{prompt} / {completion} tokens"
-        if total.prompt_coverage and total.completion_coverage:
+        if not exact_totals and total.prompt_coverage and total.completion_coverage:
             counts += f" · {total.prompt + total.completion:,} total"
         rows.append(("Recorded input / output", counts))
         if "provider-reported" in total.sources and len(total.sources) > 1:
             rows.append(("Provider-reported subtotal", f"{total.reported_tokens:,} tokens"))
+    if exact_totals:
+        rows.append(("Recorded total", f"{_tokens(total.total_tokens if total.total_coverage else None)} tokens · "
+                     f"{total.total_coverage:,}/{total.calls:,} records"))
+        rows.append(("Recorded token coverage", f"Input {total.prompt_coverage:,}/{total.calls:,} · "
+                     f"Output {total.completion_coverage:,}/{total.calls:,}"))
     for kind, count, coverage in (
         ("read", total.cache_read, total.cache_read_coverage), ("write", total.cache_write, total.cache_write_coverage),
     ):
@@ -1878,6 +1913,8 @@ def _model_usage_call(receipt: Mapping) -> _Call:
     call = _Call.from_record(fields, None, source=source, observed=fields if source == "provider-reported" else None)
     if source != "provider-reported" and "reported_cost_usd" in fields:
         call = replace(call, reported_usd=nonnegative_usd(fields["reported_cost_usd"]))
+    if (estimate := nonnegative_usd(receipt.get("estimated_cost_usd"))) is not None:
+        call = replace(call, saved_estimate=estimate)
     return call
 
 
@@ -1890,18 +1927,27 @@ def _recorded_model_calls(report):
     return [_recorded_step_call(step) for step in report["steps"]]
 
 
-async def _recorded_conversation_rows(workspace, parent, client, *, include_related_usage=False) -> Rows:
+async def _read_conversation_usage(workspace, parent, *, include_related_usage, require_darwin=False):
     from wairu.sessions.journal import default_journal
     from wairu.sessions.turn_usage import read_recorded_conversation_usage
 
     if parent is None:
-        return []
+        return None
     try:
-        report = await asyncio.to_thread(read_recorded_conversation_usage, default_journal(), workspace, parent,
-                                         include_swarm=include_related_usage)
+        return await asyncio.to_thread(read_recorded_conversation_usage, default_journal(), workspace, parent,
+                                       include_swarm=include_related_usage, require_darwin=require_darwin)
     except (OSError, ValueError, sqlite3.Error) as exc:
         logger.debug("Recorded conversation usage unavailable (%s)", type(exc).__name__)
-        return [("Journaled conversation", "Recorded conversation usage could not be verified")]
+        raise ValueError("Recorded conversation usage could not be verified") from None
+
+
+async def _recorded_conversation_rows(workspace, parent, client, *, include_related_usage=False) -> Rows:
+    try:
+        report = await _read_conversation_usage(workspace, parent, include_related_usage=include_related_usage)
+    except ValueError as exc:
+        return [("Journaled conversation", str(exc))]
+    if report is None:
+        return []
     rows = recorded_conversation_usage_rows(report, client=client) if report["turns"] else []
     if include_related_usage:
         rows.extend(_provider_tool_rows(report["tools"], client, scope="Journaled"))
@@ -1913,7 +1959,15 @@ def recorded_conversation_usage_rows(report, *, client=None) -> Rows:
     count = report["turns"]
     unavailable = report["unavailable_turns"]
     scope = f"{count - unavailable:,}/{count:,} recorded coding turns verified in this workspace"
-    return [("Journaled conversation", scope), *_recorded_usage_rows(report, client)]
+    rows = [("Journaled conversation", scope)]
+    if engines := report.get("turns_by_engine"):
+        rows.append(("Recorded turns by engine", _turn_engine_summary(engines)))
+    return [*rows, *_recorded_usage_rows(report, client)]
+
+
+def _turn_engine_summary(engines):
+    return " · ".join(f"{engines[key]:,} {name}" for key, name in (("lite", "Lite"), ("darwin", "Darwin"))
+                      if engines.get(key))
 
 
 def _recorded_workspace_usage_rows(report, *, client=None) -> Rows:
@@ -1956,7 +2010,7 @@ def _recorded_usage_rows(report, client) -> Rows:
         rows.append(("Unavailable turns", f"{unavailable:,} could not be verified"))
     rows.extend(_model_request_rows(report["model_requests"]))
     if calls := _recorded_model_calls(report):
-        rows.extend(_saved_usage_rows("Journaled model steps", calls, client))
+        rows.extend(_saved_usage_rows("Journaled model steps", calls, client, exact_totals=bool(report.get("turns_by_engine"))))
     else:
         rows.append(("Journaled model steps", "No settled model usage observed yet"))
     return rows
@@ -1992,7 +2046,11 @@ def recorded_conversation_usage_json(report):
         return {
             "steps": usage.calls,
             "usage_sources": usage.sources,
-            "provider_reported_tokens": usage.reported_tokens if "provider-reported" in usage.sources else None,
+            "provider_reported_tokens": usage.reported_tokens if usage.reported_total_coverage else None,
+            "provider_reported_total_coverage": usage.reported_total_coverage,
+            "total_tokens": usage.total_tokens if usage.total_coverage else None,
+            "total_coverage": usage.total_coverage,
+            **({"estimated_cost_usd": math.fsum(usage.prices), "estimate_coverage": len(usage.prices)} if usage.prices else {}),
             "incomplete_steps": usage.calls - sum(usage.sources.values()),
             **_usage_metrics_json(usage),
         }
@@ -2000,6 +2058,7 @@ def recorded_conversation_usage_json(report):
     return {
         "schema": "wairu.conversation.usage.v1",
         "turns": report["turns"], "unavailable_turns": report["unavailable_turns"],
+        **({"turns_by_engine": engines} if (engines := report.get("turns_by_engine")) else {}),
         "model_requests": dict(report["model_requests"]), "model_steps": counts(total),
         "routes": [
             {"route": label, "provider": route.provider if route else None,
@@ -2059,6 +2118,8 @@ def format_attached_conversation_usage(report) -> str:
     """Summarize the shared journal snapshot for an attached terminal."""
     turns, missing = report["turns"], report["unavailable_turns"]
     lines = [f"Journaled conversation usage · {turns - missing:,}/{turns:,} turns verified"]
+    if engines := report.get("turns_by_engine"):
+        lines.append(f"Recorded turns by engine · {_turn_engine_summary(engines)}")
     lines.extend(f"{label} · {value}" for label, value in _model_request_rows(report["model_requests"]))
     totals = report["model_steps"]
     steps = totals["steps"]
@@ -2068,7 +2129,7 @@ def format_attached_conversation_usage(report) -> str:
     if incomplete := totals["incomplete_steps"]:
         provenance.append(f"{incomplete:,} incomplete")
     lines.append(" · ".join((f"Model steps · {steps:,}", *provenance)))
-    for key, label in (("input", "Input"), ("output", "Output"), ("cache_read", "Cache read"),
+    for key, label in (("input", "Input"), ("output", "Output"), ("total", "Total"), ("cache_read", "Cache read"),
                        ("cache_write", "Cache write"), ("cache_write_12h", "12-hour cache write"),
                        ("reasoning", "Reasoning")):
         coverage = totals.get(f"{key}_coverage", 0)
@@ -2076,6 +2137,8 @@ def format_attached_conversation_usage(report) -> str:
             lines.append(f"{label} tokens · {_tokens(totals[f'{key}_tokens'])} · {coverage:,}/{steps:,} steps")
     if fees := format_reported_fees(totals["reported_fees_usd"], totals["fee_coverage"], steps):
         lines.append(f"Provider-reported fees · {fees}")
+    if estimate := format_estimated_cost(totals.get("estimated_cost_usd"), totals.get("estimate_coverage", 0), steps):
+        lines.append(f"Saved model-card estimate · {estimate}")
     routes = report["routes"]
     for route in routes[:12]:
         label = _display(route['route']).replace('/', ':', 1)
@@ -2120,7 +2183,7 @@ def _model_request_rows(counts: Mapping[str, int]) -> Rows:
         return []
     details = [f"{sum(counts.values()):,} recorded"]
     for label in ("settled", "reply saved", "waiting to send", "in progress", "not sent", "rate limited",
-                  "context rejected", "unconfirmed"):
+                  "context rejected", "unconfirmed", "failed", "interrupted"):
         if count := counts.get(label):
             details.append(f"{count:,} {label}")
     return [("Model requests", " · ".join(details))]

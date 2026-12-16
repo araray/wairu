@@ -473,7 +473,8 @@ class HostService:
 
                 require_fields(params, ("anchor_turn_id",))
                 anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
-                report = read_recorded_conversation_usage(self.journal, self.workspace, self._parent(anchor))
+                parent = self._parent(anchor, include_darwin=True)
+                report = read_recorded_conversation_usage(self.journal, self.workspace, parent)
                 return self._open_view("conversation usage", {
                     "anchor_turn_id": anchor, "usage": recorded_conversation_usage_json(report),
                 })

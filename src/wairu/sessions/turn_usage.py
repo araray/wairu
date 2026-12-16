@@ -8,7 +8,12 @@ from collections import Counter
 from collections.abc import Mapping
 from math import ceil
 
-from wairu.sessions.conversation_index import INTERACTIVE_TURN, coding_turn
+from wairu.sessions.conversation_index import (
+    INTERACTIVE_DARWIN_RECORDING,
+    INTERACTIVE_TURN,
+    MIXED_INTERACTIVE_TURN,
+    coding_turn,
+)
 from wairu.sessions.journal import UninitializedJournal, journal_elapsed_us, summarize_intervals
 from wairu.sessions.provider_tool_usage import (
     normalize_provider_usage,
@@ -332,7 +337,7 @@ def read_turn_usage(journal, workspace, turn_id):
     return _read_turn_usage(journal, workspace, None, turn_id)
 
 
-def read_recorded_conversation_usage(journal, workspace, parent, *, include_swarm=True):
+def read_recorded_conversation_usage(journal, workspace, parent, *, include_swarm=True, require_darwin=False):
     """Collect direct model, provider-tool and admitted worker usage in one snapshot."""
     from wairu.sessions.process_jobs import ProcessJobs
     from wairu.sessions.swarm_job_notices import attach_review_job_store
@@ -341,9 +346,14 @@ def read_recorded_conversation_usage(journal, workspace, parent, *, include_swar
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
+            if require_darwin and db.execute("""
+                SELECT 1 FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+                WHERE s.workspace=? AND s.parent=? AND s.category=? AND opening.kind='darwin.opened' LIMIT 1
+            """, (workspace, parent, INTERACTIVE_DARWIN_RECORDING)).fetchone() is None:
+                return None
             ids = db.execute(f"""
-                SELECT s.id, s.parent FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-                WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+                SELECT s.id, s.parent, s.category FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+                WHERE s.workspace=? AND s.parent=? AND {MIXED_INTERACTIVE_TURN}
                 ORDER BY opening.rowid
             """, (workspace, parent))
             report, _ = _recorded_turn_set(db, journal, workspace, ids)
@@ -359,6 +369,8 @@ def read_recorded_conversation_usage(journal, workspace, parent, *, include_swar
                         report["swarm"] = workers
             return report
     except (FileNotFoundError, UninitializedJournal):
+        if require_darwin:
+            return None
         report, _ = _recorded_turn_set(None, journal, workspace, ())
         return report
 
@@ -384,7 +396,7 @@ def read_recorded_workspace_usage(journal, workspace, *, since=None, before=None
             db.execute("BEGIN")
             matching = db.execute(f"SELECT COUNT(*) {selection}", parameters).fetchone()[0]
             ids = db.execute(
-                f"SELECT s.id, s.parent {selection} ORDER BY opening.at DESC, opening.rowid DESC LIMIT ?",
+                f"SELECT s.id, s.parent, s.category {selection} ORDER BY opening.at DESC, opening.rowid DESC LIMIT ?",
                 (*parameters, limit),
             )
             report, kinds = _recorded_turn_set(db, journal, workspace, ids)
@@ -405,10 +417,23 @@ def _recorded_turn_set(db, journal, workspace, ids):
     from wairu.sessions.turn_recovery import turn_recovery_in
 
     steps, tools, requests = [], [], Counter()
+    engines = Counter()
     kinds = {"interactive": 0, "headless": 0}
     turns = unavailable = 0
     for row in ids:
         turns += 1
+        if row["category"] == INTERACTIVE_DARWIN_RECORDING:
+            engines["darwin"] += 1
+            try:
+                attempts, measured_requests = _read_darwin_model_usage(db, journal, workspace, row)
+            except (ValueError, KeyError, TypeError, OSError):
+                unavailable += 1
+                continue
+            steps.extend(attempts)
+            requests.update(measured_requests)
+            kinds["interactive"] += 1
+            continue
+        engines["lite"] += 1
         turn = CodingReceipts(journal, workspace, row["id"], parent=row["parent"])
         try:
             turn.load_in(db)
@@ -425,7 +450,30 @@ def _recorded_turn_set(db, journal, workspace, ids):
         requests.update(measured_requests)
         kinds["interactive" if turn.interactive else "headless"] += 1
     return {"turns": turns, "unavailable_turns": unavailable, "steps": steps, "tools": tools,
-            "model_requests": requests}, kinds
+            "model_requests": requests, **({"turns_by_engine": dict(engines)} if engines["darwin"] else {})}, kinds
+
+
+def _read_darwin_model_usage(db, journal, workspace, row):
+    from wairu.sessions.darwin_attempts import _attempt_fields, attempt_has_token_counts
+    from wairu.sessions.darwin_turn_usage import (
+        darwin_request_counts,
+        darwin_usage_recording_in,
+        dispatched_darwin_attempts,
+    )
+
+    turn = darwin_usage_recording_in(db, journal, workspace, row["id"], parent=row["parent"])
+    if turn is None:
+        raise ValueError("The recorded Darwin turn is unavailable")
+    attempts = dispatched_darwin_attempts(turn)
+    steps = []
+    for attempt in attempts.values():
+        fields = _attempt_fields(attempt)
+        fields.pop("trace", None)
+        fields.pop("failure", None)
+        cost = fields.pop("cost", None)
+        source = "provider-reported" if attempt_has_token_counts(fields) else "unavailable"
+        steps.append({"source": source, "fields": fields, **({"estimated_cost_usd": cost} if cost is not None else {})})
+    return steps, darwin_request_counts(turn, attempts)
 
 
 def _first_text_stats(requests, observations):

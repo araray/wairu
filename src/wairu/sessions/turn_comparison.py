@@ -302,7 +302,11 @@ def _wall_sample(row):
 def _darwin_observation_in(db, journal, workspace, parent, turn_id):
     from wairu.sessions.darwin_attempts import FLY_ATTEMPTS, attempt_has_token_counts
     from wairu.sessions.darwin_parent_spending import parent_usage_in
-    from wairu.sessions.darwin_turn_usage import darwin_usage_recording_in
+    from wairu.sessions.darwin_turn_usage import (
+        darwin_request_counts,
+        darwin_usage_recording_in,
+        dispatched_darwin_attempts,
+    )
     from wairu.sessions.fly_checkpoint import FlyDarwinRoute
     from wairu.sessions.turn_timing import covered_turn_timing
 
@@ -323,11 +327,8 @@ def _darwin_observation_in(db, journal, workspace, parent, turn_id):
     turn = darwin_usage_recording_in(db, journal, workspace, turn_id, parent=parent, on_receipt=observe)
     if turn is None:
         return None
-    attempts = {number: row for number, row in turn.attempts.items() if number not in turn.input_preflights}
-    requests = Counter({"completed": "settled", "started": "unconfirmed"}.get(row["outcome"], row["outcome"])
-                       for row in attempts.values())
-    if turn.input_preflights:
-        requests["not sent"] = len(turn.input_preflights)
+    attempts = dispatched_darwin_attempts(turn)
+    requests = darwin_request_counts(turn, attempts)
     sources = Counter("provider-reported" if attempt_has_token_counts(row) else "unavailable"
                       for row in attempts.values())
     routes = Counter((row.get("configured_instance") or row.get("provider", ""), row["model"])

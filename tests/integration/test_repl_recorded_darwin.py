@@ -201,6 +201,13 @@ def test_avui_recovers_darwin_input_preflight_without_resend(tmp_path, monkeypat
             assert saved["pending_provider_at"] is None
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
+        rollup = invoke(workspace, env, profile, "session", "usage", "context-limit")
+        assert rollup.returncode == 0, rollup.stderr
+        report = json.loads(rollup.stdout)
+        assert report["turns_by_engine"] == {"darwin": 1}
+        assert report["model_requests"] == {"not sent": 1}
+        assert report["model_steps"]["steps"] == 0
+        assert report["model_steps"]["total_tokens"] is None
         assert provider.requests == []
 
 
@@ -1287,11 +1294,23 @@ main()
                 owner.terminal(b"Provider total tokens")
                 owner.send(b"/usage history --limit 1\r")
                 owner.terminal(b"Newest closed turns first")
+                owner.send(b"/usage session\r")
+                owner.terminal(b"Recorded turns by engine", "1 Lite · 1 Darwin".encode())
+                owner.terminal(b"75 tokens")
                 assert len(provider.requests) == 3
             owner.send(b"/quit\r")
             assert owner.process.wait(timeout=10) == 0
         final = asyncio.run(receipt(digest=digest))
         assert final["state"] == "admitted" and final["turn_id"] == submission.turn_id
+        if engine == "lite":
+            async def shared_usage():
+                async with ready_socket(host, endpoint, workspace, request_timeout=5) as client:
+                    return await client.read_conversation_usage(anchor), await client.read_conversation_usage(submission.turn_id)
+
+            from_darwin, from_lite = asyncio.run(shared_usage())
+            assert from_darwin == from_lite and from_darwin["turns_by_engine"] == {"darwin": 1, "lite": 1}
+            assert from_darwin["model_requests"] == {"settled": 3}
+            assert from_darwin["model_steps"]["total_tokens"] == 75
         with journal.transaction() as db:
             opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (submission.turn_id,)).fetchone()[0]
             assert json.loads(opening)["submission_id"] == submission.command_id

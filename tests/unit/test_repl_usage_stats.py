@@ -1111,11 +1111,14 @@ async def test_turn_comparison_compares_exact_receipts_and_marks_partial_samples
 
 async def test_mixed_usage_compares_closed_turns_with_matching_measurements(tmp_path, monkeypatch):
     from wairu.repl.commands import REPLCommandHandler
+    from wairu.repl.usage_stats import recorded_conversation_usage_json
     from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.darwin_attempts import DARWIN_ATTEMPTS, save_darwin_attempt
     from wairu.sessions.darwin_recording import DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING, DarwinRecording
     from wairu.sessions.fly_checkpoint import FlyDarwinRoute
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.turn_comparison import read_turn_comparison, read_turn_usage_history
+    from wairu.sessions.turn_usage import read_recorded_conversation_usage
 
     journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
     monkeypatch.chdir(tmp_path)
@@ -1141,7 +1144,7 @@ async def test_mixed_usage_compares_closed_turns_with_matching_measurements(tmp_
         if state == "pending":
             return writer.id
         await attempts.finish(number, {"outcome": "completed", "prompt_tokens": 26, "reported_cost_usd": .001,
-                                       **({} if partial else {"completion_tokens": 0})})
+                                       **({} if partial else {"completion_tokens": 0, "cost": .002})})
         if state == "abandoned":
             await turn.abandon(turn.cursor)
         else:
@@ -1203,6 +1206,41 @@ async def test_mixed_usage_compares_closed_turns_with_matching_measurements(tmp_
     assert complete(f"/usage history --before {darwin[:16]}") == [
         (f"/usage history --before {darwin}", "Recorded Darwin conversation turn"),
     ]
+
+    mirror = JournalWriter(journal, workspace, "owner", DARWIN_ATTEMPTS)
+    await save_darwin_attempt(mirror, 1, {"provider": "deepseek", "model": "review-darwin", "prompt_tokens": 26,
+                                         "completion_tokens": 0, "reported_cost_usd": .001})
+    rollup = recorded_conversation_usage_json(read_recorded_conversation_usage(journal, workspace, "owner"))
+    assert rollup["turns"] == 5 and rollup["turns_by_engine"] == {"lite": 1, "darwin": 4}
+    assert rollup["model_requests"] == {"settled": 4, "unconfirmed": 1}
+    totals = rollup["model_steps"]
+    assert totals["steps"] == 5 and totals["incomplete_steps"] == 2
+    assert (totals["input_tokens"], totals["input_coverage"]) == (98, 4)
+    assert (totals["output_tokens"], totals["output_coverage"]) == (5, 3)
+    assert (totals["total_tokens"], totals["total_coverage"]) == (77, 3)
+    assert (totals["estimated_cost_usd"], totals["estimate_coverage"]) == (.004, 2)
+    assert (totals["reported_fees_usd"], totals["fee_coverage"]) == (.004, 4)
+    assert "private fixture" not in str(rollup)
+    for scope in ("recorded", "session"):
+        rendered = dict(await usage_rows(owner, scope))
+        assert rendered["Recorded turns by engine"] == "1 Lite · 4 Darwin"
+        assert rendered["Recorded input / output"] == "98 / 5 tokens"
+        assert rendered["Recorded total"] == "77 tokens · 3/5 records"
+        assert rendered["Recorded token coverage"] == "Input 4/5 · Output 3/5"
+        assert "Saved Darwin attempts" not in rendered
+    assert not client.session_reads
+
+    total_only = DarwinRecording(JournalWriter(journal, workspace, "separate", INTERACTIVE_DARWIN_RECORDING))
+    await total_only.open({"prompt": "Check a total-only receipt"}, FlyDarwinRoute("deepseek", "review-darwin", "0" * 64), None)
+    attempts = total_only.model_attempts()
+    number = await attempts.begin("deepseek", "review-darwin", instance="deepseek", phase="think")
+    await attempts.finish(number, {"outcome": "completed", "total_tokens": 0})
+    await total_only.complete({"response": "Done"})
+    report = recorded_conversation_usage_json(read_recorded_conversation_usage(journal, workspace, "separate"))
+    usage = report["model_steps"]
+    assert usage["input_tokens"] is None and usage["output_tokens"] is None
+    assert usage["total_tokens"] == usage["provider_reported_tokens"] == 0
+    assert usage["total_coverage"] == usage["provider_reported_total_coverage"] == 1
 
 
 async def test_tool_profile_reports_closed_turns_and_links_slowest_receipt(tmp_path, monkeypatch):
