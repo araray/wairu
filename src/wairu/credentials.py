@@ -221,7 +221,7 @@ def _binding(instance: str, provider_type: str, settings: Mapping[str, Any]) -> 
         urls.extend(["https://api.poe.com/v1/models", "https://api.poe.com/usage/current_balance"])
     origins = tuple(dict.fromkeys(_origin(endpoint) for endpoint in urls))
     env_names = provider.env
-    if kind == "kimi" and "api.kimi.com" in url:
+    if kind == "kimi" and origins[0].removesuffix(":443") == "https://api.kimi.com":
         env_names = ("KIMI_API_KEY",)
     if kind == "openai" and instance != "openai" and origins[0].removesuffix(":443") != "https://api.openai.com":
         env_names = ()

@@ -144,7 +144,10 @@ async def test_settings_diff_masks_changes_and_distinguishes_reload_boundaries(t
     detail = diff.detail(key)
     assert "The conversation store changed" in diff.overview()
     assert "Use /reload" not in diff.overview()
-    assert "Values differ in details hidden" in detail and "https://gateway.example" in detail
+    assert "Values differ in details hidden" in detail
+    [url_change] = [change for change in diff.changes
+                    if change.path == ("llmcore-runtime", "providers", "team.gateway", "base_url")]
+    assert url_change.loaded == url_change.disk == '"https://gateway.example"'
     assert not any(marker in detail for marker in ("old-secret-value", "new-secret-value", "old-private-path", "new-private-path"))
     assert session._config_snapshot is loaded and runtime["storage"]["session"] == old_store
     profile.write_text('[valid = "broken"')

@@ -212,6 +212,18 @@ def test_openai_alias_uses_the_credential_for_the_official_origin_only(port, can
     assert ("OPENAI_API_KEY" in binding.env_names) is can_use_openai_key
 
 
+@pytest.mark.parametrize(("base_url", "env_name"), [
+    ("https://api.kimi.com/coding/v1", "KIMI_API_KEY"),
+    ("https://API.KIMI.COM:443/coding/v1", "KIMI_API_KEY"),
+    ("https://api.kimi.com:8443/coding/v1", "MOONSHOT_API_KEY"),
+    ("https://gateway.example/upstreams/api.kimi.com/v1", "MOONSHOT_API_KEY"),
+    ("https://worker.api.kimi.com/v1", "MOONSHOT_API_KEY"),
+])
+def test_kimi_code_environment_key_requires_the_official_https_origin(base_url, env_name):
+    binding = credentials._binding("kimi", "kimi", {"base_url": base_url})
+    assert binding.env_names == (env_name,)
+
+
 def test_typed_compatible_alias_uses_the_vendors_default_destination(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-openai")
     alias = credentials._binding("fast", "groq", {})
@@ -869,7 +881,8 @@ def test_cli_auth_imports_one_dotenv_key_into_the_exact_destination(tmp_path, mo
         assert vault.keys == {binding.fingerprint: "previous-value"}
     assert add("--env-file", str(tmp_path), "--env-var", variable).exit_code == 1
     added = add("--env-file", str(source), "--env-var", variable)
-    assert added.exit_code == 0 and "https://intended.example" in added.stdout
+    assert added.exit_code == 0
+    assert added.stdout.strip() == "Saved the credential for gateway (https://intended.example) in the system keyring."
     assert vault.keys == {binding.fingerprint: selected} and not vault.reads
     assert "ambient.example" not in added.output and selected not in added.output
     assert "would-be-expanded" not in added.output and "old-fixture-value" not in added.output

@@ -481,9 +481,10 @@ main()
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 method = request["method"]
                 session = self.headers.get("MCP-Session-Id")
+                issued_session = None
                 if method == "initialize":
-                    session = str(len(sessions) + 1)
-                    sessions.append(session)
+                    issued_session = str(len(sessions) + 1)
+                    sessions.append(issued_session)
                     result = {"protocolVersion": request["params"]["protocolVersion"],
                               "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": "1"}}
                 elif session in expired:
@@ -500,7 +501,7 @@ main()
                     effects.append((session, request["params"]["name"]))
                     result = {"content": [{"type": "text", "text": "recorded"}]}
                 value = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
-                self.respond(200, value=value, session=session)
+                self.respond(200, value=value, session=issued_session)
 
         with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
             listener = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
