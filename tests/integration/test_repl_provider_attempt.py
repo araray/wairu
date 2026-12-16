@@ -813,6 +813,8 @@ def test_installed_avui_keeps_http_boundaries_when_the_stream_is_killed(tmp_path
                 allow_headers.set()
                 active, route, exchange = checkpoint(lambda route, row: (
                     row.get("status_code") == 200 and route["phases"][-1]["phase"] == "stream_consumed"
+                    and any(transfer["exchange"] == row["exchange"] and transfer.get("response_bytes") == len(partial)
+                            for transfer in route.get("http_transfers", ()))
                 ))
                 assert active["coordinator_active"] and route["outcome"] == exchange["outcome"] == "unconfirmed"
                 peer.kill()
