@@ -485,6 +485,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
                 exact_pages, focused_pages, ranges = await asyncio.to_thread(
                     opening_worktree_read_evidence, worker.checkout, session.messages, covered,
                     receipts.opened["prompt"], page_limit, batches=batched,
+                    all_locations=policy.get("worktree_focus_all_diagnostics", False),
                 )
                 if batched:
                     batch_pages = ranges

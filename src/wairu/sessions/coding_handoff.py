@@ -185,6 +185,11 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
     if worktree_read_excerpts:
         lines.append("numbered_excerpt gives exact saved rows near the verifier location. "
                      "Its read_again fields reopen the original range at the saved revision.")
+    if any("retained_numbered_ranges" in page for page in (worktree_read_excerpts or {}).values()) or any(
+        "retained_numbered_ranges" in page for pages in (worktree_read_ranges or {}).values() for page in pages
+    ):
+        lines.append("retained_numbered_ranges gives the exact saved rows at separate verifier locations. "
+                     "Their shared read_again fields reopen the original range at the saved revision.")
     if required_read_excerpts:
         lines.append("required_read_excerpts quotes confirmed source rows from the operator's required ranges. "
                      "The revision, columns and read_receipt identify the original observation.")
@@ -274,7 +279,9 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
         elif worktree_read_pages and message.id in worktree_read_pages:
             quote["numbered_read"] = worktree_read_pages[message.id]
         elif worktree_read_excerpts and message.id in worktree_read_excerpts:
-            quote["numbered_excerpt"] = worktree_read_excerpts[message.id]
+            from wairu.sessions.worktree_read_context import numbered_excerpt_fields
+
+            quote.update(numbered_excerpt_fields(worktree_read_excerpts[message.id]))
         elif required_read_excerpts and message.id in required_read_excerpts:
             quote["required_read_excerpts"] = required_read_excerpts[message.id]
         elif range_evidence and ("numbered_ranges" in range_evidence

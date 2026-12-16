@@ -102,6 +102,11 @@ def _base_policy(settings):
             raise ValueError(f"Invalid {setting} byte allowance for literal Swarm compaction")
         if limit:
             policy[setting] = limit
+    focus_all = settings.get("worktree_focus_all_diagnostics", False)
+    if type(focus_all) is not bool or (focus_all and not (policy and policy.get("worktree_continuation_page_bytes"))):
+        raise ValueError("worktree_focus_all_diagnostics requires a boolean and a positive worktree page allowance")
+    if focus_all:
+        policy["worktree_focus_all_diagnostics"] = True
     for stage in ("opening", "rolling"):
         key = f"{stage}_tokenizer"
         if key in settings:
@@ -171,6 +176,8 @@ def _base_policy(settings):
 
 
 def worker_compaction_policy(settings):
+    if settings.get("worktree_continuation_page_bytes") and "worktree_focus_all_diagnostics" not in settings:
+        settings = {**settings, "worktree_focus_all_diagnostics": True}
     if settings.get("rolling_tokenizer") == "provider" and "opening_tokenizer" not in settings:
         settings = {**settings, "opening_tokenizer": "provider"}
     if settings.get("auto") == "literal" and "reuse_required_source_feedback" not in settings:

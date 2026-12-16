@@ -218,6 +218,40 @@ def test_batched_read_handoff_keeps_result_position_revision_and_cursors(tmp_pat
     assert (pages, excerpts) == (0, 1) and 0 < size <= budget
 
 
+def test_profile_diagnostic_ranges_keep_complete_rows_and_the_original_batch_position(tmp_path):
+    from wairu.sessions.trace_worker_handoff import handoff_source_ranges
+
+    checkout = WorkerCheckout(None, {"path": str(tmp_path), "owned_paths": ["file.txt"]})
+    path = str(tmp_path / "file.txt")
+    revision = "sha256:" + "a" * 64
+    rows = [f"{line}|" + "same row width " * 24 for line in range(1, 51)]
+    page = {"path": path, "revision": revision, "offset": 1, "column_offset": 2, "total_lines": 55,
+            "lines": rows, "truncated": True,
+            "next_read": {"path": path, "expected_revision": revision, "offset": 50, "limit": 6, "column_offset": 3}}
+    call = Message(role=Role.ASSISTANT, content="", tool_calls=[{
+        "type": "function", "id": "read", "function": {"name": "read_file_ranges", "arguments": "{}"},
+    }])
+    reply = Message(role=Role.TOOL, content=json.dumps({"results": [{"error": "absent"}, page]}), tool_call_id="read")
+    messages = [call, reply]
+    failure = {"diagnostics": {"state": "failed", "stderr": "file.txt:1: clipped first\nfile.txt:4: first check",
+                               "checks": [{"name": "setup", "state": "failed"}, {"name": "test", "state": "timed_out"}],
+                               "additional_diagnostics": [{"name": "test", "stderr": "file.txt:43: second check\nfile.txt:50: partial"}]}}
+    prompt = "Wairu reruns the selected check after edits.\n" + json.dumps(failure)
+    full, excerpts, ranges = opening_worktree_read_evidence(checkout, messages, messages, prompt, 1800,
+                                                          batches=True, all_locations=True)
+    assert not full and not excerpts
+    [item] = ranges[reply.id]
+    assert item["range"] == 2 and item["next_read"] == page["next_read"]
+    assert item["retained_numbered_ranges"] == [{"offset": line, "lines": [rows[line - 1]]} for line in (4, 43)]
+    text, quotes = _literal_extract(messages, 6000, native_calls=True, line_evidence=True,
+                                    worktree_read_ranges=ranges, bounded_worktree_evidence=True)
+    assert (0, 2) == numbered_evidence_metrics(quotes)[:2]
+    assert numbered_evidence_metrics(quotes)[2] <= 1800
+    assert handoff_source_ranges({"source_ids": [call.id, reply.id], "text": text}, tmp_path) == [
+        {"path": "file.txt", "revision": revision, "lines": [line, line]} for line in (4, 43)
+    ]
+
+
 def test_archive_can_keep_an_older_native_batch_ahead_of_a_newer_report(tmp_path):
     checkout = WorkerCheckout(None, {"path": str(tmp_path), "owned_paths": ["owned.txt"]})
     call = Message(role=Role.ASSISTANT, content="", tool_calls=[{
@@ -692,9 +726,11 @@ def test_default_rolling_watermark_and_page_allowance_are_specific_to_worktree_w
     policy = default_worker_compaction_policy(client, worktree=True)
     assert validate_worker_compaction_policy(policy)["rolling_threshold_tokens"] == DEFAULT_WORKTREE_ROLLING_TOKENS
     assert policy["worktree_continuation_page_bytes"] == DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES
+    assert policy["worktree_focus_all_diagnostics"] is True
     assert policy["worktree_continuation_evidence"] == SHARED_BATCH_CURSOR_HISTORY
     for version in (BATCHED_WORKTREE_HISTORY - 1, BATCHED_WORKTREE_HISTORY):
         previous = {**policy, "worktree_continuation_evidence": version}
+        previous.pop("worktree_focus_all_diagnostics")
         assert validate_worker_compaction_policy(previous) == previous
     unshared = worker_compaction_policy({
         "auto": "literal", "worktree_continuation_page_bytes": 4096, "worktree_coalesce_batch_cursors": False,
@@ -702,6 +738,10 @@ def test_default_rolling_watermark_and_page_allowance_are_specific_to_worktree_w
     assert validate_worker_compaction_policy(unshared)["worktree_continuation_evidence"] == BATCHED_WORKTREE_HISTORY
     with pytest.raises(ValueError, match="worktree_coalesce_batch_cursors"):
         worker_compaction_policy({"auto": "literal", "worktree_coalesce_batch_cursors": "false"})
+    single = worker_compaction_policy({
+        "auto": "literal", "worktree_continuation_page_bytes": 4096, "worktree_focus_all_diagnostics": False,
+    })
+    assert "worktree_focus_all_diagnostics" not in validate_worker_compaction_policy(single)
     for allowance in (0, 4096):
         configured = worker_compaction_policy({"auto": "literal", "worktree_continuation_page_bytes": allowance})
         assert validate_worker_compaction_policy(configured).get("worktree_continuation_page_bytes", 0) == allowance

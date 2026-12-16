@@ -614,6 +614,7 @@ warn_usd = 0.0
 # research_reference_bytes = 2048  # keep bounded research reopening arguments in opening, rolling, or reactive handoffs
 # required_read_excerpt_bytes = 8192  # keep verified lines from operator-required ranges in literal cuts
 # worktree_continuation_page_bytes = 8192  # bound saved source pages on the opening request of a worktree follow-up
+# worktree_focus_all_diagnostics = true  # prioritize every failed check and keep distinct source lines under the page allowance
 # worktree_continuation_handoff_bytes = 16384  # aim to cap the entire follow-up handoff; zero uses the full archival allowance
 # worktree_coalesce_batch_cursors = true  # reference repeated batch reread arguments in the same handoff
 # opening_tokenizer = "provider"  # inherits provider measurement when rolling_tokenizer uses it; "local" opts out

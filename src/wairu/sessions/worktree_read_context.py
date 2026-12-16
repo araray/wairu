@@ -6,7 +6,7 @@ import json
 from collections import defaultdict
 from pathlib import Path, PureWindowsPath
 
-from wairu.plugins.line_reader import numbered_page_handoff
+from wairu.plugins.line_reader import complete_numbered_rows, numbered_page_handoff
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.journal import contract_bytes
@@ -193,7 +193,7 @@ def coalesce_worktree_read_pages(pages):
     return {source: page for source, page in pages.items() if source not in covered_by}, covered_by
 
 
-def _diagnostic_locations(prompt):
+def _diagnostic_locations(prompt, *, all_locations):
     # The original verifier can run in a disposable checkout. Its path can
     # prioritize already saved rows, but never grants a file read.
     marker, _, footer = prompt.rpartition("\n")
@@ -201,16 +201,37 @@ def _diagnostic_locations(prompt):
     if not committed_check and not marker.endswith("Wairu reruns the selected check after edits."):
         return []
     evidence = _object(footer)
-    return failed_diagnostic_locations(evidence.get("diagnostics", evidence), include_timeout=committed_check)
+    diagnostics = evidence.get("diagnostics", evidence)
+    locations = failed_diagnostic_locations(diagnostics, include_timeout=committed_check or all_locations)
+    if all_locations and isinstance(diagnostics, dict):
+        checks, additional = diagnostics.get("checks"), diagnostics.get("additional_diagnostics")
+        if isinstance(checks, list) and isinstance(additional, list):
+            states = {check["name"]: check["state"] for check in checks if isinstance(check, dict)
+                      and isinstance(check.get("name"), str) and isinstance(check.get("state"), str)}
+            for stage in additional:
+                if isinstance(stage, dict) and isinstance(stage.get("name"), str):
+                    locations.extend(failed_diagnostic_locations(
+                        {**stage, "state": states.get(stage["name"])}, include_timeout=True,
+                    ))
+    return locations
 
 
-def _focus_line(checkout, page, diagnostics):
+def _focus_lines(checkout, page, diagnostics, *, all_locations):
+    if not diagnostics:
+        return ()
     relative = Path(page["path"]).relative_to(checkout.root)
-    first, rows = page["offset"], page["lines"]
-    return next((
-        line for path, line in diagnostics if first <= line < first + len(rows)
-        and _matches_diagnostic_path(path, relative)
-    ), None)
+    if all_locations:
+        if (complete := complete_numbered_rows(page)) is None:
+            return ()
+        first, rows = complete
+    else:
+        first, rows = page["offset"], page["lines"]
+    matches = (line for path, line in diagnostics if first <= line < first + len(rows)
+               and _matches_diagnostic_path(path, relative))
+    if all_locations:
+        return tuple(dict.fromkeys(matches))
+    focus = next(matches, None)
+    return (focus,) if focus is not None else ()
 
 
 def _matches_diagnostic_path(path, relative):
@@ -224,8 +245,8 @@ def _matches_diagnostic_path(path, relative):
     return False
 
 
-def _quote_bytes(field, payload, index):
-    quote = {field: payload} if index is None else {"numbered_ranges": [{"range": index, field: payload}]}
+def _quote_bytes(fields, index):
+    quote = fields if index is None else {"numbered_ranges": [{"range": index, **fields}]}
     return len(json_line(quote).encode())
 
 
@@ -245,7 +266,7 @@ def _focused_excerpt(page, focus, limit, index):
         }
         if index is not None and "next_read" in summary:
             excerpt["next_read"] = summary["next_read"]
-        if _quote_bytes("numbered_excerpt", excerpt, index) <= limit:
+        if _quote_bytes({"numbered_excerpt": excerpt}, index) <= limit:
             retained = excerpt
             low = size + 1
         else:
@@ -253,50 +274,87 @@ def _focused_excerpt(page, focus, limit, index):
     return retained
 
 
-def bounded_worktree_read_pages(checkout, pages, prompt, limit):
+def _focused_ranges(page, focuses, limit, index):
+    complete = complete_numbered_rows(page)
+    if complete is None:
+        return None
+    first, rows = complete
+    cursors = numbered_page_handoff(page)
+    ranges = []
+    quote = {key: cursors[key] for key in ("read_again", "next_read") if key in cursors}
+    quote["retained_numbered_ranges"] = ranges
+    used = _quote_bytes(quote, index)
+    for line in focuses:
+        position = line - first
+        if not 0 <= position < len(rows):
+            continue
+        window = {"offset": line, "lines": [rows[position]]}
+        cost = len(json_line(window).encode()) + bool(ranges)
+        if used + cost <= limit:
+            ranges.append(window)
+            used += cost
+    if ranges:
+        ranges.sort(key=lambda window: window["offset"])
+        return quote
+    return None
+
+
+def numbered_excerpt_fields(excerpt):
+    if "retained_numbered_ranges" in excerpt:
+        return excerpt
+    return {"numbered_excerpt": excerpt}
+
+
+def bounded_worktree_read_pages(checkout, pages, prompt, limit, *, all_locations=False):
     """Fit complete reads and diagnostic-centered slices under one UTF-8 allowance."""
-    diagnostics = _diagnostic_locations(prompt)
+    diagnostics = _diagnostic_locations(prompt, all_locations=all_locations)
     ranked = []
     seen_focus = set()
     for source, page in reversed(tuple(pages.items())):
-        focus = _focus_line(checkout, page, diagnostics)
-        location = page["path"], page["revision"], focus
-        if focus is not None:
-            if location in seen_focus:
+        focuses = _focus_lines(checkout, page, diagnostics, all_locations=all_locations)
+        if focuses:
+            source_revision = (page["path"], page["revision"])
+            focuses = tuple(line for line in focuses if (*source_revision, line) not in seen_focus)
+            if not focuses:
                 continue
-            seen_focus.add(location)
-        ranked.append((source, page, focus))
-    ranked.sort(key=lambda item: item[2] is None)
+            seen_focus.update((*source_revision, line) for line in focuses)
+        ranked.append((source, page, focuses))
+    ranked.sort(key=lambda item: not item[2])
     full, excerpts = {}, {}
     remaining = limit
-    focus_count = sum(focus is not None for _, _, focus in ranked)
-    for source, page, focus in ranked:
-        allowance = remaining // focus_count if focus is not None else remaining
-        if focus is not None:
+    focus_count = sum(bool(focuses) for _, _, focuses in ranked)
+    for source, page, focuses in ranked:
+        allowance = remaining // focus_count if focuses else remaining
+        if focuses:
             focus_count -= 1
         index = source[1] if isinstance(source, tuple) else None
-        size = _quote_bytes("numbered_read", page, index)
+        size = _quote_bytes({"numbered_read": page}, index)
         if size <= allowance:
             full[source] = page
             remaining -= size
-        elif focus is not None and (excerpt := _focused_excerpt(page, focus, allowance, index)):
-            excerpts[source] = excerpt
-            remaining -= _quote_bytes("numbered_excerpt", excerpt, index)
+        elif focuses:
+            excerpt = _focused_ranges(page, focuses, allowance, index) if len(focuses) > 1 else None
+            if excerpt is None:
+                excerpt = _focused_excerpt(page, focuses[0], allowance, index)
+            if excerpt:
+                excerpts[source] = excerpt
+                remaining -= _quote_bytes(numbered_excerpt_fields(excerpt), index)
     return full, excerpts, limit - remaining
 
 
-def opening_worktree_read_evidence(checkout, messages, covered, prompt, limit, *, batches=False):
+def opening_worktree_read_evidence(checkout, messages, covered, prompt, limit, *, batches=False, all_locations=False):
     order = {message.id: index for index, message in enumerate(covered)}
     pages = _active_pages(checkout, messages, order, batches=batches)
     ordered = dict(sorted(pages.items(), key=lambda item: (order[item[0][0]], item[0][1] or 0)))
-    full, excerpts, _ = bounded_worktree_read_pages(checkout, ordered, prompt, limit)
+    full, excerpts, _ = bounded_worktree_read_pages(checkout, ordered, prompt, limit, all_locations=all_locations)
     ranges = defaultdict(list)
     singles = {}
     for field, selected in (("numbered_read", full), ("numbered_excerpt", excerpts)):
         singles[field] = {source: page for (source, index), page in selected.items() if index is None}
         for (source, index), page in selected.items():
             if index is not None:
-                ranges[source].append({"range": index, field: page})
+                quote = numbered_excerpt_fields(page) if field == "numbered_excerpt" else {field: page}
+                ranges[source].append({"range": index, **quote})
     return singles["numbered_read"], singles["numbered_excerpt"], {
         source: sorted(items, key=lambda item: item["range"]) for source, items in ranges.items()
     }
@@ -310,8 +368,13 @@ def numbered_evidence_metrics(rows):
         + sum(field in item for row in rows for item in row.get("numbered_ranges", ()))
         for field in fields
     }
+    retained = sum(len(row.get("retained_numbered_ranges", ()))
+                   + sum(len(item.get("retained_numbered_ranges", ())) for item in row.get("numbered_ranges", ()))
+                   for row in rows)
     size = sum(
         len(json_line({field: row[field]}).encode()) for row in rows
         for field in (*fields, "numbered_ranges") if field in row
     )
-    return counts["numbered_read"], counts["numbered_excerpt"], size
+    size += sum(len(json_line({field: row[field] for field in ("read_again", "next_read", "retained_numbered_ranges")
+                               if field in row}).encode()) for row in rows if "retained_numbered_ranges" in row)
+    return counts["numbered_read"], counts["numbered_excerpt"] + retained, size

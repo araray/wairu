@@ -6485,6 +6485,129 @@ def test_draft_check_quotes_an_earlier_edit_in_the_same_writer_turn(tmp_path, lo
         assert (origin / "second.txt").read_text() == "original\n"
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["fresh-opening", "resume-opening"])
+def test_swarm_follow_keeps_distant_lines_from_every_failed_profile_check(tmp_path, restart):
+    from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    source = [f"unchanged source {line}: " + "x" * 96 for line in range(1, 81)]
+    offending = {5: ("wrong first value", "verified first value"), 73: ("wrong second value", "verified second value")}
+    for line, (old, _) in offending.items():
+        source[line - 1] = old
+    original = "\n".join(source) + "\n"
+    revision = byte_revision(original.encode())
+    (origin / "source.txt").write_text(original)
+    (origin / "progress.txt").write_text("original\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    profile = tmp_path / "checks.toml"
+    entries = ['version=1', 'writer_check="@all"']
+    for name, (line, (_, new)) in zip(("first", "second"), offending.items(), strict=True):
+        check = ("from pathlib import Path\n"
+                 f"if Path('source.txt').read_text().splitlines()[{line - 1}] != {new!r}:\n"
+                 f"    print('source.txt:{line}: expected verified value')\n"
+                 "    raise SystemExit(1)\n")
+        entries.extend(("[[checks]]", f'name="{name}"', "timeout_seconds=10", "diagnostic_source_bytes=512",
+                        f"argv={json.dumps([sys.executable, '-B', '-c', check])}"))
+    profile.write_text("\n".join(entries) + "\n")
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.following = False
+            self.failure = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            if not self.following:
+                if draft := fixture.native_feedback(messages, "stage-progress"):
+                    self.failure = json.loads(draft[-1][1])["draft_check"]
+                    assert [row["state"] for row in self.failure["checks"]] == ["failed", "failed"]
+                    assert self.failure["additional_diagnostics"][0]["name"] == "second"
+                    assert "source_excerpts" not in self.failure and "source_excerpts" not in self.failure["additional_diagnostics"][0]
+                    return "I recorded the two remaining validation failures."
+                if fixture.native_feedback(messages, "read-source"):
+                    return "stage-progress", "patch_file", {"path": "progress.txt", "old_string": "original",
+                                                           "new_string": "staged", "expected_revision": byte_revision(b"original\n")}
+                return "read-source", "read_file_lines", {"path": "source.txt", "offset": 1, "limit": 80, "max_chars": 20000}
+            if repair := fixture.native_feedback(messages, "repair"):
+                assert json.loads(repair[-1][1])["draft_check"]["state"] == "passed"
+                return "Both repaired locations passed their checks. GOAL_COMPLETE"
+            rendered = [message["content"] for message in messages if "Handoff from settled conversation history" in message["content"]]
+            assert rendered, "The follow-up did not compact its inherited read"
+            quotes = [json.loads(line) for line in rendered[0].splitlines() if line.startswith("{")]
+            retained = [quote for quote in quotes if "retained_numbered_ranges" in quote]
+            assert len(retained) == 1, "The opening lost source lines from a nonpassing profile check"
+            [quote] = retained
+            assert quote["read_again"]["expected_revision"] == revision
+            assert quote["read_again"]["offset"] == 1
+            assert quote["retained_numbered_ranges"] == [
+                {"offset": line, "lines": [f"{line}|{old}"]} for line, (old, _) in offending.items()
+            ]
+            return "repair", "edit_file", {"path": "source.txt", "expected_revision": quote["read_again"]["expected_revision"],
+                                          "edits": [{"old": window["lines"][0].split("|", 1)[1], "new": offending[window["offset"]][1]}
+                                                    for window in quote["retained_numbered_ranges"]]}
+
+    writer = Writer()
+    cli = Path(sys.executable).with_name("wairu")
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["XDG_DATA_HOME"] = str(tmp_path / "data")
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        with Path(flags[1]).open("a") as config:
+            config.write("\n[wairu.subagents]\nmax_iterations_per_child=1\n"
+                         '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=1\n'
+                         "continuation_threshold_tokens=256\nworktree_continuation_page_bytes=850\n")
+
+        def run(*args):
+            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, origin, 75)
+            assert not expired and code == 0 and not writer.failures, (error.decode(), output.decode(), writer.failures)
+            return json.loads(output)
+
+        assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt", "--owns", "progress.txt",
+                         "--require-verification", "--verifier-profile", str(profile))["assignment"]
+        started = run("swarm", "run", "--task", "Read the source and stage the worktree.", "--model", f"deepseek:{fixture.MODEL}",
+                      "--worktree", f"1={assignment}", "--require-edit", "1")
+        [failed] = started["members"]
+        assert failed["result"]["failed_draft"]["failure"]["run"] == writer.failure["run"]
+        writer.following = True
+        follow = ("swarm", "follow", failed["agent_id"], "Repair both failed checks.",
+                  "--verification", writer.failure["run"], "--recheck", "--require-edit")
+        if restart:
+            cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop_after_opening(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == 'context.pressure' and kwargs.get('outcome') == 'compacted':
+        os._exit(74)
+
+RecordedWorkerTurn.add = stop_after_opening
+main()
+"""
+            code, expired, output, error = fixture.invoke(sys.executable, ["-B", "-c", cut, *flags[:2], *follow], env, origin, 75)
+            assert not expired and code == 74 and len(writer.requests) == 3, (code, output.decode(), error.decode())
+            with Path(flags[1]).open("a") as config:
+                config.write("worktree_focus_all_diagnostics=false\n")
+            [stopped] = [batch for batch in run("swarm", "list") if batch["id"] != started["batch_id"]]
+            followed = run("swarm", "resume", stopped["id"], "--generation", "1", "--member", "1")
+        else:
+            followed = run(*follow)
+        [member] = followed["members"]
+        assert member["state"] == "completed" and member["result"]["verified_draft"]["state"] == "passed"
+        assert len(writer.requests) == 5
+        changed = (checkout / "source.txt").read_text().splitlines()
+        assert [changed[line - 1] for line in offending] == [new for _, new in offending.values()]
+        assert (origin / "source.txt").read_text() == original
+
+
 @pytest.mark.parametrize("selection", ["explicit", "profile-default", "masked", "multi-failure", "multi-source"])
 def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(tmp_path, selection):
     from benchmarks import replacement as fixture
