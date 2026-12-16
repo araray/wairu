@@ -1395,7 +1395,7 @@ async def test_tool_profile_darwin_reopens_the_original_effect_and_distinguishes
     repeated = await checkpoint(darwin_effect=None, darwin_recovered_effects=copies)
     await checkpoint(pending_approval=review("waiting", 2))
     await checkpoint(pending_approval=review("denied", 2))
-    await checkpoint(pending_approval=None)
+    await checkpoint(pending_approval=None, darwin_model_attempts=None)
     await turn.complete({"response": "fixture-private"})
     with journal.transaction(write=True) as db:
         db.executemany("UPDATE events SET at=? WHERE stream=? AND seq=?", [

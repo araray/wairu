@@ -58,7 +58,7 @@ class DarwinTurnTiming:
         sequence, body = event["seq"], event["body"]
         if self.include_transitions:
             self._observe_transitions(sequence, body, recording)
-        for row in body.get(FLY_ATTEMPTS, {}).get("recent", ()):
+        for row in (body.get(FLY_ATTEMPTS) or {}).get("recent", ()):
             number, outcome = row["number"], row["outcome"]
             if outcome == "started":
                 self.starts.setdefault(number, sequence)
@@ -73,17 +73,19 @@ class DarwinTurnTiming:
         pending = body.get("pending_verifier")
         if pending is None:
             return
-        command = (recording.opening.get("verifier_arguments") or {}).get("command")
+        arguments = recording.opening.get("verifier_arguments")
+        command = arguments.get("command") if isinstance(arguments, dict) else None
         if pending is True and self._verifier_start is None and isinstance(command, str):
             self._verifier_start = sequence
             self.verifiers[sequence] = None
         elif pending is False and self._verifier_start is not None:
-            report = body.get("check_report") or (body.get("edit_verdict") or {}).get("report") or {}
-            verdict = report.get("checkpoint", report) if report.get("status") == "missing" else report
-            if (report.get("command_sha256") == contract_digest({"command": command})
-                    and isinstance(verdict, dict) and isinstance(verdict.get("status"), str)
-                    and verdict["status"] != "unconfirmed"):
-                self.verifiers[self._verifier_start] = sequence
+            report, edit = body.get("check_report"), body.get("edit_verdict")
+            if report is None and isinstance(edit, dict):
+                report = edit.get("report")
+            if isinstance(report, dict) and report.get("command_sha256") == contract_digest({"command": command}):
+                verdict = report.get("checkpoint", report)
+                if isinstance(verdict, dict) and isinstance(status := verdict.get("status"), str) and status != "unconfirmed":
+                    self.verifiers[self._verifier_start] = sequence
             self._verifier_start = None
 
     def report(self, recording, attempts):
