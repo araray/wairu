@@ -17,7 +17,6 @@ Usage:
 import json
 import logging
 import os
-import re
 import subprocess
 import tomllib
 from pathlib import Path
@@ -38,6 +37,7 @@ from wairu.config.resolver import (
     parse_key,
     read_toml,
     resolve_config,
+    toml_error_location,
 )
 from wairu.exceptions import ConfigurationError
 
@@ -459,9 +459,7 @@ def _load_toml(path: Optional[Path]) -> dict[str, Any]:
     try:
         return read_toml(path)
     except tomllib.TOMLDecodeError as exc:
-        location = re.search(r"\(at (?:line \d+, column \d+|end of document)\)$", str(exc))
-        suffix = f" {location[0]}" if location else ""
-        raise ConfigurationError(f"Syntax error{suffix}") from None
+        raise ConfigurationError(f"Syntax error{toml_error_location(exc)}") from None
     except (OSError, UnicodeError) as exc:
         raise ConfigurationError(f"Could not read TOML ({type(exc).__name__})") from None
 

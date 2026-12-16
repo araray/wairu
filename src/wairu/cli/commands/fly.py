@@ -35,6 +35,8 @@ from rich.table import Table
 from rich.text import Text
 
 from wairu.config import fly_checkpoint_paths, read_fly_config
+from wairu.config.resolver import ExplicitProfileError, require_explicit_profile
+from wairu.exceptions import ConfigurationError
 from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
 from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, FLY_ATTEMPTS, FlyDarwinAttempts
 from wairu.sessions.darwin_effects import EFFECT_STOP_REASONS
@@ -132,6 +134,10 @@ def fly_command(
             working memory + citation tools). Set by `wairu research`.
         retain_artifacts: Retain the research report and evidence receipt in the workspace catalog.
     """
+    try:
+        require_explicit_profile(config)
+    except ExplicitProfileError as error:
+        raise ConfigurationError(str(error)) from None
     console.print("\n[bold blue]🚀 Launching autonomous mode[/bold blue]")
     console.print(f"[dim]Goal: {goal}[/dim]")
 

@@ -56,16 +56,9 @@ _READERS = {"list_dir", "glob", "grep", "read_file_lines", "read_file", "read_fi
 
 def require_operator_profile(path: Path | str | None) -> None:
     """Refuse a broken explicit profile before falling back to defaults."""
-    if path is None:
-        return
-    from wairu.config.resolver import read_toml
+    from wairu.config.resolver import require_explicit_profile
 
-    try:
-        read_toml(Path(path))
-    except (OSError, ValueError) as exc:
-        location = re.search(r"\(at line [0-9]+, column [0-9]+\)$", str(exc))
-        detail = f" {location[0]}" if location else ""
-        raise ValueError(f"Could not load the selected swarm profile as TOML{detail}. Check --config.") from None
+    require_explicit_profile(path, label="swarm profile")
 
 
 def _unique_keys(pairs, label):

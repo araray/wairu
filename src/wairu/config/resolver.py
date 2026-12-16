@@ -60,10 +60,40 @@ class EffectiveConfig:
         return self.provenance.get_history(json.dumps(keys))
 
 
+class ExplicitProfileError(ValueError):
+    """An explicitly selected profile is unavailable for live execution."""
+
+    def __init__(self, detail: str, reason: str):
+        super().__init__(detail)
+        self.reason = reason
+
+
 def read_toml(path: Path) -> dict[str, Any]:
     """Read TOML from an explicitly chosen path, independent of file extension."""
     with path.open("rb") as stream:
         return tomllib.load(stream)
+
+
+def toml_error_location(error: tomllib.TOMLDecodeError) -> str:
+    location = re.search(r"\(at (?:line \d+, column \d+|end of document)\)$", str(error))
+    return f" {location[0]}" if location else ""
+
+
+def require_explicit_profile(path: Path | str | None, *, label: str = "profile") -> None:
+    """Refuse an unreadable selected TOML layer before opening live work."""
+    if path is None:
+        return
+    try:
+        read_toml(Path(path))
+    except FileNotFoundError:
+        raise ExplicitProfileError(f"The selected {label} was not found. Check --config.", "missing") from None
+    except tomllib.TOMLDecodeError as error:
+        location = toml_error_location(error)
+        raise ExplicitProfileError(
+            f"Could not load the selected {label} as TOML{location}. Check --config.", "invalid_toml",
+        ) from None
+    except (OSError, UnicodeError):
+        raise ExplicitProfileError(f"Could not read the selected {label}. Check --config.", "unreadable") from None
 
 
 def _layers(path: Path | None, scope: ConfigScope) -> list[tuple[str, Path]]:

@@ -52,6 +52,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from wairu.config.resolver import ExplicitProfileError, require_explicit_profile
 from wairu.credentials import (
     CredentialError,
     ProviderStartupError,
@@ -329,6 +330,8 @@ def print_command(
         return EXIT_FATAL
     if trace_draft and (resume_turn is not None or preview_context or trace_file is None):
         print("Error: --trace-draft requires a new Lite --print prompt and --trace-file", file=sys.stderr)
+        return EXIT_FATAL
+    if resume_turn is None and not _require_headless_profile(config, output_format, stream):
         return EXIT_FATAL
     early_config = early_config or {}
     from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, find_darwin_recording
@@ -1520,6 +1523,8 @@ async def _run_headless(
     validate_config: Callable[[Any], None] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
+    if not _require_headless_profile(config, output_format, stream, receipts):
+        return EXIT_FATAL
     session_id = (darwin_recording.session_id if darwin_recording is not None
                   else f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}")
     pooled_lite = bool(
@@ -2724,6 +2729,19 @@ def _resolve_prompt(prompt: str) -> str:
     if stdin_text:
         return f"{prompt}\n\n{stdin_text}"
     return prompt
+
+
+def _require_headless_profile(config, output_format, stream, receipts=None):
+    try:
+        require_explicit_profile(config)
+    except ExplicitProfileError as error:
+        fields = {"state": "startup_profile_unavailable", "reason": error.reason, "detail": str(error)}
+        if stream is not None:
+            stream.startup_failure = fields
+        else:
+            _report_headless_provider_failure(fields, output_format, None, receipts)
+        return False
+    return True
 
 
 def _report_missing_headless_key(requirement, output_format, stream, receipts):

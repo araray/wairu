@@ -545,6 +545,104 @@ def test_headless_bootstrap_failures_produce_safe_final_events(tmp_path, monkeyp
     assert "turn_id" not in payload and "credential_required" not in payload
 
 
+@pytest.mark.parametrize(("surface", "reason"), [
+    ("classic", "invalid_toml"), ("fly", "invalid_toml"), ("text", "missing"), ("json", "invalid_toml"),
+    ("jsonl", "invalid_toml"),
+])
+def test_selected_profile_failure_stops_before_using_the_fallback_route(tmp_path, monkeypatch, surface, reason):
+    marker = "fixture-private-profile-fragment"
+    with replacement.serve(fallback := Script()) as base, replacement.serve(selected := Script()) as intended_base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="analysis", name="analysis",
+                                 adapter="openai", model="gpt-4.1-mini")
+        fallback_text = config.read_text()
+        lower_profile = tmp_path / ".config" / "llmcore" / "config.toml"
+        lower_profile.parent.mkdir(parents=True)
+        lower_profile.write_text(fallback_text)
+        intended = fallback_text.replace(base, intended_base)
+        if reason == "missing":
+            config.unlink()
+        else:
+            config.write_text(f'{intended}\n[fixture]\n"{marker}"=1\n"{marker}"=2\n')
+        launcher = [sys.executable, "-B", "-c", "from wairu.cli.main import main; main()", "--debug",
+                    "--config", str(config)]
+        if surface == "classic":
+            options = ["run", "--no-tui", "--provider", "analysis", "--model", "gpt-4.1-mini"]
+        elif surface == "fly":
+            options = ["fly", "--dry-run", "Write a report."]
+        else:
+            options = ["-p", "Say hello.", "--provider", "analysis", "--engine", "lite",
+                       "--output-format", surface, "--record-turn"]
+        command = [*launcher, *options]
+        result = subprocess.run(command, input="Say hello.\n/quit\n" if surface == "classic" else "",
+                                capture_output=True, text=True, timeout=30)
+        assert not fallback.requests and not selected.requests, "An invalid explicit profile allowed dispatch"
+        assert result.returncode == 1, result.stdout + result.stderr
+        output = result.stdout + result.stderr
+        assert marker not in output
+        log = tmp_path / "data" / "wairu" / "logs" / "wairu.log"
+        assert marker not in log.read_text(encoding="utf-8")
+        assert "selected profile" in output and ("not found" if reason == "missing" else "line") in output
+        journal = default_journal()
+        if journal.path.exists():
+            assert not journal.streams(str(tmp_path.resolve()), "coding")
+        if surface in {"json", "jsonl"}:
+            payload = json.loads(result.stdout.splitlines()[-1])
+            assert payload["state"] == "startup_profile_unavailable"
+            assert payload["reason"] == reason
+            assert "turn_id" not in payload and "credential_required" not in payload
+        if surface == "jsonl":
+            validation = subprocess.run([*launcher, "config", "validate"], input="", capture_output=True,
+                                        text=True, timeout=30)
+            assert validation.returncode == 1 and "Syntax error" in validation.stdout
+            assert marker not in validation.stdout + validation.stderr
+            config.write_text(intended)
+            retried = subprocess.run(command, input="", capture_output=True, text=True, timeout=30)
+            assert retried.returncode == 0, retried.stdout + retried.stderr
+            assert "Wairu route verified." in retried.stdout and len(selected.requests) == 1
+            assert not fallback.requests
+            turn_id = json.loads(retried.stdout.splitlines()[-1])["turn_id"]
+            config.unlink()
+            replayed = subprocess.run([*launcher, "--output-format", "jsonl", "--resume-turn", turn_id],
+                                      input="", capture_output=True, text=True, timeout=30)
+            assert replayed.returncode == 0, replayed.stdout + replayed.stderr
+            assert json.loads(replayed.stdout.splitlines()[-1])["replayed"] is True
+            assert len(selected.requests) == 1 and not fallback.requests
+
+
+def test_profile_lost_after_preflight_cannot_dispatch_through_a_default(tmp_path, monkeypatch):
+    from llmcore.api import LLMCore
+
+    config_path = tmp_path / "test.toml"
+    if "required_file_paths" not in LLMCore._config_sources(str(config_path)):
+        pytest.skip("The llmcore and Confy pair cannot enforce required files in the loader")
+    with replacement.serve(script := Script()) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="analysis", name="analysis",
+                                 adapter="openai", model="gpt-4.1-mini")
+        lower_profile = tmp_path / ".config" / "llmcore" / "config.toml"
+        lower_profile.parent.mkdir(parents=True)
+        lower_profile.write_bytes(config.read_bytes())
+        bootstrap = (
+            "from pathlib import Path\nimport sys\n"
+            "from wairu.cli.commands import print_cmd\n"
+            "original = print_cmd.build_grimoire_runtime\n"
+            "def change_profile(*args, **kwargs):\n"
+            "    runtime = original(*args, **kwargs)\n"
+            "    Path(sys.argv[sys.argv.index('--config') + 1]).unlink()\n"
+            "    return runtime\n"
+            "print_cmd.build_grimoire_runtime = change_profile\n"
+            "from wairu.cli.main import main; main()"
+        )
+        result = subprocess.run([
+            sys.executable, "-B", "-c", bootstrap, "--config", str(config), "--provider", "analysis",
+            "-p", "Say hello.", "--engine", "lite", "--output-format", "jsonl", "--record-turn",
+        ], input="", capture_output=True, text=True, timeout=30)
+        assert not config.exists() and not script.requests
+        assert result.returncode == 3, result.stdout + result.stderr
+        payload = json.loads(result.stdout.splitlines()[-1])
+        assert payload["state"] == "startup_configuration_invalid" and payload["stage"] == "configuration"
+        assert "turn_id" not in payload
+
+
 @pytest.mark.parametrize(("record", "drift", "adapter"), [
     (False, False, "deepseek"), (True, False, "deepseek"), (True, True, "deepseek"), (True, False, "gpuai"),
 ], ids=["interactive", "recorded", "changed-destination", "gpuai-tariff"])

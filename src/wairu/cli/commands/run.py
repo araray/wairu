@@ -31,6 +31,7 @@ from rich.markup import escape
 from rich.text import Text
 
 from wairu.credentials import CredentialError, SessionProviderKeys, load_launch_provider_key, provider_instance_name
+from wairu.config.resolver import ExplicitProfileError, require_explicit_profile
 from wairu.exceptions import ConfigurationError, SessionError
 from wairu.repl.session import FreshConversation, REPLSession, normalize_engine
 from wairu.sessions.required_check import (
@@ -186,6 +187,10 @@ def run_command(
         resume_session: Reopen a recorded conversation by ID in this workspace.
         next_profile: Default to Lite recording, scoped instructions and terminal AVUI.
     """
+    try:
+        require_explicit_profile(config)
+    except ExplicitProfileError as error:
+        raise ConfigurationError(str(error)) from None
     guarded_darwin = budget is not None and normalize_engine(engine) == "darwin"
     if guarded_darwin and record_turns is False:
         raise ConfigurationError("Guarded Darwin requires recording. Omit --no-record-turns.")
