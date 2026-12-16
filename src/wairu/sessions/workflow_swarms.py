@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from bisect import bisect_right
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from uuid import UUID
@@ -20,7 +21,7 @@ from wairu.sessions.journal import CoordinatorBusy
 from wairu.sessions.spending import BudgetLedger, prepare_managed_coding_quote, valid_budget_denial
 from wairu.sessions.swarm_parent import recorded_swarm_result, workflow_swarm_effect
 from wairu.sessions.swarm_reads import read_receipts
-from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import retry_candidate
 from wairu.sessions.swarm_roles import (
     SCOPED_REVIEW,
@@ -330,6 +331,42 @@ async def _local_swarm(client, journal, parent, host, review, *, worker_capture=
     return swarm
 
 
+def _review_recovery_members(journal, workspace, batch, review, retry_member):
+    roster = read_swarm(journal, workspace, batch, reconcile_stops=True)
+    balance = None
+    if any(member.get("budget_wait") for member in roster["members"]):
+        balance = BudgetLedger(journal, workspace).status(review["budget"])
+    members = [
+        member["ordinal"] for member in roster["members"]
+        if retry_candidate(member)
+        and (member["state"] != "failed" or (member.get("result") or {}).get("recovery_state"))
+        and _review_can_fund(member, balance)
+    ]
+    if resend := roster.get("review_resend"):
+        selected = resend["ordinal"]
+        if retry_member is not None and retry_member != selected:
+            raise ValueError("Continue the previously authorized workflow reviewer resend first")
+        members = [selected] if selected in members else []
+    elif retry_member is not None:
+        if retry_member not in members:
+            raise ValueError("The selected workflow reviewer is no longer eligible for recovery")
+        members = [retry_member]
+    return roster, members
+
+
+@asynccontextmanager
+async def _review_client(client_factory, routes):
+    async with AsyncExitStack() as stack:
+        for instance, model in dict.fromkeys(routes):
+            try:
+                client = await stack.enter_async_context(client_factory(instance, model))
+            except ProviderStartupError:
+                continue
+            yield client
+            return
+    raise ProviderStartupError("The approved workflow reviewer clients could not be initialized")
+
+
 async def run_review(
     client_factory, journal, workspace, host, run_id, step, call_id, request, *, worker_capture=None, retry_member=None,
 ):
@@ -350,59 +387,57 @@ async def run_review(
         return await asyncio.to_thread(
             _review_pending, journal, workspace, call_id, review, admitted, "swarm_policy_changed",
         )
-    provider, model, _ = split_worker_route(review["route"]["grant"])
+    route_records = workflow_review_route_records(review)
+    pending_reason = REVIEW_UNCONFIRMED
     try:
-        async with client_factory(provider, model) as client:
+        if admitted:
+            receipt = SwarmReceipts(journal, workspace, parent, call_id)
+            if (sealed := await receipt.reconcile_parent(effect)) is not None:
+                return await asyncio.to_thread(_report, journal, workspace, review, sealed, True)
+            roster, members = await asyncio.to_thread(
+                _review_recovery_members, journal, workspace, call_id, review, retry_member,
+            )
+            if not members:
+                return await asyncio.to_thread(
+                    _review_pending, journal, workspace, call_id, review, admitted, pending_reason,
+                )
+            recovery_routes = {
+                ordinal: split_worker_route(route_records[ordinal - 1]["grant"])[:2] for ordinal in members
+            }
+            startup_routes = recovery_routes.values()
+        else:
+            startup_routes = [split_worker_route(review["route"]["grant"])[:2]]
+        async with _review_client(client_factory, startup_routes) as client:
             if storage_binding(client) != review["store"]:
                 return await asyncio.to_thread(
                     _review_pending, journal, workspace, call_id, review, admitted, "swarm_store_changed",
                 )
             swarm = await _local_swarm(client, journal, parent, host, review, worker_capture=worker_capture)
             if admitted:
-                await swarm.reconcile_recorded_parent(effect)
-                _, sealed = await observe()
-                if sealed is None:
-                    roster = await asyncio.to_thread(
-                        read_swarm, journal, workspace, call_id, reconcile_stops=True
-                    )
-                    balance = None
-                    if any(m.get("budget_wait") for m in roster["members"]):
-                        balance = await asyncio.to_thread(BudgetLedger(journal, workspace).status, review["budget"])
-                    members = [
-                        m["ordinal"]
-                        for m in roster["members"]
-                        if retry_candidate(m)
-                        and (m["state"] != "failed" or (m.get("result") or {}).get("recovery_state"))
-                        and _review_can_fund(m, balance)
-                    ]
+                if callable(get_available := getattr(client, "get_available_providers", None)):
+                    available = set(get_available())
+                    members = [ordinal for ordinal, (instance, _) in recovery_routes.items() if instance in available]
+                    if len(members) != len(recovery_routes):
+                        pending_reason = REVIEW_CLIENT_UNAVAILABLE
+                if members:
                     resend = roster.get("review_resend")
-                    if resend:
-                        selected = resend["ordinal"]
-                        if retry_member is not None and retry_member != selected:
-                            raise ValueError("Continue the previously authorized workflow reviewer resend first")
-                        members = [selected] if selected in members else []
-                    elif retry_member is not None:
-                        if retry_member not in members:
-                            raise ValueError("The selected workflow reviewer is no longer eligible for recovery")
-                        members = [retry_member]
-                    if members:
-                        resumed = await swarm.resume(
-                            call_id,
-                            generation=roster["generation"],
-                            members=members,
-                            workflow_effect=effect,
-                            retry_unknown=retry_member is not None and resend is None,
-                            **({"workflow_resend": resend} if resend else {}),
+                    resumed = await swarm.resume(
+                        call_id,
+                        generation=roster["generation"],
+                        members=members,
+                        workflow_effect=effect,
+                        retry_unknown=retry_member is not None and resend is None,
+                        **({"workflow_resend": resend} if resend else {}),
+                    )
+                    if "batch_id" not in resumed:
+                        if retry_member is not None:
+                            raise ValueError(resumed.get("error") or "The selected workflow reviewer could not resume")
+                        return await asyncio.to_thread(
+                            _review_pending, journal, workspace, call_id, review, admitted, "swarm_recovery_blocked",
                         )
-                        if "batch_id" not in resumed:
-                            if retry_member is not None:
-                                raise ValueError(resumed.get("error") or "The selected workflow reviewer could not resume")
-                            return await asyncio.to_thread(
-                                _review_pending, journal, workspace, call_id, review, admitted, "swarm_recovery_blocked",
-                            )
-                    _, sealed = await observe()
+                _, sealed = await observe()
             else:
-                bindings = {record["grant"]: read_member_route(record) for record in workflow_review_route_records(review)}
+                bindings = {record["grant"]: read_member_route(record) for record in route_records}
                 if any(checked_destination(client, route.target) != route.destination_revision
                        for route in bindings.values()):
                     return {"state": "failed", "reason": SWARM_DESTINATION_CHANGED}
@@ -438,7 +473,7 @@ async def run_review(
     if sealed is not None:
         return await asyncio.to_thread(_report, journal, workspace, review, sealed, recovering)
     return await asyncio.to_thread(
-        _review_pending, journal, workspace, call_id, review, admitted, REVIEW_UNCONFIRMED,
+        _review_pending, journal, workspace, call_id, review, admitted, pending_reason,
     )
 
 

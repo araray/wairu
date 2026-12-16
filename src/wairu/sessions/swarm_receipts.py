@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import WORKER_REPEATABLE_READS
 from wairu.sessions.context_retry_evidence import saved_context_stop
-from wairu.sessions.journal import JournalConflict, JournalWriter, SessionJournal, contract_digest, drain_write
+from wairu.sessions.journal import CoordinatorBusy, JournalConflict, JournalWriter, SessionJournal, contract_digest, drain_write
 from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, worker_saved_text_enabled
 from wairu.sessions.spending import BUDGET_ADMISSION_BUSY, BudgetLedger, valid_budget_denial
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, member_ref, successors
@@ -30,7 +30,7 @@ from wairu.sessions.swarm_evidence import valid_read_evidence, verify_member_rea
 from wairu.sessions.swarm_findings import findings_pass, member_finding_policy, valid_finding_report
 from wairu.sessions.swarm_history import public_fork_history
 from wairu.sessions.swarm_memory import owner_swarm_feedback, validate_member_memory
-from wairu.sessions.swarm_parent import require_parent_effect
+from wairu.sessions.swarm_parent import recorded_swarm_result, require_parent_effect
 from wairu.sessions.swarm_peer_groups import (
     PEER_BROADCAST_VERSION,
     bind_peer_broadcast,
@@ -534,6 +534,38 @@ class SwarmReceipts(JournalWriter):
         expected = {"ordinal": ordinal, "generation": self.generation, "result": result.to_dict()}
         return row is not None and contract_digest(json.loads(row["body"])) == contract_digest(expected)
 
+    async def reconcile_parent(self, effect, *, generation=None, reviewed_at=None):
+        """Publish an admitted parent's settled results using only the journal."""
+        try:
+            with self.claim():
+                admitted, sealed = await asyncio.to_thread(
+                    recorded_swarm_result, self.journal, self.workspace, self.parent, effect,
+                )
+                if not admitted or sealed is not None:
+                    return sealed
+                roster = await asyncio.to_thread(
+                    read_swarm, self.journal, self.workspace, self.id, reconcile_stops=True,
+                )
+                if generation is not None and roster["generation"] != generation:
+                    return None
+                if reviewed_at is not None and roster["through_seq"] != reviewed_at:
+                    raise ValueError("The reviewed Swarm roster changed.")
+                result = swarm_parent_report(roster, {
+                    "description": roster["description"], "batch_id": self.id, "generation": roster["generation"],
+                })
+                if result is None:
+                    return None
+                if budget := roster.get("budget_id"):
+                    ledger = BudgetLedger(self.journal, self.workspace)
+                    result["budget"] = await asyncio.to_thread(ledger.status, budget)
+                if any(member.get("results_audience") == "owner" for member in roster["members"]):
+                    result = owner_swarm_feedback(result)
+                self.tail, self.generation = roster["through_seq"], roster["generation"]
+                await self.seal_recovered_parent(effect, result)
+                return result
+        except CoordinatorBusy:
+            return None
+
     async def seal_recovered_parent(self, effect, result) -> None:
         # A previous coordinator can have closed the generation without a parent result.
         def verify(db):
@@ -551,6 +583,46 @@ class SwarmReceipts(JournalWriter):
         sequence = await super().record(f"{self.generation}:parent-seal", "batch.closed", event, before_insert=verify)
         if self._on_receipt is not None:
             self._on_receipt(self.id, "batch.closed", event, sequence)
+
+
+def swarm_parent_report(roster, result, *, allow_pending=False):
+    unresolved = [member["ordinal"] for member in roster["members"] if (
+        member["state"] not in {"completed", "failed", "cancelled", "stop_unconfirmed"}
+        or (member["state"] != "stop_unconfirmed" and (member.get("result") or {}).get("recovery_state"))
+    )]
+    if unresolved and not allow_pending:
+        return None
+    fields = ("ordinal", "id", "agent_id", "item", "role", "requested_route", "source_id", "source_generation",
+              "worker_profile")
+    members = []
+    for member in roster["members"]:
+        data = member.get("result")
+        if member["state"] == "stop_unconfirmed":
+            data = {
+                "ok": False, "state": "stop_unconfirmed",
+                "summary": "Stopped by operator. The outcome of the earlier worker attempt is unconfirmed.",
+            }
+        elif data is None and member["state"] in {"queued", "started"}:
+            queued = member["state"] == "queued"
+            data = {
+                "ok": False, "state": "queued" if queued else "unconfirmed",
+                "summary": ("The worker had not started when the generation ended." if queued else
+                            "The worker started, and its final result is unconfirmed."),
+            }
+        elif data is None:
+            data = {"ok": False, "cancelled": True, "summary": "Cancelled before dispatch."}
+        worktree = member.get("worktree")
+        members.append({
+            **data, **{key: member[key] for key in fields if key in member},
+            **({"worktree_assignment": worktree["assignment"]} if worktree else {}),
+        })
+    parent = {**result, "members": members, "count": len(members),
+              "ok": not unresolved and all(member["ok"] for member in members)}
+    if unresolved:
+        parent["unresolved_members"] = unresolved
+    for key in ("remaining_members", "unresolved_attempts"):
+        parent.pop(key, None)
+    return parent
 
 
 def _install_checkpoint_resume_guard(db):

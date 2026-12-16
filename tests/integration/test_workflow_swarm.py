@@ -75,11 +75,15 @@ async def interrupt(self, command, kind, body, **kwargs):
     cut = os.getenv("SWARM_CUT")
     if cut == "in_flight" and kind == "member.result" and body["ordinal"] == 2:
         await cut_after_left(self, self.workspace, self.id)
+    if cut == "review_after_members" and kind == "batch.closed" and body.get("coding_result", {}).get("ok"):
+        os.killpg(os.getpid(), signal.SIGKILL)
     if cut == "after_seal" and kind == "step.finished" and body.get("step") == "review":
         os.killpg(os.getpid(), signal.SIGKILL)
     if cut == "after_discovery" and kind == "step.approval_requested" and body.get("step") == "review":
         os.killpg(os.getpid(), signal.SIGKILL)
     sequence = await record(self, command, kind, body, **kwargs)
+    if cut == "review_before_workers" and kind == "batch.opened":
+        os.killpg(os.getpid(), signal.SIGKILL)
     if cut == "after_review_retry" and kind == "batch.resumed" and body.get("retry_unknown"):
         os.killpg(os.getpid(), signal.SIGKILL)
     if cut == "review_budget_refusal" and kind == "recovery.blocked" and body.get("state") == "worker_budget_wait":
@@ -1321,6 +1325,118 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
         cli("swarm", "status", batch, status=2)
         assert not list(trace_dir.glob(f"swarm-{batch}-*.jsonl"))
         assert len(script.requests) == 4
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+@pytest.mark.parametrize("cut", ["review_before_workers", "review_after_members"], ids=["subset", "offline-seal"])
+def test_workflow_swarm_recovers_with_reviewers_offline(tmp_path, cut):
+    from benchmarks import replacement as fixture
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    items = ("left.txt", "right.txt", "third.txt")
+    for item in items:
+        (root / item).write_text(f"Evidence in {item}\n")
+    (root / "report.txt").write_text("Pending\n")
+    overlay = tmp_path / "grimoire"
+    (overlay / "rituals").mkdir(parents=True)
+    (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    route_names = ("deepseek", "review-right", "review-third")
+    routes = [f"{name}:{fixture.MODEL}" for name in route_names]
+    ritual = RITUAL.replace(
+        "        items: [left.txt, right.txt]\n",
+        f"        items: {json.dumps(items)}\n        member_routes: {json.dumps([None, *routes[1:]])}\n",
+    )
+    (overlay / "rituals" / "review.ritual.yaml").write_text(ritual)
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            assignment = next(row["content"] for row in messages if row["role"] == "user")
+            item, = [item for item in items if item in assignment]
+            feedback = fixture.native_feedback(messages, "read")
+            if not feedback:
+                return ("read", "read_file_lines", {"path": item})
+            assert f"Evidence in {item}" in feedback[-1][1]
+            return f"Reviewed {item}. GOAL_COMPLETE"
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = Path(flags[1])
+        profile = config.read_text().replace(f'api_key="{fixture.KEY}"\n', "", 1)
+        profile += f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n"
+        for name in route_names[1:]:
+            profile += (
+                f'\n[providers.{name}]\ntype="deepseek"\nbase_url="{endpoint}/{name}/v1"\n'
+                f'default_model="{fixture.MODEL}"\nthinking="disabled"\n'
+            )
+
+        def credentials(*enabled):
+            text = profile
+            for name in enabled:
+                header = f"[providers.{name}]\n"
+                assert header in text
+                text = text.replace(header, f'{header}api_key="{fixture.KEY}"\n', 1)
+            config.write_text(text)
+
+        def cli(*args, expected=0, interrupt=False):
+            command = ["-B", "-c", CLI] if interrupt else ["-B", "-m", "wairu.cli.main"]
+            code, expired, output, error = fixture.invoke(
+                Path(sys.executable), [*command, *flags[:2], *args],
+                {**env, **({"SWARM_CUT": cut} if interrupt else {})}, root, 75,
+            )
+            assert not expired and code == (-signal.SIGKILL if interrupt else expected), (output[-3000:], error)
+            assert not script.failures, script.failures
+            return json.loads(output) if output and not interrupt else None
+
+        credentials(*route_names)
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        run = cli("workflow", "open", "team/review", "--model-route", routes[0], "--model-tokens", "100",
+                  "--budget", budget, "--review-route", routes[1], "--review-route", routes[2])["id"]
+        offer = cli("workflow", "run", run)["steps"]["review"]
+        batch = offer["call_id"]
+        cli("workflow", "decide", run, offer["approval"], "approve")
+        cli("workflow", "run", run, interrupt=True)
+        before = cli("swarm", "status", batch)
+        assert before["generation"] == 1
+        if cut == "review_before_workers":
+            assert [member["state"] for member in before["members"]] == ["queued"] * 3
+            assert not script.requests
+            credentials("review-right")
+            partial = cli("workflow", "run", run, expected=1)["steps"]["review"]
+            assert partial["recovery_pending"] and partial["reason"] == "swarm_client_unavailable"
+            assert partial["approval"] == offer["approval"]
+            assert [member["ordinal"] for member in partial["service"]["pending_reviewers"]] == [1, 3]
+            middle = cli("swarm", "status", batch)
+            assert [member["state"] for member in middle["members"]] == ["queued", "completed", "queued"]
+            assert len(script.requests) == 2 and all(row["path"].startswith("/review-right/") for row in script.requests)
+            credentials("deepseek", "review-third")
+            recovered = cli("workflow", "run", run)
+            finished = cli("swarm", "status", batch)
+            assert finished["generation"] == 3
+            assert finished["members"][1] == middle["members"][1]
+        else:
+            assert [member["state"] for member in before["members"]] == ["completed"] * 3
+            assert len(script.requests) == 6
+            old_attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+            credentials()
+            recovered = cli("workflow", "run", run)
+            finished = cli("swarm", "status", batch)
+            assert finished["generation"] == 1 and finished["members"] == before["members"]
+            assert cli("budget", "show", budget, "--attempts")["attempts"] == old_attempts
+        review = recovered["steps"]["review"]
+        assert review["state"] == "succeeded" and review["approval"] == offer["approval"]
+        assert review["outputs"]["batch"] == batch and review["outputs"]["count"] == 3
+        assert [row["item"] for row in json.loads(review["outputs"]["text"])] == list(items)
+        assert len(script.requests) == 6 and len(cli("budget", "show", budget, "--attempts")["attempts"]) == 6
+        assert recovered["steps"]["save"]["state"] == "awaiting_approval"
+        assert (root / "report.txt").read_text() == "Pending\n"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")

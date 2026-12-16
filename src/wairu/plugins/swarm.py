@@ -74,7 +74,7 @@ from wairu.sessions.swarm_peer_wakes import BUFFERED_WAKE_TOOLS, GUARDED_WAKE_TO
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
 from wairu.sessions.coordination_roles import pinned_role_selector
 from wairu.sessions.swarm_presets import preset_grants, preset_route_bindings, worker_profiles
-from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm, swarm_parent_report
 from wairu.sessions.swarm_retry import (
     MIXED_CHECKPOINT_RESUME,
     decline_retry,
@@ -2515,36 +2515,7 @@ class LocalSwarm:
             self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, effect["batch"],
             on_receipt=self._on_batch_receipt,
         )
-        try:
-            with receipt.claim():
-                admitted, sealed = await asyncio.to_thread(
-                    recorded_swarm_result, self.journal, receipt.workspace, receipt.parent, effect,
-                )
-                if not admitted or sealed is not None:
-                    return sealed
-                roster = await asyncio.to_thread(
-                    read_swarm, self.journal, receipt.workspace, receipt.id, reconcile_stops=True,
-                )
-                if generation is not None and roster["generation"] != generation:
-                    return None
-                if reviewed_at is not None and roster["through_seq"] != reviewed_at:
-                    raise ValueError("The reviewed Swarm roster changed.")
-                result = self._parent_report(roster, {"description": roster["description"], "batch_id": receipt.id,
-                                                     "generation": roster["generation"]})
-                if result is None:
-                    return None
-                if budget := roster.get("budget_id"):
-                    ledger = BudgetLedger(self.journal, receipt.workspace)
-                    result["budget"] = await asyncio.to_thread(ledger.status, budget)
-                if any(row.get("results_audience") == "owner" for row in roster["members"]):
-                    from wairu.sessions.swarm_memory import owner_swarm_feedback
-
-                    result = owner_swarm_feedback(result)
-                receipt.tail, receipt.generation = roster["through_seq"], roster["generation"]
-                await receipt.seal_recovered_parent(effect, result)
-                return result
-        except CoordinatorBusy:
-            return None
+        return await receipt.reconcile_parent(effect, generation=generation, reviewed_at=reviewed_at)
 
     async def resume(
         self,
@@ -3773,7 +3744,7 @@ class LocalSwarm:
                     roster = await asyncio.to_thread(
                         read_swarm, self.journal, receipt.workspace, receipt.id, reconcile_stops=True,
                     )
-                    parent_result = self._parent_report(roster, result)
+                    parent_result = swarm_parent_report(roster, result)
             return owner_swarm_feedback(result) if memory_manifest and recorded_parent else result
         except TimeoutError:
             state = "timed_out"
@@ -3781,7 +3752,7 @@ class LocalSwarm:
             roster = await asyncio.to_thread(
                 read_swarm, self.journal, receipt.workspace, receipt.id, reconcile_stops=True,
             )
-            result = self._parent_report(roster, {
+            result = swarm_parent_report(roster, {
                 "description": description, "batch_id": receipt.id, "generation": receipt.generation,
             }, allow_pending=True)
             if result["ok"]:
@@ -3819,46 +3790,6 @@ class LocalSwarm:
             finally:
                 self._active_peers = False
                 self._active_batch = None
-
-    @staticmethod
-    def _parent_report(roster, result, *, allow_pending=False):
-        unresolved = [member["ordinal"] for member in roster["members"] if (
-            member["state"] not in {"completed", "failed", "cancelled", "stop_unconfirmed"}
-            or (member["state"] != "stop_unconfirmed" and (member.get("result") or {}).get("recovery_state"))
-        )]
-        if unresolved and not allow_pending:
-            return None
-        fields = ("ordinal", "id", "agent_id", "item", "role", "requested_route", "source_id", "source_generation",
-                  "worker_profile")
-        members = []
-        for member in roster["members"]:
-            data = member.get("result")
-            if member["state"] == "stop_unconfirmed":
-                data = {
-                    "ok": False, "state": "stop_unconfirmed",
-                    "summary": "Stopped by operator. The outcome of the earlier worker attempt is unconfirmed.",
-                }
-            elif data is None and member["state"] in {"queued", "started"}:
-                queued = member["state"] == "queued"
-                data = {
-                    "ok": False, "state": "queued" if queued else "unconfirmed",
-                    "summary": ("The worker had not started when the generation ended." if queued else
-                                "The worker started, and its final result is unconfirmed."),
-                }
-            elif data is None:
-                data = {"ok": False, "cancelled": True, "summary": "Cancelled before dispatch."}
-            worktree = member.get("worktree")
-            members.append({
-                **data, **{key: member[key] for key in fields if key in member},
-                **({"worktree_assignment": worktree["assignment"]} if worktree else {}),
-            })
-        parent = {**result, "members": members, "count": len(members),
-                  "ok": not unresolved and all(member["ok"] for member in members)}
-        if unresolved:
-            parent["unresolved_members"] = unresolved
-        for key in ("remaining_members", "unresolved_attempts"):
-            parent.pop(key, None)
-        return parent
 
 
 class NestedReviewSource:

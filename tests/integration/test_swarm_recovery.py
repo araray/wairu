@@ -18,7 +18,7 @@ from wairu.plugins.builtin.subagents import SubagentsPlugin
 from wairu.plugins.swarm import LocalSwarm
 from wairu.repl.commands import REPLCommandHandler
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, SessionJournal
-from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm, swarm_parent_report
 from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
@@ -1829,7 +1829,7 @@ async def test_stop_committed_before_a_worker_failure_remains_in_force(tmp_path,
     assert roster["members"][0]["result"]["error"] == "saved failure"
     with pytest.raises(ValueError, match="Ineligible swarm members"):
         select_retry_members(roster, [1], retry_unknown=True)
-    report = swarm._parent_report(roster, {"generation": 1})
+    report = swarm_parent_report(roster, {"generation": 1})
     assert report["members"][1]["summary"] == "saved sibling" and not report["ok"]
     timeline = inspect_swarm_timeline(swarm.journal, receipt.workspace, receipt.id)
     [stop] = timeline["stop_requests"]
