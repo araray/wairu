@@ -3,6 +3,7 @@
 import json
 import os
 import selectors
+import signal
 import subprocess
 import sys
 import time
@@ -63,6 +64,37 @@ def _wait_for(check, timeout=25):
     while not check():
         assert time.monotonic() < deadline, "Timed out waiting for committed artifact cleanup"
         time.sleep(0.05)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"),
+    reason="requires Linux process descriptors",
+)
+def test_fixture_cleanup_releases_only_its_retention_worker(tmp_path):
+    from tests.fixtures.retention_cleanup import stop_fixture_reapers
+    from wairu.sessions.produced_artifacts import ProducedArtifact, publish_artifact_batch
+
+    def publish(scope):
+        workspace = str(scope / "workspace")
+        journal = SessionJournal(scope / "journal")
+        catalog, (entry,) = publish_artifact_batch(
+            journal, workspace, "fixture", kind="media",
+            outputs=(ProducedArtifact("Fixture", "application/octet-stream", b"saved bytes"),),
+        )
+        return artifact_directory(journal.path, catalog) / f'{entry["artifact_id"]}.bin'
+
+    owned = publish(tmp_path / "owned")
+    sibling = publish(tmp_path / "sibling")
+    with pytest.raises(BlockingIOError), _lease(owned.parent.parent / "reaper.lease"):
+        pass
+
+    stop_fixture_reapers(tmp_path / "owned")
+
+    with _lease(owned.parent.parent / "reaper.lease"):
+        assert owned.read_bytes() == b"saved bytes"
+    with pytest.raises(BlockingIOError), _lease(sibling.parent.parent / "reaper.lease"):
+        pass
+    assert sibling.read_bytes() == b"saved bytes"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires private POSIX leases")

@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+
+from tests.fixtures.retention_cleanup import stop_fixture_reapers
 
 logging.getLogger("aiosqlite").setLevel(logging.WARNING)
 
@@ -24,6 +27,16 @@ logging.getLogger("aiosqlite").setLevel(logging.WARNING)
 #: containers.  Their own module-level ``skipif`` only guards the *absent*
 #: backend; this gate is what enforces "nightly only" when it is *present*.
 _OPT_IN_MARKERS: tuple[str, ...] = ("live_llm", "sandbox_e2e")
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_teardown(item: pytest.Item):
+    fixture = (getattr(item, "funcargs", None) or {}).get("tmp_path")
+    try:
+        yield
+    finally:
+        if isinstance(fixture, Path):
+            stop_fixture_reapers(fixture)
 
 
 def pytest_collection_modifyitems(
