@@ -120,6 +120,10 @@ def _coding_compaction_policy(settings, scope):
     shell = settings.get(shell_setting, False)
     if type(shell) is not bool or (shell and not thresholds):
         raise ValueError(f"{shell_setting} requires a boolean and an enabled {scope} watermark")
+    retirement_setting = f"{scope}_retire_stale_sources"
+    retire = settings.get(retirement_setting, bool(thresholds))
+    if type(retire) is not bool or (retire and not thresholds):
+        raise ValueError(f"{retirement_setting} requires a boolean and an enabled {scope} watermark")
     if not thresholds:
         return None
     from wairu.sessions.coding_handoff import DEFAULT_KEEP_RECENT
@@ -131,6 +135,7 @@ def _coding_compaction_policy(settings, scope):
         read_evidence = SAVED_BATCH_BYTE_POLICY
     policy = {**thresholds, "keep_recent": settings.get("keep_recent", DEFAULT_KEEP_RECENT),
               "rolling_read_evidence": read_evidence,
+              **({"retire_stale_sources": True} if retire else {}),
               **({"reopen_shell_commands": True} if shell else {})}
     if not valid_headless_compaction_policy(policy):
         raise ValueError(f"{scope.capitalize()} compaction watermarks and keep_recent must be positive integers")
@@ -154,6 +159,8 @@ def valid_headless_compaction_policy(policy, *, provider_tokenizer=False, intera
                 return False
     version = base.pop("rolling_read_evidence", ROLLING_READ_EVIDENCE)
     if base.pop("reopen_shell_commands", True) is not True:
+        return False
+    if base.pop("retire_stale_sources", True) is not True:
         return False
     thresholds = base.keys() - {"keep_recent"}
     return (type(version) is int and version in (

@@ -301,8 +301,9 @@ def record_local_ancestry(receipts, key: bytes, cut, handoff, *, active=False) -
                 newer = ids
         if rows:
             identity = handoff_context_identity(key, handoff)
+            retirement = (getattr(receipts, "coding_rolling_policy", None) or {}).get("retire_stale_sources")
             projection = ({"projection_sha256": projection_digest(selected)}
-                          if identity is not None and category == "swarm-turn" else {})
+                          if identity is not None and (category == "swarm-turn" or retirement) else {})
             return validate_ancestry({"version": 1, "identity": identity, **projection,
                                       "coverage": "bounded" if len(events) > MAX_CUTS else "complete",
                                       "cuts": rows}, local_scope=scope)

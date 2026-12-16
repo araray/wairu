@@ -1875,15 +1875,20 @@ class CodingReceipts(JournalWriter):
                 if not body.get("replay_pin") or not valid_replay_parts(body["replay_parts"]):
                     raise ValueError("Invalid provider replay diagnostics")
             if "handoff_source_retirement" in body:
-                from wairu.sessions.swarm_source_retirement import valid_source_retirement, worker_source_revisions
+                from wairu.sessions.swarm_source_retirement import (
+                    coding_source_revisions,
+                    valid_source_retirement,
+                )
 
-                if (self.category != "swarm-turn" or not self.opened.get("worker", {}).get("worktree")
-                        or not (self.opened.get("compaction") or {}).get("worktree_retire_stale_sources")
-                        or not body.get("replay_pin")
+                worker_retirement = (self.category == "swarm-turn" and self.opened.get("worker", {}).get("worktree")
+                                     and (self.opened.get("compaction") or {}).get("worktree_retire_stale_sources"))
+                coding_retirement = (self.category == "coding"
+                                     and (self.coding_rolling_policy or {}).get("retire_stale_sources"))
+                if (not (worker_retirement or coding_retirement) or not body.get("replay_pin")
                         or not valid_source_retirement(body["handoff_source_retirement"], {
-                            sequence for _, sequence in worker_source_revisions(self, step).values()
+                            sequence for _, sequence in coding_source_revisions(self, step).values()
                         })):
-                    raise ValueError("Invalid worktree handoff source retirement")
+                    raise ValueError("Invalid recorded handoff source retirement")
             if "handoff_feedback_reuse" in body:
                 from wairu.sessions.swarm_feedback_reuse import feedback_reuse_version, valid_feedback_reuse
                 from wairu.sessions.worktree_read_context import native_numbered_pages

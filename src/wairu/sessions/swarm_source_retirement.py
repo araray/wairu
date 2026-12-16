@@ -1,4 +1,4 @@
-"""Keep superseded native file evidence out of a recorded worker's request."""
+"""Keep superseded native file evidence out of a recorded model request."""
 
 import json
 import re
@@ -20,12 +20,12 @@ def latest_native_revisions(images):
             if image["before"] != image["after"]}
 
 
-def worker_source_revisions(turn, step):
+def coding_source_revisions(turn, step):
     return latest_native_revisions(native_edit_images(turn, through_step=step - 1))
 
 
-def retire_worker_handoff_sources(handoff, turn, step):
-    return retire_handoff_sources(handoff, worker_source_revisions(turn, step))
+def retire_recorded_handoff_sources(handoff, turn, step):
+    return retire_handoff_sources(handoff, coding_source_revisions(turn, step), live_cursor=turn.category == "coding")
 
 
 def _object(text):
@@ -46,41 +46,50 @@ def _superseding_result(page, current):
     return None
 
 
-def _retire_quote(quote, current, raw=None):
-    for field in ("numbered_read", "numbered_excerpt", "read_again"):
-        if sequence := _superseding_result(quote.get(field), current):
+def _retired_page(page, current, live_cursor):
+    marker = {"source_revision_superseded": True}
+    if live_cursor:
+        path = page["path"]
+        revision, _ = current[Path(path)]
+        if isinstance(revision, str) and _REVISION.fullmatch(revision):
+            marker["read_current"] = {"path": path, "expected_revision": revision}
+    return marker
+
+
+def _retire_quote(quote, current, raw=None, *, live_cursor=False):
+    pages = (quote.get("numbered_read"), quote.get("numbered_excerpt"), quote.get("read_again"), raw)
+    for page in pages:
+        if sequence := _superseding_result(page, current):
             break
     else:
-        sequence = _superseding_result(raw, current)
-    if sequence is None:
         return quote, None
-    return {key: value for key, value in quote.items() if key not in _SOURCE_FIELDS} | {
-        "source_revision_superseded": True,
-    }, sequence
+    retained = {key: value for key, value in quote.items() if key not in _SOURCE_FIELDS}
+    return retained | _retired_page(page, current, live_cursor), sequence
 
 
-def _retire_batch(quote, current):
+def _retire_batch(quote, current, *, live_cursor=False):
     if isinstance(ranges := quote.get("numbered_ranges"), list):
-        replaced = [_retire_quote(item, current) if isinstance(item, dict) else (item, None) for item in ranges]
+        replaced = [_retire_quote(item, current, live_cursor=live_cursor) if isinstance(item, dict) else (item, None)
+                    for item in ranges]
         return {**quote, "numbered_ranges": [item for item, _ in replaced]}, [seq for _, seq in replaced if seq]
     raw = _object(quote.get("text"))
-    payload, retired = retire_native_read_payload("read_file_ranges", raw, current)
+    payload, retired = retire_native_read_payload("read_file_ranges", raw, current, live_cursor=live_cursor)
     return ({**quote, "text": json_line(payload)}, retired) if retired else (quote, [])
 
 
-def retire_native_read_payload(tool, payload, current):
+def retire_native_read_payload(tool, payload, current, *, live_cursor=False):
     if tool == "read_file_lines" and (sequence := _superseding_result(payload, current)):
-        return {"source_revision_superseded": True}, [sequence]
+        return _retired_page(payload, current, live_cursor), [sequence]
     if tool == "read_file_ranges" and isinstance(pages := payload.get("results"), list):
         results = [_superseding_result(page, current) for page in pages]
         if any(results):
-            pages = [{"source_revision_superseded": True} if sequence else page
+            pages = [_retired_page(page, current, live_cursor) if sequence else page
                      for page, sequence in zip(pages, results, strict=True)]
             return {**payload, "results": pages}, [seq for seq in results if seq]
     return payload, []
 
 
-def _retire_source_text(text, current, sources=None):
+def _retire_source_text(text, current, sources=None, *, live_cursor=False):
     lines = text.split("\n")
     calls, edits, pages = {}, set(), 0
     for position, line in enumerate(lines):
@@ -100,10 +109,10 @@ def _retire_source_text(text, current, sources=None):
         result_for = quote.get("result_for")
         name = calls.pop(result_for, None) if isinstance(result_for, str) else None
         if name == "read_file_lines":
-            edited, sequence = _retire_quote(quote, current, _object(quote.get("text")))
+            edited, sequence = _retire_quote(quote, current, _object(quote.get("text")), live_cursor=live_cursor)
             retired = [sequence] if sequence else []
         elif name == "read_file_ranges":
-            edited, retired = _retire_batch(quote, current)
+            edited, retired = _retire_batch(quote, current, live_cursor=live_cursor)
         else:
             continue
         if retired:
@@ -118,11 +127,11 @@ def retire_archived_source_text(text, current):
     return _retire_source_text(text, current)[0] if current else text
 
 
-def retire_handoff_sources(handoff, current):
+def retire_handoff_sources(handoff, current, *, live_cursor=False):
     """Replace stale per-file quotes while preserving the original occurrence and call IDs."""
     if handoff is None or not current:
         return handoff, None
-    text, edits, pages = _retire_source_text(handoff.text, current, set(handoff.source_message_ids))
+    text, edits, pages = _retire_source_text(handoff.text, current, set(handoff.source_message_ids), live_cursor=live_cursor)
     if not edits:
         return handoff, None
     return replace(handoff, text=text), {

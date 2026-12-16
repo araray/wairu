@@ -1073,6 +1073,150 @@ main()
     assert source.read_text() == "CHANGED-WORKING-COPY\n"
 
 
+@pytest.mark.parametrize("surface", ["headless", "interactive"])
+def test_foreground_rolling_handoff_retires_a_numbered_read_after_a_confirmed_edit(tmp_path, monkeypatch, surface):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_ancestry import inspect_ancestry
+    from wairu.sessions.trace_timeline import inspect_timeline
+
+    interactive = surface == "interactive"
+    if interactive:
+        pytest.importorskip("avui")
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+        from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    old, new = "ORIGINAL-SOURCE-ROW", "CURRENT-SOURCE-ROW"
+    sibling = "UNCHANGED-NEIGHBOR-ROW"
+    target = workspace / "edited.txt"
+    target.write_text(old + "\n" + "z! " * 420 + "\n")
+    (workspace / "untouched.txt").write_text(sibling + "\n" + "y! " * 420 + "\n")
+    (workspace / "notes.txt").write_text("x! " * 1300 + "\n")
+    task = "Read the numbered source, repair its first row, and inspect the live revision."
+    final = "Verified the current row."
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.position = 0
+
+        def answer(self, body):
+            messages = body["messages"]
+            if interactive and fixture.TITLE in json.dumps(messages) and not body.get("tools"):
+                return "Source freshness"
+            self.position += 1
+            position = self.position
+            if position == 1:
+                return [("old", "read_file_lines", {"path": "edited.txt", "limit": 2}),
+                        ("neighbor", "read_file_lines", {"path": "untouched.txt", "limit": 2})]
+            if position == 2:
+                assert old in fixture.native_feedback(messages, "old")[-1][1]
+                return "notes", "read_file_lines", {"path": "notes.txt", "limit": 1}
+            quotes = {row["result_for"]: row for message in messages if message["role"] == "assistant"
+                      for line in (message.get("content") or "").splitlines() if line.startswith("{")
+                      and "result_for" in (row := json.loads(line))}
+            assert sibling in json.dumps(quotes["neighbor"]), "The cut lost the unchanged source row"
+            if position == 3:
+                assert old in json.dumps(quotes["old"]), "The cut did not retain the original source row"
+                return "edit", "patch_file", {"path": "edited.txt", "old_string": old, "new_string": new}
+            assert quotes["old"].get("source_revision_superseded") is True, "Stale numbered quote survived the edit"
+            assert old not in json.dumps(quotes["old"])
+            if position == 4:
+                assert json.loads(fixture.native_feedback(messages, "edit")[-1][1])["replaced"] == 1
+                current = quotes["old"]["read_current"]
+                assert current["path"] == str(target) and current["expected_revision"].startswith("sha256:")
+                return "current", "read_file_lines", {**current, "limit": 1}
+            assert position == 5 and new in fixture.native_feedback(messages, "current")[-1][1]
+            return final
+
+    cut = """
+import os
+from wairu.cli.main import main, next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+original = CodingReceipts.add
+async def stop_after_edit(self, kind, *args, **body):
+    await original(self, kind, *args, **body)
+    if kind == "tool.result" and body.get("result", {}).get("tool_name") == "patch_file":
+        os._exit(74)
+
+CodingReceipts.add = stop_after_edit
+"""
+    cut += "next_main()\n" if interactive else "main()\n"
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write(f"\n[wairu.compaction]\n{surface}_threshold_bytes=8200\nkeep_recent=1\n")
+        entry = Path(sys.executable).with_name("wairu-next" if interactive else "wairu")
+        common = flags[:2]
+        if interactive:
+            common += ["run", "--engine", "lite", "--tui-backend", "avui"]
+            launch = [sys.executable, "-B", "-c", cut, *common, "--record-turns", "--session", "owner", "--max-tool-rounds", "6"]
+            with Peer(launch, env, workspace, 45, tmp_path / "initial-terminal.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(task.encode() + b"\r")
+                peer.terminal(b"/allow 1")
+                peer.send(b"/allow 1\r")
+                assert peer.process.wait(timeout=20) == 74, script.failures
+        else:
+            common += ["--engine", "lite", "--allowed-tools", "read_file_lines,patch_file", "--output-format", "jsonl"]
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-B", "-c", cut, *common, "--record-turn", "-p", task], env, workspace, 45,
+            )
+            assert (code, expired) == (74, False), (script.failures, output, error)
+        assert not script.failures, "\n".join(script.failures)
+        assert script.position == 3
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        original_cut = turn.rolling_cut.copy()
+        assert old in original_cut["text"] and new in target.read_text() and old not in target.read_text()
+        with profile.open("a") as config:
+            config.write(f"{surface}_retire_stale_sources=false\n")
+        resume = [*common, "--resume-turn", turn.id, "--trace-context"]
+        if interactive:
+            traces = tmp_path / "traces"
+            traces.mkdir()
+            with Peer([str(entry), *resume, "--trace-dir", str(traces)], env, workspace, 45,
+                      tmp_path / "resumed-terminal.log") as peer:
+                peer.terminal(final.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            [trace] = traces.glob(f"{turn.id}-*.jsonl")
+        else:
+            trace = tmp_path / "resumed.jsonl"
+            code, expired, output, error = fixture.invoke(
+                entry, [*resume, "--trace-file", str(trace)], env, workspace, 45,
+            )
+            assert (code, expired) == (0, False), (script.failures, output, error)
+        assert not script.failures, script.failures
+        assert script.position == 5
+    turn.load()
+    cut_row = next(row for row in journal.replay(str(workspace), "coding", turn.id)
+                   if row["seq"] == original_cut["sequence"])
+    assert cut_row["body"]["text"] == original_cut["text"]
+    events = inspect_timeline([trace], journal=journal, workspace=str(workspace))["events"]
+    [first] = [event for event in events if event["kind"] == "attempt.started" and event["step"] == 3]
+    edit = turn.result_sequences[turn.call_key(2, "edit")]
+    assert first["handoff_source_retirement"] == {"pages": 1, "edit_results": [edit]}
+    ancestry = inspect_ancestry(inspect_trace(trace, include_context=True), "1")
+    if interactive:
+        ancestry = ancestry["active_history"]
+    assert ancestry["state"] == "matched_at_adapter_input"
+    assert old not in trace.read_text()
+
+
 @pytest.mark.parametrize("history", ["pending-retry", "rolling-retry", "rolling-full", "rolling-restricted"])
 def test_headless_reopens_a_search_excerpt_after_a_native_context_retry(tmp_path, history):
     from benchmarks import replacement as fixture

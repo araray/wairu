@@ -6082,17 +6082,26 @@ class ToolDispatcher:
             if retry and retry["step"] == step and (feedback := retry.get("feedback")):
                 prepared_options = self._project_feedback(prepared_options, feedback)
             original_handoff = prepared_options.get("history_handoff")
+            original_active_handoff = prepared_options.get("active_history_handoff")
             source_retirement = None
+            retirement_key = None
             feedback_reuse = None
-            if (worker_turn and step and worker_turn.worker.checkout and original_handoff
+            if (worker_turn and step and worker_turn.worker.checkout
                     and (receipts.opened.get("compaction") or {}).get("worktree_retire_stale_sources")):
-                from wairu.sessions.swarm_source_retirement import retire_worker_handoff_sources
+                retirement_key = "history_handoff"
+            elif step and (receipts.coding_rolling_policy or {}).get("retire_stale_sources"):
+                if interactive_compaction:
+                    retirement_key = "active_history_handoff"
+                elif receipts.opened.get("headless_compaction") and (receipts.rolling_cut or receipts.context_retry_handoff):
+                    retirement_key = "history_handoff"
+            if retirement_key and (handoff := prepared_options.get(retirement_key)):
+                from wairu.sessions.swarm_source_retirement import retire_recorded_handoff_sources
 
                 projected, source_retirement = await asyncio.to_thread(
-                    retire_worker_handoff_sources, original_handoff, receipts, step,
+                    retire_recorded_handoff_sources, handoff, receipts, step,
                 )
                 if source_retirement:
-                    prepared_options = {**prepared_options, "history_handoff": projected}
+                    prepared_options = {**prepared_options, retirement_key: projected}
             if (worker_turn and step and worker_turn.worker.checkout and original_handoff
                     and not receipts.offloaded_feedback.get(step, {}).get("serving")
                     and (receipts.opened.get("compaction") or {}).get("reuse_required_source_feedback")
@@ -6226,21 +6235,25 @@ class ToolDispatcher:
                     )
                 else:
                     ancestry = await asyncio.to_thread(self._recorder.capture_ancestry, receipts)
-                if feedback_reuse or source_retirement:
+                retired_history = source_retirement if retirement_key == "history_handoff" else None
+                if feedback_reuse or retired_history:
                     binding = self._recorder.bind_handoff_projection(
                         local_ancestry or ancestry, prepared_options["history_handoff"],
-                        {"base_sha256": (source_retirement or feedback_reuse)["base_sha256"],
-                         "projection_sha256": (feedback_reuse or source_retirement)["projection_sha256"]},
+                        {"base_sha256": (retired_history or feedback_reuse)["base_sha256"],
+                         "projection_sha256": (feedback_reuse or retired_history)["projection_sha256"]},
                     )
                     if local_cut:
                         local_ancestry = binding
                     else:
                         ancestry = binding
-            if (interactive_cut and self._recorder and self._recorder.captures_ancestry
-                    and (active_history := prepared_options.get("active_history_handoff")) is not None):
+            if interactive_cut and self._recorder and self._recorder.captures_ancestry and original_active_handoff:
                 active_ancestry = await asyncio.to_thread(
-                    self._recorder.capture_local_ancestry, receipts, interactive_cut, active_history, active=True,
+                    self._recorder.capture_local_ancestry, receipts, interactive_cut, original_active_handoff, active=True,
                 )
+                if source_retirement and retirement_key == "active_history_handoff":
+                    active_ancestry = self._recorder.bind_handoff_projection(
+                        active_ancestry, prepared_options["active_history_handoff"], source_retirement,
+                    )
             traced_inputs = None
             traced_feedback = None
             if worker_turn and self._recorder and self._recorder.captures_worker_inputs:

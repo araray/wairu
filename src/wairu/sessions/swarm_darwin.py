@@ -722,7 +722,11 @@ def _native_read_results(receipts, step):
 
 def _history_source_projectors(receipts, archives):
     from wairu.sessions.handoff_summary import json_line
-    from wairu.sessions.swarm_source_retirement import retire_archived_source_text, retire_native_read_payload, worker_source_revisions
+    from wairu.sessions.swarm_source_retirement import (
+        coding_source_revisions,
+        retire_archived_source_text,
+        retire_native_read_payload,
+    )
 
     prepared_step = None
     current, observed, projections = {}, None, {}
@@ -732,7 +736,7 @@ def _history_source_projectors(receipts, archives):
         step = ordinal - 1
         if step != prepared_step:
             prepared_step = step
-            current = worker_source_revisions(receipts, step)
+            current = coding_source_revisions(receipts, step)
             observed = None
             projections = {}
         return step
