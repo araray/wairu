@@ -3800,7 +3800,7 @@ def test_required_shell_check_controls_the_headless_exit(workspace, case):
         command += " --exact"
     flags = ["--require-check", command]
     if case == "passed":
-        turn = interrupted(workspace, "run_command", launch_options=flags)
+        turn = interrupted(workspace, "check-result", launch_options=flags)
         check = turn.status()["required_check"]
         assert check["status"] == "passed" and check["exit_code"] == 0
         resume = ["--resume-turn", turn.id]
@@ -5953,9 +5953,13 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
     ("check-result", False),
 ])
 def test_required_check_cannot_deliver_a_changed_implicitly_tracked_edit(workspace, cut, observe):
-    from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
+    from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED, required_check_report
 
     (workspace / "finish-after-check").write_text("passed")
+    verifier = workspace / "verify.py"
+    verifier.write_text(
+        'with open("verifier-attempts", "a") as attempts: attempts.write("started\\n")\n' + verifier.read_text()
+    )
     profile = workspace / "fixture.toml"
     original = profile.read_text() + "\n[wairu.protocol]\nfinish_after_check=true\n"
     profile.write_text(original + f"observe_required_check_edits={'true' if observe else 'false'}\n")
@@ -5987,6 +5991,9 @@ def test_required_check_cannot_deliver_a_changed_implicitly_tracked_edit(workspa
     target.write_text("value = 2\n")
     assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
     assert (workspace / "requests").read_text() == requests
+    assert (workspace / "verifier-attempts").read_text() == "started\n"
+    turn.load()
+    assert required_check_report(turn) == check
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
