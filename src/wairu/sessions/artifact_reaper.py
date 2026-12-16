@@ -1,5 +1,6 @@
 """Remove expired bytes independently of the workspace that produced them."""
 
+import json
 import os
 import re
 import sqlite3
@@ -38,25 +39,23 @@ def _expires(directory_fd):
 
 
 def _inspect(journal, store_fd):
-    candidates = []
+    streams = [name for name in os.listdir(store_fd) if _TURN_DIRECTORY.fullmatch(name)]
+    if not streams:
+        return []
+
     with journal.transaction() as db:
         allocations = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_output_allocations'"
         ).fetchone()
-        for stream in os.listdir(store_fd):
-            if not _TURN_DIRECTORY.fullmatch(stream):
-                continue
-            scope = db.execute(
-                f"SELECT workspace, category FROM streams WHERE id=? AND category IN ({_OUTPUT_CATEGORY_PARAMETERS})",
-                (stream, *OUTPUT_CATEGORIES),
-            ).fetchone()
-            if scope is None:
-                continue
-            reserved = allocations and db.execute(
-                "SELECT 1 FROM tool_output_allocations WHERE turn=?", (stream,)
-            ).fetchone()
-            candidates.append((stream, scope["workspace"], scope["category"], bool(reserved)))
-    return candidates
+        reserved = "EXISTS (SELECT 1 FROM tool_output_allocations WHERE turn=s.id)" if allocations else "0"
+        # Look up only streams that have retained directories, even in a large journal.
+        rows = db.execute(
+            f"""SELECT s.id, s.workspace, s.category, {reserved} AS reserved
+                FROM json_each(?) AS directory CROSS JOIN streams AS s ON s.id=directory.value
+                WHERE s.category IN ({_OUTPUT_CATEGORY_PARAMETERS}) ORDER BY directory.key""",
+            (json.dumps(streams), *OUTPUT_CATEGORIES),
+        )
+        return [(row["id"], row["workspace"], row["category"], bool(row["reserved"])) for row in rows]
 
 
 def _reclaim(journal, store_fd, stream, workspace, category):
