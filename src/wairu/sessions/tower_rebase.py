@@ -284,8 +284,9 @@ def _replay(tower, proposal, manifest):
         _git(origin, *config, "clone", "--quiet", "--shared", "--no-checkout", "--no-tags", "--",
              str(tower.worktrees.common), str(clone), isolated_config=True)
         _git(clone, *config, "checkout", "--quiet", "--detach", proposal["head"], isolated_config=True)
+        # Older Git rejects --no-update-refs. Disable branch updates through configuration.
         result = _git(clone, *config, "-c", f"user.name={name}", "-c", f"user.email={email}",
-                      "rebase", "--merge", "--no-autostash", "--no-update-refs", "--no-gpg-sign", "--no-fork-point",
+                      "-c", "rebase.updateRefs=false", "rebase", "--merge", "--no-autostash", "--no-gpg-sign", "--no-fork-point",
                       "--reapply-cherry-picks", "--empty=keep", "--onto", proposal["onto"], proposal["base"],
                       allowed=(0, 1), isolated_config=True)
         if result.returncode:
