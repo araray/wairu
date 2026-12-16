@@ -8,7 +8,7 @@ import os
 import signal
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager, closing, nullcontext, suppress
 from contextvars import ContextVar
 from pathlib import Path
@@ -152,10 +152,14 @@ class _OutputPreview:
 
 
 class _CommandCapture(asyncio.SubprocessProtocol):
-    def __init__(self, limit: int, *, excerpt: bool, tail_lines: int = 0) -> None:
+    def __init__(
+        self, limit: int, *, excerpt: bool, tail_lines: int,
+        on_exit: Callable[[dict[str, Any]], Awaitable[None]] | None,
+    ) -> None:
         self.stdout = _OutputPreview(limit, excerpt=excerpt, tail_lines=tail_lines)
         self.stderr = _OutputPreview(limit, excerpt=excerpt, tail_lines=tail_lines)
         self.sink = shell_output_sink.get()
+        self.on_exit = on_exit
         self.closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
     def pipe_data_received(self, fd: int, data: bytes) -> None:
@@ -163,18 +167,29 @@ class _CommandCapture(asyncio.SubprocessProtocol):
             self.sink.append(fd, data)
         (self.stdout if fd == 1 else self.stderr).append(data)
 
-    def result(self, returncode: int, *, timeout_diagnostic: str = "") -> dict[str, Any]:
+    async def result(self, returncode: int, *, timeout_diagnostic: str = "") -> dict[str, Any]:
         stdout, stderr = self.stdout.finish(), self.stderr.finish()
-        result = {
+        result: dict[str, Any] = {
             "returncode": returncode,
             "stdout": stdout,
             "stderr": "\n".join(filter(None, (stderr, timeout_diagnostic))),
             "timed_out": bool(timeout_diagnostic),
         }
-        if self.sink is not None:
-            outputs = self.sink.publish((self.stdout.truncated, self.stderr.truncated))
-            if outputs:
-                result["output_artifacts"] = outputs
+
+        async def settle() -> None:
+            if self.sink is not None:
+                outputs = await asyncio.to_thread(self.sink.publish, (self.stdout.truncated, self.stderr.truncated))
+                if outputs:
+                    result["output_artifacts"] = outputs
+            if self.on_exit is not None:
+                await self.on_exit(result)
+
+        if self.sink is not None or self.on_exit is not None:
+            # The process has already exited. Finish publishing its output and
+            # record the known result before cancellation releases the capture.
+            _, cancelled = await drain_write(settle())
+            if cancelled is not None:
+                raise cancelled
         return result
 
     def connection_lost(self, exc: Exception | None) -> None:
@@ -301,8 +316,8 @@ async def _run_accounted_command(command, capture, options, timeout_seconds, on_
     if valid_resource_usage(usage):
         on_usage(usage)
     if timed_out:
-        return capture.result(-1, timeout_diagnostic=f"Command timed out after {timeout_seconds}s")
-    return capture.result(process.returncode)
+        return await capture.result(-1, timeout_diagnostic=f"Command timed out after {timeout_seconds}s")
+    return await capture.result(process.returncode)
 
 
 async def run_local_command(
@@ -319,10 +334,11 @@ async def run_local_command(
     on_started: Callable[[], None] | None = None,
     on_usage: Callable[[dict], None] | None = None,
     on_process_sample: Callable[[dict], None] | None = None,
+    on_exit: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     shell_executable: str | None = None,
 ) -> dict[str, Any]:
-    """Run a command with isolated input, bounded output and process-tree cancellation."""
-    capture = _CommandCapture(output_limit, excerpt=output_excerpt, tail_lines=output_tail_lines)
+    """Run a bounded command, then call on_exit with the retained exit result."""
+    capture = _CommandCapture(output_limit, excerpt=output_excerpt, tail_lines=output_tail_lines, on_exit=on_exit)
     loop = asyncio.get_running_loop()
     options = {
         "cwd": cwd, "env": env, "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE,
@@ -352,6 +368,7 @@ async def run_local_command(
             await _terminate_command(transport, capture, grace=termination_grace, windows_job=windows_job)
             raise
 
+        timed_out = False
         async with observe_local_process(transport.get_pid(), on_process_sample):
             try:
                 if stdin_data is not None:
@@ -364,7 +381,7 @@ async def run_local_command(
                 await asyncio.wait_for(asyncio.shield(capture.closed), timeout_seconds)
             except TimeoutError:
                 await _terminate_command(transport, capture, grace=termination_grace, windows_job=windows_job)
-                return capture.result(-1, timeout_diagnostic=f"Command timed out after {timeout_seconds}s")
+                timed_out = True
             except asyncio.CancelledError:
                 await _terminate_command(transport, capture, grace=termination_grace, windows_job=windows_job)
                 raise
@@ -372,6 +389,8 @@ async def run_local_command(
                 if windows_job is not None and not windows_job.release_completed():
                     detail = capture.stderr.finish().strip()
                     raise OSError(detail or "Windows command failed to start in its job")
-                return capture.result(transport.get_returncode())
             finally:
                 transport.close()
+    if timed_out:
+        return await capture.result(-1, timeout_diagnostic=f"Command timed out after {timeout_seconds}s")
+    return await capture.result(transport.get_returncode())

@@ -5,14 +5,22 @@ import hashlib
 import json
 import multiprocessing
 import os
+import shlex
+import sys
 import time
 from pathlib import Path
-from threading import Event
+from threading import Event, get_ident
 from uuid import uuid4
 
 import pytest
 from typer.testing import CliRunner
 
+from wairu.plugins.builtin.shell import (
+    ShellPlugin,
+    shell_exit_receipt,
+    shell_output_sink,
+    shell_resource_usage,
+)
 from wairu.sessions import tool_artifacts as artifacts
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, default_journal
@@ -164,6 +172,81 @@ async def test_repeated_shell_cancellation_drains_the_output_reservation(tmp_pat
 
     assert entered_shell is (phase == "cleanup")
     assert list(turn.output_directory.iterdir()) == []
+    with journal.transaction() as db:
+        assert db.execute("SELECT 1 FROM tool_output_allocations WHERE turn=?", (turn.id,)).fetchone() is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="exercises both Linux shell runners")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accounted", [False, True])
+async def test_shell_publication_keeps_the_loop_responsive_and_settles_the_exit(tmp_path, monkeypatch, accounted):
+    monkeypatch.setattr(artifacts, "ensure_output_reaper", lambda _root: None)
+    journal = SessionJournal(tmp_path / "journal")
+    turn = CodingReceipts(journal, str(tmp_path))
+    await turn.add("turn.opened", "", version=2)
+    spill = spill_for(turn)
+    loop = asyncio.get_running_loop()
+    loop_thread = get_ident()
+    publication_started = asyncio.Event()
+    release = Event()
+    normal_publish = spill.publish
+    receipts = []
+    publisher_threads = []
+
+    def pause_publication(truncated):
+        publisher_threads.append(get_ident())
+        loop.call_soon_threadsafe(publication_started.set)
+        if get_ident() != loop_thread:
+            assert release.wait(10), "test did not release output publication"
+        return normal_publish(truncated)
+
+    async def record_exit(result):
+        receipts.append(result)
+
+    monkeypatch.setattr(spill, "publish", pause_publication)
+    shell = ShellPlugin()
+    await shell.initialize()
+    shell.max_output = 8
+    source = "import sys; print('first output'); print('second output', file=sys.stderr); sys.exit(7)"
+    command = shlex.join([sys.executable, "-B", "-c", source])
+
+    async def run_shell():
+        with turn.claim():
+            async with spill.open():
+                sink_token = shell_output_sink.set(spill)
+                receipt_token = shell_exit_receipt.set(record_exit)
+                usage_token = shell_resource_usage.set(lambda _: None) if accounted else None
+                try:
+                    await shell.run_command(command)
+                finally:
+                    if usage_token is not None:
+                        shell_resource_usage.reset(usage_token)
+                    shell_exit_receipt.reset(receipt_token)
+                    shell_output_sink.reset(sink_token)
+
+    owner = asyncio.create_task(run_shell())
+    try:
+        await asyncio.wait_for(publication_started.wait(), timeout=5)
+        assert len(publisher_threads) == 1 and publisher_threads[0] != loop_thread
+        assert receipts == []
+        owner.cancel()
+        await asyncio.sleep(0)
+        owner.cancel()
+        done, _ = await asyncio.wait({owner}, timeout=0.1)
+        assert not done
+        with pytest.raises(CoordinatorBusy), turn.claim():
+            pass
+    finally:
+        release.set()
+        await asyncio.gather(owner, return_exceptions=True)
+
+    assert owner.cancelled()
+    [receipt] = receipts
+    assert receipt["returncode"] == 7 and not receipt["timed_out"]
+    for stream, expected in (("stdout", b"first output\n"), ("stderr", b"second output\n")):
+        record = receipt["output_artifacts"][stream]
+        assert artifacts.read_artifact(turn.output_directory, record, 0, len(expected)) == expected
+    assert not list(turn.output_directory.glob("*.part"))
     with journal.transaction() as db:
         assert db.execute("SELECT 1 FROM tool_output_allocations WHERE turn=?", (turn.id,)).fetchone() is None
 
