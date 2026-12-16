@@ -1741,6 +1741,22 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
                 if phase == 6:
                     assert not wire.get("tools")
                     return "Plan:\n1. Read and repair the source.\nReasoning:\nThe saved draft failed its verifier."
+                if multiple_checks and phase == 7:
+                    diagnostic = next(
+                        json.loads(line) for line in text.splitlines()
+                        if line.startswith('{"check": "@all", "diagnostics":')
+                    )
+                    [acceptance] = diagnostic["diagnostics"]["additional_diagnostics"]
+                    [source] = acceptance["source_excerpts"]
+                    [line] = source["lines"]
+                    assert line == "1|incomplete"
+                    return "repair-from-check", "patch_file", {
+                        "path": source["path"], "old_string": line.partition("|")[2], "new_string": "verified",
+                        "expected_revision": source["revision"],
+                    }
+                if multiple_checks and phase == 8:
+                    assert "passed" in text
+                    return "Final Answer: The draft passed after repair. GOAL_COMPLETE"
                 if phase == 7:
                     return "read-for-repair", "read_file_lines", {"path": "source.txt"}
                 if phase == 8:
@@ -2023,7 +2039,7 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             assert member["engine_policy"]["max_draft_repair_turns"] == 1
             assert result["worktree_writes"] == 2 and result["verified_draft"]["state"] == "passed"
             assert counter.read_text().splitlines() == ["original", "incomplete", "verified"]
-            assert len(writer.requests) == (8 if host_handoff else 9)
+            assert len(writer.requests) == (7 if multiple_checks else 8 if host_handoff else 9)
             assert (checkout / "source.txt").read_text() == "verified\n"
             timeline = command("swarm", "timeline", batch["id"], "--member", "1")
             [handoff] = [event for event in timeline["worker_events"] if "draft_repair" in event]
