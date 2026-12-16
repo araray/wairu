@@ -54,6 +54,7 @@ class DarwinRecovery:
     review: RecoveryReview
     details: str
     actions: tuple[tuple[str, str], ...]
+    shell_effect: str | None = None
 
 
 @dataclass(frozen=True)
@@ -338,12 +339,51 @@ class TurnRecovery:
             observation = await asyncio.to_thread(read, source[0])
         return await self.record_observation(kind, review, effect_id, observation)
 
-    async def preview_observation(self, kind, review: RecoveryReview, effect: int, path: str) -> tuple[str, dict]:
+    async def _darwin_shell_turn(self, review: RecoveryReview):
+        from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, find_darwin_recording
+
+        if review.workspace != str(Path.cwd().resolve()):
+            raise ValueError("Open the original workspace before recording its shell outcome.")
+        turn = await asyncio.to_thread(
+            find_darwin_recording, review.turn_id, include_interactive=True, workspace=review.workspace,
+        )
+        if (turn is None or turn.writer.category != INTERACTIVE_DARWIN_RECORDING
+                or turn.writer.parent != self._session.session_id):
+            raise ValueError("Open the original Darwin conversation before recording its shell outcome.")
+        return turn
+
+    async def _preview_darwin_shell_target(self, review: RecoveryReview, effect: str) -> str:
+        from wairu.sessions.shell_recovery import format_shell_arguments
+
+        turn = await self._darwin_shell_turn(review)
+        if await asyncio.to_thread(turn.recovery_coordinator.claimed):
+            raise ValueError("Another coordinator owns this turn.")
+        await asyncio.to_thread(turn.load)
+        if turn.writer.tail != review.cursor:
+            raise ValueError("Turn changed. Inspect its current recovery cursor.")
+        binding = turn.pending_shell_recovery()
+        if binding is None or binding["effect"] != effect:
+            raise ValueError("Choose the pending reviewed local shell invocation in this turn.")
+        return format_shell_arguments(binding["act"]["action"]["arguments"])
+
+    async def preview_unknown_darwin_shell(self, review: RecoveryReview, effect: str, reason: str) -> tuple[str, dict]:
+        from wairu.sessions.shell_recovery import prepare_darwin_shell_observation
+
+        observation = prepare_darwin_shell_observation({"unknown": reason.strip()})
+        return await self._preview_darwin_shell_target(review, effect), observation
+
+    async def preview_observation(self, kind, review: RecoveryReview, effect: int | str, path: str) -> tuple[str, dict]:
+        read, _ = _observation_handlers(kind)
+        target = ""
+        if kind == "shell" and isinstance(effect, str):
+            from wairu.sessions.shell_recovery import prepare_darwin_shell_observation
+
+            target = await self._preview_darwin_shell_target(review, effect)
+            observation = await asyncio.to_thread(read, path)
+            return target, prepare_darwin_shell_observation(observation)
         turn = await self._pending(review)
         if await asyncio.to_thread(turn.claimed):
             raise ValueError("Another coordinator owns this turn.")
-        read, _ = _observation_handlers(kind)
-        target = ""
         if kind == "shell":
             from wairu.sessions.shell_recovery import describe_shell_effect
 
@@ -352,14 +392,7 @@ class TurnRecovery:
 
     async def record_observation(self, kind, review: RecoveryReview, effect: int | str, observation: dict) -> str:
         if kind == "shell" and isinstance(effect, str):
-            from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, find_darwin_recording
-
-            turn = await asyncio.to_thread(
-                find_darwin_recording, review.turn_id, include_interactive=True, workspace=review.workspace,
-            )
-            if (turn is None or turn.writer.category != INTERACTIVE_DARWIN_RECORDING
-                    or turn.writer.parent != self._session.session_id):
-                raise ValueError("Open the original Darwin conversation before recording its shell outcome.")
+            turn = await self._darwin_shell_turn(review)
             receipt = await turn.resolve_shell(effect, review.cursor, observation)
             status = "unknown" if receipt["outcome"] == "unknown" else "operator-observed"
             return f"Recorded {status} shell outcome at #{receipt['sequence']}. Use /resume-turn to continue."
@@ -482,12 +515,22 @@ class TurnRecovery:
         return await self.authorize(review, http_read_timeout=seconds)
 
     async def _pick_observation(self, kind, review, effect, prompt):
-        from wairu.sessions.tool_observation import format_observation_preview
-
         path = (await prompt(f"Path to observed {kind} result JSON, blank cancels > ")).strip()
         if not path:
             return "Observation cancelled."
         target, observation = await self.preview_observation(kind, review, effect, path)
+        return await self._confirm_observation(kind, review, effect, target, observation, prompt)
+
+    async def _pick_unknown_darwin_shell(self, review, effect, prompt):
+        reason = (await prompt("Reason the shell exit is unknown, blank cancels > ")).strip()
+        if not reason:
+            return "Observation cancelled."
+        target, observation = await self.preview_unknown_darwin_shell(review, effect, reason)
+        return await self._confirm_observation("shell", review, effect, target, observation, prompt)
+
+    async def _confirm_observation(self, kind, review, effect, target, observation, prompt):
+        from wairu.sessions.tool_observation import format_observation_preview
+
         preview = await asyncio.to_thread(format_observation_preview, observation)
         if target:
             preview = f"{target}\n\n{preview}"
@@ -571,6 +614,7 @@ class TurnRecovery:
         guard = await asyncio.to_thread(parent_recovery_status, turn) if turn.pending else None
         status = turn.status()
         actions = []
+        shell_effect = None
         editor_bound = turn.opening.get("editor_buffer_guard", False)
         guarded = PARENT_SPEND in turn.opening
         blocked_charge = (guard is not None and guard["charge_state"] is not None
@@ -584,7 +628,8 @@ class TurnRecovery:
             except ValueError:
                 pass
             else:
-                if blocked_charge or status.get("resolvable_shell"):
+                shell_effect = status.get("resolvable_shell")
+                if blocked_charge or shell_effect:
                     resume_label = None
                 elif not guarded and (attempt := turn.unconfirmed_provider_attempt):
                     resume_label = None
@@ -603,7 +648,7 @@ class TurnRecovery:
                 actions.append(("skip_hook", "Review skipping the post-tool hook"))
             actions.append(("abandon", "Review abandoning the turn"))
         details = await self._describe_recorded_darwin(turn, status, owner_live, guard, actions=actions)
-        return DarwinRecovery(review, details, tuple(actions))
+        return DarwinRecovery(review, details, tuple(actions), shell_effect)
 
     async def apply_darwin(self, review: RecoveryReview, action: str) -> str:
         from wairu.repl.darwin_recovery import resume_recorded_darwin
@@ -638,18 +683,25 @@ class TurnRecovery:
         return await resume_recorded_darwin(self._session, turn, retry_provider_at=retry, reviewed_at=at)
 
     async def _pick_darwin(self, snapshot: DarwinRecovery) -> str:
-        if not (sys.stdin.isatty() and sys.stdout.isatty()) or not snapshot.actions:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()) or not (snapshot.actions or snapshot.shell_effect):
             return snapshot.details
         from prompt_toolkit import PromptSession
 
         prompt = PromptSession().prompt_async
-        menu = "\n".join(f"  {number}. {label}" for number, (_, label) in enumerate(snapshot.actions, 1))
+        choices = list(snapshot.actions)
+        if snapshot.shell_effect:
+            choices[:0] = [("shell_file", "Supply observed shell result"), ("shell_unknown", "Record unknown shell outcome")]
+        menu = "\n".join(f"  {number}. {label}" for number, (_, label) in enumerate(choices, 1))
         answer = (await prompt(f"{snapshot.details}\n\n{menu}\nChoose an action, blank cancels > ")).strip()
         if not answer:
             return "Recovery closed."
-        if answer not in {str(number) for number in range(1, len(snapshot.actions) + 1)}:
+        if answer not in {str(number) for number in range(1, len(choices) + 1)}:
             raise ValueError("Choose a listed recovery action.")
-        action, _ = snapshot.actions[int(answer) - 1]
+        action, _ = choices[int(answer) - 1]
+        if action == "shell_file":
+            return await self._pick_observation("shell", snapshot.review, snapshot.shell_effect, prompt)
+        if action == "shell_unknown":
+            return await self._pick_unknown_darwin_shell(snapshot.review, snapshot.shell_effect, prompt)
         if confirmation := DARWIN_RECOVERY_CONFIRMATIONS.get(action):
             answer = (await prompt(f"{confirmation} Type confirm to proceed > ")).strip().casefold()
             if answer != "confirm":

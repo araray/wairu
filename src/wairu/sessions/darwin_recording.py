@@ -824,16 +824,10 @@ class DarwinRecording:
         return binding
 
     async def resolve_shell(self, effect: str, at: int, observation: dict) -> dict:
-        from wairu.sessions.saved_commands import shell_evidence_allowed
-        from wairu.sessions.shell_recovery import validate_shell_observation
+        from wairu.sessions.shell_recovery import prepare_darwin_shell_observation
         from wairu.sessions.turn_cancellation import require_no_cancel
 
-        validate_shell_observation(observation)
-        texts = [value for value in observation.values() if isinstance(value, str)]
-        if not shell_evidence_allowed(None, *texts):
-            raise ValueError("Remove credential values from the shell observation.")
-        if "returncode" in observation:
-            observation = {"timed_out": False, **observation}
+        observation = prepare_darwin_shell_observation(observation)
         with self.recovery_coordinator.claim():
             await asyncio.to_thread(self.load)
             if saved := self.shell_owner_observations.get(effect):

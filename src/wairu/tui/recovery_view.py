@@ -193,10 +193,13 @@ class RecoveryView(Stack):
 
     def _choose_result_path(self, kind, effect):
         label = f"{effect['tool']} · effect #{effect['sequence']} · step {effect['step'] + 1}"
+        self._choose_observation_path(kind, self.review, effect["sequence"], label)
+
+    def _choose_observation_path(self, kind, review, effect, label):
         self._show(
             f"Open observed {kind} result",
             f"{label}\nEnter the path to a UTF-8 JSON file with the outcome you verified.",
-            [], confirming=True, submit_input=partial(self._open_result, kind, self.review, effect["sequence"], label),
+            [], confirming=True, submit_input=partial(self._open_result, kind, review, effect, label),
         )
 
     def _open_result(self, kind, review, effect, label, path):
@@ -207,9 +210,12 @@ class RecoveryView(Stack):
         return True
 
     async def _preview_result(self, kind, review, effect, label, path):
+        target, observation = await self.recovery.preview_observation(kind, review, effect, path)
+        await self._show_result_preview(kind, review, effect, label, target, observation)
+
+    async def _show_result_preview(self, kind, review, effect, label, target, observation):
         from wairu.sessions.tool_observation import format_observation_preview
 
-        target, observation = await self.recovery.preview_observation(kind, review, effect, path)
         payload = await asyncio.to_thread(format_observation_preview, observation)
         payload = f"{target}\n\n{payload}" if target else payload
         self._show(
@@ -273,6 +279,13 @@ class DarwinRecoveryView(RecoveryView):
         snapshot = self.snapshot
         choices = []
         if snapshot is not None and self.can_change():
+            if effect := snapshot.shell_effect:
+                label = f"run_command · invocation {effect[:12]}"
+                choices.extend([
+                    ("Supply observed shell result",
+                     partial(self._choose_observation_path, "shell", snapshot.review, effect, label)),
+                    ("Record unknown shell outcome", partial(self._choose_unknown_shell, snapshot.review, effect, label)),
+                ])
             for key, label in snapshot.actions:
                 action = partial(self._start, self._apply_darwin, snapshot.review, key, change=True)
                 if key in DARWIN_RECOVERY_CONFIRMATIONS:
@@ -281,6 +294,25 @@ class DarwinRecoveryView(RecoveryView):
         choices.extend((("Refresh recovery", partial(self._start, self._refresh)), ("Return to chat", self.close)))
         self._show("Darwin turn recovery", snapshot.details if snapshot else "No recorded Darwin turn.",
                    choices)
+
+    def _choose_unknown_shell(self, review, effect, label):
+        self._show(
+            "Record unknown shell outcome",
+            f"{label}\nEnter a reason why the shell exit could not be verified.",
+            [], confirming=True, submit_input=partial(self._open_unknown_shell, review, effect, label),
+            placeholder="Reason the exit is unknown",
+        )
+
+    def _open_unknown_shell(self, review, effect, label, reason):
+        if not reason.strip():
+            self.hint.set_text("Enter a reason the exit is unknown.")
+            return False
+        self._start(self._preview_unknown_shell, review, effect, label, reason, change=True)
+        return True
+
+    async def _preview_unknown_shell(self, review, effect, label, reason):
+        target, observation = await self.recovery.preview_unknown_darwin_shell(review, effect, reason)
+        await self._show_result_preview("shell", review, effect, label, target, observation)
 
     def _confirm_darwin(self, key, action):
         from wairu.repl.recovery import DARWIN_RECOVERY_CONFIRMATIONS

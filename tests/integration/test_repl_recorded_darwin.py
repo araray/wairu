@@ -43,7 +43,7 @@ def _recorded_darwin_status(workspace, env, profile):
     return json.loads(invoke(workspace, env, profile, "turn", "show", turn["id"]).stdout)
 
 
-@pytest.mark.parametrize("surface", ["cli", "avui"])
+@pytest.mark.parametrize("surface", ["cli", "avui", "picker-file", "picker-unknown"])
 def test_interactive_darwin_accepts_an_operator_observation_after_shell_interruption(tmp_path, monkeypatch, surface):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -125,11 +125,30 @@ def test_interactive_darwin_accepts_an_operator_observation_after_shell_interrup
 
         observation = tmp_path / "result.json"
         observation.write_text(json.dumps({"returncode": 7, "stdout": "", "stderr": evidence}))
-        with Peer(options, env, workspace, 60, tmp_path / "resumed.log") as peer:
+        picker = surface.startswith("picker-")
+        with Peer(options, env, workspace, 60, tmp_path / "resumed.log", screen=picker) as peer:
             peer.terminal(b"Enter sends")
-            peer.send(b"/recovery\r")
-            peer.terminal(b"/resolve-shell")
-            if surface == "avui":
+            if picker:
+                peer.send(b"/recovery pick\r")
+                peer.visible("Darwin turn recovery", "Refresh recovery")
+                assert "Supply observed shell result" in peer.screen.plain_text(), "Missing Darwin shell observation action"
+                if surface == "picker-file":
+                    peer.send(b"\r")
+                    peer.visible("Open observed shell result")
+                    peer.send(b"../result.json\r")
+                else:
+                    peer.send(b"\x1b[B\r")
+                    peer.visible("Record unknown shell outcome", "Enter a reason")
+                    peer.send(evidence.encode() + b"\r")
+                peer.visible("Review observed shell result", "job.py", evidence, "Record observation")
+                before_confirmation = _recorded_darwin_status(workspace, env, profile)
+                assert before_confirmation["through_seq"] == cursor and len(provider.requests) == 2
+                observation.write_text(json.dumps({"returncode": 0, "stdout": "Changed after preview", "stderr": ""}))
+                peer.send(b"\x1b[B\r")
+                peer.visible("Resume saved turn", "Recorded")
+            elif surface == "avui":
+                peer.send(b"/recovery\r")
+                peer.terminal(b"/resolve-shell")
                 peer.send(f'/resolve-shell {turn} {effect} {cursor} --unknown "{evidence}"\r'.encode())
                 peer.terminal(b"Recorded unknown shell outcome")
             else:
@@ -141,9 +160,9 @@ def test_interactive_darwin_accepts_an_operator_observation_after_shell_interrup
             observed = _recorded_darwin_status(workspace, env, profile)
             receipt = observed["shell_owner_observation"]
             assert receipt["sequence"] == cursor + 1 and observed["pending_shell_observation"] == effect
-            assert receipt["outcome"] == ("unknown" if surface == "avui" else "observed")
+            assert receipt["outcome"] == ("unknown" if surface in {"avui", "picker-unknown"} else "observed")
             assert "last_shell_exit" not in observed and len(provider.requests) == 2
-            peer.send(b"/resume-turn\r")
+            peer.send(b"\r" if picker else b"/resume-turn\r")
             assert peer.terminal(b"Used the original operator observation.", b"/allow 1") == b"Used the original operator observation."
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0

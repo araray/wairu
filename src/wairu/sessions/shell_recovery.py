@@ -57,6 +57,16 @@ def validate_shell_observation(observation):
         raise ValueError("The shell observation must fit within 8 KiB.")
 
 
+def prepare_darwin_shell_observation(observation: dict) -> dict:
+    from wairu.sessions.saved_commands import shell_evidence_allowed
+
+    validate_shell_observation(observation)
+    texts = [value for value in observation.values() if isinstance(value, str)]
+    if not shell_evidence_allowed(None, *texts):
+        raise ValueError("Remove credential values from the shell observation.")
+    return {"timed_out": False, **observation} if "returncode" in observation else observation
+
+
 def read_shell_observation(path):
     source = Path(path).expanduser()
     if not source.is_file():
@@ -117,7 +127,11 @@ def describe_shell_effect(turn, effect):
     step, call = _effect_call(turn, effect)
     if not resolvable_shell_effect(turn, step, turn.call_key(step, call["id"])):
         raise ValueError("Choose a pending recorded local shell effect.")
-    args = json.dumps(call["arguments"], ensure_ascii=True)
+    return format_shell_arguments(call["arguments"])
+
+
+def format_shell_arguments(arguments: dict) -> str:
+    args = json.dumps(arguments, ensure_ascii=True)
     preview = args if len(args) <= 2048 else args[:2048] + "…"
     return f"Approved shell arguments\n{preview}"
 
