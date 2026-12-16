@@ -3228,7 +3228,7 @@ class ToolDispatcher:
             if receipts.worker.engine is not None:
                 from wairu.sessions.swarm_darwin_archive import DarwinReadArchive
 
-                return DarwinReadArchive(receipts, allowed)
+                return DarwinReadArchive(receipts, allowed, self._llmcore)
             return WorkerReadArchive(receipts, allowed)
         return SavedTextReader(receipts, allowed)
 

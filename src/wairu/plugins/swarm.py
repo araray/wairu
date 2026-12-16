@@ -2256,7 +2256,7 @@ class LocalSwarm:
                                 **prior_engine,
                                 "follow_history": await darwin_follow_history(
                                     client, source["history"], self._worker_darwin_config.get("follow_history_bytes", 16_384),
-                                    self.runtime,
+                                    self.runtime, recall_source_reads=prior_engine.get("recall_source_reads") is True,
                                 ),
                             }
                         engine = dict(engine)

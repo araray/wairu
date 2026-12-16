@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -1114,6 +1115,144 @@ main()
                 "inspection-only": ["forced_finalize"] * 2,
                 "tool-limit": ["tool_attempt_limit"] * 2}
     assert reasons == expected[ending]
+
+
+@pytest.mark.parametrize("alter_transcript", [False, True], ids=["unchanged-transcript", "changed-transcript"])
+def test_darwin_follow_reopens_a_read_omitted_from_its_brief(tmp_path, alter_transcript):
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    historical = "archive-key=historical-2471"
+    current = "archive-key=current-5893"
+    written = "archive-key=verified-8319"
+    filler = [(f"{index}: unchanged reference material for the shared review. " * 7).strip() for index in range(15)]
+    original = "\n".join([*filler[:7], historical, *filler[7:]]) + "\n"
+    (origin / "source.txt").write_text(original)
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "original")
+    initial_revision = byte_revision(original.encode())
+    live_revision = byte_revision(original.replace(historical, current).encode())
+    follow_task = "Recover the old reference from the saved reads, verify the current file, and update the reference."
+    entry = Path(sys.executable).with_name("wairu")
+    cut = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = RecordedWorkerTurn.add
+async def add(self, kind, key, **fields):
+    result = await original(self, kind, key, **fields)
+    if kind == "tool.result" and fields["result"].get("tool_name") == "read_worker_history":
+        page = fields["result"].get("result") or {}
+        if page.get("prior") is True and page.get("scope") == "historical worker source":
+            os.kill(os.getpid(), signal.SIGKILL)
+    return result
+RecordedWorkerTurn.add = add
+main()
+"""
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.following = False
+
+        def answer(self, wire):
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            phase = len(self.requests)
+            if phase in (1, 5):
+                if phase == 5:
+                    assert follow_task in text and historical not in text
+                return "Plan:\n1. Check the source evidence and update the assigned reference."
+            if phase == 2:
+                return "original-page", "read_file_ranges", {"ranges": [{"path": "source.txt", "limit": 16}]}
+            if phase == 3:
+                assert f"8|{historical}" in text and initial_revision in text
+                return "edit-first", "patch_file", {
+                    "path": "source.txt", "old_string": historical, "new_string": current,
+                    "expected_revision": initial_revision,
+                }
+            if phase == 4:
+                return "Final Answer: Updated the first recorded reference. GOAL_COMPLETE"
+            assert self.following
+            if phase == 6:
+                offered = {tool["function"]["name"]: tool["function"]["parameters"] for tool in wire["tools"]}
+                assert "prior" in offered["read_worker_history"]["properties"]
+                assert historical not in text
+                return "prior-list", "read_worker_history", {"prior": True, "path": "source.txt"}
+            if phase == 7:
+                assert initial_revision in text, "The prior read listing lost its revision"
+                assert historical not in text, "The archive listing included the raw page"
+                [receipt] = set(re.findall(r'"receipt"\s*:\s*(\d+)', text.replace(r'\"', '"')))
+                return "prior-file", "read_worker_history", {
+                    "prior": True, "receipt": int(receipt), "batch_index": 1, "line": 8, "limit": 60,
+                }
+            if phase == 8:
+                assert f"8|{historical}" in text and initial_revision in text and current not in text
+                return "current-file", "read_file_lines", {"path": "source.txt", "offset": 8, "limit": 1}
+            if phase == 9:
+                assert f"8|{current}" in text and live_revision in text
+                return "edit-followed", "patch_file", {
+                    "path": "source.txt", "old_string": current, "new_string": written, "expected_revision": live_revision,
+                }
+            assert phase == 10
+            return "Final Answer: Updated the reference after verifying the archived and live text. GOAL_COMPLETE"
+
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile = Path(flags[1])
+        with profile.open("a") as stream:
+            stream.write("\n[wairu.swarm_darwin]\nfollow_history_bytes=1024\nrecall_source_reads=true\n"
+                         "[wairu.plugins.files]\nbatch_reads=true\n")
+
+        def command(*args, interrupted=False, expected=0):
+            runner = (sys.executable, ["-c", cut]) if interrupted else (entry, [])
+            code, expired, out, err = fixture.invoke(runner[0], [*runner[1], *flags[:2], *args], env, origin, 80)
+            assert not writer.failures, writer.failures
+            assert not expired and code == (-signal.SIGKILL if interrupted else expected), (out + err).decode(errors="replace")
+            return None if interrupted else json.loads(out)
+
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")
+        initial = command("swarm", "run", "--task", "Inspect and update the assigned archive reference.",
+                          "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
+                          "--member-engine", "1=darwin", "--require-edit", "1")
+        assert initial["state"] == "completed" and len(writer.requests) == 4
+        [member] = initial["members"]
+        writer.following = True
+        command("swarm", "follow", member["agent_id"], follow_task, "--engine", "darwin", "--require-edit", interrupted=True)
+        assert len(writer.requests) == 7 and current in (checkout / "source.txt").read_text()
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [successor] = [row for row in journal.streams(str(origin), "swarm") if row["id"] != initial["batch_id"]]
+        batch = successor["id"]
+        [recovery] = command("swarm", "recovery", batch)["workers"]
+        assert recovery["action"] == "resume" and recovery["retry_unknown"] is False
+        if alter_transcript:
+            transcript = tmp_path / "sessions" / f"{member['result']['transcript']['session_id']}.json"
+            saved = transcript.read_text()
+            assert historical in saved
+            transcript.write_text(saved.replace(historical, "archive-key=forged-0000"))
+        profile.write_text(profile.read_text().replace("recall_source_reads=true", "recall_source_reads=false"))
+        followed = command("swarm", "resume", batch, "--generation", "1", "--member", "1", expected=int(alter_transcript))
+        if alter_transcript:
+            [worker] = followed["members"]
+            assert worker["state"] == "failed" and worker["result"]["recovery_state"] == "worker_source_changed"
+            assert len(writer.requests) == 7 and current in (checkout / "source.txt").read_text()
+            return
+        assert followed["state"] == "completed"
+        [worker] = followed["members"]
+        assert worker["agent_id"] == member["agent_id"] and worker["source_id"] == member["id"]
+        assert worker["engine_policy"]["follow_history"]["recall_source_reads"] is True
+        assert worker["result"]["transcript"]["messages"] > member["result"]["transcript"]["messages"]
+        timeline = command("swarm", "timeline", batch, "--member", "1")
+    assert [row["tool"] for row in timeline["worker_events"] if row["kind"] == "tool.result"] == [
+        "read_worker_history", "read_worker_history", "read_file_lines", "patch_file",
+    ]
+    assert len(writer.requests) == 10 and written in (checkout / "source.txt").read_text()
+    assert (origin / "source.txt").read_text() == original
 
 
 @pytest.mark.parametrize(

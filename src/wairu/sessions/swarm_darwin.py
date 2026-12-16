@@ -203,7 +203,10 @@ def read_darwin_binding(binding):
         or ("draft_check_feedback" in binding and binding["draft_check_feedback"] != DRAFT_CHECK_FEEDBACK)
         or ("phase_steering" in binding and binding["phase_steering"] is not True)
         or ("show_spend_availability" in binding and binding["show_spend_availability"] is not True)
-        or ("follow_history" in binding and not _valid_follow_history(binding["follow_history"]))
+        or ("follow_history" in binding and (
+            not _valid_follow_history(binding["follow_history"])
+            or (binding["follow_history"].get("recall_source_reads") and not binding.get("recall_source_reads"))
+        ))
         or ("turn_history" in binding and not _valid_turn_history(binding["turn_history"]))
         or ("continue_after_limit" in binding and binding["continue_after_limit"] is not True)
         or ("scope_limit_continuation" in binding and (
@@ -237,12 +240,14 @@ def _valid_follow_history(history):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
 
     return (
-        isinstance(history, dict) and history.keys() - {"guidance"} == {"source_digest", "text", "quoted_messages", "max_bytes"}
+        isinstance(history, dict)
+        and history.keys() - {"guidance", "recall_source_reads"} == {"source_digest", "text", "quoted_messages", "max_bytes"}
         and isinstance(history["source_digest"], str) and re.fullmatch("[a-f0-9]{64}", history["source_digest"])
         and type(history["max_bytes"]) is int and 0 < history["max_bytes"] <= MAX_HANDOFF_BYTES
         and isinstance(history["text"], str) and 0 < len(history["text"].encode()) <= history["max_bytes"]
         and type(history["quoted_messages"]) is int and history["quoted_messages"] > 0
         and ("guidance" not in history or _valid_guidance(history["guidance"]))
+        and ("recall_source_reads" not in history or history["recall_source_reads"] is True)
     )
 
 
