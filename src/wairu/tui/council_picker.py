@@ -110,6 +110,8 @@ def council_generation_lines(generation: dict | None) -> list[str]:
         lines.append(f"Same-round ballot excerpts · up to {field_bytes:,} bytes per explanation")
     if field_bytes := generation.get("facilitator_ballot_field_bytes"):
         lines.append(f"Facilitator ballot excerpts · up to {field_bytes:,} bytes per explanation")
+    if budget := generation.get("shared_ballot_budget_bytes"):
+        lines.append(f"Shared ballot excerpts · up to {budget:,} narrative bytes per brief")
     if field_chars := generation.get("ballot_field_chars"):
         lines.append(f"Ballot text · up to {field_chars:,} characters per explanation")
     if max_citations := generation.get("ballot_max_citations"):

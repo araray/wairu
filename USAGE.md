@@ -6521,13 +6521,18 @@ routes with a native thinking limit, Wairu reserves the answer allowance first
 and gives reasoning the remaining room. Saved councils retain the admitted
 generation policy when continued.
 
-For a long Council, pass `--prior-ballot-field-bytes 512` or set
-`prior_ballot_field_bytes = 512` under `[wairu.council]`. In later rounds,
-voters receive exact UTF-8 excerpts from each entitled prior ballot's
-rationale, objection and verification text. Each excerpt reports how
-many bytes were omitted. The full votes remain in the saved memo and the
-facilitator receives the full explanations within its grants. Use zero
-to deliver the full eligible text, which is the default.
+Each Council request shares 8,192 UTF-8 bytes of eligible ballot
+explanations across its ballot rosters. In an ordered round with
+`--knowledge latest`, the previous round's ballots and earlier votes
+from the current round draw from the same allowance. The question,
+evidence, choices and tallies keep their full space. Set
+`--shared-ballot-budget-bytes N` for one run or set
+`shared_ballot_budget_bytes = N` under `[wairu.council]`. Zero disables the
+shared allowance. The per-explanation limits for prior, same-round
+and facilitator excerpts still apply.
+
+Excerpts report how many bytes were omitted. The saved memo keeps
+the complete ballots.
 
 Voters also receive the recorded count of choices and non-vote outcomes
 in their visible prior ballots. Set `include_prior_ballot_tally = false`

@@ -1313,6 +1313,7 @@ async def consult_options(
     prior_ballot_field_bytes: int | None = None,
     peer_ballot_field_bytes: int | None = None,
     facilitator_ballot_field_bytes: int | None = None,
+    shared_ballot_budget_bytes: int | None = None,
     ballot_field_chars: int | None = None,
     ballot_max_citations: int | None = None,
     include_prior_citation_feedback: bool | None = None,
@@ -1614,6 +1615,7 @@ async def consult_options(
             line_citations, settings=council_config, output_budget_fit=output_budget_fit,
             require_citations=require_citations, prior_ballot_field_bytes=prior_ballot_field_bytes,
             peer_ballot_field_bytes=peer_ballot_field_bytes, facilitator_ballot_field_bytes=facilitator_ballot_field_bytes,
+            shared_ballot_budget_bytes=shared_ballot_budget_bytes,
             ballot_field_chars=ballot_field_chars, ballot_max_citations=ballot_max_citations,
             include_prior_citation_feedback=include_prior_citation_feedback,
             include_prior_output_feedback=include_prior_output_feedback, enforce_output_budget=enforce_output_budget,
@@ -1628,6 +1630,7 @@ async def consult_options(
         max_output_tokens, count_reasoning_tokens, reasoning_tokens, output_budget_fit, context_preflight,
         structured_ballots, line_citations,
         max_parallel, prior_ballot_field_bytes, peer_ballot_field_bytes, facilitator_ballot_field_bytes,
+        shared_ballot_budget_bytes,
         ballot_field_chars, ballot_max_citations,
         include_prior_citation_feedback, include_prior_output_feedback, stop_on_transport_failure, enforce_output_budget,
     )):
@@ -2840,15 +2843,19 @@ def run(
     ),
     prior_ballot_field_bytes: int | None = typer.Option(
         None, "--prior-ballot-field-bytes", min=0,
-        help="UTF-8 bytes per explanation from a prior ballot delivered to a voter. Zero keeps full text.",
+        help="UTF-8 bytes per explanation from a prior ballot delivered to a voter. Zero disables this field cap.",
     ),
     peer_ballot_field_bytes: int | None = typer.Option(
         None, "--peer-ballot-field-bytes", min=0,
-        help="UTF-8 bytes per explanation shared with a later voter in the same round. Zero keeps full text.",
+        help="UTF-8 bytes per explanation shared with a later voter in the same round. Zero disables this field cap.",
     ),
     facilitator_ballot_field_bytes: int | None = typer.Option(
         None, "--facilitator-ballot-field-bytes", min=0,
-        help="UTF-8 bytes per explanation delivered to the facilitator. Zero keeps full text.",
+        help="UTF-8 bytes per explanation delivered to the facilitator. Zero disables this field cap.",
+    ),
+    shared_ballot_budget_bytes: int | None = typer.Option(
+        None, "--shared-ballot-budget-bytes", min=0,
+        help="Total UTF-8 bytes for visible ballot explanations per brief, across both rounds. Zero disables this cap.",
     ),
     ballot_field_chars: int | None = typer.Option(
         None, "--ballot-field-chars", min=0, max=2**31 - 1,
@@ -3529,6 +3536,7 @@ async def council_command(
             "and --guarded-stream for supported budgeted seats are available. "
             "--max-parallel bounds in-flight voting requests in concurrent rounds. Use --max-output-tokens, "
             "--reasoning-tokens or --count-reasoning-tokens to adjust this run's generation limits. "
+            "Use --shared-ballot-budget-bytes to bound the earlier ballot text in each brief. "
             "Use --hold-read-timeouts to preserve completed ballots while you retry a timed-out request. "
             "Use --structured-ballots on supported direct routes to constrain the ballot format. "
             "Use --line-citations to cite numbered rows of the passages admitted to each seat. "

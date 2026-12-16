@@ -290,9 +290,14 @@ limits. Use
 New Councils share up to 512 UTF-8 bytes of each eligible explanation
 with later voters in the same round and with the facilitator. Set
 `--peer-ballot-field-bytes` and `--facilitator-ballot-field-bytes`
-separately. Zero keeps the explanation complete for that audience.
-The memo keeps complete ballots and source citations, and the brief
-reports how many bytes were omitted.
+separately. Zero disables the corresponding per-field cap.
+
+The previous round and current-round ballot excerpts share an
+8,192-byte narrative allowance per request. The facilitator has the
+same allowance for its own brief. Use `--shared-ballot-budget-bytes N`
+or set `shared_ballot_budget_bytes = N` under `[wairu.council]` to
+adjust it. Zero disables this shared allowance. The memo keeps complete
+ballots and source citations, and the brief reports omitted bytes.
 
 For an unguarded Council, Wairu excludes a reply when the provider
 reports more tokens than the effective generation limit. It retains
