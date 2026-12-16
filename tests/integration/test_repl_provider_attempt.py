@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 from base64 import b64decode
@@ -760,6 +761,7 @@ def test_installed_avui_shows_provider_retry_interval_live_and_after_restart(tmp
 def test_installed_avui_keeps_http_boundaries_when_the_stream_is_killed(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     from tests.integration.test_guarded_coding_recovery import guarded_coding
+    from wairu.sessions.journal import _is_contention
     from wairu.sessions.turn_recovery import read_turn_recovery
 
     entry = Path(sys.executable).with_name("wairu-next")
@@ -768,7 +770,7 @@ def test_installed_avui_keeps_http_boundaries_when_the_stream_is_killed(tmp_path
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
 
-    allow_headers, release = Event(), Event()
+    received, allow_headers, release = Event(), Event(), Event()
     tail = b"data: [DONE]\n\n"
     partial = (
         b'data: {"id":"open-stream","object":"chat.completion.chunk","model":"deepseek-chat",'
@@ -776,7 +778,8 @@ def test_installed_avui_keeps_http_boundaries_when_the_stream_is_killed(tmp_path
     )
 
     def respond(request, wire):
-        if not allow_headers.wait(25):
+        received.set()
+        if not allow_headers.wait(30):
             return
         request.send_response(200)
         request.send_header("Content-Type", "text/event-stream")
@@ -784,35 +787,47 @@ def test_installed_avui_keeps_http_boundaries_when_the_stream_is_killed(tmp_path
         request.end_headers()
         request.wfile.write(partial)
         request.wfile.flush()
-        release.wait(25)
+        release.wait(30)
 
     workspace = str(tmp_path)
     journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
 
     def checkpoint(test):
-        deadline = monotonic() + 10
+        deadline = monotonic() + 20
+        contention = None
         while monotonic() < deadline:
-            if report := read_turn_recovery(journal, workspace, parent="owner"):
+            try:
+                report = read_turn_recovery(journal, workspace, parent="owner")
+            except sqlite3.OperationalError as exc:
+                if not _is_contention(exc):
+                    raise
+                contention = exc
+                report = None
+            if report:
                 for route in report.get("provider_outcome", {}).get("routes", ()):
                     for exchange in route.get("http", {}).get("exchanges", ()):
                         if test(route, exchange):
                             return report, route, exchange
             sleep(0.025)
+        if contention is not None:
+            raise AssertionError("The held-stream checkpoint did not appear after journal contention") from contention
         pytest.fail("The HTTP checkpoint did not appear while the stream was held")
 
     with guarded_coding(tmp_path, "deepseek", "deepseek-chat", respond=respond) as harness:
         command = [str(entry), "--config", str(harness.config), "run", "--engine", "lite",
                    "--record-turns", "--tui-backend", "avui", "--session", "owner"]
         try:
-            with Peer(command, harness.env, tmp_path, 45, tmp_path / "held-http.log") as peer:
+            with Peer(command, harness.env, tmp_path, 60, tmp_path / "held-http.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(b"Check the held response.\r")
+                assert received.wait(35), "The fixture did not receive the model request"
                 _, route, exchange = checkpoint(lambda _, row: "status_code" not in row)
                 assert route["outcome"] == "unconfirmed" and exchange == {"exchange": 1, "outcome": "unconfirmed"}
                 assert [entry["phase"] for entry in route["phases"]][:2] == ["resolved", "adapter_entered"]
                 allow_headers.set()
                 active, route, exchange = checkpoint(lambda route, row: (
                     row.get("status_code") == 200 and route["phases"][-1]["phase"] == "stream_consumed"
+                    and route.get("client_timing", {}).get("first_payload", {}).get("kinds") == ["text"]
                     and any(transfer["exchange"] == row["exchange"] and transfer.get("response_bytes") == len(partial)
                             for transfer in route.get("http_transfers", ()))
                 ))
