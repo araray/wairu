@@ -19,6 +19,7 @@ from wairu.sessions.swarm_peer_groups import read_peer_group
 from wairu.sessions.swarm_evidence import read_evidence_summary
 from wairu.sessions.swarm_receipts import operator_settlement_command, operator_settlement_offer, read_swarm
 from wairu.sessions.swarm_retry import (
+    SAVED_ACCOUNTING_REPLY,
     SAVED_ARGUMENT_REPAIR,
     SAVED_CAPACITY_REQUEST,
     SAVED_CONTEXT_PREFLIGHT,
@@ -188,7 +189,9 @@ def format_swarm_progress(roster: dict) -> str:
     for member in members:
         state = member["state"]
         pending = state in {"started", "queued", "saved tool request", "stop_requested"}
-        if pending and member.get("generation", 1) != generation:
+        if state in {"started", "failed"} and member.get("dispatch_state") == SAVED_ACCOUNTING_REPLY:
+            state = SAVED_ACCOUNTING_REPLY
+        elif pending and member.get("generation", 1) != generation:
             state = "unconfirmed"
         elif state == "started" and roster.get("state", "open") != "open":
             state = ("pool input refusal saved" if member.get("pool_input_preflight")
@@ -215,6 +218,7 @@ def format_swarm_progress(roster: dict) -> str:
         (states["waiting for overload probe"], "waiting for overload probe"),
         (states["dispatch held"], "held before dispatch"),
         (states["queued"] + sum(states[label] for label in _SAVED_BOUNDARIES.values()), "queued"),
+        (states[SAVED_ACCOUNTING_REPLY], "awaiting saved reply recovery"),
         (states["stop_requested"], "stopping"),
         (states["failed"], "failed"),
         (states["route_queue_timeout"], "timed out in the route queue"),
@@ -902,6 +906,8 @@ def _retry_progress(request, roster, members_by_ordinal):
         state = attempt["state"]
         if attempt.get("result_settlement_pending"):
             state = "settlement pending"
+        elif state in {"started", "failed"} and attempt.get("dispatch_state") == SAVED_ACCOUNTING_REPLY:
+            state = "awaiting saved reply recovery"
         elif state == "started":
             state = "running" if live else "outcome unknown"
         elif state == "queued" and not live:
@@ -1009,8 +1015,11 @@ def project_swarm_view(batch, roster):
             eligible[owner] = [ordinal, generation]
         display = state
         phase, route_detail, worker_detail = None, "", ""
+        saved_accounting = state in {"started", "failed"} and member.get("dispatch_state") == SAVED_ACCOUNTING_REPLY
         if member.get("result_settlement_pending"):
             display = "result settlement pending"
+        elif saved_accounting:
+            display = "saved provider reply"
         elif state == "started" and (attempt != generation or roster["state"] != "open" or roster.get("retry_available")):
             display = ("pool input refusal saved" if member.get("pool_input_preflight")
                        else _SAVED_BOUNDARIES.get(member.get("dispatch_state"), "outcome unknown"))
@@ -1028,7 +1037,9 @@ def project_swarm_view(batch, roster):
         retry_hint = ""
         buffered = member.get("pending_buffered_reply")
         pending = "Guarded provider reply unconfirmed." if member.get("pending_guarded_reply") else ""
-        if buffered:
+        if saved_accounting:
+            pending = "Resume to verify the original charge and recover the saved reply."
+        elif buffered:
             pending = "Provider reply unconfirmed."
         if retry_available and retry_candidate(member):
             unknown = needs_replay_authority(member)
@@ -1040,7 +1051,7 @@ def project_swarm_view(batch, roster):
                 retry_hint = f"/retry {generation} {roster['through_seq']} {ordinal}" + (" --retry-unknown" if unknown else "")
                 if buffered:
                     retry_hint = f"Use /swarm recovery {batch} --member {ordinal} to check the saved reply or authorize another send."
-                elif pending and not unknown:
+                elif member.get("pending_guarded_reply") and not unknown:
                     retry_hint += "\nResume to check for the saved reply. Add --retry-unknown to authorize another provider request."
             if state == "queued" and not member.get("result_settlement_pending"):
                 display = "queued for recovery"

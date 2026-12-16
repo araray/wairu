@@ -80,6 +80,7 @@ _STATES = {
     "queued": AgentTaskState.PENDING,
     "saved tool request": AgentTaskState.PENDING,
     "saved worktree feedback": AgentTaskState.PENDING,
+    "saved provider reply": AgentTaskState.PENDING,
     "result settlement pending": AgentTaskState.PENDING,
     "open": AgentTaskState.RUNNING,
     "started": AgentTaskState.RUNNING,

@@ -458,6 +458,32 @@ async def test_guarded_pending_reply_keeps_avui_retry_in_lookup_mode(tmp_path):
     assert not sealed["retryable"] and "--retry-unknown" not in sealed["nodes"][1]["detail"]
 
 
+@pytest.mark.parametrize("state", ["started", "failed"])
+async def test_saved_accounting_reply_has_one_recovery_action_in_avui(tmp_path, state):
+    stage_retry = Mock()
+    inspector = SwarmInspector(SessionJournal(tmp_path), "workspace", "batch", close=lambda _: None,
+                               stage_retry=stage_retry)
+    roster = {"description": "Review", "state": "partial", "generation": 2, "through_seq": 9,
+              "retry_available": True, "members": [
+                  {"id": "batch/1", "ordinal": 1, "item": "Read", "state": state,
+                   "dispatch_state": "saved_accounting_reply", "result": {}},
+              ]}
+    assert format_swarm_progress(roster) == "Swarm g2 · 0/1 completed · 1 awaiting saved reply recovery"
+    view = project_swarm_view("batch", roster)
+    [_, worker] = view["nodes"]
+    assert worker["state"] == "saved provider reply" and "original charge" in worker["detail"]
+    assert "--retry-unknown" not in worker["detail"] and "unconfirmed" not in worker["detail"]
+    assert view["retryable"] == {"batch/1": [1, False]}
+
+    inspector.show(roster)
+    assert inspector.graph.tree_view.move_cursor(1)
+    node = inspector.graph.selected_node
+    assert node.state is AgentTaskState.PENDING
+    inspector.retry(node, None)
+    await asyncio.sleep(0)
+    stage_retry.assert_called_once_with(inspector, 2, 9, [1], False, [])
+
+
 def test_retry_progress_keeps_the_admitted_generation_and_marks_unconfirmed_results():
     request = {"id": "retry", "state": "admitted", "generation": 1, "admitted_generation": 2,
                "members": [1, 2, 3, 4, 5, 6], "detail": ""}
