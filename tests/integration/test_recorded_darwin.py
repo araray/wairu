@@ -1224,8 +1224,9 @@ def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_pat
     assert payload["required_check"]["status"] == verdict
     assert payload["usage"]["model_attempts"] == len(provider.requests)
     conflict = {"test_summary_conflicts": [runner]} if runner else {}
+    job_id = saved["verifier_job_id"]
     assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": not (exit_code or runner),
-                                      "exit_code": exit_code, "timed_out": False, **conflict}]
+                                      "exit_code": exit_code, "timed_out": False, "job_id": job_id, **conflict}]
     if runner:
         evidence = payload["required_check"]["test_output"][runner]
         outcome = "error" if runner == "vitest" else "failed"
@@ -1236,7 +1237,9 @@ def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_pat
 
     shown = invoke(workspace, env, profile, "turn", "show", turn)
     assert shown.returncode == 0, shown.stderr
-    cursor = json.loads(shown.stdout)["through_seq"]
+    closed = json.loads(shown.stdout)
+    assert closed["verifier_job_id"] == job_id
+    cursor = closed["through_seq"]
     watched = invoke(workspace, env, profile, "turn", "watch", turn, "--once", "--after", str(cursor), "--json")
     assert watched.returncode == 0, watched.stderr
     [state] = map(json.loads, watched.stdout.splitlines())

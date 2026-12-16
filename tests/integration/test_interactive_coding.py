@@ -801,8 +801,11 @@ def test_interactive_edit_approved_by_second_client_recovers_without_reexecution
             report = _command(["turn", "recovery", turn.id, "--json"])
             assert report["phase"] == "approval" and report["coordinator_active"]
             assert report["approvals"] == [{k: pending[k] for k in ("sequence", "step", "tool")}]
-            assert "recorded_work" not in report
-            assert "answer.py" not in json.dumps(report) and "value = 2" not in json.dumps(report)
+            [edit] = report["recorded_work"]["edits"]
+            assert edit["state"] == "awaiting approval" and edit["review_sequence"] == pending["sequence"]
+            assert edit["approval_sequence"] is edit["effect_sequence"] is edit["result_sequence"] is None
+            assert edit["files"] == [{"path": "answer.py", "state": "not started"}]
+            assert "value = 2" not in json.dumps(report)
             session = SimpleNamespace(
                 session_id="owner", _record_coding_turns=True,
                 get_session_info=lambda: {"session_id": "owner", "engine": "lite"},

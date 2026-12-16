@@ -114,9 +114,9 @@ def test_worker_feedback_retries_the_same_read_receipt_after_sqlite_contention(t
     results = [{"tool_name": "read_file_lines", "call_id": "read", "result": {"lines": ["1|evidence"]}}]
     calls = []
 
-    def prepare(owner, session, request_id, saved, messages, *, guarded, reader_tools):
+    def prepare(owner, session, request_id, saved, messages, *, guarded, reader_tools, checkout):
         assert owner is worker and session == worker.session and request_id == request.id
-        assert saved == results and guarded and reader_tools == {"read_file_lines"}
+        assert saved == results and guarded and reader_tools == {"read_file_lines"} and checkout is None
         calls.append((messages[0].id, messages[0].content))
         if len(calls) <= failures:
             error = sqlite3.OperationalError("database is locked")
