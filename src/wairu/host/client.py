@@ -1749,10 +1749,10 @@ async def attach_host(
     address = str(socket_path)
     transport = nullcontext(address) if address.startswith("\0") else local_socket_path(Path(address))
     try:
-        with transport as endpoint:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_unix_connection(endpoint, limit=MAX_FRAME), request_timeout,
-            )
+        # Keep connect in the caller's task so cancellation reaches a closing view.
+        async with asyncio.timeout(request_timeout):
+            with transport as endpoint:
+                reader, writer = await asyncio.open_unix_connection(endpoint, limit=MAX_FRAME)
     except ValueError as exc:
         raise HostConnectionError(str(exc)) from exc
     client = HostClient(reader, writer, request_timeout)

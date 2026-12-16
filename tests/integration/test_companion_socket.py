@@ -18,7 +18,7 @@ from uuid import uuid4
 
 import pytest
 
-from wairu.host.client import HostConnectionError, attach_host, connect_host
+from wairu.host.client import HostClient, HostConnectionError, attach_host, connect_host
 from wairu.host.protocol import MAX_FRAME, TRANSCRIPT_TEXT_LIMIT, HostError
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_receipts import SwarmReceipts
@@ -66,6 +66,38 @@ async def ready_socket(process, endpoint, workspace, *, request_timeout=2):
         yield client
     finally:
         await peer.__aexit__(None, None, None)
+
+
+async def test_socket_attach_preserves_cancellation_as_connection_completes(monkeypatch):
+    from wairu.host import local_socket
+
+    loop = asyncio.get_running_loop()
+    connecting, closed = asyncio.Event(), asyncio.Event()
+    ready = loop.create_future()
+    writer = SimpleNamespace(get_extra_info=lambda name: None, close=closed.set, wait_closed=closed.wait)
+
+    async def dial(*args, **kwargs):
+        connecting.set()
+        return await ready
+
+    async def negotiate(self):
+        await asyncio.sleep(0)
+
+    async def attach():
+        async with attach_host("\0fixture"):
+            pytest.fail("A cancelled socket attachment yielded a client")
+
+    monkeypatch.setattr(asyncio, "open_unix_connection", dial)
+    monkeypatch.setattr(local_socket, "is_owner", lambda peer: True)
+    monkeypatch.setattr(HostClient, "negotiate", negotiate)
+
+    task = asyncio.create_task(attach())
+    await connecting.wait()
+    ready.set_result((asyncio.StreamReader(), writer))
+    loop.call_soon(task.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed.is_set()
 
 
 @pytest.mark.parametrize("nested", [False, True], ids=["standard-path", "long-path"])
