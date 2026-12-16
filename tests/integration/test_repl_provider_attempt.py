@@ -351,6 +351,7 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
                 peer.terminal(b"The saved file read confirms the answer.")
                 peer.send(b"/quit\r")
             elif classic:
+                peer.terminal(b"wairu [owner]>")
                 peer.send(b"/quit\r")
             else:
                 peer.send(b"\x1b")
@@ -372,6 +373,7 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
                 turn.load()
                 assert turn.blocked["replay_changes"] == ["providers"]
                 assert turn.pending_provider_retry["http_read_timeout"] == 8
+                peer.terminal(b"wairu [owner]>")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=8) == 0
 
@@ -380,6 +382,7 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
                 peer.terminal(b"wairu [owner]>")
                 peer.send(b"/resume-turn\r")
                 peer.terminal(b"The saved file read confirms the answer.")
+                peer.terminal(b"wairu [owner]>")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=8) == 0
 
