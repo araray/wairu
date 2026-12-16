@@ -33,6 +33,26 @@ you want to select. The builder resolves every ref before dependency
 resolution and records the exact commits in the bundle. The separate
 `github-requirements` command uses the published dependency pins.
 
+### Rebuild selected source wheels offline
+
+Use `rebuild` to test a committed Wairu or library change against the same
+runtime dependencies as a verified preview bundle. Pass a Python executable
+that matches the base bundle's minor version, ABI and platform and already
+has the selected projects' build backends installed.
+
+```sh
+/av/venvs/wairu/bin/python deploy/preview.py rebuild "$base_bundle" "$new_bundle" \
+    --source-ref llmcore=refs/heads/main
+```
+
+Repeat `--source-ref REPOSITORY=REF` to rebuild multiple packages together.
+The new bundle copies every other wheel byte for byte and records a fresh
+lock and qualification report. Qualification resolves the original extras
+against the locked wheels before running the installed capability checks.
+If a change requires a distribution or version absent from the lock, use
+`build` to produce a new lock. The destination is created only after
+qualification passes.
+
 ### Windows pinned preview
 
 Use Windows x64, CPython 3.11, Git and `uv` on the build machine. Place

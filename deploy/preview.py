@@ -100,7 +100,7 @@ def _interpreter(python: Path) -> dict:
     )
 
 
-def _wheel(path: Path) -> dict:
+def _wheel(path: Path, *, required_extras: list[str] | None = None) -> dict:
     if (
         path.is_symlink()
         or not path.is_file()
@@ -121,6 +121,11 @@ def _wheel(path: Path) -> dict:
         r"[a-zA-Z0-9!+._-]+", version
     ):
         raise ValueError(f"Invalid distribution metadata for {path.name}")
+    if required_extras:
+        provided = {re.sub(r"[-_.]+", "-", extra.lower()) for extra in fields.get_all("Provides-Extra", [])}
+        missing = [extra for extra in required_extras if re.sub(r"[-_.]+", "-", extra.lower()) not in provided]
+        if missing:
+            raise ValueError(f"{name} no longer provides locked extras: {', '.join(missing)}")
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     return {"name": name, "version": version, "file": path.name, "sha256": digest}
@@ -156,10 +161,14 @@ def _superseded_distributions(manifest: dict) -> list[str]:
     return superseded
 
 
-def _requirements(wheels: list[dict]) -> str:
-    return "".join(
-        f"{wheel['name']}=={wheel['version']} --hash=sha256:{wheel['sha256']}\n" for wheel in wheels
-    )
+def _requirements(wheels: list[dict], extras: dict[str, list[str]] | None = None) -> str:
+    lines = []
+    for wheel in wheels:
+        name = wheel["name"]
+        selected = (extras or {}).get(name)
+        requirement = f"{name}[{','.join(selected)}]" if selected else name
+        lines.append(f"{requirement}=={wheel['version']} --hash=sha256:{wheel['sha256']}\n")
+    return "".join(lines)
 
 
 def verify(bundle: Path) -> dict:
@@ -241,11 +250,12 @@ def install(bundle: Path, destination: Path, python: str) -> dict:
     return _install(bundle, destination, python, verify(bundle))
 
 
-def _check_interpreter(target: Path, manifest: dict) -> None:
+def _check_interpreter(target: Path, manifest: dict) -> dict:
     selected = _interpreter(target)
     pins = ("implementation", "minor", "platform", "abi")
     if any(selected[key] != manifest["interpreter"][key] for key in pins):
         raise ValueError("Selected Python is incompatible with the wheelhouse interpreter or platform")
+    return selected
 
 
 @contextmanager
@@ -532,7 +542,10 @@ def install_existing(bundle: Path, destination: Path) -> dict:
         return {**checked, "source_refresh": refreshed}
 
 
-def _install(bundle: Path, destination: Path, python: str, manifest: dict) -> dict:
+def _install(
+    bundle: Path, destination: Path, python: str, manifest: dict,
+    *, extras: dict[str, list[str]] | None = None,
+) -> dict:
     if destination.exists() or destination.is_symlink():
         raise ValueError("Choose a new environment path")
     with TemporaryDirectory(prefix="wairu-preview-check-") as directory:
@@ -560,9 +573,16 @@ def _install(bundle: Path, destination: Path, python: str, manifest: dict) -> di
                 cwd=clean,
             )
             target = _python(destination)
+            lock_args = ("sync", bundle / "requirements.txt")
+            if extras is not None:
+                # Resolve the wheel metadata and requested extras using only
+                # candidates already pinned by hash in the rebuilt wheelhouse.
+                root_lock = clean / "qualification-requirements.txt"
+                root_lock.write_text(_requirements(manifest["wheels"], extras), encoding="utf-8")
+                lock_args = ("install", "--requirements", root_lock)
             _uv(
                 "pip",
-                "sync",
+                *lock_args,
                 "--python",
                 target,
                 "--offline",
@@ -573,7 +593,6 @@ def _install(bundle: Path, destination: Path, python: str, manifest: dict) -> di
                 "--require-hashes",
                 "--only-binary",
                 ":all:",
-                bundle / "requirements.txt",
                 cwd=clean,
             )
             checked = _qualify(destination, manifest, clean)
@@ -670,6 +689,54 @@ def _source_tree(repository: Path, source: Source, output: Path) -> str:
     return revision
 
 
+def _source_ref_options(values: list[str]) -> dict[str, str]:
+    refs = {}
+    for value in values:
+        name, separator, ref = value.partition("=")
+        if not separator or not name:
+            raise ValueError("Use --source-ref REPOSITORY=REF")
+        if name in refs:
+            raise ValueError(f"The preview source {name} was specified twice")
+        refs[name] = ref
+    return refs
+
+
+def _selected_sources(refs: dict[str, str]) -> dict[str, Source]:
+    if unknown := refs.keys() - SOURCES.keys():
+        raise ValueError(f"Unknown preview source {', '.join(sorted(unknown))}")
+    if any(not isinstance(ref, str) or not ref.strip() or ref != ref.strip() for ref in refs.values()):
+        raise ValueError("Preview source refs must be nonempty Git revisions")
+    return {name: replace(SOURCES[name], ref=ref) for name, ref in refs.items()}
+
+
+def _build_source_wheel(
+    scratch: Path, name: str, python: Path, *, offline: bool = False,
+) -> Path:
+    output = scratch / f"build-{name}"
+    options = ("--offline", "--no-build-isolation", "--no-cache", "--no-python-downloads") if offline else ()
+    _uv("build", "--wheel", "--python", python, "--out-dir", output, *options, scratch / name, cwd=scratch)
+    (wheel,) = output.glob("*.whl")
+    return wheel
+
+
+def _publish_bundle(
+    bundle: Path, destination: Path, python: Path, manifest: dict,
+    *, extras: dict[str, list[str]] | None = None,
+) -> None:
+    (bundle / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    (bundle / "requirements.txt").write_text(_requirements(manifest["wheels"]), encoding="utf-8")
+    shutil.copyfile(Path(__file__), bundle / "preview.py")
+    report = _install(bundle, bundle.parent / "qualification", str(python), verify(bundle), extras=extras)
+    (bundle / "qualification.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("Bundle destination was created during the build")
+    bundle.rename(destination)
+
+
 def build(
     repositories: Path,
     destination: Path,
@@ -683,11 +750,7 @@ def build(
         if "wairu" in refs:
             raise ValueError("Specify Wairu's revision with either --wairu-ref or --source-ref")
         refs["wairu"] = wairu_ref
-    if unknown := refs.keys() - SOURCES.keys():
-        raise ValueError(f"Unknown preview source {', '.join(sorted(unknown))}")
-    if any(not isinstance(ref, str) or not ref.strip() or ref != ref.strip() for ref in refs.values()):
-        raise ValueError("Preview source refs must be nonempty Git revisions")
-    sources = {**SOURCES, **{name: replace(SOURCES[name], ref=ref) for name, ref in refs.items()}}
+    sources = {**SOURCES, **_selected_sources(refs)}
     if destination.exists() or destination.is_symlink():
         raise ValueError("Choose a new bundle directory")
     with TemporaryDirectory(dir=destination.parent, prefix=".wairu-preview-") as directory:
@@ -737,10 +800,7 @@ def build(
         projects = {}
         roots = []
         for name, source in sources.items():
-            path = scratch / name
-            output = scratch / f"build-{name}"
-            _uv("build", "--wheel", "--python", interpreter, "--out-dir", output, path, cwd=scratch)
-            (built,) = output.glob("*.whl")
+            built = _build_source_wheel(scratch, name, interpreter)
             wheel = wheels / built.name
             shutil.copyfile(built, wheel)
             distribution = source.distribution or name
@@ -779,18 +839,61 @@ def build(
             "source_distributions": [] if windows_wheel else [UNICODE_SOURCE],
             "wheels": locked,
         }
-        (bundle / "manifest.json").write_text(
-            json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
-        (bundle / "requirements.txt").write_text(_requirements(locked), encoding="utf-8")
-        shutil.copyfile(Path(__file__), bundle / "preview.py")
-        report = install(bundle, scratch / "qualification", str(interpreter))
-        (bundle / "qualification.json").write_text(
-            json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
-        if destination.exists() or destination.is_symlink():
-            raise ValueError("Bundle destination was created during the build")
-        bundle.rename(destination)
+        _publish_bundle(bundle, destination, interpreter, manifest)
+    return manifest
+
+
+def rebuild(
+    base: Path, repositories: Path, destination: Path, python: Path, *, source_refs: dict[str, str],
+) -> dict:
+    selected = _selected_sources(source_refs)
+    if not selected:
+        raise ValueError("Select at least one --source-ref REPOSITORY=REF to rebuild")
+    if destination.exists() or destination.is_symlink() or destination.resolve().is_relative_to(base.resolve()):
+        raise ValueError("Choose a new bundle directory outside the base bundle")
+    original = verify(base)
+    runtime = _check_interpreter(python, original)
+    projects = original["sources"].copy()
+    distributions = _source_distributions(projects)
+    extras = {}
+    for name, project in projects.items():
+        configured = SOURCES[name].extras
+        requested = project.get("extras", configured.split(",") if configured else [])
+        if not isinstance(requested, list) or any(
+            not isinstance(extra, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", extra)
+            for extra in requested
+        ):
+            raise ValueError(f"Invalid locked extras for {name}")
+        extras[distributions[name]] = requested
+    replacing = {distributions[name] for name in selected}
+    reused = {wheel["name"]: wheel for wheel in original["wheels"] if wheel["name"] not in replacing}
+    with TemporaryDirectory(dir=destination.parent, prefix=".wairu-preview-") as directory:
+        scratch = Path(directory)
+        bundle = scratch / "bundle"
+        wheels = bundle / "wheels"
+        wheels.mkdir(parents=True)
+        commits = {
+            name: _source_tree(repositories / name, source, scratch / name)
+            for name, source in selected.items()
+        }
+        for wheel in reused.values():
+            shutil.copyfile(base / "wheels" / wheel["file"], wheels / wheel["file"])
+        for name, commit in commits.items():
+            distribution = distributions[name]
+            built = _build_source_wheel(scratch, name, python, offline=True)
+            if _wheel(built, required_extras=extras[distribution])["name"] != distribution:
+                raise ValueError(f"Wheel distribution changed for {name}; use a full preview build")
+            if (wheels / built.name).exists():
+                raise ValueError(f"Wheel filename already exists in the bundle: {built.name}")
+            shutil.copyfile(built, wheels / built.name)
+            projects[name] = {
+                "commit": commit, "distribution": distribution, "wheel": built.name, "extras": extras[distribution],
+            }
+        locked = _wheels(wheels)
+        if any(wheel != reused[wheel["name"]] for wheel in locked if wheel["name"] in reused):
+            raise ValueError("A reused wheel changed while the base bundle was copied")
+        manifest = {**original, "interpreter": runtime, "sources": projects, "wheels": locked}
+        _publish_bundle(bundle, destination, python, manifest, extras=extras)
     return manifest
 
 
@@ -808,6 +911,16 @@ def main() -> int:
         help="Build a source from another local Git revision (repeatable)",
     )
     builder.add_argument("--python", default="3.12")
+    rebuilder = commands.add_parser(
+        "rebuild", help="Rebuild selected source wheels offline against an existing preview lock"
+    )
+    rebuilder.add_argument("bundle", type=Path, help="Base bundle with verified wheels")
+    rebuilder.add_argument("destination", type=Path, help="New bundle directory")
+    rebuilder.add_argument("--repos", type=Path, default=Path("/av/repos"))
+    rebuilder.add_argument("--source-ref", action="append", required=True, metavar="REPOSITORY=REF")
+    rebuilder.add_argument(
+        "--python", type=Path, default=Path(sys.executable), help="Python with the build backends installed"
+    )
     github = commands.add_parser(
         "github-requirements", help="Print qualified GitHub requirements for an editable Wairu install"
     )
@@ -847,15 +960,13 @@ def main() -> int:
     bundle = args.bundle.resolve()
     try:
         if args.action == "build":
-            source_refs = {}
-            for value in args.source_ref:
-                name, separator, ref = value.partition("=")
-                if not separator or not name:
-                    raise ValueError("Use --source-ref REPOSITORY=REF")
-                if name in source_refs:
-                    raise ValueError(f"The preview source {name} was specified twice")
-                source_refs[name] = ref
+            source_refs = _source_ref_options(args.source_ref)
             result = build(args.repos.resolve(), bundle, args.python, args.wairu_ref, source_refs=source_refs)
+        elif args.action == "rebuild":
+            result = rebuild(
+                bundle, args.repos.resolve(), args.destination.absolute(), args.python.absolute(),
+                source_refs=_source_ref_options(args.source_ref),
+            )
         elif args.action == "install":
             result = install(bundle, args.destination.absolute(), args.python)
         elif args.action == "install-existing":

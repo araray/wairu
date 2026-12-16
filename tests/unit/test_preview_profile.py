@@ -14,6 +14,16 @@ import pytest
 from deploy import preview
 
 
+def _fake_wheel(folder, distribution, version="1", extras=()):
+    filename = distribution.replace("-", "_")
+    wheel = folder / f"{filename}-{version}-py3-none-any.whl"
+    metadata = f"Name: {distribution}\nVersion: {version}\n"
+    metadata += "".join(f"Provides-Extra: {extra}\n" for extra in extras)
+    with ZipFile(wheel, "w") as archive:
+        archive.writestr(f"{filename}-{version}.dist-info/METADATA", metadata)
+    return wheel
+
+
 @pytest.mark.parametrize("renamed", [False, True])
 def test_preview_verify_binds_each_source_to_its_distribution(tmp_path, renamed):
     folder = tmp_path / "wheels"
@@ -21,11 +31,8 @@ def test_preview_verify_binds_each_source_to_its_distribution(tmp_path, renamed)
     sources = {}
     for name, source in preview.SOURCES.items():
         distribution = (source.distribution or name) if renamed else name
-        filename = distribution.replace("-", "_")
-        wheel = f"{filename}-1-py3-none-any.whl"
-        with ZipFile(folder / wheel, "w") as archive:
-            archive.writestr(f"{filename}-1.dist-info/METADATA", f"Name: {distribution}\nVersion: 1\n")
-        sources[name] = {"commit": "a" * 40, "wheel": wheel}
+        wheel = _fake_wheel(folder, distribution)
+        sources[name] = {"commit": "a" * 40, "wheel": wheel.name}
         if renamed:
             sources[name]["distribution"] = distribution
     wheels = preview._wheels(folder)
@@ -116,6 +123,75 @@ def test_preview_build_rejects_invalid_source_refs_without_archiving(tmp_path, m
     assert preview.main() == 1
     assert message in capsys.readouterr().err
     assert not tuple(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("failure", [None, "qualification failed", "no longer provides locked extras"])
+def test_rebuild_keeps_unselected_wheels_and_requires_qualification(tmp_path, monkeypatch, failure):
+    base = tmp_path / "base"
+    wheels = base / "wheels"
+    wheels.mkdir(parents=True)
+    projects = {}
+    python = Path(sys.executable)
+    for name, source in preview.SOURCES.items():
+        distribution = source.distribution or name
+        extras = ["openrouter"] if name == "llmcore" else []
+        wheel = _fake_wheel(wheels, distribution, extras=extras)
+        projects[name] = {"commit": "a" * 40, "wheel": wheel.name, "distribution": distribution, "extras": extras}
+    projects["llmcore"]["patch_sha256"] = "b" * 64
+    _fake_wheel(wheels, "dependency")
+    manifest = {
+        "schema": preview.SCHEMA, "sources": projects, "interpreter": preview._interpreter(python),
+        "wheels": preview._wheels(wheels), "source_distributions": [preview.UNICODE_SOURCE],
+    }
+    (base / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (base / "requirements.txt").write_text(preview._requirements(manifest["wheels"]), encoding="utf-8")
+    destination = tmp_path / "rebuilt"
+    archived = []
+
+    def archive(repository, source, output):
+        archived.append((repository.name, source.ref))
+        return "c" * 40
+
+    def build_wheel(*args, cwd):
+        assert args[:2] == ("build", "--wheel")
+        assert {"--offline", "--no-build-isolation", "--no-cache"}.issubset(args)
+        output = args[args.index("--out-dir") + 1]
+        output.mkdir()
+        extras = ["openrouter"] if failure != "no longer provides locked extras" else []
+        _fake_wheel(output, "namandu-llmcore", "2", extras)
+
+    def qualify(candidate, environment, selected_python, proposed, *, extras):
+        assert not destination.exists()
+        assert proposed == preview.verify(candidate)
+        assert extras["namandu-llmcore"] == ["openrouter"]
+        assert "namandu-llmcore[openrouter]==2 --hash=sha256:" in preview._requirements(proposed["wheels"], extras)
+        if failure:
+            raise ValueError(failure)
+        return {"ready": True}
+
+    monkeypatch.setattr(preview, "_source_tree", archive)
+    monkeypatch.setattr(preview, "_uv", build_wheel)
+    monkeypatch.setattr(preview, "_install", qualify)
+    refs = {"llmcore": "refs/heads/main"}
+    if failure:
+        with pytest.raises(ValueError, match=failure):
+            preview.rebuild(base, tmp_path, destination, python, source_refs=refs)
+        assert not destination.exists()
+    else:
+        result = preview.rebuild(base, tmp_path, destination, python, source_refs=refs)
+        assert preview.verify(destination) == result
+        assert result["sources"]["llmcore"] == {
+            **{key: projects["llmcore"][key] for key in ("distribution", "extras")},
+            "commit": "c" * 40, "wheel": "namandu_llmcore-2-py3-none-any.whl",
+        }
+        assert result["sources"]["avui"] == projects["avui"]
+        assert result["source_distributions"] == manifest["source_distributions"]
+        reused = [wheel for wheel in manifest["wheels"] if wheel["name"] != "namandu-llmcore"]
+        assert all(wheel in result["wheels"] for wheel in reused)
+        assert not os.path.samefile(wheels / reused[0]["file"], destination / "wheels" / reused[0]["file"])
+        assert json.loads((destination / "qualification.json").read_text(encoding="utf-8")) == {"ready": True}
+    assert archived == [("llmcore", "refs/heads/main")]
+    assert preview.verify(base) == manifest
 
 
 @pytest.fixture
