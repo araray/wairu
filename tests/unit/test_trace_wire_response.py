@@ -40,7 +40,7 @@ def test_wire_response_projects_interleaved_calls_and_distinguishes_stream_bound
 
     def load(*args, **kwargs):
         assert args == (path, "2", 1, "response") and kwargs == {
-            "require_transport": True, "include_response_timing": True,
+            "require_transport": True, "include_response_timing": True, "include_route": True,
         }
         return {"attempt": 2, "exchange": 1, "state": "complete", "expires_at": float("inf"),
                 "content_encoding": "gzip", "outcome": "eof"}, data
@@ -64,6 +64,58 @@ def test_wire_response_projects_interleaved_calls_and_distinguishes_stream_bound
     assert first["tool_calls"][1]["name"] == "custom_tool"
     for rendered in (json.dumps(report, ensure_ascii=False), wire.format_wire_response(report)):
         assert all(secret not in rendered for secret in ("秘密", "private", "trailing unfinished event"))
+
+
+def test_responses_wire_projection_binds_interleaved_deltas_and_uses_the_terminal_snapshot(tmp_path, monkeypatch):
+    items = [
+        {"type": "message", "id": "private-text-id", "content": [
+            {"type": "output_text", "text": "私é"}, {"type": "refusal", "refusal": "private refusal"},
+        ]},
+        {"type": "function_call", "id": "private-item-id", "call_id": "private-call-id", "name": "private-tool",
+         "arguments": '{"path":"秘密"}'},
+        {"type": "reasoning", "id": "private-reasoning-id", "encrypted_content": "private-ciphertext",
+         "summary": [{"type": "summary_text", "text": "private note"}]},
+    ]
+    response = {"object": "response", "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
+                "output": items, "usage": {"total_tokens": 12}}
+    events = [
+        {"type": "response.output_item.added", "output_index": 1, "item": {**items[1], "arguments": ""}},
+        {"type": "response.function_call_arguments.delta", "output_index": 1, "item_id": items[1]["id"],
+         "delta": '{"path":"私'},
+        {"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "item_id": items[0]["id"],
+         "delta": "私é"},
+        {"type": "response.function_call_arguments.delta", "output_index": 1, "item_id": items[2]["id"],
+         "delta": "crossed private argument"},
+        {"type": "response.reasoning_summary_text.delta", "output_index": 2, "summary_index": 0,
+         "item_id": items[2]["id"], "delta": "private note"},
+        {"type": "response.incomplete", "response": response},
+        {"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "item_id": items[0]["id"],
+         "delta": "private late data"},
+    ]
+    data = (": keep alive\n\n" + "".join(f"data: {json.dumps(event, ensure_ascii=False)}\n\n" for event in events)
+            + "data: private unfinished").encode()
+    receipt = {"attempt": 1, "exchange": 1, "state": "complete", "expires_at": float("inf"), "endpoint": "responses"}
+    monkeypatch.setattr(wire, "_load_http_body", lambda *_args, **_kwargs: (receipt, data))
+    path = tmp_path / "trace.jsonl"
+    report = wire.inspect_wire_response(path, "1.1")
+    assert report["format"] == "responses_sse" and report["response_status"] == "incomplete"
+    assert report["incomplete_reason"] == "max_output_tokens" and report["terminal_frame"] == 6
+    assert report["after_terminal"] == 1 and report["unfinished_event"]
+    assert report["malformed_frames"] == 1 and report["usage_frames"] == 1
+    text, call, reason = report["outputs"]
+    assert text["content_bytes"] == len("私é".encode()) and text["refusal_bytes"] == len("private refusal")
+    assert reason["reasoning_summary_bytes"] == len("private note")
+    assert call["tool_call"] == {"name": "custom_tool", "id_present": True,
+                                 "argument_bytes": len(items[1]["arguments"].encode()), "arguments": "object"}
+    for rendered in (json.dumps(report, ensure_ascii=False), wire.format_wire_response(report)):
+        assert all(secret not in rendered for secret in ("private", "秘密", "私é"))
+
+    receipt["state"] = "prefix"
+    del receipt["endpoint"]
+    data = b"\n\n".join(data.split(b"\n\n")[:6]) + b"\n\n"
+    prefix = wire.inspect_wire_response(path, "1.1")
+    assert prefix["body_state"] == "prefix" and prefix["terminal_frame"] is None
+    assert prefix["outputs"][1]["tool_call"]["arguments"] == "invalid_json"
 
 
 def test_wire_response_checks_bounds_encoding_and_expiry(tmp_path, monkeypatch):

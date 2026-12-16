@@ -6349,6 +6349,12 @@ the assembled arguments form a JSON object. An SSE finish reason and a
 `[DONE]` marker are separate observations. The report describes the
 provider's response.
 
+For OpenAI Responses JSON and SSE, the same command shows the response
+status, a reported incomplete reason, and output items. It counts text,
+refusal and reasoning-summary bytes and checks function argument syntax.
+A complete terminal snapshot supplies the final counts. An interrupted
+stream shows the complete events and deltas present in its retained prefix.
+
 For a private OpenRouter Chat Completions capture, check whether one HTTP
 exchange has a verified generation ID before querying its accounting record.
 

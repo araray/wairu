@@ -543,7 +543,9 @@ def test_budgeted_avui_responses_keeps_effort_and_spending_across_an_approval_re
     assert executions.read_text().splitlines() == ["verified"]
 
 
-def test_responses_reports_wire_input_with_endpoint_evidence(tmp_path):
+@pytest.mark.parametrize("transport", ["sdk", "httpx"])
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_responses_reports_wire_input_and_retained_output(tmp_path, transport, stream):
     pytest.importorskip("openai")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -552,17 +554,19 @@ def test_responses_reports_wire_input_with_endpoint_evidence(tmp_path):
     prompt = "Check the résumé fixture."
     script = SimpleNamespace(lock=Lock(), requests=[], failures=[], answer=lambda body: "Checked.")
     with replacement.serve(script, responses=responses_completion) as endpoint:
-        env, profile = configure_responses(tmp_path, endpoint)
+        env, profile = configure_responses(tmp_path, endpoint, transport=transport, stream=stream)
         command = ["--config", str(profile), "--provider", "openai", "--model", MODEL, "--record-turn",
-                   "--trace-file", str(capture), "--trace-http", "--output-format", "json", "-p", prompt]
+                   "--trace-file", str(capture), "--trace-http-bodies", "5", "--output-format",
+                   "jsonl" if stream else "json", "-p", prompt]
         code, expired, output, error = replacement.invoke(entry, command, env, tmp_path, 40)
         assert code == 0 and not expired and not script.failures, error.decode(errors="replace")
-        turn_id = json.loads(output)["turn_id"]
+        turn_id = json.loads(output.splitlines()[-1] if stream else output)["turn_id"]
         code, expired, output, error = replacement.invoke(entry, ["turn", "usage", turn_id, "--json"], env, tmp_path, 20)
         assert code == 0 and not expired, error.decode(errors="replace")
 
     [request] = script.requests
     assert request["path"] == "/v1/responses"
+    assert bool(request["body"].get("stream")) is stream
     canonical = json.dumps({key: request["body"][key] for key in ("input", "instructions", "tools", "text")
                             if key in request["body"]}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     report = inspect_http(inspect_trace(capture), "1")
@@ -576,6 +580,17 @@ def test_responses_reports_wire_input_with_endpoint_evidence(tmp_path):
     assert {key: usage["native_input"]["latest"][key] for key in estimate} == estimate
     assert "Prepared wire input" in {row["metric"] for row in usage["rows"]}
     assert prompt not in capture.read_text()
+    code, expired, output, error = replacement.invoke(
+        entry, ["trace", "wire-response", str(capture), "1.1"], env, tmp_path, 20,
+    )
+    assert code == 0 and not expired, error.decode(errors="replace")
+    observed = json.loads(output)
+    assert observed["state"] == "readable" and observed["response_status"] == "completed"
+    assert observed["format"] == ("responses_sse" if stream else "responses_json")
+    assert observed["body_bytes"] == len(responses_completion(request["body"], "Checked.")[1].encode())
+    assert observed["outputs"][0]["content_bytes"] == len(b"Checked.")
+    assert b"Checked." not in output and b"resp_fixture" not in output
+    assert len(script.requests) == 1
 
 
 @pytest.mark.parametrize("scenario", ["ordinary", "resume", "second-rejection"])

@@ -1,4 +1,4 @@
-"""Project a retained Chat Completions response without exposing its contents."""
+"""Project retained provider responses without exposing their contents."""
 
 import codecs
 import gzip
@@ -7,7 +7,7 @@ import json
 import re
 import time
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from wairu.sessions.trace_bodies import BODY_LIMIT, _load_http_body
 from wairu.sessions.trace_context import PUBLIC_TOOLS
@@ -23,6 +23,22 @@ _MAX_TOOL_SITES = 8192
 _MAX_CALLS = 512
 _MAX_FRAMES = 32768
 _MAX_DECODED = 4 * BODY_LIMIT
+_RESPONSES_TERMINAL = {"completed", "incomplete", "failed", "cancelled"}
+_RESPONSES_STATUS = _RESPONSES_TERMINAL | {"queued", "in_progress"}
+_OUTPUT_TYPES = {"message", "reasoning", "function_call", "custom_tool_call", "web_search_call", "file_search_call",
+                 "code_interpreter_call", "image_generation_call", "computer_call", "mcp_call"}
+_TEXT_DELTAS = {
+    "response.output_text.delta": ("message", "content_bytes"),
+    "response.refusal.delta": ("message", "refusal_bytes"),
+    "response.reasoning_text.delta": ("reasoning", "reasoning_bytes"),
+    "response.reasoning_summary_text.delta": ("reasoning", "reasoning_summary_bytes"),
+}
+_SNAPSHOT_TEXT = {
+    "output_text": ("content_bytes", "text"),
+    "refusal": ("refusal_bytes", "refusal"),
+    "reasoning_text": ("reasoning_bytes", "text"),
+    "summary_text": ("reasoning_summary_bytes", "text"),
+}
 
 
 def _json(text):
@@ -38,8 +54,8 @@ def _text(row, key):
     return value
 
 
-def _index(row, default):
-    index = row.get("index", default)
+def _index(row, default, *, key="index"):
+    index = row.get(key, default)
     if type(index) is not int or not 0 <= index < 2**31:
         raise ValueError("Invalid response index")
     return index
@@ -176,6 +192,193 @@ def _is_sse(text):
     return bool(re.search(r"(?:\A|\r|\n)data(?=[:\r\n]|\Z)", text))
 
 
+@dataclass
+class _ResponseOutput:
+    index: int
+    kind: str = ""
+    item_id: str = ""
+    name: str = ""
+    call_id_present: bool = False
+    sizes: dict[str, int] = field(default_factory=dict)
+    arguments: list[str] = field(default_factory=list)
+    final_arguments: str | None = None
+    finished: bool = False
+
+    def bind(self, kind, item_id):
+        if (self.kind and kind and self.kind != kind) or (self.item_id and item_id and self.item_id != item_id):
+            raise ValueError("Conflicting Responses output item")
+        self.kind = kind or self.kind
+        self.item_id = item_id or self.item_id
+
+    def observe_item(self, item, *, finished):
+        if not isinstance(item, dict):
+            raise ValueError("Invalid Responses output item")
+        self.bind(_text(item, "type"), _text(item, "id"))
+        if self.kind == "function_call":
+            self.name = _text(item, "name") or self.name
+            self.call_id_present |= bool(_text(item, "call_id"))
+            if finished and item.get("arguments") is not None:
+                self.final_arguments = _text(item, "arguments")
+        if finished:
+            sizes = {}
+            sections = ("content", "summary") if self.kind in ("message", "reasoning") else ()
+            for section in sections:
+                parts = item.get(section, [])
+                if not isinstance(parts, list):
+                    raise ValueError("Invalid Responses text parts")
+                for part in parts:
+                    if not isinstance(part, dict):
+                        raise ValueError("Invalid Responses text part")
+                    if match := _SNAPSHOT_TEXT.get(_text(part, "type")):
+                        target, key = match
+                        sizes[target] = sizes.get(target, 0) + len(_text(part, key).encode())
+            self.sizes = sizes
+            self.finished = True
+
+    def project(self):
+        row = {"index": self.index, "type": self.kind if self.kind in _OUTPUT_TYPES else "other", **self.sizes}
+        if self.kind == "function_call":
+            fragments = self.arguments if self.final_arguments is None else (
+                [self.final_arguments] if self.final_arguments else []
+            )
+            row["tool_call"] = {
+                "name": self.name if self.name in _TOOL_NAMES else "custom_tool" if self.name else None,
+                "id_present": self.call_id_present,
+                "argument_bytes": sum(len(part.encode("utf-8", errors="surrogatepass")) for part in fragments),
+                "arguments": _argument_state(fragments),
+            }
+        return row
+
+
+def _responses_snapshot(output, prior):
+    if not isinstance(output, list):
+        raise ValueError("Expected a Responses output array")
+    snapshot = {}
+    for index, item in enumerate(output):
+        previous = prior.get(index)
+        row = replace(previous) if previous is not None else _ResponseOutput(index)
+        row.observe_item(item, finished=True)
+        snapshot[index] = row
+    return snapshot
+
+
+def _observe_response_item(row, event, body):
+    if event in ("response.output_item.added", "response.output_item.done"):
+        row.observe_item(body.get("item"), finished=event.endswith(".done"))
+        return bool(row.sizes or row.name), bool(row.sizes.get("content_bytes"))
+    if event in _TEXT_DELTAS:
+        kind, field_name = _TEXT_DELTAS[event]
+        row.bind(kind, _text(body, "item_id"))
+        text = _text(body, "delta")
+        if not row.finished:
+            row.sizes[field_name] = row.sizes.get(field_name, 0) + len(text.encode())
+        return bool(text.strip()), field_name == "content_bytes" and bool(text.strip())
+    row.bind("function_call", _text(body, "item_id"))
+    if event.endswith(".done"):
+        row.final_arguments = _text(body, "arguments")
+        return bool(row.final_arguments), False
+    text = _text(body, "delta")
+    if row.final_arguments is None:
+        row.arguments.append(text)
+    return bool(text), False
+
+
+def _project_responses(text, *, prefix, marks, bom):
+    streamed = _is_sse(text)
+    if prefix and not streamed:
+        return {"state": "prefix"}
+    counters = {"comments": 0}
+    events = _sse_events(text, counters) if streamed else ((text, 0),)
+    outputs = {}
+    frames = usage_frames = error_frames = malformed_frames = after_terminal = 0
+    unfinished_event = recognized = False
+    status = reason = terminal_frame = None
+    for value, offset in events:
+        if offset is None:
+            unfinished_event = True
+            break
+        frames += 1
+        if frames > _MAX_FRAMES:
+            return {"state": "observation_limit"}
+        if streamed:
+            marks.setdefault("first_sse_data", offset + bom)
+        if terminal_frame is not None:
+            after_terminal += 1
+            continue
+        try:
+            body = _json(value)
+            if not isinstance(body, dict):
+                raise ValueError("Expected Responses event or snapshot")
+            event = _text(body, "type") if streamed else ""
+            if event == "error" or (
+                not streamed and isinstance(body.get("error"), dict) and body.get("object") != "response"
+            ):
+                error_frames += 1
+                recognized = True
+                continue
+            terminal = event.removeprefix("response.") if event.startswith("response.") else ""
+            if terminal in _RESPONSES_TERMINAL or not streamed:
+                response = body.get("response") if streamed else body
+                if not isinstance(response, dict) or response.get("object") != "response":
+                    raise ValueError("Expected Responses snapshot")
+                declared = _text(response, "status")
+                if streamed and declared != terminal:
+                    raise ValueError("Conflicting Responses terminal status")
+                output = response.get("output", [])
+                if isinstance(output, list) and len(output) > _MAX_CALLS:
+                    return {"state": "observation_limit"}
+                outputs = _responses_snapshot(output, outputs)
+                recognized = True
+                terminal_frame = frames if streamed else None
+                status = declared if declared in _RESPONSES_STATUS else "other" if declared else None
+                details = response.get("incomplete_details")
+                if status == "incomplete" and isinstance(details, dict) and isinstance(details.get("reason"), str):
+                    raw_reason = details["reason"]
+                    reason = raw_reason if raw_reason in ("max_output_tokens", "content_filter") else "other"
+                usage_frames += isinstance(response.get("usage"), dict)
+                error_frames += status == "failed"
+                if streamed and any(row.sizes or row.final_arguments or row.name for row in outputs.values()):
+                    marks.setdefault("first_sse_payload", offset + bom)
+                    if any(row.sizes.get("content_bytes", 0) for row in outputs.values()):
+                        marks.setdefault("first_sse_text", offset + bom)
+            elif event in _TEXT_DELTAS or event in (
+                "response.output_item.added", "response.output_item.done",
+                "response.function_call_arguments.delta", "response.function_call_arguments.done",
+            ):
+                index = _index(body, None, key="output_index")
+                if index not in outputs and len(outputs) >= _MAX_CALLS:
+                    return {"state": "observation_limit"}
+                row = outputs.get(index) or _ResponseOutput(index)
+                payload, visible = _observe_response_item(row, event, body)
+                outputs[index] = row
+                recognized = True
+                if payload:
+                    marks.setdefault("first_sse_payload", offset + bom)
+                if visible:
+                    marks.setdefault("first_sse_text", offset + bom)
+            elif event in ("response.created", "response.in_progress", "response.queued"):
+                response = body.get("response")
+                if not isinstance(response, dict) or response.get("object") != "response":
+                    raise ValueError("Expected Responses snapshot")
+                recognized = True
+                status = "queued" if event.endswith(".queued") else "in_progress"
+        except (ValueError, RecursionError):
+            malformed_frames += 1
+    if not recognized:
+        return {"state": "unrecognized_format"}
+    if streamed:
+        framing = {"sse_comment_lines": counters["comments"], "terminal_frame": terminal_frame,
+                   "after_terminal": after_terminal, "unfinished_event": unfinished_event}
+    else:
+        leading = len(text) - len(text.lstrip(" \t\r\n"))
+        marks["first_json_byte"] = leading + bom + 1
+        framing = {"leading_json_whitespace_bytes": leading}
+    return {"state": "readable", "format": "responses_sse" if streamed else "responses_json",
+            "frames": frames, "usage_frames": usage_frames, "error_frames": error_frames,
+            "malformed_frames": malformed_frames, "response_status": status, "incomplete_reason": reason,
+            "outputs": [row.project() for _, row in sorted(outputs.items())], **framing}
+
+
 def _project(text, *, prefix=False, marks, bom=0):
     streamed = _is_sse(text)
     if prefix and not streamed:
@@ -281,7 +484,7 @@ def inspect_wire_response(path, selector, *, host=False):
     """Read a sealed private body or SSE prefix matched to its transport receipt."""
     attempt, exchange = _selector(selector, WIRE_RESPONSE_USAGE)
     receipt, data = _load_http_body(
-        path, attempt, exchange, "response", require_transport=True, include_response_timing=True,
+        path, attempt, exchange, "response", require_transport=True, include_response_timing=True, include_route=True,
         **({"include_host": True} if host else {}),
     )
     report = {"schema": "wairu.trace.wire-response.v1", **{
@@ -312,7 +515,13 @@ def inspect_wire_response(path, selector, *, host=False):
                     text = decoder.decode(decoded, final=not prefix)
                     marks = {}
                     bom = 3 if decoded.startswith(codecs.BOM_UTF8) else 0
-                    projection = {"decoded_bytes": len(decoded), **_project(text, prefix=prefix, marks=marks, bom=bom)}
+                    endpoint = receipt.get("endpoint")
+                    projector = _project_responses if endpoint == "responses" else _project
+                    summary = projector(text, prefix=prefix, marks=marks, bom=bom)
+                    if endpoint is None and summary["state"] == "unrecognized_format":
+                        marks.clear()
+                        summary = _project_responses(text, prefix=prefix, marks=marks, bom=bom)
+                    projection = {"decoded_bytes": len(decoded), **summary}
                     if projection["state"] == "readable" and (timing := response_timing(
                         data, encoding, len(decoded), marks, receipt.get("response_clock"),
                     )):
@@ -343,7 +552,8 @@ def format_wire_response(report):
 def _format_wire_body(report):
     from wairu.sessions.journal import format_elapsed_us
 
-    mode = "Chat Completions SSE" if "done_frames" in report else "Chat Completions JSON"
+    mode = {"chat_completions_sse": "Chat Completions SSE", "chat_completions_json": "Chat Completions JSON",
+            "responses_sse": "Responses SSE", "responses_json": "Responses JSON"}[report["format"]]
     lines = [f"{mode} · {report['decoded_bytes']} decoded bytes · frames {report['frames']}"]
     if report["content_encoding"] != "identity":
         lines.append(f"HTTP body · {report['body_bytes']} bytes · {report['content_encoding']}")
@@ -355,6 +565,15 @@ def _format_wire_body(report):
     if "done_frames" in report:
         lines.append(f"Done markers {report['done_frames']} · after done {report['after_done']} · "
                      f"unfinished event {'yes' if report['unfinished_event'] else 'no'}")
+    if "response_status" in report:
+        reason = f" · {report['incomplete_reason'].replace('_', ' ')}" if report["incomplete_reason"] else ""
+        status = (report["response_status"] or "unobserved").replace("_", " ")
+        lines.append(f"Response status · {status}{reason}")
+        if "terminal_frame" in report:
+            lines.append(f"Terminal frame {report['terminal_frame'] or 'unobserved'} · "
+                         f"after terminal {report['after_terminal']} · "
+                         f"unfinished event {'yes' if report['unfinished_event'] else 'no'}")
+    if "sse_comment_lines" in report:
         if count := report["sse_comment_lines"]:
             lines.append(f"SSE comment lines · {count:,}")
     elif count := report["leading_json_whitespace_bytes"]:
@@ -369,7 +588,17 @@ def _format_wire_body(report):
             if interval := timing.get(key):
                 after, by = (format_elapsed_us(interval[name] // 1_000) for name in ("after_ns", "by_ns"))
                 lines.append(f"{label} · after {after}, by {by} from HTTP request")
-    for choice in report["choices"]:
+    for output in report.get("outputs", ()):
+        label = f"Output {output['index']} · {output['type'].replace('_', ' ')}"
+        for key, name in (("content_bytes", "text"), ("refusal_bytes", "refusal"),
+                          ("reasoning_bytes", "reasoning"), ("reasoning_summary_bytes", "reasoning summary")):
+            if count := output.get(key):
+                label += f" · {count:,} {name} bytes"
+        lines.append(label)
+        if call := output.get("tool_call"):
+            lines.append(f"  Tool · {call['name'] or 'unnamed'} · {call['argument_bytes']:,} argument bytes · "
+                         f"{call['arguments'].replace('_', ' ')}")
+    for choice in report.get("choices", ()):
         lines.append(f"Choice {choice['index']} · {choice['finish_reason'] or 'no finish'} · "
                      f"{choice['content_bytes']} text bytes · {choice['reasoning_bytes']} reasoning bytes")
         for tool in choice["tool_calls"]:
