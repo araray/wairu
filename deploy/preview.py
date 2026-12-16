@@ -89,6 +89,7 @@ def _interpreter(python: Path) -> dict:
             [
                 python,
                 "-I",
+                "-B",
                 "-c",
                 "import json, platform, sys, sysconfig; "
                 "print(json.dumps(dict(implementation=platform.python_implementation(), "
