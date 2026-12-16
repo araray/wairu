@@ -645,7 +645,7 @@ def test_profile_lost_after_preflight_cannot_dispatch_through_a_default(tmp_path
 
 @pytest.mark.parametrize(("surface", "fault"), [
     ("classic", "parse"), ("fly", "parse"), ("text", "parse"), ("json", "parse"), ("jsonl", "parse"),
-    ("jsonl", "system-role"),
+    ("jsonl", "system-role"), ("jsonl", "rune"),
 ])
 def test_invalid_grimoire_overlay_stops_before_model_admission(tmp_path, monkeypatch, surface, fault):
     from grimoire import exceptions as grimoire_errors
@@ -660,11 +660,13 @@ def test_invalid_grimoire_overlay_stops_before_model_admission(tmp_path, monkeyp
         target.parent.mkdir(parents=True)
         config.write_text(config.read_text() + f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n')
 
-        def write_spell(role):
-            target.write_text(f'---\nid: wairu/headless/system\nname: Startup\n---\n\n# {role}\n{marker}\n')
+        def write_spell(role, extra=""):
+            target.write_text(f'---\nid: wairu/headless/system\nname: Startup\n{extra}---\n\n# {role}\n{marker}\n')
 
         if fault == "parse":
             target.write_text(f'---\nid: [{marker}\n---\n\n# SYSTEM\nExample\n')
+        elif fault == "rune":
+            write_spell("SYSTEM", f"requires_runes: [{marker}]\n")
         else:
             write_spell("USER")
         command = [sys.executable, "-B", "-c", "from wairu.cli.main import main; main()", "--debug",
@@ -684,7 +686,7 @@ def test_invalid_grimoire_overlay_stops_before_model_admission(tmp_path, monkeyp
         log = tmp_path / "data" / "wairu" / "logs" / "wairu.log"
         assert marker not in log.read_text(encoding="utf-8")
         assert "Traceback" not in output and "Grimoire" in output and "user" in output
-        if fault == "system-role":
+        if fault in {"system-role", "rune"}:
             assert "wairu/headless/system" in output
         elif typed_source:
             assert "spells/startup.spell.md" in output
@@ -700,6 +702,11 @@ def test_invalid_grimoire_overlay_stops_before_model_admission(tmp_path, monkeyp
                 assert diagnostic["layer"] == "user"
                 assert diagnostic["reason"] == "required_spell_invalid"
                 assert diagnostic["spell_id"] == "wairu/headless/system"
+            elif fault == "rune":
+                assert diagnostic["layer"] == "user"
+                assert diagnostic["reason"] == "layer_validation_failed"
+                assert diagnostic["artifact_id"] == "wairu/headless/system"
+                assert diagnostic["field"] == "requires_runes"
             elif typed_source:
                 assert diagnostic["layer"] == "user"
                 assert diagnostic["reason"] == "artifact_parse_failed"

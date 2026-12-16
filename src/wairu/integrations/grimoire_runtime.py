@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from wairu.exceptions import ConfigurationError, GrimoireStartupError
 from wairu.sessions import signals
+from wairu.sessions.session_redaction import redact_known_secrets
 
 if TYPE_CHECKING:
     from grimoire.models import SkillDoc
@@ -323,10 +324,23 @@ class GrimoireRuntime:
         ]
         errors = [error for error in errors if not self.defers_rune_requirement(layer_name, error)]
         if errors:
+            location = {}
+            for key in ("artifact_id", "field"):
+                value = getattr(errors[0], key, None)
+                if (isinstance(value, str) and 0 < len(value) <= 256
+                        and all(char.isalnum() or char in "._-/" for char in value)
+                        and redact_known_secrets(value) == value):
+                    location[key] = value
+            affected = []
+            if artifact := location.get("artifact_id"):
+                affected.append(f"artifact {artifact!r}")
+            if field_name := location.get("field"):
+                affected.append(f"field {field_name!r}")
+            finding = f"First finding concerns {' and '.join(affected)}. " if affected else ""
             raise GrimoireStartupError(
                 f"Grimoire layer {layer_name!r} has {len(errors)} validation error(s). "
-                "Check the overlay with `grimoire doctor`.",
-                reason="layer_validation_failed", layer=layer_name,
+                f"{finding}Check the overlay with `grimoire doctor`.",
+                reason="layer_validation_failed", layer=layer_name, **location,
             )
 
     def defers_rune_requirement(self, layer_name: str, diagnostic) -> bool:

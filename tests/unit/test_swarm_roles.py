@@ -113,7 +113,7 @@ def test_worker_catalog_isolated_and_receipt_rejects_damaged_instructions():
 
 
 def test_runtime_deferral_preserves_ordinary_pack_validation(tmp_path):
-    from wairu.exceptions import ConfigurationError
+    from wairu.exceptions import GrimoireStartupError
 
     (tmp_path / "grimoire.yaml").write_text("name: user\nversion: 1.0.0\n")
     (tmp_path / "spells").mkdir()
@@ -122,5 +122,10 @@ def test_runtime_deferral_preserves_ordinary_pack_validation(tmp_path):
         "---\nid: test/ordinary\nname: Ordinary\nrequires_runes: [missing/reader]\n"
         "---\n\n# SYSTEM\nA normal spell.\n"
     )
-    with pytest.raises(ConfigurationError, match="missing/reader"):
+    with pytest.raises(GrimoireStartupError, match="test/ordinary") as error:
         build_grimoire_runtime({"user_repo_path": str(tmp_path)})
+    assert error.value.diagnostic["reason"] == "layer_validation_failed"
+    assert error.value.diagnostic["layer"] == "user"
+    assert error.value.diagnostic["artifact_id"] == "test/ordinary"
+    assert error.value.diagnostic["field"] == "requires_runes"
+    assert "missing/reader" not in str(error.value)
