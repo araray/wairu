@@ -23,10 +23,12 @@ from wairu.sessions.worktree_retirement import worktree_owner
 from wairu.sessions.worktree_verifiers import (
     ALL_DRAFT_CHECKS,
     DEFAULT_DIAGNOSTIC_BYTES,
+    DIAGNOSTIC_STREAMS,
     DIAGNOSTIC_STREAM_FIELDS,
     MAX_VERIFIER_TIMEOUT_SECONDS,
     VERIFIER_EXIT_FAILURES,
     VERIFIER_FAILURE_STATES,
+    bounded_verifier_text,
     failed_verifier_exit,
     format_verifier_counters,
     require_draft_verifier,
@@ -45,7 +47,7 @@ _EDITS = WORKTREE_EDITS | {PATCH_FILES}
 _STATES = VERIFIER_FAILURE_STATES | {"passed", "snapshot_changed", "unavailable", "unconfirmed"}
 _DIAGNOSTIC_FIELDS = {
     "state", "exit_code", "counters", "report_error", "source_excerpts", "checks", "timeout_seconds",
-    "test_summary_conflicts",
+    "test_summary_conflicts", "additional_diagnostics",
     *DIAGNOSTIC_STREAM_FIELDS,
 }
 
@@ -95,15 +97,35 @@ def _valid_summary_conflicts(check):
     return "test_summary_conflicts" not in check
 
 
-def _valid_profile_diagnostics(output, selection, names):
+def _valid_profile_diagnostics(output, selection, names, diagnostic_bytes):
     if selection != ALL_DRAFT_CHECKS:
-        return names is None and "checks" not in output
+        return names is None and not ({"checks", "additional_diagnostics"} & output.keys())
     checks = output.get("checks")
     if not _valid_profile_checks(checks) or [check["name"] for check in checks] != names:
         return False
     principal = _principal_check(checks)
     fields = ("state", "exit_code", "test_summary_conflicts")
-    return all(output.get(field) == principal.get(field) for field in fields)
+    if any(output.get(field) != principal.get(field) for field in fields):
+        return False
+    if "additional_diagnostics" not in output:
+        return True
+    diagnostics = output["additional_diagnostics"]
+    if not isinstance(diagnostics, list) or not 1 <= len(diagnostics) < len(checks) or any(
+        not isinstance(row, dict) or not isinstance(row.get("name"), str)
+        or row.keys() - {"name"} - DIAGNOSTIC_STREAM_FIELDS
+        or not valid_verifier_diagnostic_streams(row, diagnostic_bytes=diagnostic_bytes)
+        or not any(row.get(stream) for stream in DIAGNOSTIC_STREAMS)
+        for row in diagnostics
+    ):
+        return False
+    seen = [row["name"] for row in diagnostics]
+    if seen != [row["name"] for row in checks
+                if row is not principal and row["state"] != "passed" and row["name"] in seen]:
+        return False
+    return valid_verifier_diagnostic_streams(output, diagnostic_bytes=diagnostic_bytes) and all(
+        sum(len(row.get(stream, "").encode()) for row in (output, *diagnostics)) <= diagnostic_bytes
+        for stream in DIAGNOSTIC_STREAMS
+    )
 
 
 def valid_verified_draft(check):
@@ -168,7 +190,10 @@ def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=Fals
                 if (not isinstance(diagnostics, dict) or diagnostics.keys() - _DIAGNOSTIC_FIELDS
                         or not {"state", "exit_code"} <= diagnostics.keys()
                         or diagnostics["state"] != state
-                        or not _valid_profile_diagnostics(diagnostics, source["check"], admitted.get("profile_checks"))
+                        or not _valid_profile_diagnostics(
+                            diagnostics, source["check"], admitted.get("profile_checks"),
+                            admitted.get("diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES),
+                        )
                         or (diagnostics["exit_code"] is not None and type(diagnostics["exit_code"]) is not int)
                         or not _valid_summary_conflicts(diagnostics)
                         or ("counters" in diagnostics and not valid_verifier_counters(diagnostics["counters"]))
@@ -639,7 +664,9 @@ def _check_round(turn, step, calls, *, historical=False, edits=()):
                         or (not historical and admitted["checkpoint"] != manager.worker_checkpoint(binding))):
                     raise ValueError("The admitted draft check differs from the writer's current files")
                 output = saved[1]["body"] if len(saved) == 2 else {"state": "unconfirmed", "exit_code": None}
-                if len(saved) == 2 and not _valid_profile_diagnostics(output, source["check"], names):
+                if len(saved) == 2 and not _valid_profile_diagnostics(
+                    output, source["check"], names, run.get("diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES),
+                ):
                     raise ValueError("Saved draft diagnostics differ from the admitted profile")
                 return _feedback(source, run_id, admitted["head"], output, base=base)
             if historical:
@@ -721,11 +748,37 @@ def _run_draft_verifier(manager, checkout, head, run, edits):
     stages = [{"name": check["name"], **{key: result[key] for key in stage_fields if key in result}}
               for check, result in zip(run["profile_checks"], outputs, strict=True)]
     principal = _principal_check(outputs)
-    # Retain one detailed diagnostic within the usual model-feedback bound.
     fields = {"state", "exit_code"}
-    if principal["state"] != "passed":
-        fields |= DIAGNOSTIC_STREAM_FIELDS | {"source_excerpts", "timeout_seconds", "test_summary_conflicts"}
-    return {**{key: principal[key] for key in fields if key in principal}, "checks": stages}
+    if principal["state"] == "passed":
+        return {**{key: principal[key] for key in fields}, "checks": stages}
+    fields |= {"source_excerpts", "timeout_seconds", "test_summary_conflicts"}
+    previews = _profile_diagnostic_streams(outputs, run["profile_checks"], run["diagnostic_bytes"])
+    position = outputs.index(principal)
+    additional = [{"name": stage["name"], **preview} for i, (stage, preview) in enumerate(zip(stages, previews, strict=True))
+                  if i != position and preview]
+    return {**{key: principal[key] for key in fields if key in principal}, **previews[position], "checks": stages,
+            **({"additional_diagnostics": additional} if additional else {})}
+
+
+def _profile_diagnostic_streams(outputs, checks, allowance):
+    """Share the existing per-stream allowance across nonpassing checks."""
+    previews = [{} for _ in outputs]
+    for stream in DIAGNOSTIC_STREAMS:
+        texts = [(i, result[stream].encode()) for i, result in enumerate(outputs)
+                 if result["state"] != "passed" and result.get(stream)]
+        remaining = allowance
+        # Give short diagnostics their full space, then share the remainder.
+        for n, (i, data) in enumerate(sorted(texts, key=lambda row: len(row[1]))):
+            limit = min(len(data), remaining // (len(texts) - n))
+            remaining -= limit
+            check_bytes = checks[i].get("diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES)
+            check_head = checks[i].get("diagnostic_head_bytes", check_bytes // 2)
+            text, truncated = bounded_verifier_text(data, limit, limit * check_head // check_bytes)
+            if text:
+                previews[i][stream] = text
+                if truncated or outputs[i].get(f"{stream}_truncated"):
+                    previews[i][f"{stream}_truncated"] = True
+    return previews
 
 
 def _feedback(source, run_id, head, output, *, base=False):
@@ -734,7 +787,10 @@ def _feedback(source, run_id, head, output, *, base=False):
     if "checks" in output:
         guidance += " Every check in the pinned profile must pass for delivery."
         if failure := next((row for row in output["checks"] if row["state"] != "passed"), None):
-            guidance += f" The detailed diagnostic is from {failure['name']}."
+            if "additional_diagnostics" in output:
+                guidance += f" The main diagnostic is from {failure['name']}. Other diagnostics identify their check by name."
+            else:
+                guidance += f" The detailed diagnostic is from {failure['name']}."
     if output.get("source_excerpts"):
         guidance += " The numbered source excerpts match the checked file revisions."
     return {"check": source["check"], "run": run_id, "draft_commit": head, **output,

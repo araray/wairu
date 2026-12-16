@@ -6367,7 +6367,7 @@ def test_worktree_recovers_a_timed_out_draft_without_resending_to_the_writer(tmp
         assert (origin / "source.txt").read_text() == "original\n"
 
 
-@pytest.mark.parametrize("selection", ["explicit", "profile-default", "masked"])
+@pytest.mark.parametrize("selection", ["explicit", "profile-default", "masked", "multi-failure"])
 def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(tmp_path, selection):
     from benchmarks import replacement as fixture
 
@@ -6381,6 +6381,7 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
     check_log = tmp_path / "checks.log"
     profile_default = selection != "explicit"
     masked = selection == "masked"
+    multiple = selection == "multi-failure"
     failure_state = "inconsistent" if masked else "failed"
     checks = {
         "smoke": "Path('test-cache').write_text('a local build artifact')",
@@ -6392,6 +6393,16 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
                if masked else "assert Path('source.txt').read_text() == 'verified\\n', 'expected verified'")
         ),
     }
+    if multiple:
+        checks = {
+            name: (
+                "if Path('source.txt').read_text() != 'verified\\n':\n"
+                f"    print({name + ' start'!r} + 'é' * 384 + {name + ' end'!r}, file=__import__('sys').stderr)\n"
+                "    raise SystemExit(3)\n"
+                + body
+            )
+            for name, body in checks.items()
+        }
     entries = ["version=1"]
     if profile_default:
         entries.extend(('writer_check="@all"', "writer_check_base=true"))
@@ -6401,8 +6412,10 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
             f"with Path({str(check_log)!r}).open('a') as log: log.write({name + chr(10)!r})\n"
             + body
         )
-        entries.extend(("[[checks]]", f'name="{name}"', "timeout_seconds=10",
-                        f"argv={json.dumps([sys.executable, '-B', '-c', script])}"))
+        entries.extend(("[[checks]]", f'name="{name}"', "timeout_seconds=10"))
+        if multiple:
+            entries.append("diagnostic_bytes=256")
+        entries.append(f"argv={json.dumps([sys.executable, '-B', '-c', script])}")
     profile.write_text("\n".join(entries) + "\n")
 
     class Writer:
@@ -6413,13 +6426,23 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
 
         def answer(self, body):
             messages = body["messages"]
-            expected = ["passed", "passed" if self.after_recovery else failure_state]
+            expected = ["passed", "passed"]
+            if not self.after_recovery:
+                expected = ["failed", "failed"] if multiple else ["passed", failure_state]
             if edit := fixture.native_feedback(messages, "edit"):
                 evidence = json.loads(edit[-1][1])["draft_check"]
                 assert evidence["check"] == "@all"
                 assert [row["state"] for row in evidence["checks"]] == expected
                 if not self.after_recovery:
-                    assert "expected verified" in evidence["stderr"]
+                    if multiple:
+                        [second] = evidence["additional_diagnostics"]
+                        assert second["name"] == "acceptance"
+                        assert evidence["stderr_truncated"] is True and second["stderr_truncated"] is True
+                        assert len(evidence["stderr"].encode()) + len(second["stderr"].encode()) <= 256
+                        assert "smoke start" in evidence["stderr"] and "smoke end" in evidence["stderr"]
+                        assert "acceptance start" in second["stderr"] and "acceptance end" in second["stderr"]
+                    else:
+                        assert "expected verified" in evidence["stderr"]
                     if masked:
                         assert evidence["test_summary_conflicts"] == evidence["checks"][1]["test_summary_conflicts"] == ["pytest"]
                 return "Delivered the assignment. GOAL_COMPLETE"
@@ -6430,7 +6453,10 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
                     "new_string": "verified" if self.after_recovery else "partial",
                     "expected_revision": copied["revision"],
                 }
-            assert "expected verified" in messages[-1]["content"]
+            if multiple:
+                assert "smoke end" in messages[-1]["content"] and "acceptance end" in messages[-1]["content"]
+            else:
+                assert "expected verified" in messages[-1]["content"]
             return "read", "read_file_lines", {"path": "source.txt"}
 
     cli = Path(sys.executable).with_name("wairu")
@@ -6466,6 +6492,13 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
                        "--worktree", str(tmp_path / "recovered"))
         assert recovery["worktree"]["draft_check"] == "@all"
         assert recovery["check"]["state"] == failure_state
+        if multiple:
+            [second] = recovery["diagnostics"]["additional_diagnostics"]
+            assert second["name"] == "acceptance" and "acceptance end" in second["stderr"]
+            receipt = run("swarm", "receipt", first["batch_id"], recovery["turn_id"],
+                          str(recovery["edit_receipt"]), "--json", "--output")
+            saved = json.loads(receipt["output"]["text"])["draft_check"]
+            assert saved["additional_diagnostics"] == [second] and "smoke end" in saved["stderr"]
         script.after_recovery = True
         repaired = launch(recovery["worktree"]["assignment"])
         [member] = repaired["members"]

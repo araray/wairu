@@ -35,8 +35,8 @@ DEFAULT_DIAGNOSTIC_BYTES = 2048
 MIN_DIAGNOSTIC_BYTES = 128
 MAX_DIAGNOSTIC_BYTES = 8192
 MAX_VERIFIER_TIMEOUT_SECONDS = 3600
-_DIAGNOSTIC_STREAMS = ("stdout", "stderr")
-DIAGNOSTIC_STREAM_FIELDS = {*_DIAGNOSTIC_STREAMS, *(f"{name}_truncated" for name in _DIAGNOSTIC_STREAMS)}
+DIAGNOSTIC_STREAMS = ("stdout", "stderr")
+DIAGNOSTIC_STREAM_FIELDS = {*DIAGNOSTIC_STREAMS, *(f"{name}_truncated" for name in DIAGNOSTIC_STREAMS)}
 _DIAGNOSTIC_OMISSION = b"\n... (middle omitted) ...\n"
 _PYTHON_LOCATION = re.compile(r'File "([^"\n]+)", line ([1-9][0-9]{0,7})')
 _NUMBERED_LOCATION = re.compile(r'^([^:\n]+):([1-9][0-9]{0,7})(?::\d+)?:', re.MULTILINE)
@@ -252,6 +252,21 @@ def format_verifier_counters(counters):
     return " · ".join(f"{value:,} {name.replace('_', ' ')}" for name, value in sorted(counters.items()))
 
 
+def bounded_verifier_text(data: bytes, limit: int, head_bytes: int) -> tuple[str, bool]:
+    """Clip UTF-8 at character boundaries and retain the final diagnostic."""
+    if len(data) <= limit:
+        return data.decode(), False
+    if limit == 0:
+        return "", True
+    if head_bytes and limit > len(_DIAGNOSTIC_OMISSION) + 1:
+        head_bytes = min(head_bytes, limit - len(_DIAGNOSTIC_OMISSION) - 1)
+        tail_bytes = limit - head_bytes - len(_DIAGNOSTIC_OMISSION)
+        head = data[:head_bytes].decode(errors="ignore")
+        tail = data[-tail_bytes:].decode(errors="ignore")
+        return head + _DIAGNOSTIC_OMISSION.decode() + tail, True
+    return data[-limit:].decode(errors="ignore"), True
+
+
 def verifier_diagnostic_preview(run, head_bytes=None, *, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES):
     """Keep the first failure detail and the verifier's final summary within the byte limit."""
     from wairu.sessions.session_redaction import redact_known_secrets
@@ -263,21 +278,13 @@ def verifier_diagnostic_preview(run, head_bytes=None, *, diagnostic_bytes=DEFAUL
     if type(head_bytes) is not int or not 0 <= head_bytes < diagnostic_bytes - len(_DIAGNOSTIC_OMISSION):
         raise ValueError("Invalid verifier diagnostic opening allowance")
     preview = {}
-    for name in _DIAGNOSTIC_STREAMS:
+    for name in DIAGNOSTIC_STREAMS:
         data = redact_known_secrets(run.get(name) or "").encode()
         if not data:
             continue
-        if len(data) <= diagnostic_bytes:
-            preview[name] = data.decode()
-            continue
-        if head_bytes:
-            tail_bytes = diagnostic_bytes - head_bytes - len(_DIAGNOSTIC_OMISSION)
-            head = data[:head_bytes].decode(errors="ignore")
-            tail = data[-tail_bytes:].decode(errors="ignore")
-            preview[name] = head + _DIAGNOSTIC_OMISSION.decode() + tail
-        else:
-            preview[name] = data[-diagnostic_bytes:].decode(errors="ignore")
-        preview[f"{name}_truncated"] = True
+        preview[name], truncated = bounded_verifier_text(data, diagnostic_bytes, head_bytes)
+        if truncated:
+            preview[f"{name}_truncated"] = True
     return preview
 
 
@@ -285,7 +292,7 @@ def valid_verifier_diagnostic_streams(preview, *, diagnostic_bytes=DEFAULT_DIAGN
     return _valid_diagnostic_bytes(diagnostic_bytes) and all(
         (name not in preview or (isinstance(preview[name], str) and len(preview[name].encode()) <= diagnostic_bytes))
         and (f"{name}_truncated" not in preview or (preview[f"{name}_truncated"] is True and name in preview))
-        for name in _DIAGNOSTIC_STREAMS
+        for name in DIAGNOSTIC_STREAMS
     )
 
 

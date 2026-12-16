@@ -1655,11 +1655,12 @@ main()
 
 @pytest.mark.parametrize("boundary", ["check", "transcript", "tool-limit", "tool-limit-failed-check",
                                      "recover-failed", "recover-passed", "tool-limit-auto-repair", "tool-limit-host-handoff",
-                                     "tool-limit-timeout-handoff",
+                                     "tool-limit-timeout-handoff", "tool-limit-profile-handoff",
                                      "context-failed", "context-passed"])
 def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_delivery(tmp_path, boundary):
     timed_out = boundary == "tool-limit-timeout-handoff"
-    host_handoff = boundary == "tool-limit-host-handoff" or timed_out
+    multiple_checks = boundary == "tool-limit-profile-handoff"
+    host_handoff = boundary == "tool-limit-host-handoff" or timed_out or multiple_checks
     if host_handoff:
         import inspect
 
@@ -1685,7 +1686,18 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
     argv = json.dumps([sys.executable, "-B", "-c", verifier])
     profile = tmp_path / "verifier.toml"
     timeout = 3 if timed_out else 10
-    profile.write_text(f'version=1\n[[checks]]\nname="candidate"\ntimeout_seconds={timeout}\nargv={argv}\n')
+    profile_text = f'version=1\n[[checks]]\nname="candidate"\ntimeout_seconds={timeout}\nargv={argv}\n'
+    second_counter = tmp_path / "acceptance-calls"
+    if multiple_checks:
+        acceptance = (
+            "from pathlib import Path\n"
+            "text = Path('source.txt').read_text()\n"
+            f"with Path({str(second_counter)!r}).open('a') as output: output.write(text)\n"
+            "assert text == 'verified\\n', 'Acceptance expects the verified line and trailing newline.'\n"
+        )
+        profile_text += '[[checks]]\nname="acceptance"\ntimeout_seconds=10\n'
+        profile_text += f"argv={json.dumps([sys.executable, '-B', '-c', acceptance])}\n"
+    profile.write_text(profile_text)
     entry = Path(sys.executable).with_name("wairu")
     wrapper = tmp_path / "cut-draft-writer"
     wrapper.write_text(f"#!{sys.executable}\n" + _CUT_DRAFT_WRITER)
@@ -1718,6 +1730,9 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
                     assert '"lines": ["1|incomplete"]' in text
                 else:
                     assert "The selected verifier still fails" in text and "Expected the text verified." in text
+                if multiple_checks:
+                    assert '"additional_diagnostics"' in text and '"name": "acceptance"' in text
+                    assert "Acceptance expects the verified line and trailing newline." in text
                 if phase == 6:
                     assert not wire.get("tools")
                     return "Plan:\n1. Read and repair the source.\nReasoning:\nThe saved draft failed its verifier."
@@ -1808,7 +1823,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         if "PYTHONPATH" in os.environ:
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
-        cut_point = "tool-limit-host-handoff" if timed_out else "transcript" if limited and not auto_repair else boundary
+        cut_point = ("tool-limit-host-handoff" if timed_out or multiple_checks else
+                     "transcript" if limited and not auto_repair else boundary)
         env.update(DARWIN_DRAFT_CUT=cut_point,
                    DARWIN_DRAFT_COUNT=str(counter))
         env.update(GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@invalid",
@@ -1845,7 +1861,8 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
             budget_args = ("--budget", BudgetLedger(journal, str(origin)).create(50_000_000_000, 1024))
         launch = command("swarm", "run", "--task", "Deliver the verified source", "--model", f"deepseek:{fixture.MODEL}",
-                         "--worktree", f"1={assignment}", "--member-engine", "1=darwin", "--draft-check", "1=candidate",
+                         "--worktree", f"1={assignment}", "--member-engine", "1=darwin",
+                         "--draft-check", "1=@all" if multiple_checks else "1=candidate",
                          "--check-base", *budget_args, cut=not context_stop)
         assert counter.read_text().splitlines() == (
             ["original", "incomplete"] if boundary in ("check", "recover-failed", "context-failed") or failed_check
@@ -2010,7 +2027,13 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             assert repair["run"] == failed["run"] and repair["state"] == ("timed_out" if timed_out else "failed")
             assert handoff.get("darwin_host_handoff", False) is host_handoff
             assert any(event.get("darwin_tool_limit") for event in timeline["worker_events"]) is not host_handoff
-            assert passed == result["verified_draft"]
+            delivery = result["verified_draft"]
+            assert passed == {key: value for key, value in delivery.items() if key != "checks"}
+            if multiple_checks:
+                assert [(check["name"], check["state"]) for check in delivery["checks"]] == [
+                    ("candidate", "passed"), ("acceptance", "passed"),
+                ]
+                assert second_counter.read_text().splitlines() == ["original", "incomplete", "verified"]
             assert (origin / "source.txt").read_text() == "original\n"
             return
         if failed_check:

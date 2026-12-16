@@ -11453,6 +11453,12 @@ in a manifest. The worker keeps getting checks after edits, and
 `swarm timeline` shows the base and draft results at their respective
 turn and edit receipts.
 
+With `--draft-check "1=@all"`, the worker gets the outcomes of the
+full pinned profile and named output from the nonpassing checks.
+The profile shares its largest `diagnostic_bytes` allowance across
+those checks for each stream. Use the edit's saved receipt or
+`swarm recover-draft BATCH MEMBER --output` to inspect the diagnostics.
+
 `wairu swarm result BATCH MEMBER` and the AVUI result view show the passing
 check, verified draft, and any measured counts above the worker's summary.
 `wairu swarm status` includes this evidence as `result.verified_draft`.

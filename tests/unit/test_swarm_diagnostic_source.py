@@ -1,11 +1,47 @@
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_draft_checks import _profile_diagnostic_streams, _valid_profile_diagnostics
 from wairu.sessions.swarm_diagnostic_source import (
     collect_diagnostic_source,
     valid_diagnostic_source,
 )
 from wairu.sessions.swarm_worktrees import WorkerCheckout
 from wairu.sessions.worktree_verifiers import read_profile, validate_profile
+
+
+def test_profile_receipt_rejects_misattributed_or_oversized_failure_text():
+    checks = [
+        {"name": "compile", "state": "failed", "exit_code": 1},
+        {"name": "test", "state": "failed", "exit_code": 2},
+        {"name": "lint", "state": "passed", "exit_code": 0},
+    ]
+    names = [check["name"] for check in checks]
+    primary = {"state": "failed", "exit_code": 1, "checks": checks, "stderr": "a" * 64}
+    secondary = {"name": "test", "stderr": "b" * 64}
+    assert _valid_profile_diagnostics(primary, "@all", names, 128)
+    assert _valid_profile_diagnostics({**primary, "additional_diagnostics": [secondary]}, "@all", names, 128)
+
+    for invalid in (
+        [secondary, secondary],
+        [{**secondary, "name": "compile"}],
+        [{**secondary, "name": "lint"}],
+        [{**secondary, "stderr": "é" * 33}],
+    ):
+        assert not _valid_profile_diagnostics({**primary, "additional_diagnostics": invalid}, "@all", names, 128)
+
+
+def test_profile_streams_share_a_small_budget_and_respect_tail_only_checks():
+    outputs = [
+        {"state": "failed", "stderr": "short"},
+        *({"state": "failed", "stderr": "start-" + "é" * 100 + f"-end-{i}"} for i in range(7)),
+        {"state": "passed", "stdout": "unused"},
+    ]
+    checks = [{"diagnostic_head_bytes": 0}] * len(outputs)
+    previews = _profile_diagnostic_streams(outputs, checks, 128)
+    assert previews[0] == {"stderr": "short"} and previews[-1] == {}
+    assert sum(len(item.get("stderr", "").encode()) for item in previews) <= 128
+    assert all(preview["stderr"].endswith(f"-end-{i}") and preview["stderr_truncated"]
+               and "start" not in preview["stderr"] for i, preview in enumerate(previews[1:-1]))
 
 
 def test_new_profiles_pin_default_source_excerpts_and_keep_legacy_profiles(tmp_path):
