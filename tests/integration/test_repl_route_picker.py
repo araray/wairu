@@ -955,6 +955,10 @@ async def test_session_key_reaches_the_installed_http_adapter(tmp_path, monkeypa
             client = session._llmcore
             if gateway:
                 assert credentials.compatible_provider_needs_key(client.get_provider(name))
+                from wairu.cli.commands.print_cmd import _create_llmcore
+
+                with pytest.raises(credentials.ProviderStartupError, match="needs its own API key"):
+                    await _create_llmcore(config, name, model)
                 command = f"/provider {name}"
             elif selection == "auth":
                 assert client is None

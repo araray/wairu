@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from functools import partial
 
 from wairu.config import load_default_config
+from wairu.credentials import ProviderStartupError
 from wairu.sessions.council import (
     LEGACY_COUNCIL_PARALLEL,
     CouncilRosterChanged,
@@ -40,6 +41,7 @@ from wairu.sessions.workflow_parent import workflow_effect
 from wairu.sessions.worktree_advice import reviewer_prompts_digest
 
 COUNCIL_BUDGET_WAIT = "council_budget_wait"
+COUNCIL_CLIENT_UNAVAILABLE = "council_client_unavailable"
 COUNCIL_UNCONFIRMED = "council_request_unconfirmed"
 
 
@@ -59,6 +61,11 @@ def waiting_council_budget(record):
 
 
 def validate_council_recovery(service, reason):
+    if service["through_seq"] == 0 and (
+        reason != COUNCIL_CLIENT_UNAVAILABLE or service.keys() != {"council", "through_seq", "unconfirmed"}
+        or service["unconfirmed"] != []
+    ):
+        raise ValueError("Unopened Workflow Council cannot have child receipts")
     unconfirmed = service.get("unconfirmed", [])
     if not isinstance(unconfirmed, list):
         raise ValueError("Invalid pending Workflow Council requests")
@@ -349,19 +356,26 @@ async def run_council(
                                 if (resumed.events[-1]["kind"] != "council.closed"
                                         and not resumed.unconfirmed() and not resumed.undispatched_retry):
                                     await drive(client, None, previous=resumed, retry_unknown_at=None, retry_request=None)
-        except (CouncilRosterChanged, AdviceReplayConflict, LLMCoreError) as exc:
+        except (CouncilRosterChanged, AdviceReplayConflict, LLMCoreError, ProviderStartupError) as exc:
             if isinstance(exc, AdviceReplayConflict):
                 reason = "council_phase_changed"
             elif isinstance(exc, CouncilRosterChanged):
                 reason = "council_roster_changed"
             else:
-                reason = "council_client_unavailable"
+                reason = COUNCIL_CLIENT_UNAVAILABLE
             saved = await asyncio.to_thread(_load, writer, effect)
             if saved is not None:
                 if saved.events[-1]["kind"] == "council.closed":
                     return _result(saved, recovered=True, require_recommendation=required)
                 authorized = await asyncio.to_thread(saved.unadmitted_workflow_retry)
                 return await asyncio.to_thread(_pending, saved, saved.unconfirmed(), authorized=authorized, reason=reason)
+            if isinstance(exc, ProviderStartupError):
+                return {
+                    "state": "running",
+                    "recovery_pending": True,
+                    "reason": reason,
+                    "service": {"council": call_id, "through_seq": 0, "unconfirmed": []},
+                }
             return {
                 "state": "failed",
                 "reason": reason,

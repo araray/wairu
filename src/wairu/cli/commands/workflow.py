@@ -137,11 +137,12 @@ async def _model_client(config_path: Path | None, instance: str, model: str):
     from llmcore.exceptions import LLMCoreError
 
     from wairu.cli.commands.print_cmd import _create_llmcore
+    from wairu.credentials import ProviderStartupError
 
     try:
         client = await _create_llmcore(config_path, instance, model)
     except LLMCoreError as exc:
-        raise ValueError("The workflow model client could not be initialized") from exc
+        raise ProviderStartupError("The workflow model client could not be initialized") from exc
     try:
         yield client
     finally:

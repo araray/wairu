@@ -824,7 +824,9 @@ def compatible_provider_needs_key(instance) -> bool:
 
 def require_compatible_provider_key(instance) -> None:
     if compatible_provider_needs_key(instance):
-        raise ValueError("This endpoint needs its own API key. Check /auth and reopen Wairu if the key was just saved.")
+        raise ProviderStartupError(
+            "This endpoint needs its own API key. Check /auth and reopen Wairu if the key was just saved."
+        )
 
 
 def _has_authenticated_client(session, name: str) -> bool:

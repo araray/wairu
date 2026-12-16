@@ -464,7 +464,7 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
                 REVIEW: ("batch", "generation"), COUNCIL: ("council", "through_seq"), ASK: ("call_id", "attempt_number"),
             }[tool]
             if (service.get(child) != record.get("call_id") or type(service.get(sequence)) is not int
-                    or service[sequence] < 1):
+                    or service[sequence] < (0 if tool == COUNCIL else 1)):
                 raise ValueError("Workflow recovery differs from its original child")
             if tool == COUNCIL:
                 validate_council_recovery(service, body["reason"])

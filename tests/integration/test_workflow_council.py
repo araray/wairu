@@ -907,10 +907,12 @@ def test_workflow_council_keeps_the_approved_decision_and_output_policy(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
-def test_scheduled_council_recovers_an_affordable_voter_while_its_peer_waits(tmp_path):
+@pytest.mark.parametrize("key_loss", [None, "before-opening", "after-queue-recovery"],
+                         ids=["available", "missing-at-opening", "missing-at-recovery"])
+def test_scheduled_council_recovers_an_affordable_voter_while_its_peer_waits(tmp_path, key_loss):
     from benchmarks import replacement as fixture
     from llmcore.routing.reservations import SpendQuote
-    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.journal import SessionJournal, UnknownJournalStream
     from wairu.sessions.schedule_rules import format_due
     from wairu.sessions.spending import BudgetLedger
     from wairu.sessions.workflow_schedules import WorkflowSchedules
@@ -952,6 +954,8 @@ def test_scheduled_council_recovers_an_affordable_voter_while_its_peer_waits(tmp
             seats = [f"{name}=deepseek:{model}" for name, model in models.items()]
             profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n'
                           f'[wairu.council.presets.release]\nrevision=1\nseats={json.dumps(seats)}\n')
+        working_profile = config.read_text()
+        missing_key_profile = working_profile.replace(f'api_key="{fixture.KEY}"\n', "")
 
         def cli(*args, expected=0, cut=None):
             child = {**env, **({"COUNCIL_CUT": cut} if cut else {})}
@@ -971,7 +975,31 @@ def test_scheduled_council_recovers_an_affordable_voter_while_its_peer_waits(tmp
         vote = offered["steps"]["vote"]
         child = vote["call_id"]
         cli("workflow", "decide", run, vote["approval"], "approve")
-        unfunded = cli(*worker)
+
+        def fail_startup(through_seq):
+            config.write_text(missing_key_profile)
+            blocked = cli(*worker)
+            pending = blocked["steps"]["vote"]
+            assert pending.get("reason") == "council_client_unavailable", blocked.get("worker", pending.get("reason"))
+            assert blocked["id"] == run and blocked["state"] == "recovery_pending"
+            assert pending["approval"] == vote["approval"]
+            assert pending["service"]["council"] == child and pending["service"]["through_seq"] == through_seq
+            assert pending["service"]["unconfirmed"] == []
+            assert blocked["steps"]["record"]["state"] == "pending" and not script.requests
+            assert schedules.due(int(time.time())) == []
+            watch = cli("workflow", "watch", run, "--step", "vote", "--once", "--json")["steps"][0]
+            assert watch["recovery_pending"] and watch["reason"] == pending["reason"]
+            assert ("child" in watch) == bool(through_seq)
+            config.write_text(working_profile)
+            return pending["service"]
+
+        if key_loss == "before-opening":
+            fail_startup(0)
+            with pytest.raises(UnknownJournalStream):
+                list(journal.replay(str(workspace), "council", child))
+            unfunded = cli("workflow", "run", run, expected=1)
+        else:
+            unfunded = cli(*worker)
         assert unfunded["state"] == "recovery_pending" and unfunded["steps"]["record"]["state"] == "pending"
         waiting = unfunded["steps"]["vote"]["service"]["budget_waiting"]
         cheap, expensive = sorted(waiting, key=lambda row: row["denial"]["required_nusd"])
@@ -996,7 +1024,12 @@ def test_scheduled_council_recovers_an_affordable_voter_while_its_peer_waits(tmp
         assert recovery["body"]["requests"] == [
             {key: value for key, value in parked_by_name[cheap["seat"]].items() if key != "denial"},
         ]
-        partial = cli(*worker)
+        if key_loss == "after-queue-recovery":
+            unavailable = fail_startup(recovery["seq"])
+            assert {row["seat"]: row for row in unavailable["budget_waiting"]} == parked_by_name
+            partial = cli("workflow", "run", run, expected=1)
+        else:
+            partial = cli(*worker)
         partial_vote = partial["steps"]["vote"]
         assert partial["id"] == run and partial_vote["reason"] == "council_budget_wait"
         assert partial_vote["service"]["unconfirmed"] == []

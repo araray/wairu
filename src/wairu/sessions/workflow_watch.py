@@ -16,7 +16,7 @@ from wairu.sessions.swarm_trace_watch import SwarmTraceWatch
 from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
 from wairu.sessions.trace_catalog import workflow_model_captures_in
 from wairu.sessions.workflow_council_binding import council_workflow_receipts
-from wairu.sessions.workflow_councils import COUNCIL_BUDGET_WAIT, COUNCIL_UNCONFIRMED
+from wairu.sessions.workflow_councils import COUNCIL_BUDGET_WAIT, COUNCIL_CLIENT_UNAVAILABLE, COUNCIL_UNCONFIRMED
 from wairu.sessions.workflow_model_recovery import MODEL_BUDGET_WAIT, MODEL_RUNTIME_BLOCKS
 from wairu.sessions.workflow_model_observation import (
     format_workflow_model_activity,
@@ -213,7 +213,8 @@ def workflow_runtime_notice(reason):
         "council_roster_changed": "Approved Council roster changed. Restore it and run this workflow again.",
         "council_phase_changed": "Council phase input or verified reply changed. Inspect the saved Council before retrying.",
         "swarm_client_unavailable": "The Swarm client is unavailable. Restore it and run this workflow again.",
-        "council_client_unavailable": "The Council client is unavailable. Restore it and run this workflow again.",
+        COUNCIL_CLIENT_UNAVAILABLE: "The Council client is unavailable. Restore the approved provider's credentials or "
+                                   "configuration, then run this workflow again.",
         "swarm_store_changed": "Approved Swarm session storage changed. Restore it and run this workflow again.",
         "swarm_policy_changed": "Approved Swarm policy changed. Restore it and run this workflow again.",
         "swarm_recovery_blocked": "Swarm recovery is blocked. Check the batch status before running this workflow again.",
