@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 from tests.integration.test_coding_recovery import install_coding_provider
@@ -95,7 +96,8 @@ def _command(args, *, error=None):
 
     result = CliRunner().invoke(app, args)
     if error:
-        assert result.exit_code == 2 and error in result.output, (result.output, result.exception)
+        diagnostic = " ".join(Text.from_ansi(result.output).plain.replace("│", " ").split())
+        assert result.exit_code == 2 and error in diagnostic, (diagnostic, result.exception)
         return
     assert result.exit_code == 0, (result.output, result.exception)
     return json.loads(result.stdout)
