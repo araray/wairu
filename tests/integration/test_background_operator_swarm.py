@@ -2643,7 +2643,7 @@ main()
         assert len(script.requests) == 3 and not script.failures
 
 
-@pytest.mark.parametrize("backend", ["classic", "avui", "native-tool", "native-cut"])
+@pytest.mark.parametrize("backend", ["classic", "avui", "native-tool", "native-cut-before-commit", "native-cut"])
 def test_background_swarm_closes_saved_results_from_owning_chat(tmp_path, monkeypatch, backend):
     if backend == "avui":
         pytest.importorskip("avui")
@@ -2656,20 +2656,41 @@ def test_background_swarm_closes_saved_results_from_owning_chat(tmp_path, monkey
 import os
 import signal
 from wairu.cli.main import main
+from wairu.sessions import swarm_offline_settlement
+from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_receipts import SwarmReceipts
 
-original = SwarmReceipts.record
+def stop():
+    os.kill(os.getpid(), signal.SIGKILL)
 
-async def cut(self, command, kind, body, **kwargs):
-    close_first = os.environ.get("FIXTURE_AFTER_BATCH_CLOSE") == "1"
-    if kind == "batch.closed" and not close_first:
-        os.kill(os.getpid(), signal.SIGKILL)
-    sequence = await original(self, command, kind, body, **kwargs)
-    if kind == "batch.closed" and close_first:
-        os.kill(os.getpid(), signal.SIGKILL)
-    return sequence
+boundary = os.environ.get("FIXTURE_SWARM_CLOSE")
+if boundary == "before-commit":
+    original_append = SessionJournal.append_in_transaction
 
-SwarmReceipts.record = cut
+    def cut_before_commit(self, db, **event):
+        sequence = original_append(self, db, **event)
+        if event["kind"] == "batch.closed":
+            stop()
+        return sequence
+
+    SessionJournal.append_in_transaction = cut_before_commit
+elif boundary == "after-commit":
+    original_close = swarm_offline_settlement.commit_offline_swarm_settlement
+
+    def cut_after_commit(*args):
+        original_close(*args)
+        stop()
+
+    swarm_offline_settlement.commit_offline_swarm_settlement = cut_after_commit
+else:
+    original_record = SwarmReceipts.record
+
+    async def cut_before_online_close(self, command, kind, body, **kwargs):
+        if kind == "batch.closed":
+            stop()
+        return await original_record(self, command, kind, body, **kwargs)
+
+    SwarmReceipts.record = cut_before_online_close
 main()
 """
 
@@ -2720,9 +2741,10 @@ main()
 
     entry = str(Path(sys.executable).with_name("wairu"))
     command = [entry, *flags[:2], "run", "--engine", "lite", "--session", "owner"]
-    if backend in {"native-tool", "native-cut"}:
+    interrupted_close = backend in {"native-cut-before-commit", "native-cut"}
+    if backend == "native-tool" or interrupted_close:
         unexpected_feedback = []
-        if backend == "native-cut":
+        if interrupted_close:
             with pytest.raises(JobError, match="in this scope"):
                 asyncio.run(wait_for_swarm(journal, outsider.jobs, job_id, [2], 0, settle_ready=True))
             interrupted = asyncio.run(wait_for_swarm(
@@ -2757,9 +2779,10 @@ main()
                              f'default_model="{replacement.MODEL}"\n')
             command.extend(["--no-tui", "--record-turns", "--provider", "parent", "--model", replacement.MODEL])
             prompt = b"Recover the saved review results.\r"
-            if backend == "native-cut":
+            if interrupted_close:
                 cut_command = [sys.executable, "-P", "-c", host, *command[1:]]
-                cut_env = {**env, "FIXTURE_AFTER_BATCH_CLOSE": "1"}
+                boundary = "after-commit" if backend == "native-cut" else "before-commit"
+                cut_env = {**env, "FIXTURE_SWARM_CLOSE": boundary}
                 with Peer(cut_command, cut_env, workspace, 75, tmp_path / "settlement-cut.log") as peer:
                     peer.terminal(b"wairu [")
                     peer.send(prompt)
@@ -2769,7 +2792,11 @@ main()
                 [effect] = [event for event in events if event["kind"] == "effect.started"]
                 assert effect["body"]["call_id"] == "settle-review" and "job_wait_until" in effect["body"]["proof"]
                 assert not any(event["kind"] == "tool.result" for event in events)
-                assert read_swarm(journal, str(workspace), batch)["through_seq"] == before["through_seq"] + 1
+                after_cut = read_swarm(journal, str(workspace), batch)
+                if boundary == "after-commit":
+                    assert after_cut["state"] == "completed" and after_cut["through_seq"] == before["through_seq"] + 1
+                else:
+                    assert after_cut == before
                 assert len(parent.requests) == 1
                 command.extend(("--resume-turn", turn["id"]))
             with Peer(command, env, workspace, 75, tmp_path / "settlement-native.log") as peer:
