@@ -49,7 +49,6 @@ def _guarded_chat() -> bool:
     require_guarded_chat(LLMCore, stream=True, scheduled=True)
     return (
         LLMCore.supports_guarded_chat_pools
-        and LLMCore.supports_optional_default_provider
         and LLMCore.supports_scheduled_recorded_streams
         and LLMCore.supports_saved_guarded_streams
         and LLMCore.supports_guarded_context_recovery
@@ -59,6 +58,13 @@ def _guarded_chat() -> bool:
         and callable(LLMCore.preview_chat_destination)
         and callable(LLMCore.get_saved_chat_completion)
     )
+
+
+def _pool_bootstrap_without_default() -> bool:
+    from llmcore.api import LLMCore
+
+    return (getattr(LLMCore, "supports_optional_default_provider", False) is True
+            and "require_default_provider" in signature(LLMCore.create).parameters)
 
 
 def _native_sdk() -> bool:
@@ -352,6 +358,7 @@ def preview_report(*, editable: bool = False, index_evidence: bool = False) -> d
         "published_personas": _published_personas,
         "atomic_runtime_runes": _runtime_runes,
         "guarded_chat": _guarded_chat,
+        "pool_bootstrap_without_default": _pool_bootstrap_without_default,
         "private_provider_loading": _private_provider_loading,
         "native_tool_proposal_validation": _tool_proposal_validation,
         "recorded_tool_feedback": _recorded_tool_feedback,
