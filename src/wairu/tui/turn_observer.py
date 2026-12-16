@@ -1445,7 +1445,9 @@ class TurnObserver:
         except OSError as exc:
             self.unconfirmed_archive = turn_id, at
             raise ValueError(_ARCHIVE_REPLY_UNAVAILABLE) from exc
-        if (archived.get("turn_id"), archived.get("reviewed_at"), archived.get("state")) != (turn_id, at, "archived"):
+        if not isinstance(archived, dict) or (
+            archived.get("turn_id"), archived.get("reviewed_at"), archived.get("state"),
+        ) != (turn_id, at, "archived"):
             self.unconfirmed_archive = turn_id, at
             raise ValueError("Archive receipt does not match the original request")
         self._show_archived(archived)
@@ -1455,13 +1457,17 @@ class TurnObserver:
             return
         turn_id, at = self.unconfirmed_archive
         archived = await client.inspect_archive(turn_id)
-        if (archived and archived.get("state") == "archived"
+        if (not self.action and self.unconfirmed_archive == (turn_id, at)
+                and isinstance(archived, dict) and archived.get("state") == "archived"
                 and (archived.get("turn_id"), archived.get("reviewed_at")) == (turn_id, at)):
             self._show_archived(archived)
 
     def _show_archived(self, archived):
-        self.archive_review = None
-        self.unconfirmed_archive = None
+        coordinates = archived["turn_id"], archived["reviewed_at"]
+        if self.archive_review == coordinates:
+            self.archive_review = None
+        if self.unconfirmed_archive == coordinates:
+            self.unconfirmed_archive = None
         self.model.append_block(TranscriptRole.SYSTEM, describe_archive(archived), int(datetime.now().timestamp() * 1000))
 
     async def _refresh_question(self, client, *, reconnect=False):

@@ -3537,6 +3537,35 @@ def test_attached_avui_edits_with_the_local_editor(tmp_path):
     )
 
 
+async def test_recovered_archive_receipt_keeps_the_next_review(tmp_path):
+    from wairu.tui.turn_observer import TurnObserver
+
+    backend = HeadlessBackend(HeadlessConfig(Size(80, 24)))
+    observer = TurnObserver("unused", tmp_path, "anchor", conversation=True, backend=backend)
+    observer.unconfirmed_archive = "original", 17
+    observer.archive_review = "original", 17
+    read_started, release = asyncio.Event(), asyncio.Event()
+
+    async def inspect_archive(turn_id):
+        assert turn_id == "original"
+        read_started.set()
+        await release.wait()
+        return {
+            "turn_id": turn_id, "reviewed_at": 17, "state": "archived", "message_count": 3,
+            "unconfirmed": {"model_step": None, "session_hook": False, "effects": [], "effect_count": 0},
+        }
+
+    client = SimpleNamespace(hello={"capabilities": ["turn.archive.inspect"]}, inspect_archive=inspect_archive)
+    pending = asyncio.create_task(observer._refresh_archive(client))
+    await read_started.wait()
+    observer.archive_review = "next", 5
+    release.set()
+    await pending
+    assert observer.archive_review == ("next", 5)
+    assert observer.unconfirmed_archive is None
+    assert "3 verified pre-turn messages" in observer.model.blocks[-1].content
+
+
 def test_ctrl_c_in_the_external_editor_returns_to_the_original_draft(tmp_path, monkeypatch):
     import os
     import shlex
