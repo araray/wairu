@@ -7,6 +7,7 @@ import sqlite3
 import time
 from pathlib import Path
 
+from wairu.sessions.darwin_edit_gate import terminal_verifier_edit_plan
 from wairu.sessions.foreground_jobs import FOREGROUND_EXIT_STATES, ForegroundCommand
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.local_process import shell_command_argv
@@ -50,10 +51,12 @@ def _valid_hook_binding(hook):
     )
 
 
-def valid_verifier_job(proof, turn, arguments, deadline, *, iteration=None, edit_scope=None):
+def valid_verifier_job(proof, turn, arguments, deadline, *, iteration=None, edit_scope=None, terminal_plan=()):
     edit = _edit_job_binding(edit_scope)
+    terminal_binding = {"terminal_edit_plan_sha256": contract_digest(terminal_plan)} if terminal_plan else {}
     fields = {"id", "timeout_seconds", "output_limit", "pipefail"}
     fields.update(edit)
+    fields.update(terminal_binding)
     if iteration is not None:
         fields.add("iteration")
     return (
@@ -63,6 +66,7 @@ def valid_verifier_job(proof, turn, arguments, deadline, *, iteration=None, edit
         and (iteration is None or (type(proof["iteration"]) is int and proof["iteration"] == iteration
                                    and iteration >= (0 if edit else 1)))
         and all(proof[key] == value for key, value in edit.items())
+        and all(proof[key] == value for key, value in terminal_binding.items())
         and proof["id"] == _verifier_job_id(turn, iteration, edit)
         and type(proof["output_limit"]) is int and proof["output_limit"] >= 0
         and type(proof["pipefail"]) is bool
@@ -90,6 +94,12 @@ class DarwinVerifierJob:
             ):
                 raise ValueError("The verifier job no longer matches its approved edit images.")
             self.candidate, self.edit_plan = scope
+        elif "terminal_edit_plan_sha256" in proof:
+            self.edit_plan = terminal_verifier_edit_plan(recording)
+            if not self.edit_plan or not valid_verifier_job(
+                proof, writer.id, self.arguments, recording.opening.get("deadline"), terminal_plan=self.edit_plan,
+            ):
+                raise ValueError("The verifier job no longer matches its approved edit images.")
         self.jobs = ProcessJobs(writer.journal, writer.workspace, writer.parent or f"headless-{writer.id}")
         self.foreground = ForegroundCommand(
             self.jobs, proof["id"], writer.id, proof["output_limit"],
@@ -124,10 +134,12 @@ class DarwinVerifierJob:
             if scope is None or iteration is None:
                 raise ValueError("The required verifier has no confirmed named edit plan.")
             edit = _edit_job_binding(scope)
+        terminal_plan = terminal_verifier_edit_plan(recording) if iteration is None else []
         proof = {
             "id": _verifier_job_id(writer.id, iteration, edit), **edit, **hook_bindings,
             "timeout_seconds": arguments.get("timeout", shell.timeout),
             "output_limit": shell.max_output, "pipefail": shell.pipefail,
+            **({"terminal_edit_plan_sha256": contract_digest(terminal_plan)} if terminal_plan else {}),
         }
         if iteration is not None:
             proof["iteration"] = iteration
@@ -242,7 +254,7 @@ class DarwinVerifierJob:
         return payload
 
     def _edit_observations(self):
-        digest = self.proof["edit_plan_sha256"]
+        digest = self.foreground.verifier_edit_plan_sha256
         state = self.jobs.foreground(self.proof["id"], self.foreground.turn_id, verifier_edit_plan_sha256=digest)
         observations = state["verifier_edit_inputs"]
         if not valid_supervisor_edit_observations(self.edit_plan, observations, digest):

@@ -20,6 +20,7 @@ from wairu.sessions.darwin_attempts import (
     phase_input_limit,
     read_fly_attempts,
 )
+from wairu.sessions.darwin_edit_gate import terminal_verifier_edit_images, terminal_verifier_edit_plan
 from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
@@ -39,6 +40,7 @@ from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED, approval_
 from wairu.sessions.darwin_tool_lineage import DarwinToolLineage
 from wairu.sessions.fly_checkpoint import FLY_DARWIN_ROUTE, FlyDarwinRoute
 from wairu.sessions.journal import JournalConflict, JournalWriter, UninitializedJournal, contract_digest, default_journal
+from wairu.sessions.required_edits import observe_edit_images, validate_final_verifier_edits
 from wairu.sessions.trace_provider import valid_native_input
 from wairu.sessions.turn_pausing import DARWIN_PAUSED, DARWIN_PAUSED_EVENT, DARWIN_RESUMED, DARWIN_RESUMED_EVENT, SHARED_DARWIN_PAUSE
 
@@ -409,6 +411,10 @@ class DarwinRecording:
                 body["supervise_required_check"] is not True or not body.get("verifier_arguments")
             ):
                 raise ValueError("Darwin verifier supervision requires a recorded verifier.")
+            if "observe_required_check_edits" in body and (
+                body["observe_required_check_edits"] is not True or not body.get("verifier_arguments")
+            ):
+                raise ValueError("Darwin edit verification requires a recorded verifier.")
             if (route := FlyDarwinRoute.from_extra(body)) is None:
                 raise ValueError("The Darwin turn has no saved route.")
             if version in _GUARDED_VERSIONS:
@@ -686,6 +692,14 @@ class DarwinRecording:
                     or ("structured_response" in body) != ("structured_response" in settled)
                 ):
                     raise ValueError("Darwin completion differs from the recorded schema outcome.")
+                if ("required_check_final_inputs" in body
+                        or (self.opening.get("observe_required_check_edits") and self.extra.get("terminal_verified"))):
+                    report, images = self._terminal_verifier_completion_inputs()
+                    observations = body.get("required_check_final_inputs")
+                    if "required_check_final_inputs" in body and not isinstance(observations, list):
+                        raise ValueError("Closing Darwin verifier observations must be a list.")
+                    if body.get("required_check") != validate_final_verifier_edits(report, images, observations):
+                        raise ValueError("Darwin completion differs from the recorded verifier outcome.")
                 self.completed = body
             elif kind == "darwin.abandoned" and self.writer.category == INTERACTIVE_DARWIN_RECORDING:
                 self.abandoned = True
@@ -746,7 +760,7 @@ class DarwinRecording:
                 and effect.get("evidence", {}).get("revision") == image["after"]):
             self.file_edit_receipts[effect["id"]] = ((image,), effect["state"])
             self.file_edit_sequences[effect["id"]] = sequence
-        elif self.repl_grouped_patches and effect.get("patch_files"):
+        elif self.workspace_grouped_patches and effect.get("patch_files"):
             from wairu.sessions.darwin_effects import confirmed_grouped_patch
 
             if confirmed_grouped_patch(effect):
@@ -934,6 +948,14 @@ class DarwinRecording:
     async def complete(self, result: dict):
         if self.pending_question:
             raise ValueError("Settle the recorded question before closing Darwin.")
+        report, images = self._terminal_verifier_completion_inputs()
+        if report is not None and self.opening.get("observe_required_check_edits"):
+            result = {**result, "required_check": report}
+        if images:
+            observations = await asyncio.to_thread(observe_edit_images, images)
+            result = {**result, "required_check": validate_final_verifier_edits(report, images, observations),
+                      "required_check_final_inputs": observations}
+        published = result
         if self.opening.get("darwin_steering") == 1:
             result = {**result, "darwin_steering": 1}
         discard = partial(discard_headless_stream_request, turn=self.writer.id) if self.pins_headless_stream_requests else None
@@ -942,6 +964,14 @@ class DarwinRecording:
 
             discard = partial(discard_parent_replies, turn=self.writer.id)
         await self._append("darwin.completed", result, before_insert=discard)
+        return published
+
+    def _terminal_verifier_completion_inputs(self):
+        if not self.extra.get("terminal_verified"):
+            return None, {}
+        report = self.extra.get("check_report")
+        images = terminal_verifier_edit_images(self) if report and report["status"] == "passed" else {}
+        return report, images
 
     async def record_operator_interrupt(self):
         # Reload after draining cancelled writes. A companion may have settled
@@ -1062,6 +1092,7 @@ class DarwinRecording:
         arguments, iteration, scope = self._verifier_job_scope(key)
         if not valid_verifier_job(
             proof, self.writer.id, arguments, self.opening.get("deadline"), iteration=iteration, edit_scope=scope,
+            terminal_plan=terminal_verifier_edit_plan(self) if key == TERMINAL_VERIFIER_JOB else (),
         ):
             raise ValueError("The pre-tool guard does not match the recorded Darwin verifier.")
         hook = {"phase": "pre_tool", "tool": "run_command", "verifier_job": proof["id"]}
@@ -1196,6 +1227,7 @@ class DarwinRecording:
                 raise ValueError("The Darwin verifier job does not match its recorded iteration checkpoint.")
         if not valid_verifier_job(
             body[key], self.writer.id, arguments, self.opening.get("deadline"), iteration=iteration, edit_scope=edit_scope,
+            terminal_plan=terminal_verifier_edit_plan(self) if key == TERMINAL_VERIFIER_JOB else (),
         ):
             raise ValueError("Invalid recorded Darwin verifier job.")
         guard = self.extra.get(VERIFIER_PRE_HOOK)
@@ -1293,7 +1325,7 @@ class DarwinRecording:
             **({"skippable_post_tool_hook": recovery[0]} if (recovery := self._post_tool_hook_recovery()) else {}),
             **({"last_skipped_post_tool_hook": next(reversed(self.skipped_post_tool_hooks.values()))}
                if self.skipped_post_tool_hooks else {}),
-            "required_check": self.extra.get("check_report"),
+            "required_check": (self.completed or {}).get("required_check", self.extra.get("check_report")),
             **({"edit_gate": {"paths": paths, "status": verifier.get("report", {}).get("status", "waiting"),
                              "candidate_sha256": verifier.get("candidate_sha256")}}
                if (paths := self.opening.get("verify_after_edits")) else {}),

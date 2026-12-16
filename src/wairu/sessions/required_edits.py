@@ -117,11 +117,11 @@ def required_edit_completion(turn):
     net_edits = _net_edits(turn, paths)
     if "required_edit_version" not in turn.opened:
         return {"required_edits": _report(paths, net_edits)}
-    observations = _observe_edit_images(net_edits)
+    observations = observe_edit_images(net_edits)
     return {"required_edits": _report(paths, net_edits, observations), "required_edit_observations": observations}
 
 
-def _observe_edit_images(net_edits):
+def observe_edit_images(net_edits):
     images = inspect_native_edits(net_edits)
     return [{"path": path, "result_sequence": seq, "state": image["state"]}
             for (path, (_, seq, _)), image in zip(net_edits.items(), images, strict=True)]
@@ -179,9 +179,14 @@ def verifier_edit_images(turn):
     """Select declared edits, or all latest approved native workspace images."""
     if paths := turn.opened.get("required_edit_paths"):
         return _net_edits(turn, paths)
-    root = Path(turn.workspace)
+    return latest_workspace_edit_images(turn.workspace, native_edit_images(turn))
+
+
+def latest_workspace_edit_images(workspace, receipts):
+    """Index the latest approved image per workspace path in receipt order."""
+    root = Path(workspace)
     images = {}
-    for image, sequence, size in native_edit_images(turn):
+    for image, sequence, size in receipts:
         path = Path(image["path"])
         if path.is_relative_to(root) and _valid_edit_path(relative := path.relative_to(root).as_posix()):
             images[relative] = image, sequence, size
@@ -189,7 +194,7 @@ def verifier_edit_images(turn):
 
 
 def observe_verifier_edits(turn):
-    return _observe_edit_images(verifier_edit_images(turn))
+    return observe_edit_images(verifier_edit_images(turn))
 
 
 def verifier_edit_plan(turn):
@@ -238,7 +243,7 @@ def observe_verifier_edit_plan(workspace, plan):
                 or any(value is not None and (type(value) is not int or value < 0) for value in numeric_limits)):
             raise ValueError("Invalid approved verifier edit image")
         edits[path] = ({**row, "path": str(target)}, sequence, row["size"])
-    return _observe_edit_images(edits)
+    return observe_edit_images(edits)
 
 
 def validate_verifier_edit_observation(turn, kind, body):
@@ -276,11 +281,14 @@ def final_check_edit_images(turn, report):
 
 def observe_final_check_edits(turn, report):
     images = final_check_edit_images(turn, report)
-    return _observe_edit_images(images) if images else None
+    return observe_edit_images(images) if images else None
 
 
 def validate_final_check_edits(turn, report, observations):
-    images = final_check_edit_images(turn, report)
+    return validate_final_verifier_edits(report, final_check_edit_images(turn, report), observations)
+
+
+def validate_final_verifier_edits(report, images, observations):
     if not images and observations is None:
         return report
     if not images or not _valid_edit_observations(images, observations):

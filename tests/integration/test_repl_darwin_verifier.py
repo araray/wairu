@@ -225,7 +225,8 @@ repl_max_iterations = 2
     assert timeline["updates"][-1]["calls"] == [final["call"]] and timeline["unassigned_activity"] == 0
 
 
-def test_recorded_avui_adopts_the_supervised_darwin_verifier_after_exit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("drift", [False, True], ids=["without-edits", "changed-edit"])
+def test_recorded_avui_adopts_the_supervised_darwin_verifier_after_exit(tmp_path, monkeypatch, drift):
     pytest.importorskip("avui")
     from tests.integration.test_recorded_darwin import hold_verifier_job_checkpoint, profile_for
 
@@ -235,39 +236,70 @@ def test_recorded_avui_adopts_the_supervised_darwin_verifier_after_exit(tmp_path
     entry = Path(sys.executable).with_name("wairu")
     workspace = tmp_path / "checkout"
     workspace.mkdir()
+    target = workspace / "candidate.txt"
+    if drift:
+        target.write_text("BEFORE\n")
     ledger, barrier = tmp_path / "verification", tmp_path / "checkpoint"
     (workspace / "verify.py").write_text(
         "from pathlib import Path\n"
         f"with Path({str(ledger)!r}).open('a') as out: print('verified', file=out)\n"
+        + ("assert Path('candidate.txt').read_text() == 'AFTER\\n'\n" if drift else "")
     )
     provider = Script()
-    provider.answer = lambda body: ("1. Answer the fixture." if "strategic planning agent" in json.dumps(body)
-                                    else "Final Answer: The recovered terminal answer.")
+    edited = False
+
+    def answer(body):
+        nonlocal edited
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Edit the fixture.\n2. Answer." if drift else "1. Answer the fixture."
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: yes\nPROGRESS: 1.0"
+        if drift and body.get("tools") and not edited:
+            edited = True
+            return "edit", "patch_file", {"path": target.name, "old_string": "BEFORE", "new_string": "AFTER"}
+        return "Final Answer: The recovered terminal answer."
+
+    provider.answer = answer
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 3\n")
         options = ["--config", str(profile), "run", "--engine", "darwin", "--session", "recover-job", "--tui-backend", "avui"]
         command = shlex.join([sys.executable, "-B", "verify.py"])
-        with Peer([*hold_verifier_job_checkpoint(barrier), *options, "--require-check", command],
+        launcher = hold_verifier_job_checkpoint(barrier)
+        launcher[1] = "-B"
+        with Peer([*launcher, *options, "--require-check", command],
                   env, workspace, 55, tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Answer the fixture and run its check.\r")
-            peer.terminal(b"/allow 1")
+            number = 1
+            if drift:
+                peer.terminal(b"/allow 1")
+                assert target.read_text() == "BEFORE\n"
+                peer.send(b"/allow 1\r")
+                number += 1
+            peer.terminal(f"/allow {number}".encode())
             assert not ledger.exists()
-            peer.send(b"/allow 1\r")
+            peer.send(f"/allow {number}\r".encode())
             while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
                 time.sleep(0.05)
             assert barrier.is_file()
             peer.kill()
         attempts = len(provider.requests)
+        if drift:
+            assert target.read_text() == "AFTER\n"
+            target.write_text("CHANGED\n")
         profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
         with Peer([str(entry), *options], env, workspace, 55, tmp_path / "recovered.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/recovery\r")
             peer.terminal(b"Required verifier job")
             peer.send(b"/resume-turn\r")
-            peer.terminal(b"Required shell check passed")
+            expected = b"Required shell check superseded" if drift else b"Required shell check passed"
+            assert peer.terminal(expected, b"Required shell check passed") == expected
             peer.terminal(b"The recovered terminal answer.")
             peer.send(b"/quit --after-turn\r")
             assert peer.process.wait(timeout=10) == 0

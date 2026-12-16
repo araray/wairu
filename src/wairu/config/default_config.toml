@@ -393,8 +393,8 @@ interactive_native_response_repair = false
 # Finish with a summary after a passing required check in a reserved-check turn.
 # finish_after_check = true
 
-# On new recorded Lite turns, bind the required check to approved native
-# workspace edit images and recheck them before publishing success.
+# Bind recorded Lite checks and recorded Darwin final checks to approved
+# native workspace edit images. Recheck them before publishing success.
 # Explicit --require-edit paths keep their existing execution-time checks.
 # observe_required_check_edits = true
 

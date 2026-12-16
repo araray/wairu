@@ -811,7 +811,9 @@ def print_command(
         policy_tools = sorted(parse_allowed_tools(allowed_tools)) if allowed_tools is not None else None
         try:
             verifier_supervision = (
-                verifier_supervision_fields(protocol_section or {}) if darwin_verifier and resume_turn is None else {}
+                {**verifier_supervision_fields(protocol_section or {}),
+                 **verifier_edit_observation_fields(protocol_section or {})}
+                if darwin_verifier and resume_turn is None else {}
             )
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -2576,7 +2578,7 @@ async def _run_headless_darwin(
                 shell = check.bind_native_shell(tools).handler.__self__
                 await restore_verifier_job(recording, shell=shell, hooks=hooks)
                 if (saved := recording.recover_completion()) is not None:
-                    await recording.complete(saved)
+                    saved = await recording.complete(saved)
                     return True, _emit_headless(saved, output_format, stream)
             result = await run_headless_darwin_turn(
                 llmcore=llmcore,
@@ -2651,7 +2653,7 @@ async def _run_headless_darwin(
     }
     if response or structured is not None:
         if recording is not None:
-            await recording.complete(payload)
+            payload = await recording.complete(payload)
         return True, _emit_headless(payload, output_format, stream)
     if output_format in ("json", "jsonl"):
         payload["error"] = interrupted

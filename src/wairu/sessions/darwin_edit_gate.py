@@ -6,8 +6,27 @@ from pathlib import Path
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.required_edits import (
-    inspect_native_edits, net_native_edits, valid_edit_paths, verifier_edit_plan_for_images,
+    inspect_native_edits, latest_workspace_edit_images, net_native_edits, valid_edit_paths, verifier_edit_plan_for_images,
 )
+
+
+def terminal_verifier_edit_images(recording):
+    """Select successful native edit receipts for the ordinary terminal check."""
+    if (not recording.opening.get("observe_required_check_edits")
+            or recording.opening.get("verify_after_edits")):
+        return {}
+    root = Path(recording.writer.workspace)
+    sequences = recording.file_edit_sequences
+    return latest_workspace_edit_images(root, (
+        ({**image, "path": str(root / image["path"])}, sequences[effect], image.get("size"))
+        for effect, (images, state) in sorted(recording.file_edit_receipts.items(), key=lambda row: sequences[row[0]])
+        if state == "succeeded"
+        for image in images
+    ))
+
+
+def terminal_verifier_edit_plan(recording):
+    return verifier_edit_plan_for_images(terminal_verifier_edit_images(recording))
 
 
 class DarwinEditGate:

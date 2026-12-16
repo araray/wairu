@@ -62,7 +62,8 @@ from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import JournalWriter, contract_digest
 from wairu.sessions.required_check import (
-    EXIT_REQUIRED_CHECK_FAILED, required_check_failed, required_check_summary, verifier_supervision_fields,
+    EXIT_REQUIRED_CHECK_FAILED, required_check_failed, required_check_summary,
+    verifier_edit_observation_fields, verifier_supervision_fields,
 )
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema, response_failure_text
 from wairu.sessions.trace_darwin import BREAKER_LABELS, HOST_STOP_MESSAGES
@@ -433,7 +434,8 @@ async def start_recorded_darwin(
             **({"persona_name": session.active_persona.name} if session.active_persona is not None else {}),
             "effort": effort, "listed_effort": listed_effort, "darwin_config": darwin_config,
             "options": options, "verifier_arguments": verifier.arguments if verifier else None,
-            **(verifier_supervision_fields(session._wairu_config_section("protocol")) if verifier else {}),
+            **(verifier_supervision_fields(protocol) if verifier else {}),
+            **(verifier_edit_observation_fields(protocol) if verifier and not paths else {}),
             "max_model_attempts": limits.max_model_attempts if limits else None,
             **({"local_hook_recovery": True} if getattr(session._hook_runner, "has_post_tool", False) else {}),
             **({"display_prompt": display_prompt} if display_prompt is not None else {}),
@@ -569,7 +571,7 @@ async def _finish_recovered_darwin(session, recording, payload):
     if recording.paused:
         await move_darwin_pause(recording, resume=True)
     try:
-        await recording.complete(payload)
+        payload = await recording.complete(payload)
     except sqlite3.IntegrityError as exc:
         if str(exc) != DARWIN_PAUSE_FENCE:
             raise
@@ -743,7 +745,7 @@ async def _drive(session, manager, recording, route, check) -> str:
             if (recording.response_contract is not None and payload["termination_reason"] == "verified_edits"
                     and not await DarwinEditGate(recording).close_from_pass()):
                 return _UnavailableReply("The verified edit images changed. Inspect the workspace before abandoning the recorded turn.")
-            await recording.complete(payload)
+            payload = await recording.complete(payload)
             exit_code = _completion_exit(payload)
             return await _render(session, recording, payload)
         reason = result.termination_reason

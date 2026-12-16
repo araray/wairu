@@ -1,5 +1,6 @@
 """Run a Darwin verifier through the native shell and approval bridge."""
 
+import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -7,6 +8,7 @@ from uuid import uuid4
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.required_check import ShellTestPolicy, settled_shell_verdict
+from wairu.sessions.required_edits import observe_edit_images
 from wairu.sessions.test_output import (
     CapturedTestTails,
     observed_test_output,
@@ -286,9 +288,12 @@ class DarwinCompletionCheck:
     ) -> str:
         """Save evidence before entering an effect and again at a native exit."""
         from wairu.sessions.darwin_stream import DarwinStop
+        from wairu.sessions.darwin_edit_gate import terminal_verifier_edit_images
         from wairu.sessions.darwin_verifier_job import VERIFIER_PRE_HOOK, verifier_job_key
 
         pending = False
+        images = terminal_verifier_edit_images(recording) if recording is not None and iteration is None else {}
+        direct_inputs = None
 
         async def save(data: dict) -> None:
             try:
@@ -305,17 +310,25 @@ class DarwinCompletionCheck:
             })
 
         async def admit_effect(job: dict | None) -> None:
-            nonlocal pending
+            nonlocal pending, direct_inputs
             admission = {"pending_verifier": True}
             if job is not None:
                 admission[verifier_job_key(iteration, edit="candidate_sha256" in job)] = job
                 if iteration is not None:
                     admission["check_report"] = dict(self.report)
+            elif images:
+                direct_inputs = await asyncio.to_thread(observe_edit_images, images)
             await save(admission)
             pending = True
 
         async def record_exit(outcome: dict, feedback: str) -> None:
             # Persist before observational hooks or result callbacks can interrupt the turn.
+            if direct_inputs is not None and self.report["status"] == "passed":
+                after = await asyncio.to_thread(observe_edit_images, images)
+                paths = sorted({row["path"] for row in (*direct_inputs, *after) if row["state"] != "after"})
+                if paths:
+                    self.report.update(status="superseded", unconfirmed_edit_inputs=paths)
+                    outcome = {**outcome, "ok": False}
             await save_verdict(feedback, [*tool_calls, outcome])
 
         if (recording is not None and recording.opening.get("supervise_required_check") is True

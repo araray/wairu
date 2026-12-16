@@ -14071,10 +14071,18 @@ finishes, Wairu runs the native shell verifier in the launch directory
 with normal approval, moderation and hooks. The verifier uses the
 remaining cycle time and the configured shell timeout. It uses no extra
 Darwin model request. When the model answered, a failed, denied,
-inconsistent or missing verifier yields exit code 9. The `required_check`
+inconsistent, superseded or missing verifier yields exit code 9. The `required_check`
 result reports the observed shell outcome. Use `--trace-file` to retain
 the tool timing and approval evidence. Add `--record-turn` to keep the
 Darwin turn in the local journal.
+
+Recorded Darwin verifies approved native edit revisions at shell execution
+and again before saving the final answer. This applies to headless checks
+and recorded terminal checks selected with `/verify`. A mismatch reports
+`superseded` with the affected paths and preserves the shell exit. If the
+host restarts after the shell exits, Wairu uses the original execution.
+`[wairu.protocol] observe_required_check_edits = false` disables automatic
+edit tracking for new turns.
 
 Recorded Darwin turns supervise approved local final checks and configured
 early checkpoints. A configured pre-tool guard keeps its own receipt.

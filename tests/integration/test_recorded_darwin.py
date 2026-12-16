@@ -767,6 +767,96 @@ def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, b
     assert ledger.read_text() == "verified\n"
 
 
+@pytest.mark.parametrize("scenario", [
+    "supervised-exit", "direct-exit", "restored-after-shell", "direct-restored", "grouped", "unchanged", "opt-out",
+])
+def test_recorded_terminal_verifier_retains_its_native_edit_revisions(tmp_path, scenario):
+    from wairu.plugins.text_edits import byte_revision
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "candidate.txt"
+    target.write_text("BEFORE\n")
+    companion = workspace / "companion.txt"
+    if scenario == "grouped":
+        companion.write_text("BEFORE\n")
+    restored = scenario in {"restored-after-shell", "direct-restored"}
+    direct = scenario in {"direct-exit", "direct-restored"}
+    ledger, barrier = (tmp_path / name for name in ("verification", "checkpoint"))
+    (workspace / "verify.py").write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(ledger)!r}).open('a') as out: print('started', file=out)\n"
+        "assert Path('candidate.txt').read_text() == 'AFTER\\n'\n"
+        + ("assert Path('companion.txt').read_text() == 'AFTER\\n'\n" if scenario == "grouped" else "")
+        + ("Path('candidate.txt').write_text('CHANGED\\n')\n" if restored else "")
+    )
+    command = shlex.join([sys.executable, "-B", "verify.py"])
+    provider = Script()
+    edited = False
+
+    def answer(body):
+        nonlocal edited
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Edit the fixture.\n2. Report the edit."
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: yes\nPROGRESS: 1.0"
+        if body.get("tools") and not edited:
+            edited = True
+            if scenario == "grouped":
+                return "native-group", "patch_files", {"files": [
+                    {"path": path.name, "expected_revision": byte_revision(path.read_bytes()),
+                     "edits": [{"old": "BEFORE", "new": "AFTER"}]}
+                    for path in (target, companion)
+                ]}
+            return "native-edit", "patch_file", {"path": target.name, "old_string": "BEFORE", "new_string": "AFTER"}
+        return "Final Answer: The approved edit is ready."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        setting = "supervise_required_check=false" if direct else (
+            "observe_required_check_edits=false" if scenario == "opt-out" else None
+        )
+        if setting:
+            profile.write_text(profile.read_text().replace("[wairu.protocol]\n", f"[wairu.protocol]\n{setting}\n"))
+        cli = hold_after_shell_exit(barrier) if direct else hold_verifier_job_checkpoint(barrier)
+        if cli[1] == "-IB":
+            cli[1] = "-B"
+        turn = cut(workspace, env, profile, [
+            "--engine", "darwin", "--record-turn", "--output-format", "jsonl",
+            "--allowed-tools", "patch_files,run_command" if scenario == "grouped" else "patch_file,run_command",
+            "--require-check", command, "-p", "Edit the fixture and verify it.",
+        ], barrier.is_file, cli=cli)
+        before = len(provider.requests)
+        assert ledger.read_text() == "started\n"
+        assert target.read_text() == ("CHANGED\n" if restored else "AFTER\n")
+        if scenario != "unchanged":
+            target.write_text("AFTER\n" if restored else "CHANGED\n")
+        profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+        resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        stale = scenario not in {"unchanged", "opt-out"}
+        assert resumed.returncode == (9 if stale else 0), resumed.stdout + resumed.stderr
+        payload = json.loads(resumed.stdout)
+        check = payload["required_check"]
+        assert check["status"] == ("superseded" if stale else "passed") and check["exit_code"] == 0
+        if stale:
+            assert check["unconfirmed_edit_inputs"] == [target.name]
+        if scenario == "grouped":
+            assert {row["path"]: row["state"] for row in payload["required_check_final_inputs"]} == {
+                target.name: "diverged", companion.name: "after",
+            }
+        assert payload["response"] == "The approved edit is ready."
+        target.write_text("AFTER\n")
+        assert json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)["required_check"] == check
+        replay = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        assert replay.returncode == resumed.returncode and json.loads(replay.stdout) == payload
+        assert len(provider.requests) == before and not provider.failures
+    assert ledger.read_text() == "started\n"
+
+
 @pytest.mark.parametrize("boundary", ["allowed", "denied", "unknown", "queued"])
 def test_recorded_darwin_recovers_a_verifier_pre_tool_guard(tmp_path, boundary):
     workspace = tmp_path / "checkout"

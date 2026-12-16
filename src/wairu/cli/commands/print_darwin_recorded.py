@@ -47,7 +47,7 @@ def run_recorded_darwin(
                 if retry_provider_at is None:
                     asyncio.run(restore_verifier_job(recording))
                 if (ready := recording.recover_completion()) is not None:
-                    asyncio.run(recording.complete(ready))
+                    ready = asyncio.run(recording.complete(ready))
                     if stream is not None:
                         stream.replayed = True
                     return _emit_headless(ready, output_format, stream)
