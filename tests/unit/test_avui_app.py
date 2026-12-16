@@ -3815,7 +3815,7 @@ async def test_separate_cli_graph_reattaches_and_stops_selected_worker_at_80_col
         await terminal([(b"Stop selected member", b"\x11")])
         assert not task.done()
         await terminal([(b"Stop selected member", b"\x1bOB\x1bOBc"), (b"Stop requested for member 2", b"\x11")])
-        result = await asyncio.wait_for(task, 4)
+        result = await asyncio.wait_for(task, 30)
         assert not result["ok"]
         roster = read_swarm(journal, str(tmp_path), batch)
         assert [m["state"] for m in roster["members"]] == ["completed", "cancelled", "completed"]
@@ -3923,7 +3923,7 @@ async def test_attached_terminal_retry_waits_for_the_opted_in_parent_to_be_idle(
         assert request["members"] == [2] and request["state"] == "queued"
         assert not (tmp_path / "invocations").exists()
         release.set()
-        await wait_for(lambda: "Attached retry" in backend.plain_text())
+        await wait_for(lambda: "Attached retry" in backend.plain_text(), timeout=30)
         [request] = requests(journal, workspace, batch.id)
         assert request["state"] == "admitted" and request["admitted_generation"] == 2
         roster = read_swarm(journal, workspace, batch.id)

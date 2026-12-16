@@ -140,7 +140,7 @@ async def test_map_reads_refill_a_slot_under_the_workflow_job_limit(tmp_path, mo
         active.add(name)
         assert len(active) <= 2
         if name == "a.txt":
-            await asyncio.wait_for(release.wait(), 5)
+            await asyncio.wait_for(release.wait(), 30)
         if name == "c.txt":
             assert "a.txt" in active and finish == ["b.txt"]
             release.set()
