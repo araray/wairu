@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from wairu.config.resolver import resolve_config
-from wairu.plugins.code_index import WorkspaceCodeIndex
+from wairu.plugins.code_index import CodeIndexUnavailable, WorkspaceCodeIndex, keyword_snapshot_api
 from wairu.plugins.registry import workspace_plugin_config, workspace_semantiscan_config
 from wairu.sessions.journal import contract_bytes, contract_digest, default_journal
 from wairu.sessions.process_jobs import ProcessJobs, job_command_digest
@@ -138,6 +138,7 @@ def _prepare(config, target, collection, scope="runtime", *, keyword_only=False)
     target_path = index.target_directory(target or settings.get("target_path", "."))
     collection = collection or settings.get("collection", "default")
     index.collection_stream(collection)
+    keyword_snapshot_api()
     request = IndexRequest(
         str(cwd),
         str(root),
@@ -429,7 +430,7 @@ def main() -> int:
     try:
         request = IndexRequest(**json.loads(sys.argv[1]))
         report = asyncio.run(run_index_build(request, progress=progress))
-    except IndexRequestError as exc:
+    except (IndexRequestError, CodeIndexUnavailable) as exc:
         report = {"status": "error", "error": str(exc)}
     except Exception as exc:
         report = {"status": "error", "error": f"Index build failed ({type(exc).__name__})."}

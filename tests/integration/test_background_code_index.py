@@ -292,6 +292,39 @@ async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypa
     assert missing["results"] == []
 
 
+@pytest.mark.parametrize("flags", [("--keyword-only",), ("--foreground",)], ids=["background", "foreground"])
+def test_index_build_reports_missing_semantiscan_before_admitting_work(tmp_path, monkeypatch, flags):
+    from unittest.mock import Mock
+
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+    from wairu.sessions.journal import default_journal
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(workspace)], check=True)
+    (workspace / "sample.py").write_text("def publishedIndex(): return 101\n")
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setitem(sys.modules, "semantiscan.retrieval.keyword_snapshot", None)
+    start_job = Mock(return_value={"job_id": "unexpected"})
+    monkeypatch.setattr("wairu.sessions.code_index_job.IndexLaunch.start", start_job)
+
+    cli = CliRunner()
+    refused = cli.invoke(app, ["index", "build", *flags])
+    assert refused.exit_code == 1 and "wairu[rag]" in refused.stderr, refused.output
+    assert "--strategy live-keyword" in refused.stderr and not refused.stdout
+    start_job.assert_not_called()
+
+    search = cli.invoke(app, ["index", "search", "publishedIndex", "--strategy", "live-keyword"])
+    assert search.exit_code == 0, search.output
+    [hit] = json.loads(search.stdout)["results"]
+    assert (hit["file_path"], hit["start_line"]) == ("sample.py", 1)
+    assert not default_journal().path.exists()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX local jobs")
 def test_keyword_only_background_cli_publishes_a_searchable_generation(tmp_path, monkeypatch):
     from typer.testing import CliRunner

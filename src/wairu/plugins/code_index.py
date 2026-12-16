@@ -15,6 +15,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
 from functools import partial
+from importlib import import_module
 from itertools import chain, zip_longest
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -80,6 +81,22 @@ _GRANTED_SOURCES = """
       WHERE granted.value='.' OR json_extract(events.body,'$.source_root')=granted.value
       OR substr(json_extract(events.body,'$.source_root'),1,length(granted.value)+1) = granted.value || '/')
 """
+
+
+class CodeIndexUnavailable(ValueError):
+    """The installed package lacks the workspace index builder's dependency."""
+
+
+def keyword_snapshot_api():
+    """Load the optional index types without opening a store."""
+    try:
+        snapshots = import_module("semantiscan.retrieval.keyword_snapshot")
+        return snapshots.KeywordSnapshot, snapshots.KeywordIndexUnavailableError
+    except (ImportError, AttributeError) as exc:
+        raise CodeIndexUnavailable(
+            "Workspace index builds require Semantiscan's keyword snapshot support. "
+            "Install it with `pip install 'wairu[rag]'`. For live search, use `wairu index search QUERY --strategy live-keyword`."
+        ) from exc
 
 
 def _exclude_pruned(db: sqlite3.Connection) -> str:
@@ -658,12 +675,13 @@ class WorkspaceCodeIndex:
     ) -> dict:
         stream = self.collection_stream(collection)
         path = await asyncio.to_thread(self.target_directory, target_path)
+        snapshot_types = await asyncio.to_thread(keyword_snapshot_api)
         journal = default_journal()
         reclaimed = await self._reclaim_unpublished(journal, stream, collection, api)
         generation = uuid4().hex
         with JournalWriter(journal, str(self.root), collection, _CATEGORY, generation).claim():
             report = await self._build_generation(
-                journal, stream, generation, path, collection, api, config, progress
+                journal, stream, generation, path, collection, api, config, progress, snapshot_types,
             )
         return {**report, "staging_reclaimed": reclaimed}
 
@@ -677,12 +695,9 @@ class WorkspaceCodeIndex:
         api: Any,
         config: dict,
         progress: Callable[[int, int], None] | None,
+        snapshot_types,
     ) -> dict:
-        from semantiscan.retrieval.keyword_snapshot import (
-            KeywordIndexUnavailableError,
-            KeywordSnapshot,
-        )
-
+        keyword_snapshot, snapshot_unavailable = snapshot_types
         previous_tail, previous = self._active(journal, stream)
         source_root = path.relative_to(self.root).as_posix()
         physical = _physical_collection(generation)
@@ -700,8 +715,8 @@ class WorkspaceCodeIndex:
         }
         try:
             try:
-                keyword = KeywordSnapshot.create(keyword_path)
-            except KeywordIndexUnavailableError:
+                keyword = keyword_snapshot.create(keyword_path)
+            except snapshot_unavailable:
                 if keyword_only:
                     return {**report, "status": "error", "error": "Keyword builds require SQLite FTS5"}
                 keyword = None
