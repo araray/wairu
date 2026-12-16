@@ -21,6 +21,7 @@ from uuid import uuid4
 import pytest
 from typer.testing import CliRunner
 
+from tests import python_test_entry
 from tests.integration.test_coding_recovery import (
     PROMPT,
     install_coding_provider,
@@ -554,7 +555,11 @@ def _run_archive_host():
     _interactive_host(Path.cwd(), ["host", *sys.argv[1:]], "archive-noise", asyncio.Event(), None, False, terminal=True)
 
 
-_ARCHIVE_HOST = (sys.executable, "-c", "from tests.integration.test_interactive_coding import _run_archive_host; _run_archive_host()")
+_ARCHIVE_HOST = (
+    sys.executable, "-c", python_test_entry(
+        "from tests.integration.test_interactive_coding import _run_archive_host\n_run_archive_host()"
+    ),
+)
 
 
 def _start(root, command, *, crash=None, initial=False):
