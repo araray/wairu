@@ -1,5 +1,6 @@
 """Derive a verification outcome from the recorded local shell exit."""
 
+import asyncio
 import json
 import os
 import stat
@@ -200,6 +201,13 @@ def verifier_supervision_fields(protocol: dict) -> dict[str, bool]:
     if type(supervise) is not bool:
         raise ValueError("[wairu.protocol].supervise_required_check must be a boolean.")
     return {"supervise_required_check": True, "keep_verifier_attached": True} if supervise else {}
+
+
+def verifier_edit_observation_fields(protocol: dict) -> dict[str, bool]:
+    observe = protocol.get("observe_required_check_edits", True)
+    if type(observe) is not bool:
+        raise ValueError("[wairu.protocol] observe_required_check_edits must be true or false.")
+    return {"observe_required_check_edits": True} if observe else {}
 
 
 def required_check_evidence_version(turn_version: int, checkpoints=(), *, timeout: bool = False,
@@ -491,7 +499,7 @@ def required_check_summary(report: dict) -> str:
     if "exit_code" in report:
         state += f" (exit {report['exit_code']})"
     if paths := report.get("unconfirmed_edit_inputs"):
-        state += f" · approved edits unconfirmed during check {json.dumps(paths, ensure_ascii=True)}"
+        state += f" · approved edit revisions unconfirmed for {json.dumps(paths, ensure_ascii=True)}"
     return state
 
 
@@ -586,6 +594,21 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
         return report
     step, key = latest
     return {**report, **_shell_check_result(turn, step, key, detect_stale=True)}
+
+
+async def required_check_completion(turn) -> dict:
+    """Build the closing check fields for a recorded Lite turn."""
+    report = required_check_report(turn)
+    if report is None:
+        return {}
+    if turn.opened.get("observe_required_check_edits") and report["status"] == "passed":
+        from wairu.sessions.required_edits import observe_final_check_edits, validate_final_check_edits
+
+        observations = await asyncio.to_thread(observe_final_check_edits, turn, report)
+        if observations is not None:
+            return {"required_check": validate_final_check_edits(turn, report, observations),
+                    "required_check_final_inputs": observations}
+    return {"required_check": report}
 
 
 # Settled verifier outcomes a handoff may quote. Missing, pending, unconfirmed

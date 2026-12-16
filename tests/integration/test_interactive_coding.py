@@ -3035,19 +3035,41 @@ def test_recorded_avui_owner_explains_a_denial(workspace, monkeypatch):
     assert turn.results[turn.call_key(2, "read-instead")]["executed"] is True
 
 
-def test_recorded_avui_recovers_a_cancelled_summary_without_repeating_verification(workspace, monkeypatch):
+@pytest.mark.parametrize(("backend", "drift", "observe"), [
+    pytest.param("avui", False, True, id="avui-unchanged"),
+    pytest.param("avui", True, True, id="avui-changed-edit"),
+    pytest.param("avui", True, False, id="avui-changed-edit-opt-out"),
+    pytest.param("classic", True, True, id="classic-changed-edit"),
+])
+def test_recorded_terminal_recovers_a_cancelled_summary_without_repeating_verification(
+    workspace, monkeypatch, backend, drift, observe,
+):
     (workspace / "finish-after-check").write_text("cancel-summary")
+    verifier = workspace / "verify.py"
+    verifier.write_text(
+        'with open("verifier-attempts", "a") as attempts: attempts.write("started\\n")\n' + verifier.read_text()
+    )
     config = workspace / "fixture.toml"
-    config.write_text(config.read_text() + '\n[wairu.protocol]\nfinish_after_check=true\n')
+    config.write_text(config.read_text() + '\n[wairu.protocol]\nfinish_after_check=true\n'
+                      + ("" if observe else "observe_required_check_edits=false\n"))
     terminal = _recorded_avui_terminal(workspace, monkeypatch)
     command = f"{shlex.quote(sys.executable)} verify.py"
-    options = ("--require-check", command, "--reserve-check-round", "--max-tool-rounds", "8")
-    with terminal("summary-cancel.log", "--session", "owner", "--record-turns", *options) as peer:
-        peer.terminal(b"Enter sends")
+    superseded = drift and observe
+    with terminal("summary-cancel.log", "--session", "owner", "--record-turns", "--max-tool-rounds", "8",
+                  backend=backend) as peer:
+        peer.terminal(b"Enter sends" if backend == "avui" else b"wairu [owner]")
+        peer.send(f"/verify {command}\r".encode())
+        peer.terminal(b"Required shell check for new turns")
+        peer.send(b"/verify reserve\r")
+        peer.terminal(b"Final tool round reserved")
         peer.send(PROMPT.encode() + b"\r")
-        for index in (1, 2):
-            peer.terminal(f"/allow {index}".encode())
-            peer.send(f"/allow {index}\r".encode())
+        for index, tool in enumerate(("patch_file", "run_command"), start=1):
+            if backend == "avui":
+                peer.terminal(f"/allow {index}".encode())
+                peer.send(f"/allow {index}\r".encode())
+            else:
+                peer.terminal(f"Approve {tool}?".encode())
+                peer.send(b"y\r")
         peer.terminal(b"The required check passed.")
         peer.terminal(b"closing model request was interrupted")
         turn = _turn(workspace)
@@ -3056,20 +3078,32 @@ def test_recorded_avui_recovers_a_cancelled_summary_without_repeating_verificati
         verification = turn.check_finish["result_sequence"]
         assert turn.status()["required_check"]["result_sequence"] == verification
         assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+        if drift:
+            (workspace / "answer.py").write_text("value = 3\n")
         peer.send(b"/recovery\r")
         peer.terminal(f"/retry-provider {turn.tail} authorizes one resend".encode())
         peer.send(f"/retry-provider {turn.tail} --resume\r".encode())
-        peer.terminal(b"Verified the edit.")
-        peer.terminal(b"Required shell check passed")
+        expected_notice = b"Required shell check superseded" if superseded else b"Required shell check passed"
+        assert peer.terminal(expected_notice, b"Required shell check passed") == expected_notice
         peer.send(b"/quit\r")
         assert peer.process.wait(timeout=10) == 0
 
     turn.load()
-    assert turn.closed["required_check"]["status"] == "passed"
-    assert turn.closed["required_check"]["result_sequence"] == verification
+    check = turn.closed["required_check"]
+    assert check["status"] == ("superseded" if superseded else "passed")
+    assert check["result_sequence"] == verification and check["exit_code"] == 0
+    if observe:
+        [image] = turn.closed["required_check_final_inputs"]
+        assert image["path"] == "answer.py" and image["state"] == ("diverged" if drift else "after")
+    else:
+        assert "required_check_final_inputs" not in turn.closed
+    (workspace / "answer.py").write_text("value = 2\n")
+    turn.load()
+    assert turn.status()["required_check"] == check
     assert turn.pending_provider_retry is None
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 5
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "verifier-attempts").read_text() == "started\n"
     assert (workspace / "checks").read_text() == "file checked\n"
 
 

@@ -79,9 +79,10 @@ from wairu.sessions.required_check import (
     RequiredCheckSelection,
     pinned_verifier_arguments,
     read_workspace_check_selection,
+    required_check_completion,
     required_check_failed,
-    required_check_report,
     required_check_summary,
+    verifier_edit_observation_fields,
     verifier_supervision_fields,
     reserved_check_fields,
     valid_check_command,
@@ -2230,6 +2231,7 @@ class REPLSession:
                     response_fields["required_check_tail_lines"] = self.check_tail_lines
             if "required_check" in response_fields:
                 response_fields.update(verifier_supervision_fields(protocol))
+                response_fields.update(verifier_edit_observation_fields(protocol))
             if self._required_edit_paths and "required_check" in response_fields:
                 response_fields["required_edit_version"] = REQUIRED_EDIT_CHECK_GUIDANCE_VERSION
             if planning and not self._tool_dispatcher.supports_planning():
@@ -2867,7 +2869,8 @@ class REPLSession:
                 if receipts.response_schema and turn.structured_output is None:
                     raise ValueError("The structured turn produced no validated outcome")
                 answer = turn.structured_output or {"response": clean_assistant_text(turn.response_text)}
-                check = required_check_report(receipts)
+                check_completion = await required_check_completion(receipts)
+                check = check_completion.get("required_check")
                 verification = receipts.opened.get("spec_workflow_scope", {}).get("verification_item")
                 spec = await asyncio.to_thread(observe_spec_completion, receipts, check) if check and verification else None
                 edit_completion = (await asyncio.to_thread(required_edit_completion, receipts)
@@ -2889,7 +2892,7 @@ class REPLSession:
                     await receipts.add(
                         "turn.closed", "", turn_id=receipts.id, session_id=self.llmcore_session_id, **answer,
                         **({"budget_id": receipts.budget_id} if receipts.budget_id else {}),
-                        **({"required_check": check} if check else {}),
+                        **check_completion,
                         **edit_completion,
                         **({"spec_verification": spec} if spec is not None else {}),
                         **receipts.question_markers,

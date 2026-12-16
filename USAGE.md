@@ -14035,13 +14035,14 @@ saved exit. Set `supervise_required_check = false` in `[wairu.protocol]`
 for new turns to use direct execution when foreground jobs are disabled.
 A missing supervisor exit leaves the turn unverified.
 
-New recorded headless Lite turns with `--require-check` track the latest
-approved native workspace edits, including when no `--require-edit` paths
-are given. They confirm those file revisions at the verifier and again
-before saving the final result. If the revisions no longer match, the
-result reports `superseded` and lists the affected paths in
-`required_check.unconfirmed_edit_inputs`. The original shell exit is
-still recorded. Set `observe_required_check_edits = false` in
+New recorded Lite turns with a required check track approved native
+workspace edits by default. Set the check with `--require-check COMMAND`
+or use `/verify COMMAND` in the classic or AVUI terminal. Wairu confirms
+the approved revisions at the verifier and again before saving the final
+result. If they no longer match, the terminal reports `superseded` with
+the affected paths. The JSON receipt lists them in
+`required_check.unconfirmed_edit_inputs` and retains the original shell
+exit. Set `observe_required_check_edits = false` in
 `[wairu.protocol]` before starting a turn to disable this automatic
 tracking and the final recheck. Explicit `--require-edit` verification
 keeps its execution-time checks. Resume uses the original setting.
