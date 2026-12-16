@@ -314,6 +314,7 @@ class WorkflowInspector(AgentTaskActionService):
         self.preview.set_selectable(True)
         self.dialog.set_body_widget(self.preview)
         self.offer: tuple[str, str] | None = None
+        self._unconfirmed_decisions: dict[tuple[str, str], str] = {}
 
         self.app = Application(
             id="wairu-workflow",
@@ -452,25 +453,40 @@ class WorkflowInspector(AgentTaskActionService):
             self.operation = asyncio.create_task(self._decide(*offer, result.action_index == 1))
 
     async def _decide(self, step: str, digest: str, approve: bool) -> None:
+        decision = "approved" if approve else "denied"
         try:
-            try:
-                receipt = await self.access.decide(step, digest, approve)
-            except OSError:
-                # Read the existing receipt after a lost reply. Never send a second write from the UI.
-                try:
-                    receipt = await self.access.approval(step, digest, review=False)
-                except _LOCAL_ERRORS:
-                    self.feedback.set_text(f"Decision unconfirmed for {step} · inspect the approval after reconnect")
-                    return
-            decision = "approved" if approve else "denied"
-            if receipt["state"] == decision:
-                self.feedback.set_text(f"{decision.capitalize()} {step} · wairu workflow run to advance")
-            else:
-                self.feedback.set_text(f"{step} · approval {receipt['state']}")
+            receipt = await self.access.decide(step, digest, approve)
+            self._unconfirmed_decisions.pop((step, digest), None)
+            self._show_decision(step, decision, receipt["state"])
+        except OSError:
+            self._unconfirmed_decisions[step, digest] = decision
+            self.feedback.set_text(f"Decision unconfirmed for {step} · watching for its receipt")
+            await self._recover_decision(step, digest, decision)
         except _LOCAL_ERRORS as exc:
             self.feedback.set_text(_visible(str(exc)))
         finally:
             self.operation = None
+
+    def _show_decision(self, step: str, expected: str, state: str) -> None:
+        if state == expected:
+            self.feedback.set_text(f"{state.capitalize()} {step} · wairu workflow run to advance")
+        else:
+            self.feedback.set_text(f"{step} · approval {state}")
+
+    async def _recover_decision(self, step: str, digest: str, expected: str) -> None:
+        try:
+            receipt = await self.access.approval(step, digest, review=False)
+            state = receipt["state"]
+        except HostError as exc:
+            if exc.error["code"] != "not_found":
+                return
+            state = "unavailable"
+        except _LOCAL_ERRORS:
+            return
+        key = (step, digest)
+        if state != "pending" and self._unconfirmed_decisions.get(key) == expected:
+            del self._unconfirmed_decisions[key]
+            self._show_decision(step, expected, state)
 
     async def _open_artifact(self, artifact: str, expected: str) -> None:
         try:
@@ -587,6 +603,14 @@ class WorkflowInspector(AgentTaskActionService):
             else:
                 # A completed decision can advance the view while a poll is in flight.
                 self._show(run)
+                if self.operation is None and self._unconfirmed_decisions:
+                    # A graph change signals when to read the exact approval receipt again.
+                    current = self.run_snapshot
+                    for (step, digest), decision in tuple(self._unconfirmed_decisions.items()):
+                        record = current["steps"].get(step, {})
+                        if (current["state"] == "cancelled" or record.get("state") != "awaiting_approval"
+                                or record.get("approval") != digest):
+                            await self._recover_decision(step, digest, decision)
 
     async def run(self) -> None:
         self._show(await self.access.graph())

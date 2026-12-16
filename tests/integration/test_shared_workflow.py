@@ -34,22 +34,41 @@ pytestmark = pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linu
 CLI = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
 DROP_DECISION = """
 import json
+import os
 from pathlib import Path
+from threading import Event, Thread
 from wairu.cli.main import main
 from wairu.host.protocol import HostConnection
 
 reply = HostConnection.reply
+late = os.environ.get("WAIRU_TEST_LATE_WORKFLOW_DECISION") == "1"
+release = Event()
 
-def drop_after_commit(self, frame):
-    response = reply(self, frame)
+def drop_decision_reply(self, frame):
+    method = json.loads(frame).get("method")
     once = Path.home() / "decision-dropped"
-    if json.loads(frame).get("method") == "workflow.approval.decide" and not once.exists():
-        assert json.loads(response)["result"]["state"] == "approved"
+    if method == "workflow.approval.decide":
+        if once.exists():
+            (Path.home() / "decision-repeated").touch()
+            raise ConnectionError("fixture refuses a repeat dispatch")
         once.touch()
+        if late:
+            def settle():
+                assert release.wait(15), "client never read the pending approval"
+                response = reply(self, frame)
+                assert json.loads(response)["result"]["state"] == "approved"
+            Thread(target=settle, daemon=True).start()
+            raise ConnectionError("fixture loses the reply before commit")
+        response = reply(self, frame)
+        assert json.loads(response)["result"]["state"] == "approved"
         raise ConnectionError("fixture lost the committed reply")
+    response = reply(self, frame)
+    if late and method == "workflow.approval.status" and json.loads(response).get("result", {}).get("state") == "pending":
+        (Path.home() / "decision-read-pending").touch()
+        release.set()
     return response
 
-HostConnection.reply = drop_after_commit
+HostConnection.reply = drop_decision_reply
 main()
 """
 
@@ -97,7 +116,8 @@ def companion_child(root, home, run_id, step_id, child_id, *, sibling):
     return asyncio.run(inspect())
 
 
-async def test_workflow_terminal_follows_the_owner_and_recovers_a_lost_decision(shared_workspace):
+@pytest.mark.parametrize("late_decision", [False, True], ids=["committed", "pending"])
+async def test_workflow_terminal_follows_the_owner_and_recovers_a_lost_decision(shared_workspace, late_decision):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
 
@@ -137,8 +157,9 @@ async def test_workflow_terminal_follows_the_owner_and_recovers_a_lost_decision(
                 assert (await host.workflow_approval(run, "edit", digest))["state"] == "pending"
 
         with ExitStack() as listeners:
+            listener_env = {**os.environ, "WAIRU_TEST_LATE_WORKFLOW_DECISION": str(int(late_decision))}
             process = listeners.enter_context(
-                local_host(root, home, endpoint, command=(sys.executable, "-c", DROP_DECISION, "host")),
+                local_host(root, home, endpoint, command=(sys.executable, "-c", DROP_DECISION, "host"), env=listener_env),
             )
             async with ready_socket(process, endpoint, root):
                 pass
@@ -172,6 +193,8 @@ async def test_workflow_terminal_follows_the_owner_and_recovers_a_lost_decision(
                 cwd=root, dimensions=(24, 80), line_input=False, visible=True,
             )
             assert (home / "decision-dropped").is_file()
+            assert (home / "decision-read-pending").is_file() == late_decision
+            assert not (home / "decision-repeated").exists()
             async with attach_host(endpoint, workspace=root) as host:
                 [original] = [event for event in store._events(run)
                               if event["kind"] == "step.decided" and event["body"]["step"] == "edit"]
