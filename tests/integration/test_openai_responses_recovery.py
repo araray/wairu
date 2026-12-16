@@ -41,9 +41,11 @@ def responses_completion(body, answer, *, truncate_edit=False, stream_fault=None
     else:
         call_id, name, arguments = answer
         truncated = truncate_edit and name == "edit_file"
+        incomplete_function = stream_fault == "incomplete-function" and name == "edit_file"
         arguments_json = function_arguments(arguments)
         output = [reasoning_item(call_id), {
-            "type": "function_call", "id": f"fc_{call_id}", "status": "incomplete" if truncated else "completed",
+            "type": "function_call", "id": f"fc_{call_id}",
+            "status": "incomplete" if truncated or incomplete_function else "completed",
             "call_id": call_id, "name": name,
             "arguments": arguments_json[:-3] if truncated and partial_arguments else arguments_json,
         }]
@@ -71,8 +73,6 @@ def responses_completion(body, answer, *, truncate_edit=False, stream_fault=None
                        "item_id": function["id"], "delta": piece} for piece in (arguments[:5], arguments[5:]))
         if function["name"] == "edit_file":
             fault = stream_fault
-        if fault == "incomplete-function":
-            function["status"] = "incomplete"
         events.extend((
             {"type": "response.function_call_arguments.done", "output_index": 1, "item_id": function["id"],
              "arguments": arguments + " " if fault == "conflicting-function-done" else arguments},
@@ -936,6 +936,44 @@ def test_incomplete_responses_edit_is_rejected_before_repair(tmp_path, monkeypat
     assert settled[1]["tool_rejection"] == {"issue": {"call": 1, "code": "output_limit"},
                                                "reason": "rejected", "repair": True}
     assert sum(event["kind"] == "effect.started" for event in events) == 1
+
+
+@pytest.mark.parametrize("transport", ["sdk", "httpx"])
+def test_buffered_responses_keeps_an_incomplete_function_pending(tmp_path, monkeypatch, transport):
+    from wairu.cli.commands.print_cmd import EXIT_PROVIDER_UNAVAILABLE
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    script = ResponsesCodingScript(workspace)
+    responder = partial(responses_completion, stream_fault="incomplete-function")
+    with replacement.serve(script, responses=responder) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, transport=transport)
+        command = ["--config", str(profile), "--engine", "lite", "--provider", "openai", "--model", MODEL,
+                   "--output-format", "json", "--allowed-tools", "edit_file"]
+        code, expired, _, error = replacement.invoke(
+            entry, [*command, "--record-turn", "-p", replacement.PROMPT], env, workspace, 60,
+        )
+        assert (workspace / "quote.py").read_text() == replacement.ORIGINAL
+        assert not expired and code == EXIT_PROVIDER_UNAVAILABLE, error.decode(errors="replace")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(workspace.resolve()), "coding")
+        code, expired, resumed, error = replacement.invoke(
+            entry, [*command, "--resume-turn", turn["id"]], env, workspace, 60,
+        )
+        assert not expired and code == 1, error.decode(errors="replace")
+        assert json.loads(resumed)["state"] == "provider_outcome_unknown"
+
+    assert not script.failures and script.checks == list(replacement.MAIN_STEPS[:2])
+    assert len(script.requests) == 2 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+    events = journal.events(str(workspace.resolve()), "coding", turn["id"])
+    assert not any(event["kind"] in ("approval.requested", "turn.closed") for event in events)
+    assert sum(event["kind"] == "effect.started" for event in events) == 1
+    settled = [event["body"] for event in events if event["kind"] in ("attempt.settled", "attempt.reconciled")]
+    assert [step["step"] for step in settled] == [0]
 
 
 @pytest.mark.parametrize("fault", [
