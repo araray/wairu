@@ -6477,7 +6477,15 @@ class ToolDispatcher:
                     raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
                 feedback = isinstance(exc, RequiredFeedbackOverflow) or exc.source == "tool_feedback"
                 source = exc.source if exc.source in ("request_guidance", "inline_images", "chat_request") else "history_handoff"
-                defer_reviews = bool(reviews and reviews["records"] and not owner_retry and not retry)
+                reserve = (prepared_options.get("route_options") or {}).get("response_token_reserve")
+                # Shrinking the prompt cannot help if the pinned output reserve alone
+                # consumes the whole window. Zero availability due to tools can still recover.
+                reserve_fills_window = (
+                    exc.available_input == 0 and reserve is not None and reserve >= exc.limit
+                )
+                defer_reviews = bool(
+                    not reserve_fills_window and reviews and reviews["records"] and not owner_retry and not retry
+                )
                 refusal_details = {}
                 proof = getattr(exc, "receipt", None)
                 if pool_walk and proof is not None:
@@ -6508,7 +6516,7 @@ class ToolDispatcher:
                     from wairu.sessions.context_retry_evidence import MANDATORY_INPUT_OVERFLOW
 
                     await stop_context_retry(receipts, step, MANDATORY_INPUT_OVERFLOW, code="mandatory_input_overflow")
-                if projection or not feedback:
+                if not reserve_fills_window and (projection or not feedback):
                     recovery_kind = FEEDBACK_TOOL_COMPACTION if feedback else REQUEST_TOOL_COMPACTION
                     tools = prepared_options.get("tools")
                     if (tools and receipts.can_compact_tool_annotations(step, recovery_kind)
@@ -6516,14 +6524,18 @@ class ToolDispatcher:
                         await receipts.add(recovery_kind, str(step), step=step,
                                            preflight_sequence=receipts.last_preflight_sequence)
                         continue
+                detail = (
+                    f"The {reserve}-token response reserve leaves no input space in the {exc.limit}-token context window."
+                    if reserve_fills_window else str(exc)
+                )
                 if not feedback:
                     state = {
                         "request_guidance": "context_instructions_overflow", "inline_images": "context_images_overflow",
                         "chat_request": "context_request_overflow",
                     }.get(source, "context_handoff_overflow")
-                    raise UnsettledTurn(state, str(exc)) from exc
-                if projection:
-                    raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
+                    raise UnsettledTurn(state, detail) from exc
+                if projection or reserve_fills_window:
+                    raise UnsettledTurn("context_feedback_overflow", detail) from exc
                 refusal = exc
             except Exception as exc:
                 if (isinstance(exc, UnsettledTurn) and exc.state == BUDGET_ADMISSION_BUSY

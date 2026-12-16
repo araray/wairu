@@ -4485,6 +4485,7 @@ def test_buffered_worker_declines_when_reserved_output_fills_the_context(tmp_pat
         assert code == 0 and not expired and not script.requests and not script.failures, (output, error)
         [member] = json.loads(output)["members"]
         assert member["state"] == "failed" and member["result"]["recovery_state"] == "context_request_overflow"
+        assert "response reserve leaves no input space" in member["result"]["error"]
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         [stream] = journal.streams(str(workspace), "swarm-turn")
         [preflight] = [row["body"] for row in journal.replay(str(workspace), "swarm-turn", stream["id"])
