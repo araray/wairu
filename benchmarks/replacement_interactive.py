@@ -45,7 +45,7 @@ def unconfirmed_exchange(exchange, tool):
 
 
 class ApprovalScript(fixture.CodingScript):
-    def __init__(self, arm, workspace, counter, decision, *, change_after_review=False):
+    def __init__(self, arm, workspace, counter, decision, *, change_after_review=False, fragment_tools=False):
         super().__init__(arm, workspace)
         self.counter = counter
         self.decision = decision
@@ -54,6 +54,7 @@ class ApprovalScript(fixture.CodingScript):
         self.reissue_requested = False
         self.denied_feedback = False
         self.change_after_review = change_after_review
+        self.fragment_tools = fragment_tools
         self.final_answer = CHANGED if change_after_review else (fixture.FINAL if decision == "allow" else DENIED)
         self.operator_manifest = None
         self.reported_edit = None
@@ -424,8 +425,20 @@ def terminal_arm(arm, command, env, root, script, before, before_git, decision, 
         if restart and arm == "wairu":
             [original] = wairu_status(command, env, root, script.workspace, timeout, "list")
             ident = original["id"]
-            pending = pending_wairu_edit(events(ident), script.call_ids[1])
+            history = events(ident)
+            pending = pending_wairu_edit(history, script.call_ids[1])
+            if script.fragment_tools:
+                [stream] = [
+                    row for row in history
+                    if row["body"].get("step") == pending["body"]["step"]
+                    and row["body"].get("stream_finish_reason") == "tool_calls"
+                    and any(call["id"] == script.call_ids[1] for call in row["body"].get("calls", []))
+                ]
+                if stream["seq"] >= pending["seq"]:
+                    raise ValueError("The streamed edit group must settle before its approval")
             interrupted_edit(peer, script, before, before_git, ident, pending)
+            if script.fragment_tools:
+                script.interruption["streamed_proposal_sequence"] = stream["seq"]
             peer = stack.enter_context(open_terminal([*base_flags, "--record-turns"], "reopened.terminal.log"))
             peer.terminal(b"Use /resume --pending to reopen one.")
             peer.send(b"/resume --pending\r")
@@ -571,6 +584,8 @@ def sdk_arm(command, env, root, script, before, before_git, decision, timeout, *
 
 
 def run_arm(arm, command, build, root, timeout, *, cut):
+    fragment_tools = cut.startswith("fragmented-")
+    cut = cut.removeprefix("fragmented-")
     change_after_review = cut == "changed-after-review"
     decision = "allow" if change_after_review else cut.removeprefix("pending-")
     restart = cut.startswith("pending-")
@@ -580,10 +595,15 @@ def run_arm(arm, command, build, root, timeout, *, cut):
     fixture.seed(workspace, verifier_counter=counter)
     before = fixture.snapshot(workspace)
     before_git = fixture.git_state(workspace)
-    script = ApprovalScript(arm, workspace, counter, decision, change_after_review=change_after_review)
+    script = ApprovalScript(
+        arm, workspace, counter, decision, change_after_review=change_after_review, fragment_tools=fragment_tools,
+    )
     client_error = None
-    with fixture.serve(script) as base:
+    with fixture.serve(script, fragment_tools=fragment_tools) as base:
         env, _ = fixture.configure(arm, root, base)
+        if arm == "wairu" and fragment_tools:
+            with (root / "wairu.toml").open("a") as profile:
+                profile.write("stream_tools=true\n")
         if arm == "kimi":
             config = root / "home" / "config.toml"
             with config.open("a") as file:
@@ -614,6 +634,8 @@ def run_arm(arm, command, build, root, timeout, *, cut):
         checked.update(killed_before_consent=recovery.get("killed", False),
                        reopened_same_session=recovery.get("reopened", False),
                        recovery_path_verified="main_requests_before_decision" in recovery)
+        if fragment_tools and arm == "wairu":
+            checked["recorded_streamed_edit_group"] = "streamed_proposal_sequence" in recovery
     if change_after_review:
         checked.update(
             operator_worktree_preserved=result["after"] == script.operator_manifest,
@@ -642,6 +664,7 @@ def run_arm(arm, command, build, root, timeout, *, cut):
     return {
         "scenario": "Q02/Q03/Q08" if restart else "Q02/Q08", "track": "scripted-interactive", "arm": arm, "build": build,
         "model": fixture.MODEL, "profile": PROFILES[arm], "decision": decision, "interruption": script.interruption,
+        **({"fragmented_tool_arguments": True} if fragment_tools else {}),
         **({"operator_manifest": script.operator_manifest, "native_edit_feedback": script.reported_edit,
             "edit_events": script.edit_events} if change_after_review else {}),
         "pass": all(checked.values()), "checked": checked, "client_error": client_error,
@@ -653,5 +676,6 @@ def run_arm(arm, command, build, root, timeout, *, cut):
 
 if __name__ == "__main__":
     sys.exit(fixture.run_suite(run_arm, __doc__,
-                              cuts=("allow", "deny", "pending-allow", "pending-deny", "changed-after-review"),
+                              cuts=("allow", "deny", "pending-allow", "pending-deny", "changed-after-review",
+                                    "fragmented-pending-allow", "fragmented-pending-deny"),
                               cut_help="Approval timing and operator decision"))

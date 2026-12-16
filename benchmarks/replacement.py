@@ -315,7 +315,7 @@ class RateLimitedCoding(CodingScript):
         }
 
 
-def completion(body, answer):
+def completion(body, answer, *, fragment_tools=False):
     message = {"role": "assistant", "content": answer if isinstance(answer, str) else None}
     finish = "stop"
     if not isinstance(answer, str):
@@ -332,20 +332,28 @@ def completion(body, answer):
             **envelope, "object": "chat.completion", "usage": usage,
             "choices": [{"index": 0, "message": message, "finish_reason": finish}],
         })
+    argument_tails = []
     if "tool_calls" in message:
         for index, call in enumerate(message["tool_calls"]):
             call["index"] = index
+            if fragment_tools:
+                arguments = call["function"]["arguments"]
+                middle = len(arguments) // 2
+                call["function"]["arguments"] = arguments[:middle]
+                argument_tails.append({"index": index, "function": {"arguments": arguments[middle:]}})
     frames = [
         {"choices": [{"index": 0, "delta": message, "finish_reason": None}]},
-        {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage},
     ]
+    if argument_tails:
+        frames.append({"choices": [{"index": 0, "delta": {"tool_calls": argument_tails}, "finish_reason": None}]})
+    frames.append({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage})
     return "text/event-stream", "".join(
         f"data: {json.dumps({**envelope, 'object': 'chat.completion.chunk', **frame})}\n\n"
         for frame in frames
     ) + "data: [DONE]\n\n"
 
 
-def messages_response(answer):
+def messages_response(answer, *, fragment_tools=False):
     if isinstance(answer, str):
         content = {"type": "text", "text": ""}
         delta = {"type": "text_delta", "text": answer}
@@ -365,11 +373,15 @@ def messages_response(answer):
         }}),
     ]
     for index, (content, delta) in enumerate(blocks):
-        events.extend([
-            ("content_block_start", {"index": index, "content_block": content}),
-            ("content_block_delta", {"index": index, "delta": delta}),
-            ("content_block_stop", {"index": index}),
-        ])
+        events.append(("content_block_start", {"index": index, "content_block": content}))
+        if fragment_tools and delta["type"] == "input_json_delta":
+            arguments = delta["partial_json"]
+            middle = len(arguments) // 2
+            deltas = [{**delta, "partial_json": part} for part in (arguments[:middle], arguments[middle:])]
+        else:
+            deltas = [delta]
+        events.extend(("content_block_delta", {"index": index, "delta": piece}) for piece in deltas)
+        events.append(("content_block_stop", {"index": index}))
     events.extend([
         ("message_delta", {"delta": {"stop_reason": stop}, "usage": {"output_tokens": 5}}),
         ("message_stop", {}),
@@ -387,7 +399,8 @@ class HttpFailure:
 
 
 @contextlib.contextmanager
-def serve(script, *, responses=None, messages=None, tokenize=None, catalog=None, count_responses=None):
+def serve(script, *, responses=None, messages=None, tokenize=None, catalog=None, count_responses=None,
+          fragment_tools=False):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -450,9 +463,12 @@ def serve(script, *, responses=None, messages=None, tokenize=None, catalog=None,
                 if responses_request:
                     response = responses(body, answer)
                 elif chat_completions:
-                    response = completion(body, answer)
+                    if fragment_tools and not isinstance(answer, str) and body.get("stream") is not True:
+                        raise ValueError("The fragmented-tool trial requires streamed Chat Completions")
+                    response = completion(body, answer, fragment_tools=fragment_tools)
                 else:
-                    response = messages(body, answer) if messages is not None else messages_response(answer)
+                    response = (messages(body, answer) if messages is not None else
+                                messages_response(answer, fragment_tools=fragment_tools))
             except (AssertionError, IndexError) as exc:
                 script.failures.append(f"{type(exc).__name__}: {exc}")
                 self.send(400, "application/json", json.dumps({
