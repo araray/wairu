@@ -335,14 +335,15 @@ class TraceTimelineView(Stack):
 
     async def _open_capture(self, batch, member, run, attempt):
         from wairu.sessions.trace_catalog import find_council_capture, find_worker_capture
-        from wairu.tui.trace_browser import TraceBrowser, read_browser_snapshot
+        from wairu.sessions.trace_follow import read_trace_snapshot
+        from wairu.tui.trace_browser import TraceBrowser
 
         journal, workspace = self.capture_scope
 
         def read():
             source = (find_council_capture(journal, workspace, batch, run) if member is None
                       else find_worker_capture(journal, workspace, batch, member, run))
-            report, checkpoint = read_browser_snapshot(source.path, binding=source.binding)
+            report, checkpoint = read_trace_snapshot(source.path, binding=source.binding)
             if attempt is not None and not 1 <= attempt <= len(report.get("provider_attempts", ())):
                 raise ValueError("The selected provider attempt is no longer available")
             return source.path, report, checkpoint

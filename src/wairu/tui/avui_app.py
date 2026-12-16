@@ -3729,8 +3729,7 @@ class WairuAvui:
             self._show_report(format_provider_check(report), status)
 
     async def _open_trace_browser(self, args: str) -> None:
-        from wairu.sessions.trace_follow import start_trace_follow
-        from wairu.tui.trace_browser import read_browser_snapshot
+        from wairu.sessions.trace_follow import read_trace_snapshot, start_trace_follow
 
         parts = shlex.split(args)
         if len(parts) != 2:
@@ -3740,7 +3739,7 @@ class WairuAvui:
             follower, first = await asyncio.to_thread(start_trace_follow, path)
             self._mount_trace_browser(first.report, follower=follower, update=first)
         else:
-            report, checkpoint = await asyncio.to_thread(read_browser_snapshot, path)
+            report, checkpoint = await asyncio.to_thread(read_trace_snapshot, path)
             self._mount_trace_browser(report, path=path, checkpoint=checkpoint)
 
     def _mount_trace_browser(self, report, *, follower=None, update=None, path=None, checkpoint=None) -> None:

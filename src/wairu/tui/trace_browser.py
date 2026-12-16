@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
-from pathlib import Path
 
 from avui.core import Visibility
 from avui.layout import Length
@@ -16,7 +15,6 @@ from avui.widgets import (
 
 from wairu.host.job_access import plain_output
 from wairu.sessions.journal import default_journal
-from wairu.sessions.trace import TracePrefix
 from wairu.sessions.trace_accounting import format_accounting
 from wairu.sessions.trace_adoption import format_reply_adoption
 from wairu.sessions.trace_ancestry import ACTIVE_BINDINGS, LOCAL_BINDINGS, format_ancestry, inspect_ancestry
@@ -27,32 +25,19 @@ from wairu.sessions.trace_council_inputs import (
     inspect_local_council_inputs,
 )
 from wairu.sessions.trace_darwin import format_darwin_timeline
-from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
+from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA
 from wairu.sessions.trace_find import format_trace_query
-from wairu.sessions.trace_follow import TraceFollower, TraceSourceChanged, open_capture
+from wairu.sessions.trace_follow import TraceFollower, TraceSourceChanged
 from wairu.sessions.trace_http import format_http, inspect_http
 from wairu.sessions.trace_links import describe_effect_link, format_effect_link, inspect_effect_link
 from wairu.sessions.trace_notes import add_trace_note, format_note_checkpoint, inspect_note_checkpoint, list_trace_notes
 from wairu.sessions.trace_prompts import format_retained_prompt, inspect_retained_prompt
-from wairu.sessions.trace_timing import TraceTiming, format_trace_timing
+from wairu.sessions.trace_timing import format_trace_timing
 from wairu.sessions.trace_tool_calls import describe_tool_call, tool_call_timings
 from wairu.sessions.trace_tools import format_attempt_tools
 
 _PAGE_SIZE = 256
 _CONTEXT_WINDOW = 32
-
-
-def read_browser_snapshot(path: Path, *, binding=None) -> tuple[dict, tuple[int, str]]:
-    try:
-        path = path.expanduser()
-    except RuntimeError as exc:
-        raise ValueError("Could not expand the trace path") from exc
-    timing = TraceTiming()
-    prefix = TracePrefix()
-    with open_capture(path, binding=binding) as (stream, info):
-        snapshot = read_trace_report(stream, include_context=True, on_record=timing.observe,
-                                     extent=info.st_size, prefix=prefix, local_replies=True)
-    return timing.augment(snapshot), prefix.checkpoint()
 
 
 class TraceEntryList(ListView):

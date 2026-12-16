@@ -12,7 +12,7 @@ from pathlib import Path
 from wairu.sessions.trace import _RECORD_LIMIT, TracePrefix, TraceProjection
 from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP, ACCOUNTING_PENDING, lookup_fields
 from wairu.sessions.trace_context import PUBLIC_TOOLS
-from wairu.sessions.trace_export import _PREFIXES
+from wairu.sessions.trace_export import _PREFIXES, read_trace_report
 from wairu.sessions.trace_links import model_start_link
 from wairu.sessions.trace_liveness import writer_lock_held
 from wairu.sessions.trace_timing import TraceTiming
@@ -81,6 +81,20 @@ def open_capture(path, *, binding: TraceBinding | None = None, nofollow=False):
             yield stream, info
     finally:
         os.close(descriptor)
+
+
+def read_trace_snapshot(path: Path, *, binding: TraceBinding | None = None) -> tuple[dict, tuple[int, str]]:
+    """Read the capture's current extent and a checkpoint for that exact prefix."""
+    try:
+        path = path.expanduser()
+    except RuntimeError as exc:
+        raise ValueError("Could not expand the trace path") from exc
+    timing = TraceTiming()
+    prefix = TracePrefix()
+    with open_capture(path, binding=binding) as (stream, info):
+        snapshot = read_trace_report(stream, include_context=True, on_record=timing.observe,
+                                     extent=info.st_size, prefix=prefix, local_replies=True)
+    return timing.augment(snapshot), prefix.checkpoint()
 
 
 @dataclass(frozen=True)

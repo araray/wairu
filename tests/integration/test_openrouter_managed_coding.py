@@ -797,13 +797,12 @@ def test_openrouter_recovers_the_staged_reply_while_the_turn_is_live(coding, rou
     rendered = invoke("trace", "context", str(trace), "--tree")
     assert rendered.exit_code == 0 and "Saved reply adopted" in rendered.output
 
-    from wairu.sessions.trace_follow import start_trace_follow
-    from wairu.tui.trace_browser import read_browser_snapshot
+    from wairu.sessions.trace_follow import read_trace_snapshot, start_trace_follow
 
     _, followed = start_trace_follow(trace)
     assert followed.report["provider_attempts"][0]["reply_adoption"] == adoption
-    browser, _ = read_browser_snapshot(trace)
-    assert browser["provider_attempts"][0]["reply_adoption"] == adoption
+    snapshot, _ = read_trace_snapshot(trace)
+    assert snapshot["provider_attempts"][0]["reply_adoption"] == adoption
 
     copy = trace.with_name("unregistered-copy.jsonl")
     copy.write_bytes(trace.read_bytes())
