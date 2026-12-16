@@ -2064,10 +2064,13 @@ async def cut(self, kind, key, **options):
         os.kill(os.getpid(), signal.SIGKILL)
     if kind == "tool.result" and options["result"]["success"]:
         call = options["result"]["call_id"]
-        if boundary == "after-first" and call.endswith("/tool/2/2"):
+        if boundary in {"after-first", "after-first-drift"} and call.endswith("/tool/2/2"):
             await original(self, kind, key, **options)
             os.kill(os.getpid(), signal.SIGKILL)
         if boundary == "second-post-image" and call.endswith("/tool/2/3"):
+            os.kill(os.getpid(), signal.SIGKILL)
+        if boundary in {"all-results", "all-results-drift"} and call.endswith("/tool/2/4"):
+            await original(self, kind, key, **options)
             os.kill(os.getpid(), signal.SIGKILL)
     return await original(self, kind, key, **options)
 
@@ -2171,7 +2174,8 @@ def test_unchanged_numbered_group_reuses_saved_pages_before_a_new_native_read(tm
 
 
 @pytest.mark.parametrize("boundary", [
-    "after-first", "second-post-image", "failed-read", "invalid-args", "reverted", "repair-cut", "repair-unknown",
+    "after-first", "after-first-drift", "second-post-image", "all-results", "all-results-drift",
+    "failed-read", "invalid-args", "reverted", "repair-cut", "repair-unknown",
     "unconfirmed-stream", "approved-first", "approved-second", "approved-second-drift",
 ])
 def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boundary, monkeypatch):
@@ -2195,9 +2199,10 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
     reverted = boundary == "reverted"
     repair = boundary in {"repair-cut", "repair-unknown"}
     approved = boundary.startswith("approved-")
-    drift = boundary == "approved-second-drift"
-    intermediate = boundary == "after-first" or boundary.startswith("approved-second")
-    interrupted = approved or boundary in {"after-first", "second-post-image", "repair-cut"}
+    drift = boundary.endswith("-drift")
+    intermediate = boundary.startswith(("after-first", "approved-second"))
+    local_recovery = approved or boundary.startswith(("after-first", "all-results")) or boundary == "second-post-image"
+    interrupted = local_recovery or boundary == "repair-cut"
     unconfirmed = boundary == "unconfirmed-stream"
     if unconfirmed:
         complete = fixture.completion
@@ -2344,20 +2349,29 @@ def test_darwin_native_batch_keeps_order_and_recovers_both_writes(tmp_path, boun
             with config.open("a") as stream:
                 stream.write("\n[wairu.swarm_darwin]\nmax_calls_per_reply=1\nmax_proposal_repairs=0\n"
                              "revision_context_paths=0\ncompact_observation_actions=false\n")
-            if approved:
+            if local_recovery:
                 [recovery] = command("swarm", "recovery", prior["id"])["workers"]
                 assert recovery["action"] == "resume" and recovery["retry_unknown"] is False
             if drift:
                 (checkout / "first.txt").write_text("operator edit\n")
             result = command("swarm", "resume", prior["id"], "--generation", "1", "--member", "1",
-                             *(() if approved else ("--retry-unknown",)), expected=int(drift))
+                             *(() if local_recovery else ("--retry-unknown",)), expected=int(drift))
         [member] = result["members"]
         if drift:
             assert member["state"] == "failed" and member["result"]["recovery_state"] == "worker_source_changed"
             assert len(writer.requests) == 2 and not counter.exists()
             assert (checkout / "first.txt").read_text() == "operator edit\n"
-            assert (checkout / "second.txt").read_text() == "intermediate\n"
-            return
+            assert (checkout / "second.txt").read_text() == ("intermediate\n" if intermediate else "done\n")
+            if boundary != "all-results-drift":
+                return
+            stopped = command("swarm", "resume", prior["id"], "--generation", str(result["generation"]),
+                              "--member", "1", "--retry-unknown", expected=1)
+            [worker] = stopped["members"]
+            assert worker["result"]["recovery_state"] == "worker_source_changed"
+            assert len(writer.requests) == 2
+            (checkout / "first.txt").write_text("done\n")
+            result = command("swarm", "resume", prior["id"], "--generation", str(stopped["generation"]), "--member", "1")
+            [member] = result["members"]
         if invalid or unconfirmed:
             state = "provider_outcome_unknown" if unconfirmed else "invalid_tool_arguments"
             assert member["state"] == "failed" and member["result"]["recovery_state"] == state

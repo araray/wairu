@@ -1496,6 +1496,7 @@ async def run_darwin_worker(dispatcher, receipts):
     from llmcore.usage import ChatUsage
 
     from wairu.sessions.coding_archive import storage_binding
+    from wairu.sessions.swarm_reads import verify_worktree_feedback
     from wairu.sessions.tool_dispatch import (
         ToolTurnResult,
         _is_builtin_file_reader,
@@ -1602,8 +1603,8 @@ async def run_darwin_worker(dispatcher, receipts):
         HostedPhaseReceipt.model_validate_json(json.dumps(row["darwin_reply"], allow_nan=False))
         for row in receipts.steps.values()
     )
-    approval_step = len(prior) - 1
-    approval_prefix = receipts.darwin_worktree_approval_prefix(approval_step)
+    worktree_step = len(prior) - 1
+    worktree_prefix = receipts.darwin_worktree_recovery_prefix(worktree_step, require_latest=False)
     executed = []
     phase_usage = {}
     completed_phase = None
@@ -1613,6 +1614,9 @@ async def run_darwin_worker(dispatcher, receipts):
     local_failure = None
     budget_wait = None
     handoff_repair = None
+
+    def worktree_results(calls):
+        return [receipts.results[receipts.call_key(worktree_step, call["id"])]["result"] for call in calls]
 
     async def request_handoff(limit):
         nonlocal handoff_repair
@@ -1633,10 +1637,20 @@ async def run_darwin_worker(dispatcher, receipts):
         return offered
 
     async def dispatch_phase(request):
-        nonlocal budget_wait, completed_phase, phase_usage, recovered_phase
+        nonlocal budget_wait, completed_phase, phase_usage, recovered_phase, local_failure
         if workflow_reader and receipts.workflow_review_source_changed():
             raise AdviceModelRefused(WORKFLOW_REVIEW_REVISION_CHANGED)
         step = request.ordinal - 1
+        if worktree_prefix is not None and step == worktree_step + 1:
+            calls = receipts.steps[worktree_step]["calls"]
+            try:
+                await asyncio.to_thread(
+                    verify_worktree_feedback, worker.checkout, calls, worktree_results(calls),
+                    ordered=True, strict_read_revisions=True,
+                )
+            except UnsettledTurn as exc:
+                local_failure = exc
+                raise AdviceModelRefused(exc.state) from None
         rejection = receipts.darwin_context_rejection
         if rejection and not rejection["retry_history"]:
             raise AdviceModelRefused("context_recovery_stopped")
@@ -1895,24 +1909,35 @@ async def run_darwin_worker(dispatcher, receipts):
                 except (OSError, ValueError) as exc:
                     local_failure = UnsettledTurn("worker_source_changed", str(exc))
                     raise HostedToolDeferred("effect_unconfirmed") from None
-        if approval_prefix is not None and step == approval_step and proposal == proposals[approval_prefix]:
-            saved = [
-                receipts.results[receipts.call_key(step, call["id"])]["result"]
-                for call in proposals[:approval_prefix]
-            ]
+        recovering_worktree = worktree_prefix is not None and step == worktree_step
+        if recovering_worktree and worktree_prefix < len(proposals) and proposal == proposals[worktree_prefix]:
             try:
                 await asyncio.to_thread(
-                    dispatcher._verify_worktree_remainder, receipts, step, proposals[:approval_prefix + 1],
-                    saved, approval_prefix, entries, names,
+                    dispatcher._verify_worktree_remainder, receipts, step, proposals[:worktree_prefix + 1],
+                    worktree_results(proposals[:worktree_prefix]), worktree_prefix, entries, names,
                 )
             except UnsettledTurn as exc:
                 local_failure = exc
                 raise HostedToolDeferred("effect_unconfirmed") from None
-        result = await dispatcher._recorded_call(
-            receipts, step, proposal, entries,
-            await dispatcher._moderate_model_output(receipts.steps[step]["text"], [proposal]), advertised_names=names,
-            tools_executed=executed, pending_approvals=[],
+        key = receipts.call_key(step, proposal["id"])
+        reconciling_write = (
+            recovering_worktree and proposal["name"] in _WRITE_TOOLS
+            and key in receipts.effects and key not in receipts.results
         )
+        try:
+            result = await dispatcher._recorded_call(
+                receipts, step, proposal, entries,
+                await dispatcher._moderate_model_output(receipts.steps[step]["text"], [proposal]), advertised_names=names,
+                tools_executed=executed, pending_approvals=[],
+            )
+            if reconciling_write and (not tool_outcome_ok(proposal["name"], result)
+                                      or (proposal["name"] == PATCH_FILES and result["result"]["status"] != "applied")):
+                raise UnsettledTurn("outcome_unknown", "The admitted worktree patch did not publish all approved file images")
+        except UnsettledTurn as exc:
+            if not recovering_worktree:
+                raise
+            local_failure = exc
+            raise HostedToolDeferred("effect_unconfirmed") from None
         if checked and not batched:
             [result] = await checked_feedback(step, proposals, [result])
         return feedback(step, proposal, result, batch=batched)

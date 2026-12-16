@@ -1164,28 +1164,64 @@ class RecordedWorkerTurn(CodingReceipts):
         revision = call["arguments"].get("expected_revision")
         return approval if revision is None or revision == file["before"] else None
 
-    def darwin_worktree_approval_prefix(self, step: int) -> int | None:
-        """Locate the approved, unstarted write in the last settled ACT phase."""
+    def darwin_worktree_recovery_prefix(self, step: int, *, require_latest=True) -> int | None:
+        """Find the local results to verify before continuing the last settled ACT."""
         if (not self.step_scoped or self.worker.engine is None or self.worker.checkout is None or self.inflight is not None
                 or step != max(self.steps, default=-1)
                 or self.closed or self.cancelled or self.archive_request or self.pending_provider_retry
-                or self.context_retry_stop or self.effects.keys() - self.results.keys()):
+                or self.context_retry_stop):
             return None
         phase = self.steps.get(step, {})
-        if phase.get("darwin_input", {}).get("operation") != "cognitive.think" or "darwin_reply" not in phase:
+        if (phase.get("darwin_input", {}).get("operation") != "cognitive.think"
+                or "darwin_reply" not in phase or not phase["calls"]):
             return None
-        for index, call in enumerate(phase["calls"]):
+        pending = self.effects.keys() - self.results.keys()
+        boundary = self.tail - int((self.blocked or {}).get("state") == "worker_source_changed")
+        latest = self.step_sequences[step]
+        prefix = 0
+        unfinished = False
+        has_search_results = False
+        for call in phase["calls"]:
+            name = call["name"]
             key = self.call_key(step, call["id"])
-            saved = self.results.get(key)
-            if saved is None:
-                if (self.approval_sequences.get(key) == self.tail
-                        and self.pending_worktree_write_approval(step, call)):
-                    return index
+            if name not in WORKTREE_TOOLS | {PATCH_FILES}:
                 return None
-            if (call["name"] not in WORKTREE_TOOLS | {PATCH_FILES} or saved.get("executed") is not True
-                    or saved.get("pending") is not None or saved["result"]["tool_name"] != call["name"]
-                    or not tool_outcome_ok(call["name"], saved["result"])):
+            if saved := self.results.get(key):
+                result = saved["result"]
+                if (unfinished or saved.get("executed") is not True or saved.get("pending") is not None
+                        or result["tool_name"] != name or not tool_outcome_ok(name, result)
+                        or (name == PATCH_FILES and result["result"]["status"] != "applied")):
+                    return None
+                has_search_results |= name not in WORKTREE_NUMBERED_READS | WORKTREE_EDITS | {PATCH_FILES}
+                prefix += 1
+                latest = self.result_sequences[key]
+                continue
+            if not unfinished and pending == {key}:
+                proof = self.effects[key].get("proof") or {}
+                # The journal already validated these effect proofs against the exact approval.
+                if (name == PATCH_FILES and "patch_files" in proof) or (
+                    name in WORKTREE_EDITS and {"path", "before", "after"} <= proof.keys()
+                    and proof["before"] != proof["after"] and proof.get("failed_edits", 0) == 0
+                ):
+                    prefix += 1
+                elif name not in WORKTREE_NUMBERED_READS or proof != {"local_read": True}:
+                    return None
+                latest = self.effect_sequences[key]
+                pending.clear()
+            elif (not unfinished and not pending and (not require_latest or self.approval_sequences.get(key) == boundary)
+                  and self.pending_worktree_write_approval(step, call)):
+                return prefix
+            elif key in self.requests or key in self.approvals or key in self.effects:
                 return None
+            elif name in WORKTREE_EDITS:
+                revision = call["arguments"].get("expected_revision")
+                if not isinstance(revision, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", revision):
+                    return None
+            elif name not in WORKTREE_NUMBERED_READS:
+                return None
+            unfinished = True
+        if not pending and (not require_latest or (latest == boundary and not has_search_results)):
+            return prefix
         return None
 
     def worktree_edit_recovery_prefix(self, step: int, *, require_latest=True) -> int | None:

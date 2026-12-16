@@ -236,23 +236,30 @@ def verify_worktree_feedback(checkout, calls, results, *, ordered=False, strict_
     latest, latest_patches = {}, {}
 
     def remember_numbered_read(path, revision):
-        if (numbered_edit_round or strict_read_revisions) and path in latest and latest[path] != revision:
-            raise UnsettledTurn("worker_source_changed", f"Recorded worktree revisions disagree for {path.name}")
+        if numbered_edit_round or strict_read_revisions:
+            previous = latest.get(path)
+            if patch := latest_patches.get(path):
+                previous = patch[patch["state"]]
+            if previous is not None and previous != revision:
+                raise UnsettledTurn("worker_source_changed", f"Recorded worktree revisions disagree for {path.name}")
         latest[path] = revision
 
     for call, result in zip(calls, results, strict=True):
         name, page = call["name"], result.get("result")
         if name == PATCH_FILES and result["success"]:
-            rows = page["files"]
-            if not ordered:
-                manifest = [{key: value for key, value in row.items() if key != "state"} for row in rows]
-                if inspect_patch_files(manifest, None, inspect_path) != rows:
-                    raise UnsettledTurn("worker_source_changed", "Recorded patch file states changed before feedback")
-            for row in rows:
-                path = inspect_path(row["path"], write=True)
-                latest.pop(path, None)
-                if ordered:
-                    latest_patches[path] = row
+            try:
+                rows = page["files"]
+                if not ordered:
+                    manifest = [{key: value for key, value in row.items() if key != "state"} for row in rows]
+                    if inspect_patch_files(manifest, None, inspect_path) != rows:
+                        raise UnsettledTurn("worker_source_changed", "Recorded patch file states changed before feedback")
+                for row in rows:
+                    path = inspect_path(row["path"], write=True)
+                    latest.pop(path, None)
+                    if ordered:
+                        latest_patches[path] = row
+            except (KeyError, OSError, TypeError, ValueError) as exc:
+                raise UnsettledTurn("worker_source_changed", "A recorded patch no longer resolves to its approved files") from exc
             continue
         if (name not in WORKTREE_TOOLS and name != INDEX_READER) or not result["success"]:
             continue
