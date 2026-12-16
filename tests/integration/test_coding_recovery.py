@@ -214,6 +214,26 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
         print_cmd.CODING_RECEIPT_VERSION = 1
         tool_dispatch.ToolDispatcher._retains_tool_requests = lambda self: False
+    if legacy_feedback and crash:
+        digest = print_cmd.contract_digest
+        open_turn = print_cmd._open_headless_turn
+        binding_fields = {
+            "provider", "model", "tool_role", "hooks", "moderation", "plugins", "grimoire",
+            "allowed_tools", "permission_mode", "persona_allow",
+        }
+
+        def legacy_opening_digest(fields):
+            if isinstance(fields, dict) and binding_fields <= fields.keys():
+                fields = {key: fields[key] for key in binding_fields}
+            return digest(fields)
+
+        async def open_legacy_turn(receipts, opening):
+            assert opening["version"] == 1
+            # The version-one writer persisted only these opening coordinates.
+            await open_turn(receipts, {key: opening[key] for key in ("version", "prompt", "attachments", "binding")})
+
+        print_cmd.contract_digest = legacy_opening_digest
+        print_cmd._open_headless_turn = open_legacy_turn
     if (workspace / "legacy-approval-catalog").exists():
         from wairu.cli.commands import print_cmd
 
@@ -5897,6 +5917,9 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
     # Version 1 used the ordinary Lite default and had no saved round-limit field.
     launch_options = ("--max-tool-rounds", str(DEFAULT_TOOL_ROUNDS)) if legacy_feedback else ()
     turn = interrupted(workspace, "patch_file", legacy_feedback=legacy_feedback, launch_options=launch_options)
+    if legacy_feedback:
+        assert turn.opened["version"] == 1
+        assert set(turn.opened) == {"version", "prompt", "attachments", "binding"}
     assert turn.status()["calls"][-1]["state"] == "started"
     assert (workspace / "answer.py").read_text() == "value = 2\n"
     assert not (workspace / "checks").exists()
