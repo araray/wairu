@@ -822,10 +822,17 @@ def compatible_provider_needs_key(instance) -> bool:
             and getattr(instance, "api_key", None) == "EMPTY")
 
 
-def require_compatible_provider_key(instance) -> None:
+def require_compatible_provider_key(instance, *, provider: str | None = None) -> None:
     if compatible_provider_needs_key(instance):
+        requirement = None
+        if name := provider_instance_name(provider):
+            requirement = {"provider": name}
+            variable = instance.config.get("api_key_env_var")
+            if isinstance(variable, str) and _ENV_VARIABLE.fullmatch(variable):
+                requirement["environment_variable"] = variable
         raise ProviderStartupError(
-            "This endpoint needs its own API key. Check /auth and reopen Wairu if the key was just saved."
+            "This endpoint needs its own API key. Check /auth and reopen Wairu if the key was just saved.",
+            requirement=requirement,
         )
 
 
@@ -1018,11 +1025,15 @@ async def _refresh_private_provider(session, binding: _Binding, settings) -> str
     return " The previous client was released. The provider could not be loaded in this session."
 
 
-async def check_selected_provider_key(client, provider):
-    """Validate an explicitly selected endpoint before the host can send a prompt."""
+async def check_selected_provider_key(client, provider, *, require_default_provider: bool = True):
+    """Validate the selected endpoint before handing the client to the host."""
+    if provider is None and require_default_provider:
+        get = getattr(getattr(client, "config", None), "get", None)
+        if callable(get):
+            provider = provider_instance_name(get("llmcore.default_provider"))
     if provider is not None and provider in client.get_available_providers():
         try:
-            require_compatible_provider_key(client.get_provider(provider))
+            require_compatible_provider_key(client.get_provider(provider), provider=provider)
         except ValueError:
             await client.close()
             raise

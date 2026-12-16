@@ -16716,6 +16716,12 @@ and the name of its key environment variable. JSON and JSONL report
 `provider_credentials_required`. Restore the key and rerun the command against
 the same turn when resuming.
 
+A managed vLLM-compatible gateway that requires a key reports the same
+diagnostic when selected through the profile default. New recorded
+headless turns open after provider startup succeeds. A Lite turn
+enrolled in a named pool starts through the pool's configured routes,
+even when the profile's default provider is unavailable.
+
 **MCP commands do nothing / "mcp SDK not installed"** — install the extra:
 `pip install "wairu[mcp]"`.
 

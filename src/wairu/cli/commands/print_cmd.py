@@ -1195,12 +1195,10 @@ def print_command(
                     )
                     if direct_route:
                         direct_opening = opening, binding_fields
-                    elif council_preset is not None or pool_cap:
+                    else:
                         if pool_cap:
                             opening["pool_input_limit"] = pool_cap
                         deferred_opening = opening
-                    else:
-                        asyncio.run(_open_headless_turn(receipts, opening))
             worker_capture = (headless_worker_capture(trace_file, trace_context, trace_http, trace_worker_http_bodies)
                               if capture_workers else None)
             council_capture = (headless_council_capture(trace_file, trace_context, trace_http or trace_http_bodies is not None)
@@ -1523,7 +1521,10 @@ async def _run_headless(
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = (darwin_recording.session_id if darwin_recording is not None
                   else f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}")
-    pooled_lite = bool((receipts and receipts.pool_name) or (opening_preview and opening_preview["pool_name"]))
+    pooled_lite = bool(
+        (receipts and receipts.pool_name) or (deferred_opening or {}).get("pool_name")
+        or (opening_preview and opening_preview["pool_name"])
+    )
     if pooled_lite:
         # Preserve llmcore's configured defaults in the recorded profile. The
         # pool resolves its own members and does not need the default adapter.
@@ -2816,7 +2817,7 @@ async def _create_llmcore(
     finally:
         if keys is not None:
             keys.clear()
-    return await check_selected_provider_key(client, provider)
+    return await check_selected_provider_key(client, provider, require_default_provider=require_default_provider)
 
 
 async def _load_tools(

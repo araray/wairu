@@ -364,6 +364,78 @@ def test_headless_missing_provider_sdk_with_dotenv(tmp_path, monkeypatch, output
         assert payload["dependency_required"] == {"provider": "analysis", "package": "openai", "extra": "openai"}
 
 
+@pytest.mark.parametrize(("launch", "output_format"), [("default", "json"), ("explicit", "jsonl")])
+def test_headless_managed_gateway_requires_its_key_before_dispatch(tmp_path, monkeypatch, launch, output_format):
+    key_name = "WAIRU_PICKER_FIXTURE_KEY"
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    key = "fixture-authenticated-gateway"
+    authorizations = []
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed and self.command == "POST":
+                authorizations.append(self.headers.get("Authorization"))
+            return parsed
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    with replacement.serve(script := Script()) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="gateway", name="gateway",
+                                 adapter="vllm", model="gpt-4.1-mini")
+        config.write_text(config.read_text().replace(
+            'thinking="disabled"', 'wairu_auth="key"\nfallback_context_length=16384',
+        ))
+        monkeypatch.delenv(key_name)
+        cmd = [
+            sys.executable, "-B", "-c", "from wairu.cli.main import main; main()",
+            "--config", str(config), "-p", "Say hello.", "--engine", "lite",
+            "--output-format", output_format, "--record-turn",
+        ]
+        if launch == "explicit":
+            cmd.extend(["--provider", "gateway"])
+        rejected = subprocess.run(cmd, input="", capture_output=True, text=True, timeout=35)
+        assert rejected.returncode == 3, rejected.stdout + rejected.stderr
+        assert not script.requests and not authorizations and not script.failures
+        diagnostic = json.loads(rejected.stdout.splitlines()[-1])
+        assert diagnostic["state"] == "provider_credentials_required"
+        assert diagnostic["credential_required"] == {"provider": "gateway", "environment_variable": key_name}
+        assert f"Export {key_name}" in diagnostic["detail"]
+        journal = default_journal()
+        if journal.path.exists():
+            assert not journal.streams(str(tmp_path.resolve()), "coding")
+
+        monkeypatch.setenv(key_name, key)
+        accepted = subprocess.run(cmd, input="", capture_output=True, text=True, timeout=35)
+        assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+        assert "Wairu route verified." in accepted.stdout
+        assert key not in accepted.stdout + accepted.stderr
+        assert authorizations == [f"Bearer {key}"] and not script.failures
+
+
+async def test_terminal_can_select_a_gateway_after_its_startup_key_becomes_available(tmp_path, monkeypatch):
+    key_name = "WAIRU_PICKER_FIXTURE_KEY"
+    with replacement.serve(script := Script()) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="gateway", name="gateway",
+                                 adapter="vllm", model="gpt-4.1-mini")
+        config.write_text(config.read_text().replace(
+            'thinking="disabled"', 'wairu_auth="key"\nfallback_context_length=16384',
+        ))
+        monkeypatch.delenv(key_name)
+        session = REPLSession(config_path=config, enable_tui=False)
+        await session.initialize()
+        try:
+            assert session._llmcore is None and not script.requests
+            assert "API key required for gateway" in session.startup_route_notice
+            assert f"Export {key_name}" in session.startup_route_notice
+            monkeypatch.setenv(key_name, "fixture-terminal-gateway-key")
+            await session.process_input("/provider gateway")
+            assert session._llmcore is not None and session.provider == "gateway"
+            assert await session._run_cognitive_cycle("Say hello.") == "Wairu route verified."
+            assert len(script.requests) == 1 and not script.failures
+        finally:
+            await session.cleanup()
+
+
 @pytest.mark.parametrize("surface", ["classic", "text", "json", "jsonl"])
 def test_explicit_storage_failure_precedes_provider_credentials(tmp_path, monkeypatch, surface):
     config = setup_workspace(tmp_path, monkeypatch, "http://127.0.0.1:1", startup="analysis",

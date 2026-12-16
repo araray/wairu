@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from wairu.credentials import (
     NEEDS_PROVIDER_KEY,
     CredentialError,
+    ProviderStartupError,
+    format_missing_provider_credential,
     provider_credential_env,
     provider_dependency_failure,
     provider_dependency_issue,
@@ -43,6 +45,8 @@ def storage_startup_issue(failure: BaseException) -> str | None:
 
 def provider_startup_issue(session, provider: str | None, failure: BaseException) -> str:
     """Explain a local bootstrap failure without exposing raw provider errors."""
+    if isinstance(failure, ProviderStartupError) and failure.requirement:
+        return format_missing_provider_credential(failure.requirement)
     if dependency := provider_dependency_failure(failure):
         return str(dependency)
     if storage := storage_startup_issue(failure):

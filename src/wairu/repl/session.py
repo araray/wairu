@@ -5536,7 +5536,9 @@ class REPLSession:
         mark_private_provider_credentials(client, bindings)
         client._wairu_tracks_private_credentials = bool(credentials)
         client._wairu_launch_config_overrides = overrides.copy()
-        return await check_selected_provider_key(client, provider)
+        return await check_selected_provider_key(
+            client, provider, require_default_provider=require_default_provider and not pool_options,
+        )
 
     async def _ensure_provider_ready(self, provider: str) -> bool:
         """Open one missing client or upgrade its unauthenticated placeholder."""

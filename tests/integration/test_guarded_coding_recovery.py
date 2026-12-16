@@ -1544,7 +1544,7 @@ def test_capped_foreground_pool_resumes_the_saved_edit_feedback(tmp_path, monkey
         tmp_path, "kimi", "moonshot-v1-8k", pool=True, primary_serves=True,
         settings=setting + "\n", verifier=verifier,
     ) as harness:
-        if interactive and input_limit == "model-window":
+        if input_limit == "model-window":
             harness.config.write_text(harness.config.read_text().replace(
                 'default_provider="kimi"', 'default_provider="unavailable-default"', 1,
             ))
