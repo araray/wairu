@@ -43,6 +43,9 @@ def _write_capture(path, data):
                         outcome="cancelled")
     finally:
         recorder.close(130)
+    # The lookup tests need a published body. Closing the recorder only waits a bounded time.
+    fragments._thread.join(timeout=15)
+    assert not fragments._thread.is_alive()
 
 
 @pytest.fixture
