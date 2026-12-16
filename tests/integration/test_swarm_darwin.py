@@ -1032,6 +1032,7 @@ main()
         config = Path(flags[1])
         with config.open("a") as stream:
             stream.write("\n[wairu.swarm_darwin]\ncontinue_after_limit=true\nscope_limit_continuation=true\n")
+            stream.write("retire_stale_tool_sources=false\n")
             stream.write("turn_history_bytes=0\nrecall_source_reads=true\n" if archive else "turn_history_bytes=8192\n")
             if ending in {"step-limit", "unmarked-step-limit", "inspection-only"}:
                 stream.write("max_iterations=2\n")
@@ -1497,7 +1498,7 @@ main()
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         config = Path(flags[1])
         with config.open("a") as stream:
-            stream.write("\n[wairu.swarm_darwin]\nturn_history_bytes=8192\n")
+            stream.write("\n[wairu.swarm_darwin]\nturn_history_bytes=8192\nretire_stale_tool_sources=false\n")
             if history_turns == 1:
                 stream.write("turn_history_turns=1\n")
             stream.write("[wairu.subagents]\nmax_iterations_per_child=3\n[wairu.plugins.files]\nbatch_reads=true\n")
@@ -1651,6 +1652,105 @@ LLMCore.import_session = import_session
 RecordedWorkerTurn.add = add
 main()
 """
+
+
+@pytest.mark.parametrize("mode", ["direct", "observed", "resume-before-report", "inherited-history"])
+def test_darwin_retires_superseded_native_source_in_the_next_phase(tmp_path, mode):
+    import wairu
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    old, new = "pending source value", "verified source value"
+    other = "a still current neighbouring file"
+    (origin / "source.txt").write_text(old + "\n")
+    (origin / "neighbour.txt").write_text(other + "\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "base")
+    inherited = mode == "inherited-history"
+    repair_phase = 5 if inherited else 3
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            phase = len(self.requests)
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            if phase == 1 or (inherited and phase == 4):
+                return "Plan:\n1. Read both files.\n2. Update the assigned source.\nReasoning:\nRetain the neighbouring file."
+            if phase == 2:
+                return "read", "read_file_ranges", {"ranges": [
+                    {"path": "source.txt", "offset": 1, "limit": 1}, {"path": "neighbour.txt", "offset": 1, "limit": 1},
+                ]}
+            if inherited and phase == 3:
+                assert "1|" + old in text and "1|" + other in text
+                return "Final Answer: Read both files. The edit is still pending."
+            if phase == repair_phase:
+                assert "1|" + old in text and "1|" + other in text
+                return "repair", "patch_file", {"path": "source.txt", "old_string": old, "new_string": new,
+                                               "expected_revision": byte_revision((old + "\n").encode())}
+            assert phase == repair_phase + 1 and "source_revision_superseded" in text, "Darwin kept the old numbered source after the edit"
+            assert "1|" + old not in text and "1|" + other in text
+            assert byte_revision((new + "\n").encode()) in text
+            return "Final Answer: Updated the assigned source and kept the neighbouring file. GOAL_COMPLETE"
+
+    cli = Path(sys.executable).with_name("wairu")
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["XDG_DATA_HOME"] = str(tmp_path / "data")
+        env["PYTHONPATH"] = os.environ.get("PYTHONPATH", str(Path(wairu.__file__).resolve().parents[1]))
+        config = Path(flags[1])
+        with config.open("a") as stream:
+            stream.write('\n[wairu.swarm_darwin]\nplanning_mode="first"\nreflection_mode="on_failure"\n'
+                         'retire_stale_tool_sources=true\n\n[wairu.plugins.files]\nbatch_reads=true\n')
+        if mode == "observed":
+            config.write_text(config.read_text().replace("retire_stale_tool_sources=true\n",
+                                                         "retire_stale_tool_sources=true\nobserve_source_reads=true\n"))
+        if inherited:
+            config.write_text(config.read_text().replace("retire_stale_tool_sources=true\n",
+                                                         "retire_stale_tool_sources=true\nturn_history_bytes=8192\n")
+                              + "\n[wairu.subagents]\nmax_iterations_per_child=2\n")
+
+        def run(*args):
+            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, origin, 75)
+            assert not expired and code == 0 and not writer.failures, (error.decode(), output.decode(), writer.failures)
+            return json.loads(output)
+
+        assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt", "--owns", "neighbour.txt")
+        launch = ("swarm", "run", "--task", "Replace the assigned source value and retain its neighbour.",
+                  "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
+                  "--member-engine", "1=darwin", "--require-edit", "1")
+        if mode == "resume-before-report":
+            cutoff = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = RecordedWorkerTurn.add
+async def add(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    if kind == 'attempt.started' and body['step'] == 3:
+        os._exit(74)
+
+RecordedWorkerTurn.add = add
+main()
+"""
+            code, expired, output, error = fixture.invoke(sys.executable, ["-B", "-c", cutoff, *flags[:2], *launch], env, origin, 75)
+            assert code == 74 and not expired and len(writer.requests) == 3, (output.decode(), error.decode(), writer.failures)
+            assert (checkout / "source.txt").read_text() == new + "\n"
+            config.write_text(config.read_text().replace("retire_stale_tool_sources=true", "retire_stale_tool_sources=false"))
+            [interrupted] = run("swarm", "list")
+            batch = run("swarm", "resume", interrupted["id"], "--generation", "1", "--member", "1", "--retry-unknown")
+        else:
+            batch = run(*launch)
+        [member] = batch["members"]
+        assert member["state"] == "completed" and len(writer.requests) == repair_phase + 1
+        assert (checkout / "source.txt").read_text() == new + "\n"
+        assert (checkout / "neighbour.txt").read_text() == other + "\n"
+        assert (origin / "source.txt").read_text() == old + "\n"
 
 
 @pytest.mark.parametrize("boundary", ["check", "transcript", "tool-limit", "tool-limit-failed-check",

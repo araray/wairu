@@ -64,28 +64,30 @@ def _retire_batch(quote, current):
         replaced = [_retire_quote(item, current) if isinstance(item, dict) else (item, None) for item in ranges]
         return {**quote, "numbered_ranges": [item for item, _ in replaced]}, [seq for _, seq in replaced if seq]
     raw = _object(quote.get("text"))
-    if not isinstance(pages := raw.get("results"), list):
-        return quote, []
-    results = [_superseding_result(page, current) for page in pages]
-    if not any(results):
-        return quote, []
-    raw["results"] = [{"source_revision_superseded": True} if sequence else page
-                      for page, sequence in zip(pages, results, strict=True)]
-    return {**quote, "text": json_line(raw)}, [seq for seq in results if seq]
+    payload, retired = retire_native_read_payload("read_file_ranges", raw, current)
+    return ({**quote, "text": json_line(payload)}, retired) if retired else (quote, [])
 
 
-def retire_handoff_sources(handoff, current):
-    """Replace stale per-file quotes while preserving the original occurrence and call IDs."""
-    if handoff is None or not current:
-        return handoff, None
-    sources = set(handoff.source_message_ids)
-    lines = handoff.text.split("\n")
+def retire_native_read_payload(tool, payload, current):
+    if tool == "read_file_lines" and (sequence := _superseding_result(payload, current)):
+        return {"source_revision_superseded": True}, [sequence]
+    if tool == "read_file_ranges" and isinstance(pages := payload.get("results"), list):
+        results = [_superseding_result(page, current) for page in pages]
+        if any(results):
+            pages = [{"source_revision_superseded": True} if sequence else page
+                     for page, sequence in zip(pages, results, strict=True)]
+            return {**payload, "results": pages}, [seq for seq in results if seq]
+    return payload, []
+
+
+def _retire_source_text(text, current, sources=None):
+    lines = text.split("\n")
     calls, edits, pages = {}, set(), 0
     for position, line in enumerate(lines):
         if not line.startswith("{"):
             continue
         quote = _object(line)
-        if not isinstance(source := quote.get("source"), str) or source not in sources:
+        if not isinstance(source := quote.get("source"), str) or (sources is not None and source not in sources):
             continue
         if quote.get("role") == "assistant":
             proposals = quote.get("calls")
@@ -108,9 +110,21 @@ def retire_handoff_sources(handoff, current):
             lines[position] = json_line(edited)
             edits.update(retired)
             pages += len(retired)
+    return ("\n".join(lines) if edits else text), edits, pages
+
+
+def retire_archived_source_text(text, current):
+    """Refresh a host-built literal archive whose tool occurrences are already bound."""
+    return _retire_source_text(text, current)[0] if current else text
+
+
+def retire_handoff_sources(handoff, current):
+    """Replace stale per-file quotes while preserving the original occurrence and call IDs."""
+    if handoff is None or not current:
+        return handoff, None
+    text, edits, pages = _retire_source_text(handoff.text, current, set(handoff.source_message_ids))
     if not edits:
         return handoff, None
-    text = "\n".join(lines)
     return replace(handoff, text=text), {
         "base_sha256": handoff_projection_digest(handoff, handoff.text),
         "projection_sha256": handoff_projection_digest(handoff, text),

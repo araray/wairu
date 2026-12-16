@@ -637,6 +637,7 @@ turn_history_turns = 3  # Inspect at most this many settled turns within the sam
 preserve_original_assignment = true  # Keep the task when automatic turn history is disabled.
 recall_source_reads = false  # Let a Darwin worker reopen exact earlier numbered reads in its assignment.
 observe_source_reads = false  # Retain confirmed worktree read receipts for Council evidence.
+retire_stale_tool_sources = true  # Project historical tool output against the latest approved edit revisions.
 continue_after_limit = true  # Let a writer continue after a reported inner limit while a Swarm turn remains.
 scope_limit_continuation = true  # With owned numbered source, offer editors on the first decision after the limit.
 show_tool_budget = true  # Include the remaining allowances in each native tool decision.

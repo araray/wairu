@@ -65,6 +65,7 @@ _DESCRIPTOR_OPTIONS = (
     "max_proposal_repairs",
     "compact_observation_actions", "finalize_on_tool_limit", "allow_host_handoff",
     "retry_history_iterations",
+    "project_history_results", "project_history_context",
 )
 _LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
 _ENGINE_ARGS = ("descriptor", "planning_mode", *_LIMITS)
@@ -172,6 +173,8 @@ def read_darwin_binding(binding):
         or ("compact_observation_actions" in descriptor and (
             descriptor["compact_observation_actions"] is not True or descriptor.get("compact_context") is not True
         ))
+        or ("project_history_results" in descriptor and descriptor["project_history_results"] is not True)
+        or ("project_history_context" in descriptor and descriptor["project_history_context"] is not True)
         or ("history_limits" in descriptor and (
             not descriptor["history_limits"] or not _valid_history_limits(descriptor["history_limits"])
             or ("retry_excerpt_chars" in descriptor["history_limits"] and not descriptor.get("retry_history_iterations"))
@@ -312,6 +315,14 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         raise ValueError("Set wairu.swarm_darwin.compact_observation_actions to true or false")
     if compact_actions and policy.get("compact_context"):
         policy["compact_observation_actions"] = True
+    retire_history = config.get("retire_stale_tool_sources", True)
+    if type(retire_history) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.retire_stale_tool_sources to true or false")
+    if retire_history:
+        supported = inspect.signature(describe).parameters
+        for setting in ("project_history_results", "project_history_context"):
+            if setting in supported:
+                policy[setting] = True
     batch_limit = config.get("max_calls_per_reply", 1)
     if type(batch_limit) is not int or batch_limit < 1:
         raise ValueError("Set wairu.swarm_darwin.max_calls_per_reply to a positive integer")
@@ -491,6 +502,7 @@ def admit_workflow_darwin_binding(client, config, runtime):
     }
     settings = {key: value for key, value in config.items() if key in options}
     settings["phase_steering"] = False
+    settings["retire_stale_tool_sources"] = False
     binding = admit_darwin_binding(client, settings, runtime, guarded=True)
     binding = read_darwin_binding({**binding, "workflow_reader": True})
     require_darwin_descriptor(client, binding)
@@ -706,6 +718,63 @@ def _native_read_results(receipts, step):
                 results.append((call, result))
         if results:
             yield source, results
+
+
+def _history_source_projectors(receipts, archives):
+    from wairu.sessions.handoff_summary import json_line
+    from wairu.sessions.swarm_source_retirement import retire_archived_source_text, retire_native_read_payload, worker_source_revisions
+
+    prepared_step = None
+    current, observed, projections = {}, None, {}
+
+    def refresh(ordinal):
+        nonlocal prepared_step, current, observed, projections
+        step = ordinal - 1
+        if step != prepared_step:
+            prepared_step = step
+            current = worker_source_revisions(receipts, step)
+            observed = None
+            projections = {}
+        return step
+
+    def project_result(ordinal, tool, result):
+        nonlocal observed
+        if tool not in {"read_file_lines", "read_file_ranges"} or result.is_error:
+            return None
+        step = refresh(ordinal)
+        if not current:
+            return None
+        if result.content.startswith("Saved numbered source lines · wairu-read:"):
+            if observed is None:
+                observed = {
+                    _read_message_id(receipts, source, call["id"]): saved["result"]
+                    for source, results in _native_read_results(receipts, step) for call, saved in results
+                }
+            payload = observed.get(result.content.partition("wairu-read:")[2])
+        else:
+            try:
+                payload = json.loads(result.content)
+            except (RecursionError, ValueError):
+                return None
+        if not isinstance(payload, dict):
+            return None
+        projected, retired = retire_native_read_payload(tool, payload, current)
+        return json_line(projected) if retired else None
+
+    def project_context(ordinal, field, text):
+        if not archives:
+            return None
+        refresh(ordinal)
+        if not current:
+            return None
+        for archive in archives:
+            if archive in text:
+                if archive not in projections:
+                    projections[archive] = retire_archived_source_text(archive, current)
+                text = text.replace(archive, projections[archive])
+        return text
+
+    return project_result, project_context
 
 
 def _native_read_inputs(receipts, step, phase_input, retained):
@@ -1967,6 +2036,7 @@ async def run_darwin_worker(dispatcher, receipts):
         replay = HostedReplay(save, prior, effect, record_skipped=record_skipped, finish_batch=finish_batch if checked else None)
 
     question, context = receipts.opened["prompt"], receipts.opened["system_prompt"]
+    archives = []
     if (history_policy := binding.get("turn_history")) and receipts.iteration:
         from wairu.sessions.swarm_darwin_archive import darwin_turn_history
 
@@ -1983,7 +2053,9 @@ async def run_darwin_worker(dispatcher, receipts):
         question += "\n\n" + history_policy["guidance"]["text"]
         if history:
             source = "preceding Darwin turn" if min(max_turns, receipts.iteration) == 1 else "recent Darwin turns"
-            question += f"\n\nSettled evidence from the {source}:\n" + history
+            archive = f"\n\nSettled evidence from the {source}:\n" + history
+            archives.append(archive)
+            question += archive
     elif binding.get("preserve_original_assignment") and receipts.iteration:
         from wairu.sessions.swarm_darwin_archive import darwin_assignment
 
@@ -1993,16 +2065,24 @@ async def run_darwin_worker(dispatcher, receipts):
             raise UnsettledTurn("history_changed", str(exc)) from exc
     if history := binding.get("follow_history"):
         if "guidance" in history:
-            context += "\n\nHistorical evidence from the previous assignment:\n" + history["text"]
+            archive = "\n\nHistorical evidence from the previous assignment:\n" + history["text"]
+            context += archive
         else:
-            question += "\n\nVerified public history from the previous assignment:\n" + history["text"]
+            archive = "\n\nVerified public history from the previous assignment:\n" + history["text"]
+            question += archive
+        archives.append(archive)
     provider, model = ("pool", route.name) if isinstance(route, CodingPool) else (route.instance or route.provider, route.model)
+    project_result, project_context = _history_source_projectors(receipts, archives)
+    project_results = policy.pop("project_history_results", False)
+    project_archives = policy.pop("project_history_context", False)
     result = await dispatcher._llmcore.run_hosted_tool_engine(
         "darwin", **{key: binding[key] for key in _ENGINE_ARGS}, run_id=receipts.id, question=question,
         context=context, provider=provider, model=model,
         tools=tools, request_model=dispatch, request_tool=effect, replay=replay,
         **({"select_tool_names": select_tool_names} if scope_edits else {}),
         **({"request_handoff": request_handoff} if descriptor.get("allow_host_handoff") else {}), **policy,
+        **({"project_history_result": project_result} if project_results else {}),
+        **({"project_history_context": project_context} if project_archives else {}),
     )
     if local_failure is not None:
         raise local_failure
