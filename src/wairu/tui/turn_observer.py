@@ -618,7 +618,7 @@ class TurnObserver:
         if self.receipt_available:
             hint = f"/tools receipt SEQUENCE · {hint}"
         if client.hello.get("darwin_provider_retry") == 1:
-            hint = hint.replace("Ctrl+Q", "/recovery · Ctrl+Q")
+            hint = f"/recovery · Ctrl+Q · {hint.removesuffix(' · Ctrl+Q')}"
         self.help.set_text(hint)
         while True:
             dialogue = {}

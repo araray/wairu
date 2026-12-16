@@ -1682,7 +1682,7 @@ def _request_transition_rows(transitions) -> Rows:
     for key, label in (
         ("opening_to_request", "Turn opening to first request"),
         ("model_to_tool", "Model receipt to first tool receipt"),
-        ("model_to_verifier", "Model receipt to verifier admission"),
+        ("model_to_verifier", "Model receipt to first verifier receipt"),
         ("tool_to_verifier", "Last tool receipt to verifier admission"),
         ("verifier_to_verifier", "Verifier verdict to next verifier admission"),
         ("verification", "Verifier admission to verdict"),
