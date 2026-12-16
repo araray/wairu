@@ -2,14 +2,16 @@ import asyncio
 import json
 import sys
 from pathlib import Path
+from threading import Event
 
 import pytest
 from grimoire.rituals.parser import parse_ritual
 
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
 from wairu.sessions.workflow_plan import (
     GLOB,
     PATCH,
+    PRESENT,
     READ,
     REVIEW,
     SWARM_BUDGET_WAIT_PLAN_VERSION,
@@ -214,6 +216,62 @@ async def test_unobserved_patch_is_never_reissued_after_a_claim(tmp_path, monkey
     result = await store.run(run_id, host)
     assert result["state"] == "failed" and result["steps"]["patch"]["state"] == "unconfirmed"
     assert target.read_text() == "before\n"
+
+
+@pytest.mark.asyncio
+async def test_repeated_workflow_cancellation_holds_the_lease_until_publication(tmp_path, monkeypatch):
+    from wairu.sessions import workflow_artifacts
+
+    source = tmp_path / "report.md"
+    payload = b"Approved report\n"
+    source.write_bytes(payload)
+    host = await WorkflowTools.load(tmp_path, {})
+    journal = SessionJournal(tmp_path / "journal")
+    store = Workflows(journal, tmp_path)
+    definition = plan(host, [step("report", PRESENT, {"path": source.name})])
+    run_id = store.open(definition)["id"]
+    offer = (await store.run(run_id, host))["steps"]["report"]
+    await store.decide(run_id, offer["approval"], True)
+
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    release = Event()
+    publish = workflow_artifacts.publish_snapshot
+
+    def held_publish(*args, **kwargs):
+        loop.call_soon_threadsafe(started.set)
+        try:
+            assert release.wait(10), "test did not release artifact publication"
+            publish(*args, **kwargs)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(workflow_artifacts, "publish_snapshot", held_publish)
+    worker = asyncio.create_task(store.run(run_id, host))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        worker.cancel()
+        await asyncio.sleep(0)
+        worker.cancel()
+        await asyncio.wait({worker}, timeout=1)
+
+        observer = JournalWriter(journal, str(tmp_path), "", "workflow", run_id)
+        with pytest.raises(CoordinatorBusy), observer.claim():
+            pass
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+        await asyncio.wait_for(finished.wait(), timeout=5)
+
+    assert store.show(run_id)["steps"]["report"]["state"] == "running"
+    source.write_text("Changed after the approved snapshot.\n")
+    outcome = await store.run(run_id, host)
+    assert outcome["state"] == "completed"
+    assert outcome["steps"]["report"]["recovery"] == "snapshot_observed"
+    [retained] = journal.path.parent.rglob("*.bin")
+    assert retained.read_bytes() == payload
 
 
 async def test_workflow_watch_observes_approval_then_active_tool_and_exits_on_settlement(tmp_path, monkeypatch):

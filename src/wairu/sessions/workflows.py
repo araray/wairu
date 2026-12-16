@@ -39,6 +39,7 @@ from wairu.sessions.journal import (
     SessionJournal,
     UninitializedJournal,
     contract_digest,
+    drain_write,
 )
 from wairu.sessions.mutation_preview import MutationPreview, compute_mutation_preview
 from wairu.sessions.program_sandbox import ProgramFailure, run_program
@@ -928,15 +929,13 @@ class Workflows:
 
             async def service_step(step, record, recovering):
                 if step["tool"] == PRESENT:
-                    task = asyncio.create_task(
+                    # Keep the stream lease through publication and quota release.
+                    result, cancelled = await drain_write(
                         run_present(writer, host, record, recovering=recovering)
                     )
-                    try:
-                        return await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        # Keep the stream lease through publication and quota release.
-                        await task
-                        raise
+                    if cancelled:
+                        raise cancelled
+                    return result
                 request = record["request"]
                 if step["tool"] == COUNCIL:
                     return await run_council(
