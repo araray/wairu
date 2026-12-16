@@ -2425,7 +2425,7 @@ main()
                 peer.terminal(b"verify.py")
                 attempts = len(provider.requests)
                 peer.send(b"/allow 2\r" if boundary in {"partial", "stale"} else b"/allow 1\r")
-                peer.terminal(completed)
+                assert peer.terminal(completed, b"Could not save the Darwin verifier receipt.") == completed
                 assert len(provider.requests) == attempts
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
@@ -2455,7 +2455,7 @@ main()
         assert selected["reviewed_diff"].count("+READY") == 2
         assert selected["state"] == {
             "partial": "patch stopped", "stale": "stale target", "denied": "denied",
-            "local": "post-images observed", "post-hook": "post-images observed",
+            "local": "post-images observed", "post-hook": "applied",
         }[boundary]
         if boundary in {"local", "partial"}:
             async def shared_diff(host):

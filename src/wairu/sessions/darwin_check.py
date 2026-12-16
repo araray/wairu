@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
@@ -303,7 +304,7 @@ class DarwinCompletionCheck:
 
         async def save_verdict(feedback: str, observed_calls: list[dict]) -> None:
             await save({
-                "pending_verifier": False, "check_report": dict(self.report), "tool_calls": observed_calls,
+                "pending_verifier": False, "check_report": deepcopy(self.report), "tool_calls": observed_calls,
                 **(self.post_hook_job.post_hook_settlement if self.post_hook_job is not None else {}),
                 **({VERIFIER_PRE_HOOK: None} if recording is not None and recording.extra.get(VERIFIER_PRE_HOOK) else {}),
                 **({"terminal_verified": True} if iteration is None else {"check_feedback": feedback}),
@@ -315,7 +316,9 @@ class DarwinCompletionCheck:
             if job is not None:
                 admission[verifier_job_key(iteration, edit="candidate_sha256" in job)] = job
                 if iteration is not None:
-                    admission["check_report"] = dict(self.report)
+                    # The live report is updated at exit. Keep the admitted
+                    # checkpoint unconfirmed until its own verdict commits.
+                    admission["check_report"] = deepcopy(self.report)
             elif images:
                 direct_inputs = await asyncio.to_thread(observe_edit_images, images)
             await save(admission)
