@@ -1214,6 +1214,8 @@ main()
             code, expired, out, err = fixture.invoke(runner[0], [*runner[1], *flags[:2], *args], env, origin, 80)
             assert not writer.failures, writer.failures
             assert not expired and code == (-signal.SIGKILL if interrupted else expected), (out + err).decode(errors="replace")
+            if expected:
+                return (out + err).decode(errors="replace")
             return None if interrupted else json.loads(out)
 
         assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")
@@ -1236,10 +1238,9 @@ main()
             assert historical in saved
             transcript.write_text(saved.replace(historical, "archive-key=forged-0000"))
         profile.write_text(profile.read_text().replace("recall_source_reads=true", "recall_source_reads=false"))
-        followed = command("swarm", "resume", batch, "--generation", "1", "--member", "1", expected=int(alter_transcript))
+        followed = command("swarm", "resume", batch, "--generation", "1", "--member", "1", expected=2 if alter_transcript else 0)
         if alter_transcript:
-            [worker] = followed["members"]
-            assert worker["state"] == "failed" and worker["result"]["recovery_state"] == "worker_source_changed"
+            assert "Saved worker conversation differs from the admitted prefix" in followed
             assert len(writer.requests) == 7 and current in (checkout / "source.txt").read_text()
             return
         assert followed["state"] == "completed"
