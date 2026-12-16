@@ -3,12 +3,16 @@
 import json
 import re
 import shlex
+from collections.abc import Awaitable
 from posixpath import basename
 
 from wairu.sessions.local_process import ShellOutputSink, valid_output_tail_lines
 from wairu.sessions.pytest_output import (
-    PYTEST_FAILURE_DETAILS, PYTEST_SUMMARY_OUTCOMES, captured_pytest_failure_details,
-    pytest_output_rows, pytest_summary_counts,
+    PYTEST_FAILURE_DETAILS,
+    PYTEST_SUMMARY_OUTCOMES,
+    captured_pytest_failure_details,
+    pytest_output_rows,
+    pytest_summary_counts,
 )
 from wairu.sessions.required_check import ShellTestPolicy
 from wairu.sessions.tool_outcomes import shell_exit_details
@@ -176,7 +180,7 @@ class CapturedTestTails:
         if self._downstream is not None:
             self._downstream.append(fd, data)
 
-    def publish(self, truncated: tuple[bool, bool]) -> dict:
+    def publish(self, truncated: tuple[bool, bool]) -> dict | Awaitable[dict]:
         if self._downstream is not None:
             return self._downstream.publish(truncated)
         return {}

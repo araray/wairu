@@ -367,7 +367,11 @@ class ShellOutputSpill:
             self.observe(descriptor, data)
         self.remaining -= self.streams[descriptor].append(data, self.remaining)
 
-    def publish(self, truncated: tuple[bool, bool]) -> dict:
+    async def publish(self, truncated: tuple[bool, bool]) -> dict:
+        """Flush and sync the staged files outside the host's event loop."""
+        return await asyncio.to_thread(self._publish, truncated)
+
+    def _publish(self, truncated: tuple[bool, bool]) -> dict:
         return {
             name: self.streams[descriptor].publish(self.directory, int(time.time()) + RETENTION_SECONDS)
             for descriptor, name in ((1, "stdout"), (2, "stderr"))

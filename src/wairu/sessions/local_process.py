@@ -11,6 +11,7 @@ import sys
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager, closing, nullcontext, suppress
 from contextvars import ContextVar
+from inspect import isawaitable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
@@ -54,9 +55,11 @@ def shell_command_argv(command: str, *, pipefail: bool) -> list[str]:
 
 
 class ShellOutputSink(Protocol):
+    """Publish on the owning thread or let the sink arrange async I/O."""
+
     def append(self, descriptor: int, data: bytes) -> None: ...
 
-    def publish(self, truncated: tuple[bool, bool]) -> dict: ...
+    def publish(self, truncated: tuple[bool, bool]) -> dict | Awaitable[dict]: ...
 
 
 shell_output_sink: ContextVar[ShellOutputSink | None] = ContextVar("shell_output_sink", default=None)
@@ -178,7 +181,8 @@ class _CommandCapture(asyncio.SubprocessProtocol):
 
         async def settle() -> None:
             if self.sink is not None:
-                outputs = await asyncio.to_thread(self.sink.publish, (self.stdout.truncated, self.stderr.truncated))
+                publication = self.sink.publish((self.stdout.truncated, self.stderr.truncated))
+                outputs = await publication if isawaitable(publication) else publication
                 if outputs:
                     result["output_artifacts"] = outputs
             if self.on_exit is not None:

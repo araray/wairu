@@ -840,7 +840,7 @@ class TestShellPlugin:
         with artifacts.ShellOutputSpill(directory) as spill:
             spill.append(1, b"abcdefghijk")
             spill.append(2, b"error")
-            records = spill.publish((True, True))
+            records = spill._publish((True, True))
         assert records["stdout"]["gap"] == "quota"
         assert records["stdout"]["retained_bytes"] == 8
         assert records["stdout"]["observed_bytes"] == 11

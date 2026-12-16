@@ -97,7 +97,7 @@ def test_workspace_quota_counts_live_reservations_and_recovers_abandoned_bytes(t
         with second.claim(), spill_for(second) as spill:
             assert spill.remaining == 4
             spill.append(2, b"123456789")
-            retained = spill.publish((False, True))["stderr"]
+            retained = spill._publish((False, True))["stderr"]
         assert retained["retained_bytes"] == 4 and retained["gap"] == "quota"
         assert quota.reclaim()["used_or_reserved_bytes"] == 12
         assert any(path.stat().st_size == 8 for path in first.output_directory.glob("*.part"))
@@ -189,7 +189,7 @@ async def test_shell_publication_keeps_the_loop_responsive_and_settles_the_exit(
     loop_thread = get_ident()
     publication_started = asyncio.Event()
     release = Event()
-    normal_publish = spill.publish
+    normal_publish = spill._publish
     receipts = []
     publisher_threads = []
 
@@ -203,7 +203,7 @@ async def test_shell_publication_keeps_the_loop_responsive_and_settles_the_exit(
     async def record_exit(result):
         receipts.append(result)
 
-    monkeypatch.setattr(spill, "publish", pause_publication)
+    monkeypatch.setattr(spill, "_publish", pause_publication)
     shell = ShellPlugin()
     await shell.initialize()
     shell.max_output = 8
@@ -261,7 +261,7 @@ def test_quota_maintenance_lease_is_shared_not_exclusive(tmp_path, monkeypatch):
     with turn.claim(), spill_for(turn) as spill:
         spill.append(1, b"abcdefgh")
         spill.streams[1].file.flush()
-        spill.publish((True, False))
+        spill._publish((True, False))
     for path in turn.output_directory.iterdir():
         os.utime(path, (1, 1))
 
@@ -297,7 +297,7 @@ def test_cleanup_command_only_reclaims_expired_artifacts_in_current_workspace(tm
     for turn in (owner, other):
         with turn.claim(), spill_for(turn) as spill:
             spill.append(1, b"private stdout")
-            records.append(spill.publish((True, False))["stdout"])
+            records.append(spill._publish((True, False))["stdout"])
     monkeypatch.setattr(artifacts.time, "time", lambda: max(record["expires_at"] for record in records))
     result = CliRunner().invoke(app, ["turn", "clean-output"])
     assert result.exit_code == 0, result.output
@@ -331,7 +331,7 @@ def test_workflow_snapshots_and_shell_share_the_workspace_quota(tmp_path, monkey
     with turn.claim(), spill_for(turn) as spill:
         assert spill.remaining == 6
         spill.append(1, b"123456789")
-        assert spill.publish((True, False))["stdout"]["retained_bytes"] == 6
+        assert spill._publish((True, False))["stdout"]["retained_bytes"] == 6
     assert quota.reclaim()["used_or_reserved_bytes"] == 12
 
 
