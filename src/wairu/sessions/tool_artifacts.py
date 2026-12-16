@@ -337,6 +337,8 @@ class ShellOutputSpill:
         self.streams = {1: _SpillStream(), 2: _SpillStream()}
         self.remaining = 0
         self.observe = None
+        self._pending: list[tuple[int, bytes]] | None = None
+        self._pending_bytes = {1: 0, 2: 0}
 
     def __enter__(self) -> ShellOutputSpill:
         try:
@@ -369,24 +371,53 @@ class ShellOutputSpill:
         self._append(descriptor, data)
 
     def split_capture(self) -> ShellPipeCapture | None:
-        if self.remaining:
+        if self._pending is not None or self.remaining:
             return ShellPipeCapture(self.observe, self._append)
         return None
 
+    def _start_staging(self) -> None:
+        pending, self._pending = self._pending, None
+        self.__enter__()
+        for descriptor, data in pending or ():
+            self._store(descriptor, data)
+
     def _append(self, descriptor: int, data: bytes) -> None:
+        if self._pending is not None:
+            if sum(self._pending_bytes.values()) + len(data) <= MODEL_SPILL_MINIMUM:
+                self._pending.append((descriptor, data))
+                self._pending_bytes[descriptor] += len(data)
+                return
+            self._start_staging()
+        self._store(descriptor, data)
+
+    def _store(self, descriptor: int, data: bytes) -> None:
         self.remaining -= self.streams[descriptor].append(data, self.remaining)
 
     async def publish(self, truncated: tuple[bool, bool]) -> dict:
         """Flush and sync the staged files outside the host's event loop."""
+        if self._pending is not None and not self._publication_streams(truncated):
+            return {}
         return await asyncio.to_thread(self._publish, truncated)
 
-    def _publish(self, truncated: tuple[bool, bool]) -> dict:
-        return {
-            name: self.streams[descriptor].publish(self.directory, int(time.time()) + RETENTION_SECONDS)
+    def _publication_streams(self, truncated: tuple[bool, bool]) -> list[tuple[int, str]]:
+        observed = self._pending_bytes if self._pending is not None else {
+            descriptor: stream.observed for descriptor, stream in self.streams.items()
+        }
+        return [
+            (descriptor, name)
             for descriptor, name in ((1, "stdout"), (2, "stderr"))
             if truncated[descriptor - 1] or (
-                self.minimum is not None and self.streams[descriptor].observed >= self.minimum
+                self.minimum is not None and observed[descriptor] >= self.minimum
             )
+        ]
+
+    def _publish(self, truncated: tuple[bool, bool]) -> dict:
+        streams = self._publication_streams(truncated)
+        if streams and self._pending is not None:
+            self._start_staging()
+        return {
+            name: self.streams[descriptor].publish(self.directory, int(time.time()) + RETENTION_SECONDS)
+            for descriptor, name in streams
         }
 
     def __exit__(self, *_exc) -> None:
@@ -399,16 +430,18 @@ class ShellOutputSpill:
 
     @asynccontextmanager
     async def open(self):
-        """Keep disk inventory and cleanup off the subprocess event loop."""
-        capture, cancelled = await drain_write(asyncio.to_thread(self.__enter__))
+        """Buffer short output before reserving disk space for a staged capture."""
+        self._pending = []
+        self._pending_bytes = {1: 0, 2: 0}
         try:
-            if cancelled is not None:
-                raise cancelled
-            yield capture
+            yield self
         finally:
-            _, cancelled = await drain_write(asyncio.to_thread(self.__exit__))
-            if cancelled is not None:
-                raise cancelled
+            if self._pending is None:
+                _, cancelled = await drain_write(asyncio.to_thread(self.__exit__))
+                if cancelled is not None:
+                    raise cancelled
+            else:
+                self._pending = None
 
 
 class ArtifactExpired(ValueError):

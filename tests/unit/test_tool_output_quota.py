@@ -39,6 +39,92 @@ def spill_for(turn):
     return artifacts.ShellOutputSpill(turn.output_directory, quota=quota)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clip", [False, True])
+async def test_short_shell_allocates_storage_only_if_retention_is_needed(tmp_path, monkeypatch, clip):
+    monkeypatch.setattr(artifacts, "ensure_output_reaper", lambda _root: None)
+    journal = SessionJournal(tmp_path / "journal")
+    turn = CodingReceipts(journal, str(tmp_path))
+    await turn.add("turn.opened", "", version=2)
+    spill = spill_for(turn)
+    stages = []
+    reserve = spill.quota.reserve
+    release = spill.quota.release
+
+    def check_reserve(directory):
+        stages.append(("reserve", (tmp_path / "command-ended").exists()))
+        return reserve(directory)
+
+    def check_release(directory):
+        stages.append(("release", True))
+        return release(directory)
+
+    monkeypatch.setattr(spill.quota, "reserve", check_reserve)
+    monkeypatch.setattr(spill.quota, "release", check_release)
+    with turn.claim():
+        async with spill.open():
+            token = shell_output_sink.set(spill)
+            try:
+                result = await run_local_command(
+                    [sys.executable, "-B", "-c", "from pathlib import Path; print('short'); Path('command-ended').touch()"],
+                    cwd=tmp_path, timeout_seconds=10, output_limit=2 if clip else 80,
+                )
+            finally:
+                shell_output_sink.reset(token)
+
+    assert result["returncode"] == 0
+    if clip:
+        assert stages == [("reserve", True), ("release", True)]
+        stdout = result["output_artifacts"]["stdout"]
+        assert artifacts.read_artifact(turn.output_directory, stdout, 0, 6) == b"short\n"
+    else:
+        assert stages == []
+        assert result["stdout"] == "short\n" and "output_artifacts" not in result
+        assert not turn.output_directory.exists()
+
+
+@pytest.mark.asyncio
+async def test_shell_spill_keeps_the_buffered_prefix_when_output_grows(tmp_path, monkeypatch):
+    monkeypatch.setattr(artifacts, "ensure_output_reaper", lambda _root: None)
+    journal = SessionJournal(tmp_path / "journal")
+    turn = CodingReceipts(journal, str(tmp_path))
+    await turn.add("turn.opened", "", version=2)
+    spill = spill_for(turn)
+    prefix = asyncio.Event()
+
+    def observe(fd, data):
+        if fd == 2:
+            prefix.set()
+
+    spill.observe = observe
+    command = (
+        "import os, time\nfrom pathlib import Path\n"
+        "os.write(1, b'prefix'); os.write(2, b'warn')\n"
+        "while not Path('continue').exists(): time.sleep(.01)\n"
+        "os.write(1, b'x' * 8192 + b'tail')"
+    )
+    with turn.claim():
+        async with spill.open():
+            token = shell_output_sink.set(spill)
+            task = asyncio.create_task(run_local_command(
+                [sys.executable, "-B", "-c", command], cwd=tmp_path, timeout_seconds=10, output_limit=2,
+            ))
+            try:
+                await asyncio.wait_for(prefix.wait(), timeout=5)
+                assert not turn.output_directory.exists()
+            finally:
+                (tmp_path / "continue").touch()
+                try:
+                    result = await task
+                finally:
+                    shell_output_sink.reset(token)
+
+    assert result["returncode"] == 0
+    stdout, stderr = (result["output_artifacts"][stream] for stream in ("stdout", "stderr"))
+    assert artifacts.read_artifact(turn.output_directory, stdout, 0, 8202) == b"prefix" + b"x" * 8192 + b"tail"
+    assert artifacts.read_artifact(turn.output_directory, stderr, 0, 4) == b"warn"
+
+
 def test_literal_search_verifies_the_stream_and_crosses_block_boundaries(tmp_path):
     directory = tmp_path / "private" / "output"
     directory.parent.mkdir(mode=0o700)
@@ -148,13 +234,18 @@ async def test_repeated_shell_cancellation_drains_the_output_reservation(tmp_pat
             loop.call_soon_threadsafe(finished.set)
 
     monkeypatch.setattr(spill, method, pause_transition)
-    entered_shell = False
-
     async def run_shell():
-        nonlocal entered_shell
+        command = "import time; print('x' * 8192, flush=True)"
+        if phase == "setup":
+            command += "; time.sleep(30)"
         with turn.claim():
             async with spill.open():
-                entered_shell = True
+                token = shell_output_sink.set(spill)
+                try:
+                    await run_local_command([sys.executable, "-B", "-c", command],
+                                            cwd=tmp_path, timeout_seconds=45, output_limit=16 * 1024)
+                finally:
+                    shell_output_sink.reset(token)
 
     owner = asyncio.create_task(run_shell())
     try:
@@ -172,7 +263,6 @@ async def test_repeated_shell_cancellation_drains_the_output_reservation(tmp_pat
             await owner
         await asyncio.wait_for(finished.wait(), timeout=5)
 
-    assert entered_shell is (phase == "cleanup")
     assert list(turn.output_directory.iterdir()) == []
     with journal.transaction() as db:
         assert db.execute("SELECT 1 FROM tool_output_allocations WHERE turn=?", (turn.id,)).fetchone() is None

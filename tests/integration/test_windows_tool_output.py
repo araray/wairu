@@ -16,6 +16,7 @@ from uuid import uuid4
 from wairu.sessions import tool_artifacts as output
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.local_process import run_local_command, shell_output_sink
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires Windows file security APIs")
@@ -35,8 +36,32 @@ class TestWindowsToolOutput(unittest.TestCase):
         with self.turn.claim(), output.ShellOutputSpill(self.directory, quota=self.quota) as spill:
             spill.append(1, data)
             spill.append(2, b"diagnostic\r\n")
-            records = spill.publish((True, True))
+            records = asyncio.run(spill.publish((True, True)))
         return records, data
+
+    def test_short_shell_creates_private_output_only_when_clipped(self):
+        async def command(limit):
+            spill = output.ShellOutputSpill(self.directory, quota=self.quota)
+            with self.turn.claim():
+                async with spill.open():
+                    token = shell_output_sink.set(spill)
+                    try:
+                        return await run_local_command(
+                            [sys.executable, "-B", "-c", "import os; os.write(1, b'short')"],
+                            cwd=self.root, timeout_seconds=10, output_limit=limit,
+                        )
+                    finally:
+                        shell_output_sink.reset(token)
+
+        ordinary = asyncio.run(command(80))
+        self.assertEqual((ordinary["returncode"], ordinary["stdout"]), (0, "short"))
+        self.assertFalse(self.directory.exists())
+
+        clipped = asyncio.run(command(2))
+        self.assertEqual(clipped["returncode"], 0)
+        record = clipped["output_artifacts"]["stdout"]
+        self.assertEqual(output.read_artifact(self.directory, record, 0, 5), b"short")
+        self.assertEqual(list(self.directory.glob("*.part")), [])
 
     def test_original_streams_read_and_reclaim_as_binary(self):
         records, data = self.publish()
