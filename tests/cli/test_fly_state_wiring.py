@@ -13,6 +13,7 @@ Covers:
 """
 
 import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -303,6 +304,7 @@ async def test_fly_preserves_an_unusable_checkpoint_at_an_explicit_path(tmp_path
     checkpoint.write_bytes(content)
     message = "Could not read Fly checkpoint" if corrupt else "original workspace"
     with patch("wairu.sessions.manager.SessionManager") as sessions, pytest.raises(ValueError, match=message):
+        monkeypatch.setitem(sys.modules, "llmcore.autonomous.state", None)
         await _run_autonomous(
             goal="Finish the report", config=profile, provider=None, model=None,
             max_iterations=3, max_hours=1, max_cost=1, dry_run=False,

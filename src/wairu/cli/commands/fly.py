@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import signal
+from collections.abc import Callable
 from contextlib import ExitStack, aclosing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -367,7 +368,6 @@ async def _run_autonomous(
     """
     from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
     from wairu.sessions.darwin_stream import DarwinStop
-    from wairu.sessions.manager import SessionManager
 
     if skip_unknown_effect is not None and (not resume or dry_run):
         raise ValueError("--skip-unknown-effect requires an executing --resume run.")
@@ -398,28 +398,29 @@ async def _run_autonomous(
         previous_extra = {}
         state_mgr = research_state_manager
         if state_mgr is None:
+            def preflight(snapshot: dict[str, Any]) -> None:
+                if snapshot.get("session_id") or snapshot.get("iteration"):
+                    _admit_fly_checkpoint(
+                        snapshot.get("phase"), snapshot.get("extra", {}), snapshot.get("goal_snapshot"),
+                        goal=goal, digest=goal_digest, resume=resume, dry_run=dry_run, research=research,
+                    )
+                elif resume:
+                    raise ValueError("No Fly checkpoint is available for --resume.")
+
             state_mgr = _create_state_manager(
-                config_path=config, goal_digest=goal_digest, leases=None if dry_run else checkpoint,
+                config_path=config, goal_digest=goal_digest, leases=None if dry_run else checkpoint, preflight=preflight,
             )
         if state_mgr is not None:
-            prev_state = await state_mgr.load()
+            prev_state = state_mgr.state if research_state_manager is None else await state_mgr.load()
             if not prev_state.is_empty:
-                previous_extra = getattr(prev_state, "extra", {}) or {}
-                saved_phase = getattr(prev_state, "phase", None)
-                completion_ready = saved_phase == "completion_ready"
-                if saved_phase == RESEARCH_DELIVERY_PHASE and (resume or not dry_run):
-                    raise ValueError("A research delivery is pending. Run wairu research TOPIC --resume.")
-                if "research_run" in previous_extra and (
-                    (resume and not research)
-                    or (not resume and not dry_run and not previous_extra.get("research_last_delivery"))
-                ):
-                    raise ValueError("A research study is pending. Run wairu research TOPIC --resume.")
-                if resume or not dry_run:
-                    saved_workspace = fly_checkpoint_workspace(previous_extra)
-                    if saved_workspace is not None and saved_workspace != str(Path.cwd().resolve()):
-                        raise ValueError("Use this Fly checkpoint in its original workspace.")
+                previous_extra = prev_state.extra
+                completion_ready = prev_state.phase == "completion_ready"
+                if research_state_manager is not None:
+                    _admit_fly_checkpoint(
+                        prev_state.phase, previous_extra, prev_state.goal_snapshot,
+                        goal=goal, digest=goal_digest, resume=resume, dry_run=dry_run, research=research,
+                    )
                 if resume:
-                    _validate_resume_goal(prev_state, previous_extra, goal, goal_digest)
                     resume_state = prev_state
                     saved_engine = previous_extra.get("execution_engine")
                     if saved_engine and saved_engine != "auto":
@@ -552,6 +553,8 @@ async def _run_autonomous(
                     session_id=candidate.session_id, phase="research_started",
                     extra={**research_checkpoint_extra, "execution_engine": candidate.execution_engine},
                 )
+
+        from wairu.sessions.manager import SessionManager
 
         session_manager = SessionManager(config_path=config)
         session = await session_manager.create_autonomous_session(
@@ -1222,7 +1225,21 @@ def _string_or_none(value: Any) -> str | None:
     return str(value)
 
 
-def _validate_resume_goal(state: Any, extra: dict[str, Any], goal: str, digest: str) -> None:
+def _admit_fly_checkpoint(
+    phase: Any, extra: dict[str, Any], goal_snapshot: Any, *, goal: str, digest: str,
+    resume: bool, dry_run: bool, research: bool,
+) -> None:
+    if phase == RESEARCH_DELIVERY_PHASE and (resume or not dry_run):
+        raise ValueError("A research delivery is pending. Run wairu research TOPIC --resume.")
+    if "research_run" in extra and (
+        (resume and not research) or (not resume and not dry_run and not extra.get("research_last_delivery"))
+    ):
+        raise ValueError("A research study is pending. Run wairu research TOPIC --resume.")
+    if (resume or not dry_run) and (workspace := fly_checkpoint_workspace(extra)) is not None:
+        if workspace != str(Path.cwd().resolve()):
+            raise ValueError("Use this Fly checkpoint in its original workspace.")
+    if not resume:
+        return
     if _GOAL_DIGEST in extra:
         if extra[_GOAL_DIGEST] != digest:
             raise ValueError("Resume this Fly checkpoint with its original goal.")
@@ -1230,9 +1247,8 @@ def _validate_resume_goal(state: Any, extra: dict[str, Any], goal: str, digest: 
 
     # Older checkpoints only saved the display preview, and early Darwin
     # effect checkpoints could be written before that preview existed.
-    snapshot = getattr(state, "goal_snapshot", None)
-    if isinstance(snapshot, dict):
-        preview = snapshot.get("description")
+    if isinstance(goal_snapshot, dict):
+        preview = goal_snapshot.get("description")
         if isinstance(preview, str) and preview and goal[:_GOAL_PREVIEW_CHARS] != preview:
             raise ValueError("Resume this Fly checkpoint with its original goal.")
 
@@ -1966,6 +1982,7 @@ def _create_state_manager(
     *,
     goal_digest: str | None = None,
     leases: ExitStack | None = None,
+    preflight: Callable[[dict[str, Any]], None] | None = None,
 ) -> Any:
     """Create a StateManager for checkpoint/recovery.
 
@@ -1979,10 +1996,28 @@ def _create_state_manager(
         config_path: Optional path to TOML config file.
         goal_digest: Full goal identity to pin on each Fly save.
         leases: Hold the writer locks for an executing run when supplied.
+        preflight: Read and check the selected snapshot before loading llmcore.
 
     Returns:
         Configured StateManager, or None.
     """
+    workspace_path = Path.cwd().resolve()
+    workspace = str(workspace_path)
+    primary, legacy = fly_checkpoint_paths(config_path, workspace_path)
+    path = select_fly_checkpoint(primary, legacy, workspace, leases=leases)
+
+    def read_snapshot() -> dict[str, Any]:
+        try:
+            return read_fly_checkpoint(path)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            raise ValueError(f"Could not read Fly checkpoint {path}: {exc}") from exc
+
+    initial = None
+    if preflight is not None:
+        initial = read_snapshot()
+        preflight(initial)
     try:
         from llmcore.autonomous.state import AutonomousState, StateManager
     except ImportError:
@@ -1990,10 +2025,6 @@ def _create_state_manager(
         return None
     from wairu.sessions.darwin_effects import save_fly_checkpoint
 
-    workspace_path = Path.cwd().resolve()
-    workspace = str(workspace_path)
-    primary, legacy = fly_checkpoint_paths(config_path, workspace_path)
-    path = select_fly_checkpoint(primary, legacy, workspace, leases=leases)
     replace_wait_ms = None
     if os.name == "nt":
         autonomous = read_fly_config(config_path).get("autonomous")
@@ -2003,17 +2034,17 @@ def _create_state_manager(
             raise ValueError("autonomous.state.replace_wait_ms must be an integer from 0 to 2147483647.")
 
     class FlyStateManager(StateManager):
+        def __init__(self) -> None:
+            super().__init__(state_path=path)
+            if initial is not None:
+                self._state = AutonomousState.from_dict(initial)
+
         def start_fresh(self) -> None:
             # Replace the old snapshot only once the new run checkpoints.
             self._state = AutonomousState()
 
         async def load(self) -> AutonomousState:
-            try:
-                self._state = AutonomousState.from_dict(read_fly_checkpoint(self.path))
-            except FileNotFoundError:
-                self.start_fresh()
-            except (OSError, ValueError, TypeError, RecursionError) as exc:
-                raise ValueError(f"Could not read Fly checkpoint {self.path}: {exc}") from exc
+            self._state = AutonomousState.from_dict(read_snapshot())
             return self._state
 
         async def save(self) -> None:
@@ -2033,7 +2064,7 @@ def _create_state_manager(
                 if cancelled:
                     raise cancelled
 
-    return FlyStateManager(state_path=path)
+    return FlyStateManager()
 
 
 def _write_output(
