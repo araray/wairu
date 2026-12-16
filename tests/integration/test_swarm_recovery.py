@@ -1053,7 +1053,8 @@ next_main()
 
 
 @pytest.mark.parametrize("mode", [
-    "automatic", "resume", "opt-out", "too-small", "guarded-automatic", "guarded-resume", "guarded-too-small",
+    "automatic", "resume", "opt-out", "too-small", "reserve-only",
+    "guarded-automatic", "guarded-resume", "guarded-too-small",
     "guarded-fallback",
 ])
 def test_swarm_opening_compacts_tool_annotations_before_its_first_send(tmp_path, mode):
@@ -1122,7 +1123,8 @@ ToolDispatcher._chat = capture
 CodingReceipts.add = record
 next_main()
 """
-    window = {"too-small": 256, "fallback": 32000}.get(mode, 1300)
+    too_small_window = 256 if guarded else 384
+    window = {"too-small": too_small_window, "reserve-only": 256, "fallback": 32000}.get(mode, 1300)
     (workspace / "window").write_text(str(window))
     with fixture.serve(script := Review()) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
@@ -1139,6 +1141,8 @@ next_main()
                 suffix = ('\n[providers.peer]\ntype="deepseek"\napi_key="fixture"\n'
                           f'default_model="{fixture.MODEL}"\nbase_url="{endpoint}/v1"\n')
             suffix += f'\n[routing.pools.review]\nstrategy="priority"\ntargets={json.dumps(targets)}\n'
+        if not guarded and mode in {"too-small", "reserve-only"}:
+            suffix += '\n[context_management]\nreserved_response_tokens=256\n'
         profile.write_text(base + (opt_out if mode == "opt-out" else "") + suffix)
         cut = workspace / "cut"
         if mode == "resume":
@@ -1171,6 +1175,8 @@ next_main()
         assert (opening["version"] in guarded_profiles) is guarded
         if guarded:
             assert opening["guarded_feedback_assignment"] == question
+        elif mode in {"too-small", "reserve-only"}:
+            assert opening["response_token_reserve"] == 256
         if mode == "fallback":
             assert len(script.requests) == 1 and not script.failures and not refusals and not compacted
             balance = BudgetLedger(journal, str(workspace)).status(budget_id, attempts=True)
@@ -1185,10 +1191,12 @@ next_main()
             if guarded:
                 balance = BudgetLedger(journal, str(workspace)).status(budget_id, attempts=True)
                 assert balance["held"] == 0 and balance["attempts"] == []
-        if mode in {"opt-out", "too-small"}:
+        if mode in {"opt-out", "too-small", "reserve-only"}:
             [member] = read_swarm(journal, str(workspace), batch["id"])["members"]
             assert member["state"] == "failed" and member["result"]["error"].startswith("context_request_overflow:")
             assert len(compacted) == (1 if mode == "too-small" else 0)
+            if mode == "reserve-only":
+                assert "response reserve leaves no input space" in member["result"]["error"]
             return
 
         [saved] = compacted
