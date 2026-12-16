@@ -795,6 +795,48 @@ def test_verifier_profile_handles_masked_pytest_failure(workspace, tmp_path, tes
     assert (call(*approval_args(aid, base, head, check["seq"])).exit_code != 0) == test_summaries
 
 
+@pytest.mark.parametrize("test_summaries", [True, False], ids=("observed", "exit-only"))
+def test_verifier_uses_the_native_output_tail_when_the_summary_is_outside_the_preview(
+    workspace, tmp_path, test_summaries,
+):
+    origin, _ = workspace
+    write_commit(origin, "check.py", """\
+print("Preparing verifier output: " + "x" * 5000)
+print("0% tests passed, 160 tests failed out of 160")
+print("Total Test time (real) =   0.08 sec")
+print("The following tests FAILED:")
+for index in range(160):
+    print(f" {index + 1} - test_{index}_" + "description_" * 9 + " (Failed)")
+print("Errors while running CTest")
+""")
+    argv = [sys.executable, "-B", "check.py"]
+    profile = tmp_path / "checks.toml"
+    profile.write_text(f'version=1\n[[checks]]\nname="tests"\nargv={json.dumps(argv)}\ntimeout_seconds=30\n'
+                       + ("" if test_summaries else "test_summaries=false\n"))
+    checkout = tmp_path / "candidate"
+    assignment = command("create", checkout, "--target", "main", "--owns", "left.txt", "--verifier-profile", profile)
+    aid, base = assignment["assignment"], assignment["base"]
+    head = write_commit(checkout, "left.txt", "changed\n")
+    args = ("verify-profile", aid, "--base", base, "--head", head)
+    result = call(*args)
+    assert result.exit_code == int(test_summaries), result.output
+    round_ = json.loads(result.output)
+    [check] = round_["checks"]
+    receipt = command("verification", aid, check["run"])
+    assert receipt["returncode"] == 0
+    assert "160 tests failed out of 160" not in receipt["stdout"]
+    assert "Errors while running CTest" in receipt["stdout"]
+    if test_summaries:
+        assert round_["state"] == "failed" and receipt["state"] == "inconsistent"
+        assert check["test_summary_conflicts"] == ["ctest"]
+        assert receipt["captured_test_counts"] == {"ctest": {"stdout": {"total": 160, "passed": 0, "failed": 160}}}
+    else:
+        assert round_["state"] == "passed" and receipt["state"] == "passed"
+        assert "captured_test_counts" not in receipt
+    assert json.loads(call(*args).output) == round_
+    assert (call(*approval_args(aid, base, head, check["seq"])).exit_code != 0) == test_summaries
+
+
 def test_profile_counter_report_preserves_only_admitted_results(workspace, tmp_path, monkeypatch):
     inherited = tmp_path / "inherited.json"
     monkeypatch.setenv("WAIRU_VERIFIER_REPORT", str(inherited))

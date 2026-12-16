@@ -11395,6 +11395,13 @@ With a nonzero opening allowance, leave room for the omission marker
 and at least one tail byte. The profile pins these settings for draft
 checks, goal feedback and later review of recorded failures.
 
+Wairu reads test summaries from a bounded tail of each process stream
+before shortening the display. A recognized failing summary and a zero
+exit produce an `inconsistent` check that blocks approval. Inspect the
+verifier receipt for the runner and retained counts. Set
+`test_summaries = false` on a check whose executable defines its verdict
+entirely by its exit code.
+
 For a Swarm writer, new verifier profiles allow up to `1024` UTF-8
 bytes of checked source around a reported failure. Set
 `diagnostic_source_bytes` on a named check to change that allowance,

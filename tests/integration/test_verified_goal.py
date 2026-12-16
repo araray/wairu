@@ -61,12 +61,19 @@ def candidate(plan_host, request):
     git(workspace, "config", "user.email", "goal@example.invalid")
     (workspace / "check.py").write_text(_VERIFIER)
     mode = getattr(request, "param", None)
-    if mode == "masked":
+    if mode in {"masked", "clipped"}:
+        summary = '    print("============== 1 failed in 0.02s ==============")\n'
+        if mode == "clipped":
+            summary = (
+                '    print("Preparing packages: " + "x" * 5000)\n'
+                '    print("FAIL\texample.test/failed\t0.002s")\n'
+                '    for index in range(420):\n'
+                '        print(f"ok\texample.test/candidate/verification/package{index}\t0.002s")\n'
+                '    print("FAIL")\n'
+            )
         (workspace / "check.py").write_text(_VERIFIER.replace(
             'assert passed or state.read_text() == "missing",',
-            'if not passed and state.read_text() != "missing":\n'
-            '    print("============== 1 failed in 0.02s ==============")\n'
-            '    print("AssertionError:",',
+            'if not passed and state.read_text() != "missing":\n' + summary + '    print("AssertionError:",',
         ).rstrip() + ', file=sys.stderr)\n')
     tracked = ["answer.py", "check.py"]
     if mode == "compaction":
@@ -91,7 +98,7 @@ def candidate(plan_host, request):
     profile.write_text("version = 1\n" + "".join(
         f'\n[[checks]]\nname = "{name}"\nargv = {json.dumps(argv)}\ntimeout_seconds = 30\n'
         + ('report = "counters-v1"\ngoal_feedback = "diagnostics"\n'
-           if mode in ("diagnostics", "baseline", "compaction", "masked") and name == "behavior" else "")
+           if mode in ("diagnostics", "baseline", "compaction", "masked", "clipped") and name == "behavior" else "")
         + ('goal_baseline = true\n' if mode in ("baseline", "compaction") and name == "behavior" else "")
         for name, argv in checks
     ))
@@ -359,7 +366,8 @@ async def test_structured_plan_criteria_follow_exact_candidate_receipts_and_waiv
 
 @pytest.mark.parametrize("repair_round", [2, 3, None], ids=["repair", "repair-after-unchanged", "unchanged"])
 @pytest.mark.parametrize("fresh", [False, True], ids=["continuation", "fresh"])
-@pytest.mark.parametrize("candidate", [None, "diagnostics", "masked"], indirect=True, ids=["status", "diagnostics", "masked"])
+@pytest.mark.parametrize("candidate", [None, "diagnostics", "masked", "clipped"], indirect=True,
+                         ids=["status", "diagnostics", "masked", "clipped"])
 async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(plan_host, candidate, repair_round, fresh):
     workspace, connect, model, transport, command, env = plan_host
     cli, assignment, checkout, _, entered = candidate
@@ -368,7 +376,9 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
     sent = []
     discarded = "Earlier worker transcript marker."
     deliver_diagnostics = assignment["verification_profile"]["checks"][1].get("goal_feedback") == "diagnostics"
-    masked = "1 failed" in (workspace / "check.py").read_text()
+    check_source = (workspace / "check.py").read_text()
+    runner = "go_test" if "example.test/failed" in check_source else "pytest" if "1 failed" in check_source else None
+    masked = runner is not None
     failure_state = "inconsistent" if masked else "failed"
     capture_workers = fresh and repair_round == 2 and deliver_diagnostics
     trace_dir = workspace.parent / "acp-traces"
@@ -416,7 +426,7 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
                 assert behavior["state"] == failure_state
                 assert behavior["diagnostics"]["exit_code"] == (0 if masked else 1)
                 if masked:
-                    assert behavior["test_summary_conflicts"] == behavior["diagnostics"]["test_summary_conflicts"] == ["pytest"]
+                    assert behavior["test_summary_conflicts"] == behavior["diagnostics"]["test_summary_conflicts"] == [runner]
                 assert "Expected value 2, authorization: Bearer [REDACTED]" in behavior["diagnostics"]["stderr"]
                 assert "sk-test-fixture" not in latest
             else:

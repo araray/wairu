@@ -10,8 +10,9 @@ from pathlib import Path
 from wairu.git_environment import repository_environment
 from wairu.plugins.workspace import open_canonical_file, supports_nofollow_reads
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.local_process import run_local_command, shell_output_sink
 from wairu.sessions.required_check import ShellTestPolicy, settled_shell_verdict
-from wairu.sessions.test_output import RUNNER_LABELS
+from wairu.sessions.test_output import CapturedTestTails, RUNNER_LABELS, retain_test_observations
 
 PROFILED_WORKTREE_CATEGORY = "worktree-profiled"
 ROUND_STARTED = "worktree.verification_round_started"
@@ -35,6 +36,7 @@ DEFAULT_DIAGNOSTIC_BYTES = 2048
 MIN_DIAGNOSTIC_BYTES = 128
 MAX_DIAGNOSTIC_BYTES = 8192
 MAX_VERIFIER_TIMEOUT_SECONDS = 3600
+VERIFIER_PREVIEW_LIMIT = 16_384
 DIAGNOSTIC_STREAMS = ("stdout", "stderr")
 DIAGNOSTIC_STREAM_FIELDS = {*DIAGNOSTIC_STREAMS, *(f"{name}_truncated" for name in DIAGNOSTIC_STREAMS)}
 _DIAGNOSTIC_OMISSION = b"\n... (middle omitted) ...\n"
@@ -105,6 +107,25 @@ def collect_verifier_counters(result, path):
         result["report_error"] = "invalid"
     if result["state"] == "passed" and "report_error" in result:
         result["state"] = "unavailable"
+
+
+async def run_verifier_command(
+    argv: list[str], *, timeout: float, cwd: Path, env: dict[str, str], test_summaries: bool,
+) -> dict:
+    """Retain test observations from the native pipes before clipping their previews."""
+    current_sink = shell_output_sink.get()
+    captured = CapturedTestTails(current_sink) if test_summaries else None
+    token = shell_output_sink.set(captured or current_sink)
+    try:
+        result = await run_local_command(
+            argv, timeout_seconds=timeout, output_limit=VERIFIER_PREVIEW_LIMIT,
+            output_excerpt=True, cwd=cwd, env=env,
+        )
+    finally:
+        shell_output_sink.reset(token)
+    if captured is not None:
+        return retain_test_observations(result, captured.text(), test_policy=ShellTestPolicy.VITEST)
+    return result
 
 
 def verifier_exit_outcome(result, *, test_summaries=True):

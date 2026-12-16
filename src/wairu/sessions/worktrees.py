@@ -56,6 +56,7 @@ from wairu.sessions.worktree_verifiers import (
     VERIFIER_EXIT_FAILURES,
     VERIFIER_FAILURE_STATES,
     VERIFIER_FINISHED,
+    VERIFIER_PREVIEW_LIMIT,
     VERIFIER_STARTED,
     collect_verifier_counters,
     check_profile_receipts,
@@ -64,6 +65,7 @@ from wairu.sessions.worktree_verifiers import (
     profile_has_draft_check,
     profile_rounds,
     round_summary,
+    run_verifier_command,
     validate_profile,
     verifier_diagnostic_preview,
     verifier_environment,
@@ -86,7 +88,6 @@ _PATH_DIFF = (
     "--name-only", "-z", "--no-renames", "--no-relative", "--no-ext-diff", "--no-textconv",
     "--ignore-submodules=none",
 )
-_VERIFIER_PREVIEW_LIMIT = 16_384
 
 
 def _valid_recovered_draft(provenance):
@@ -1179,8 +1180,6 @@ class Worktrees:
         self, head: str, argv: list[str], timeout: int, *, report=None, failure_source=None,
         diagnostic_head_bytes=None, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES, test_summaries=True,
     ) -> dict[str, Any]:
-        from wairu.plugins.builtin.shell import run_local_command
-
         empty = {"returncode": None, "stdout": "", "stderr": "", "timed_out": False}
         with tempfile.TemporaryDirectory(prefix="wairu-verify-", ignore_cleanup_errors=True) as storage:
             checkout = (Path(storage).resolve() if failure_source is not None else Path(storage)) / "checkout"
@@ -1198,12 +1197,11 @@ class Worktrees:
                 checkout = self._checkout_verifier_snapshot(checkout, hooks, head)
                 if not unchanged():
                     raise ValueError("The verifier could not get the exact tracked snapshot")
-                result = asyncio.run(run_local_command(
-                    argv, timeout_seconds=timeout, output_limit=_VERIFIER_PREVIEW_LIMIT,
-                    output_excerpt=True, cwd=checkout, env=env,
+                result = asyncio.run(run_verifier_command(
+                    argv, timeout=timeout, cwd=checkout, env=env, test_summaries=test_summaries,
                 ))
             except (OSError, ValueError) as exc:
-                result = {**empty, "state": "unavailable", "stderr": str(exc)[:_VERIFIER_PREVIEW_LIMIT]}
+                result = {**empty, "state": "unavailable", "stderr": str(exc)[:VERIFIER_PREVIEW_LIMIT]}
                 result["diagnostic_preview"] = verifier_diagnostic_preview(
                     result, diagnostic_head_bytes, diagnostic_bytes=diagnostic_bytes,
                 )

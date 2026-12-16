@@ -9,7 +9,6 @@ import tempfile
 import time
 from pathlib import Path
 
-from wairu.plugins.builtin.shell import run_local_command
 from wairu.sessions.goal_check_receipts import GOAL_CHECK_CATEGORY, check_lease, check_rows_in, verification_id
 from wairu.sessions.goal_rounds import GoalDeadlineReached, deadline_reached
 from wairu.sessions.journal import JournalConflict, JournalWriter
@@ -20,15 +19,16 @@ from wairu.sessions.worktree_retirement import require_active_assignment
 from wairu.sessions.worktree_verifiers import (
     GOAL_DIAGNOSTICS,
     VERIFIER_EXIT_FAILURES,
+    VERIFIER_PREVIEW_LIMIT,
     collect_verifier_counters,
     counter_evidence,
+    run_verifier_command,
     verifier_conflict_evidence,
     verifier_environment,
     verifier_exit_outcome,
     verifier_output,
 )
 from wairu.sessions.worktrees import (
-    _VERIFIER_PREVIEW_LIMIT,
     Worktrees,
     _check_committed_content,
     _checkout_content,
@@ -190,23 +190,24 @@ async def _run_check(writer, goal, check, context):
         timeout = check["timeout_seconds"]
         remaining = deadline - time.time() if deadline is not None else timeout
         env, report = verifier_environment(Path(directory), check.get("report"))
+        test_summaries = check.get("test_summaries", True)
         try:
             if remaining <= 0:
                 raise GoalDeadlineReached("The goal execution deadline elapsed before the verifier started")
-            result = await run_local_command(check["argv"], timeout_seconds=min(timeout, remaining),
-                                             output_limit=_VERIFIER_PREVIEW_LIMIT, output_excerpt=True,
-                                             cwd=checkout, env=env)
+            result = await run_verifier_command(
+                check["argv"], timeout=min(timeout, remaining), cwd=checkout, env=env, test_summaries=test_summaries,
+            )
         except GoalDeadlineReached:
             result = {"state": "deadline_reached"}
         except (OSError, ValueError) as exc:
-            result = {"state": "unavailable", "stderr": str(exc)[:_VERIFIER_PREVIEW_LIMIT]}
+            result = {"state": "unavailable", "stderr": str(exc)[:VERIFIER_PREVIEW_LIMIT]}
         else:
             if result["timed_out"]:
                 result["state"] = "deadline_reached" if remaining < timeout else "timed_out"
             elif not await _inspect(_preserved, checkout, checkpoint["head"], inputs):
                 result["state"] = "snapshot_changed"
             else:
-                result.update(verifier_exit_outcome(result, test_summaries=check.get("test_summaries", True)))
+                result.update(verifier_exit_outcome(result, test_summaries=test_summaries))
                 collect_verifier_counters(result, report)
                 if result["state"] in VERIFIER_EXIT_FAILURES and check.get("goal_feedback") == GOAL_DIAGNOSTICS:
                     diagnostic = {**result}
