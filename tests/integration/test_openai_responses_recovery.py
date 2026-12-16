@@ -71,6 +71,13 @@ def responses_completion(body, answer, *, truncate_edit=False, stream_fault=None
                        "item_id": function["id"], "delta": piece} for piece in (arguments[:5], arguments[5:]))
         if function["name"] == "edit_file":
             fault = stream_fault
+        if fault == "incomplete-function":
+            function["status"] = "incomplete"
+        events.extend((
+            {"type": "response.function_call_arguments.done", "output_index": 1, "item_id": function["id"],
+             "arguments": arguments + " " if fault == "conflicting-function-done" else arguments},
+            {"type": "response.output_item.done", "output_index": 1, "item": dict(function)},
+        ))
     if fault == "conflict":
         response["output"][1]["arguments"] += " "
     if fault != "disconnect":
@@ -931,7 +938,9 @@ def test_incomplete_responses_edit_is_rejected_before_repair(tmp_path, monkeypat
     assert sum(event["kind"] == "effect.started" for event in events) == 1
 
 
-@pytest.mark.parametrize("fault", ["disconnect", "conflict", "output-cap", "reject-effort"])
+@pytest.mark.parametrize("fault", [
+    "disconnect", "conflict", "output-cap", "reject-effort", "conflicting-function-done", "incomplete-function",
+])
 def test_streamed_responses_keep_an_unverified_edit_pending(tmp_path, monkeypatch, fault):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
