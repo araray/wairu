@@ -1034,14 +1034,22 @@ async def test_committed_reply_survives_deferred_route_release(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("throttled", [False, True], ids=["reply", "account-cooldown"])
-async def test_deferred_release_unblocks_a_different_coordinator(tmp_path, monkeypatch, throttled):
+@pytest.mark.parametrize(("status", "delay", "busy_seconds", "release_batch"), [
+    pytest.param(None, None, 0, 8, id="reply"),
+    pytest.param(429, 10, 0, 8, id="account-cooldown"),
+    pytest.param(429, 10, 7, 8, id="account-cooldown-partly-elapsed"),
+    pytest.param(429, 10, 12, 1, id="account-cooldown-elapsed"),
+    pytest.param(503, 10, 7, 8, id="route-advisory-partly-elapsed"),
+])
+async def test_deferred_release_unblocks_a_different_coordinator(
+    tmp_path, monkeypatch, status, delay, busy_seconds, release_batch,
+):
     from llmcore.exceptions import ProviderError
     from llmcore.routing.scheduling import call_provider
 
     journal = SessionJournal(tmp_path)
     now = 1000.0
-    scheduler = RouteScheduler(journal, "owner", clock=lambda: now, release_batch_size=8)
+    scheduler = RouteScheduler(journal, "owner", clock=lambda: now, release_batch_size=release_batch)
     other_journal = SessionJournal(tmp_path)
     peer = RouteScheduler(other_journal, "peer", clock=lambda: now)
     owner = JournalWriter(journal, "owner", "", "swarm")
@@ -1056,7 +1064,7 @@ async def test_deferred_release_unblocks_a_different_coordinator(tmp_path, monke
     origin_entered = asyncio.Event()
     peer_queued = asyncio.Event()
     requests = []
-    rate_limit = ProviderError("primary", "account is busy", status_code=429, retry_after_seconds=10)
+    advisory = ProviderError("primary", "server is busy", status_code=status, retry_after_seconds=delay) if status else None
 
     class Provider:
         async def chat_completion(self, *, model):
@@ -1065,8 +1073,8 @@ async def test_deferred_release_unblocks_a_different_coordinator(tmp_path, monke
                 origin_entered.set()
                 await peer_queued.wait()
                 blocker.execute("BEGIN IMMEDIATE")
-                if throttled:
-                    raise rate_limit
+                if advisory is not None:
+                    raise advisory
             return model
 
     async def call_peer():
@@ -1092,29 +1100,32 @@ async def test_deferred_release_unblocks_a_different_coordinator(tmp_path, monke
             await asyncio.wait_for(origin_entered.wait(), fixture_wait)
             second = asyncio.create_task(call_peer())
             tasks.append(second)
-            if throttled:
+            if advisory is not None:
                 with pytest.raises(ProviderError) as caught:
                     await asyncio.wait_for(first, fixture_wait)
-                assert caught.value is rate_limit
+                assert caught.value is advisory
             else:
                 assert await asyncio.wait_for(first, fixture_wait) == "first"
             await asyncio.sleep(2 * POLL_SECONDS)
             assert scheduler.snapshot(owner.id, 1)[0]["active"] == 1
             assert requests == ["first"]
+            now += busy_seconds
             with peer._capacity_wakes.listen("peer", "secondary", "second") as settled:
                 blocker.rollback()
-                if throttled:
+                if advisory is not None:
                     await asyncio.wait_for(settled.wait(), fixture_wait)
-            if throttled:
-                assert scheduler.snapshot(owner.id, 1)[0]["throttled"] == 1
-                assert peer.capacities()[0]["blocked_until"] == 1010
-                assert requests == ["first"]
-                now = 1010.0
+            if advisory is not None:
+                until = 1000 + delay
+                assert scheduler.snapshot(owner.id, 1)[0]["blocked_until"] == until
+                assert peer.capacities()[0].get("blocked_until", 0) == (until if status == 429 else 0)
+                if status == 429 and now < until:
+                    assert requests == ["first"]
+                    now = until
             assert await asyncio.wait_for(second, fixture_wait) == "second"
             assert requests == ["first", "second"]
             with journal.transaction() as db:
                 states = [row[0] for row in db.execute("SELECT state FROM swarm_slots ORDER BY seq")]
-            assert states == ["throttled" if throttled else "completed", "completed"]
+            assert states == [{429: "throttled", 503: "unavailable"}.get(status, "completed"), "completed"]
         finally:
             blocker.close()
             for task in tasks:
@@ -1237,9 +1248,9 @@ async def test_stop_wakes_the_selected_held_member_without_polling(tmp_path, mon
     sends, settlements = [], []
     settle = scheduler.settle
 
-    async def track_settlement(token, state, hint, *, share_cooldown):
+    async def track_settlement(token, state, hint, **options):
         settlements.append(state)
-        return await settle(token, state, hint, share_cooldown=share_cooldown)
+        return await settle(token, state, hint, **options)
 
     monkeypatch.setattr(scheduler, "settle", track_settlement)
 

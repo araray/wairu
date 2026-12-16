@@ -203,6 +203,7 @@ class _Release:
     state: str
     hint: float | None
     share_cooldown: bool
+    observed_at: float
     context: Context
 
 
@@ -951,36 +952,46 @@ class RouteScheduler:
         wake.update(self._capacity_wakes.release_keys(db, self.workspace, provider, model))
         return True
 
-    async def settle(self, token: str, state: str, hint: float | None, *, share_cooldown: bool) -> bool:
+    async def settle(
+        self, token: str, state: str, hint: float | None, *, share_cooldown: bool,
+        observed_at: float | None = None,
+    ) -> bool:
         """Wait for the ticket's terminal update to commit."""
+        if observed_at is None:
+            observed_at = self.clock()
         if self._releases.limit <= 1:
-            return await _write(self.journal, self.finish, token, state, hint, share_cooldown=share_cooldown)
-        request = _Release(token, state, hint, share_cooldown, copy_context())
+            return await _write(
+                self.journal, self.finish, token, state, hint, share_cooldown=share_cooldown, observed_at=observed_at,
+            )
+        request = _Release(token, state, hint, share_cooldown, observed_at, copy_context())
         return await self._releases.submit(request, self._finish_group)
 
     def _finish_group(self, releases: list[_Release]) -> list[bool | Exception]:
         with self._capacity_wakes.publish_after_commit() as wake, self.journal.write_receipts() as db:
             return [
                 release.context.run(
-                    self._finish_in, db, wake, release.token, release.state, release.hint, release.share_cooldown,
+                    self._finish_in, db, wake, release.token, release.state, release.hint,
+                    release.share_cooldown, release.observed_at,
                 )
                 for release in releases
             ]
 
     def finish(
         self, token: str, state: str, hint: float | None = None, *, share_cooldown: bool = True,
-        timeout: float | None = None,
+        observed_at: float | None = None, timeout: float | None = None,
     ) -> bool:
         """Retire a slot and report whether its ticket ended before admission."""
+        if observed_at is None:
+            observed_at = self.clock()
         with (
             self._capacity_wakes.publish_after_commit() as wake,
             self.journal.write_receipts(timeout=timeout) as db,
         ):
-            return self._finish_in(db, wake, token, state, hint, share_cooldown)
+            return self._finish_in(db, wake, token, state, hint, share_cooldown, observed_at)
 
     def _finish_in(
         self, db: Connection, wake: set[_CapacityKey], token: str, state: str,
-        hint: float | None, share_cooldown: bool,
+        hint: float | None, share_cooldown: bool, observed_at: float,
     ) -> bool:
         now = self.clock()
         ticket = db.execute(
@@ -1006,7 +1017,7 @@ class RouteScheduler:
         if ticket["state"] == "active" and state == "unavailable" and hint is not None:
             db.execute("""UPDATE swarm_routes SET blocked_until=max(blocked_until,?)
                 WHERE workspace=? AND provider=? AND model=?""",
-                (now + hint, self.workspace, ticket["provider"], ticket["model"]),
+                (observed_at + hint, *key),
             )
         if ticket["state"] != "active" or state not in {"throttled", "completed"}:
             return ticket["started_at"] is None
@@ -1027,9 +1038,10 @@ class RouteScheduler:
             else:
                 backoff = min(60, 3 * 2 ** max(0, strikes - 1))
                 delay = max(hint or 0.0, random.uniform(backoff / 2, backoff))
-            until = max(route["blocked_until"], now + delay)
+            cooldown = observed_at + delay
+            until = max(route["blocked_until"], cooldown)
             if account:
-                cool_account(db, account, now + delay)
+                cool_account(db, account, cooldown)
             db.execute(
                 """UPDATE swarm_routes SET capacity=?,strikes=?,blocked_until=?,
                 last_shrink=?,probe_after=? WHERE workspace=? AND provider=? AND model=?""",
@@ -1271,14 +1283,19 @@ class MemberSchedule:
                     state = "transport_failure"
             raise
         finally:
+            observed_at = self.scheduler.clock()
             if waiting:
                 observer(provider, model, "ended")
             if state == "expired" and not provider_entered:
                 release = partial(self.scheduler.expire_before_dispatch, token, self, provider, model)
                 settle = partial(_write, self.scheduler.journal, release)
             else:
-                release = partial(self.scheduler.finish, token, state, hint, share_cooldown=share_cooldown)
-                settle = partial(self.scheduler.settle, token, state, hint, share_cooldown=share_cooldown)
+                release = partial(
+                    self.scheduler.finish, token, state, hint, share_cooldown=share_cooldown, observed_at=observed_at,
+                )
+                settle = partial(
+                    self.scheduler.settle, token, state, hint, share_cooldown=share_cooldown, observed_at=observed_at,
+                )
             try:
                 already_retired = self.ended_before_admission or (
                     state == "cancelled" and self.cancel_retires_ticket is not None
