@@ -2816,6 +2816,73 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
             assert after["attempts"][:calls_before] == ledger["attempts"]
             assert len(after["attempts"]) == len(calls) == calls_before + len(continuation_calls)
             assert after["held"] == 0 and all(attempt["state"] == "settled" for attempt in after["attempts"])
+
+            # Open the next batch with a fresh client and the other compaction mode.
+            # The only live grant is the continuation of the same stable worker.
+            await consumer.close()
+            consumer = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+            compaction = "model" if compaction == "literal" else "literal"
+            next_config = {**compaction_config, "auto": compaction}
+            if compaction == "model":
+                next_config.update(summary_route="deepseek:deepseek-fixture", summary_budget=budget)
+            else:
+                next_config.pop("summary_route")
+                next_config.pop("summary_budget")
+            successor = await make_guarded_swarm(
+                config, consumer, journal, budget, "owner", "deepseek", worker_compaction_config=next_config,
+            )
+            successor.dispatcher.coding_loop = True
+            successor.worker_capture = recipient.worker_capture
+            successor.set_enabled(True, budget_id=budget, routes=[DEEP], guarded_streams=True)
+            evidence.write_text("The checkout now contains a third revision.\n")
+            assignment = "Recheck the archived evidence after the next revision."
+            continuation_calls.clear()
+            revisited = await successor.run("Revisit again", resume_agent_ids={target: assignment})
+            assert revisited["ok"], revisited
+            assert continuation_calls == (["summary"] if compaction == "model" else []) + ["continuation"]
+            [worker_result] = revisited["members"]
+            assert worker_result["agent_id"] == target
+            third_batch = revisited["batch_id"]
+            [current_status] = read_swarm(journal, workspace, third_batch)["members"]
+            assert not current_status.get("messages")
+            three_positions = inspect_swarm_lineage(journal, workspace, target)
+            assert [position["batch_id"] for position in three_positions["positions"]] == [
+                ids["recipient"], continued["batch_id"], third_batch,
+            ]
+            newest = three_positions["positions"][-1]
+            [third_cut] = [event for event in newest["worker_events"] if "archived_inputs" in event]
+            assert third_cut["archived_inputs"]["entries"] == [receipt]
+            assert read_archived_inbox_text(journal, workspace, third_batch, third_cut, receipt) == observation
+            assert observation not in json.dumps(three_positions)
+
+            with journal.transaction(write=True) as db:
+                session = db.execute(
+                    "SELECT json_extract(body,'$.llmcore_session_id') FROM events WHERE stream=? AND seq=1",
+                    (third_cut["turn_id"],),
+                ).fetchone()[0]
+                assert db.execute("UPDATE swarm_input_occurrences SET attempt=0 WHERE session=? AND message=?",
+                                  (session, receipt["sequence"])).rowcount == 1
+            try:
+                damaged = inspect_swarm_timeline(journal, workspace, third_batch, 1)
+                [unverified] = [event["archived_inputs"] for event in damaged["worker_events"]
+                                if "archived_inputs" in event]
+                assert unverified == {
+                    "handoff_sequence": third_cut["archived_inputs"]["handoff_sequence"],
+                    "entries": [], "unavailable": True, "truncated": False,
+                }
+                assert "Some archived inbox receipts could not be verified" in format_swarm_timeline(damaged)
+                assert observation not in json.dumps(damaged)
+                with pytest.raises(ValueError, match="Archived inbox receipt could not be verified"):
+                    read_archived_inbox_text(journal, workspace, third_batch, third_cut, receipt)
+            finally:
+                with journal.transaction(write=True) as db:
+                    db.execute("UPDATE swarm_input_occurrences SET attempt=? WHERE session=? AND message=?",
+                               (receipt["attempt_sequence"], session, receipt["sequence"]))
+            assert read_archived_inbox_text(journal, workspace, third_batch, third_cut, receipt) == observation
+            final = cli(["budget", "show", budget, "--attempts"])
+            assert final["attempts"][:len(after["attempts"])] == after["attempts"]
+            assert len(final["attempts"]) == len(calls) == len(after["attempts"]) + len(continuation_calls)
+            assert final["held"] == 0 and all(attempt["state"] == "settled" for attempt in final["attempts"])
     finally:
         for task in pending:
             task.cancel()

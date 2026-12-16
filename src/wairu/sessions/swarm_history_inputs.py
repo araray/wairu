@@ -128,6 +128,8 @@ def _worker_lineage(db, worker, manifest):
 def _original_delivery(db, worker, row):
     from wairu.sessions.swarm_streams import GUARDED_WAKE_INPUTS, RecordedWorker
 
+    if any(row[field] is None for field in ("opening", "manifest", "start")):
+        raise ValueError("The saved input is missing its scoped worker delivery")
     opening, manifest, start = (json.loads(row[field]) for field in ("opening", "manifest", "start"))
     batch, member, origin, iteration = (opening["worker"][field] for field in ("batch", "member", "origin", "iteration"))
     generation = row["generation"]
@@ -206,15 +208,17 @@ def _input_rows(db, worker, lineage, occurrence_keys, *, copied=False):
         source = "swarm_input_occurrences x"
         matches = "x.query_id IN (SELECT value FROM json_each(?))"
         selection = (selected,)
+    # Keep the saved occurrence visible when a row needed to verify its
+    # delivery is missing. Only a complete, in-scope join can yield a receipt.
     return db.execute(
         f"""SELECT x.*, m.batch,m.member, o.body AS opening,b.body AS manifest,e.body AS start {fields}
            FROM {source}
-           JOIN swarm_messages m ON m.seq=x.message
-           JOIN json_each(?) p ON p.value=m.batch || '/' || m.member
-           JOIN streams s ON s.id=x.turn AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'
-           JOIN events o ON o.stream=x.turn AND o.seq=1 AND o.kind='turn.opened'
-           JOIN events b ON b.stream=m.batch AND b.seq=1 AND b.kind='batch.opened'
-           JOIN events e ON e.stream=x.turn AND e.seq=x.attempt AND e.kind='attempt.started'
+           LEFT JOIN swarm_messages m ON m.seq=x.message
+           LEFT JOIN json_each(?) p ON p.value=m.batch || '/' || m.member
+           LEFT JOIN streams s ON s.id=x.turn AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'
+           LEFT JOIN events o ON o.stream=s.id AND o.seq=1 AND o.kind='turn.opened'
+           LEFT JOIN events b ON b.stream=m.batch AND p.value IS NOT NULL AND b.seq=1 AND b.kind='batch.opened'
+           LEFT JOIN events e ON e.stream=s.id AND e.seq=x.attempt AND e.kind='attempt.started'
            WHERE x.session=? AND {matches} ORDER BY x.message LIMIT ?""",
         (json.dumps(lineage), worker.workspace, worker.parent, worker.session, *selection,
          MAX_ARCHIVED_INPUTS + 1),
