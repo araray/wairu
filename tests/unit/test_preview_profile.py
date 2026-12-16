@@ -70,6 +70,54 @@ def test_editable_github_requirements_use_the_preview_pins(monkeypatch, capsys, 
     assert capsys.readouterr().out.splitlines() == expected
 
 
+def test_preview_build_resolves_selected_sources_before_installing_dependencies(tmp_path, monkeypatch, capsys):
+    recorded = {}
+    defaults = preview.SOURCES.copy()
+
+    def archive(repository, source, output):
+        assert repository.name == output.name
+        recorded[repository.name] = source
+        return "a" * 40
+
+    def dependencies(*args, **kwargs):
+        assert recorded.keys() == defaults.keys()
+        raise OSError("dependency resolver unavailable")
+
+    monkeypatch.setattr(preview, "_source_tree", archive)
+    monkeypatch.setattr(preview, "_uv", dependencies)
+    monkeypatch.setattr(sys, "argv", [
+        "preview.py", "build", str(tmp_path / "bundle"), "--wairu-ref", "wairu-test",
+        "--source-ref", "llmcore=refs/heads/main", "--source-ref", "avui=ui-test",
+    ])
+
+    assert preview.main() == 1
+    assert "dependency resolver unavailable" in capsys.readouterr().err
+    assert recorded["wairu"].ref == "wairu-test"
+    assert recorded["llmcore"].ref == "refs/heads/main"
+    assert recorded["llmcore"].distribution == "namandu-llmcore"
+    assert recorded["llmcore"].extras == defaults["llmcore"].extras
+    assert recorded["avui"].ref == "ui-test" and recorded["avui"].subdir == "python"
+    assert recorded["semantiscan"] == defaults["semantiscan"]
+    assert preview.SOURCES == defaults
+    assert not (tmp_path / "bundle").exists()
+
+
+@pytest.mark.parametrize(("flags", "message"), [
+    (["--source-ref", "llmcore"], "Use --source-ref REPOSITORY=REF"),
+    (["--source-ref", "unknown=HEAD"], "Unknown preview source"),
+    (["--source-ref", "llmcore="], "must be nonempty Git revisions"),
+    (["--source-ref", "llmcore=HEAD", "--source-ref", "llmcore=main"], "specified twice"),
+    (["--source-ref", "wairu=next", "--wairu-ref", "HEAD"], "either --wairu-ref or --source-ref"),
+])
+def test_preview_build_rejects_invalid_source_refs_without_archiving(tmp_path, monkeypatch, capsys, flags, message):
+    monkeypatch.setattr(sys, "argv", ["preview.py", "build", str(tmp_path / "bundle"), *flags])
+    monkeypatch.setattr(preview, "_source_tree", lambda *_: pytest.fail("archived an invalid source"))
+
+    assert preview.main() == 1
+    assert message in capsys.readouterr().err
+    assert not tuple(tmp_path.iterdir())
+
+
 @pytest.fixture
 def releases(tmp_path, monkeypatch):
     profile = tmp_path / "local preview"

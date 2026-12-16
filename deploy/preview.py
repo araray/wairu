@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tarfile
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from email.parser import BytesParser
 from importlib.metadata import Distribution, distributions
 from pathlib import Path, PurePosixPath
@@ -670,7 +670,24 @@ def _source_tree(repository: Path, source: Source, output: Path) -> str:
     return revision
 
 
-def build(repositories: Path, destination: Path, python: str, wairu_ref: str) -> dict:
+def build(
+    repositories: Path,
+    destination: Path,
+    python: str,
+    wairu_ref: str | None = None,
+    *,
+    source_refs: dict[str, str] | None = None,
+) -> dict:
+    refs = dict(source_refs or {})
+    if wairu_ref is not None:
+        if "wairu" in refs:
+            raise ValueError("Specify Wairu's revision with either --wairu-ref or --source-ref")
+        refs["wairu"] = wairu_ref
+    if unknown := refs.keys() - SOURCES.keys():
+        raise ValueError(f"Unknown preview source {', '.join(sorted(unknown))}")
+    if any(not isinstance(ref, str) or not ref.strip() or ref != ref.strip() for ref in refs.values()):
+        raise ValueError("Preview source refs must be nonempty Git revisions")
+    sources = {**SOURCES, **{name: replace(SOURCES[name], ref=ref) for name, ref in refs.items()}}
     if destination.exists() or destination.is_symlink():
         raise ValueError("Choose a new bundle directory")
     with TemporaryDirectory(dir=destination.parent, prefix=".wairu-preview-") as directory:
@@ -678,6 +695,10 @@ def build(repositories: Path, destination: Path, python: str, wairu_ref: str) ->
         bundle = scratch / "bundle"
         wheels = bundle / "wheels"
         wheels.mkdir(parents=True)
+        commits = {
+            name: _source_tree(repositories / name, source, scratch / name)
+            for name, source in sources.items()
+        }
         resolver = scratch / "resolver"
         _uv("venv", "--seed", "--no-python-downloads", "--python", python, resolver, cwd=scratch)
         interpreter = _python(resolver)
@@ -715,14 +736,8 @@ def build(repositories: Path, destination: Path, python: str, wairu_ref: str) ->
         )
         projects = {}
         roots = []
-        wairu_source = Source(wairu_ref, extras=SOURCES["wairu"].extras)
-        wairu_commit = _source_tree(repositories / "wairu", wairu_source, scratch / "wairu")
-        for name, source in {
-            **SOURCES,
-            "wairu": wairu_source,
-        }.items():
+        for name, source in sources.items():
             path = scratch / name
-            commit = wairu_commit if name == "wairu" else _source_tree(repositories / name, source, path)
             output = scratch / f"build-{name}"
             _uv("build", "--wheel", "--python", interpreter, "--out-dir", output, path, cwd=scratch)
             (built,) = output.glob("*.whl")
@@ -734,7 +749,7 @@ def build(repositories: Path, destination: Path, python: str, wairu_ref: str) ->
             extras = f"[{source.extras}]" if source.extras else ""
             roots.append(f"{distribution}{extras} @ {wheel.as_uri()}")
             projects[name] = {
-                "commit": commit,
+                "commit": commits[name],
                 "distribution": distribution,
                 "wheel": wheel.name,
                 "extras": source.extras.split(",") if source.extras else [],
@@ -787,7 +802,11 @@ def main() -> int:
     )
     builder.add_argument("bundle", type=Path)
     builder.add_argument("--repos", type=Path, default=Path("/av/repos"))
-    builder.add_argument("--wairu-ref", default="HEAD")
+    builder.add_argument("--wairu-ref", help="Wairu revision to package (defaults to HEAD)")
+    builder.add_argument(
+        "--source-ref", action="append", default=[], metavar="REPOSITORY=REF",
+        help="Build a source from another local Git revision (repeatable)",
+    )
     builder.add_argument("--python", default="3.12")
     github = commands.add_parser(
         "github-requirements", help="Print qualified GitHub requirements for an editable Wairu install"
@@ -828,7 +847,15 @@ def main() -> int:
     bundle = args.bundle.resolve()
     try:
         if args.action == "build":
-            result = build(args.repos.resolve(), bundle, args.python, args.wairu_ref)
+            source_refs = {}
+            for value in args.source_ref:
+                name, separator, ref = value.partition("=")
+                if not separator or not name:
+                    raise ValueError("Use --source-ref REPOSITORY=REF")
+                if name in source_refs:
+                    raise ValueError(f"The preview source {name} was specified twice")
+                source_refs[name] = ref
+            result = build(args.repos.resolve(), bundle, args.python, args.wairu_ref, source_refs=source_refs)
         elif args.action == "install":
             result = install(bundle, args.destination.absolute(), args.python)
         elif args.action == "install-existing":

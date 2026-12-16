@@ -27,6 +27,12 @@ select a specific committed Wairu revision. Copy the whole bundle to install
 on a compatible host with `uv` and the matching Python version. To check the wheel
 bytes before installing, run `python BUNDLE/preview.py verify BUNDLE`.
 
+To qualify a local library revision, add `--source-ref llmcore=refs/heads/main`
+to the build command. Repeat `--source-ref REPOSITORY=REF` for each checkout
+you want to select. The builder resolves every ref before dependency
+resolution and records the exact commits in the bundle. The separate
+`github-requirements` command uses the published dependency pins.
+
 ### Windows pinned preview
 
 Use Windows x64, CPython 3.11, Git and `uv` on the build machine. Place
