@@ -6390,6 +6390,8 @@ wairu trace wire-response capture.jsonl 2.1 --host --tree
 
 Retained replies support identity, gzip and deflate encodings. A sealed
 SSE prefix shows only complete observed events and is labeled as a prefix.
+If the transport stopped before the gzip or deflate trailer arrived,
+the view can still show the complete events that decoded before the cut.
 The report shows known tool names and counts. Text, argument values,
 private tool names and call IDs stay in the retained body.
 

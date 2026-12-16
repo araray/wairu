@@ -131,7 +131,7 @@ class _Choice:
         sites = message.get("tool_calls")
         if sites is None:
             sites = []
-        if not isinstance(sites, list) or details is not None and not isinstance(details, list):
+        if not isinstance(sites, list) or (details is not None and not isinstance(details, list)):
             raise ValueError("Invalid Chat Completions content")
         self.content_bytes += len(content.encode())
         self.refusal_bytes += len(refusal.encode())
@@ -463,19 +463,32 @@ def _project(text, *, prefix=False, marks, bom=0):
     }
 
 
-def _inflate(data, encoding):
+def _inflate(data, encoding, *, prefix):
     if encoding == "identity":
         return data
+    limit = _MAX_DECODED + 1
     if encoding == "gzip":
         with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
-            return stream.read(_MAX_DECODED + 1)
+            if not prefix:
+                return stream.read(limit)
+            decoded = bytearray()
+            try:
+                while len(decoded) < limit:
+                    chunk = stream.read1(limit - len(decoded))
+                    if not chunk:
+                        break
+                    decoded.extend(chunk)
+            except EOFError:
+                # A sealed transport prefix can end before the gzip member's trailer.
+                pass
+            return bytes(decoded)
     for flags in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
         decoder = zlib.decompressobj(flags)
         try:
-            decoded = decoder.decompress(data, _MAX_DECODED + 1)
+            decoded = decoder.decompress(data, limit)
         except zlib.error:
             continue
-        if len(decoded) > _MAX_DECODED or decoder.eof and not decoder.unused_data:
+        if len(decoded) == limit or (not decoder.unused_data and (prefix or decoder.eof)):
             return decoded
     raise ValueError("Invalid deflate body")
 
@@ -503,7 +516,7 @@ def inspect_wire_response(path, selector, *, host=False):
     projection = {"state": "unsupported_encoding"}
     if encoding in ("identity", "gzip", "deflate"):
         try:
-            decoded = _inflate(data, encoding)
+            decoded = _inflate(data, encoding, prefix=prefix)
         except (EOFError, OSError, ValueError, zlib.error):
             projection = {"state": "prefix" if prefix else "invalid_encoding"}
         else:

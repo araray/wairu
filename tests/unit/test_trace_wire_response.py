@@ -142,11 +142,53 @@ def test_wire_response_checks_bounds_encoding_and_expiry(tmp_path, monkeypatch):
     assert wire.inspect_wire_response(path, "1.1")["state"] == "observation_limit"
     data = gzip.compress(b"{}")[:-4]
     assert wire.inspect_wire_response(path, "1.1")["state"] == "invalid_encoding"
+    receipt["state"] = "prefix"
+    compressor = zlib.compressobj(wbits=31)
+    data = compressor.compress(b"x" * 101) + compressor.flush(zlib.Z_SYNC_FLUSH)
+    assert wire.inspect_wire_response(path, "1.1")["state"] == "observation_limit"
     receipt["content_encoding"] = "br"
     assert wire.inspect_wire_response(path, "1.1")["state"] == "unsupported_encoding"
     monkeypatch.setattr(wire, "time", SimpleNamespace(time=lambda: 10))
     report = wire.inspect_wire_response(path, "1.1")
     assert report["state"] == "expired" and "body_bytes" not in report
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "gzip-members", "deflate", "raw-deflate"])
+def test_wire_response_projects_events_before_an_interrupted_compression_trailer(tmp_path, monkeypatch, encoding):
+    role = b'data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n'
+    text = b'data: {"choices":[{"index":0,"delta":{"content":"private text"}}]}\n\n'
+    unfinished = b'data: {"choices":'
+    window = {"gzip": 31, "gzip-members": 31, "deflate": 15, "raw-deflate": -15}[encoding]
+    compressor = zlib.compressobj(wbits=window)
+    parts = (text, unfinished) if encoding == "gzip-members" else (role, text, unfinished)
+    chunks = [compressor.compress(part) + compressor.flush(zlib.Z_SYNC_FLUSH)
+              for part in parts]
+    if encoding == "gzip-members":
+        chunks.insert(0, gzip.compress(role) + b"\0")
+    data = b"".join(chunks)
+    receipt = {
+        "attempt": 1, "exchange": 1, "state": "prefix", "expires_at": float("inf"), "outcome": "closed",
+        "content_encoding": encoding.replace("-members", "").removeprefix("raw-"),
+        "response_clock": {"request_ns": 100, "headers_ns": 105,
+                           "samples": [(len(chunks[0]), 110), (len(chunks[0] + chunks[1]), 150), (len(data), 190)]},
+    }
+    monkeypatch.setattr(wire, "_load_http_body", lambda *_args, **_kwargs: (receipt, data))
+    path = tmp_path / "capture.jsonl"
+    report = wire.inspect_wire_response(path, "1.1")
+    assert report["state"] == "readable" and report["body_state"] == "prefix" and report["outcome"] == "closed"
+    assert report["body_bytes"] == len(data) and report["decoded_bytes"] == len(role + text + unfinished)
+    assert report["frames"] == 2 and report["unfinished_event"] and report["done_frames"] == 0
+    assert report["choices"][0]["content_bytes"] == len(b"private text")
+    assert report["response_timing"] == {
+        "clock": "http_request", "samples": 3,
+        "first_sse_data": {"after_ns": 5, "by_ns": 10},
+        "first_sse_payload": {"after_ns": 10, "by_ns": 50},
+        "first_sse_text": {"after_ns": 10, "by_ns": 50},
+    }
+    assert "private text" not in json.dumps(report)
+
+    receipt["state"] = "complete"
+    assert wire.inspect_wire_response(path, "1.1")["state"] == "invalid_encoding"
 
 
 @pytest.mark.parametrize("encoding", ["identity", "gzip", "gzip-members", "deflate", "raw-deflate"])

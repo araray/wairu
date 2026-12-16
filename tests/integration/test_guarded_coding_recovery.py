@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from contextlib import asynccontextmanager, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -609,6 +610,45 @@ def test_headless_progress_preserves_a_typed_timeout_after_headers(tmp_path, pro
         assert ended["failure"] == {"kind": "transport_timeout", "timeout_scope": scope}
         assert rows[-1]["type"] == "result" and rows[-1]["exit_code"] == result.returncode != 0
         assert not any(row["type"] == "model.settled" for row in rows)
+
+
+def test_disconnected_gzip_stream_keeps_its_observed_events_inspectable(tmp_path):
+    message = "private response text"
+    event = {"id": "fixture", "object": "chat.completion.chunk", "model": "deepseek-chat",
+             "choices": [{"index": 0, "delta": {"content": message}, "finish_reason": None}]}
+    frame = f"data: {json.dumps(event)}\n\n".encode()
+    compressor = zlib.compressobj(wbits=31)
+    part = compressor.compress(frame) + compressor.flush(zlib.Z_SYNC_FLUSH)
+    unsent = compressor.compress(b"data: [DONE]\n\n") + compressor.flush()
+
+    def respond(request, wire):
+        assert wire["stream"] is True
+        request.send_response(200)
+        request.send_header("Content-Type", "text/event-stream")
+        request.send_header("Content-Encoding", "gzip")
+        request.send_header("Content-Length", str(len(part) + len(unsent)))
+        request.end_headers()
+        request.wfile.write(part)
+
+    capture = tmp_path / "private.jsonl"
+    with guarded_coding(tmp_path, "deepseek", "deepseek-chat", settings="stream_tools=true\n",
+                        respond=respond) as harness:
+        result = subprocess.run(
+            [*harness.exe, "--engine", "lite", "--record-turn", "--max-tool-rounds", "0",
+             "--output-format", "jsonl", "--trace-file", str(capture), "--trace-http-bodies", "5", "-p", "Answer."],
+            cwd=tmp_path, env=harness.env, capture_output=True, text=True, timeout=40,
+        )
+        assert result.returncode != 0 and len(harness.calls) == 1
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        assert rows[-1]["type"] == "result" and not any(row["type"] == "model.settled" for row in rows)
+        report = harness.cli("trace", "wire-response", str(capture), "1.1")
+
+    assert report["state"] == "readable" and report["body_state"] == "prefix"
+    assert report["format"] == "chat_completions_sse" and report["content_encoding"] == "gzip"
+    assert report["body_bytes"] == len(part) and report["decoded_bytes"] == len(frame)
+    assert report["http_status"] == 200 and report["frames"] == 1 and report["done_frames"] == 0
+    assert report["choices"][0]["content_bytes"] == len(message)
+    assert "first_sse_text" in report["response_timing"] and message not in json.dumps(report)
 
 
 def test_direct_vllm_service_advisory_defers_new_dispatch_and_keeps_unknown_spend(tmp_path):
