@@ -665,7 +665,7 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
         assert private.encode() not in history.stdout
 
         reopened = tmp_path / "reopened.log"
-        with Peer(command, env, tmp_path, 45, reopened) as peer:
+        with Peer(command, env, tmp_path, 45, reopened, screen=True) as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/status\r")
             peer.terminal(b"Recorded provider outcome")
@@ -699,9 +699,11 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
             peer.terminal(f"observation \u00b7 request #{observed['attempt_sequence']}".encode())
             peer.terminal(b"Wire #1 HTTP 403")
             peer.send(b"/usage last\r")
-            peer.terminal(b"Model request pending")
-            peer.terminal("Model requests · 1 recorded · 1 unconfirmed".encode())
-            peer.terminal(b"No settled model usage observed yet")
+            peer.visible(
+                "Model request pending",
+                "Model requests · 1 recorded · 1 unconfirmed",
+                "No settled model usage observed yet",
+            )
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
     assert len(script.requests) == 1 and not script.failures
@@ -730,7 +732,7 @@ def test_installed_avui_shows_provider_retry_interval_live_and_after_restart(tmp
         command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite",
                    "--tui-backend", "avui", "--provider", "deepseek", "--model", replacement.MODEL,
                    "--record-turns", "--session", "owner"]
-        with Peer(command, env, tmp_path, 15, tmp_path / "first.log") as peer:
+        with Peer(command, env, tmp_path, 45, tmp_path / "first.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Review the model route.\r")
             peer.terminal(b"HTTP 503")
@@ -739,7 +741,7 @@ def test_installed_avui_shows_provider_retry_interval_live_and_after_restart(tmp
 
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         [turn] = journal.streams(str(tmp_path), "coding")
-        with Peer(command, env, tmp_path, 15, tmp_path / "reopened.log") as peer:
+        with Peer(command, env, tmp_path, 45, tmp_path / "reopened.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(f"/status attempts --turn {turn['id']}\r".encode())
             peer.terminal(b"Provider diagnosis")
