@@ -1235,6 +1235,7 @@ def turn_attempt_rows(report):
         if "receipt_elapsed_us" in request:
             state += f" · {format_elapsed_us(request['receipt_elapsed_us'])} to receipt"
         rows.append((label, state))
+        accounting_index = len(rows)
         if proposal := request.get("tool_proposal"):
             detail = f"step {proposal['step'] + 1} · {proposal['call_count']} calls · receipt #{proposal['proposal_sequence']}"
             if proposal["recovered"]:
@@ -1282,7 +1283,7 @@ def turn_attempt_rows(report):
         if "usage" in request:
             usage = request["usage"]
             if usage is None:
-                rows.append(("Model usage", "Unavailable"))
+                accounting = [("Model usage", "Unavailable")]
             else:
                 fields = usage["fields"]
                 counts = [f"{fields[key]:,}" if key in fields else "unknown"
@@ -1291,7 +1292,7 @@ def turn_attempt_rows(report):
                 instance = fields.get("configured_instance") or fields.get("provider")
                 if model := fields.get("model"):
                     details += f" · {instance}:{model}" if instance else f" · {model}"
-                rows.append(("Model usage", details))
+                accounting = [("Model usage", details)]
                 if upstream := fields.get("upstream_provider"):
                     rows.append(("Serving provider", upstream))
                 if usage["source"] == "provider-reported" and (pair := compare_input_tokens(outcome, fields)):
@@ -1304,7 +1305,8 @@ def turn_attempt_rows(report):
                     fee = fields["reported_cost_usd"]
                     rows.append(("Reported fee", f"${fee or 0} USD"))
             if "budget_settled_nano_usd" in request:
-                rows.append(("Budget settlement", format_usd(request["budget_settled_nano_usd"]) + " USD"))
+                accounting.append(("Budget settlement", format_usd(request["budget_settled_nano_usd"]) + " USD"))
+            rows[accounting_index:accounting_index] = accounting
     if cursor := report["next_before"]:
         rows.append(("Older requests", f"--before {cursor}"))
     return rows
