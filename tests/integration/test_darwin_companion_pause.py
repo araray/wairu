@@ -97,7 +97,7 @@ def test_companion_pause_survives_a_lost_reply_and_preserves_an_inflight_request
 
             viewer_env = {**env, "XDG_DATA_HOME": str(tmp_path / "viewer-data")}
             attach = [executable, "turn", "attach", turn_id, "--socket", str(socket_path)]
-            viewer = resources.enter_context(Peer(attach, viewer_env, workspace, 120, tmp_path / "viewer.log"))
+            viewer = resources.enter_context(Peer(attach, viewer_env, workspace, 120, tmp_path / "viewer.log", screen=True))
             viewer.terminal(b"Ctrl+C or /pause")
             viewer.send(b"/pause\r")
             assert host.wait(timeout=12) == 84
@@ -112,7 +112,7 @@ def test_companion_pause_survives_a_lost_reply_and_preserves_an_inflight_request
         assert status["state"] == "open" and status["pending_provider_at"] == 2
         saved = status["paused"]
         assert saved["at"] == at
-        viewer.terminal(b"/recovery \xc2\xb7 Ctrl+Q")
+        viewer.visible(f"#{saved['sequence']} paused", "/recovery · Ctrl+Q")
         viewer.send(b"\r")
         viewer.terminal(b"resume from the original owner")
         receipt = asyncio.run(call(host, "turn.pause.status", turn_id=turn_id, command_id=saved["command_id"]))

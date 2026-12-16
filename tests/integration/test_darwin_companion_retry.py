@@ -132,7 +132,7 @@ main()
 
         attached = [entry, "turn", "attach", turn, "--socket", str(socket_path)]
         viewer_env = {**env, "XDG_DATA_HOME": str(tmp_path / "viewer-data")}
-        with Peer(attached, viewer_env, workspace, 120, tmp_path / "viewer.log") as viewer:
+        with Peer(attached, viewer_env, workspace, 120, tmp_path / "viewer.log", screen=True) as viewer:
             viewer.terminal(b"Shared Darwin")
             viewer.send(b"/recovery\r")
             viewer.terminal(f"/retry-provider {at} authorizes one matching resend".encode())
@@ -142,7 +142,7 @@ main()
             host = resources.enter_context(local_host(workspace, env["HOME"], socket_path, command=(entry, "host"), env=env))
             authorization = asyncio.run(inspect(host, turn))["authorization"]
             assert authorization["at"] == at and authorization["attempt"] == 2 and authorization["sequence"] == at + 1
-            viewer.terminal(b"/recovery \xc2\xb7 Ctrl+Q")
+            viewer.visible(f"#{authorization['sequence']} provider retry authorized", "/recovery · Ctrl+Q")
             viewer.send(b"\r")
             viewer.terminal(f"journal #{at + 1} · resume from the owner client".encode())
             assert asyncio.run(inspect(host, turn))["authorization"] == authorization
