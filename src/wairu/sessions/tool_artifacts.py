@@ -172,7 +172,7 @@ class WorkspaceOutputQuota:
         _private_directory(self.root, create=True)
         _private_directory(directory, create=True)
         ensure_output_reaper(self.root)
-        with self.journal.transaction(write=True) as db:
+        with self.journal.write_receipts() as db:
             used, current, _, _ = self._inventory(db, owner=directory)
             granted = max(0, min(TURN_LIMIT - current, WORKSPACE_LIMIT - used))
             if granted:
@@ -180,7 +180,7 @@ class WorkspaceOutputQuota:
         return granted
 
     def release(self, directory: Path) -> None:
-        with self.journal.transaction(write=True) as db:
+        with self.journal.write_receipts() as db:
             db.execute("DELETE FROM tool_output_allocations WHERE turn=?", (directory.name,))
 
     def reclaim(self) -> dict[str, int]:

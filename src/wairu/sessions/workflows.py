@@ -7,6 +7,7 @@ import os
 import re
 import time
 import uuid
+from contextlib import AsyncExitStack
 from copy import copy
 from functools import partial
 from pathlib import Path
@@ -257,6 +258,12 @@ class WorkflowTools:
     @property
     def swarm_review_profile(self) -> dict:
         return review_profile(self._swarm_settings, self._protocol_settings)
+
+    @property
+    def keep_journal_open(self) -> bool:
+        from wairu.sessions.tool_dispatch import keep_coding_journal_open_from_config
+
+        return keep_coding_journal_open_from_config(self._protocol_settings)
 
     @property
     def swarm_reader_allowed(self) -> bool:
@@ -797,7 +804,8 @@ class Workflows:
         program_editor=None,
     ) -> dict:
         writer = self._writer(run_id)
-        with writer.claim():
+        async with AsyncExitStack() as lifetime:
+            lifetime.enter_context(writer.claim())
             run = self.show(run_id)
             _require_owner(run)
             plan = run["plan"]
@@ -851,6 +859,7 @@ class Workflows:
                     "This workflow requires its guarded council client and Grimoire runtime"
                 )
 
+            await lifetime.enter_async_context(writer.journal.retain_wal(enabled=host.keep_journal_open))
             if schedule:
                 try:
                     if not run["claimed"]:
