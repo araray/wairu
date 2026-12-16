@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
-from wairu.exceptions import ConfigurationError
+from wairu.exceptions import ConfigurationError, GrimoireStartupError
 from wairu.sessions import signals
 
 if TYPE_CHECKING:
@@ -76,6 +76,7 @@ class RequiredSpell:
 
     spell_id: str
     sample_vars: dict[str, str] = field(default_factory=dict)
+    system: bool = False
 
 
 #: Every spell id wairu consumes.  THE single source of truth: startup
@@ -83,14 +84,14 @@ class RequiredSpell:
 #: that breaks any of them aborts startup), and the pack-completeness test
 #: gates the bundled ``wairu-core`` pack on the same manifest.
 REQUIRED_SPELLS: tuple[RequiredSpell, ...] = (
-    RequiredSpell("wairu/headless/system"),
-    RequiredSpell("wairu/tools/native_guidance"),
+    RequiredSpell("wairu/headless/system", system=True),
+    RequiredSpell("wairu/tools/native_guidance", system=True),
     RequiredSpell("wairu/headless/response_schema", {"schema": '{"type":"object"}'}),
     RequiredSpell("wairu/headless/response_repair"),
-    RequiredSpell("wairu/council/independent_review"),
-    RequiredSpell("wairu/council/facilitate"),
-    RequiredSpell("wairu/repl/system"),
-    RequiredSpell("wairu/fly/system", dict(TOKEN_VARS)),
+    RequiredSpell("wairu/council/independent_review", system=True),
+    RequiredSpell("wairu/council/facilitate", system=True),
+    RequiredSpell("wairu/repl/system", system=True),
+    RequiredSpell("wairu/fly/system", dict(TOKEN_VARS), system=True),
     RequiredSpell(
         "wairu/fly/iteration",
         {
@@ -106,7 +107,7 @@ REQUIRED_SPELLS: tuple[RequiredSpell, ...] = (
         "approved_tools": '[{"name":"run_command","arguments":{"command":"pwd"}}]',
     }),
     RequiredSpell("wairu/turn/continuation_direct_answer"),
-    RequiredSpell("wairu/subagents/worker_system", dict(TOKEN_VARS)),
+    RequiredSpell("wairu/subagents/worker_system", dict(TOKEN_VARS), system=True),
     RequiredSpell("wairu/subagents/post_edit_evidence"),
     RequiredSpell("wairu/subagents/continuation", dict(TOKEN_VARS)),
     RequiredSpell("wairu/subagents/continue_after_tool_limit", {
@@ -281,34 +282,40 @@ class GrimoireRuntime:
         required templates at ``LLMCore.create`` time against the same
         instance.
         """
+        from grimoire.exceptions import ArtifactNotFoundError, IncludeError, MissingVariableError
+
         if self._user_layer is not None:
             self._validate_layer(self._user_layer)
 
         for required in REQUIRED_SPELLS:
             resolved = self.resolve_spell_id(required.spell_id)
             try:
-                self.render(required.spell_id, **required.sample_vars)
-            except ConfigurationError:
-                raise
+                render = self.render_system if required.system else self.render
+                render(required.spell_id, **required.sample_vars)
             except Exception as exc:
-                raise ConfigurationError(
-                    f"Grimoire startup validation failed for spell "
-                    f"{required.spell_id!r} (resolved to {resolved!r} from "
-                    f"layer {self._layer_hint(resolved)!r}): {exc}. Fix or "
-                    f"remove the overriding spell — wairu never falls back "
-                    f"to a hardcoded prompt.",
-                    config_key="wairu.grimoire",
-                ) from exc
+                layer = self._layer_hint(resolved)
+                if isinstance(exc, MissingVariableError):
+                    repair = "Check required variables and their defaults."
+                elif isinstance(exc, (ArtifactNotFoundError, IncludeError)):
+                    repair = "Check the configured spell mapping and the spell's includes."
+                elif required.system and isinstance(exc, ConfigurationError):
+                    repair = "Use only SYSTEM message blocks in this spell."
+                else:
+                    repair = "Check the overriding spell and its prompt_map entry."
+                raise GrimoireStartupError(
+                    f"Grimoire could not render required spell {required.spell_id!r} from layer {layer!r}. {repair}",
+                    reason="required_spell_invalid", layer=layer, spell_id=required.spell_id,
+                ) from None
 
     def _validate_layer(self, layer_name: str) -> None:
         """Structurally validate one overlay layer; errors are fatal."""
         try:
             result = self._grimoire.validate(layer=layer_name)
-        except Exception as exc:
-            raise ConfigurationError(
-                f"Grimoire layer {layer_name!r} failed validation: {exc}",
-                config_key="wairu.grimoire.user_repo_path",
-            ) from exc
+        except Exception:
+            raise GrimoireStartupError(
+                f"Grimoire layer {layer_name!r} could not be validated. Check the overlay with `grimoire doctor`.",
+                reason="layer_validation_failed", layer=layer_name,
+            ) from None
         errors = [
             diagnostic
             for diagnostic in getattr(result, "diagnostics", [])
@@ -316,10 +323,10 @@ class GrimoireRuntime:
         ]
         errors = [error for error in errors if not self.defers_rune_requirement(layer_name, error)]
         if errors:
-            raise ConfigurationError(
-                f"Grimoire layer {layer_name!r} has {len(errors)} validation "
-                f"error(s); first: {errors[0]}",
-                config_key="wairu.grimoire.user_repo_path",
+            raise GrimoireStartupError(
+                f"Grimoire layer {layer_name!r} has {len(errors)} validation error(s). "
+                "Check the overlay with `grimoire doctor`.",
+                reason="layer_validation_failed", layer=layer_name,
             )
 
     def defers_rune_requirement(self, layer_name: str, diagnostic) -> bool:
@@ -430,7 +437,7 @@ def build_grimoire_runtime(
     if not isinstance(prompt_map, Mapping):
         prompt_map = {}
 
-    from grimoire import Grimoire
+    from grimoire import Grimoire, exceptions as grimoire_errors
     from llmcore.grimoire_runtime import bundled_pack_path
 
     from wairu.config import get_bundled_prompts_path
@@ -445,12 +452,17 @@ def build_grimoire_runtime(
     try:
         grimoire = Grimoire.layered(roots, strict=strict, load_strict=True)
     except Exception as exc:
-        layer_names = ", ".join(name for name, _path, _writable in roots)
-        raise ConfigurationError(
-            f"Grimoire control plane failed to load (layers: {layer_names}): "
-            f"{exc}",
-            config_key="wairu.grimoire",
-        ) from exc
+        if isinstance(exc, getattr(grimoire_errors, "RepoLoadError", ())):
+            location = {}
+            if exc.artifact_path is not None:
+                location["artifact_path"] = exc.artifact_path
+            if exc.artifact_kind is not None:
+                location["artifact_kind"] = exc.artifact_kind
+            raise GrimoireStartupError(str(exc), reason=exc.reason, layer=exc.layer, **location) from None
+        raise GrimoireStartupError(
+            "Grimoire control plane could not load. Check the configured user overlay and bundled packs.",
+            reason="layer_load_failed",
+        ) from None
 
     runtime = GrimoireRuntime(
         grimoire,

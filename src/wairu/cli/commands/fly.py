@@ -36,7 +36,7 @@ from rich.text import Text
 
 from wairu.config import fly_checkpoint_paths, read_fly_config
 from wairu.config.resolver import ExplicitProfileError, require_explicit_profile
-from wairu.exceptions import ConfigurationError
+from wairu.exceptions import ConfigurationError, GrimoireStartupError
 from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
 from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, FLY_ATTEMPTS, FlyDarwinAttempts
 from wairu.sessions.darwin_effects import EFFECT_STOP_REASONS
@@ -173,6 +173,8 @@ def fly_command(
         )
     except KeyboardInterrupt:
         console.print("\n[yellow]Autonomous operation interrupted by user[/yellow]")
+    except GrimoireStartupError:
+        raise
     except (AutonomousStartupError, FlyRouteError, ResearchContextLimit) as exc:
         console.print(Text(str(exc), style="red"))
         raise SystemExit(2) from None

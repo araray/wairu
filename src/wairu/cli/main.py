@@ -28,6 +28,7 @@ from typing import Any, Optional
 
 import typer
 from rich.console import Console
+from rich.text import Text
 
 from wairu import __version__
 from wairu.cli.commands.artifact_options import artifact_app
@@ -46,7 +47,7 @@ from wairu.cli.commands.turn import app as turn_app
 from wairu.cli.commands.workflow import app as workflow_app
 from wairu.cli.commands.worktree import app as worktree_app
 from wairu.config import get_user_data_dir
-from wairu.exceptions import WairuError
+from wairu.exceptions import GrimoireStartupError, WairuError
 from wairu.sessions.local_process import MAX_OUTPUT_TAIL_LINES
 
 
@@ -2202,6 +2203,9 @@ def _main(*, next_profile: bool = False) -> None:
         os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(tokenizer_cache))
     try:
         app(obj={"next_profile": True} if next_profile else None)
+    except GrimoireStartupError as error:
+        console.print(Text(str(error), style="red"))
+        sys.exit(1)
     except WairuError as e:
         console.print(f"[red]Error:[/red] {e}")
         logger.debug("Wairu error details", exc_info=True)

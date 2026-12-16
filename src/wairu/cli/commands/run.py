@@ -32,7 +32,7 @@ from rich.text import Text
 
 from wairu.credentials import CredentialError, SessionProviderKeys, load_launch_provider_key, provider_instance_name
 from wairu.config.resolver import ExplicitProfileError, require_explicit_profile
-from wairu.exceptions import ConfigurationError, SessionError
+from wairu.exceptions import ConfigurationError, GrimoireStartupError, SessionError
 from wairu.repl.session import FreshConversation, REPLSession, normalize_engine
 from wairu.sessions.required_check import (
     RequiredCheckOverride, RequiredCheckSelection, valid_check_command, valid_check_tail_lines,
@@ -419,6 +419,8 @@ def run_command(
         )
     except KeyboardInterrupt:
         console.print("\n[dim]Session saved. Goodbye![/dim]")
+    except GrimoireStartupError:
+        raise
     except Exception as e:
         display_error(f"Failed to start interactive mode: {e}")
         logger.exception("Run command failed")
@@ -444,7 +446,7 @@ async def _run_conversations(**options) -> None:
             next_options["early_config"] = await asyncio.to_thread(_load_config_early, options["config"])
             candidate = await _prepare_interactive(**next_options, provider_keys=provider_keys, staging=True)
             await check_prepared_reload(active, candidate.session, selection.persona)
-        except ProfileReloadRejected as exc:
+        except (ProfileReloadRejected, GrimoireStartupError) as exc:
             raise ValueError(f"Reload rejected. The current conversation is still active. {exc}") from None
         except Exception as exc:
             logger.warning("Profile reload preparation failed (%s)", type(exc).__name__)

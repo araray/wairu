@@ -643,6 +643,76 @@ def test_profile_lost_after_preflight_cannot_dispatch_through_a_default(tmp_path
         assert "turn_id" not in payload
 
 
+@pytest.mark.parametrize(("surface", "fault"), [
+    ("classic", "parse"), ("fly", "parse"), ("text", "parse"), ("json", "parse"), ("jsonl", "parse"),
+    ("jsonl", "system-role"),
+])
+def test_invalid_grimoire_overlay_stops_before_model_admission(tmp_path, monkeypatch, surface, fault):
+    from grimoire import exceptions as grimoire_errors
+
+    marker = "fixture-private-grimoire-source"
+    typed_source = hasattr(grimoire_errors, "RepoLoadError")
+    with replacement.serve(script := Script()) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="analysis", name="analysis",
+                                 adapter="openai", model="gpt-4.1-mini")
+        overlay = tmp_path / "overlay"
+        target = overlay / "spells" / "startup.spell.md"
+        target.parent.mkdir(parents=True)
+        config.write_text(config.read_text() + f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n')
+
+        def write_spell(role):
+            target.write_text(f'---\nid: wairu/headless/system\nname: Startup\n---\n\n# {role}\n{marker}\n')
+
+        if fault == "parse":
+            target.write_text(f'---\nid: [{marker}\n---\n\n# SYSTEM\nExample\n')
+        else:
+            write_spell("USER")
+        command = [sys.executable, "-B", "-c", "from wairu.cli.main import main; main()", "--debug",
+                   "--config", str(config)]
+        if surface == "classic":
+            command += ["run", "--no-tui", "--provider", "analysis", "--model", "gpt-4.1-mini"]
+        elif surface == "fly":
+            command += ["fly", "--dry-run", "Write a report."]
+        else:
+            command += ["-p", "Say hello.", "--provider", "analysis", "--engine", "lite",
+                        "--output-format", surface, "--record-turn"]
+        result = subprocess.run(command, input="/quit\n" if surface == "classic" else "", capture_output=True,
+                                text=True, timeout=30)
+        output = result.stdout + result.stderr
+        assert result.returncode == 1, output
+        assert marker not in output
+        log = tmp_path / "data" / "wairu" / "logs" / "wairu.log"
+        assert marker not in log.read_text(encoding="utf-8")
+        assert "Traceback" not in output and "Grimoire" in output and "user" in output
+        if fault == "system-role":
+            assert "wairu/headless/system" in output
+        elif typed_source:
+            assert "spells/startup.spell.md" in output
+        assert not script.requests and not script.failures
+        journal = default_journal()
+        if journal.path.exists():
+            assert not journal.streams(str(tmp_path.resolve()), "coding")
+        if surface in {"json", "jsonl"}:
+            diagnostic = json.loads(result.stdout.splitlines()[-1])
+            assert diagnostic["state"] == "startup_grimoire_invalid"
+            assert "turn_id" not in diagnostic
+            if fault == "system-role":
+                assert diagnostic["layer"] == "user"
+                assert diagnostic["reason"] == "required_spell_invalid"
+                assert diagnostic["spell_id"] == "wairu/headless/system"
+            elif typed_source:
+                assert diagnostic["layer"] == "user"
+                assert diagnostic["reason"] == "artifact_parse_failed"
+                assert diagnostic["artifact_path"] == "spells/startup.spell.md"
+            else:
+                assert diagnostic["reason"] == "layer_load_failed"
+        if surface == "jsonl":
+            write_spell("SYSTEM")
+            retried = subprocess.run(command, input="", capture_output=True, text=True, timeout=30)
+            assert retried.returncode == 0, retried.stdout + retried.stderr
+            assert len(script.requests) == 1 and marker in script.requests[0]["body"]["messages"][0]["content"]
+
+
 @pytest.mark.parametrize(("record", "drift", "adapter"), [
     (False, False, "deepseek"), (True, False, "deepseek"), (True, True, "deepseek"), (True, False, "gpuai"),
 ], ids=["interactive", "recorded", "changed-destination", "gpuai-tariff"])

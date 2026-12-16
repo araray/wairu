@@ -75,6 +75,21 @@ class ConfigurationError(WairuError):
         self.config_key = config_key
 
 
+class GrimoireStartupError(ConfigurationError):
+    """A control-plane admission failure whose diagnostic contains no prompt text."""
+
+    def __init__(self, message: str, *, reason: str, layer: str | None = None, **location: str):
+        config_key = (
+            "wairu.grimoire.user_repo_path" if layer == "user" and reason != "required_spell_invalid"
+            else "wairu.grimoire"
+        )
+        super().__init__(message, config_key=config_key)
+        self.diagnostic = {"state": "startup_grimoire_invalid", "stage": "grimoire", "reason": reason,
+                           "detail": message, "config_key": config_key, **location}
+        if layer is not None:
+            self.diagnostic["layer"] = layer
+
+
 class PluginError(WairuError):
     """
     Plugin-related errors.

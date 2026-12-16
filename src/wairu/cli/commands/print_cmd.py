@@ -59,6 +59,7 @@ from wairu.credentials import (
     format_missing_provider_credential,
     provider_instance_name,
 )
+from wairu.exceptions import GrimoireStartupError
 from wairu.sessions.stream_idle import (
     headless_retry_idle_once_from_config, stream_idle_seconds_from_config,
 )
@@ -1547,11 +1548,11 @@ async def _run_headless(
             print(f"Error: {exc}", file=sys.stderr)
             return EXIT_FATAL
 
-    # W0: build the shared Grimoire control plane FIRST (llmcore receives the
-    # instance).  Deliberately outside the try below: a broken user overlay is
-    # a configuration error the operator must see (fail-loud), not a
-    # provider-unavailable condition.
-    runtime = await asyncio.to_thread(build_grimoire_runtime, grimoire_config or {})
+    try:
+        runtime = await asyncio.to_thread(build_grimoire_runtime, grimoire_config or {})
+    except GrimoireStartupError as error:
+        _report_startup_configuration_failure(error.diagnostic, output_format, stream, receipts)
+        return EXIT_FATAL
 
     try:
         llmcore = await _create_llmcore(
@@ -2736,12 +2737,16 @@ def _require_headless_profile(config, output_format, stream, receipts=None):
         require_explicit_profile(config)
     except ExplicitProfileError as error:
         fields = {"state": "startup_profile_unavailable", "reason": error.reason, "detail": str(error)}
-        if stream is not None:
-            stream.startup_failure = fields
-        else:
-            _report_headless_provider_failure(fields, output_format, None, receipts)
+        _report_startup_configuration_failure(fields, output_format, stream, receipts)
         return False
     return True
+
+
+def _report_startup_configuration_failure(fields, output_format, stream, receipts):
+    if stream is not None:
+        stream.startup_failure = fields
+    else:
+        _report_headless_provider_failure(fields, output_format, None, receipts)
 
 
 def _report_missing_headless_key(requirement, output_format, stream, receipts):
