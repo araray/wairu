@@ -432,7 +432,7 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
                                 break
                         time.sleep(0.03)
                 else:
-                    assert entered[0].wait(10)
+                    assert entered[0].wait(max(0, peer.deadline - time.monotonic()))
                 peer.send(b"\x1b")
                 peer.terminal(b"Enter sends")
                 if members == 2:
@@ -2617,7 +2617,9 @@ main()
             sys.executable, "-P", "-c", cut_after_read, *flags[:2], "swarm", "run",
             "--manifest", str(manifest), "--request-id", request, "--expected-submission", submission.sha256,
         ], swarm_review={"batch": batch, "sha256": submission.sha256})["job_id"]
-        assert not asyncio.run(wait_for_jobs(jobs, [original], 10))["timed_out"]
+        # The tool receipt is the cut point. The wait also covers cold Python startup.
+        job_wait_seconds = 40
+        assert not asyncio.run(wait_for_jobs(jobs, [original], job_wait_seconds))["timed_out"]
         assert jobs.inspect(original)["returncode"] == 74 and len(script.requests) == 1
         before = read_swarm(journal, workspace, batch)
         assert [member["state"] for member in before["members"]] == ["started", "queued"]
@@ -2632,7 +2634,7 @@ main()
         )
         [retry] = [row["id"] for row in jobs.list() if row["id"] != original]
         assert retry in message
-        assert not asyncio.run(wait_for_jobs(jobs, [retry], 10))["timed_out"]
+        assert not asyncio.run(wait_for_jobs(jobs, [retry], job_wait_seconds))["timed_out"]
         assert jobs.inspect(retry)["returncode"] == 0, jobs.read(retry, "stderr", 0, 4096)
         final = read_swarm(journal, workspace, batch)
         assert final["state"] == "completed" and final["generation"] == 2
