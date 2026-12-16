@@ -85,6 +85,9 @@ def test_fixture_cleanup_releases_only_its_retention_worker(tmp_path):
 
     owned = publish(tmp_path / "owned")
     sibling = publish(tmp_path / "sibling")
+    unrelated = tmp_path / "owned" / "tool-output"
+    unrelated.mkdir()
+    (unrelated / "reaper.lease").symlink_to("reaper.lease")
     with pytest.raises(BlockingIOError), _lease(owned.parent.parent / "reaper.lease"):
         pass
 

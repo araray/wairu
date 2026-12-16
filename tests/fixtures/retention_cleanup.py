@@ -14,11 +14,12 @@ def stop_fixture_reapers(tmp_path: Path) -> None:
         return
 
     fixture = tmp_path.absolute()
-    if fixture.resolve() != fixture:
+    if fixture.is_symlink() or fixture.resolve() != fixture:
         return
     stores = {
         lease.parent for lease in fixture.rglob("reaper.lease")
-        if lease.parent.name in {"tool-output", "trace-http-bodies"} and lease.resolve() == lease
+        if lease.parent.name in {"tool-output", "trace-http-bodies"}
+        and not lease.is_symlink() and lease.resolve() == lease
     }
     if not stores:
         return
