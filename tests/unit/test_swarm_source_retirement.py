@@ -101,3 +101,5 @@ def test_recent_native_batch_retires_only_the_verified_changed_range(tmp_path):
     assert recent_source_projections(turn, [request, result], {"required_tool_result_ids": (result.id,)}, current) == ((), None)
     forged = result.model_copy(update={"content": result.content.replace("unchanged", "different")})
     assert recent_source_projections(turn, [request, forged], {}, current) == ((), None)
+    turn.result_sequences[key] = 14
+    assert recent_source_projections(turn, [request, result], {}, current) == ((), None)

@@ -6155,7 +6155,10 @@ class ToolDispatcher:
             if step and receipts.opened.get("retire_recent_sources") is True:
                 from llmcore.exceptions import LLMCoreError
 
-                from wairu.sessions.swarm_source_retirement import coding_source_revisions, recent_source_projections
+                from wairu.sessions.swarm_source_retirement import (
+                    coding_source_revisions,
+                    recent_source_projections,
+                )
 
                 current = await asyncio.to_thread(coding_source_revisions, receipts, step)
                 if current:

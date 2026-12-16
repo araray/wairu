@@ -47,7 +47,11 @@ def recent_source_projections(turn, messages, options, current):
     """Replace only native reads matched to an executed result from this turn."""
     from llmcore.context import ToolResultProjection, history_handoff_digest
 
-    from wairu.sessions.saved_text_reads import _matches_compacted_page, _saved_feedback, covered_tool_results
+    from wairu.sessions.saved_text_reads import (
+        _matches_compacted_page,
+        _saved_feedback,
+        covered_tool_results,
+    )
 
     excluded = {message.id for message in options.get("extra_messages") or ()}
     for key in ("history_handoff", "active_history_handoff"):
@@ -71,12 +75,14 @@ def recent_source_projections(turn, messages, options, current):
             turn, step + 1, call["id"], execution, message.content,
         ):
             continue
-        payload, retired = retire_native_read_payload(tool, _object(message.content), current, live_cursor=True)
+        read_at = turn.result_sequences[key]
+        later_edits = {path: edit for path, edit in current.items() if edit[1] > read_at}
+        payload, retired = retire_native_read_payload(tool, _object(message.content), later_edits, live_cursor=True)
         if retired:
             projections.append(ToolResultProjection(
                 message.id, history_handoff_digest((message,)), json_line(payload),
             ))
-            reads.add(turn.result_sequences[key])
+            reads.add(read_at)
             edits.update(retired)
             pages += len(retired)
     proof = {"read_results": sorted(reads), "edit_results": sorted(edits), "pages": pages} if projections else None
