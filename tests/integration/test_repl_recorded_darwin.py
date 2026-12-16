@@ -1638,10 +1638,27 @@ def test_avui_resumes_an_unconfirmed_darwin_attempt_only_after_explicit_retry(tm
 
         turns = invoke(workspace, env, profile, "turn", "list")
         [turn] = [row["id"] for row in json.loads(turns.stdout) if row.get("engine") == "darwin"]
+        usage = invoke(workspace, env, profile, "turn", "usage", turn, "--attempts", "--json")
+        assert usage.returncode == 0, usage.stderr
+        report = json.loads(usage.stdout)
+        assert (report["scope"], report["state"], report["unconfirmed_attempt"]) == ("interactive", "open", 1)
+        [request] = report["requests"]
+        assert (request["number"], request["outcome"]) == (1, "started")
+        assert "prompt_tokens" not in request and "completion_tokens" not in request
+        assert "Read the fixture and report" not in usage.stdout
+        assert len(provider.requests) == 1
         classic = method == "classic-picker"
         reopen = [*command[:-2], "--no-tui"] if classic else command
         with Peer(reopen, env, workspace, 65, tmp_path / "resumed.log") as peer:
             peer.terminal(b"wairu [retry-fixture]" if classic else b"Enter sends")
+            if classic:
+                peer.send(f"/usage turn {turn} --attempts\r".encode())
+            else:
+                peer.send(f"/usage turn {turn[:12]}".encode())
+                peer.terminal(f"{turn} · Recorded Darwin conversation turn".encode())
+                peer.send(b"\t --attempts\r")
+            peer.terminal(b"usage unavailable")
+            assert len(provider.requests) == 1
             peer.send(b"/resume-turn\r")
             peer.terminal(b"Darwin model attempt 1 is unconfirmed")
             assert len(provider.requests) == 1

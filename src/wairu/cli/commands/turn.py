@@ -338,15 +338,24 @@ def turn_usage(
     json_output: bool = typer.Option(False, "--json"),
     attempts: bool = typer.Option(False, "--attempts", help="Show usage and transport observations per request."),
     limit: int | None = typer.Option(None, "--limit", min=1, max=50, help="Page size for --attempts (default 12)."),
-    before: int | None = typer.Option(None, "--before", min=1, help="With --attempts, read requests older than this receipt."),
+    before: int | None = typer.Option(None, "--before", min=1, help="Page before a Lite receipt or a Darwin attempt number."),
 ) -> None:
     """Show a recorded turn's model, tool, timing, and worker usage."""
-    from wairu.repl.usage_stats import recorded_turn_usage_rows
+    from wairu.repl.usage_stats import darwin_turn_usage_rows, recorded_turn_usage_rows
+    from wairu.sessions.darwin_turn_usage import read_darwin_turn_usage
     from wairu.sessions.turn_usage import read_turn_usage
 
     workspace = str(Path.cwd().resolve())
     journal = default_journal()
     try:
+        if not attempts and (limit is not None or before is not None):
+            raise ValueError("--limit and --before require --attempts")
+        turn_id = UUID(turn_id).hex
+        darwin = read_darwin_turn_usage(journal, workspace, turn_id, attempts=attempts, limit=limit or 12, before=before)
+        if darwin is not None:
+            typer.echo(json.dumps(darwin, ensure_ascii=False) if json_output else
+                       "\n".join(f"{label}: {value}" for label, value in darwin_turn_usage_rows(darwin)))
+            return
         if attempts:
             from wairu.sessions.recorded_provider import read_turn_attempts, turn_attempt_rows
 
@@ -354,9 +363,7 @@ def turn_usage(
             typer.echo(json.dumps(report, ensure_ascii=False) if json_output else
                        "\n".join(f"{label}: {value}" for label, value in turn_attempt_rows(report)))
             return
-        if limit is not None or before is not None:
-            raise ValueError("--limit and --before require --attempts")
-        report = read_turn_usage(journal, workspace, UUID(turn_id).hex)
+        report = read_turn_usage(journal, workspace, turn_id)
         if report is None:
             raise ValueError("Unknown recorded turn in this workspace")
         rows = asyncio.run(recorded_turn_usage_rows(report, journal, workspace))

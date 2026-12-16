@@ -109,14 +109,20 @@ def coding_turn(db, workspace, parent, turn_id, *, include_headless=False):
     """, (workspace, turn_id, include_headless)).fetchone()
 
 
-def coding_turn_choices(db, workspace, parent, prefix, *, limit):
+def recorded_turn_choices(db, workspace, parent, prefix, *, limit, include_darwin=False):
     """Return only the admission IDs visible to the local turn inspectors."""
+    predicate = f"""(s.category='coding' AND opening.kind='turn.opened'
+        AND (s.parent='' OR (s.parent=:parent AND {INTERACTIVE_TURN})))"""
+    if include_darwin:
+        predicate += f""" OR (opening.kind='darwin.opened' AND (
+            (s.category='darwin-headless' AND s.parent='')
+            OR (s.category='{INTERACTIVE_DARWIN_RECORDING}' AND s.parent=:parent)
+        ))"""
     return db.execute(f"""
-        SELECT s.id, s.parent FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-        WHERE s.workspace=? AND s.category='coding' AND opening.kind='turn.opened' AND s.id LIKE ?
-          AND (s.parent='' OR (s.parent=? AND {INTERACTIVE_TURN}))
-        ORDER BY opening.rowid DESC LIMIT ?
-    """, (workspace, prefix + "%", parent, limit)).fetchall()
+        SELECT s.id, s.parent, s.category FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+        WHERE s.workspace=:workspace AND s.id LIKE :prefix AND ({predicate})
+        ORDER BY opening.rowid DESC LIMIT :limit
+    """, {"workspace": workspace, "prefix": prefix + "%", "parent": parent, "limit": limit}).fetchall()
 
 
 def conversation_positions(db, workspace, parent, *, include_darwin=False):

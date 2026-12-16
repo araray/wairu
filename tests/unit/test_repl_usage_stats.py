@@ -1373,6 +1373,8 @@ async def test_recorded_conversation_usage_survives_missing_store_and_route_swit
 async def test_explicit_headless_inspection_and_completion_remain_scoped_to_the_checkout(tmp_path, monkeypatch):
     from wairu.repl.commands import REPLCommandHandler
     from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.darwin_recording import DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING
+    from wairu.sessions.journal import JournalWriter
     from wairu.sessions.recorded_provider import read_turn_attempts
 
     workspace = str(tmp_path.resolve())
@@ -1398,6 +1400,12 @@ async def test_explicit_headless_inspection_and_completion_remain_scoped_to_the_
                                                                   "prompt_tokens": 7, "completion_tokens": 3},
     })
     await headless.add("turn.closed", "", response="Private result")
+    darwin = JournalWriter(journal, workspace, "owner", INTERACTIVE_DARWIN_RECORDING)
+    await darwin.record("", "darwin.opened", {})
+    headless_darwin = JournalWriter(journal, workspace, "", DARWIN_RECORDING)
+    await headless_darwin.record("", "darwin.opened", {})
+    hidden_darwin = JournalWriter(journal, workspace, "neighbor", INTERACTIVE_DARWIN_RECORDING)
+    await hidden_darwin.record("", "darwin.opened", {})
 
     active = session(_record_coding_turns=True)
     summary = dict(await usage_rows(active, f"turn {headless.id}"))
@@ -1411,9 +1419,12 @@ async def test_explicit_headless_inspection_and_completion_remain_scoped_to_the_
 
     complete = REPLCommandHandler(active).registry.complete
     assert complete("/usage turn ") == [
+        (f"/usage turn {headless_darwin.id}", "Recorded Darwin headless turn"),
+        (f"/usage turn {darwin.id}", "Recorded Darwin conversation turn"),
         (f"/usage turn {headless.id}", "Recorded headless turn"),
         (f"/usage turn {current.id}", "Recorded conversation turn"),
     ]
+    assert complete(f"/status attempts --turn {darwin.id}") == []
     assert complete(f"/status attempts --turn {headless.id[:12]}") == [
         (f"/status attempts --turn {headless.id}", "Recorded headless turn"),
     ]

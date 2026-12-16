@@ -52,7 +52,12 @@ from secrets import token_bytes
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Optional
 
-from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, attempt_budget_cost, attempt_total_tokens
+from wairu.sessions.darwin_attempts import (
+    ATTEMPT_CHECKPOINT_FAILED,
+    attempt_budget_cost,
+    attempt_has_token_counts,
+    attempt_total_tokens,
+)
 from wairu.sessions.darwin_response import reply_choice
 from wairu.sessions.hooks import HookRunner, check_pre_tool_hook, observe_post_tool_hook
 from wairu.sessions.tool_outcomes import (
@@ -1059,7 +1064,7 @@ class DarwinUsage:
         return {
             "model_attempts": len(records),
             "unmetered_attempts": sum(
-                not (row.get("input_refusal") or row.get("total_tokens") or row.get("prompt_tokens") or row.get("completion_tokens"))
+                not (row.get("input_refusal") or attempt_has_token_counts(row))
                 for row in records
             ),
             **({"input_refusals": refused} if (refused := sum("input_refusal" in row for row in records)) else {}),

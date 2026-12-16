@@ -98,6 +98,11 @@ def attempt_total_tokens(record: dict) -> int:
                if type(value := record.get(key)) is int and 0 <= value < 2**63)
 
 
+def attempt_has_token_counts(record: dict) -> bool:
+    return any(type(value := record.get(key)) is int and 0 <= value < 2**63
+               for key in ("prompt_tokens", "completion_tokens", "total_tokens"))
+
+
 def read_fly_attempts(extra: dict, workspace: str, session_id: str) -> dict | None:
     """Validate the saved attempt window without changing its observed outcomes."""
     saved = extra.get(FLY_ATTEMPTS)
@@ -183,7 +188,7 @@ class FlyDarwinAttempts:
             refusal = record.get("input_refusal")
             if refusal is not None:
                 extra = {**(extra or {}), INPUT_PREFLIGHT: {"attempt": number, "rejection": refusal}}
-            unmetered = self.unmetered - (tokens > 0 or cost is not None or refusal is not None)
+            unmetered = self.unmetered - (attempt_has_token_counts(record) or cost is not None or refusal is not None)
             snapshot = {**self._snapshot, "unmetered": unmetered, "recent": [*recent[:-1], row]}
             await self._save(snapshot, tokens=tokens, cost=cost or 0.0, extra=extra, before_insert=before_insert)
 

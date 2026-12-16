@@ -9628,6 +9628,15 @@ to page through that turn. A request interrupted before Wairu observes its
 result can remain absent from this view. `/usage session` reads saved Darwin
 token and cost totals.
 
+For a recorded Darwin turn, use `wairu turn usage TURN_ID` or
+`/usage turn TURN_ID`. The report includes exact saved model attempts,
+token coverage, local cost estimates, provider fees, and any spending holds
+for that turn. Add `--attempts` to see phase and route per attempt, including
+a request whose outcome is still unknown. `--before ATTEMPT` uses the Darwin
+attempt number shown in the report. Find these IDs in `wairu turn list` or
+with Tab completion after `/usage turn`. These inspections read the saved
+journal offline and preserve the interrupted turn for explicit recovery.
+
 With Darwin tracing enabled, `/trace latest` opens **Darwin iterations** in
 AVUI. A headless capture opened with `wairu trace show FILE --tree` includes
 the same timeline. Each update shows reported progress, the measured time

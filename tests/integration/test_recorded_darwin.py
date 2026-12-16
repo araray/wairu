@@ -586,6 +586,28 @@ def test_recorded_darwin_recovers_native_edit_and_replays_verified_result(tmp_pa
     assert replay.returncode == 0 and json.loads(replay.stdout) == payload
     assert (tmp_path / "verifications").read_text() == "AFTER\n"
 
+    usage = invoke(workspace, env, profile, "turn", "usage", turn, "--json")
+    assert usage.returncode == 0, usage.stderr
+    report = json.loads(usage.stdout)
+    assert (report["engine"], report["scope"], report["state"]) == ("darwin", "headless", "completed")
+    assert report["usage"] == payload["usage"]
+    attempts = payload["usage"]["model_attempts"]
+    assert 0 < report["token_coverage"]["input"] <= attempts
+    assert 0 < report["token_coverage"]["output"] <= attempts
+    assert {effect["tool"] for effect in report["native_effects"]} >= {"patch_file"}
+
+    page = invoke(workspace, env, profile, "turn", "usage", turn, "--attempts", "--limit", "2", "--json")
+    assert page.returncode == 0, page.stderr
+    first_page = json.loads(page.stdout)
+    assert [row["number"] for row in first_page["requests"]] == [attempts, attempts - 1]
+    assert first_page["next_before"] == attempts - 1
+    page = invoke(workspace, env, profile, "turn", "usage", turn, "--attempts", "--limit", "2", "--before",
+                  str(first_page["next_before"]), "--json")
+    assert page.returncode == 0, page.stderr
+    assert [row["number"] for row in json.loads(page.stdout)["requests"]] == [attempts - 2, attempts - 3]
+    foreign = invoke(tmp_path, env, profile, "turn", "usage", turn, "--json")
+    assert foreign.returncode != 0 and not foreign.stdout
+
     timeline = invoke(workspace, env, profile, "trace", "timeline", "--turn", turn)
     assert timeline.returncode == 0, timeline.stdout + timeline.stderr
     observed = json.loads(timeline.stdout)

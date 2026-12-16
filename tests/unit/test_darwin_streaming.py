@@ -1673,6 +1673,15 @@ def _usage(prompt: int, completion: int, **kw: Any) -> Any:
 class TestUsageRecords:
     """2.7: PhaseUsage from cycle iterations → session usage records."""
 
+    def test_attempt_summary_distinguishes_observed_zero_from_missing_token_counts(self):
+        from wairu.sessions.darwin_stream import DarwinUsage
+
+        usage = DarwinUsage()
+        usage.records.extend(({"prompt_tokens": 0, "completion_tokens": 0}, {"outcome": "started"}))
+        report = usage.summary()
+        assert report["model_attempts"] == 2
+        assert report["unmetered_attempts"] == 1 and report["total_tokens"] == 0
+
     def test_builds_one_record_per_phase_usage(self):
         from wairu.sessions.darwin_stream import usage_records_from_iterations
 

@@ -123,6 +123,17 @@ def _owner(recording):
     return f"darwin-parent/{recording.writer.id}"
 
 
+def parent_usage_in(db, recording, numbers):
+    """Read exact turn holds and the selected request states in the report's snapshot."""
+    if (scope := recording.opening.get(PARENT_SPEND)) is None:
+        return None, {}
+    ledger, owner, budget = _ledger(recording), _owner(recording), scope["budget"]
+    balance = {"budget_id": budget, "unit": "nanoUSD", **ledger.recovery_balance_in(db, budget, owner)}
+    attempts = {number: ledger.attempt_state_in(db, budget, owner, binding["key"])
+                for number in numbers if (binding := recording.parent_attempts.get(number)) is not None}
+    return balance, attempts
+
+
 def parent_recovery_status(recording):
     """Project recovery from the last pending phase without reading response data."""
     if PARENT_SPEND not in recording.opening or len(recording.parent_attempts) <= recording.parent_phase_anchor:

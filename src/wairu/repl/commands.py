@@ -331,7 +331,8 @@ class REPLCommandHandler:
                               or (command == "status" and selector == ["attempts", "--turn"])):
                     from wairu.repl.usage_stats import turn_id_completions
 
-                    return [(f"{stem}{space}{ident}", hint) for ident, hint in turn_id_completions(self.session, fragment)]
+                    choices = turn_id_completions(self.session, fragment, include_darwin=command == "usage")
+                    return [(f"{stem}{space}{ident}", hint) for ident, hint in choices]
             from wairu.repl.route_completion import route_argument_completions
 
             return route_argument_completions(self.session, command, suffix)

@@ -183,6 +183,14 @@ main()
         assert len(before) == attempt
         if attempt:
             assert before[-1]["state"] == ("settled" if boundary in {"settled-tool", "after-proposal"} else "started")
+        if boundary == "plan" and capture:
+            inspected = invoke(workspace, env, profile, "turn", "usage", turn, "--attempts", "--json")
+            assert inspected.returncode == 0, inspected.stderr
+            usage = json.loads(inspected.stdout)
+            [record] = usage["requests"]
+            assert record["spending_state"] == "started" and usage["unconfirmed_attempt"] == 1
+            assert usage["spending"]["held"] > 0 and usage["spending"]["settled"] == 0
+            assert len(sent) == attempt
         recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json", timeout=85)
         assert recovery.returncode == 0, recovery.stderr
         recovery = json.loads(recovery.stdout)
@@ -224,6 +232,14 @@ main()
         assert len(settled) == len(sent) and all(row["state"] == "settled" for row in settled)
         assert [r["id"] for r in settled[:attempt]] == [r["id"] for r in before]
         assert ledger.status(budget, by_workload=True)["workloads"]["darwin-parent"]["attempts"] == len(sent)
+        if boundary == "plan" and capture:
+            inspected = invoke(workspace, env, profile, "turn", "usage", turn, "--json")
+            assert inspected.returncode == 0, inspected.stderr
+            usage = json.loads(inspected.stdout)
+            balance = ledger.status(budget, by_workload=True)["workloads"]["darwin-parent"]
+            assert usage["spending"]["budget_id"] == budget and usage["spending"]["held"] == 0
+            assert usage["spending"]["settled"] == balance["settled"]
+            assert usage["model_attempt_outcomes"] == {"completed": len(sent)}
         inspection = invoke(workspace, env, profile, "turn", "show", turn)
         assert inspection.returncode == 0, inspection.stderr
         status = json.loads(inspection.stdout)

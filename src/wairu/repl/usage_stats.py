@@ -1317,8 +1317,8 @@ def _provider_tool_rows(observations, client, *, scope="Saved") -> Rows:
     return rows
 
 
-def turn_id_completions(session, fragment: str) -> Rows:
-    from wairu.sessions.conversation_index import coding_turn_choices
+def turn_id_completions(session, fragment: str, *, include_darwin=False) -> Rows:
+    from wairu.sessions.conversation_index import recorded_turn_choices
     from wairu.sessions.journal import UninitializedJournal, default_journal
 
     prefix = fragment.casefold()
@@ -1328,14 +1328,21 @@ def turn_id_completions(session, fragment: str) -> Rows:
     parent = _text(session.get_session_info().get("session_id"))
     try:
         with default_journal().transaction(timeout=0) as db:
-            choices = coding_turn_choices(db, workspace, parent, prefix, limit=8)
+            choices = recorded_turn_choices(db, workspace, parent, prefix, limit=8, include_darwin=include_darwin)
     except (FileNotFoundError, UninitializedJournal, sqlite3.OperationalError):
         return []
-    return [(row["id"], "Recorded conversation turn" if row["parent"] else "Recorded headless turn")
-            for row in choices if len(row["id"]) == 32 and all(char in "0123456789abcdef" for char in row["id"])]
+    rows = []
+    for row in choices:
+        if len(row["id"]) != 32 or any(char not in "0123456789abcdef" for char in row["id"]):
+            continue
+        engine = "" if row["category"] == "coding" else "Darwin "
+        scope = "conversation" if row["parent"] else "headless"
+        rows.append((row["id"], f"Recorded {engine}{scope} turn"))
+    return rows
 
 
 async def _last_turn_usage_rows(session, *, turn_id: str | None = None, explicit: bool = False) -> Rows:
+    from wairu.sessions.darwin_turn_usage import read_darwin_turn_usage
     from wairu.sessions.journal import default_journal
     from wairu.sessions.turn_usage import read_last_turn_usage
 
@@ -1346,6 +1353,10 @@ async def _last_turn_usage_rows(session, *, turn_id: str | None = None, explicit
     workspace = str(Path.cwd().resolve())
     journal = default_journal()
     try:
+        if explicit and turn_id:
+            darwin = await asyncio.to_thread(read_darwin_turn_usage, journal, workspace, turn_id, parent=parent or "")
+            if darwin is not None:
+                return darwin_turn_usage_rows(darwin)
         report = await asyncio.to_thread(
             read_last_turn_usage, journal, workspace, parent, turn_id=turn_id, include_headless=explicit,
         )
@@ -1364,6 +1375,7 @@ async def _last_turn_usage_rows(session, *, turn_id: str | None = None, explicit
 
 
 async def _turn_attempt_usage_rows(session, turn_id, terms, *, include_headless=False) -> Rows:
+    from wairu.sessions.darwin_turn_usage import read_darwin_turn_usage
     from wairu.sessions.journal import default_journal
     from wairu.sessions.recorded_provider import parse_turn_attempt_options, read_turn_attempts, turn_attempt_rows
 
@@ -1371,9 +1383,16 @@ async def _turn_attempt_usage_rows(session, turn_id, terms, *, include_headless=
     parent = _text(session.get_session_info().get("session_id"))
     if parent is None and not include_headless:
         raise ValueError("No recorded conversation is selected")
+    workspace, journal = str(Path.cwd().resolve()), default_journal()
     try:
+        if include_headless and turn_id:
+            darwin = await asyncio.to_thread(
+                read_darwin_turn_usage, journal, workspace, parent=parent or "", attempts=True, **options,
+            )
+            if darwin is not None:
+                return darwin_turn_usage_rows(darwin)
         report = await asyncio.to_thread(
-            read_turn_attempts, default_journal(), str(Path.cwd().resolve()), parent=parent, include_usage=True,
+            read_turn_attempts, journal, workspace, parent=parent, include_usage=True,
             include_headless=include_headless, **options,
         )
     except (OSError, sqlite3.Error) as exc:
@@ -1510,7 +1529,7 @@ async def _last_journaled_chat_route(workspace: str, parent: str | None, session
 
 def _format_darwin_attempt_rows(records) -> Rows:
     return [(f"#{number:,}", _format_darwin_observation(record)) for number, record in records] or [
-        ("Model requests", "No settled Darwin attempts on this page"),
+        ("Model requests", "No recorded Darwin attempts on this page"),
     ]
 
 
@@ -1532,9 +1551,57 @@ def _format_darwin_observation(record) -> str:
         parts.append(f"${_money(fee)} USD provider fee")
     if (cost := nonnegative_usd(record.get("cost"))) is not None:
         parts.append(f"${_money(cost)} USD estimated")
+    if spending := record.get("spending_state"):
+        parts.append(f"spending {spending}")
+    if original := record.get("resend_of"):
+        parts.append(f"resend of #{original:,}")
     if failure := record.get("failure"):
         parts.append(format_provider_failure(failure))
     return " · ".join(parts)
+
+
+def darwin_turn_usage_rows(report) -> Rows:
+    """Render the same verified Darwin turn observations in CLI and chat."""
+    from wairu.sessions.journal import format_elapsed_us
+
+    route = report["recorded_route"]
+    rows = [
+        ("Darwin · recorded turn", f"{report['turn_id']} · {report['scope']} · {report['state']}"),
+        ("Recorded route", _route(route["instance"], route["model"])),
+    ]
+    if pending := report["unconfirmed_attempt"]:
+        rows.append(("Unconfirmed request", f"#{pending:,} · usage may still be unavailable"))
+    if spending := report.get("spending"):
+        rows.extend(_turn_spending_rows(spending["budget_id"], spending))
+    if "requests" in report:
+        rows.extend(_format_darwin_attempt_rows((request["number"], request) for request in report["requests"]))
+        if before := report["next_before"]:
+            rows.append(("Older attempts", f"--before {before}"))
+        return rows
+
+    usage, coverage = report["usage"], report["token_coverage"]
+    total = usage["model_attempts"]
+    rows.append(("Model requests", f"{total:,} recorded"))
+    for direction in ("input", "output"):
+        count = coverage[direction]
+        value = f"{usage[f'{direction}_tokens']:,} tokens" if count else "Unavailable"
+        rows.append((f"Darwin · {direction}", f"{value} · {count:,}/{total:,} attempts observed"))
+    details = TokenDetails(
+        tokens=Counter({key: item["tokens"] for key, item in report["token_details"].items()}),
+        samples=Counter({key: item["samples"] for key, item in report["token_details"].items()}),
+        cache_read_input=report["cache_read_input_tokens"],
+    )
+    rows.extend(_live_token_detail_rows("Darwin", details, total))
+    if estimate := format_estimated_cost(usage["estimated_cost_usd"], usage["priced_attempts"], total):
+        rows.append(("Darwin · estimate", estimate))
+    if fee := format_reported_fees(usage.get("reported_fees_usd"), usage.get("fee_calls", 0), total):
+        rows.append(("Darwin · provider-reported fees", fee))
+    timing = report["model_request_timing"]
+    if timing["measured"]:
+        rows.append(("Darwin · model time", f"{format_elapsed_us(timing['sum_us'])} · {timing['measured']:,}/{total:,} measured"))
+    for effect in report["native_effects"]:
+        rows.append(("Native effect", f"{_display(effect['tool'])} · {effect['state']} · {effect['count']:,}"))
+    return rows
 
 
 async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, title="Recorded turn") -> Rows:
