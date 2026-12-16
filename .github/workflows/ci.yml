@@ -74,19 +74,18 @@ jobs:
           print(f"wairu {meta}: __version__ matches distribution metadata")
           EOF
 
-      # Coverage ratchet: this exact invocation measured 76.404% total
-      # coverage on 2026-07-05 with semantiscan/grimoire imports blocked,
-      # so the floor is that rounded down to a whole percent. Raise the
-      # floor when coverage rises; never lower it to make CI pass. Bare
-      # --cov picks up [tool.coverage.run] source from pyproject.toml.
+      # Retain the 76% coverage floor. Use an absolute coverage configuration
+      # and data path so CLI children can run in independent workspaces.
       #
       # Keep failing test IDs, skips and slow tests in the same CI log.
       # Bash pipefail preserves pytest's exit status through tee.
       - name: Run tests
         shell: bash
+        env:
+          COVERAGE_FILE: ${{ runner.temp }}/wairu.coverage
         run: |
           pytest tests/ -q -r fEs --durations=15 \
-            --cov --cov-fail-under=76 \
+            --cov --cov-config="$GITHUB_WORKSPACE/pyproject.toml" --cov-fail-under=76 \
             | tee pytest-output.txt
 
       # Skips must be visible, and a skip caused by a missing hard dependency
