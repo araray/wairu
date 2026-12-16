@@ -487,20 +487,49 @@ def test_wire_size_cli_checks_transport_and_accounts_for_original_bytes(tmp_path
     messages = b'[\n  ' + b' ,\n  '.join((text, assistant, result)) + b'\n]'
     tools = b'[{ "name": "private schema" }]'
     data = b' \n{ "messages" : ' + messages + b', "tools": ' + tools + b', "private_option": 1.00 } \t\n'
-    writer = bodies.HttpBodyWriter(run, info.st_dev, info.st_ino, expiry)
-    _send(writer, attempt, 0, data, direction="request")
-    _send(writer, attempt, len(data), None, "buffered", direction="request")
-    writer.close()
     observed = {"state": "buffered", "byte_count": len(data)}
     trace = {"run": run, "closed": True, "http_bodies": {"version": 1, "expires_at": expiry},
              "provider_attempts": [{"provider_attempt": attempt, "http": {"status": "observed", "exchanges": [
                  {"exchange": 1, "request": observed, "response": {"state": "closed"}},
              ]}}]}
     monkeypatch.setattr(bodies, "_read_body_trace", lambda file: (trace, info))
+    publish = bodies._publish
+    writing, release, published = Event(), Event(), Event()
+
+    def held_publication(target, receipt, payload=b""):
+        if target.suffix == ".body":
+            writing.set()
+            assert release.wait(30)
+            publish(target, receipt, payload)
+            published.set()
+        else:
+            publish(target, receipt, payload)
+
+    monkeypatch.setattr(bodies, "_publish", held_publication)
+    writer = bodies.HttpBodyWriter(run, info.st_dev, info.st_ino, expiry)
+    try:
+        _send(writer, attempt, 0, data, direction="request")
+        _send(writer, attempt, len(data), None, "buffered", direction="request")
+        assert writing.wait(15)
+        pending = CliRunner().invoke(app, ["trace", "wire-size", str(path), "1.1"])
+        assert pending.exit_code == 0, pending.output
+        status = json.loads(pending.stdout)
+        assert status["state"] == "not_retained" and status["writer_active"] is True
+        assert "total_bytes" not in status and "private" not in pending.stdout
+        terminal = inspect_trace_command(f'wire-size "{path}" 1.1')
+        assert "Body writer active" in terminal and "private source" not in terminal
+        prompt = CliRunner().invoke(app, ["trace", "prompt", str(path), "1", "1", "--tree"])
+        assert prompt.exit_code == 0 and "Body writer active" in prompt.stdout
+        assert "body writer active" in inspect_trace_command(f'body "{path}" 1 1 request')
+    finally:
+        release.set()
+        writer.close()
+    assert published.wait(15)
     result_json = CliRunner().invoke(app, ["trace", "wire-size", str(path), "1.1"])
     assert result_json.exit_code == 0, result_json.output
     report = json.loads(result_json.stdout)
     assert report["state"] == "measured" and report["total_bytes"] == len(data)
+    assert "writer_active" not in report
     assert report["value_bytes"] == {"messages": len(messages), "tools": len(tools), "options": 4}
     assert report["json_framing_bytes"] == len(data) - len(messages) - len(tools) - 4
     assert report["input_item_bytes"] == {role: {"count": 1, "bytes": len(raw)}

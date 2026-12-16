@@ -121,6 +121,8 @@ def inspect_wire_size(path, selector):
     report = {"schema": "wairu.trace.wire-size.v1", **{
         key: receipt[key] for key in ("attempt", "exchange", "state", "expires_at")
     }}
+    if receipt.get("writer_active"):
+        report["writer_active"] = True
     if receipt["state"] != "complete":
         return report
     try:
@@ -138,7 +140,8 @@ def inspect_wire_size(path, selector):
 def format_wire_size(report):
     heading = f"Retained request size · attempt {report['attempt']} · exchange {report['exchange']}"
     if report["state"] != "measured":
-        return f"{heading}\nRequest evidence · {report['state'].replace('_', ' ')}"
+        status = f"{heading}\nRequest evidence · {report['state'].replace('_', ' ')}"
+        return f"{status}\nBody writer active" if report.get("writer_active") else status
     lines = [heading, f"Total · {report['total_bytes']:,} bytes"]
     lines.extend(f"  {field} · {size:,} bytes" for field, size in report["value_bytes"].items())
     lines.append(f"  JSON framing · {report['json_framing_bytes']:,} bytes")

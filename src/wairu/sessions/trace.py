@@ -1636,7 +1636,8 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
         result = inspect_http_body(Path(path).expanduser(), attempt, int(exchange), direction)
         state = result["state"].replace("_", " ")
         size = f" · {result['retained']} retained bytes" if "retained" in result else ""
-        return f"HTTP {direction} body · attempt {result['attempt']} · exchange {exchange} · {state}{size}"
+        activity = " · body writer active" if result.get("writer_active") else ""
+        return f"HTTP {direction} body · attempt {result['attempt']} · exchange {exchange} · {state}{size}{activity}"
     if len(parts) != 1:
         raise ValueError("Usage: /trace FILE, /trace timing FILE, /trace context FILE, "
                          "/trace diff FILE LEFT RIGHT [--against OTHER_FILE], "

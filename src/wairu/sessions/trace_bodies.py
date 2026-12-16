@@ -498,6 +498,8 @@ def _load_http_body(path, selector, exchange, direction, *, expected_run=None, i
         if directory is None:
             return unavailable(state)
         receipt, data = _read_direction(directory, name, direction, observed[direction] if observed else None)
+        if receipt["state"] == "not_retained" and _body_writer_active(directory):
+            receipt["writer_active"] = True
     if time.time() >= policy["expires_at"]:
         return unavailable("expired")
     check_transport = receipt["state"] == "complete" or direction == "response" and receipt["state"] == "prefix"

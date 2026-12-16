@@ -107,7 +107,8 @@ def inspect_retained_prompt(path, selector, exchange, *, expected_run=None):
 def format_retained_prompt(report):
     header = f"Private request text · attempt {report['attempt']} · exchange {report['exchange']}"
     if report["state"] != "readable":
-        return f"{header}\nText unavailable · {report['state'].replace('_', ' ')}"
+        status = f"{header}\nText unavailable · {report['state'].replace('_', ' ')}"
+        return f"{status}\nBody writer active" if report.get("writer_active") else status
     lines = [header]
     for index, row in enumerate(report["messages"]):
         if index == _EDGE_MESSAGES and (omitted := report["omitted_messages"]):
