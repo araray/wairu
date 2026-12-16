@@ -2650,6 +2650,109 @@ main()
     assert old in original_result["content"]
 
 
+@pytest.mark.parametrize("surface,pre_hook", [("headless", False), ("headless", True), ("avui", False)],
+                         ids=["headless", "pre-hook", "avui"])
+def test_darwin_reopens_a_native_read_selected_before_dispatch(tmp_path, monkeypatch, surface, pre_hook):
+    if surface == "avui":
+        pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "candidate.txt"
+    source.write_text("BEFORE_READ\n")
+    barrier, ledger = tmp_path / "reader-admitted", tmp_path / "pre-tool.log"
+    stop_before_read = [sys.executable, "-B", "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions import tool_dispatch
+
+execute_tool = tool_dispatch.execute_tool
+
+async def hold(definition, arguments, **options):
+    if definition.name == "read_file_lines":
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(60)
+    return await execute_tool(definition, arguments, **options)
+
+tool_dispatch.execute_tool = hold
+main()
+"""]
+    provider = Script()
+
+    def propose(body):
+        if "strategic planning agent" in json.dumps(body["messages"]):
+            return "1. Read the candidate.\n2. Report the line."
+        return "original-read", "read_file_lines", {"path": source.name, "offset": 1, "limit": 1}
+
+    provider.answer = propose
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile.write_text(profile.read_text() + "recover_read_decisions = true\n"
+                           + f"{'repl' if surface == 'avui' else 'headless'}_read_observation_bytes = 4096\n"
+                           + "headless_observe_shell_results = false\nheadless_observe_file_edits = false\n"
+                           + "repl_record_turns = true\n")
+        if pre_hook:
+            hook = tmp_path / "pre.py"
+            hook.write_text(f"with open({str(ledger)!r}, 'a') as stream: print('pre-tool', file=stream)\n")
+            with profile.open("a") as config:
+                config.write(f"\n[wairu.hooks]\npre_tool = {json.dumps([sys.executable, '-B', str(hook)])}\n")
+        prompt = "Read the candidate and report its contents."
+        if surface == "headless":
+            turn = cut(workspace, env, profile, [
+                "--engine", "darwin", "--record-turn", "--allowed-tools", "read_file_lines",
+                "--output-format", "jsonl", "-p", prompt,
+            ], barrier.is_file, cli=stop_before_read)
+        else:
+            terminal = ["--config", str(profile), "run", "--engine", "darwin", "--session", "owner", "--tui-backend", "avui"]
+            with Peer([*stop_before_read, *terminal], env, workspace, 70, tmp_path / "original.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(prompt.encode() + b"\r")
+                while not barrier.exists() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.04)
+                assert barrier.exists()
+                peer.kill()
+            [recorded] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+            turn = recorded["id"]
+        assert len(provider.requests) == 2 and not provider.failures
+        expected_hooks = ["pre-tool"] if pre_hook else []
+        assert (ledger.read_text().splitlines() if ledger.exists() else []) == expected_hooks
+        saved = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
+        assert saved["pending_native_decision"]["tool"] == "read_file_lines" and saved["iterations"] == 0
+        assert "pending_read_observation" not in saved
+        source.write_text("AFTER_READ_RESUME\n")
+
+        def answer(body):
+            context = json.dumps(body["messages"])
+            assert "AFTER_READ_RESUME" in context and "BEFORE_READ" not in context
+            assert "strategic planning agent" not in context
+            return "Final Answer: The original read continued."
+
+        provider.answer = answer
+        profile.write_text(profile.read_text().replace("recover_read_decisions = true", "recover_read_decisions = false"))
+        if surface == "headless":
+            done = invoke(workspace, env, profile, "--resume-turn", turn, timeout=70)
+            assert done.returncode == 0 and "The original read continued." in done.stdout, (done.stderr, provider.failures)
+        else:
+            entry = Path(sys.executable).with_name("wairu")
+            with Peer([str(entry), *terminal], env, workspace, 70, tmp_path / "resumed.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                peer.terminal(b"The original read continued.")
+                peer.send(b"/quit --after-turn\r")
+                assert peer.process.wait(timeout=10) == 0
+        assert len(provider.requests) == 3 and not provider.failures
+        assert (ledger.read_text().splitlines() if ledger.exists() else []) == expected_hooks
+        shown = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
+        assert shown["state"] == "completed" and shown["native_effects_count"] == 0
+        assert "pending_read_observation" not in shown and "pending_native_decision" not in shown
+
+
 @pytest.mark.parametrize("case", [
     "lines", "ranges", "stale-edit", "over-limit", "private", "interrupted-hook", "plain-interrupted-hook",
 ])

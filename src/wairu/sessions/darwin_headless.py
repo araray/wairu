@@ -323,7 +323,9 @@ async def run_headless_darwin_turn(
         )
         from wairu.sessions.darwin_read_observation import (
             READ_OBSERVATION,
+            SOURCE_READERS,
             DarwinReadObservation,
+            check_read_decision_policy,
             is_observation_reader,
             read_observation_limit,
         )
@@ -333,6 +335,7 @@ async def run_headless_darwin_turn(
             snapshot_limits,
         )
         from wairu.sessions.darwin_stream import darwin_tool_metadata
+        from wairu.sessions.darwin_source_guidance import workspace_read_resolver
         from wairu.sessions.journal import contract_digest
         from wairu.sessions.tool_dispatch import tool_argument_schema
         from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
@@ -371,12 +374,20 @@ async def run_headless_darwin_turn(
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
         checkpoint_limits = snapshot_limits(darwin_config)
         cycle = cognitive_cycle_of(manager)
+        retains_read_decisions = check_read_decision_policy(darwin_config, cycle, hooks, headless=interactive is None)
         if darwin_config.get("retire_stale_tool_sources") is True:
             from wairu.sessions.darwin_source_history import DarwinSourceHistory
 
             if not callable(getattr(cycle, "with_history_summary_projection", None)):
                 raise DarwinUnavailable("The installed llmcore cannot project this recorded Darwin source history.")
             source_history = DarwinSourceHistory(recording, tools, checkpoint_limits["max_iterations"])
+        read_tools = ()
+        if retains_read_decisions:
+            names = SOURCE_READERS | ({"read_file"} if source_history is not None and source_history.plain_enabled else set())
+            read_tools = tuple(tool.name for tool in tools if (
+                tool.name in names and workspace_read_resolver(tool) is not None
+                and (persona_tool_allow is None or tool.name in persona_tool_allow)
+            ))
         supports_observe_resume = (interactive is not None or policy_effect_review or read_observation_bytes > 0) and getattr(
             cycle, "supports_observe_resume", False,
         ) is True
@@ -487,17 +498,21 @@ async def run_headless_darwin_turn(
                     coordination_tools=interactive.coordination_tools,
                     recovered_coordination=interactive.recovered_coordination,
                     safe_approval_evidence=partial(approval_evidence_allowed, llmcore),
+                    read_tools=read_tools,
                 )
                 act_resume = approvals.saved_action()
                 decision_resume = approvals.saved_decision()
-        elif policy_effect_review:
+        elif policy_effect_review or retains_read_decisions:
             from wairu.sessions.coding_receipts import local_edit
             from wairu.sessions.darwin_approval import DarwinApprovalRecorder, recorded_local_shell
+            from wairu.sessions.saved_commands import approval_evidence_allowed
 
             if (not supports_observe_resume or getattr(cycle, "supports_act_resume", False) is not True
                     or getattr(cycle, "supports_native_decision_resume", False) is not True):
                 raise DarwinUnavailable("The saved headless tool recovery policy requires a supporting Darwin runtime.")
-            if not record_due_local_hooks and (getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False)):
+            if policy_effect_review and not record_due_local_hooks and (
+                getattr(hooks, "has_pre_tool", False) or getattr(hooks, "has_post_tool", False)
+            ):
                 raise DarwinUnavailable("The saved headless tool recovery policy requires a hook-free profile.")
             shell = next((tool for tool in tools if recorded_local_shell(tool)), None) if policy_shell_review else None
             native_edits = tuple(tool.name for tool in tools if tool.requires_approval and not tool.idempotent and (
@@ -508,7 +523,8 @@ async def run_headless_darwin_turn(
                 native_tools=native_edits if policy_file_review else (),
                 native_tool_evidence=safe_hook_evidence if policy_file_review else None,
                 coordination_tools=coordination_tools,
-                safe_approval_evidence=safe_hook_evidence,
+                safe_approval_evidence=safe_hook_evidence or partial(approval_evidence_allowed, llmcore),
+                read_tools=read_tools,
             )
             act_resume = approvals.saved_action()
             decision_resume = approvals.saved_decision()

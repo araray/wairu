@@ -230,6 +230,7 @@ repl_history_bytes = 8192
 # Zero disables this. Each surface pins its byte limit when a recorded turn opens.
 repl_read_observation_bytes = 0
 headless_read_observation_bytes = 0
+recover_read_decisions = false
 # Save the exact diff of a durable Darwin file review. Zero disables local diff capture.
 reviewed_edit_preview_bytes = 65536
 # Retain exact images for reviewed local single-file undo. Zero disables capture on new turns.

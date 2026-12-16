@@ -14333,6 +14333,14 @@ result, even if the source has since changed. Results above the limit
 and results flagged by secret detection follow the usual read path.
 `/recovery` and `wairu turn watch` show the tool, iteration and result size.
 
+Set `[wairu.darwin].recover_read_decisions = true` to preserve the native
+file-read choice before the read returns. Use a positive
+`repl_read_observation_bytes` or `headless_read_observation_bytes` for the
+recorded surface. When only the decision survived, Darwin reopens the
+original call in the same iteration and reads the current contents. A
+saved result takes precedence. A completed pre-tool guard is reused.
+This setting requires a profile without post-tool hooks.
+
 On compatible llmcore builds, Darwin carries the admitted workspace and
 persona guidance into reflection. Set `reflect_initial_context = false`
 under `[wairu.darwin]` to omit it in new CLI turns and Darwin advice.

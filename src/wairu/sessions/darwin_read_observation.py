@@ -24,6 +24,28 @@ def read_observation_limit(config: dict, *, headless: bool = False) -> int:
     return limit
 
 
+def recover_read_decisions(config: dict) -> bool:
+    enabled = config.get("recover_read_decisions", False)
+    if type(enabled) is not bool:
+        raise ValueError("[wairu.darwin].recover_read_decisions must be a boolean.")
+    return enabled
+
+
+def check_read_decision_policy(config: dict, cycle, hooks, *, headless: bool) -> bool:
+    if not recover_read_decisions(config):
+        return False
+    if not read_observation_limit(config, headless=headless):
+        setting = "headless_read_observation_bytes" if headless else "repl_read_observation_bytes"
+        raise ValueError(f"recover_read_decisions requires a positive {setting}.")
+    if getattr(hooks, "has_post_tool", False):
+        raise ValueError("recover_read_decisions requires a profile without a post-tool hook.")
+    if not all(getattr(cycle, capability, False) is True for capability in (
+        "supports_act_resume", "supports_native_decision_resume", "supports_observe_resume",
+    )):
+        raise ValueError("The installed llmcore cannot recover native Darwin read decisions.")
+    return True
+
+
 class DarwinReadObservation:
     def __init__(self, recording, limit: int, snapshot_limits: dict, evidence_allowed):
         self._recording = recording
@@ -50,6 +72,11 @@ class DarwinReadObservation:
             row["plain"] = plain
         if not self._evidence_allowed(row):
             return
+        decision = self._recording.extra.get("pending_native_decision")
+        if decision is not None:
+            expected = act.model_dump(mode="json", include={"session_id", "iteration", "action"})
+            if decision.get("proposal") != expected:
+                raise DarwinStop("effect_checkpoint_failed", "The Darwin read result differs from the saved decision.")
         snapshot = state.to_resume_snapshot(**self._snapshot_limits)
         # ACT increments this count after ToolManager returns. Recovery starts at OBSERVE.
         snapshot["metrics"]["total_tool_calls"] += 1
@@ -57,6 +84,7 @@ class DarwinReadObservation:
             await self._recording.checkpoint(session_id=act.session_id, extra={
                 "state": snapshot,
                 READ_OBSERVATION: {**row, "digest": contract_digest(row)},
+                **({"pending_native_decision": None} if decision is not None else {}),
             })
         except Exception as exc:
             raise DarwinStop("effect_checkpoint_failed", "Could not save the Darwin read result.") from exc

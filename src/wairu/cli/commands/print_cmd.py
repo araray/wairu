@@ -1749,7 +1749,7 @@ async def _run_headless(
 
                 from wairu.sessions.darwin_approval import edit_preview_bytes
                 from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
-                from wairu.sessions.darwin_read_observation import read_observation_limit
+                from wairu.sessions.darwin_read_observation import check_read_decision_policy, read_observation_limit
                 from wairu.sessions.darwin_recording import (
                     DARWIN_HEADLESS_COUNCIL_VERSION, DARWIN_HEADLESS_GUARDED_POOL_VERSION, DARWIN_HEADLESS_GUARDED_VERSION,
                     DARWIN_HEADLESS_STREAM_RESEND_VERSION,
@@ -1792,6 +1792,7 @@ async def _run_headless(
                 if read_bytes and getattr(CognitiveCycle, "supports_observe_resume", False) is not True:
                     raise ValueError("headless_read_observation_bytes requires Darwin observation recovery support.")
                 recorded_config["headless_read_observation_bytes"] = read_bytes
+                check_read_decision_policy(recorded_config, CognitiveCycle, hooks, headless=True)
                 if (darwin_swarm_scope is not None or council_source is not None) and (
                     not effect_recovery or getattr(CognitiveCycle, "supports_unregistered_observe_resume", False) is not True
                 ):
