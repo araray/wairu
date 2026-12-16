@@ -4451,6 +4451,7 @@ class WairuAvui:
             live = self._owns_live_report(owner)
             if live and (not scope or (token == "usage" and len(scope) == 1 and scope[0].casefold() in {"run", "last"})):
                 labels = {name for name, _ in rows}
+                run_counts = ("This run · Lite calls", "This run · side questions") if token == "usage" else ()
                 if token == "usage" and args.strip().casefold() == "last":
                     spending = ("Current recorded turn", "Saved model steps")
                     hold_prefix = "Turn · "
@@ -4463,7 +4464,7 @@ class WairuAvui:
                     "Activity", "Recorded route" if "Recorded route" in labels else "Model route",
                     "Provider-reported fees", "This run · provider-reported fees", "Current turn · provider-reported fees",
                     "Recorded input / output", "This run · token sources", "This run · cache read", "This run · reasoning output",
-                    "This run · input / output", "This run · Darwin input / output", "Model requests",
+                    "This run · input / output", *run_counts, "This run · Darwin input / output", "Model requests",
                     "Provider capacity", "Current provider attempt", "Provider recovery",
                     *spending, *(name for name, _ in rows if name.startswith(hold_prefix)),
                     "Turn spending · USD",

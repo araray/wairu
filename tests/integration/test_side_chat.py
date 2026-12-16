@@ -263,8 +263,7 @@ def test_side_chat_uses_settled_context_and_keeps_the_main_approval(tmp_path, mo
             peer.send(b"\x1b")
             peer.terminal(b"/allow 1")
             peer.send(b"/usage run\r")
-            peer.terminal("This run · Lite calls · 6".encode())
-            peer.terminal("This run · side questions".encode())
+            peer.visible("Usage", "This run · Lite calls · 6", "This run · side questions")
             peer.send(b"/usage last\r")
             peer.visible(
                 "Current recorded turn ·",
