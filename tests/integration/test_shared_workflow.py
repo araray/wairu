@@ -169,7 +169,7 @@ async def test_workflow_terminal_follows_the_owner_and_recovers_a_lost_decision(
                  (b"Approved edit", advance_from_owner), (b"journal #6", b"a"),
                  (b"Delivered report", b"\t\r"), (b"Approved deliver", publish_from_owner),
                  (b"Completed", b"l"), (b"Verified snapshot", b"\x11")],
-                cwd=root, dimensions=(24, 80), line_input=False,
+                cwd=root, dimensions=(24, 80), line_input=False, visible=True,
             )
             assert (home / "decision-dropped").is_file()
             async with attach_host(endpoint, workspace=root) as host:
