@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import UUID
 
+from wairu.credentials import ProviderStartupError
 from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
 from wairu.plugins.rune_catalog import PLUGIN_RUNE_PREFIX
 from wairu.plugins.text_edits import byte_revision, file_revision
@@ -50,6 +51,7 @@ from wairu.sessions.workflow_review_policy import (
 MAX_REVIEW_FILE_BYTES = 16 * 1024 * 1024
 _READ_RECEIPT_LIMIT = 500
 REVIEW_BUDGET_WAIT = "review_budget_wait"
+REVIEW_CLIENT_UNAVAILABLE = "swarm_client_unavailable"
 REVIEW_UNCONFIRMED = "swarm_result_unconfirmed"
 
 
@@ -68,6 +70,11 @@ def waiting_review_budget(record):
 
 
 def validate_review_recovery(service, reason, count):
+    if service["generation"] == 0 and (
+        reason != REVIEW_CLIENT_UNAVAILABLE or service.keys() != {"batch", "generation", "pending_reviewers"}
+        or service["pending_reviewers"] != []
+    ):
+        raise ValueError("Unopened Workflow Swarm cannot have worker receipts")
     if "review_resend" in service:
         resend = service["review_resend"]
         if (not isinstance(resend, dict) or resend.keys() != {"ordinal", "generation", "sequence"}
@@ -413,11 +420,20 @@ async def run_review(
         return await asyncio.to_thread(
             _review_pending, journal, workspace, call_id, review, admitted, SWARM_DESTINATION_CHANGED,
         )
+    except ProviderStartupError:
+        if not admitted:
+            return {
+                "state": "running", "recovery_pending": True, "reason": REVIEW_CLIENT_UNAVAILABLE,
+                "service": {"batch": call_id, "generation": 0, "pending_reviewers": []},
+            }
+        return await asyncio.to_thread(
+            _review_pending, journal, workspace, call_id, review, admitted, REVIEW_CLIENT_UNAVAILABLE,
+        )
     except (LLMCoreError, OSError, ValueError):
         if retry_member is not None:
             raise
         return await asyncio.to_thread(
-            _review_pending, journal, workspace, call_id, review, admitted, "swarm_client_unavailable",
+            _review_pending, journal, workspace, call_id, review, admitted, REVIEW_CLIENT_UNAVAILABLE,
         )
     if sealed is not None:
         return await asyncio.to_thread(_report, journal, workspace, review, sealed, recovering)

@@ -464,7 +464,7 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
                 REVIEW: ("batch", "generation"), COUNCIL: ("council", "through_seq"), ASK: ("call_id", "attempt_number"),
             }[tool]
             if (service.get(child) != record.get("call_id") or type(service.get(sequence)) is not int
-                    or service[sequence] < (0 if tool == COUNCIL else 1)):
+                    or service[sequence] < (1 if tool == ASK else 0)):
                 raise ValueError("Workflow recovery differs from its original child")
             if tool == COUNCIL:
                 validate_council_recovery(service, body["reason"])
@@ -1446,8 +1446,10 @@ class Workflows:
                 inactive_search_grants, writer.journal, writer.workspace, (grant,),
             ):
                 service = result["service"]
-                unsent = service.get("budget_waiting") and not (
-                    service.get("unconfirmed") or service.get("pending_reviewers") or service.get("prior_unconfirmed")
+                unsent = service.get("through_seq") == 0 or service.get("generation") == 0 or (
+                    service.get("budget_waiting") and not (
+                        service.get("unconfirmed") or service.get("pending_reviewers") or service.get("prior_unconfirmed")
+                    )
                 )
                 await self._save(
                     writer, outcomes, sid, "finished", reason=_SEARCH_REVOKED,

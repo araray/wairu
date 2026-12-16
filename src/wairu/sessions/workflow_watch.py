@@ -25,7 +25,7 @@ from wairu.sessions.workflow_model_observation import (
 )
 from wairu.sessions.workflow_model_trace_watch import WorkflowModelTraceWatch
 from wairu.sessions.workflow_plan import ASK, COUNCIL, REVIEW
-from wairu.sessions.workflow_swarms import REVIEW_BUDGET_WAIT, REVIEW_UNCONFIRMED
+from wairu.sessions.workflow_swarms import REVIEW_BUDGET_WAIT, REVIEW_CLIENT_UNAVAILABLE, REVIEW_UNCONFIRMED
 from wairu.sessions.workflow_views import observed_workflow
 from wairu.sessions.workflows import ACTIVE_STATES
 
@@ -212,7 +212,8 @@ def workflow_runtime_notice(reason):
         SWARM_DESTINATION_CHANGED: "Approved Swarm route changed. Restore it and run this workflow again.",
         "council_roster_changed": "Approved Council roster changed. Restore it and run this workflow again.",
         "council_phase_changed": "Council phase input or verified reply changed. Inspect the saved Council before retrying.",
-        "swarm_client_unavailable": "The Swarm client is unavailable. Restore it and run this workflow again.",
+        REVIEW_CLIENT_UNAVAILABLE: "The Swarm client is unavailable. Restore the approved provider's credentials or "
+                                   "configuration, then run this workflow again.",
         COUNCIL_CLIENT_UNAVAILABLE: "The Council client is unavailable. Restore the approved provider's credentials or "
                                    "configuration, then run this workflow again.",
         "swarm_store_changed": "Approved Swarm session storage changed. Restore it and run this workflow again.",

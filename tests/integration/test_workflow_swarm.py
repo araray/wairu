@@ -1324,7 +1324,8 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
-def test_workflow_swarm_recovers_an_unsent_budget_waiter(tmp_path):
+@pytest.mark.parametrize("key_loss", [False, True], ids=["available", "missing-at-opening"])
+def test_workflow_swarm_recovers_an_unsent_budget_waiter(tmp_path, key_loss):
     from benchmarks import replacement as fixture
 
     root, overlay = tmp_path / "workspace", tmp_path / "grimoire"
@@ -1366,16 +1367,17 @@ def test_workflow_swarm_recovers_an_unsent_budget_waiter(tmp_path):
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         env.update(PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]), BUDGET_WAITER=str(waiting))
-        with Path(flags[1]).open("a") as config:
-            config.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
+        config = Path(flags[1])
+        working_profile = config.read_text() + f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n"
+        config.write_text(working_profile)
 
-        def cli(*args, interrupt=False):
+        def cli(*args, interrupt=False, expected=0):
             prefix = ["-B", "-c", CLI] if interrupt else ["-B", "-m", "wairu.cli.main"]
             code, expired, output, error = fixture.invoke(
                 Path(sys.executable), [*prefix, *flags[:2], *args],
                 {**env, **({"SWARM_CUT": "budget_waiter"} if interrupt else {})}, root, 120,
             )
-            assert not expired and code == (-signal.SIGKILL if interrupt else 0), (output[-3000:], error)
+            assert not expired and code == (-signal.SIGKILL if interrupt else expected), (output[-3000:], error)
             assert not script.failures, script.failures
             return json.loads(output) if output and not interrupt else None
 
@@ -1385,8 +1387,20 @@ def test_workflow_swarm_recovers_an_unsent_budget_waiter(tmp_path):
         offer = cli("workflow", "run", run)["steps"]["review"]
         assert offer["request"]["review"]["wait_for_peer_reservations"] is True
         cli("workflow", "decide", run, offer["approval"], "approve")
-        cli("workflow", "run", run, interrupt=True)
         batch = offer["call_id"]
+        if key_loss:
+            config.write_text(working_profile.replace(f'api_key="{fixture.KEY}"\n', ""))
+            blocked = cli("workflow", "run", run, expected=1)
+            pending = blocked["steps"]["review"]
+            assert blocked["state"] == "recovery_pending" and pending["reason"] == "swarm_client_unavailable"
+            assert pending["approval"] == offer["approval"]
+            assert pending["service"] == {"batch": batch, "generation": 0, "pending_reviewers": []}
+            assert blocked["steps"]["save"]["state"] == "pending" and not script.requests
+            assert cli("budget", "show", budget, "--attempts")["attempts"] == []
+            watch = cli("workflow", "watch", run, "--step", "review", "--once", "--json")["steps"][0]
+            assert watch["recovery_pending"] and watch["reason"] == pending["reason"] and "child" not in watch
+            config.write_text(working_profile)
+        cli("workflow", "run", run, interrupt=True)
         before = cli("swarm", "status", batch)
         assert before["wait_for_peer_reservations"] and len(script.requests) == 2
         [winner] = [row for row in before["members"] if row["state"] == "completed"]

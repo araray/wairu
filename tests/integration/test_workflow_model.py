@@ -280,8 +280,8 @@ def test_workflow_model_recovers_a_selected_resend_without_replacing_the_origina
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
-@pytest.mark.parametrize("route_drift", [False, True], ids=["budget", "route"])
-def test_scheduled_model_waits_for_its_shared_budget_extension(tmp_path, route_drift):
+@pytest.mark.parametrize("runtime_block", [None, "route", "credentials"], ids=["budget", "route", "credentials"])
+def test_scheduled_model_waits_for_its_shared_budget_extension(tmp_path, runtime_block):
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.schedule_rules import format_due
@@ -330,7 +330,25 @@ def test_scheduled_model_waits_for_its_shared_budget_extension(tmp_path, route_d
         run = offered["id"]
         step = offered["steps"]["ask"]
         cli("workflow", "decide", run, step["approval"], "approve")
-        parked = cli(*worker)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        schedules = WorkflowSchedules(Workflows(journal, workspace))
+        if runtime_block == "credentials":
+            working_profile = config.read_text()
+            config.write_text(working_profile.replace(f'api_key="{fixture.KEY}"\n', ""))
+            blocked = cli(*worker)
+            pending = blocked["steps"]["ask"]
+            assert blocked["state"] == "recovery_pending" and pending["reason"] == "model_client_unavailable"
+            assert pending["approval"] == step["approval"]
+            assert pending["service"] == {"call_id": step["call_id"], "attempt": step["call_id"],
+                                          "attempt_number": 1, "spend_state": None}
+            assert blocked["steps"]["write"]["state"] == "pending"
+            assert schedules.due(int(time.time())) == [] and not script.requests
+            assert ledger.status(budget, attempts=True)["attempts"] == []
+            config.write_text(working_profile)
+            parked = cli("workflow", "run", run, status=1)
+        else:
+            parked = cli(*worker)
         assert parked["state"] == "recovery_pending" and parked["steps"]["write"]["state"] == "pending"
         waiting = parked["steps"]["ask"]
         assert waiting["reason"] == "model_budget_wait"
@@ -354,9 +372,6 @@ def test_scheduled_model_waits_for_its_shared_budget_extension(tmp_path, route_d
                 [(b"Recovery pending", b"\x1b[B"), ((b"Shared budget", b"Available $0.000001"), b"\x11")],
                 cwd=workspace, dimensions=(30, 110), line_input=False, visible=True,
             )
-        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
-        ledger = BudgetLedger(journal, str(workspace))
-        schedules = WorkflowSchedules(Workflows(journal, workspace))
         assert schedules.due(int(time.time())) == [] and not script.requests
         decoy = ledger.create(1_000, 80)
         ledger.extend(decoy, 10**9)
@@ -368,7 +383,7 @@ def test_scheduled_model_waits_for_its_shared_budget_extension(tmp_path, route_d
         assert schedules.due(int(time.time())) == []
         assert ledger.status(budget, attempts=True)["attempts"] == [] and not script.requests
         cli("budget", "extend", budget, "--usd", format_usd(denial["required_nusd"]).removeprefix("$"))
-        if route_drift:
+        if runtime_block == "route":
             pinned = config.read_text()
             config.write_text(pinned.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
             blocked = cli(*worker)

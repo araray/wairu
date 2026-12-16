@@ -180,8 +180,10 @@ async def run_workflow_model(client_factory, writer, step, record, *, recovering
             return ledger.can_wait_unadmitted_in(db, budget, owner, denial, attempt=active["attempt"])
 
     waiting_for_budget = state is None and denial is not None and await asyncio.to_thread(may_wait)
-    blocked_before_admission = (state is None and previous_denial is not None
-                                and previous["attempt"] == active["attempt"] and outcome["reason"] in MODEL_RUNTIME_BLOCKS)
+    blocked_before_admission = state is None and (
+        outcome.get("reason") == "model_client_unavailable"
+        or (previous_denial is not None and outcome.get("reason") in MODEL_RUNTIME_BLOCKS)
+    )
     if waiting_for_budget or blocked_before_admission or (outcome["state"] == "unconfirmed" and state in _UNRESOLVED) or (
         active["number"] > 1 and state is None
     ):
