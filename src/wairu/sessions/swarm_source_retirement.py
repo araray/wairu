@@ -65,12 +65,19 @@ def whole_file_retirements(turn, messages, current):
             continue
         read_at = turn.result_sequences[key]
         path = root / source["path"]
-        edit = current.get(path)
-        if (not edit or edit[1] <= read_at or edit[0] == source["revision"]
-                or not matches_saved_file_feedback(turn, step, call["id"], execution, message.content)):
-            continue
-        retired[message.id] = (_retired_page({"path": str(path)}, current, True), read_at, edit[1])
+        if (replacement := retire_whole_file_source(path, source["revision"], read_at, current)) and (
+            matches_saved_file_feedback(turn, step, call["id"], execution, message.content)
+        ):
+            marker, edit_at = replacement
+            retired[message.id] = (marker, read_at, edit_at)
     return retired
+
+
+def retire_whole_file_source(path, revision, read_at, current):
+    edit = current.get(path)
+    if edit and edit[1] > read_at and edit[0] != revision:
+        return _retired_page({"path": str(path)}, current, True), edit[1]
+    return None
 
 
 def recent_source_projections(turn, messages, options, current, *, whole_files=None):

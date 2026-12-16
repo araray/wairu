@@ -286,9 +286,13 @@ async def start_recorded_darwin(
     if observe_edits and not observes_edits:
         raise ValueError("The installed llmcore cannot continue a recorded file edit at OBSERVE.")
     darwin_config["repl_observe_file_edits"] = observe_edits
-    from wairu.sessions.darwin_source_history import source_history_enabled
+    from wairu.sessions.darwin_source_history import (
+        plain_source_history_enabled,
+        source_history_enabled,
+    )
 
     darwin_config["retire_stale_tool_sources"] = source_history_enabled(cfg, cycle) and observe_edits
+    darwin_config["retire_whole_file_sources"] = plain_source_history_enabled(cfg, darwin_config["retire_stale_tool_sources"])
     grouped = cfg.get("repl_grouped_patches", observe_edits)
     if type(grouped) is not bool or (grouped and not observe_edits):
         raise ValueError("repl_grouped_patches requires a boolean and repl_observe_file_edits.")

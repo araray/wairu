@@ -388,6 +388,11 @@ class DarwinRecording:
                 ) is not True)
             ):
                 raise ValueError("Invalid recorded Darwin source history policy.")
+            if "retire_whole_file_sources" in config and (
+                type(config["retire_whole_file_sources"]) is not bool
+                or (config["retire_whole_file_sources"] and config.get("retire_stale_tool_sources") is not True)
+            ):
+                raise ValueError("Invalid recorded Darwin whole-file source history policy.")
             limited_input = body["version"] >= _DARWIN_INPUT_LIMIT_OFFSET
             if bool(phase_input_limit(config)) != limited_input:
                 raise ValueError("The Darwin recording version and native input limit disagree.")
@@ -523,11 +528,20 @@ class DarwinRecording:
                     validate_source_history,
                 )
 
-                if SOURCE_HISTORY in body:
+                observation = body.get(READ_OBSERVATION)
+                plain_read = isinstance(observation, dict) and "plain" in observation
+                if SOURCE_HISTORY in body or plain_read:
                     config = self.opening["darwin_config"]
                     if config.get("retire_stale_tool_sources") is not True or "state" not in body:
                         raise ValueError("Darwin source history requires its recorded policy and snapshot.")
-                    validate_source_history(body[SOURCE_HISTORY], snapshot_limits(config)["max_iterations"], sequence - 1)
+                    plain_root = Path(self.writer.workspace) if config.get("retire_whole_file_sources") is True else None
+                    if SOURCE_HISTORY in body:
+                        validate_source_history(body[SOURCE_HISTORY], snapshot_limits(config)["max_iterations"],
+                                                sequence - 1, plain_root=plain_root)
+                    if plain_read:
+                        if plain_root is None:
+                            raise ValueError("Darwin whole-file observations require the recorded source policy.")
+                        validate_source_history([observation["plain"]], 1, sequence - 1, plain_root=plain_root)
                 if job_keys := body.keys() & {TERMINAL_VERIFIER_JOB, CHECKPOINT_VERIFIER_JOB, EDIT_VERIFIER_JOB}:
                     if len(job_keys) != 1:
                         raise ValueError("A Darwin verifier admission must bind one job.")

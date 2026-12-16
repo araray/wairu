@@ -18,6 +18,7 @@ import asyncio
 import logging
 import os
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial
 from io import TextIOWrapper
@@ -64,6 +65,17 @@ shell_process_sample: ContextVar[Callable[[dict], None] | None] = ContextVar("sh
 observe_text_read_source: ContextVar[bool] = ContextVar("observe_text_read_source", default=False)
 observe_text_read_revision: ContextVar[bool] = ContextVar("observe_text_read_revision", default=False)
 bound_whole_file_read: ContextVar[tuple[Path, int] | None] = ContextVar("bound_whole_file_read", default=None)
+
+
+@contextmanager
+def track_text_read(*, source: bool = True, revision: bool = True):
+    source_token = observe_text_read_source.set(source)
+    revision_token = observe_text_read_revision.set(revision)
+    try:
+        yield
+    finally:
+        observe_text_read_revision.reset(revision_token)
+        observe_text_read_source.reset(source_token)
 
 
 class LocalTextRead(dict):

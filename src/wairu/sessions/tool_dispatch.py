@@ -9568,20 +9568,14 @@ class ToolDispatcher:
                     exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
             elif track_whole_file_revision or whole_file is not None or (tool_source is None and receipts and call["name"] == "read_file"
                     and retains_whole_file_source(receipts) and _is_builtin_whole_file_reader(tool_def)):
-                from wairu.plugins.builtin.shell import (
-                    bound_whole_file_read,
-                    observe_text_read_revision,
-                    observe_text_read_source,
-                )
+                from wairu.plugins.builtin.shell import bound_whole_file_read, track_text_read
 
                 bound_token = bound_whole_file_read.set(whole_file)
-                source_token = observe_text_read_source.set(track_whole_file_revision or retains_whole_file_source(receipts))
-                revision_token = observe_text_read_revision.set(track_whole_file_revision)
                 try:
-                    exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
+                    with track_text_read(source=track_whole_file_revision or retains_whole_file_source(receipts),
+                                         revision=track_whole_file_revision):
+                        exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
                 finally:
-                    observe_text_read_revision.reset(revision_token)
-                    observe_text_read_source.reset(source_token)
                     bound_whole_file_read.reset(bound_token)
             elif tool_source is None:
                 exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)

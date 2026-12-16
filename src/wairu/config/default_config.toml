@@ -219,6 +219,8 @@ repl_history_bytes = 8192
 # repl_observe_file_edits = true
 # Refresh superseded numbered reads in recorded Darwin decision history.
 # retire_stale_tool_sources = true
+# Include plain read_file results in recorded Darwin source retirement.
+# retire_whole_file_sources = true
 # Advertise grouped patches in recorded Darwin terminal turns. Defaults to repl_observe_file_edits.
 # repl_grouped_patches = true
 # Advertise revision-pinned patch_files in recorded headless Darwin when its tool policy approves it.

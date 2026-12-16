@@ -31,7 +31,7 @@ class DarwinReadObservation:
         self._snapshot_limits = snapshot_limits
         self._evidence_allowed = evidence_allowed
 
-    async def save(self, state, call, result) -> None:
+    async def save(self, state, call, result, *, plain=None) -> None:
         from llmcore.agents.cognitive.models import ActResumeCheckpoint
 
         from wairu.sessions.darwin_stream import DarwinStop
@@ -42,10 +42,12 @@ class DarwinReadObservation:
             act = ActResumeCheckpoint.capture(state)
         except ValueError:
             return  # A synthetic action has no native OBSERVE continuation.
-        if (act.session_id != self._recording.session_id or act.action != call
-                or act.action.name not in _OBSERVATION_READERS or result.tool_call_id != call.id):
+        eligible = _plain_observation_matches(plain, act, result) if plain is not None else act.action.name in _OBSERVATION_READERS
+        if act.session_id != self._recording.session_id or act.action != call or not eligible or result.tool_call_id != call.id:
             raise DarwinStop("effect_checkpoint_failed", "The Darwin read result does not match the active action.")
         row = {"act": act.model_dump(mode="json"), "result": result.model_dump(mode="json"), "bytes": size}
+        if plain is not None:
+            row["plain"] = plain
         if not self._evidence_allowed(row):
             return
         snapshot = state.to_resume_snapshot(**self._snapshot_limits)
@@ -62,19 +64,29 @@ class DarwinReadObservation:
     def load(self, saved: dict, eligible_tools: set[str]):
         from llmcore.agents.cognitive.models import ObserveResumeCheckpoint
 
-        if not isinstance(saved, dict) or saved.keys() != {"act", "result", "bytes", "digest"}:
+        fields = {"act", "result", "bytes", "digest"}
+        if not isinstance(saved, dict) or saved.keys() - {"plain"} != fields:
             raise ValueError("Invalid Darwin read observation.")
-        row = {key: saved[key] for key in ("act", "result", "bytes")}
+        row = {key: value for key, value in saved.items() if key != "digest"}
         if contract_digest(row) != saved["digest"] or type(row["bytes"]) is not int:
             raise ValueError("The saved Darwin read observation failed its integrity check.")
         accounting = ({"tool_call_already_counted": True}
                       if "tool_call_already_counted" in ObserveResumeCheckpoint.model_fields else {})
         checkpoint = ObserveResumeCheckpoint(**row["act"], result=row["result"], **accounting)
+        plain = row.get("plain")
         if (checkpoint.session_id != self._recording.session_id or checkpoint.action.name not in eligible_tools
                 or checkpoint.result.is_error or not 0 < row["bytes"] <= self._limit
+                or ("plain" in row and not _plain_observation_matches(plain, checkpoint, checkpoint.result))
+                or (checkpoint.action.name == "read_file" and "plain" not in row)
                 or len(checkpoint.result.content.encode("utf-8")) != row["bytes"]):
             raise ValueError("The saved Darwin read observation does not match the admitted reader or byte limit.")
         return checkpoint
+
+
+def _plain_observation_matches(row, checkpoint, result):
+    return (isinstance(row, dict) and checkpoint.action.name == row.get("tool") == "read_file"
+            and checkpoint.iteration == row.get("iteration") and checkpoint.action.id == row.get("call")
+            and contract_digest(result.content) == row.get("digest"))
 
 
 def read_observation_metadata(saved: dict) -> dict:

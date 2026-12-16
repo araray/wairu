@@ -360,6 +360,7 @@ async def run_headless_darwin_turn(
            **({"edit_observation": 1} if observe_file_edits else {}),
            **({"read_observation_bytes": read_observation_bytes} if read_observation_bytes else {}),
            **({"retire_stale_tool_sources": True} if darwin_config.get("retire_stale_tool_sources") is True else {}),
+           **({"retire_whole_file_sources": True} if darwin_config.get("retire_whole_file_sources") is True else {}),
            **({"reflect_initial_context": True} if reflect_context else {}),
            **({"policy_shell_observation": 1} if policy_shell_review else {}),
            **({"swarm_scope": recording.opening["swarm_scope"]} if swarm is not None else {}),
@@ -540,7 +541,13 @@ async def run_headless_darwin_turn(
                 tool.name for tool in tools if is_observation_reader(tool)
                 and (persona_tool_allow is None or tool.name in persona_tool_allow)
             }
+            if source_history is not None and source_history.plain_enabled and (
+                persona_tool_allow is None or "read_file" in persona_tool_allow
+            ):
+                eligible_readers.add("read_file")
             observe_resume = read_observation.load(saved_read, eligible_readers)
+            if source_history is not None and "plain" in saved_read:
+                source_history.restore_plain(saved_read["plain"])
             recovered_read_iteration = observe_resume.iteration
             if interactive is None and not any(call.get("observation") == saved_read["digest"] for call in executed):
                 executed.append({"name": observe_resume.action.name, "approved": True, "ok": True,
@@ -711,7 +718,7 @@ async def run_headless_darwin_turn(
     usage = DarwinUsage(
         trace=trace, admission=check_deadline if deadline is not None else None,
         max_model_attempts=model_capacity, inline_images=inline_images, effects=effects, fly_attempts=attempts,
-        read_observation=read_observation,
+        read_observation=read_observation, source_history=source_history,
         required_check=required_check,
         approvals=approvals,
         correct_read_prefixes=correct_read_prefixes,

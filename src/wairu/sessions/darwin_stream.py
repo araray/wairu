@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
     from wairu.sessions.darwin_read_observation import DarwinReadObservation
     from wairu.sessions.darwin_recording import DarwinRecording
+    from wairu.sessions.darwin_source_history import DarwinSourceHistory
     from wairu.sessions.darwin_steering import DarwinSteering
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.mutation_preview import MutationPreview
@@ -97,6 +98,7 @@ class _HostToolCall:
     settled: bool = False
     ref: int | None = None
     source_read: bool = False
+    plain_source: dict | None = None
 
     def event(self, kind: str, *, hook=None, argument_issue=None) -> None:
         if self.trace is not None and self.ref is not None:
@@ -722,8 +724,12 @@ def keep_wairu_tool_catalog(manager: Any) -> bool:
             # completed (for example, a tool name missing from the catalog).
             if not call.succeeded and not result.is_error:
                 return result.model_copy(update={"is_error": True})
-            if call.source_read and usage is not None and usage.read_observation is not None:
-                await usage.read_observation.save(_workspace_state.get(), tool_call, result)
+            if usage is not None:
+                state = _workspace_state.get()
+                plain = (usage.source_history.bind_plain(state, tool_call, result, call.plain_source)
+                         if call.plain_source is not None and usage.source_history is not None else None)
+                if (call.source_read or plain is not None) and usage.read_observation is not None:
+                    await usage.read_observation.save(state, tool_call, result, **({"plain": plain} if plain else {}))
             return result
         finally:
             _host_tool_outcome.reset(token)
@@ -885,6 +891,7 @@ class DarwinUsage:
         admission: Callable[[], float | None] | None = None,
         effects: DarwinEffectCheckpoint | None = None,
         read_observation: DarwinReadObservation | None = None,
+        source_history: DarwinSourceHistory | None = None,
         attempt_writer: JournalWriter | None = None,
         max_model_attempts: int | None = None,
         fly_attempts: FlyDarwinAttempts | None = None,
@@ -909,6 +916,7 @@ class DarwinUsage:
         self._admission = admission
         self.effects = effects
         self.read_observation = read_observation
+        self.source_history = source_history
         self.attempt_writer = attempt_writer
         self.fly_attempts = fly_attempts
         self.inline_images = tuple(dict(image) for image in inline_images)
@@ -1631,12 +1639,13 @@ def build_darwin_tool_handler(
     from wairu.sessions.tool_dispatch import (
         TOOL_NOT_ALLOWED_ERROR,
         _is_builtin_shell,
+        _is_builtin_whole_file_reader,
         _run_tool_invocation,
         argument_schema_issue,
         execute_source_tool,
         execute_tool,
-        tool_failure,
         tool_argument_schema,
+        tool_failure,
         validate_tool_arguments,
     )
 
@@ -1650,6 +1659,7 @@ def build_darwin_tool_handler(
     records_headless_edit = (policy_file_review and metadata["requires_approval"] and not idempotent
                              and (native_edit or (batch is not None and batch.workspace_only)))
     source_read = is_observation_reader(tool_def)
+    plain_reader = name == "read_file" and _is_builtin_whole_file_reader(tool_def)
     records_headless_hooks = (records_headless_edit or swarm is not None or private_council is not None
                               or (policy_shell_review and recorded_local_shell(tool_def))
                               or (policy_read_observation and source_read))
@@ -1687,6 +1697,7 @@ def build_darwin_tool_handler(
 
     async def handler(**arguments: Any) -> Any:
         usage = _usage_observer.get()
+        record_plain = plain_reader and usage is not None and usage.source_history is not None and usage.source_history.plain_enabled
         if usage is not None:
             usage.admit()
         risk = metadata["risk_level"]
@@ -1773,7 +1784,10 @@ def build_darwin_tool_handler(
             coordination_review, swarm_routes = await swarm.review(arguments)
         hook_checkpoint = checkpoint if (
             checkpoint is not None and checkpoint.record_tool_hooks
-            and (not (policy_shell_review or policy_file_review or policy_read_observation) or records_headless_hooks)
+            and (
+                records_headless_hooks or (policy_read_observation and record_plain)
+                or not (policy_shell_review or policy_file_review or policy_read_observation)
+            )
         ) else None
         reproposal = effects is not None and effects.check(
             name, arguments, reviewed_file_reproposal=(
@@ -2022,6 +2036,11 @@ def build_darwin_tool_handler(
                     result = await active_check.execute_approved_shell(
                         tool_def, execution_arguments, hooks=runner, risk=risk,
                     )
+                elif record_plain:
+                    from wairu.plugins.builtin.shell import track_text_read
+
+                    with track_text_read():
+                        result = await execute_tool(tool_def, execution_arguments)
                 else:
                     result = await execute_tool(tool_def, execution_arguments)
             structured = result.get("result")
@@ -2100,6 +2119,11 @@ def build_darwin_tool_handler(
                           hook=post_tool.trace_fields("post_tool") if post_tool is not None else None)
         if active is not None and ok and source_read:
             active.source_read = True
+        if active is not None and ok and record_plain:
+            from wairu.plugins.builtin.shell import LocalTextRead
+
+            if type(structured) is LocalTextRead:
+                active.plain_source = {"path": str(structured.source), "expected_revision": structured.revision}
         if swarm is not None and returned:
             from wairu.sessions.swarm_parent import darwin_swarm_tool_return
 
