@@ -193,6 +193,7 @@ class _Target:
             self.require_before(edit)
             args = {"dir_fd": self.parent} if self.parent is not None else {}
             os.unlink(self.name(self.path.name), **args)
+            self.sync_parent()
             return
         data, info = self.snapshot(staged)
         if (data != edit.after or (edit.post_mode is not None and stat.S_IMODE(info.st_mode) != edit.post_mode)
@@ -210,6 +211,11 @@ class _Target:
             self.remove_stage(staged, identity)
         else:
             os.replace(self.name(staged), self.name(self.path.name), **args)
+        self.sync_parent()
+
+    def sync_parent(self):
+        if self.parent is not None:
+            os.fsync(self.parent)
 
     def remove_stage(self, name: str, opened=None):
         args = {"dir_fd": self.parent} if self.parent is not None else {}
@@ -649,22 +655,30 @@ def inspect_single_publication(path: Path, revision: str, token: str, identity, 
         target.check_parent()
         if cleanup:
             target.remove_stage(stage, info)
+        if state == "confirmed":
+            target.sync_parent()
         return state
 
 
 def inspect_patch_files(manifest: list[dict], token: str | None, resolve, *, size_limits=None, publications=None) -> list[dict]:
     """Classify observed images. A token also allows cleanup of matching stages."""
     with _PATCH_WRITER:
-        return _inspect_locked(manifest, token, resolve, size_limits=size_limits, publications=publications)
+        return _inspect_locked(
+            manifest, token, resolve, size_limits=size_limits, publications=publications,
+            sync_postimages=token is not None,
+        )
 
 
-def _inspect_locked(manifest: list[dict], token: str | None, resolve, *, size_limits=None, publications=None) -> list[dict]:
+def _inspect_locked(manifest: list[dict], token: str | None, resolve, *, size_limits=None, publications=None,
+                    sync_postimages=False) -> list[dict]:
     rows = []
     for index, receipt in enumerate(manifest):
         state = "diverged"
-        try:
-            path = _path(resolve, receipt["path"])
-            with _open_target(path, allow_missing_parent=receipt["before"] == "absent") as target:
+        with ExitStack() as stack:
+            target = None
+            try:
+                path = _path(resolve, receipt["path"])
+                target = stack.enter_context(_open_target(path, allow_missing_parent=receipt["before"] == "absent"))
                 limit = size_limits.get(receipt["path"], MAX_BYTES) if size_limits else MAX_BYTES
                 data, info = (None, None) if target is None else target.snapshot(max_bytes=limit)
                 mode = stat.S_IMODE(info.st_mode) if info is not None else None
@@ -683,8 +697,11 @@ def _inspect_locked(manifest: list[dict], token: str | None, resolve, *, size_li
                     if candidate is not None and byte_revision(candidate) == receipt["after"]:
                         if not isinstance(publication, tuple) or publication == _publication_identity(staged_info):
                             target.remove_stage(staged, staged_info)
-        except (OSError, ValueError, RuntimeError):
-            pass
+            except (OSError, ValueError, RuntimeError):
+                pass
+            if sync_postimages and state == "after" and target is not None:
+                # The interrupted writer may have changed the entry before flushing it.
+                target.sync_parent()
         rows.append({**receipt, "state": state})
     return rows
 
@@ -771,6 +788,8 @@ def apply_prepared_files(
                             installed[index] = edit.staged_identity or True
                         if record_removal is not None and edit.after is None:
                             record_removal(index)
+                    else:
+                        target.sync_parent()
                     installed_targets[edit.path] = target, edit
         except (PatchDirectoryBusy, StalePatchTarget) as exc:
             failure = exc.tool_result()

@@ -86,7 +86,7 @@ def supports_nofollow_reads() -> bool:
 
 @contextmanager
 def open_canonical_directory(path: Path, *, create: bool = False):
-    """Open a resolved directory without following new links in its ancestry."""
+    """Open a resolved directory and flush any new entries on the way to it."""
     if not _supports_directory_descriptors():
         if create and path.resolve() == path:
             path.mkdir(parents=True, exist_ok=True)
@@ -107,6 +107,7 @@ def open_canonical_directory(path: Path, *, create: bool = False):
                     os.mkdir(component, dir_fd=handle)
                 except FileExistsError:
                     pass
+                os.fsync(handle)
                 child = os.open(component, flags, dir_fd=handle)
             os.close(handle)
             handle = child

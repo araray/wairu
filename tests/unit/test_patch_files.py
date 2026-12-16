@@ -99,6 +99,65 @@ def test_pinned_creation_does_not_overwrite_a_competing_file(tmp_path, monkeypat
     assert not list(target.parent.glob(".wairu-patch-*"))
 
 
+@pytest.mark.skipif(os.open not in os.supports_dir_fd, reason="Requires directory descriptors")
+def test_pinned_write_flushes_new_directory_entries_and_each_publication(tmp_path, monkeypatch):
+    path = tmp_path / "new" / "nested" / "document"
+    sync = os.fsync
+    flushed = []
+
+    def record_sync(fd):
+        descriptor = os.fstat(fd)
+        for directory in (tmp_path, path.parent.parent, path.parent):
+            if directory.exists() and os.path.samestat(descriptor, directory.stat()):
+                flushed.append((directory, path.read_bytes() if path.exists() else None))
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", record_sync)
+    before = patch_files.write_revision(path, b"first", "absent", create_parents=True)
+    patch_files.write_revision(path, b"second", before)
+    assert flushed == [(tmp_path, None), (path.parent.parent, None), (path.parent, b"first"),
+                       (path.parent, b"second")]
+
+
+@pytest.mark.skipif(os.open not in os.supports_dir_fd, reason="Requires directory descriptors")
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_grouped_move_flushes_destination_before_removing_source(tmp_path, resolve, monkeypatch, interrupted):
+    origin, destination = tmp_path / "origin", tmp_path / "destination"
+    origin.mkdir()
+    destination.mkdir()
+    source, target = origin / "document", destination / "document"
+    source.write_bytes(b"data")
+    plan = patch_files.prepare_files([
+        {"path": str(source), "move_to": str(target), "expected_revision": byte_revision(b"data")},
+    ], resolve)
+    sync = os.fsync
+    flushed = []
+
+    def record_sync(fd):
+        descriptor = os.fstat(fd)
+        if os.path.samestat(descriptor, destination.stat()):
+            assert target.read_bytes() == b"data" and source.exists()
+            flushed.append(destination)
+            if interrupted:
+                raise OSError(errno.EIO, "Destination flush failed")
+        elif os.path.samestat(descriptor, origin.stat()):
+            assert not source.exists()
+            flushed.append(origin)
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", record_sync)
+    result = patch_files.apply_prepared_files(plan, TOKEN, resolve, Event())
+    if interrupted:
+        assert result["status"] == "stopped" and "Destination flush failed" in result["error"]
+        assert source.read_bytes() == target.read_bytes() == b"data"
+        assert flushed == [destination]
+        with pytest.raises(OSError, match="Destination flush failed"):
+            patch_files.inspect_patch_files([item.receipt() for item in plan], TOKEN, resolve)
+    else:
+        assert result["status"] == "applied" and not source.exists()
+        assert flushed == [destination, origin]
+
+
 def test_batch_creates_missing_parents_after_admission(tmp_path, resolve):
     target = tmp_path / "new" / "nested" / "report.md"
     sibling = target.parent.with_name("other") / "report.md"
