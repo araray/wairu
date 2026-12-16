@@ -64,7 +64,7 @@ def _attempt_fields(record: dict) -> dict:
         fields["outcome"] = outcome
     if valid_provider_failure(failure := record.get("failure")):
         fields["failure"] = failure
-    for key in ("elapsed_ns", "prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens",
+    for key in ("elapsed_ns", "prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "cache_write_tokens",
                 "cache_write_12h_tokens", "reasoning_tokens"):
         if type(value := record.get(key)) is int and 0 <= value < 2**63:
             fields[key] = value

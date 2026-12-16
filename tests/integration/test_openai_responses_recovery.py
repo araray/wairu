@@ -151,9 +151,60 @@ def configure_responses(root, endpoint, *, stream=False, transport="sdk"):
     return env, profile
 
 
+@pytest.mark.parametrize("transport", ["sdk", "httpx"])
+def test_recorded_darwin_distinguishes_partial_usage_from_measured_zero(tmp_path, transport):
+    from tests.integration.test_recorded_darwin import invoke
+
+    plan = "1. Answer the fixture directly."
+    answer = "Final Answer: Recorded usage checked."
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[], answer=lambda body: (
+        plan if "strategic planning agent" in json.dumps(body) else answer
+    ))
+
+    def partial_usage(body, text):
+        mime, content = responses_completion(body, text)
+        assert mime == "application/json"
+        response = json.loads(content)
+        response["usage"] = ({"input_tokens": 24} if text == plan else {
+            "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+            "output_tokens_details": {"reasoning_tokens": 0},
+        })
+        return mime, json.dumps(response)
+
+    with replacement.serve(script, responses=partial_usage) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, transport=transport)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile.write_text(profile.read_text().replace('responses_api="auto"', 'responses_api="always"'))
+        run = invoke(tmp_path, env, profile, "--engine", "darwin", "--record-turn", "--provider", "openai",
+                     "--model", MODEL, "--output-format", "json", "-p", "Reply with the fixture result.")
+        assert run.returncode == 0 and not script.failures, (run.stdout, run.stderr, script.failures)
+        turn = json.loads(run.stdout)["turn_id"]
+    assert len(script.requests) == 2
+    assert all(request["path"] == "/v1/responses" for request in script.requests)
+
+    reopened = invoke(tmp_path, env, profile, "turn", "usage", turn, "--json")
+    assert reopened.returncode == 0, reopened.stderr
+    report = json.loads(reopened.stdout)
+    assert report["token_coverage"] == {"input": 2, "output": 1, "total": 1}
+    assert report["measured_total_tokens"] == 0
+    assert report["token_details"]["reasoning_tokens"] == {"tokens": 0, "samples": 1}
+    page = invoke(tmp_path, env, profile, "turn", "usage", turn, "--attempts", "--json")
+    assert page.returncode == 0, page.stderr
+    zero, partial = json.loads(page.stdout)["requests"]
+    assert (zero["prompt_tokens"], zero["completion_tokens"], zero["reasoning_tokens"]) == (0, 0, 0)
+    assert partial["prompt_tokens"] == 24 and "completion_tokens" not in partial and "cost" not in partial
+    assert "cached_tokens" not in zero and "cached_tokens" not in partial
+    rendered = invoke(tmp_path, env, profile, "turn", "usage", turn, "--attempts")
+    assert rendered.returncode == 0, rendered.stderr
+    assert "0 in / 0 out" in rendered.stdout and "24 in / Unavailable out" in rendered.stdout
+    assert len(script.requests) == 2
+
+
 @pytest.mark.parametrize("mode", ["enabled", "disabled", "streamed", "unsolicited"])
 def test_responses_verifier_synthesis_preserves_catalog_across_restart(tmp_path, mode):
     import llmcore
+
     import wairu
     from wairu.sessions.tool_outcomes import EXIT_TOOL_REJECTED
 

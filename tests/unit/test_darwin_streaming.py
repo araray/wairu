@@ -1673,6 +1673,29 @@ def _usage(prompt: int, completion: int, **kw: Any) -> Any:
 class TestUsageRecords:
     """2.7: PhaseUsage from cycle iterations → session usage records."""
 
+    @pytest.mark.parametrize(("shape", "counts", "details"), [
+        ({"prompt_tokens": 0, "completion_tokens": 0}, (0, 0), {}),
+        ({"prompt_tokens": 15}, (15, None), {}),
+        ({"completion_tokens": 0, "completion_tokens_details": {"reasoning_tokens": 0}},
+         (None, 0), {"reasoning_tokens": 0}),
+        ({"prompt_tokens": 15, "completion_tokens": 5}, (15, 5), {}),
+        ({"prompt_tokens": 15, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 0}},
+         (15, 5), {"cached_tokens": 0}),
+        ({"prompt_tokens": 15, "completion_tokens": 5, "total_tokens": 40}, (None, None), {}),
+        ({"total_tokens": 40}, (None, None), {"total_tokens": 40}),
+    ])
+    def test_attempt_observation_reopens_only_reported_counts(self, shape, counts, details):
+        from wairu.sessions.darwin_attempts import _attempt_fields
+        from wairu.sessions.darwin_stream import DarwinUsage
+
+        record = DarwinUsage().observe("openai", "unpriced-fixture", {"usage": shape})
+        saved = _attempt_fields(record)
+        assert (saved.get("prompt_tokens"), saved.get("completion_tokens")) == counts
+        for key in ("cached_tokens", "reasoning_tokens"):
+            assert saved.get(key) == details.get(key)
+        if "total_tokens" in details:
+            assert saved["total_tokens"] == details["total_tokens"]
+
     def test_attempt_summary_distinguishes_observed_zero_from_missing_token_counts(self):
         from wairu.sessions.darwin_stream import DarwinUsage
 

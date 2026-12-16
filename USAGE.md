@@ -9636,6 +9636,9 @@ a request whose outcome is still unknown. `--before ATTEMPT` uses the Darwin
 attempt number shown in the report. Find these IDs in `wairu turn list` or
 with Tab completion after `/usage turn`. These inspections read the saved
 journal offline and preserve the interrupted turn for explicit recovery.
+Input, output, and total each have their own coverage. A reply that supplied
+only input shows output as unavailable. An explicit zero is a measured value.
+The cost estimate uses a complete measured pair and the configured model card.
 
 With Darwin tracing enabled, `/trace latest` opens **Darwin iterations** in
 AVUI. A headless capture opened with `wairu trace show FILE --tree` includes

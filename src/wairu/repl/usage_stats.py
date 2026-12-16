@@ -1545,7 +1545,9 @@ def _format_darwin_observation(record) -> str:
         parts.append(format_elapsed_us(elapsed // 1000))
     if "prompt_tokens" in record or "completion_tokens" in record:
         parts.append(f"{_tokens(record.get('prompt_tokens'))} in / {_tokens(record.get('completion_tokens'))} out")
-    else:
+    if "total_tokens" in record and not {"prompt_tokens", "completion_tokens"} <= record.keys():
+        parts.append(f"{_tokens(record['total_tokens'])} tokens total")
+    elif not {"prompt_tokens", "completion_tokens"} & record.keys():
         parts.append("usage unavailable")
     if (fee := nonnegative_usd(record.get("reported_cost_usd"))) is not None:
         parts.append(f"${_money(fee)} USD provider fee")
@@ -1586,6 +1588,10 @@ def darwin_turn_usage_rows(report) -> Rows:
         count = coverage[direction]
         value = f"{usage[f'{direction}_tokens']:,} tokens" if count else "Unavailable"
         rows.append((f"Darwin · {direction}", f"{value} · {count:,}/{total:,} attempts observed"))
+    if "total" in coverage:
+        value, count = report["measured_total_tokens"], coverage["total"]
+        tokens = f"{value:,} tokens" if value is not None else "Unavailable"
+        rows.append(("Darwin · total", f"{tokens} · {count:,}/{total:,} attempts observed"))
     details = TokenDetails(
         tokens=Counter({key: item["tokens"] for key, item in report["token_details"].items()}),
         samples=Counter({key: item["samples"] for key, item in report["token_details"].items()}),

@@ -3,7 +3,7 @@
 from collections import Counter
 from itertools import islice
 
-from wairu.sessions.darwin_attempts import _attempt_fields
+from wairu.sessions.darwin_attempts import _attempt_fields, attempt_total_tokens
 from wairu.sessions.darwin_recording import (
     DARWIN_RECORDING,
     INTERACTIVE_DARWIN_RECORDING,
@@ -101,10 +101,14 @@ def _summary(recording):
         details.merge(TokenDetails.observed(row))
     coverage = {"input": sum("prompt_tokens" in row for row in records),
                 "output": sum("completion_tokens" in row for row in records)}
+    totals = [attempt_total_tokens(row) for row in records
+              if "total_tokens" in row or {"prompt_tokens", "completion_tokens"} <= row.keys()]
+    coverage["total"] = len(totals)
     return {
         "usage": recording.usage_summary(),
         "model_attempt_outcomes": dict(Counter(row["outcome"] for row in records)),
         "token_coverage": coverage,
+        "measured_total_tokens": sum(totals) if totals else None,
         "token_details": {key: {"tokens": details.tokens[key], "samples": samples}
                           for key, samples in details.samples.items()},
         "cache_read_input_tokens": details.cache_read_input,

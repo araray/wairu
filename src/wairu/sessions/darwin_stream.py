@@ -1011,22 +1011,37 @@ class DarwinUsage:
             **({"input_refusal": refusal} if refusal is not None else {}),
         }
         try:
-            from llmcore.agents.cognitive.phases.usage import extract_usage
-
-            if usage := extract_usage(response, provider, model):
-                record.update(usage.model_dump())
-        except Exception as exc:
-            logger.debug("Could not read Darwin provider usage (%s)", type(exc).__name__)
-        try:
-            from llmcore.sessions.usage_observation import observed_provider_usage
-
-            observed = observed_provider_usage(response, provider, default_currency=usage_currency)
-            if observed is not None and (fee := nonnegative_usd(observed.get("reported_cost_usd"))) is not None:
-                record["reported_cost_usd"] = fee
+            from llmcore.sessions import usage_observation
         except ImportError:
-            pass  # Older llmcore builds only expose phase estimates.
+            usage_observation = None
+        if usage_observation is not None:
+            observe = getattr(usage_observation, "observed_attempt_usage", usage_observation.observed_provider_usage)
+            if observed := observe(response, provider, default_currency=usage_currency):
+                record.update({key: value for key, value in observed.items() if key not in ("version", "upstream_provider")})
+                if "prompt_tokens" in observed and "completion_tokens" in observed:
+                    self._estimate_usage(record, provider, model, response)
         self.add(record)
         return record
+
+    @staticmethod
+    def _estimate_usage(record, provider, model, response):
+        try:
+            from llmcore.agents.cognitive.phases.usage import estimate_phase_usage_cost
+        except ImportError:
+            from llmcore.agents.cognitive.phases.usage import extract_usage
+
+            usage = extract_usage(response, provider, model)
+            if usage and all(getattr(usage, key) == record.get(key, 0) for key in (
+                "prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens",
+            )) and (not usage.cache_write_tokens or usage.cache_write_in_prompt == record.get("cache_write_in_prompt")):
+                record["cost"] = usage.cost
+            return
+        record["cost"] = estimate_phase_usage_cost(
+            provider, model, prompt_tokens=record["prompt_tokens"], completion_tokens=record["completion_tokens"],
+            cached_tokens=record.get("cached_tokens", 0), cache_write_tokens=record.get("cache_write_tokens", 0),
+            cache_write_in_prompt=record.get("cache_write_in_prompt"),
+            cache_write_12h_tokens=record.get("cache_write_12h_tokens"),
+        )
 
     async def save_attempts(self) -> None:
         writer = self.attempt_writer
@@ -1051,7 +1066,7 @@ class DarwinUsage:
             return
         self._tally.record_call(
             record["prompt_tokens"], record["completion_tokens"],
-            route=route, cost_usd=nonnegative_usd(record["cost"]),
+            route=route, cost_usd=nonnegative_usd(record.get("cost")),
         )
         self._tally.record_token_details(record, route=route)
 
