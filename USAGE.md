@@ -8116,6 +8116,13 @@ then `wairu council resume ID`. Wairu keeps sealed rounds and settled
 ballots, finishes the interrupted round, and follows the admitted
 round limit and stopping rules. Ballots still use the originally admitted routes.
 
+When an automatic Council has independent voters with pinned direct
+routes, resume can collect available ballots while another provider is
+unavailable. The JSON lists the affected seats in `deferred_voters` and
+exits with code 1. The round stays open. Restore the listed providers and
+resume the same ID to collect the outstanding ballots. AVUI shows the
+deferred seats in the incomplete memo.
+
 If `wairu council show ID` lists an unconfirmed request, use its
 `started_seq` and the report's `through_seq` to retry that one request.
 
