@@ -796,6 +796,9 @@ def main() -> int:
         "--llmcore-extra", action="append", choices=SOURCES["llmcore"].extras.split(","),
         help="llmcore extra to install (repeatable, defaults to openai)",
     )
+    github.add_argument(
+        "--index-evidence", action="store_true", help="Include the qualified Semantiscan source revision",
+    )
     verifier = commands.add_parser("verify", help="Verify wheel hashes and the exact lock")
     verifier.add_argument("bundle", type=Path)
     installer = commands.add_parser("install", help="Create and check a new environment offline")
@@ -812,9 +815,13 @@ def main() -> int:
     args = parser.parse_args()
     if args.action == "github-requirements":
         extras = ",".join(dict.fromkeys(args.llmcore_extra or ["openai"]))
-        for name in ("confy", "grimoire", "llmcore"):
+        names = ("confy", "grimoire", "llmcore")
+        if args.index_evidence:
+            names += ("semantiscan",)
+        for name in names:
             source = SOURCES[name]
-            requirement = f"{source.distribution}[{extras}]" if name == "llmcore" else source.distribution
+            distribution = source.distribution or name
+            requirement = f"{distribution}[{extras}]" if name == "llmcore" else distribution
             print(f"{requirement} @ git+https://github.com/araray/{name}.git@{source.ref}")
         return 0
 

@@ -313,11 +313,14 @@ def _probe(check: Callable[[], bool]) -> dict[str, str]:
         return {"status": "unavailable", "reason": type(exc).__name__}
 
 
-def preview_report(*, editable: bool = False) -> dict:
+def preview_report(*, editable: bool = False, index_evidence: bool = False) -> dict:
     packages = {}
     distributions = {}
     conflicts = {}
-    for name in EDITABLE_DISTRIBUTIONS if editable else DISTRIBUTIONS:
+    required = EDITABLE_DISTRIBUTIONS if editable else DISTRIBUTIONS
+    if editable and index_evidence:
+        required += ("semantiscan",)
+    for name in required:
         aliases = (name, f"namandu-{name}") if name in RENAMED_DISTRIBUTIONS else (name,)
         installed = {}
         for alias in aliases:
@@ -347,13 +350,16 @@ def preview_report(*, editable: bool = False) -> dict:
         "darwin_native_decision_resume": _darwin_native_decision_resume,
         "darwin_observe_resume": _darwin_observe_resume,
     }
+    if index_evidence or not editable:
+        checks.update(
+            exact_index_apis=_indexed_evidence,
+            indexed_opening_context=_indexed_opening_context,
+            persona_memory=_persona_memory,
+        )
     if not editable:
         checks.update(
             native_openai_sdk=_native_sdk,
             avui_workflow=_terminal,
-            exact_index_apis=_indexed_evidence,
-            indexed_opening_context=_indexed_opening_context,
-            persona_memory=_persona_memory,
             mcp_sdk=_mcp,
             acp_editor=_acp_editor,
             managed_docker=_managed_docker,
@@ -373,7 +379,9 @@ def preview_report(*, editable: bool = False) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--editable", action="store_true", help="Check the four-repository editable profile")
-    report = preview_report(editable=parser.parse_args().editable)
+    parser.add_argument("--index-evidence", action="store_true", help="Require Semantiscan in the editable profile")
+    args = parser.parse_args()
+    report = preview_report(editable=args.editable, index_evidence=args.index_evidence)
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if report["ready"] else 1
 

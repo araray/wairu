@@ -1,15 +1,6 @@
-# Per-PR CI pipeline for wairu.
-# Pattern follows semantiscan's ci.yml, simplified: no service containers,
-# no bandit. Lint plus a python-version test matrix.
-#
-# There is deliberately NO "full deps" leg: the [rag] extra resolves to
-# semantiscan, which is not published on PyPI (the "semantiscan" project
-# there is unrelated) and whose GitHub repository is not publicly
-# accessible at the time of writing. A leg that pip-installs ".[test,rag]"
-# fails resolution on every run. Re-add a full leg (and move the three
-# semantiscan/grimoire cross-repo smoke tests plus an importability guard
-# into it) once semantiscan is installable — published, or its repo made
-# public and installed from git like llmcore below.
+# The public test profile uses pinned ecosystem sources and exercises
+# indexed evidence, MCP and ACP. The private AVUI preview is qualified
+# through the offline wheelhouse.
 name: CI
 
 on:
@@ -55,18 +46,18 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      # Use the same ecosystem revisions as the qualified preview.
-      # The OpenAI SDK serves the loopback DeepSeek fixtures.
       - name: Install Wairu and qualified ecosystem dependencies
         run: |
-          python deploy/preview.py github-requirements > "$RUNNER_TEMP/wairu-requirements.txt"
-          python -m pip install -r "$RUNNER_TEMP/wairu-requirements.txt" -e ".[test]"
+          python deploy/preview.py github-requirements --index-evidence \
+            --llmcore-extra openai --llmcore-extra openrouter \
+            --llmcore-extra kimi --llmcore-extra anthropic > "$RUNNER_TEMP/wairu-requirements.txt"
+          python -m pip install -r "$RUNNER_TEMP/wairu-requirements.txt" -e ".[test,acp,index-evidence,mcp]"
           python -m pip check
 
       - name: Check editable runtime capabilities
         run: |
           python -c "import typer"
-          python -m wairu.preview_check --editable
+          python -m wairu.preview_check --editable --index-evidence
 
       - name: Version drift check (__version__ vs distribution metadata)
         run: |
@@ -83,8 +74,6 @@ jobs:
           print(f"wairu {meta}: __version__ matches distribution metadata")
           EOF
 
-      # The three Darwin smoke tests listed below use the Semantiscan extra.
-      #
       # Coverage ratchet: this exact invocation measured 76.404% total
       # coverage on 2026-07-05 with semantiscan/grimoire imports blocked,
       # so the floor is that rounded down to a whole percent. Raise the
@@ -99,9 +88,6 @@ jobs:
         run: |
           pytest tests/ -q -rs \
             --cov --cov-fail-under=76 \
-            --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_semantiscan_memory_backend_cross_repo_smoke" \
-            --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_wairu_darwin_semantiscan_memory_editable_smoke" \
-            --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_wairu_darwin_semantiscan_grimoire_combined_smoke" \
             | tee pytest-output.txt
 
       # Skips must be visible, and a skip caused by a missing hard dependency

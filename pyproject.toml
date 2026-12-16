@@ -87,6 +87,7 @@ dev = [
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.0.0",
     "pytest-mock>=3.10.0",
+    "websocket-client>=1.8,<2",
     "ruff>=0.1.0",
     "mypy>=1.0.0",
 ]
@@ -95,6 +96,7 @@ test = [
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.0.0",
     "pytest-mock>=3.10.0",
+    "websocket-client>=1.8,<2",
 ]
 all = [
     "wairu[rag,research,rpi,binary,mcp,acp,tui,dev]",

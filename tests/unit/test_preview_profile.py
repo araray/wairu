@@ -48,21 +48,26 @@ def test_preview_verify_binds_each_source_to_its_distribution(tmp_path, renamed)
 
 
 @pytest.mark.parametrize(
-    ("flags", "extras"),
+    ("flags", "extras", "index_evidence"),
     [
-        ([], "openai"),
-        (["--llmcore-extra", "sandbox-docker"], "sandbox-docker"),
+        ([], "openai", False),
+        (["--llmcore-extra", "sandbox-docker"], "sandbox-docker", False),
+        (["--index-evidence", "--llmcore-extra", "openai", "--llmcore-extra", "openrouter"],
+         "openai,openrouter", True),
     ],
 )
-def test_editable_github_requirements_use_the_preview_pins(monkeypatch, capsys, flags, extras):
+def test_editable_github_requirements_use_the_preview_pins(monkeypatch, capsys, flags, extras, index_evidence):
     monkeypatch.setattr(sys, "argv", ["preview.py", "github-requirements", *flags])
 
     assert preview.main() == 0
-    assert capsys.readouterr().out.splitlines() == [
+    expected = [
         f"namandu-confy @ git+https://github.com/araray/confy.git@{preview.SOURCES['confy'].ref}",
         f"namandu-grimoire @ git+https://github.com/araray/grimoire.git@{preview.SOURCES['grimoire'].ref}",
         f"namandu-llmcore[{extras}] @ git+https://github.com/araray/llmcore.git@{preview.SOURCES['llmcore'].ref}",
     ]
+    if index_evidence:
+        expected.append(f"semantiscan @ git+https://github.com/araray/semantiscan.git@{preview.SOURCES['semantiscan'].ref}")
+    assert capsys.readouterr().out.splitlines() == expected
 
 
 @pytest.fixture
