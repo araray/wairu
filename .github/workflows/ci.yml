@@ -80,13 +80,12 @@ jobs:
       # floor when coverage rises; never lower it to make CI pass. Bare
       # --cov picks up [tool.coverage.run] source from pyproject.toml.
       #
-      # -rs + tee: the skip report is captured for the skip-visibility guard
-      # below. shell: bash gives pipefail, so pytest failures still fail the
-      # step despite the pipe.
+      # Keep failing test IDs, skips and slow tests in the same CI log.
+      # Bash pipefail preserves pytest's exit status through tee.
       - name: Run tests
         shell: bash
         run: |
-          pytest tests/ -q -rs \
+          pytest tests/ -q -r fEs --durations=15 \
             --cov --cov-fail-under=76 \
             | tee pytest-output.txt
 
