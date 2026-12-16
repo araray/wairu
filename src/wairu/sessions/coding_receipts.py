@@ -177,6 +177,7 @@ from wairu.sessions.required_edits import (
     required_edits_report,
     valid_edit_paths,
     valid_required_edit_completion,
+    validate_final_check_edits,
     validate_verifier_edit_observation,
     verifier_edit_plan,
 )
@@ -847,6 +848,11 @@ class CodingReceipts(JournalWriter):
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
+            if "observe_required_check_edits" in body and (
+                body["observe_required_check_edits"] is not True or self.stream_category != "coding"
+                or not body.get("required_check")
+            ):
+                raise ValueError("Native verifier observations require a recorded required check")
             if "required_edit_version" in body and ("required_edit_paths" not in body
                     or type(body["required_edit_version"]) is not int
                     or body["required_edit_version"] not in (REQUIRED_EDIT_VERSION, *REQUIRED_EDIT_VERIFIER_VERSIONS)
@@ -3167,7 +3173,11 @@ class CodingReceipts(JournalWriter):
             self._check_question_boundary(body)
             if self.response_schema:
                 self._check_structured_result(body)
-            if body.get("required_check") != required_check_report(self):
+            observations = body.get("required_check_final_inputs")
+            if "required_check_final_inputs" in body and not isinstance(observations, list):
+                raise ValueError("Closing verifier observations must be a list")
+            check = validate_final_check_edits(self, required_check_report(self), observations)
+            if body.get("required_check") != check:
                 raise ValueError("The required check outcome differs from its shell receipt")
             if not valid_required_edit_completion(self, body):
                 raise ValueError("The required edits differ from the settled file receipts or closing observations")
@@ -3219,7 +3229,7 @@ class CodingReceipts(JournalWriter):
             reached = body.get("tool_round_limit_reached")
             if (reached is not None and type(reached) is not int) or reached != self.tool_round_limit_reached:
                 raise ValueError("The closed result differs from the recorded tool round limit")
-            marker = verified_completion_evidence(self)
+            marker = verified_completion_evidence(self) if check and check["status"] == "passed" else None
             saved_marker = body.get("verified_completion")
             if saved_marker is not None and (truncated
                     or (body.get("response_validation") or {}).get("reason") is not None):

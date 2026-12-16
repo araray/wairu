@@ -14,15 +14,18 @@ REQUIRED_EDIT_VERIFIER_VERSIONS = (REQUIRED_EDIT_CHECK_INPUTS_VERSION, REQUIRED_
 _LOCAL_FILE_TOOLS = frozenset({"patch_file", "edit_file", "write_file", PATCH_FILES})
 
 
-def valid_edit_paths(paths):
+def _valid_edit_path(path):
     return (
-        isinstance(paths, list) and 1 <= len(paths) <= MAX_FILES
-        and all(isinstance(path, str) and path.isprintable() and path not in {"", "."}
-                and "\\" not in path and not PurePosixPath(path).is_absolute()
-                and PurePosixPath(path).as_posix() == path
-                and not {".git", ".wairu", ".."} & set(PurePosixPath(path).parts) for path in paths)
-        and len(set(paths)) == len(paths)
+        isinstance(path, str) and path.isprintable() and path not in {"", "."}
+        and "\\" not in path and not PurePosixPath(path).is_absolute()
+        and PurePosixPath(path).as_posix() == path
+        and not {".git", ".wairu", ".."} & set(PurePosixPath(path).parts)
     )
+
+
+def valid_edit_paths(paths):
+    return (isinstance(paths, list) and 1 <= len(paths) <= MAX_FILES
+            and all(map(_valid_edit_path, paths)) and len(set(paths)) == len(paths))
 
 
 def prepare_edit_paths(workspace, paths):
@@ -148,7 +151,8 @@ def valid_required_edit_completion(turn, body):
 
 def observes_verifier_edits(turn, kind, body):
     """Bind the required check to the approved edits it could have verified."""
-    if turn.opened.get("required_edit_version") not in REQUIRED_EDIT_VERIFIER_VERSIONS:
+    if (not turn.opened.get("observe_required_check_edits")
+            and turn.opened.get("required_edit_version") not in REQUIRED_EDIT_VERIFIER_VERSIONS):
         return False
     step = body.get("step")
     if kind == "tool.result":
@@ -163,19 +167,34 @@ def observes_verifier_edits(turn, kind, body):
 
     wire_id = body["call_id"]
     key = turn.call_key(step, wire_id)
-    return turn.approvals.get(key, {}).get("approved") is True and any(
+    if turn.approvals.get(key, {}).get("approved") is not True or not any(
         call["id"] == wire_id and matches_required_check_call(turn, step, call)
         for call in turn.steps.get(step, {}).get("calls", ())
-    )
+    ):
+        return False
+    return bool(turn.opened.get("required_edit_paths") or verifier_edit_images(turn))
+
+
+def verifier_edit_images(turn):
+    """Select declared edits, or all latest approved native workspace images."""
+    if paths := turn.opened.get("required_edit_paths"):
+        return _net_edits(turn, paths)
+    root = Path(turn.workspace)
+    images = {}
+    for image, sequence, size in native_edit_images(turn):
+        path = Path(image["path"])
+        if path.is_relative_to(root) and _valid_edit_path(relative := path.relative_to(root).as_posix()):
+            images[relative] = image, sequence, size
+    return images
 
 
 def observe_verifier_edits(turn):
-    return _observe_edit_images(_net_edits(turn, turn.opened["required_edit_paths"]))
+    return _observe_edit_images(verifier_edit_images(turn))
 
 
 def verifier_edit_plan(turn):
     """Freeze just the file images and result sequences the supervisor must observe."""
-    return verifier_edit_plan_for_images(_net_edits(turn, turn.opened["required_edit_paths"]))
+    return verifier_edit_plan_for_images(verifier_edit_images(turn))
 
 
 def verifier_edit_plan_for_images(net_edits):
@@ -200,11 +219,12 @@ def observe_verifier_edit_plan(workspace, plan):
     """Observe a queued verifier's images without consulting the current turn."""
     root = Path(workspace)
     fields = {"path", "result_sequence", "before", "after", "mode", "post_mode", "size"}
-    if not isinstance(plan, list) or len(plan) > MAX_FILES or any(
+    if not isinstance(plan, list) or any(
         not isinstance(row, dict) or row.keys() != fields for row in plan
     ):
         raise ValueError("Invalid approved verifier edit plan")
-    if plan and not valid_edit_paths([row["path"] for row in plan]):
+    paths = [row["path"] for row in plan]
+    if not all(map(_valid_edit_path, paths)) or len(set(paths)) != len(paths):
         raise ValueError("Invalid approved verifier edit paths")
     edits = {}
     for row in plan:
@@ -223,7 +243,7 @@ def observe_verifier_edit_plan(workspace, plan):
 
 def validate_verifier_edit_observation(turn, kind, body):
     if observes_verifier_edits(turn, kind, body):
-        net_edits = _net_edits(turn, turn.opened["required_edit_paths"])
+        net_edits = verifier_edit_images(turn)
         if not _valid_edit_observations(net_edits, body.get("required_edit_inputs")):
             raise ValueError("Invalid required edit observations for a verifier")
         if kind == "tool.result":
@@ -240,6 +260,35 @@ def validate_verifier_edit_observation(turn, kind, body):
         raise ValueError("Required edit observations need an admitted verifier")
     if "supervisor_edit_inputs" in body:
         raise ValueError("Supervisor edit observations need a bound verifier job")
+
+
+def final_check_edit_images(turn, report):
+    """Use the same native images as the passing verifier when closing the turn."""
+    if not turn.opened.get("observe_required_check_edits") or not report or report["status"] != "passed":
+        return {}
+    sequence = report["result_sequence"]
+    if not any(
+        turn.result_sequences[key] == sequence and "required_edit_inputs" in row for key, row in turn.results.items()
+    ):
+        return {}
+    return verifier_edit_images(turn)
+
+
+def observe_final_check_edits(turn, report):
+    images = final_check_edit_images(turn, report)
+    return _observe_edit_images(images) if images else None
+
+
+def validate_final_check_edits(turn, report, observations):
+    images = final_check_edit_images(turn, report)
+    if not images and observations is None:
+        return report
+    if not images or not _valid_edit_observations(images, observations):
+        raise ValueError("The closing verifier observations differ from its native edit receipts")
+    paths = [row["path"] for row in observations if row["state"] != "after"]
+    if paths:
+        return {**report, "status": "superseded", "unconfirmed_edit_inputs": paths}
+    return report
 
 
 def edit_requirement(paths):

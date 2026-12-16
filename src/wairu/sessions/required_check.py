@@ -168,7 +168,8 @@ CHECKPOINT_READINESS_FIELDS = frozenset({"ready_after", "ready_files"})
 READY_CHECKPOINT_FIELDS = CHECKPOINT_READINESS_FIELDS | {"independent"}
 RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "checkpoints", "finish_after_check",
                          "required_check_tail_lines", "required_check_timeout", "reserved_check_guidance",
-                         "verifier_only_run_command", "supervise_required_check", "keep_verifier_attached")
+                         "verifier_only_run_command", "supervise_required_check", "keep_verifier_attached",
+                         "observe_required_check_edits")
 
 
 @dataclass(frozen=True, slots=True)
@@ -558,6 +559,9 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     command = turn.opened.get("required_check")
     if command is None:
         return None
+    if closed := getattr(turn, "closed", None):
+        if "required_check_final_inputs" in closed:
+            return dict(closed["required_check"])
     report = {"command_sha256": contract_digest({"command": command}), "status": "pending" if pending else "missing"}
     tail_lines = turn.opened.get("required_check_tail_lines")
     if tail_lines is not None:
@@ -741,7 +745,10 @@ def _shell_check_result(turn, step, key, *, detect_stale):
         ]
         observed_paths = set().union(*observations)
         unconfirmed = []
-        for path in turn.opened.get("required_edit_paths", ()):
+        paths = turn.opened.get("required_edit_paths")
+        if paths is None and turn.opened.get("observe_required_check_edits"):
+            paths = list(dict.fromkeys(path for phase in observations for path in phase))
+        for path in paths or ():
             if path in observed_paths:
                 observed = {phase.get(path) for phase in observations}
                 if len(observed) != 1 or None in observed or next(iter(observed))[1] != "after":

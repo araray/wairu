@@ -5585,7 +5585,8 @@ class ToolDispatcher:
                 and (check := required_check_report(receipts, pending=True))
                 and check.get("step") == _round
             ):
-                if (receipts.opened.get("required_edit_version") == REQUIRED_EDIT_CHECK_GUIDANCE_VERSION
+                if ((receipts.opened.get("observe_required_check_edits")
+                     or receipts.opened.get("required_edit_version") == REQUIRED_EDIT_CHECK_GUIDANCE_VERSION)
                         and (paths := check.get("unconfirmed_edit_inputs"))):
                     continuation += (
                         f"\n\nThe shell exited with code 0 while approved edits were unconfirmed for {json.dumps(paths)}. "

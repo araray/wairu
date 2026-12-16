@@ -1507,6 +1507,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                         assert f"{runner} {scope} in stdout · 1 total · 0 passed · 1 failed" in last.content
                     assert f"{runner} reported failures with shell exit 0" in context[-1].content
                     return {"message": {"role": "assistant", "content": "The required check remains incomplete."}}
+                if finish_case == "superseded":
+                    if any("approved edits were unconfirmed" in (row.content or "") for row in context):
+                        append_line("superseded-feedback", "unconfirmed approved edits")
+                    return {"message": {"role": "assistant", "content": "The required check no longer covers this edit."}}
                 if finish_case:
                     assert not tools
                     if "The previous tools-disabled request returned no assistant text" in context[-1].content:
@@ -5943,6 +5947,49 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+@pytest.mark.parametrize(("cut", "observe"), [
+    ("shell-before-receipt", True),
+    ("check-result", True),
+    ("check-result", False),
+])
+def test_required_check_cannot_deliver_a_changed_implicitly_tracked_edit(workspace, cut, observe):
+    from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
+
+    (workspace / "finish-after-check").write_text("passed")
+    profile = workspace / "fixture.toml"
+    original = profile.read_text() + "\n[wairu.protocol]\nfinish_after_check=true\n"
+    profile.write_text(original + f"observe_required_check_edits={'true' if observe else 'false'}\n")
+    flags = ["--require-check", shlex.join([sys.executable, "verify.py"]), "--reserve-check-round", "--max-tool-rounds", "8"]
+    turn = interrupted(workspace, cut, launch_options=flags)
+    assert "required_edit_paths" not in turn.opened
+    assert (workspace / "checks").read_text() == "file checked\n"
+    target = workspace / "answer.py"
+    target.write_text("value = 3\n")
+    profile.write_text(original + f"observe_required_check_edits={'false' if observe else 'true'}\n")
+    if cut == "shell-before-receipt":
+        (workspace / "finish-after-check").write_text("superseded")
+
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == (EXIT_REQUIRED_CHECK_FAILED if observe else 0), (result, stderr)
+    check = result["required_check"]
+    assert check["status"] == ("superseded" if observe else "passed") and check["exit_code"] == 0
+    if observe:
+        assert check["unconfirmed_edit_inputs"] == ["answer.py"]
+    if cut == "check-result" and observe:
+        [observation] = result["required_check_final_inputs"]
+        assert observation["path"] == "answer.py" and observation["state"] == "diverged"
+    else:
+        assert "required_check_final_inputs" not in result
+    if cut == "shell-before-receipt":
+        assert (workspace / "superseded-feedback").read_text().splitlines()
+    assert target.read_text() == "value = 3\n" and (workspace / "checks").read_text() == "file checked\n"
+    requests = (workspace / "requests").read_text()
+    target.write_text("value = 2\n")
+    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
+    assert (workspace / "requests").read_text() == requests
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
 @pytest.mark.parametrize("mode", ["default-settled", "default-queued", "opt-out"])
 def test_required_check_recovery_freezes_its_supervision_at_opening(workspace, mode):
     from wairu.sessions.process_jobs import ProcessJobs
@@ -6017,7 +6064,9 @@ def test_supervised_lite_verifier_refuses_a_zero_exit_with_lost_output(workspace
 def test_resume_launches_the_original_queued_verifier_after_a_host_crash(workspace, monkeypatch, cut):
     import time
 
+    from wairu.sessions.journal import contract_digest
     from wairu.sessions.process_jobs import ProcessJobs, START_GRACE
+    from wairu.sessions.required_edits import verifier_edit_plan
 
     (workspace / "finish-after-check").write_text("passed")
     with (workspace / "fixture.toml").open("a") as config:
@@ -6035,7 +6084,8 @@ def test_resume_launches_the_original_queued_verifier_after_a_host_crash(workspa
     assert not (workspace / "checks").exists()
     starts = [body["proof"] for body in turn.effects.values()
               if "foreground_job" in (body.get("proof") or {})]
-    assert starts == ([] if cut == "foreground-before-effect" else [{"foreground_job": job}])
+    expected = {"foreground_job": job, "verifier_edit_plan_sha256": contract_digest(verifier_edit_plan(turn))}
+    assert starts == ([] if cut == "foreground-before-effect" else [expected])
 
     # The launcher may have been down longer than the original startup window.
     with jobs.journal.transaction(write=True) as db:

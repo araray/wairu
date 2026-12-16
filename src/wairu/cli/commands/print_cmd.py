@@ -115,7 +115,13 @@ from wairu.sessions.headless_prompt import (
 )
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
-from wairu.sessions.required_edits import REQUIRED_EDIT_CHECK_GUIDANCE_VERSION, REQUIRED_EDIT_VERSION, required_edit_completion
+from wairu.sessions.required_edits import (
+    REQUIRED_EDIT_CHECK_GUIDANCE_VERSION,
+    REQUIRED_EDIT_VERSION,
+    observe_final_check_edits,
+    required_edit_completion,
+    validate_final_check_edits,
+)
 from wairu.sessions.required_check import (
     EXIT_REQUIRED_CHECK_FAILED,
     HEADLESS_BEFORE_COMPLETION_TURN_VERSIONS,
@@ -545,6 +551,13 @@ def print_command(
             check_fields["required_check_tail_lines"] = check_tail_lines
         if check_timeout is not None and resume_turn is None:
             check_fields["required_check_timeout"] = check_timeout
+        if record_turn and resume_turn is None and require_check is not None:
+            settings = protocol_section if isinstance(protocol_section, dict) else {}
+            observe_edits = settings.get("observe_required_check_edits", True)
+            if type(observe_edits) is not bool:
+                raise ValueError("[wairu.protocol] observe_required_check_edits must be true or false.")
+            if observe_edits:
+                check_fields["observe_required_check_edits"] = True
         new_direct_turn = record_turn and resume_turn is None and budget is None
         output_limit = max_output_tokens_from_config(protocol_section) if new_direct_turn else None
         reasoning_tokens = reasoning_tokens_from_config(protocol_section, output_limit) if new_direct_turn else 0
@@ -2232,6 +2245,14 @@ async def _record_headless_result(receipts, payload):
     if receipts.pool_name:
         payload["pool"] = receipts.pool_name
     if check := required_check_report(receipts):
+        observations = await asyncio.to_thread(observe_final_check_edits, receipts, check)
+        if observations is not None:
+            payload["required_check_final_inputs"] = observations
+            check = validate_final_check_edits(receipts, check, observations)
+            if check["status"] != "passed" and payload.pop("verified_completion", None):
+                reason = receipts.tool_stall.get("reason", TOOL_STALLED)
+                final_step = receipts.steps[max(receipts.steps)]
+                payload["response"] = stalled_tool_response(reason, final_step["text"])
         payload["required_check"] = check
         item = receipts.opened.get("spec_workflow_scope", {}).get("verification_item", {})
         if item.get("completion_freshness") is True:
