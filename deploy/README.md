@@ -101,6 +101,18 @@ distribution names. A failed dependency check restores the prior installation.
 `install BUNDLE ENV` creates a new environment at the selected path.
 `use BUNDLE PROFILE` selects an offline release under an explicit profile path.
 
+Build long-running test environments independently from the verified
+wheelhouse. A writable overlay backed by the daily environment can lose
+package files when the daily environment is upgraded. On Linux, test runners
+can bind the independently installed tree read-only at the virtual environment
+path used by the launchers.
+
+Run `verify-existing BUNDLE ENV` before and after a test run to compare
+the installed project wheels and launchers with the bundle. The command
+exits with an error naming any distribution it cannot verify and leaves the
+environment untouched. Run the dependency check and capability probes
+separately when qualifying an installation.
+
 The preview checks the bundled council verifier role, guarded llmcore APIs,
 saved tool stream cutoffs, OpenRouter usage trailers, request observers, the
 AVUI workflow client, indexed evidence and MCP. It also negotiates an ACP v1

@@ -414,6 +414,22 @@ def _sources_to_reinstall(bundle: Path, destination: Path, manifest: dict) -> li
     ]
 
 
+def verify_existing(bundle: Path, destination: Path) -> dict:
+    """Compare the installed project wheels to a bundle without changing the environment."""
+    if not (destination / "pyvenv.cfg").is_file():
+        raise ValueError("Select an existing preview virtual environment")
+    manifest = verify(bundle)
+    _check_interpreter(_python(destination), manifest)
+    mismatches = _sources_to_reinstall(bundle, destination, manifest)
+    if mismatches:
+        raise ValueError(f"Installed source wheels differ from the bundle: {', '.join(mismatches)}")
+    return {
+        "environment": str(destination),
+        "sources": manifest["sources"],
+        "source_distributions": _source_distributions(manifest["sources"]),
+    }
+
+
 def _save_installation(destination: Path, snapshot: Path, entries: list[str]) -> None:
     snapshot.mkdir(mode=0o700)
     original = snapshot / "original"
@@ -933,6 +949,11 @@ def main() -> int:
     )
     verifier = commands.add_parser("verify", help="Verify wheel hashes and the exact lock")
     verifier.add_argument("bundle", type=Path)
+    installed_verifier = commands.add_parser(
+        "verify-existing", help="Verify installed project files and launchers against the bundle"
+    )
+    installed_verifier.add_argument("bundle", type=Path)
+    installed_verifier.add_argument("destination", type=Path, nargs="?", default=LOCAL_ENVIRONMENT)
     installer = commands.add_parser("install", help="Create and check a new environment offline")
     installer.add_argument("bundle", type=Path)
     installer.add_argument("destination", type=Path)
@@ -971,6 +992,8 @@ def main() -> int:
             result = install(bundle, args.destination.absolute(), args.python)
         elif args.action == "install-existing":
             result = install_existing(bundle, args.destination.absolute())
+        elif args.action == "verify-existing":
+            result = verify_existing(bundle, args.destination.absolute())
         elif args.action == "use":
             result = use(bundle, args.profile.absolute(), args.python)
         else:

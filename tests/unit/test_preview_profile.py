@@ -313,7 +313,8 @@ def test_existing_upgrade_restores_packages_after_failure(existing_environment, 
 
 
 @pytest.mark.parametrize("change", [
-    None, "new-wheel", "edited-file", "extra-module", "missing-record", "launcher", "relocated-data",
+    None, "new-wheel", "edited-file", "missing-nested-file", "extra-module", "missing-record", "launcher",
+    "relocated-data",
 ])
 def test_upgrade_refreshes_only_unproven_source_wheels(existing_environment, tmp_path, monkeypatch, change):
     environment, library, _, _ = existing_environment
@@ -331,6 +332,7 @@ def test_upgrade_refreshes_only_unproven_source_wheels(existing_environment, tmp
         launch_hash = base64.urlsafe_b64encode(hashlib.sha256(launcher.read_bytes()).digest()).decode().rstrip("=")
         entries = {
             module: b"ORIGINAL = True\n",
+            f"{name}/agents/loop.py": b"CHECKPOINT = 1\n",
             f"{info}/METADATA": f"Name: {name}\nVersion: 1\n".encode(),
             f"{info}/entry_points.txt": f"[console_scripts]\n{entry} = {name}:main\n".encode(),
         }
@@ -341,13 +343,15 @@ def test_upgrade_refreshes_only_unproven_source_wheels(existing_environment, tmp
         ])
         for path, data in entries.items():
             destination = library / path
-            destination.parent.mkdir(exist_ok=True)
+            destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(data)
         if name == "wairu":
             if change == "new-wheel":
                 entries[module] = b"ORIGINAL = None\n"
             elif change == "edited-file":
                 (library / module).write_bytes(b"ORIGINAL = None\n")
+            elif change == "missing-nested-file":
+                (library / name / "agents" / "loop.py").unlink()
             elif change == "extra-module":
                 (library / "extra.py").write_bytes(b"")
                 record += "\nextra.py,,0"
@@ -373,6 +377,12 @@ def test_upgrade_refreshes_only_unproven_source_wheels(existing_environment, tmp
     monkeypatch.setattr(preview, "_uv", lambda *args, **_: calls.append(args))
     monkeypatch.setattr(preview, "_qualify", lambda *_: {"ready": True})
     refreshed = ["wairu"] if change else []
+    if change:
+        with pytest.raises(ValueError, match="Installed source wheels differ from the bundle: wairu"):
+            preview.verify_existing(tmp_path, environment)
+    else:
+        assert preview.verify_existing(tmp_path, environment)["sources"] == sources
+    assert not calls
     assert preview.install_existing(tmp_path, environment) == {"ready": True, "source_refresh": refreshed}
     [args] = calls
     assert [args[i + 1] for i, arg in enumerate(args) if arg == "--reinstall-package"] == refreshed
