@@ -271,7 +271,7 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
             peer.send(b"/s\r")
             peer.terminal("Activity · Waiting for approval · /allow 1 or /deny 1".encode())
             peer.send(b"/usage last\r")
-            peer.terminal("Recorded input / output · 20 / 5 tokens · 25 total".encode())
+            peer.visible("Usage", "Recorded input / output · 20 / 5 tokens · 25 total")
             peer.send(b"/usage run\r")
             verify_budget_line(peer, waiting=False)
             assert len(model.requests) == 1 and source.read_text() == fixture.ORIGINAL
@@ -289,9 +289,11 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
             peer.send(b"\r")
             peer.terminal(b"/allow 1")
             peer.send(b"/usage last\r")
-            peer.terminal("Saved model steps · 1 record · 1 provider-reported".encode())
-            peer.terminal("Recorded input / output · 20 / 5 tokens · 25 total".encode())
-            peer.terminal(f"Turn spending · USD · {format_usd(balance['settled'])} settled".encode())
+            peer.visible(
+                "Usage", "Saved model steps · 1 record · 1 provider-reported",
+                "Recorded input / output · 20 / 5 tokens · 25 total",
+                f"Turn spending · USD · {format_usd(balance['settled'])} settled",
+            )
             peer.send(b"/usage last --attempts\r")
             peer.visible(
                 "Step 1",
@@ -305,8 +307,7 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
             peer.terminal(draft)
             assert len(model.requests) == 2
             peer.send(b"\x01/usage last\r")
-            peer.terminal("Saved model steps · 2 records · 2 provider-reported".encode())
-            peer.terminal("40 / 10 tokens · 50 total".encode())
+            peer.visible("Usage", "Saved model steps · 2 records · 2 provider-reported", "40 / 10 tokens · 50 total")
             saved = read_turn_usage(ledger.journal, str(workspace), turn["id"])
             assert saved["closed"] is True
             wall = saved["wall_timing"]

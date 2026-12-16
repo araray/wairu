@@ -4454,6 +4454,8 @@ class WairuAvui:
                 if token == "usage" and args.strip().casefold() == "last":
                     spending = ("Current recorded turn", "Saved model steps")
                     hold_prefix = "Turn · "
+                    if "Turn spending · USD" in labels:
+                        lines_visible = 9
                 else:
                     spending = ("Workspace spending · USD",)
                     hold_prefix = "Workspace · "
