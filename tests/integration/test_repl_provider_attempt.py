@@ -110,6 +110,8 @@ def test_installed_avui_replaces_a_rejected_session_key_and_resends_the_recorded
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
 
+    from wairu.sessions.coding_receipts import CodingReceipts
+
     sent = []
     rejected, replacement_key = "fixture-rejected-key", "fixture-replacement-key"
 
@@ -162,13 +164,18 @@ def test_installed_avui_replaces_a_rejected_session_key_and_resends_the_recorded
             peer.terminal(b"Enter sends")
             peer.send(b"/resume-turn\r")
             assert peer.terminal(b"The saved request succeeded.", b"provider_retry_changed") == b"The saved request succeeded."
-            peer.send(b"/quit\r")
+            peer.send(b"/quit --after-turn\r")
             assert peer.process.wait(timeout=10) == 0
     assert sent == [f"Bearer {rejected}", f"Bearer {replacement_key}"]
     first, second = script.requests
     assert first["body"] == second["body"] and not script.failures
     assert profile.read_bytes() == original
     assert all(key.encode() not in log.read_bytes() for key in (rejected, replacement_key))
+    journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+    [stream] = journal.streams(str(tmp_path), "coding")
+    turn = CodingReceipts(journal, str(tmp_path), stream["id"], parent="owner")
+    turn.load()
+    assert turn.closed and turn.closed["response"] == "The saved request succeeded."
 
 
 async def _browser_authorizes_timeout(tmp_path, entry, env, profile, turn):
