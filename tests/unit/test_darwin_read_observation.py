@@ -35,7 +35,7 @@ def observation(monkeypatch):
     call = ToolCall(id="native-read", name="read_file_lines", arguments={"path": "source.txt"})
     act = ActResumeCheckpoint(session_id="origin", iteration=1, action=call)
     monkeypatch.setattr(ActResumeCheckpoint, "capture", lambda state: act)
-    recording = SimpleNamespace(session_id="origin", checkpoint=AsyncMock())
+    recording = SimpleNamespace(session_id="origin", extra={}, checkpoint=AsyncMock())
     writer = DarwinReadObservation(recording, 64, {}, lambda row: approval_evidence_allowed(None, row))
     state = SimpleNamespace(to_resume_snapshot=lambda **_: {"metrics": {"total_tool_calls": 3}})
     return writer, recording, state, call
@@ -57,6 +57,22 @@ async def test_saved_read_validates_identity_digest_and_reader_scope(observation
         writer.load(saved, {"read_file_ranges"})
     with pytest.raises(ValueError, match="integrity"):
         writer.load({**saved, "result": {**saved["result"], "content": "Other page"}}, {call.name})
+
+
+@pytest.mark.asyncio
+async def test_saved_search_requires_the_admitted_search_policy(observation, monkeypatch):
+    writer, recording, state, _ = observation
+    call = ToolCall(id="native-search", name="grep", arguments={"pattern": "page"})
+    act = ActResumeCheckpoint(session_id="origin", iteration=1, action=call)
+    monkeypatch.setattr(ActResumeCheckpoint, "capture", lambda state: act)
+    result = ToolResult(tool_call_id=call.id, content="Original match")
+    enabled = DarwinReadObservation(recording, 64, {}, lambda _: True, workspace_searches=True)
+
+    assert await enabled.save(state, call, result)
+    saved = recording.checkpoint.await_args.kwargs["extra"][READ_OBSERVATION]
+    assert enabled.load(saved, {"grep"}).result == result
+    with pytest.raises(ValueError, match="admitted reader"):
+        writer.load(saved, {"grep"})
 
 
 @pytest.mark.asyncio
