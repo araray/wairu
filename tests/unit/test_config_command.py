@@ -124,7 +124,7 @@ class TestLoadToml:
     def test_load_invalid_toml_raises(self, tmp_path):
         f = tmp_path / "bad.toml"
         f.write_text("this is [not valid toml {{{\n")
-        with pytest.raises(ConfigurationError, match="Failed to parse"):
+        with pytest.raises(ConfigurationError, match="Syntax error"):
             _load_toml(f)
 
 
@@ -213,7 +213,7 @@ class TestConfigValidate:
 
         captured = capsys.readouterr()
         assert "WARN" in captured.out
-        assert "wairu.default_provider does not name a configured provider instance" in captured.out
+        assert "Unknown provider instance for wairu.default_provider." in captured.out
 
     def test_validate_catches_syntax_error(self, tmp_path, capsys):
         """TOML syntax error is reported."""

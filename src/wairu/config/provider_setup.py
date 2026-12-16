@@ -411,13 +411,13 @@ async def _change_provider_profile(session, name, action, change, *args, apply):
         raise ValueError("Could not write the active TOML config profile.") from None
     result = f"{action} provider {name} in {profile}."
     if not apply:
-        return result + " Use /reload to apply the settings in this conversation.", False
+        return result + "\nUse /reload to apply the settings in this conversation.", False
     try:
         await session.start_fresh_conversation(reloading=True)
     except ValueError as exc:
-        return f"{result} {exc}", False
+        return f"{result}\n{exc}", False
     except (OSError, sqlite3.Error):
-        return result + " Could not reopen the conversation. Use /reload to retry.", False
+        return result + "\nCould not reopen the conversation.\nUse /reload to retry.", False
     return result, True
 
 

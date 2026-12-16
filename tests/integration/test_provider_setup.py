@@ -462,8 +462,8 @@ def test_installed_config_validation_uses_the_provider_inventory_and_hides_inval
     base = "http://127.0.0.1:1"
     env, _ = replacement.configure("wairu", tmp_path, base)
     env["LLMCORE_PROVIDERS__OPENROUTER__API_KEY"] = "fixture-key-from-config-env"
-    profile = tmp_path / "wairu.toml"
-    valid = profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"') + (
+    profile = tmp_path / "profile [fixture].toml"
+    valid = (tmp_path / "wairu.toml").read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"') + (
         '\n[wairu]\ndefault_provider="fixture-gateway"\n'
         f'[providers.fixture-gateway]\ntype="vllm"\nbase_url="{base}/v1"\ndefault_model="group/chat"\n'
     )
@@ -479,7 +479,7 @@ def test_installed_config_validation_uses_the_provider_inventory_and_hides_inval
     assert all(value not in result.stdout + result.stderr for value in private_values)
 
     result = validate(valid.replace('default_provider="fixture-gateway"', 'default_provider="missing-gateway"'))
-    assert result.returncode == 0 and "wairu.default_provider does not name a configured provider instance" in result.stdout
+    assert result.returncode == 0 and "Unknown provider instance for wairu.default_provider." in result.stdout
 
     misplaced_key = "fixture-key-misplaced-in-logging-level"
     result = validate(valid + f'\n[logging]\nlevel=["{misplaced_key}"]\n')
@@ -488,9 +488,10 @@ def test_installed_config_validation_uses_the_provider_inventory_and_hides_inval
     assert misplaced_key not in result.stdout + result.stderr
 
     malformed_key = "fixture-key-misplaced-in-table-name"
+    env["COLUMNS"] = "56"
     result = validate(valid + f'\n["{malformed_key}"]\n["{malformed_key}"]\n')
     assert result.returncode == 1 and "Syntax error" in result.stdout
-    assert "at line" in result.stdout
+    assert "at line" in result.stdout and "[fixture].toml" in result.stdout
     logs = (Path(env["HOME"]) / ".local/share/wairu/logs/wairu.log").read_text()
     assert all(key not in result.stdout + result.stderr + logs
                for key in (*private_values, misplaced_key, malformed_key))

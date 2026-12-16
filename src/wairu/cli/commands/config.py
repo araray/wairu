@@ -342,6 +342,7 @@ def _validate_config(cli_config: Optional[Path]) -> int:
     readable = True
 
     for label, path in paths_to_check:
+        display_path = escape(str(path))
         errors: list[str] = []
         warnings: list[str] = []
 
@@ -349,8 +350,8 @@ def _validate_config(cli_config: Optional[Path]) -> int:
         try:
             data = _load_toml(path)
         except ConfigurationError as e:
-            console.print(f"  [red]✗ {label}[/red] ({path})")
-            console.print(Text(f"    Syntax error: {e}\n", style="red"))
+            console.print(f"  [red]✗ {label}[/red] ({display_path})")
+            console.print(Text(f"    {e}\n", style="red"))
             readable = False
             total_errors += 1
             continue
@@ -376,7 +377,7 @@ def _validate_config(cli_config: Optional[Path]) -> int:
 
         # Step 3: Report
         status = "[green]✓[/green]" if not errors else "[red]✗[/red]"
-        console.print(f"  {status} [bold]{label}[/bold] ({path})")
+        console.print(f"  {status} [bold]{label}[/bold] ({display_path})")
 
         for e in errors:
             console.print(f"    [red]ERROR:[/red] {e}")
@@ -399,8 +400,8 @@ def _validate_config(cli_config: Optional[Path]) -> int:
             _, provider = snapshot.lookup((section, "default_provider"))
             if isinstance(provider, str) and provider and provider_instance_name(provider) not in providers:
                 console.print(Text(
-                    f"    WARN: {section}.default_provider does not name a configured provider instance. "
-                    "Check [providers.INSTANCE] and its adapter type.", style="yellow",
+                    f"    WARN: Unknown provider instance for {section}.default_provider.\n"
+                    "    Check [providers.INSTANCE] and its adapter type.", style="yellow",
                 ))
                 total_warnings += 1
 
@@ -460,9 +461,9 @@ def _load_toml(path: Optional[Path]) -> dict[str, Any]:
     except tomllib.TOMLDecodeError as exc:
         location = re.search(r"\(at (?:line \d+, column \d+|end of document)\)$", str(exc))
         suffix = f" {location[0]}" if location else ""
-        raise ConfigurationError(f"Failed to parse {path}{suffix}") from None
+        raise ConfigurationError(f"Syntax error{suffix}") from None
     except (OSError, UnicodeError) as exc:
-        raise ConfigurationError(f"Could not read {path} ({type(exc).__name__})") from None
+        raise ConfigurationError(f"Could not read TOML ({type(exc).__name__})") from None
 
 
 def _type_name(t: type | tuple[type, ...]) -> str:
