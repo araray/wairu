@@ -9672,11 +9672,13 @@ breakdown in microseconds and first-text percentiles in nanoseconds.
 
 The same view measures when each stage hands off to the next. It shows the
 time from turn opening to the first request, from a model receipt to the
-first tool boundary, from the last tool result to the next request, and from
-the final model or tool receipt to turn close. Each measured group lists its
-longest pair of journal receipts. Time spent in an explicitly recorded pause
-is included in its containing interval and shown separately. An open pause
-stays open until its resume receipt is recorded.
+first tool boundary, from the last tool receipt to the next request, and from
+the final receipt to turn close. Darwin also shows required verifier admission,
+verdict, and the handoffs around them. Each measured group lists its longest
+pair of journal receipts. An unsettled tool leaves the corresponding handoff
+unmeasured. Time spent in an explicitly recorded pause is included in its
+containing interval and shown separately. An open pause stays open until its
+resume receipt is recorded.
 
 If llmcore saved the exact reply before a restart, `/status` and `/recovery`
 show that it is available for `/resume-turn`. `/usage last` shows its token

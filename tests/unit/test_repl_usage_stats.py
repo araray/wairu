@@ -991,7 +991,7 @@ def test_request_transitions_attribute_only_bounded_handoffs():
         {"request_sequence": 13, "boundary_sequence": 14},
     ]
     timing = request_transition_timing(
-        stamps, requests, tool_starts=[4, 5, 15], tool_results=[6, 7, 16], close=17, pauses=[(8, 9)],
+        stamps, requests, tools=[(4, 6), (5, 7), (15, 16)], close=17, pauses=[(8, 9)],
     )
     assert timing["pauses"] == {
         "boundaries": 1, "measured": 1, "sum_us": 3_000_000, "longest_us": 3_000_000, "open": 0,
@@ -1007,10 +1007,33 @@ def test_request_transitions_attribute_only_bounded_handoffs():
         "from_sequence": 16, "to_sequence": 17, "elapsed_us": 1_000_000, "paused_us": 0,
     }
     pending = request_transition_timing(
-        stamps, requests[:1], tool_starts=[4], tool_results=[6], close=None, pauses=[(8, None)],
+        stamps, requests[:1], tools=[(4, 6)], close=None, pauses=[(8, None)],
     )
     assert pending["pauses"]["open"] == 1 and pending["pauses"]["sum_us"] is None
     assert set(pending["stages"]) == {"opening_to_request", "model_to_tool"}
+
+
+def test_request_transitions_keep_unfinished_tools_and_verifier_handoffs_distinct():
+    from wairu.sessions.turn_timing import request_transition_timing
+
+    stamps = {seq: f"2026-12-16T12:00:{seq:02}+00:00" for seq in range(1, 19)}
+    requests = [{"request_sequence": 2, "boundary_sequence": 3}, {"request_sequence": 9, "boundary_sequence": 10}]
+    timing = request_transition_timing(
+        stamps, requests, tools=[(4, 5), (7, None), (11, 12)], verifiers=[(14, 16)], close=18, pauses=[(15, 16)],
+    )
+    stages = timing["stages"]
+    assert stages["tool_to_request"]["boundaries"] == 1
+    assert stages["tool_to_request"]["measured"] == 0 and stages["tool_to_request"]["sum_us"] is None
+    assert stages["tool_to_verifier"]["longest"] == {
+        "from_sequence": 12, "to_sequence": 14, "elapsed_us": 2_000_000, "paused_us": 0,
+    }
+    assert stages["verification"]["longest"] == {
+        "from_sequence": 14, "to_sequence": 16, "elapsed_us": 2_000_000, "paused_us": 1_000_000,
+    }
+    assert stages["verifier_to_close"]["longest"] == {
+        "from_sequence": 16, "to_sequence": 18, "elapsed_us": 2_000_000, "paused_us": 0,
+    }
+    assert "tool_to_close" not in stages
 
 
 async def test_turn_comparison_compares_exact_receipts_and_marks_partial_samples(tmp_path, monkeypatch):

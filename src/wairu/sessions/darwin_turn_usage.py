@@ -7,8 +7,15 @@ from wairu.sessions.darwin_attempts import FLY_ATTEMPTS, _attempt_fields, attemp
 from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, load_darwin_turn_in
 from wairu.sessions.darwin_tool_receipts import DarwinToolHistory
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
-from wairu.sessions.journal import UninitializedJournal, journal_elapsed_us, summarize_intervals
-from wairu.sessions.turn_timing import covered_turn_timing
+from wairu.sessions.journal import (
+    UninitializedJournal,
+    contract_digest,
+    journal_elapsed_us,
+    summarize_intervals,
+)
+from wairu.sessions.tool_inventory_receipts import tool_handoff_windows
+from wairu.sessions.turn_pausing import DARWIN_PAUSED, DARWIN_RESUMED
+from wairu.sessions.turn_timing import covered_turn_timing, request_transition_timing
 from wairu.sessions.usage import TokenDetails
 
 
@@ -19,7 +26,7 @@ def read_darwin_turn_usage(
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            timing = None if attempts else DarwinTurnTiming()
+            timing = None if attempts else DarwinTurnTiming(include_transitions=True)
             recording = load_darwin_turn_in(db, journal, workspace, turn_id, parent=parent, include_headless=True,
                                             on_receipt=timing.observe if timing else None)
             if recording is None:
@@ -35,31 +42,68 @@ def read_darwin_turn_usage(
 class DarwinTurnTiming:
     """Collect original receipt boundaries during one verified Darwin replay."""
 
-    def __init__(self):
-        self.tools = DarwinToolHistory(include_source_reads=False)
+    def __init__(self, *, include_transitions=False):
+        self.include_transitions = include_transitions
+        self.tools = DarwinToolHistory(include_source_reads=include_transitions)
         self.starts = {}
         self.returns = {}
+        self.pauses = {}
+        self.verifiers = {}
+        self._verifier_start = None
 
     def observe(self, event, recording):
         self.tools.observe(event, recording)
-        if event["kind"] != "darwin.checkpoint" or not (saved := event["body"].get(FLY_ATTEMPTS)):
+        if event["kind"] != "darwin.checkpoint":
             return
-        for row in saved["recent"]:
+        sequence, body = event["seq"], event["body"]
+        if self.include_transitions:
+            self._observe_transitions(sequence, body, recording)
+        for row in body.get(FLY_ATTEMPTS, {}).get("recent", ()):
             number, outcome = row["number"], row["outcome"]
             if outcome == "started":
-                self.starts.setdefault(number, event["seq"])
+                self.starts.setdefault(number, sequence)
             elif outcome != "unconfirmed":
-                self.returns.setdefault(number, event["seq"])
+                self.returns.setdefault(number, sequence)
+
+    def _observe_transitions(self, sequence, body, recording):
+        if DARWIN_PAUSED in body:
+            self.pauses[sequence] = None
+        elif DARWIN_RESUMED in body:
+            self.pauses[body[DARWIN_RESUMED]["pause_seq"]] = sequence
+        pending = body.get("pending_verifier")
+        if pending is None:
+            return
+        command = (recording.opening.get("verifier_arguments") or {}).get("command")
+        if pending is True and self._verifier_start is None and isinstance(command, str):
+            self._verifier_start = sequence
+            self.verifiers[sequence] = None
+        elif pending is False and self._verifier_start is not None:
+            report = body.get("check_report") or (body.get("edit_verdict") or {}).get("report") or {}
+            verdict = report.get("checkpoint", report) if report.get("status") == "missing" else report
+            if (report.get("command_sha256") == contract_digest({"command": command})
+                    and isinstance(verdict, dict) and isinstance(verdict.get("status"), str)
+                    and verdict["status"] != "unconfirmed"):
+                self.verifiers[self._verifier_start] = sequence
+            self._verifier_start = None
 
     def report(self, recording, attempts):
         stamps, tail = self.tools.stamps, recording.writer.tail
-        return {
+        model_windows = [(self.starts.get(number), self.returns.get(number)) for number in attempts]
+        report = {
             "journal_span_us": journal_elapsed_us(stamps.get(1), stamps.get(tail)) if tail > 1 else None,
             "wall_timing": covered_turn_timing(stamps, tail, {
-                "model_request": [(self.starts.get(number), self.returns.get(number)) for number in attempts],
+                "model_request": model_windows,
                 **self.tools.timing_windows(),
             }),
         }
+        if self.include_transitions:
+            requests = [{"request_sequence": first, "boundary_sequence": last} for first, last in model_windows]
+            report["request_transitions"] = request_transition_timing(
+                stamps, requests, tools=tool_handoff_windows(self.tools.rows(recording)),
+                close=tail if recording.completed is not None else None, pauses=self.pauses.items(),
+                verifiers=self.verifiers.items(),
+            )
+        return report
 
 
 def dispatched_darwin_attempts(turn):

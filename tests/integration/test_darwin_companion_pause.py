@@ -117,6 +117,9 @@ def test_companion_pause_survives_a_lost_reply_and_preserves_an_inflight_request
         viewer.terminal(b"resume from the original owner")
         receipt = asyncio.run(call(host, "turn.pause.status", turn_id=turn_id, command_id=saved["command_id"]))
         assert receipt["state"] == "paused" and receipt["pause_seq"] == saved["sequence"]
+        opened_usage = json.loads(invoke(workspace, env, profile, "turn", "usage", turn_id, "--json").stdout)
+        pauses = opened_usage["request_transitions"]["pauses"]
+        assert pauses["open"] == 1 and pauses["boundaries"] == 0 and pauses["sum_us"] is None
         owner.send(b"/resume-turn\r")
         owner.terminal(b"Darwin model attempt 2 is unconfirmed")
         assert len(provider.requests) == 2
@@ -133,3 +136,8 @@ def test_companion_pause_survives_a_lost_reply_and_preserves_an_inflight_request
         timeline = json.loads(invoke(workspace, env, profile, "trace", "timeline", "--turn", turn_id).stdout)
         marks = [(row["kind"], row["sequence"]) for row in timeline["events"] if row["kind"] in {"darwin.paused", "darwin.resumed"}]
         assert marks == [("darwin.paused", saved["sequence"]), ("darwin.resumed", resumed["resume_seq"])]
+        settled_usage = json.loads(invoke(workspace, env, profile, "turn", "usage", turn_id, "--json").stdout)
+        timing = settled_usage["request_transitions"]
+        assert timing["pauses"]["open"] == 0 and timing["pauses"]["boundaries"] == timing["pauses"]["measured"] == 1
+        assert 0 <= timing["pauses"]["sum_us"] <= settled_usage["journal_span_us"]
+        assert timing["stages"]["model_to_request"]["paused_us"] == timing["pauses"]["sum_us"]

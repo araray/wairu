@@ -3497,3 +3497,12 @@ main()
         [committed] = [event for row in frames for event in row.get("events", ())
                        if event["type"] == "darwin.read_observation_committed"]
         assert committed["tool"] == tool and committed["iteration"] == 1
+        [saved_at] = [row["sequence"] for row in frames if any(
+            event["type"] == "darwin.read_observation_ready" for event in row.get("events", ())
+        )]
+        usage = invoke(workspace, env, profile, "turn", "usage", turn, "--json")
+        assert usage.returncode == 0, usage.stderr
+        stages = json.loads(usage.stdout)["request_transitions"]["stages"]
+        assert stages["model_to_tool"]["longest"]["to_sequence"] == saved_at
+        assert stages["tool_to_request"]["longest"]["from_sequence"] == saved_at
+        assert original not in usage.stdout

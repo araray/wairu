@@ -104,7 +104,7 @@ class DarwinToolHistory:
             "receipts": {"result": sequence},
         })
 
-    def calls(self, db, recording):
+    def rows(self, recording):
         used_reviews = set()
         rows = list(self.reads.values())
         for effect, (_, row) in self.effects.items():
@@ -115,6 +115,10 @@ class DarwinToolHistory:
                 row = {**review, **row, "receipts": {**review["receipts"], **row["receipts"]}}
             rows.append(row)
         rows.extend(row for request, row in self.reviews.items() if request not in used_reviews)
+        return rows
+
+    def calls(self, db, recording):
+        rows = self.rows(recording)
         add_tool_timings(db, recording.writer.id, rows, stamps=self.stamps)
         return rows
 

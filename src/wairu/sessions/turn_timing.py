@@ -3,6 +3,8 @@
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from functools import cache
+from itertools import pairwise
+from operator import itemgetter
 
 from wairu.sessions.journal import journal_elapsed_us, summarize_intervals
 
@@ -50,10 +52,16 @@ def covered_turn_timing(stamps, tail, groups):
     }
 
 
-def request_transition_timing(stamps, requests, *, tool_starts, tool_results, close, pauses=()):
+def request_transition_timing(stamps, requests, *, tools, close, pauses=(), verifiers=()):
     """Measure the journal gaps at the boundaries of the recorded model/tool loop."""
-    results = sorted(tool_results)
-    tool_boundaries = sorted(set(tool_starts) | set(results))
+    order = itemgetter(0)
+    verifiers = sorted(verifiers, key=order)
+    verifier_starts = [start for start, _ in verifiers]
+    work = [(first, last, kind) for kind, windows in (("tool", tools), ("verifier", verifiers))
+            for first, last in windows]
+    starts = sorted(((first, kind, last) for first, last, kind in work if first is not None), key=order)
+    results = sorted(((last, kind) for _, last, kind in work if last is not None), key=order)
+    boundaries = sorted([(first, kind) for first, kind, _ in starts] + results, key=order)
     samples = defaultdict(list)
     origin = stamps.get(1)
 
@@ -84,6 +92,18 @@ def request_transition_timing(stamps, requests, *, tool_starts, tool_results, cl
             "from_sequence": first, "to_sequence": last, "elapsed_us": end - start, "paused_us": paused,
         })
 
+    def add_from_work(boundary, end, destination):
+        first = bisect_right(starts, boundary, key=order)
+        stop = bisect_left(starts, end, key=order)
+        unfinished = [kind for _, kind, last in starts[first:stop] if last is None or last >= end]
+        if unfinished:
+            samples[f"{unfinished[-1]}_to_{destination}"].append(None)
+            return
+        index = bisect_left(results, end, key=order) - 1
+        if index >= 0 and results[index][0] > boundary:
+            sequence, kind = results[index]
+            add(f"{kind}_to_{destination}", sequence, end)
+
     def after(request, end, *, closing=False):
         boundary = request.get("boundary_sequence")
         direct = "model_to_close" if closing else "model_to_request"
@@ -91,26 +111,27 @@ def request_transition_timing(stamps, requests, *, tool_starts, tool_results, cl
             if end is not None:
                 samples[direct].append(None)
             return
-        first = bisect_right(tool_boundaries, boundary)
-        if first == len(tool_boundaries) or (end is not None and tool_boundaries[first] >= end):
+        first = bisect_right(boundaries, boundary, key=order)
+        if first == len(boundaries) or (end is not None and boundaries[first][0] >= end):
             if end is not None:
                 add(direct, boundary, end)
             return
-        add("model_to_tool", boundary, tool_boundaries[first])
-        if end is None:
-            return
-        last = bisect_left(results, end) - 1
-        stage = "tool_to_close" if closing else "tool_to_request"
-        if last >= 0 and results[last] >= tool_boundaries[first]:
-            add(stage, results[last], end)
-        else:
-            samples[stage].append(None)
+        sequence, kind = boundaries[first]
+        add(f"model_to_{kind}", boundary, sequence)
+        first_verifier = bisect_right(verifier_starts, boundary)
+        last_verifier = bisect_left(verifier_starts, end) if end is not None else len(verifier_starts)
+        for start in verifier_starts[first_verifier:last_verifier]:
+            add_from_work(boundary, start, "verifier")
+        if end is not None:
+            add_from_work(boundary, end, "close" if closing else "request")
 
     if requests:
         add("opening_to_request", 1, requests[0]["request_sequence"])
-        for previous, current in zip(requests, requests[1:]):
+        for previous, current in pairwise(requests):
             after(previous, current["request_sequence"])
         after(requests[-1], close, closing=close is not None)
+    for first, last in verifiers:
+        add("verification", first, last)
 
     def summarize(rows):
         timing = summarize_intervals(row["elapsed_us"] if row is not None else None for row in rows)

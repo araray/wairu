@@ -1644,6 +1644,8 @@ def darwin_turn_usage_rows(report) -> Rows:
         rows.append(("Darwin · model time", f"{format_elapsed_us(timing['sum_us'])} · {timing['measured']:,}/{total:,} measured"))
     if wall := report.get("wall_timing"):
         rows.extend(_recorded_wall_timing_rows(wall))
+    if transitions := report.get("request_transitions"):
+        rows.extend(_request_transition_rows(transitions))
     for effect in report["native_effects"]:
         rows.append(("Native effect", f"{_display(effect['tool'])} · {effect['state']} · {effect['count']:,}"))
     return rows
@@ -1670,6 +1672,43 @@ def _recorded_wall_timing_rows(wall) -> Rows:
     unmeasured = sum(category["unmeasured"] for category in categories.values())
     if unpaired or unmeasured:
         rows.append(("Wall timing gaps", f"{unpaired:,} without an end receipt · {unmeasured:,} with unmeasurable bounds"))
+    return rows
+
+
+def _request_transition_rows(transitions) -> Rows:
+    from wairu.sessions.journal import format_elapsed_us
+
+    rows = []
+    for key, label in (
+        ("opening_to_request", "Turn opening to first request"),
+        ("model_to_tool", "Model receipt to first tool receipt"),
+        ("model_to_verifier", "Model receipt to verifier admission"),
+        ("tool_to_verifier", "Last tool receipt to verifier admission"),
+        ("verifier_to_verifier", "Verifier verdict to next verifier admission"),
+        ("verification", "Verifier admission to verdict"),
+        ("tool_to_request", "Last tool receipt to next request"),
+        ("verifier_to_request", "Verifier verdict to next request"),
+        ("model_to_request", "Model receipt to next request"),
+        ("tool_to_close", "Last tool receipt to turn close"),
+        ("verifier_to_close", "Verifier verdict to turn close"),
+        ("model_to_close", "Model receipt to turn close"),
+    ):
+        if timing := transitions["stages"].get(key):
+            detail = f"{timing['measured']:,}/{timing['boundaries']:,} intervals measured"
+            if longest := timing.get("longest"):
+                detail += f" · {format_elapsed_us(timing['sum_us'])} summed"
+                detail += f" · longest #{longest['from_sequence']} → #{longest['to_sequence']} {format_elapsed_us(longest['elapsed_us'])}"
+                if paused := timing.get("paused_us"):
+                    detail += f" · includes {format_elapsed_us(paused)} paused"
+            rows.append((label, detail))
+    pauses = transitions["pauses"]
+    if pauses["boundaries"] or pauses["open"]:
+        detail = f"{pauses['measured']:,}/{pauses['boundaries']:,} completed intervals measured"
+        if pauses["measured"]:
+            detail += f" · {format_elapsed_us(pauses['sum_us'])} paused"
+        if pauses["open"]:
+            detail += f" · {pauses['open']:,} awaiting a resume receipt"
+        rows.append(("Recorded pauses", detail))
     return rows
 
 
@@ -1864,31 +1903,7 @@ def _recorded_activity_rows(report) -> Rows:
             rows.append((label, coverage))
     rows.extend(approval_activity_rows(tools.get("approvals", {})))
     rows.extend(_recorded_wall_timing_rows(report["wall_timing"]))
-    transitions = report["request_transitions"]
-    for key, label in (
-        ("opening_to_request", "Turn opening to first request"),
-        ("model_to_tool", "Model receipt to first tool receipt"),
-        ("tool_to_request", "Last tool result to next request"),
-        ("model_to_request", "Model receipt to next request"),
-        ("tool_to_close", "Last tool result to turn close"),
-        ("model_to_close", "Model receipt to turn close"),
-    ):
-        if timing := transitions["stages"].get(key):
-            detail = f"{timing['measured']:,}/{timing['boundaries']:,} intervals measured"
-            if longest := timing.get("longest"):
-                detail += f" · {format_elapsed_us(timing['sum_us'])} summed"
-                detail += f" · longest #{longest['from_sequence']} → #{longest['to_sequence']} {format_elapsed_us(longest['elapsed_us'])}"
-                if paused := timing.get("paused_us"):
-                    detail += f" · includes {format_elapsed_us(paused)} paused"
-            rows.append((label, detail))
-    pauses = transitions["pauses"]
-    if pauses["boundaries"] or pauses["open"]:
-        detail = f"{pauses['measured']:,}/{pauses['boundaries']:,} completed intervals measured"
-        if pauses["measured"]:
-            detail += f" · {format_elapsed_us(pauses['sum_us'])} paused"
-        if pauses["open"]:
-            detail += f" · {pauses['open']:,} awaiting a resume receipt"
-        rows.append(("Recorded pauses", detail))
+    rows.extend(_request_transition_rows(report["request_transitions"]))
     first_text = report["first_stream_text_timing"]
     if first_text["measured"]:
         p50, p95 = (format_elapsed_us(first_text[key] // 1000) for key in ("p50_ns", "p95_ns"))

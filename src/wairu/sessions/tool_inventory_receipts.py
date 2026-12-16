@@ -343,6 +343,18 @@ def _local_read_repetition(turn):
             **({"batch_ranges": dict(batch_ranges)} if batch_ranges else {})}
 
 
+def tool_handoff_windows(rows):
+    """Keep the admission and terminal tool receipts paired by recorded call."""
+    for row in rows:
+        receipts = row["receipts"]
+        first = receipts.get("approval_request", receipts.get("effect_start"))
+        last = receipts.get("result")
+        if last is None and "effect_start" not in receipts and row.get("approval_granted") is False:
+            last = receipts.get("approval_decision")
+        if first is not None or last is not None:
+            yield first, last
+
+
 def recorded_tool_activity_in(db, turn, *, live, stamps):
     """Project a loaded turn's native tool calls and timing windows."""
     rows = recorded_tool_calls_in(db, turn, live=live, stamps=stamps)
@@ -366,7 +378,7 @@ def recorded_tool_activity_in(db, turn, *, live, stamps):
         "timings": {field: summarize_intervals(
             row.get(field) for row in rows for key, _, _ in _timing_pairs(row["receipts"]) if key == field
         ) for field in _TOOL_TIMINGS},
-    }, windows
+    }, windows, list(tool_handoff_windows(rows))
 
 
 def approval_activity(rows):

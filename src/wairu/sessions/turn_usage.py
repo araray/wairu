@@ -608,16 +608,16 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
             elif kind == "turn.resumed" and paused_at in pauses:
                 pauses[paused_at] = sequence
     journal_span = journal_elapsed_us(stamps.get(1), stamps.get(turn.tail)) if turn.tail > 1 else None
-    tool_activity, tool_windows = recorded_tool_activity_in(db, turn, live=snapshot["coordinator_active"], stamps=stamps)
+    tool_activity, tool_windows, tool_handoffs = recorded_tool_activity_in(
+        db, turn, live=snapshot["coordinator_active"], stamps=stamps,
+    )
     wall_timing = covered_turn_timing(stamps, turn.tail, {
         "model_request": [(row["request_sequence"], row.get("boundary_sequence")) for row in request_records],
         "approval_wait": tool_windows["approval_wait_us"],
         "effect_to_result": tool_windows["effect_to_result_us"],
     })
     transitions = request_transition_timing(
-        stamps, request_records, close=close, pauses=pauses.items(),
-        tool_starts=(start for windows in tool_windows.values() for start, _ in windows),
-        tool_results=turn.result_sequences.values(),
+        stamps, request_records, close=close, pauses=pauses.items(), tools=tool_handoffs,
     )
     first_tool_summary, tool_proposals = _first_tool_proposal_timing(turn, request_records, stamps)
     if include_requests:
