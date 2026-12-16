@@ -937,7 +937,7 @@ main()
         assert len(script.requests) == 2
 
 
-@pytest.mark.parametrize("outcome", ["completed", "partial", "unfinished"])
+@pytest.mark.parametrize("outcome", ["completed", "partial", "unfinished", "plain-resume"])
 def test_operator_swarm_seals_saved_results_without_provider_credentials(tmp_path, outcome):
     from benchmarks import replacement as fixture
 
@@ -1019,11 +1019,112 @@ main()
             assert "Another coordinator owns this stream" in cli(*resume, expected=2)
         assert read_swarm(journal, str(workspace), batch_id) == before
     assert "reviewed roster" in cli(*resume[:-1], str(before["through_seq"] - 1), expected=2)
-    after = cli(*resume)
-    assert after["state"] == outcome and after["generation"] == 1
+    after = cli("resume", batch_id, "--generation", "1") if outcome == "plain-resume" else cli(*resume)
+    assert after["state"] == ("completed" if outcome == "plain-resume" else outcome) and after["generation"] == 1
     assert before["members"] == after["members"] and after["through_seq"] == before["through_seq"] + 1
     assert cli(*resume) == after
+    if outcome == "plain-resume":
+        assert cli("resume", batch_id, "--generation", "1") == after
     assert cli("usage", batch_id, "--attempts")["attempts"] == attempts
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises a worker coordinator killed before dispatch")
+@pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
+def test_operator_swarm_resumes_available_routes_without_resending_other_workers(tmp_path, guarded):
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    entry = Path(sys.executable).with_name("wairu")
+    names = ("deepseek", "review-ready", "review-last")
+    assignments = ("Review the first fixture.", "Review the available fixture.", "Review the last fixture.")
+    manifest = tmp_path / "roster.json"
+    manifest.write_text(json.dumps({
+        "description": "Independent fixture reviews", "prompt_template": "{{item}}", "items": assignments,
+        "member_models": [f"{name}:{fixture.MODEL}" for name in names],
+    }))
+    cut_after_open = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+original = SwarmReceipts.record
+async def cut(self, command, kind, body, **kwargs):
+    await original(self, command, kind, body, **kwargs)
+    if kind == "batch.opened":
+        os.kill(os.getpid(), signal.SIGKILL)
+SwarmReceipts.record = cut
+main()
+"""
+
+    class Reviews:
+        def __init__(self):
+            self.lock, self.requests, self.failures = threading.Lock(), [], []
+
+        def answer(self, body):
+            prompt = next(row["content"] for row in body["messages"] if row["role"] == "user")
+            assert sum(assignment in prompt for assignment in assignments) == 1
+            return "Reviewed the fixture once. GOAL_COMPLETE"
+
+    with fixture.serve(script := Reviews()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = Path(flags[1])
+        profile = config.read_text().replace(f'api_key="{fixture.KEY}"\n', "", 1)
+        for name in names[1:]:
+            profile += (f'\n[providers.{name}]\ntype="deepseek"\nbase_url="{endpoint}/{name}/v1"\n'
+                        f'default_model="{fixture.MODEL}"\nthinking="disabled"\n')
+
+        def credentials(*enabled):
+            text = profile
+            for name in enabled:
+                header = f"[providers.{name}]\n"
+                text = text.replace(header, f'{header}api_key="{fixture.KEY}"\n', 1)
+            config.write_text(text)
+
+        def cli(*args, expected=0):
+            code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], env, workspace, 55)
+            assert not expired and code == expected and not script.failures, (out, err, script.failures)
+            return json.loads(out) if out else None, err.decode()
+
+        credentials(*names)
+        budget_option = ()
+        if guarded:
+            budget, _ = cli("budget", "create", "--usd", "1", "--max-output-tokens", "160")
+            budget_option = ("--budget", budget["budget_id"])
+        code, expired, out, err = fixture.invoke(sys.executable, [
+            "-B", "-c", cut_after_open, *flags[:2], "swarm", "run", "--manifest", str(manifest), *budget_option,
+        ], env, workspace, 55)
+        assert not expired and code == -signal.SIGKILL and not script.requests, (code, out, err)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [stream] = journal.streams(str(workspace), "swarm")
+        batch = stream["id"]
+        before = read_swarm(journal, str(workspace), batch)
+        assert before["generation"] == 1 and [row["state"] for row in before["members"]] == ["queued"] * 3
+
+        credentials("review-ready")
+        resume = ("swarm", "resume", batch, "--generation", "1")
+        _, refusal = cli(*resume, "--member", "1", "--member", "2", expected=2)
+        assert not script.requests and read_swarm(journal, str(workspace), batch) == before
+        partial, notice = cli(*resume, expected=1)
+        assert "worker 1" in refusal and "deepseek" in refusal
+        assert partial["generation"] == 2
+        assert partial["deferred_members"] == [{"ordinal": 1, "instance": "deepseek"}, {"ordinal": 3, "instance": "review-last"}]
+        assert "provider deepseek unavailable" in notice and "provider review-last unavailable" in notice
+        assert [row["state"] for row in partial["members"]] == ["queued", "completed", "queued"]
+        assert [row["path"] for row in script.requests] == ["/review-ready/v1/chat/completions"]
+
+        credentials("deepseek", "review-last")
+        complete, _ = cli("swarm", "resume", batch, "--generation", "2")
+        assert complete["state"] == "completed" and complete["generation"] == 3
+        assert complete["members"][1] == partial["members"][1]
+        assert sorted(row["path"] for row in script.requests) == [
+            "/review-last/v1/chat/completions", "/review-ready/v1/chat/completions", "/v1/chat/completions",
+        ]
+        if guarded:
+            usage, _ = cli("swarm", "usage", batch, "--attempts")
+            assert len(usage["attempts"]) == 3 and all(row["state"] == "settled" for row in usage["attempts"])
 
 
 @pytest.mark.parametrize("after_read", [False, True], ids=["first-request", "after-read"])

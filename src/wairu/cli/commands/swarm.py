@@ -190,7 +190,7 @@ def reset_route_capacity(route: str = typer.Argument(..., metavar="INSTANCE:MODE
 async def _coordinate_operator(
     ctx, journal, workspace, routes, budget, action, *, roles=(), preset_selector=None, recovering_preset=False,
     reader_grants=None, worktrees=None, route_scopes=None, code_index=None, key_from_dotenv=None, trace_dir=None,
-    trace_http_bodies=None, key_destination=None, disable_warm_up=False,
+    trace_http_bodies=None, key_destination=None, disable_warm_up=False, scoped_recovery=False,
 ):
     from llmcore.exceptions import LLMCoreError
 
@@ -219,7 +219,7 @@ async def _coordinate_operator(
 
         preset = await asyncio.to_thread(resolve_swarm_preset, settings.get("swarm", {}), runtime, preset_selector)
         routes, _ = preset_grants(worker_profiles(preset))
-    provider, model = bootstrap_route(routes)
+    provider, model = (None, None) if scoped_recovery else bootstrap_route(routes)
     grants = [route if isinstance(route, str) else route.grant for route in routes]
     pool_startup = provider is None and any(pool_grant(grant) for grant in grants)
     if key_from_dotenv is not None:
@@ -232,7 +232,7 @@ async def _coordinate_operator(
     try:
         client = await _create_llmcore(
             options.get("config_path"), provider, model, grimoire_instance=runtime.grimoire,
-            **({"require_default_provider": False} if pool_startup else {}),
+            **({"require_default_provider": False} if pool_startup or scoped_recovery else {}),
             **({"disable_warm_up": True} if disable_warm_up else {}),
             **({"key_from_dotenv": key_from_dotenv, "expected_key_destination": key_destination}
                if key_from_dotenv is not None else {}),
@@ -257,7 +257,7 @@ async def _coordinate_operator(
                     **({"code_index": code_index} if code_index is not None else {}),
                     **({"cleanup": cleanup} if settings.get("subagents", {}).get("research_tools") else {}),
                 )
-                return await action(swarm, destination)
+                return await action(swarm, destination, client)
         finally:
             await client.close()
     except LLMCoreError as exc:
@@ -317,7 +317,7 @@ def _submit_operator(
             if not roles:
                 args.pop("member_roles", None)
 
-        async def launch(swarm, destination):
+        async def launch(swarm, destination, _client):
             pins = {selector.split("@", 1)[0]: selector for selector in swarm.role_grants}
             if "role" in args:
                 args["role"] = pins[args["role"].split("@", 1)[0]]
@@ -631,10 +631,11 @@ def resume_swarm(
     trace_http_bodies: _WorkerTraceBodies = None,
 ) -> None:
     """Recover a manifest-submitted batch from its saved route, role and reader scope."""
-    from wairu.sessions.swarm_receipts import settle_operator_swarm
+    from wairu.credentials import compatible_provider_needs_key
+    from wairu.sessions.swarm_receipts import operator_settlement_state, settle_operator_swarm
     from wairu.sessions.swarm_retry import fresh_worker_selection, retry_candidate, select_retry_members
     from wairu.sessions.swarm_index import reviewed_index
-    from wairu.sessions.swarm_routes import OPERATOR_REPLAY_SCOPE, operator_recovery_routes
+    from wairu.sessions.swarm_routes import OPERATOR_REPLAY_SCOPE, MemberRoute, operator_recovery_routes
     from wairu.sessions.swarm_view import select_worker_attempt
 
     try:
@@ -683,6 +684,14 @@ def resume_swarm(
             ))
             typer.echo(json.dumps(report))
             return
+        exact_selection = bool(
+            member or failed or retry_unknown or restart or restart_member or reviewed_at is not None
+        )
+        if not exact_selection and not (key_from_dotenv or trace_dir or trace_http_bodies):
+            if roster["state"] in {"open", "completed"} and operator_settlement_state(roster) == "completed":
+                report = asyncio.run(settle_operator_swarm(journal, workspace, batch, generation, roster["through_seq"]))
+                typer.echo(json.dumps(report))
+                return
         if restart and not member:
             raise ValueError("A fresh worker restart requires individual --member selections")
         fresh_members = fresh_worker_selection(member, restart, restart_member)
@@ -690,6 +699,10 @@ def resume_swarm(
         selected = select_retry_members(roster, member or None, retry_unknown, fresh_members=fresh_members)
         ordinals = [row["ordinal"] for row in selected]
         routes = operator_recovery_routes(opening, selected)
+        scoped_recovery = (
+            opening.get("worker_replay_scope") == OPERATOR_REPLAY_SCOPE and key_from_dotenv is None
+            and all(isinstance(route, MemberRoute) for route in routes)
+        )
         if opening.get("worker_replay_scope") != OPERATOR_REPLAY_SCOPE and key_from_dotenv is None:
             routes = [route.grant for route in routes]
         index = reviewed_index(opening)
@@ -699,36 +712,54 @@ def resume_swarm(
         if key_from_dotenv is not None and key_destination is None:
             raise ValueError("This swarm has no saved named key destination. Start a new swarm with --key-from-dotenv.")
 
-        async def recover(swarm, _destination):
-            return await swarm.resume(batch, generation=generation, members=ordinals,
-                                      retry_unknown=retry_unknown, restart=restart, restart_members=restart_member,
-                                      reviewed_at=roster["through_seq"], retry_read_timeout=retry_read_timeout)
+        async def recover(swarm, _destination, client):
+            attempted = ordinals
+            deferred = []
+            if scoped_recovery:
+                available = set(client.get_available_providers())
+                for ordinal, route in zip(ordinals, routes, strict=True):
+                    if route.instance not in available or compatible_provider_needs_key(client.get_provider(route.instance)):
+                        deferred.append({"ordinal": ordinal, "instance": route.instance})
+                if deferred:
+                    if exact_selection or len(deferred) == len(ordinals):
+                        unavailable = ", ".join(f"worker {row['ordinal']} ({row['instance']})" for row in deferred)
+                        raise ValueError(f"Restore the approved provider for {unavailable} before retrying this selection.")
+                    blocked = {row["ordinal"] for row in deferred}
+                    attempted = [ordinal for ordinal in ordinals if ordinal not in blocked]
+            result = await swarm.resume(batch, generation=generation, members=attempted,
+                                        retry_unknown=retry_unknown, restart=restart, restart_members=restart_member,
+                                        reviewed_at=roster["through_seq"], retry_read_timeout=retry_read_timeout)
+            return result, attempted, deferred
 
-        result = asyncio.run(_coordinate_operator(
+        result, attempted, deferred = asyncio.run(_coordinate_operator(
             ctx, journal, workspace, routes, opening.get("budget_id"), recover,
             recovering_preset=recovering_preset,
             reader_grants=opening["operator_submission"].get("readers"),
             worktrees=opening["operator_submission"].get("worktrees"),
             code_index=code_index,
             key_from_dotenv=key_from_dotenv, trace_dir=trace_dir, trace_http_bodies=trace_http_bodies,
-            key_destination=key_destination,
+            key_destination=key_destination, scoped_recovery=scoped_recovery,
         ))
         if "batch_id" not in result:
             raise ValueError(result.get("error", "Swarm recovery was refused"))
         report = read_swarm(journal, workspace, batch)
         retry_generation = generation + 1
         incomplete = []
-        for ordinal in ordinals:
+        for ordinal in attempted:
             _, attempt = select_worker_attempt(report, ordinal, retry_generation)
             if attempt["state"] != "completed":
                 incomplete.append(f"Worker {ordinal} · {attempt['state'].replace('_', ' ')}")
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
+    if deferred:
+        report["deferred_members"] = deferred
     typer.echo(json.dumps(report))
-    if incomplete:
+    if incomplete or deferred:
         typer.echo(f"Swarm retry generation {retry_generation} did not complete all selected workers.", err=True)
         for line in incomplete:
             typer.echo(line, err=True)
+        for row in deferred:
+            typer.echo(f"Worker {row['ordinal']} · provider {row['instance']} unavailable", err=True)
         typer.echo(f"wairu swarm status {batch}", err=True)
         raise typer.Exit(1)
 
