@@ -1351,7 +1351,7 @@ def test_worktree_council_rejects_hidden_gitlinks(workspace, tmp_path):
     base = assignment["base"]
     git(origin, "config", "diff.ignoreSubmodules", "all")
     git(path, "update-index", "--add", "--cacheinfo", f"160000,{base},module")
-    git(path, "commit", "-qm", "linked repository")
+    git(path, "-c", "diff.ignoreSubmodules=none", "commit", "-qm", "linked repository")
     (path / "module").mkdir()
     head = git(path, "rev-parse", "HEAD")
     with pytest.raises(ValueError, match="submodule changes"):
