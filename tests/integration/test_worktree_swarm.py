@@ -6485,7 +6485,7 @@ def test_draft_check_quotes_an_earlier_edit_in_the_same_writer_turn(tmp_path, lo
         assert (origin / "second.txt").read_text() == "original\n"
 
 
-@pytest.mark.parametrize("restart", [False, True], ids=["fresh-opening", "resume-opening"])
+@pytest.mark.parametrize("restart", ["fresh-opening", "resume-opening", "resume-retirement"])
 def test_swarm_follow_keeps_distant_lines_from_every_failed_profile_check(tmp_path, restart):
     from benchmarks import replacement as fixture
     from wairu.plugins.text_edits import byte_revision
@@ -6536,6 +6536,14 @@ def test_swarm_follow_keeps_distant_lines_from_every_failed_profile_check(tmp_pa
                 return "read-source", "read_file_lines", {"path": "source.txt", "offset": 1, "limit": 80, "max_chars": 20000}
             if repair := fixture.native_feedback(messages, "repair"):
                 assert json.loads(repair[-1][1])["draft_check"]["state"] == "passed"
+                archived = [quote for message in messages if isinstance(content := message["content"], str)
+                            and "Handoff from settled conversation history" in content
+                            for line in content.splitlines() if line.startswith("{")
+                            and (quote := json.loads(line)).get("result_for") == "read-source"]
+                assert len(archived) == 1
+                [old_read] = archived
+                assert old_read.get("source_revision_superseded") is True, "The repair reply still exposes stale archived source"
+                assert "retained_numbered_ranges" not in old_read and "read_again" not in old_read
                 return "Both repaired locations passed their checks. GOAL_COMPLETE"
             rendered = [message["content"] for message in messages if "Handoff from settled conversation history" in message["content"]]
             assert rendered, "The follow-up did not compact its inherited read"
@@ -6575,29 +6583,37 @@ def test_swarm_follow_keeps_distant_lines_from_every_failed_profile_check(tmp_pa
         [failed] = started["members"]
         assert failed["result"]["failed_draft"]["failure"]["run"] == writer.failure["run"]
         writer.following = True
+        traces = tmp_path / "follow-traces"
         follow = ("swarm", "follow", failed["agent_id"], "Repair both failed checks.",
-                  "--verification", writer.failure["run"], "--recheck", "--require-edit")
-        if restart:
+                  "--verification", writer.failure["run"], "--recheck", "--require-edit", "--trace-dir", str(traces))
+        if restart != "fresh-opening":
             cut = """
 import os
 from wairu.cli.main import main
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 record = RecordedWorkerTurn.add
+mode = os.environ['WAIRU_TEST_SOURCE_RETIREMENT_CUT']
 async def stop_after_opening(self, kind, *args, **kwargs):
     await record(self, kind, *args, **kwargs)
-    if kind == 'context.pressure' and kwargs.get('outcome') == 'compacted':
+    if mode == 'resume-opening' and kind == 'context.pressure' and kwargs.get('outcome') == 'compacted':
+        os._exit(74)
+    if mode == 'resume-retirement' and kind == 'attempt.started' and kwargs.get('handoff_source_retirement'):
         os._exit(74)
 
 RecordedWorkerTurn.add = stop_after_opening
 main()
 """
+            env["WAIRU_TEST_SOURCE_RETIREMENT_CUT"] = restart
             code, expired, output, error = fixture.invoke(sys.executable, ["-B", "-c", cut, *flags[:2], *follow], env, origin, 75)
-            assert not expired and code == 74 and len(writer.requests) == 3, (code, output.decode(), error.decode())
+            assert not expired and code == 74 and len(writer.requests) == (4 if restart == "resume-retirement" else 3), (
+                code, output.decode(), error.decode(), writer.failures,
+            )
             with Path(flags[1]).open("a") as config:
-                config.write("worktree_focus_all_diagnostics=false\n")
+                config.write("worktree_focus_all_diagnostics=false\nworktree_retire_stale_sources=false\n")
             [stopped] = [batch for batch in run("swarm", "list") if batch["id"] != started["batch_id"]]
-            followed = run("swarm", "resume", stopped["id"], "--generation", "1", "--member", "1")
+            retry = ("--retry-unknown",) if restart == "resume-retirement" else ()
+            followed = run("swarm", "resume", stopped["id"], "--generation", "1", "--member", "1", *retry)
         else:
             followed = run(*follow)
         [member] = followed["members"]
@@ -6606,6 +6622,15 @@ main()
         changed = (checkout / "source.txt").read_text().splitlines()
         assert [changed[line - 1] for line in offending] == [new for _, new in offending.values()]
         assert (origin / "source.txt").read_text() == original
+        if restart == "fresh-opening":
+            [capture] = traces.glob("swarm-*.jsonl")
+            timeline = run("swarm", "timeline", followed["batch_id"], "--capture", str(capture))["worker_events"]
+            [retirement] = [row for row in timeline if row.get("handoff_source_retirement")]
+            assert retirement["handoff_source_retirement"]["pages"] == 1
+            [observed] = retirement["observed_in"]
+            [route] = observed["routes"]
+            assert route["prepared_handoff"]["status"] == "verified"
+            assert route["prepared_handoff"]["source_ranges"] == []
 
 
 @pytest.mark.parametrize("selection", ["explicit", "profile-default", "masked", "multi-failure", "multi-source"])

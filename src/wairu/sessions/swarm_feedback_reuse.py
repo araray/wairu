@@ -26,7 +26,7 @@ def _object(text):
     return value if isinstance(value, dict) else {}
 
 
-def _digest(handoff, text):
+def handoff_projection_digest(handoff, text):
     return contract_digest({
         "source_ids": list(handoff.source_message_ids), "source_digest": handoff.source_digest, "text": text,
     })
@@ -156,7 +156,8 @@ def project_feedback_pages(handoff, results, *, version=COMPLETE_PAGE_REUSE):
         return handoff, None
     text = "\n".join(lines)
     return replace(handoff, text=text), {
-        "version": version, "base_sha256": _digest(handoff, handoff.text), "projection_sha256": _digest(handoff, text),
+        "version": version, "base_sha256": handoff_projection_digest(handoff, handoff.text),
+        "projection_sha256": handoff_projection_digest(handoff, text),
         "pages": count, "lines": row_count, "saved_bytes": len(handoff.text.encode()) - len(text.encode()),
         "feedback": [sequence for sequence, _ in results if sequence in touched],
     }

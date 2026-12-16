@@ -107,6 +107,11 @@ def _base_policy(settings):
         raise ValueError("worktree_focus_all_diagnostics requires a boolean and a positive worktree page allowance")
     if focus_all:
         policy["worktree_focus_all_diagnostics"] = True
+    retire_stale = settings.get("worktree_retire_stale_sources", False)
+    if type(retire_stale) is not bool or (retire_stale and not (policy and policy["auto"] == "literal")):
+        raise ValueError("worktree_retire_stale_sources requires literal Swarm compaction and a boolean")
+    if retire_stale:
+        policy["worktree_retire_stale_sources"] = True
     for stage in ("opening", "rolling"):
         key = f"{stage}_tokenizer"
         if key in settings:
@@ -182,6 +187,8 @@ def worker_compaction_policy(settings):
         settings = {**settings, "opening_tokenizer": "provider"}
     if settings.get("auto") == "literal" and "reuse_required_source_feedback" not in settings:
         settings = {**settings, "reuse_required_source_feedback": True}
+    if settings.get("auto") == "literal" and "worktree_retire_stale_sources" not in settings:
+        settings = {**settings, "worktree_retire_stale_sources": True}
     if settings.get("rolling_reopen_batch_reads") is True and "rolling_reopen_batch_pages" not in settings:
         settings = {**settings, "rolling_reopen_batch_pages": True}
     if settings.get("rolling_reopen_batch_pages") is True and "rolling_reopen_partial_batches" not in settings:

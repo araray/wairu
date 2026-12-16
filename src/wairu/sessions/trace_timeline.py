@@ -371,6 +371,16 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                            and entries[sequence].get("step") == step - 1}
                 if valid_feedback_reuse(reuse, allowed):
                     entry["handoff_feedback_reuse"] = {key: reuse[key] for key in ("pages", "lines", "saved_bytes")}
+        if kind == "attempt.started" and type(step) is int and isinstance(retired := body.get("handoff_source_retirement"), dict):
+            from wairu.sessions.swarm_source_retirement import valid_source_retirement
+
+            edit_results = retired.get("edit_results")
+            if isinstance(edit_results, list):
+                allowed = {sequence for sequence in edit_results if type(sequence) is int and sequence < tail
+                           and entries.get(sequence, {}).get("kind") == "tool.result"
+                           and 0 <= entries[sequence].get("step", -1) < step}
+                if valid_source_retirement(retired, allowed):
+                    entry["handoff_source_retirement"] = {key: retired[key] for key in ("pages", "edit_results")}
         if kind == "check.finish" and type(source := body.get("result_sequence")) is int and (
             source < tail and entries.get(source, {}).get("kind") == "tool.result"
         ):
@@ -1363,6 +1373,8 @@ def format_timeline_entry(entry):
     if reuse := entry.get("handoff_feedback_reuse"):
         lines.append(f"  Reused source feedback · {reuse['pages']} pages · {reuse['lines']} lines · "
                      f"{reuse['saved_bytes']:,} fewer handoff bytes")
+    if retired := entry.get("handoff_source_retirement"):
+        lines.append(f"  Superseded handoff source · {retired['pages']} pages")
     lines.extend(f"  {line}" for line in provider_diagnostic_lines(entry.get("provider_diagnostics")))
     if message := COMPLETION_ISSUES.get(entry.get("completion_issue")):
         lines.append(f"  {message}")
