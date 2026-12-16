@@ -3012,10 +3012,10 @@ def _recorded_avui_terminal(workspace, monkeypatch):
         "terminal=True, mock_prompt=(sys.argv[1] == 'avui'))"
     )
 
-    def terminal(log, *session, fault="", backend="avui"):
+    def terminal(log, *session, fault="", backend="avui", screen=False):
         interface = ["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"]
         command = [sys.executable, "-B", "-c", program, backend, fault, "run", "--engine", "lite", *interface, *session]
-        return Peer(command, env, workspace, 40, workspace / log)
+        return Peer(command, env, workspace, 40, workspace / log, screen=screen)
 
     return terminal
 
@@ -4268,16 +4268,13 @@ def test_avui_status_and_recovery_recognize_a_saved_reply(workspace, monkeypatch
     # session initialization adopts it and there is no pending turn to inspect.
     session_file.write_text(json.dumps(changed))
     boundary = turn.tail
-    with terminal("saved-usage.log", "--session", "owner", "--record-turns", "--persona", "advice") as peer:
+    with terminal("saved-usage.log", "--session", "owner", "--record-turns", "--persona", "advice", screen=True) as peer:
         peer.terminal(b"Enter sends")
         session_file.write_bytes(original)
         peer.send(b"/usage last\r")
-        peer.terminal(b"1 reply saved")
-        peer.terminal(b"Saved reply awaiting recovery")
-        peer.terminal(b"locally estimated")
+        peer.visible("1 reply saved", "Saved reply awaiting recovery", "locally estimated")
         peer.send(b"/status\r")
-        peer.terminal(b"1 reply saved")
-        peer.terminal("Provider recovery · Reply saved · /resume-turn".encode())
+        peer.visible("1 reply saved", "Provider recovery · Reply saved · /resume-turn")
         peer.send(b"/recovery route\r")
         peer.terminal(b"A saved reply matches this request. Use /resume-turn.")
         peer.send(b"/recovery pick\r")
