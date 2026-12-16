@@ -1467,7 +1467,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     return {"message": {"role": "assistant", "content": "Remembered approval changed before execution."}}
                 assert ("file checked" in last.content) is not clipped_test
                 if preview_fixture:
-                    assert "chars omitted" in last.content and "earlier verification output" not in last.content
+                    bounded = re.search(r"\[Showing bytes [1-9]\d* to \d+ of \d+\.", last.content)
+                    assert bounded or "chars omitted" in last.content, last.content
+                    assert "earlier verification output" not in last.content
                 if crash == "provider-verifier":
                     reached.set()
                     await asyncio.Event().wait()
@@ -3137,6 +3139,24 @@ def test_recorded_host_rejection_survives_restart_after_settlement(workspace, ca
     assert (workspace / "answer.py").read_text() == "value = 1\n"
 
 
+def _resume_jsonl_in_subprocess(workspace, turn_id, *options):
+    entry = """
+from pathlib import Path
+from tests.integration.test_coding_recovery import install_coding_provider
+from wairu.cli.main import main
+install_coding_provider(Path.cwd(), None, None)
+main()
+"""
+    completed = subprocess.run(
+        [sys.executable, "-B", "-c", entry, "--config", "fixture.toml", "--resume-turn", turn_id,
+         "--output-format", "jsonl", *options],
+        cwd=workspace, env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])},
+        capture_output=True, timeout=35,
+    )
+    assert completed.returncode == 0, (completed.stdout, completed.stderr)
+    return completed
+
+
 @pytest.mark.parametrize("feedback", ["native", "flat", "historical"])
 def test_handler_failure_reaches_feedback_jsonl_and_trace_after_restart(workspace, feedback):
     (workspace / "handler-failure").touch()
@@ -3151,18 +3171,8 @@ def test_handler_failure_reaches_feedback_jsonl_and_trace_after_restart(workspac
     assert turn.results[key]["result"]["error_code"] == "execution_failed"
     assert turn.results[key]["result"]["error"] == "Tool read_file_lines failed while executing."
     capture = workspace / "handler-failure.jsonl"
-    entry = """
-from pathlib import Path
-from tests.integration.test_coding_recovery import install_coding_provider
-from wairu.cli.main import main
-install_coding_provider(Path.cwd(), None, None)
-main()
-"""
-    completed = subprocess.run(
-        [sys.executable, "-c", entry, "--config", "fixture.toml",
-         "--allowed-tools", "run_command,patch_file,read_file_lines", "--resume-turn", turn.id,
-         "--trace-file", str(capture), "--output-format", "jsonl"],
-        cwd=workspace, capture_output=True, check=True, timeout=35,
+    completed = _resume_jsonl_in_subprocess(
+        workspace, turn.id, "--allowed-tools", "run_command,patch_file,read_file_lines", "--trace-file", str(capture),
     )
     frames = [json.loads(line) for line in completed.stdout.splitlines()]
     [settled] = [frame for frame in frames if frame["type"] == "tool.settled"]
@@ -3209,19 +3219,7 @@ def test_jsonl_resumes_an_edit_started_in_legacy_output_mode(workspace):
             f'command = {json.dumps(sys.executable)}\n'
             "args = ['-c', \"from pathlib import Path; Path('mcp-started').touch()\"]\n"
         )
-    entry = """
-from pathlib import Path
-from tests.integration.test_coding_recovery import install_coding_provider
-from wairu.cli.main import main
-install_coding_provider(Path.cwd(), None, None)
-main()
-"""
-    completed = subprocess.run(
-        [sys.executable, "-c", entry,
-         "--config", "fixture.toml", "--allowed-tools", "run_command,patch_file",
-         "--resume-turn", turn.id, "--output-format", "jsonl"],
-        cwd=workspace, capture_output=True, check=True, timeout=30,
-    )
+    completed = _resume_jsonl_in_subprocess(workspace, turn.id, "--allowed-tools", "run_command,patch_file")
     frames = [json.loads(line) for line in completed.stdout.splitlines()]
     assert not (workspace / "mcp-started").exists()
     assert all(frame["replayed"] is (frame["at"] <= previous_tail) for frame in frames if "at" in frame)
