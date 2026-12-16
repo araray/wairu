@@ -307,7 +307,8 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
             peer.terminal(draft)
             assert len(model.requests) == 2
             peer.send(b"\x01/usage last\r")
-            peer.visible("Usage", "Saved model steps · 2 records · 2 provider-reported", "40 / 10 tokens · 50 total")
+            peer.visible("Last recorded turn", "Saved model steps · 2 records · 2 provider-reported",
+                         "40 / 10 tokens · 50 total")
             saved = read_turn_usage(ledger.journal, str(workspace), turn["id"])
             assert saved["closed"] is True
             wall = saved["wall_timing"]
