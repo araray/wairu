@@ -171,12 +171,15 @@ RESERVED_CHECK_FIELDS = ("check_after_rounds", "check_checkpoint_command", "chec
                          "required_check_tail_lines", "required_check_timeout", "reserved_check_guidance",
                          "verifier_only_run_command", "supervise_required_check", "keep_verifier_attached",
                          "observe_required_check_edits")
+AUTOMATIC_CHECK_RESERVATION_KEY = "reserve_check_after_required_edits"
 
 
 @dataclass(frozen=True, slots=True)
 class RequiredCheckSelection:
+    """An unset reservation follows the profile policy for required edits."""
+
     command: str
-    reserve_round: bool = False
+    reserve_round: bool | None = None
     output_tail_lines: int | None = None
 
 
@@ -376,6 +379,16 @@ def valid_checkpoints(value: object, tool_round_limit: int, required_command: ob
             return False
         previous = step
     return True
+
+
+def reserve_final_check_after_edits(protocol: object, tool_round_limit: int) -> bool:
+    if tool_round_limit < 2:
+        return False
+    settings = protocol if isinstance(protocol, dict) else {}
+    reserve = settings.get(AUTOMATIC_CHECK_RESERVATION_KEY, True)
+    if type(reserve) is not bool:
+        raise ValueError("[wairu.protocol] reserve_check_after_required_edits must be true or false.")
+    return reserve
 
 
 def reserved_check_fields(protocol: object, tool_round_limit: int, required_command: str | None = None) -> dict:

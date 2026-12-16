@@ -213,7 +213,7 @@ def run_command(
             if tool_round_limit is not None and tool_round_limit < 2:
                 raise ConfigurationError("--reserve-check-round needs at least two tool rounds.")
         if reserve_check_round or check_tail_lines is not None:
-            check_selection = RequiredCheckSelection(required_check, reserve_check_round, check_tail_lines)
+            check_selection = RequiredCheckSelection(required_check, reserve_check_round or None, check_tail_lines)
     required_edit_paths = None
     if require_edit:
         from wairu.sessions.required_edits import prepare_edit_paths

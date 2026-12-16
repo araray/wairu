@@ -4867,7 +4867,10 @@ def test_next_reopens_early_verification_approval_and_repairs(
         assert "check_finish" not in usage
 
 
-@pytest.mark.parametrize(("exit_code", "reservation"), [(0, None), (7, None), (0, "slash"), (7, "cli"), (0, "rejection")])
+@pytest.mark.parametrize(("exit_code", "reservation"), [
+    (0, None), (7, None), (0, "slash"), (7, "cli"), (0, "rejection"),
+    (0, "automatic"), (0, "config-opt-out"), (0, "slash-opt-out"),
+])
 def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, monkeypatch, exit_code, reservation):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
@@ -4890,7 +4893,9 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
             verifier.write(f"raise SystemExit({exit_code})\n")
     before = fixture.snapshot(workspace)
     before_git = fixture.git_state(workspace)
-    preview = 8 if reservation else None
+    required_edit = reservation in {"automatic", "config-opt-out", "slash-opt-out"}
+    reserved = reservation in {"slash", "cli", "rejection", "automatic"}
+    preview = 8 if reserved else None
     rejection = reservation == "rejection"
     slash_reservation = reservation in {"slash", "rejection"}
     total_rounds = 7 if rejection else 3
@@ -4899,7 +4904,7 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
         rejected = 0
 
         def answer(self, body):
-            if reservation and fixture.TITLE not in json.dumps(body["messages"]):
+            if reserved and fixture.TITLE not in json.dumps(body["messages"]):
                 if len(self.checks) == 2:
                     if rejection and self.rejected < 2:
                         assert "edit_file" in {tool["function"]["name"] for tool in body["tools"]}
@@ -4931,25 +4936,34 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"),
                    DEEPSEEK_API_KEY=fixture.KEY)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         config = Path(flags[1])
         profile = config.read_text().replace('default_provider="deepseek"', 'default_provider="offline-startup"')
         config.write_text('[wairu]\ndefault_provider="offline-startup"\n' + profile.replace(f'api_key="{fixture.KEY}"\n', ""))
+        if reservation == "config-opt-out":
+            with config.open("a") as settings:
+                settings.write("reserve_check_after_required_edits = false\n")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         command = [str(entry), *flags[:2], "run"]
         next_verifier = f"{verifier} --next"
         if exit_code:
             write_workspace_check(journal, str(workspace), next_verifier)
-        launch_check = ["--require-check", verifier] if exit_code else []
+        launch_check = ["--require-check", verifier] if exit_code or required_edit else []
         if reservation:
             launch_check.extend(["--max-tool-rounds", str(total_rounds)])
         if reservation == "cli":
-            launch_check.extend(["--reserve-check-round", "--check-tail-lines", str(preview)])
+            launch_check.append("--reserve-check-round")
+        if reservation in {"cli", "automatic"}:
+            launch_check.extend(["--check-tail-lines", str(preview)])
+        if required_edit:
+            launch_check.extend(["--require-edit", "quote.py"])
 
         with Peer([*command, *launch_check, "--session", "owner"], env, workspace, 65,
                   tmp_path / "required-check.log") as peer:
             peer.terminal(b"No active model. Use /model")
             peer.terminal(b"Enter sends")
-            if not exit_code:
+            if not exit_code and not required_edit:
                 peer.send(f"/verify {verifier}\r".encode())
                 peer.terminal(b"Required shell check for new turns")
                 if slash_reservation:
@@ -4963,10 +4977,22 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
                     verifier, reserve_round=slash_reservation, output_tail_lines=preview,
                 )
                 assert not script.requests and not counter.exists()
+            if reservation == "slash-opt-out":
+                peer.send(b"/verify unreserve\r")
+                peer.terminal(b"Required shell check for new turns")
+                peer.send(b"/verify save\r")
+                peer.terminal(b"Workspace verifier saved")
+                assert read_workspace_check_selection(journal, str(workspace)) == RequiredCheckSelection(verifier, False)
             peer.send(f"/model deepseek:{fixture.MODEL}\r".encode())
             peer.terminal(b"Route selected")
             peer.send(fixture.PROMPT.encode() + b"\r")
             peer.terminal(b"/allow 1")
+            if required_edit:
+                [stream] = journal.streams(str(workspace), "coding")
+                opened = CodingReceipts(journal, str(workspace), stream["id"], parent="owner")
+                opened.load()
+                assert opened.opened["required_edit_paths"] == ["quote.py"]
+                assert opened.check_round_reserved is reserved, "Wrong interactive reservation for required edits"
             record_edit_decision(script, before, before_git, "allow", "/allow 1")
             peer.send(b"/allow 1\r")
             peer.terminal(b"/allow 2")
@@ -4976,7 +5002,7 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
             pending.load()
             assert pending.opened["required_check"] == verifier
             assert pending.status()["required_check"]["status"] == "pending"
-            if reservation:
+            if reserved:
                 assert pending.ordinary_tool_round_limit == total_rounds - 1 and pending.tool_round_limit == total_rounds
                 assert pending.check_reminder_step == (4 if rejection else 2)
             [approval] = pending.pending_approval_requests()
@@ -4993,6 +5019,9 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
 
         if not exit_code:
             write_workspace_check(journal, str(workspace), next_verifier)
+            if reservation == "automatic":
+                with config.open("a") as settings:
+                    settings.write("reserve_check_after_required_edits = false\n")
             with Peer([*command, "--resume-turn", turn_id], env, workspace, 45,
                       tmp_path / "resumed-check.log") as peer:
                 peer.terminal(b"/allow 2")
@@ -5006,7 +5035,7 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
                 peer.terminal(b"turn 1")
                 peer.send(b"/usage last\r")
                 peer.terminal(line)
-                if reservation:
+                if reserved:
                     peer.terminal(f"{total_rounds - 1} ordinary + 1 reserved round".encode())
                 peer.send(b"/verify\r")
                 peer.terminal(next_verifier.encode())
@@ -5019,7 +5048,7 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
         [reply] = json.loads(output)["turns"]
         check = reply["required_check"]
         assert check == summary["required_check"] and check["status"] == outcome and check["exit_code"] == exit_code
-        assert check.get("ordinary_round_limit") == (total_rounds - 1 if reservation else None)
+        assert check.get("ordinary_round_limit") == (total_rounds - 1 if reserved else None)
         assert check.get("output_tail_lines") == preview
         assert summary.get("tool_stop") == ("invalid_tool_proposal" if rejection else None)
         [history] = recorded_transcript_ranges(journal, str(workspace), "owner", pending.opened["llmcore_session_id"])
@@ -5031,6 +5060,9 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
         assert closing["required_check"] == check
         assert verifier not in json.dumps(check)
         assert counter.read_text() == "verified\n" and script.checks == list(fixture.MAIN_STEPS) and not script.failures
+        if required_edit:
+            pending.load()
+            assert pending.closed["required_edits"]["status"] == "passed"
 
 
 @pytest.mark.parametrize(

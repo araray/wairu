@@ -1217,6 +1217,7 @@ class REPLCommandHandler:
     async def _cmd_verify(self, args: str) -> bool:
         try:
             check = await self.session.select_required_check(args)
+            reserved = check is not None and self.session.reserve_check_round
         except (OSError, ValueError, sqlite3.Error) as exc:
             console.print(Text(_escape_terminal_controls(str(exc)), style="red"), soft_wrap=True)
         else:
@@ -1228,7 +1229,7 @@ class REPLCommandHandler:
                 console.print(Text(f"Required shell check for new turns\n{_escape_terminal_controls(check)}"), soft_wrap=True)
                 if (lines := self.session.check_tail_lines) is not None:
                     console.print(f"Output preview · {lines:,} final lines per stream.")
-                if self.session.reserve_check_round:
+                if reserved:
                     console.print("Final tool round reserved for verification.")
         return True
 

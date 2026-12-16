@@ -8898,6 +8898,9 @@ wairu run --record-turns --require-check 'python -m pytest -q' --reserve-check-r
 Use `/verify save` to save the command and reservation for this checkout's
 recorded Lite sessions, including ACP. `--require-check` supplies the command
 and `--reserve-check-round` opts into the reservation for this launch.
+When `--require-edit` and a required check apply to the same turn, Wairu
+reserves the final round automatically if at least two rounds are available.
+Use `/verify unreserve` to override that default for the current selection.
 Use `/verify --tail-lines 8` to bind an eight-line preview per output stream
 to the selected command, or `/verify --tail-lines 0` for the default preview.
 The workspace default stores the preview with the command. At launch,
@@ -14554,8 +14557,8 @@ invalid proposal is visible as a blocked call in the trace. Set
 `tool_argument_feedback = false` in `[wairu.darwin]` to use generic
 validation feedback.
 
-New headless Lite turns that combine `--require-edit` and
-`--require-check` reserve the last round for the verifier when there are
+New recorded Lite turns, including interactive runs, reserve the last
+round for the verifier when both an edit and a check are required and there are
 at least two rounds. Set `reserve_check_after_required_edits = false` in
 `[wairu.protocol]` to let the model use all the rounds. Use
 `--reserve-check-round` to request the reservation explicitly, including

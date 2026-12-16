@@ -73,6 +73,7 @@ from wairu.sessions.saved_text_reads import offload_file_feedback_from_config
 from wairu.sessions.journal import JournalConflict, JournalWriter, _is_contention, contract_digest, default_journal
 from wairu.sessions.reference_dirs import read_reference_dirs
 from wairu.sessions.required_check import (
+    AUTOMATIC_CHECK_RESERVATION_KEY,
     EXIT_REQUIRED_CHECK_FAILED,
     RESERVED_CHECK_FIELDS,
     RequiredCheckOverride,
@@ -82,6 +83,7 @@ from wairu.sessions.required_check import (
     required_check_completion,
     required_check_failed,
     required_check_summary,
+    reserve_final_check_after_edits,
     verifier_edit_observation_fields,
     verifier_supervision_fields,
     reserved_check_fields,
@@ -1253,8 +1255,17 @@ class REPLSession:
 
     @property
     def reserve_check_round(self) -> bool:
+        return self._should_reserve_check_round()
+
+    def _should_reserve_check_round(self, rounds: int | None = None) -> bool:
         selection = self._required_check_selection
-        return selection.reserve_round if selection and self.active_engine == "lite" else False
+        if selection is None or self.active_engine != "lite":
+            return False
+        if selection.reserve_round is not None:
+            return selection.reserve_round
+        return bool(self._required_edit_paths) and reserve_final_check_after_edits(
+            self._wairu_config_section("protocol"), self.tool_round_limit if rounds is None else rounds,
+        )
 
     @property
     def check_tail_lines(self) -> int | None:
@@ -1303,8 +1314,9 @@ class REPLSession:
                 raise ValueError("Use /verify --tail-lines N with 1 to 2000 lines, or 0 for the default preview.")
             self._required_check_selection = self._required_check_override = replace(selection, output_tail_lines=lines or None)
         elif valid_check_command(value):
+            selection = self._required_check_selection
             self._required_check_selection = self._required_check_override = RequiredCheckSelection(
-                value, reserve_round=self.reserve_check_round,
+                value, reserve_round=selection.reserve_round if selection and self.active_engine == "lite" else None,
             )
         else:
             raise ValueError("Enter a nonempty shell command of at most 8192 characters.")
@@ -1712,6 +1724,7 @@ class REPLSession:
         offload_shell_feedback: bool | int | None = None,
         offload_file_feedback: bool | int = False,
         legacy_shell_feedback_config: bool = False,
+        legacy_check_reservation_config: bool = False,
     ) -> str:
         if project_context is None:
             project_context = ProjectContextSnapshot() if self._scoped_recorded_instructions() else self._project_snapshot
@@ -1729,6 +1742,8 @@ class REPLSession:
                            "compact_tool_annotations", "interactive_native_response_repair", *RESERVED_CHECK_FIELDS}
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
+            if not legacy_check_reservation_config:
+                frozen_keys.add(AUTOMATIC_CHECK_RESERVATION_KEY)
             if isinstance(protocol, dict) and frozen_keys.intersection(protocol):
                 # These policies are bound by the turn or by its individual requests.
                 wairu = dict(settings)
@@ -1813,6 +1828,14 @@ class REPLSession:
         })
 
     def _matches_recorded_binding(self, expected, policy=None, **options) -> bool:
+        if self._matches_recorded_binding_version(expected, policy, **options):
+            return True
+        # Older recordings included this admission-only preference in their digest.
+        return AUTOMATIC_CHECK_RESERVATION_KEY in self._wairu_config_section("protocol") and (
+            self._matches_recorded_binding_version(expected, policy, legacy_check_reservation_config=True, **options)
+        )
+
+    def _matches_recorded_binding_version(self, expected, policy=None, **options) -> bool:
         if self._recorded_binding(policy, **options) == expected:
             return True
         config = self._config
@@ -2211,12 +2234,12 @@ class REPLSession:
                 if timeout is not None:
                     response_fields["required_check_timeout"] = timeout
             elif spec_workflow_scope is None and self.required_check is not None and not planning and participant_guidance is None:
-                if self.reserve_check_round:
-                    try:
+                try:
+                    if self.reserve_check_round:
                         response_fields.update(self._reserved_check_fields(max_tool_rounds))
-                    except ValueError as exc:
-                        raise UnsettledTurn("invalid_tool_round_limit", str(exc)) from exc
-                    response_fields["reserve_check_round"] = True
+                        response_fields["reserve_check_round"] = True
+                except ValueError as exc:
+                    raise UnsettledTurn("invalid_tool_round_limit", str(exc)) from exc
                 runtime = self._require_grimoire_runtime()
                 check_spell = (CHECKPOINT_SPELL if "check_after_rounds" in response_fields
                                and "check_checkpoint_command" not in response_fields else CHECK_SPELL)
@@ -4711,7 +4734,7 @@ class REPLSession:
     def set_tool_round_limit(self, limit: int | None) -> None:
         settings = self._wairu_config_section("protocol") if limit is None else {"max_tool_rounds": limit}
         rounds = max_tool_rounds_from_config(settings, recorded=self._record_coding_turns)
-        if self.reserve_check_round:
+        if self._should_reserve_check_round(rounds):
             self._reserved_check_fields(rounds)
         self._tool_round_limit = limit
         if self._tool_dispatcher is not None:
