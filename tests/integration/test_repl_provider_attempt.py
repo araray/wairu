@@ -265,7 +265,9 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
             command.append("--no-tui")
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
 
-        owner_timeout = 85 if surface == "browser" else 55 if surface == "attached" else 22
+        # The PTY deadline includes process startup and all operator decisions.
+        # The profile and recorded receipt exercise the actual HTTP deadlines.
+        owner_timeout = 85
         with Peer(command, env, tmp_path, owner_timeout, tmp_path / "owner-retry.log") as peer:
             peer.terminal(b"wairu [owner]>" if classic else b"Enter sends")
             peer.send(b"Read fixture.py and report its answer.\r")
@@ -356,7 +358,7 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
 
         if surface == "classic":
             profile.write_bytes(original.replace(b"timeout=1\n", b"timeout=2\n"))
-            with Peer(command, env, tmp_path, 18, tmp_path / "owner-retry-drift.log") as peer:
+            with Peer(command, env, tmp_path, owner_timeout, tmp_path / "owner-retry-drift.log") as peer:
                 peer.terminal(b"wairu [owner]>")
                 peer.send(b"/resume-turn\r")
                 peer.terminal(b"contract_changed")
@@ -370,7 +372,7 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
                 assert peer.process.wait(timeout=8) == 0
 
             profile.write_bytes(original)
-            with Peer(command, env, tmp_path, 18, tmp_path / "owner-retry-restored.log") as peer:
+            with Peer(command, env, tmp_path, owner_timeout, tmp_path / "owner-retry-restored.log") as peer:
                 peer.terminal(b"wairu [owner]>")
                 peer.send(b"/resume-turn\r")
                 peer.terminal(b"The saved file read confirms the answer.")
