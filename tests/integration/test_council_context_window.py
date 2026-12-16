@@ -13,14 +13,20 @@ from pathlib import Path
 import pytest
 
 
-def test_ordered_council_shares_bounded_ballots_with_sixteen_seats(tmp_path):
+def test_ordered_council_shares_a_single_narrative_budget_with_twenty_seats(tmp_path):
     pytest.importorskip("openai")
     from benchmarks import replacement as fixture
+    from wairu.sessions.journal import contract_digest
 
-    model, window = "ordered-window", 16384
-    seats = [f"reviewer-{index:02d}" for index in range(1, 17)]
+    model, window = "ordered-window", 8192
+    seats = [f"reviewer-{index:02d}" for index in range(1, 21)]
+    cap, budget = 512, 8192
+    fields = ("rationale", "strongest_objection", "verification")
     explanation = ("α A documented observation and its complete supporting reasoning. " * 42).strip()
-    vote = dict(choice="A", rationale=explanation, strongest_objection=explanation, verification=explanation)
+    vote = dict(choice="A", rationale=explanation, strongest_objection=explanation, verification="Run the checks.")
+    challenge = {
+        "source": seats[-1], "target": seats[0], "field": "strongest_objection", "question": "How would you verify it?",
+    }
     observations = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -49,7 +55,7 @@ def test_ordered_council_shares_bounded_ballots_with_sixteen_seats(tmp_path):
                 return
             assert self.path == "/v1/chat/completions"
             answer = vote if "source_round" not in brief else {
-                "order": list(reversed(seats)), "reason": "Start with the last reviewer.", "challenges": [],
+                "order": list(reversed(seats)), "reason": "Start with the last reviewer.", "challenges": [challenge],
             }
             self.respond(fixture.completion(body, json.dumps(answer))[1])
 
@@ -59,22 +65,25 @@ def test_ordered_council_shares_bounded_ballots_with_sixteen_seats(tmp_path):
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         try:
-            for cap in (0, 512):
-                root = tmp_path / str(cap)
+            for mode in ("per-field", "shared"):
+                root = tmp_path / mode
                 root.mkdir()
                 env = fixture.isolated_environment(root)
+                if source_path := os.environ.get("PYTHONPATH"):
+                    env["PYTHONPATH"] = source_path
                 profile = root / "wairu.toml"
                 profile.write_text(
                     '[llmcore]\ndefault_provider="serving"\n[providers.serving]\ntype="vllm"\n'
                     f'base_url="http://127.0.0.1:{server.server_port}/v1"\n'
                     f'default_model="{model}"\ntransport="httpx"\nrendered_chat_tokenizer=true\n'
                     '[storage.vector]\ntype=""\n[embedding]\nenabled=false\n'
+                    + ('[wairu.council]\nshared_ballot_budget_bytes=0\n' if mode == "per-field" else "")
                 )
                 args = [
                     "--config", str(profile), "council", "run", "--question", "Which design handles the fixture?",
                     "--option", "A", "--option", "B", "--record", "--max-rounds", "2",
                     "--order", "facilitator", "--knowledge", "latest", "--facilitator", f"serving:{model}",
-                    "--prior-ballot-field-bytes", "192", "--peer-ballot-field-bytes", str(cap),
+                    "--prior-ballot-field-bytes", str(cap), "--peer-ballot-field-bytes", str(cap),
                     "--facilitator-ballot-field-bytes", str(cap), "--prompt-ballots", "--max-output-tokens", "2500",
                     *(token for seat in seats for token in ("--seat", f"{seat}=serving:{model}")),
                 ]
@@ -86,30 +95,47 @@ def test_ordered_council_shares_bounded_ballots_with_sixteen_seats(tmp_path):
                 measured = {entry[2] for entry in observations if entry[0] == "/tokenize"}
                 assert all(entry[2] in measured for entry in sent)
                 counts = [sum(row["status"] == "voted" for row in record["seats"]) for record in result["rounds"]]
-                grades[cap] = {
+                grades[mode] = {
                     "votes_by_round": counts, "requests": len(sent),
                     "maximum_measured_input": max(entry[1] for entry in observations),
                     "facilitator_status": result["rounds"][1]["facilitation"]["status"],
                 }
-                if cap == 0:
-                    assert min(counts) < 16 and grades[cap]["facilitator_status"] == "failed"
+                (tmp_path / "comparison.json").write_text(json.dumps(grades, indent=2))
+                if mode == "per-field":
+                    assert counts[-1] < len(seats)
                     continue
-                assert counts == [16, 16] and len(sent) == 33
+                assert counts == [len(seats)] * 2 and len(sent) == 2 * len(seats) + 1
+                assert result["generation_policy"]["shared_ballot_budget_bytes"] == budget
                 [facilitator] = [brief for _, _, _, brief in sent if "source_round" in brief]
                 assert [row["seat"] for row in facilitator["previous_round"]] == seats
                 assert result["rounds"][1]["voting_order"]["seats"] == list(reversed(seats))
-                assert result["rounds"][0]["seats"][0]["ballot"]["rationale"] == explanation
-                for _, _, _, brief in sent:
-                    sharing = brief["previous_round"] if "source_round" in brief else brief["earlier_ballots"]
+                for round_record in result["rounds"]:
+                    assert all(row["ballot"] == vote for row in round_record["seats"])
+                last = sent[-1][3]
+                assert [row["seat"] for row in last["previous_round"]] == seats
+                assert [row["seat"] for row in last["earlier_ballots"]] == list(reversed(seats[1:]))
+                observed = last["facilitator_question"]
+                source = facilitator["previous_round"][-1]
+                assert observed["source_text"] == source["ballot"]["strongest_objection"]
+                assert observed["source_omitted_bytes"] == source["omitted_narrative_bytes"]["strongest_objection"]
+                assert observed["source_sha256"] == contract_digest({
+                    "round": 1, "seat": seats[-1], "status": "voted", "ballot": vote,
+                })
+                for _, tokens, _, brief in sent:
+                    assert tokens < window
+                    sharing = [*brief.get("previous_round", ()), *brief.get("earlier_ballots", ())]
+                    assert sum(len(row["ballot"][key].encode()) for row in sharing for key in fields) <= budget
                     for row in sharing:
-                        assert row["ballot"]["choice"] == "A"
-                        text = row["ballot"]["rationale"]
-                        assert explanation.startswith(text) and 0 < len(text.encode()) <= cap
-                        assert row["omitted_narrative_bytes"]["rationale"] == len(explanation.encode()) - len(text.encode())
+                        assert row["status"] == "voted" and row["ballot"]["choice"] == "A"
+                        omitted = row.get("omitted_narrative_bytes", {})
+                        assert row["ballot"]["verification"] == vote["verification"]
+                        for key in fields:
+                            excerpt = row["ballot"][key]
+                            assert vote[key].startswith(excerpt) and 0 < len(excerpt.encode()) <= cap
+                            assert omitted.get(key, 0) == len(vote[key].encode()) - len(excerpt.encode())
         finally:
             server.shutdown()
             thread.join()
-    (tmp_path / "comparison.json").write_text(json.dumps(grades, indent=2))
 
 
 @pytest.mark.parametrize(
