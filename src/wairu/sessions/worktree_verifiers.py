@@ -39,7 +39,9 @@ DIAGNOSTIC_STREAMS = ("stdout", "stderr")
 DIAGNOSTIC_STREAM_FIELDS = {*DIAGNOSTIC_STREAMS, *(f"{name}_truncated" for name in DIAGNOSTIC_STREAMS)}
 _DIAGNOSTIC_OMISSION = b"\n... (middle omitted) ...\n"
 _PYTHON_LOCATION = re.compile(r'File "([^"\n]+)", line ([1-9][0-9]{0,7})')
-_NUMBERED_LOCATION = re.compile(r'^([^:\n]+):([1-9][0-9]{0,7})(?::\d+)?:', re.MULTILINE)
+_DIAGNOSTIC_ORIGIN = r"^[ \t]*(?:[0-9]+>[ \t]*)?((?:[a-zA-Z]:[/\\])?[^:\r\n]+?)"
+_NUMBERED_LOCATION = re.compile(_DIAGNOSTIC_ORIGIN + r":([1-9][0-9]{0,7})(?::[0-9]+)?:", re.MULTILINE)
+_MSVC_LOCATION = re.compile(_DIAGNOSTIC_ORIGIN + r"\(([1-9][0-9]{0,7})(?:,[ \t]*[0-9]+)?\)[ \t]*:", re.MULTILINE)
 
 
 def valid_check_name(name: object) -> bool:
@@ -318,7 +320,7 @@ def failed_diagnostic_locations(diagnostics, *, include_timeout=False):
         return []
     text = "\n".join(str(diagnostics.get(key, "")) for key in ("stderr", "stdout"))
     return [(path.strip(), int(line))
-            for pattern in (_PYTHON_LOCATION, _NUMBERED_LOCATION) for path, line in pattern.findall(text)]
+            for pattern in (_PYTHON_LOCATION, _NUMBERED_LOCATION, _MSVC_LOCATION) for path, line in pattern.findall(text)]
 
 
 def profile_rounds(events):

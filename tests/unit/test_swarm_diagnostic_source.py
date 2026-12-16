@@ -10,7 +10,7 @@ from wairu.sessions.swarm_diagnostic_source import (
     valid_diagnostic_source,
 )
 from wairu.sessions.swarm_worktrees import WorkerCheckout
-from wairu.sessions.worktree_verifiers import read_profile, validate_profile
+from wairu.sessions.worktree_verifiers import failed_diagnostic_locations, read_profile, validate_profile
 
 
 def test_profile_receipt_rejects_misattributed_or_oversized_failure_text():
@@ -162,3 +162,36 @@ def test_source_locations_are_distinct_and_share_the_budget_across_files(tmp_pat
         ("second.py", 2), ("first.py", 1), ("first.py", 2), ("first.py", 3),
     ]
     assert opened == ["first.py", "second.py"]
+
+
+def test_compiler_locations_keep_drive_letters_and_parenthesized_coordinates():
+    diagnostics = {"state": "failed", "stderr": (
+        "C:\\build root\\piece.cpp:11:3: error: malformed declaration\r\n"
+        "D:/sources/rules.cpp(5) : error C2143: invalid declaration\r\n"
+        "3>  engine sources\\move.cpp(9,4): warning C4100: unused parameter\r\n"
+        "src/piece.cpp:6: error: missing declaration\n"
+    )}
+    assert failed_diagnostic_locations(diagnostics) == [
+        (r"C:\build root\piece.cpp", 11), ("src/piece.cpp", 6),
+        ("D:/sources/rules.cpp", 5), (r"engine sources\move.cpp", 9),
+    ]
+
+
+def test_compiler_excerpts_require_paths_bound_to_the_checked_root(tmp_path):
+    source = tmp_path / "src" / "file name.cpp"
+    source.parent.mkdir()
+    content = b"one\ntwo\nthree\nfour\n"
+    source.write_bytes(content)
+    revision = byte_revision(content)
+    revisions = {"src/file name.cpp": revision}
+    diagnostics = {"state": "failed", "stderr": (
+        "Z:\\foreign\\src\\file name.cpp(3): error: foreign root\n"
+        "..\\src\\file name.cpp(4): error: outside checkout\n"
+        f"{source}(1): error: absolute source\n"
+        "src\\file name.cpp(2,6): error: relative source\n"
+    )}
+    profile = {"diagnostic_source_bytes": 512, "diagnostic_context_lines": 0}
+    excerpts = collect_diagnostic_source(tmp_path, diagnostics, profile, revisions)
+    assert [(row["path"], row["line"], row["lines"]) for row in excerpts] == [
+        ("src/file name.cpp", 1, ["1|one"]), ("src/file name.cpp", 2, ["2|two"]),
+    ]

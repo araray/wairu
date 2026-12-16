@@ -4,7 +4,7 @@ import os
 import re
 import stat
 from itertools import zip_longest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from wairu.plugins.line_reader import LINE_BREAK_RE
 from wairu.plugins.text_edits import byte_revision, decode_editable
@@ -75,15 +75,25 @@ def _quote(path, revision, line, rows, radius, limit):
 
 def _diagnostic_coordinates(checked_root, diagnostics, revisions):
     """Offer one distinct location per file before offering their later locations."""
+    native_paths = {}
+    for relative in revisions:
+        path = Path(relative)
+        native_paths[path] = None if path in native_paths else relative
     locations = {}
     for name, line in failed_diagnostic_locations(diagnostics, include_timeout=True):
         path = Path(name)
-        if path.is_absolute():
+        if path.anchor:
             if not path.is_relative_to(checked_root):
                 continue
             path = path.relative_to(checked_root)
+        elif (windows := PureWindowsPath(name)).anchor:
+            continue
+        elif "\\" in name and path.as_posix() not in revisions:
+            path = Path(windows.as_posix())
         relative = path.as_posix()
-        if relative in revisions and (relative in locations or len(locations) < _MAX_EXCERPTS):
+        if relative not in revisions:
+            relative = native_paths.get(path)
+        if relative is not None and (relative in locations or len(locations) < _MAX_EXCERPTS):
             locations.setdefault(relative, {})[line] = None
     for lines in zip_longest(*locations.values()):
         yield from ((path, line) for path, line in zip(locations, lines, strict=True) if line is not None)

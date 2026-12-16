@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from wairu.plugins.line_reader import numbered_page_handoff
 from wairu.plugins.patch_files import PATCH_FILES
@@ -205,12 +205,23 @@ def _diagnostic_locations(prompt):
 
 
 def _focus_line(checkout, page, diagnostics):
-    relative = Path(page["path"]).relative_to(checkout.root).as_posix()
+    relative = Path(page["path"]).relative_to(checkout.root)
     first, rows = page["offset"], page["lines"]
     return next((
         line for path, line in diagnostics if first <= line < first + len(rows)
-        and (path == relative or path.endswith("/" + relative))
+        and _matches_diagnostic_path(path, relative)
     ), None)
+
+
+def _matches_diagnostic_path(path, relative):
+    local = relative.as_posix()
+    if path == local or path.endswith("/" + local):
+        return True
+    windows = PureWindowsPath(path)
+    if windows.drive or "\\" in path or isinstance(relative, PureWindowsPath):
+        parts = PureWindowsPath(local).parts
+        return PureWindowsPath(*windows.parts[-len(parts):]) == PureWindowsPath(local)
+    return False
 
 
 def _quote_bytes(field, payload, index):

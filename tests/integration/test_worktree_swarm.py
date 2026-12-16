@@ -6367,24 +6367,27 @@ def test_worktree_recovers_a_timed_out_draft_without_resending_to_the_writer(tmp
         assert (origin / "source.txt").read_text() == "original\n"
 
 
-@pytest.mark.parametrize("multiple", [False, True], ids=["one-location", "multiple-locations"])
-def test_draft_check_quotes_an_earlier_edit_in_the_same_writer_turn(tmp_path, multiple):
+@pytest.mark.parametrize("locations", ["one-location", "multiple-locations", "msvc-locations"])
+def test_draft_check_quotes_an_earlier_edit_in_the_same_writer_turn(tmp_path, locations):
     from benchmarks import replacement as fixture
     from wairu.plugins.text_edits import byte_revision
     from wairu.sessions.swarm_diagnostic_source import diagnostic_source_size
 
     origin = tmp_path / "origin"
     origin.mkdir()
-    for name in ("first.txt", "second.txt", "untouched.txt"):
+    first_path = "engine sources/first.txt"
+    (origin / first_path).parent.mkdir()
+    for name in ("second.txt", "untouched.txt"):
         (origin / name).write_text("original\n")
+    multiple = locations != "one-location"
     padding = "context " + "x" * 112
     suffix = f"{padding}\nother pending\n" if multiple else ""
     original_first = "original\n" + suffix
     verified_first = f"verified\n{padding}\nother verified\n" if multiple else "verified\n"
-    (origin / "first.txt").write_text(original_first)
+    (origin / first_path).write_text(original_first)
     partial_revision = byte_revision(("partial\n" + suffix).encode())
     old_lines = [(1, "partial"), (3, "other pending")] if multiple else [(1, "partial")]
-    expected_source = [{"path": "first.txt", "revision": partial_revision, "line": line, "offset": line,
+    expected_source = [{"path": first_path, "revision": partial_revision, "line": line, "offset": line,
                         "lines": [f"{line}|{text}"]} for line, text in old_lines]
     allowance = diagnostic_source_size(expected_source) if multiple else 512
     fixture.git(origin, "init", "-q", "-b", "main")
@@ -6392,14 +6395,23 @@ def test_draft_check_quotes_an_earlier_edit_in_the_same_writer_turn(tmp_path, mu
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
     check_log = tmp_path / "checks.log"
     profile = tmp_path / "verifier.toml"
+
+    def diagnostic(line, message):
+        if locations == "msvc-locations":
+            compiler_path = first_path.replace("/", "\\")
+            return f"{compiler_path}({line},1) : error: {message}"
+        return f"{first_path}:{line}: {message}"
+
+    primary = diagnostic(1, "expected verified")
+    failures = [primary, "untouched.txt:1: unrelated observation"]
+    if multiple:
+        failures.extend((diagnostic(1, "duplicate"), diagnostic(3, "expected other verified")))
     first_check = (
         "from pathlib import Path\n"
         f"with Path({str(check_log)!r}).open('a') as log: log.write('first\\n')\n"
-        f"if Path('first.txt').read_text() != {verified_first!r}:\n"
-        "    print('first.txt:1: expected verified')\n"
-        + ("    print('first.txt:1: duplicate')\n    print('first.txt:3: expected other verified')\n" if multiple else "")
-        + "    print('untouched.txt:1: unrelated observation')\n"
-        "    raise SystemExit(1)\n"
+        f"if Path({first_path!r}).read_text() != {verified_first!r}:\n"
+        + "".join(f"    print({failure!r})\n" for failure in failures)
+        + "    raise SystemExit(1)\n"
     )
     second_check = (
         "from pathlib import Path\n"
@@ -6429,7 +6441,7 @@ def test_draft_check_quotes_an_earlier_edit_in_the_same_writer_turn(tmp_path, mu
             if second := fixture.native_feedback(messages, "second"):
                 check = json.loads(second[-1][1])["draft_check"]
                 assert [row["state"] for row in check["checks"]] == ["failed", "passed"]
-                assert "first.txt:1: expected verified" in check["stdout"]
+                assert primary in check["stdout"]
                 assert check.get("source_excerpts") == expected_source, "The later check lost the earlier edit's exact source"
                 excerpts = check["source_excerpts"]
                 replacements = ("verified", "other verified") if multiple else ("verified",)
@@ -6442,7 +6454,7 @@ def test_draft_check_quotes_an_earlier_edit_in_the_same_writer_turn(tmp_path, mu
                 check = json.loads(first[-1][1])["draft_check"]
                 assert check.get("source_excerpts") == expected_source, "The verifier lost one of its distinct source locations"
                 return patch("second", "second.txt", "original", "verified", byte_revision(b"original\n"))
-            return patch("first", "first.txt", "original", "partial", byte_revision(original_first.encode()))
+            return patch("first", first_path, "original", "partial", byte_revision(original_first.encode()))
 
     cli = Path(sys.executable).with_name("wairu")
     writer = Writer()
@@ -6457,7 +6469,7 @@ def test_draft_check_quotes_an_earlier_edit_in_the_same_writer_turn(tmp_path, mu
             assert not expired and code == 0 and not writer.failures, (error.decode(), output.decode(), writer.failures)
             return json.loads(output)
 
-        assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "first.txt",
+        assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", first_path,
                          "--owns", "second.txt", "--require-verification", "--verifier-profile", str(profile))["assignment"]
         batch = run("swarm", "run", "--task", "Verify both file changes.", "--model", f"deepseek:{fixture.MODEL}",
                     "--worktree", f"1={assignment}", "--require-edit", "1")
@@ -6467,8 +6479,8 @@ def test_draft_check_quotes_an_earlier_edit_in_the_same_writer_turn(tmp_path, mu
         assert member["result"]["worktree_writes"] == 3
         assert len(writer.requests) == 4
         assert check_log.read_text().splitlines() == ["first", "second"] * 3
-        assert (checkout / "first.txt").read_text() == verified_first
-        assert (origin / "first.txt").read_text() == original_first
+        assert (checkout / first_path).read_text() == verified_first
+        assert (origin / first_path).read_text() == original_first
         assert (checkout / "second.txt").read_text() == "verified\n"
         assert (origin / "second.txt").read_text() == "original\n"
 
