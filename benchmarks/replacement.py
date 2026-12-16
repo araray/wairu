@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -398,14 +399,22 @@ class HttpFailure:
         self.headers = headers or {}
 
 
+@dataclass
+class HeldStream:
+    prefix_bytes: int
+    flushed: threading.Event
+    release: threading.Event
+    timeout: float
+
+
 @contextlib.contextmanager
 def serve(script, *, responses=None, messages=None, tokenize=None, catalog=None, count_responses=None,
-          fragment_tools=False):
+          fragment_tools=False, hold_reply=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
-        def send(self, status, mime, content, headers=None):
+        def send(self, status, mime, content, headers=None, *, hold=None):
             encoded = content.encode()
             self.send_response(status)
             self.send_header("Content-Type", mime)
@@ -414,7 +423,13 @@ def serve(script, *, responses=None, messages=None, tokenize=None, catalog=None,
                 self.send_header(name, value)
             self.end_headers()
             with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                self.wfile.write(encoded)
+                if hold is None:
+                    self.wfile.write(encoded)
+                else:
+                    self.wfile.write(encoded[:hold.prefix_bytes])
+                    self.wfile.flush()
+                    hold.flushed.set()
+                    hold.release.wait(hold.timeout)
 
         def do_GET(self):
             if self.path.endswith("/models"):
@@ -472,6 +487,7 @@ def serve(script, *, responses=None, messages=None, tokenize=None, catalog=None,
                 else:
                     response = (messages(body, answer) if messages is not None else
                                 messages_response(answer, fragment_tools=fragment_tools))
+                hold = hold_reply(body, answer, *response) if hold_reply is not None else None
             except (AssertionError, IndexError) as exc:
                 script.failures.append(f"{type(exc).__name__}: {exc}")
                 self.send(400, "application/json", json.dumps({
@@ -483,7 +499,7 @@ def serve(script, *, responses=None, messages=None, tokenize=None, catalog=None,
                     "error": {"message": str(exc), "type": "invalid_request_error"},
                 }))
             else:
-                self.send(200, *response)
+                self.send(200, *response, hold=hold)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})

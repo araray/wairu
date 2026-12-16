@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 from uuid import uuid4
 
@@ -55,6 +56,7 @@ class ApprovalScript(fixture.CodingScript):
         self.denied_feedback = False
         self.change_after_review = change_after_review
         self.fragment_tools = fragment_tools
+        self.stream_cut = None
         self.final_answer = CHANGED if change_after_review else (fixture.FINAL if decision == "allow" else DENIED)
         self.operator_manifest = None
         self.reported_edit = None
@@ -74,6 +76,8 @@ class ApprovalScript(fixture.CodingScript):
         if title or len(self.checks) < 2:
             return super().answer(body)
         if self.reissue_requested and self.call_ids[1] == "q01_2":
+            if self.interruption["recovery_mode"] == "exact_provider_resend":
+                return self.stream_cut.resend(self, body)
             return self.reissue_edit(body)
         if not self.decisions:
             raise ValueError("Native edit feedback arrived before a recorded operator decision")
@@ -161,6 +165,75 @@ class ApprovalScript(fixture.CodingScript):
             raise ValueError("Reopened turn duplicated the original task or received an unsolicited restatement")
         self.interruption["original_prompt_disposition"] = "preserved" if original else "absent"
         return bool(original)
+
+
+class PartialEditStream:
+    """Flush one incomplete edit argument and hold the rest until the host dies."""
+
+    def __init__(self, timeout):
+        self.timeout = timeout
+        self.gate = None
+        self.request = None
+        self.fragment = None
+
+    def hold(self, body, answer, mime, payload):
+        if self.gate is not None or not isinstance(answer, tuple) or answer[0] != "q01_2":
+            return None
+        if mime != "text/event-stream":
+            raise ValueError("The partial-edit cut requires a native stream")
+        prefix = []
+        for frame in payload.split("\n\n"):
+            data = next((line[6:] for line in frame.splitlines() if line.startswith("data: ")), None)
+            if data in (None, "[DONE]"):
+                break
+            chunk = json.loads(data)
+            prefix.append(frame + "\n\n")
+            if chunk.get("type") == "content_block_delta":
+                fragment = chunk["delta"]["partial_json"]
+            elif calls := (chunk.get("choices") or [{}])[0].get("delta", {}).get("tool_calls"):
+                fragment = calls[0]["function"]["arguments"]
+            else:
+                continue
+            try:
+                json.loads(fragment)
+            except json.JSONDecodeError:
+                self.fragment = fragment
+                break
+            raise ValueError("The first edit fragment must be incomplete JSON")
+        if self.fragment is None or len("".join(prefix)) >= len(payload):
+            raise ValueError("The provider fixture could not withhold an edit continuation")
+        self.request = body
+        self.gate = fixture.HeldStream(len("".join(prefix).encode()), threading.Event(), threading.Event(), self.timeout)
+        return self.gate
+
+    def resend(self, script, body):
+        if body != self.request:
+            raise ValueError("The Wairu resend changed the original native request")
+        script.interruption["exact_provider_resend"] = True
+        script.call_ids[1] = "q01_2_reissued"
+        edit, args = script.steps[1]
+        return script.call_ids[1], edit, args
+
+    def kill(self, peer, script, before, before_git, session, approval_marker):
+        try:
+            while self.gate is None or not self.gate.flushed.wait(0.05):
+                if peer.process.poll() is not None or time.monotonic() >= peer.deadline:
+                    raise TimeoutError("The provider did not flush an incomplete edit fragment")
+                if self.gate is None:
+                    time.sleep(0.05)
+            interrupted_edit(peer, script, before, before_git, session, None)
+            while select.select([peer.output], [], [], 0)[0]:
+                try:
+                    peer.read("terminal output at the stream cut")
+                except ValueError:  # The killed client closed its terminal or pipe.
+                    break
+            if approval_marker in peer.log.read_bytes():
+                raise ValueError("An incomplete edit reached the operator's approval surface")
+            script.interruption.update(partial_argument=self.fragment, prefix_bytes=self.gate.prefix_bytes,
+                                       terminal_frame_withheld=True, no_partial_approval=True)
+        finally:
+            if self.gate is not None:
+                self.gate.release.set()
 
 
 class Peer:
@@ -421,8 +494,36 @@ def terminal_arm(arm, command, env, root, script, before, before_git, decision, 
             submit_kimi(peer, fixture.PROMPT, b"Fix quote.py so each item receives the per-item discount")
         else:
             peer.send(fixture.PROMPT.encode() + b"\r")
-        edit_panel(peer)
-        if restart and arm == "wairu":
+        if script.stream_cut and arm == "wairu":
+            script.stream_cut.kill(peer, script, before, before_git, None, edit)
+            [original] = wairu_status(command, env, root, script.workspace, timeout, "list")
+            ident = original["id"]
+            script.interruption["session"] = ident
+            paused = wairu_status(command, env, root, script.workspace, timeout, "show", ident)
+            if paused.get("unsettled_model_step") != 1 or not paused.get("provider_retry_eligible"):
+                raise ValueError("The partial edit must leave the original provider request unanswered")
+            if any(row["kind"] in {"approval.requested", "effect.started"} and row["body"].get("call_id") == "q01_2"
+                   for row in events(ident)):
+                raise ValueError("The partial edit was admitted before provider settlement")
+            peer = stack.enter_context(open_terminal(flags, "reopened.terminal.log"))
+            peer.terminal(ready)
+            peer.send(b"/resume-turn\r")
+            peer.terminal(b"provider_outcome_unknown")
+            peer.send(b"/recovery\r")
+            peer.terminal(b"authorizes one resend")
+            reviewed = wairu_status(command, env, root, script.workspace, timeout, "show", ident)
+            pause_cursor = reviewed["through_seq"]
+            resume_edit(script, before, before_git, reissue=True)
+            script.interruption["recovery_mode"] = "exact_provider_resend"
+            script.interruption["ordinary_resume_sent_no_request"] = True
+            peer.send(f"/retry-provider {pause_cursor} --resume\r".encode())
+            edit_panel(peer)
+            pending = pending_wairu_edit(events(ident), script.call_ids[1])
+        elif script.stream_cut:
+            script.stream_cut.kill(peer, script, before, before_git, None, edit)
+        else:
+            edit_panel(peer)
+        if restart and not script.stream_cut and arm == "wairu":
             [original] = wairu_status(command, env, root, script.workspace, timeout, "list")
             ident = original["id"]
             history = events(ident)
@@ -450,14 +551,19 @@ def terminal_arm(arm, command, env, root, script, before, before_git, decision, 
                 raise ValueError("The reopened Wairu turn changed the pending approval")
             resume_edit(script, before, before_git)
             script.interruption["same_pending_proposal"] = True
-        elif restart:
+        elif restart and arm == "kimi":
             [state] = (root / "home" / "sessions").glob("wd_*/session_*/state.json")
             ident = state.parent.name
-            interrupted_edit(peer, script, before, before_git, ident, {"call_id": "q01_2", "tool": "Edit"})
+            if script.stream_cut:
+                script.interruption["session"] = ident
+            else:
+                interrupted_edit(peer, script, before, before_git, ident, {"call_id": "q01_2", "tool": "Edit"})
             peer = stack.enter_context(open_terminal([*flags, "--session", ident], "reopened.terminal.log"))
             peer.terminal(ready)
             peer.terminal(ident.encode())
             if peer.terminal(edit, b"context:") == edit:
+                if script.stream_cut:
+                    raise ValueError("The reopened Kimi session presented an incomplete edit for approval")
                 peer.terminal(b"Approve once")
                 resume_edit(script, before, before_git)
                 script.interruption["same_pending_proposal"] = True
@@ -536,9 +642,13 @@ def sdk_arm(command, env, root, script, before, before_git, decision, timeout, *
             return request
 
         prompt(2, fixture.PROMPT)
-        request = approval("edit", script.call_ids[1])
+        if script.stream_cut:
+            script.stream_cut.kill(peer, script, before, before_git, session, b"approval/request")
+        else:
+            request = approval("edit", script.call_ids[1])
         if restart:
-            interrupted_edit(peer, script, before, before_git, session, request["params"])
+            if not script.stream_cut:
+                interrupted_edit(peer, script, before, before_git, session, request["params"])
             peer = open_sdk(stack, "reopened.sdk.jsonl")
             peer.json_send(id=2, method="session/resume", params={"sessionId": session})
             peer.json_until(lambda msg: msg.get("id") == 2, "SDK session resume")
@@ -546,6 +656,8 @@ def sdk_arm(command, env, root, script, before, before_git, decision, timeout, *
             observed = peer.json_until(lambda msg: msg.get("id") == 3 or msg.get("method") == "approval/request",
                                        "SDK reopened approval or idle session")
             if observed.get("method") == "approval/request":
+                if script.stream_cut:
+                    raise ValueError("The reopened DeepSeek session presented an incomplete edit for approval")
                 request = approval("edit", script.call_ids[1], observed)
                 resume_edit(script, before, before_git)
                 script.interruption["same_pending_proposal"] = request["params"] == script.interruption["original_proposal"]
@@ -584,11 +696,12 @@ def sdk_arm(command, env, root, script, before, before_git, decision, timeout, *
 
 
 def run_arm(arm, command, build, root, timeout, *, cut):
-    fragment_tools = cut.startswith("fragmented-")
-    cut = cut.removeprefix("fragmented-")
+    partial_stream = cut.startswith("partial-stream-")
+    fragment_tools = partial_stream or cut.startswith("fragmented-")
+    cut = cut.removeprefix("fragmented-").removeprefix("partial-stream-")
     change_after_review = cut == "changed-after-review"
     decision = "allow" if change_after_review else cut.removeprefix("pending-")
-    restart = cut.startswith("pending-")
+    restart = partial_stream or cut.startswith("pending-")
     root.mkdir(mode=0o700)
     workspace = root / "workspace"
     counter = workspace / ".q02-verifier-runs"
@@ -599,7 +712,9 @@ def run_arm(arm, command, build, root, timeout, *, cut):
         arm, workspace, counter, decision, change_after_review=change_after_review, fragment_tools=fragment_tools,
     )
     client_error = None
-    with fixture.serve(script, fragment_tools=fragment_tools) as base:
+    script.stream_cut = PartialEditStream(timeout) if partial_stream else None
+    with fixture.serve(script, fragment_tools=fragment_tools,
+                       hold_reply=script.stream_cut.hold if script.stream_cut else None) as base:
         env, _ = fixture.configure(arm, root, base)
         if arm == "wairu" and fragment_tools:
             with (root / "wairu.toml").open("a") as profile:
@@ -634,7 +749,12 @@ def run_arm(arm, command, build, root, timeout, *, cut):
         checked.update(killed_before_consent=recovery.get("killed", False),
                        reopened_same_session=recovery.get("reopened", False),
                        recovery_path_verified="main_requests_before_decision" in recovery)
-        if fragment_tools and arm == "wairu":
+        if partial_stream:
+            checked["incomplete_edit_stayed_unapproved"] = bool(recovery.get("no_partial_approval"))
+            checked["terminal_frame_withheld"] = bool(recovery.get("terminal_frame_withheld"))
+            if arm == "wairu":
+                checked["exact_provider_resend"] = bool(recovery.get("exact_provider_resend"))
+        elif fragment_tools and arm == "wairu":
             checked["recorded_streamed_edit_group"] = "streamed_proposal_sequence" in recovery
     if change_after_review:
         checked.update(
@@ -677,5 +797,6 @@ def run_arm(arm, command, build, root, timeout, *, cut):
 if __name__ == "__main__":
     sys.exit(fixture.run_suite(run_arm, __doc__,
                               cuts=("allow", "deny", "pending-allow", "pending-deny", "changed-after-review",
-                                    "fragmented-pending-allow", "fragmented-pending-deny"),
+                                    "fragmented-pending-allow", "fragmented-pending-deny",
+                                    "partial-stream-allow", "partial-stream-deny"),
                               cut_help="Approval timing and operator decision"))
