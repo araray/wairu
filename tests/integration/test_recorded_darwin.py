@@ -2477,11 +2477,14 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
 @pytest.mark.parametrize(("surface", "reader"), [
     ("headless", "numbered"), ("interactive", "numbered"),
     ("headless", "plain"), ("interactive", "plain"), ("headless", "plain-recovered"),
-], ids=["numbered-headless", "numbered-interactive", "plain-headless", "plain-interactive", "plain-recovered"])
+    ("headless", "grep-lines"), ("interactive", "grep-grouped"), ("headless", "grep-recovered"),
+], ids=["numbered-headless", "numbered-interactive", "plain-headless", "plain-interactive", "plain-recovered",
+        "grep-lines", "grep-grouped", "grep-recovered"])
 def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_path, monkeypatch, surface, reader):
     interactive = surface == "interactive"
     plain = reader.startswith("plain")
-    recover_read = reader == "plain-recovered"
+    grep = reader.startswith("grep")
+    recover_read = reader.endswith("-recovered")
     if interactive:
         pytest.importorskip("avui")
         monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -2492,9 +2495,11 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
     edited, neighbor = workspace / "candidate.txt", workspace / "neighbor.txt"
     old, new, other = "ORIGINAL-NUMBERED-ROW", "CURRENT-NUMBERED-ROW", "UNCHANGED-NEIGHBOR-ROW"
     ending = "\r\n" if plain else "\n"
-    original_bytes = (old + ending + ("padding " * 85 + ending if not interactive else "")).encode()
+    nearby = "EDITED-FILE-NEARBY-CONTEXT"
+    original_bytes = (old + ending + (nearby + ending if grep else "")
+                      + ("padding " * 85 + ending if not interactive else "")).encode()
     edited.write_bytes(original_bytes)
-    neighbor.write_text(other + "\n", encoding="utf-8")
+    neighbor.write_text(other + "\n" + ("EXTRA-LATER-MATCH-ROW\n" if grep else ""), encoding="utf-8")
     final = "Verified the revised numbered source."
     prompt = "Check the source, change the selected line, and read it again."
     seen = []
@@ -2514,6 +2519,9 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
         if step == 0:
             if plain:
                 return "original", "read_file", {"path": edited.name}
+            if grep:
+                view = "lines" if reader == "grep-lines" else "grouped"
+                return "original", "grep", {"pattern": "-ROW", "view": view, "max_results": 2, "after": 1}
             return "original", "read_file_ranges", {"ranges": [{"path": edited.name}, {"path": neighbor.name}]}
         prefix = '{"recent_iterations"'
         history, = [content[content.index(prefix):] for message in messages
@@ -2533,6 +2541,11 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
             return "neighbor", "read_file", {"path": neighbor.name}
         if step == edit_step:
             assert old in result
+            if grep:
+                assert nearby in result and "next_search" in result
+                assert "EXTERNAL-UNAPPROVED-EDIT" not in result
+                if recover_read:
+                    edited.write_bytes(original_bytes)
             return "edit", "patch_file", {"path": edited.name, "old_string": old, "new_string": new}
         assert "source_revision_superseded" in result, "Darwin carried stale source through the edit"
         assert old not in result and old not in read["observation"]["content"]
@@ -2540,6 +2553,16 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
             changed = json.loads(result)
             [unaffected] = [row for row in data["recent_iterations"] if (row.get("action") or {}).get("id") == "neighbor"]
             assert other in unaffected["tool_result"]["content"]
+        elif grep:
+            search = json.loads(result)
+            assert "next_search" not in search and nearby not in result
+            [changed] = search["superseded_files"]
+            if interactive:
+                [unaffected] = search["files"]
+                assert other in json.dumps(unaffected)
+            else:
+                [read_again] = search["read_again"]
+                assert read_again["path"] == str(neighbor)
         else:
             changed, unaffected = json.loads(result)["results"]
             if interactive:
@@ -2567,7 +2590,8 @@ async def stop_after_edit(self, receipt, result, **options):
 checkpoint = DarwinRecording.checkpoint
 async def stop_after_original_read(self, *, extra, **options):
     await checkpoint(self, extra=extra, **options)
-    if os.environ.get("STOP_AFTER_READ") and (extra.get("pending_read_observation") or {}).get("plain", {}).get("call") == "original":
+    saved = extra.get("pending_read_observation") or {}
+    if os.environ.get("STOP_AFTER_READ") and saved.get("act", {}).get("action", {}).get("id") == "original":
         os._exit(75)
 
 DarwinRecording.checkpoint = stop_after_original_read
@@ -2599,7 +2623,8 @@ main()
                 peer.send(b"/allow 1\r")
                 assert peer.process.wait(timeout=25) == 74, provider.failures
         else:
-            tools = "read_file,read_file_lines,patch_file" if plain else "read_file_ranges,read_file_lines,patch_file"
+            initial_tool = "read_file" if plain else "grep" if grep else "read_file_ranges"
+            tools = f"{initial_tool},read_file_lines,patch_file"
             code, expired, output, error = replacement.invoke(launcher[0], [
                 *launcher[1:], *common, "--engine", "darwin", "--record-turn", "--output-format", "jsonl",
                 "--allowed-tools", tools, "-p", prompt,
@@ -2615,13 +2640,13 @@ main()
                 )
                 assert (code, expired) == (74, False), (provider.failures, output, error)
         assert seen == list(range(edit_step + 1)) and new in edited.read_text()
-        option = "retire_whole_file_sources" if plain else "retire_stale_tool_sources"
+        option = "retire_whole_file_sources" if plain else "retire_grep_sources" if grep else "retire_stale_tool_sources"
         profile.write_text(before + f"{option} = false\n" + batch)
         if interactive:
             with Peer([str(entry), *command], env, workspace, 75, tmp_path / "resumed.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(b"/resume-turn\r")
-                peer.terminal(final.encode())
+                assert peer.terminal(final.encode(), b"Progress stalled.") == final.encode(), provider.failures
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
         else:
@@ -2644,10 +2669,16 @@ main()
         assert edited.read_bytes().startswith((new + ending).encode())
     if recover_read:
         pending = next(row["pending_read_observation"] for row in checkpoints if row.get("pending_read_observation"))
-        assert pending["plain"] == read and old in pending["result"]["content"]
+        assert old in pending["result"]["content"]
+        if plain:
+            assert pending["plain"] == read
     original_result = next(row["state"]["iterations"][0]["tool_result"] for row in checkpoints
                            if row.get("numbered_source_history") and row.get("state", {}).get("iterations"))
-    assert old in original_result["content"]
+    if grep and recover_read:
+        prefix = original_result["content"].removesuffix("...[truncated]")
+        assert pending["result"]["content"].startswith(prefix)
+    else:
+        assert old in original_result["content"]
 
 
 @pytest.mark.parametrize("surface,pre_hook", [("headless", False), ("headless", True), ("avui", False)],

@@ -1762,6 +1762,7 @@ async def _run_headless(
                 )
                 from wairu.sessions.darwin_retry import headless_stream_retry_limit
                 from wairu.sessions.darwin_source_history import (
+                    grep_source_history_enabled,
                     plain_source_history_enabled,
                     source_history_enabled,
                 )
@@ -1788,6 +1789,9 @@ async def _run_headless(
                     recorded_config, CognitiveCycle, observe_edits=recorded_config["headless_observe_file_edits"],
                 )
                 recorded_config["retire_whole_file_sources"] = plain_source_history_enabled(
+                    recorded_config, recorded_config["retire_stale_tool_sources"],
+                )
+                recorded_config["retire_grep_sources"] = grep_source_history_enabled(
                     recorded_config, recorded_config["retire_stale_tool_sources"],
                 )
                 grouped = recorded_config.setdefault("headless_grouped_patches", recorded_config["headless_observe_file_edits"])

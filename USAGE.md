@@ -14339,6 +14339,14 @@ to omit search capture. A saved result keeps its original matches. A
 saved search decision runs with the same arguments, so `grep` still
 refuses a continuation cursor if the earlier matches have changed.
 
+In recorded Darwin turns that track approved edits, context preparation
+also replaces earlier built-in `grep` matches from files the turn has
+since edited. Other files keep their matches when the saved page fits.
+The updated context offers revision-checked reads and asks Darwin to run
+a fresh search when it needs the next page. Set
+`[wairu.darwin].retire_grep_sources = false` to omit this projection from
+new turns.
+
 Set `[wairu.darwin].recover_read_decisions = true` to preserve the native
 file-read choice before the read returns. Use a positive
 `repl_read_observation_bytes` or `headless_read_observation_bytes` for the

@@ -434,6 +434,10 @@ class DarwinRecording:
                 or (config["retire_whole_file_sources"] and config.get("retire_stale_tool_sources") is not True)
             ):
                 raise ValueError("Invalid recorded Darwin whole-file source history policy.")
+            if "retire_grep_sources" in config:
+                from wairu.sessions.darwin_source_history import grep_source_history_enabled
+
+                grep_source_history_enabled(config, config.get("retire_stale_tool_sources") is True)
             limited_input = recorded_version >= _DARWIN_INPUT_LIMIT_OFFSET
             if bool(phase_input_limit(config)) != limited_input:
                 raise ValueError("The Darwin recording version and native input limit disagree.")
@@ -575,10 +579,12 @@ class DarwinRecording:
                     config = self.opening["darwin_config"]
                     if config.get("retire_stale_tool_sources") is not True or "state" not in body:
                         raise ValueError("Darwin source history requires its recorded policy and snapshot.")
-                    plain_root = Path(self.writer.workspace) if config.get("retire_whole_file_sources") is True else None
+                    workspace = Path(self.writer.workspace)
+                    plain_root = workspace if config.get("retire_whole_file_sources") is True else None
+                    grep_root = workspace if config.get("retire_grep_sources") is True else None
                     if SOURCE_HISTORY in body:
                         validate_source_history(body[SOURCE_HISTORY], snapshot_limits(config)["max_iterations"],
-                                                sequence - 1, plain_root=plain_root)
+                                                sequence - 1, plain_root=plain_root, grep_root=grep_root)
                     if plain_read:
                         if plain_root is None:
                             raise ValueError("Darwin whole-file observations require the recorded source policy.")

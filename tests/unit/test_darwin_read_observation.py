@@ -1,5 +1,6 @@
-"""Boundary validation for private source-read recovery."""
+"""Boundary validation for private source-read recovery and context."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -9,7 +10,12 @@ from llmcore.agents.cognitive.models import ActResumeCheckpoint
 from llmcore.models import ToolCall, ToolResult
 
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, DarwinReadObservation
-from wairu.sessions.darwin_source_history import plain_source_history_enabled, source_history_enabled
+from wairu.sessions.darwin_source_history import (
+    _bounded_grep_coordinates,
+    grep_source_history_enabled,
+    plain_source_history_enabled,
+    source_history_enabled,
+)
 from wairu.sessions.saved_commands import approval_evidence_allowed
 
 
@@ -28,6 +34,28 @@ def test_explicit_foreground_source_retirement_requires_projection_and_edit_obse
     assert not plain_source_history_enabled({}, False)
     with pytest.raises(ValueError, match="requires retire_stale_tool_sources"):
         plain_source_history_enabled({"retire_whole_file_sources": True}, False)
+    assert grep_source_history_enabled({}, True)
+    assert not grep_source_history_enabled({"retire_grep_sources": False}, True)
+    with pytest.raises(ValueError, match="requires retire_stale_tool_sources"):
+        grep_source_history_enabled({"retire_grep_sources": True}, False)
+
+
+def test_clipped_grep_projection_retains_whole_coordinates_within_budget(tmp_path):
+    affected = {"source_revision_superseded": True, "read_current": {
+        "path": str(tmp_path / "a.py"), "expected_revision": "sha256:" + "a" * 64,
+    }}
+    retained = [{"path": str(tmp_path / f"unchanged_{i}.py"), "expected_revision": "sha256:" + "b" * 64}
+                for i in range(100)]
+    bound = len(json.dumps({
+        "source_revision_superseded": True, "rerun_search": True, "superseded_files": [affected],
+        "read_again": retained[:1], "omitted_file_coordinates": True,
+    }, ensure_ascii=False))
+    projected = _bounded_grep_coordinates([affected], retained, bound)
+    data = json.loads(projected)
+
+    assert len(projected) <= bound and data["omitted_file_coordinates"] and data["rerun_search"]
+    assert data["superseded_files"] == [affected]
+    assert data["read_again"] == retained[:1]
 
 
 @pytest.fixture
