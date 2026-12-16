@@ -152,8 +152,20 @@ def valid_darwin_tool_receipt(report):
                    for key, value in links.items() if key != "result")):
         return False
     if report.get("source_read") is True:
-        return report["state"] == "succeeded" and links.keys() == {"result"} and "effect" not in report
+        return (report["state"] == "succeeded" and tool in _SAVED_READERS and links.keys() == {"result"}
+                and not ({"effect", "recovered", "effect_to_result_us", "approval_wait_us"} & report.keys()))
     start, request, decision = (links.get(key) for key in ("effect_start", "approval_request", "approval_decision"))
+    if (("approval_granted" in report and (decision is None or type(report["approval_granted"]) is not bool))
+            or ("approval_wait_us" in report and (decision is None or not _valid_duration(report["approval_wait_us"])))
+            or ("effect_to_result_us" in report and (report.get("recovered") or not _valid_duration(report["effect_to_result_us"])))
+            or (bool({"exit_code", "timed_out"} & report.keys())
+                and (tool != "run_command" or type(report.get("exit_code")) is not int
+                     or type(report.get("timed_out")) is not bool))):
+        return False
     return (_valid_label(report.get("effect"), _EFFECT_ID) and report["state"] in _SETTLED and start is not None
             and type(report.get("recovered")) is bool and (request is None or request < start)
-            and (decision is None or request is not None and request <= decision < start))
+            and (decision is None or (request is not None and request <= decision < start)))
+
+
+def _valid_duration(value):
+    return type(value) is int and value >= 0
