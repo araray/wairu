@@ -1315,8 +1315,8 @@ def test_attached_terminal_archives_the_reviewed_unknown_effect(workspace, monke
                 [(b"watching conversation", b"/recovery\r"),
                  (b"Tool work needs reconciliation", b"/archive-review\r"),
                  (b"Unconfirmed run_command", f"/archive {at}\r".encode()),
-                 (b"Turn archived. The next prompt", b"\x11")],
-                cwd=workspace, dimensions=(24, 80), line_input=False,
+                 (b"Turn archived. The next prompt uses 4 verified pre-turn messages", b"\x11")],
+                cwd=workspace, dimensions=(24, 80), line_input=False, visible=True,
             )
     turn.load()
     assert turn.archived["reviewed_at"] == at and turn.archived["message_count"] == 4
