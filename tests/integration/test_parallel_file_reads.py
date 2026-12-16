@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tests import python_test_entry
 from tests.integration.test_acp_recorded import EditorClient, _initialize, _new, _prompt, _turn, acp
 from tests.integration.test_process_jobs import until
 from tests.integration.test_reviewed_plan import FORGED
@@ -16,7 +17,7 @@ from wairu.sessions.trace import inspect_trace
 from wairu.sessions.trace_links import inspect_effect_link
 
 READS = ("first", "second", "third", "fourth", "fifth")
-ENTRY = """
+ENTRY = python_test_entry("""
 import os
 from tests.integration.test_parallel_file_reads import install_read_gates
 from wairu.cli import app
@@ -41,7 +42,7 @@ if os.getenv("WAIRU_FIXTURE_LEGACY_FLAT") == "1":
     ToolDispatcher.__init__ = legacy_flat
     CodingReceipts.add = legacy_opening
 app()
-"""
+""")
 
 
 def install_read_gates():

@@ -4,7 +4,7 @@ import json
 
 from typer.testing import CliRunner
 
-from wairu.cli.commands.swarm import app
+from wairu.cli.commands import swarm
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_finding_search import FINDING_PAGE_SIZE, search_swarm_findings
 from wairu.sessions.swarm_receipts import SwarmReceipts
@@ -16,7 +16,7 @@ async def test_find_saved_worker_preserves_scope_page_and_receipt_after_retry(tm
     journal = SessionJournal(tmp_path / "journal")
     workspace = str(tmp_path)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("wairu.cli.commands.swarm.default_journal", lambda: journal)
+    monkeypatch.setattr(swarm, "default_journal", lambda: journal)
     monkeypatch.setattr("wairu.sessions.swarm_view.default_journal", lambda: journal)
 
     async def open_batch(directory, items):
@@ -53,7 +53,7 @@ async def test_find_saved_worker_preserves_scope_page_and_receipt_after_retry(tm
     shown = swarm_batch_report("find", f"ação concluída --batch {batch.id} --before {first.next_before}")
     assert hit.ref.command(2, "/swarm") in shown
 
-    shell = CliRunner().invoke(app, ["find", "ação concluída", "--batch", batch.id, "--json"])
+    shell = CliRunner().invoke(swarm.app, ["find", "ação concluída", "--batch", batch.id, "--json"])
     assert shell.exit_code == 0, shell.output
     payload = json.loads(shell.output)
     assert payload["hits"][0]["generation"] == 2

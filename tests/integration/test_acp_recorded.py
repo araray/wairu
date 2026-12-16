@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import pytest
 
+from tests import python_test_entry
 from tests.integration.test_interactive_coding import (
     _ARCHIVE_HOST,
     ACP_RESOURCE_FOLLOWUP,
@@ -57,7 +58,7 @@ acp = pytest.importorskip("acp")
 schema = acp.schema
 workspace = coding_workspace
 
-_ENTRY = "from tests.integration.test_acp_recorded import _run_acp; _run_acp()"
+_ENTRY = python_test_entry("from tests.integration.test_acp_recorded import _run_acp\n_run_acp()")
 
 
 def _run_acp():
