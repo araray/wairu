@@ -4617,7 +4617,10 @@ async def test_swarm_search_stages_marked_pages_and_exact_council_findings(tmp_p
         assert host.composer.submit()
         await wait_for(lambda: host.swarm_history is not None and host.inspection.done())
         view = host.swarm_history
-        await wait_for(lambda: host.surface.tree.focused_widget is view.selection and view.selection.cursor_key in view.entries)
+        await wait_for(lambda: (
+            bool(getattr(view, "keys", ())) and host.surface.tree.focused_widget is view.selection
+            and view.selection.cursor_key in view.entries
+        ))
         key("Space")
         await wait_for(lambda: len(view.marked) == 1)
         assert tuple(view.marked.values())[0].ref.batch == latest.id
