@@ -169,20 +169,33 @@ def _listener(path: Path):
                     endpoint.unlink()
 
 
-async def _serve_client(reader, writer, connection: HostConnection) -> None:
-    while True:
+async def _serve_client(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    connection: HostConnection,
+    stopped: asyncio.Event,
+    awaiting_frames: set[asyncio.StreamWriter],
+) -> None:
+    while not stopped.is_set():
+        awaiting_frames.add(writer)
         try:
-            frame = await asyncio.wait_for(reader.readuntil(b"\n"), _READ_TIMEOUT)
+            async with asyncio.timeout(_READ_TIMEOUT):
+                frame = await reader.readuntil(b"\n")
         except asyncio.IncompleteReadError as exc:
             if not exc.partial:
                 return
             frame = b""
         except asyncio.LimitOverrunError:
             frame = b""
+        finally:
+            awaiting_frames.discard(writer)
+        if stopped.is_set():
+            return
         invalid = not frame or len(frame) > MAX_FRAME
         reply = invalid_length_reply() if invalid else await asyncio.to_thread(connection.reply, frame)
         writer.write(reply)
-        await asyncio.wait_for(writer.drain(), _WRITE_TIMEOUT)
+        async with asyncio.timeout(_WRITE_TIMEOUT):
+            await writer.drain()
         if invalid:
             # Deliver the error before closing a socket with unread input.
             writer.write_eof()
@@ -199,23 +212,25 @@ async def serve_local(path: Path, service) -> None:
     require_peer_credentials()
     instance = uuid4().hex
     stopped = asyncio.Event()
-    connections: dict[asyncio.Task, asyncio.StreamWriter] = {}
+    connections: set[asyncio.Task] = set()
+    awaiting_frames: set[asyncio.StreamWriter] = set()
 
     async def accept(reader, writer):
         if stopped.is_set() or len(connections) >= _MAX_CONNECTIONS or not is_owner(writer.get_extra_info("socket")):
             writer.close()
             return
         task = asyncio.current_task()
-        connections[task] = writer
+        connections.add(task)
         try:
-            await _serve_client(reader, writer, HostConnection(service, instance))
+            await _serve_client(reader, writer, HostConnection(service, instance), stopped, awaiting_frames)
         except (OSError, TimeoutError):
             pass
         finally:
             writer.close()
             with suppress(OSError, TimeoutError):
-                await asyncio.wait_for(writer.wait_closed(), _WRITE_TIMEOUT)
-            connections.pop(task)
+                async with asyncio.timeout(_WRITE_TIMEOUT):
+                    await writer.wait_closed()
+            connections.remove(task)
 
     loop = asyncio.get_running_loop()
     with _listener(path) as sock:
@@ -229,8 +244,9 @@ async def serve_local(path: Path, service) -> None:
             server.close()
             for signum in (signal.SIGINT, signal.SIGTERM):
                 loop.remove_signal_handler(signum)
-            active = tuple(connections.items())
-            for _, writer in active:
+            active = tuple(connections)
+            # Unblock idle reads. A dispatched request still gets its reply.
+            for writer in tuple(awaiting_frames):
                 writer.close()
-            await asyncio.gather(*(task for task, _ in active), return_exceptions=True)
+            await asyncio.gather(*active, return_exceptions=True)
             await server.wait_closed()

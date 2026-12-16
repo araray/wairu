@@ -265,6 +265,73 @@ async def test_long_socket_shutdown_removes_its_own_inode_after_directory_move(t
     assert endpoint.read_text() == "different file"
 
 
+async def test_socket_shutdown_returns_the_admitted_reply_and_skips_the_next_frame(tmp_path):
+    from wairu.host.local_socket import local_socket_path
+
+    command = """
+from pathlib import Path
+from time import monotonic, sleep
+
+from wairu.cli.main import main
+from wairu.host.service import HostService
+
+dispatch = HostService._dispatch
+
+def paused(self, method, params):
+    if method == "session.list":
+        Path("request-admitted").touch()
+        deadline = monotonic() + 30
+        while not Path("release-request").exists():
+            if monotonic() >= deadline:
+                raise TimeoutError("fixture never released the request")
+            sleep(0.02)
+    elif method == "swarm.list":
+        Path("next-request-dispatched").touch()
+    return dispatch(self, method, params)
+
+HostService._dispatch = paused
+main()
+"""
+    release = tmp_path / "release-request"
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(tmp_path, tmp_path, endpoint, "--read-only",
+                        command=(sys.executable, "-c", command, "host")) as process:
+            async with ready_socket(process, endpoint, tmp_path):
+                with local_socket_path(endpoint) as address:
+                    reader, writer = await asyncio.open_unix_connection(address)
+                    idle_reader, idle_writer = await asyncio.open_unix_connection(address)
+                try:
+                    client = HostClient(reader, writer, 10)
+                    idle = HostClient(idle_reader, idle_writer, 10)
+                    await client.negotiate()
+                    await idle.negotiate()
+                    writer.write(b'{"v":1,"id":"first","method":"session.list","params":{}}\n'
+                                 b'{"v":1,"id":"next","method":"swarm.list","params":{}}\n')
+                    await writer.drain()
+                    async with asyncio.timeout(15):
+                        while not (tmp_path / "request-admitted").exists():
+                            await asyncio.sleep(0.025)
+                        process.terminate()
+                        assert await idle_reader.read() == b""
+                        release.touch()
+                        reply = await reader.readline()
+                        assert reply, "Shutdown discarded the admitted request's reply"
+                        assert json.loads(reply) == {
+                            "v": 1, "id": "first", "result": {"streams": []},
+                        }
+                        assert await reader.read() == b""
+                    assert await asyncio.to_thread(process.wait, 8) == 0
+                finally:
+                    release.touch(exist_ok=True)
+                    for stream in (writer, idle_writer):
+                        stream.close()
+                        with suppress(OSError):
+                            await stream.wait_closed()
+        assert not endpoint.exists()
+    assert not (tmp_path / "next-request-dispatched").exists()
+
+
 async def test_workspace_usage_counts_each_local_workload_with_its_own_date_and_limit_coverage(tmp_path, monkeypatch):
     from llmcore.routing.reservations import SpendQuote
 
