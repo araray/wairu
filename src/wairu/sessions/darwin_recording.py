@@ -796,8 +796,10 @@ class DarwinRecording:
     def _shell_action_at_dispatch(self, effect: dict | None) -> dict | None:
         if not effect or effect.get("state") != "started":
             return self.inflight_shell_action if effect and effect.get("state") == "unknown" else None
-        if (self.writer.category != DARWIN_RECORDING or effect.get("reviewed_shell") is not True
-                or self.opening.get("darwin_config", {}).get("headless_observe_shell_results") is not True):
+        if effect.get("reviewed_shell") is not True:
+            return None
+        if (self.writer.category == DARWIN_RECORDING
+                and self.opening.get("darwin_config", {}).get("headless_observe_shell_results") is not True):
             return None
         approval = self.extra.get("pending_approval") or {}
         act = approval.get("act") or {}
@@ -832,7 +834,7 @@ class DarwinRecording:
             raise ValueError("Remove credential values from the shell observation.")
         if "returncode" in observation:
             observation = {"timed_out": False, **observation}
-        with self.writer.claim():
+        with self.recovery_coordinator.claim():
             await asyncio.to_thread(self.load)
             if saved := self.shell_owner_observations.get(effect):
                 receipt, existing = saved
@@ -1141,15 +1143,10 @@ class DarwinRecording:
 
     async def skip_post_tool_hook(self, at: int) -> dict:
         """Keep the settled tool result after the owner skips its interrupted hook."""
-        from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
-
         if type(at) is not int or at < 1:
             raise ValueError("Use the reviewed Darwin journal sequence.")
         writer = self.writer
-        coordinator = writer
-        if writer.category == INTERACTIVE_DARWIN_RECORDING:
-            coordinator = DarwinVerifierReceipts(writer.parent, journal=writer.journal, workspace=writer.workspace).writer
-        with coordinator.claim():
+        with self.recovery_coordinator.claim():
             await asyncio.to_thread(self.load)
             if saved := self.skipped_post_tool_hooks.get(at):
                 return saved
@@ -1161,6 +1158,15 @@ class DarwinRecording:
             target, _ = recovery
             await self._append(DARWIN_HOOK_SKIPPED, {**target, "reviewed_at": at})
             return self.skipped_post_tool_hooks[at]
+
+    @property
+    def recovery_coordinator(self) -> JournalWriter:
+        writer = self.writer
+        if writer.category == INTERACTIVE_DARWIN_RECORDING:
+            from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
+
+            return DarwinVerifierReceipts(writer.parent, journal=writer.journal, workspace=writer.workspace).writer
+        return writer
 
     def recover_completion(self) -> dict | None:
         from wairu.repl.session import clean_assistant_text

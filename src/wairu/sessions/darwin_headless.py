@@ -818,7 +818,7 @@ async def run_headless_darwin_turn(
                 observe_resume.action.name, observe_resume.action.arguments,
             ):
                 state.scope_file_pre_image(observe_resume)
-            if (policy_shell_review and observe_resume is not None
+            if (observe_shell_results and observe_resume is not None
                     and (pending_shell := recording.extra.get("pending_shell_observation"))):
                 effect = pending_shell["effect"]
                 if not any(call.get("effect") == effect for call in executed):

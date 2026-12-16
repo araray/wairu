@@ -43,6 +43,116 @@ def _recorded_darwin_status(workspace, env, profile):
     return json.loads(invoke(workspace, env, profile, "turn", "show", turn["id"]).stdout)
 
 
+@pytest.mark.parametrize("surface", ["cli", "avui"])
+def test_interactive_darwin_accepts_an_operator_observation_after_shell_interruption(tmp_path, monkeypatch, surface):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    ledger, release = tmp_path / "runs", tmp_path / "release"
+    evidence = "Owner inspected the interrupted command."
+    (workspace / "job.py").write_text(
+        "import time\nfrom pathlib import Path\n"
+        f"with Path({str(ledger)!r}).open('a') as file: print('started', file=file)\n"
+        "until = time.monotonic() + 45\n"
+        f"while not Path({str(release)!r}).exists() and time.monotonic() < until: time.sleep(0.025)\n"
+    )
+    command = f"{shlex.quote(sys.executable)} -B job.py"
+    arguments = {"command": command, "timeout": 60, "output_tail_lines": 2}
+    provider = Script()
+    decisions = []
+    reflected_observation = []
+
+    def answer(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            assert not decisions
+            return "1. Run the local check.\n2. Report its result."
+        if "You are a reflective AI agent" in messages:
+            if len(decisions) == 1:
+                assert "operator_observation" in messages and evidence in messages
+                reflected_observation.append(messages)
+            return "STEP_COMPLETED: yes\nPROGRESS: 0.5"
+        decisions.append(body)
+        if len(decisions) == 1:
+            return "original-shell", "run_command", arguments
+        assert "operator_observation" in messages and evidence in messages
+        assert "saved_shell_exit" not in messages
+        if len(decisions) == 2:
+            return "repeat-shell", "run_command", {**arguments, "output_tail_lines": 8}
+        assert "settled during recovery" in messages
+        return "Final Answer: Used the original operator observation."
+
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile.write_text(profile.read_text() + "repl_record_turns = true\n")
+        post_hook = _capture_post_tool(tmp_path, workspace, profile)
+        options = [str(entry), "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
+                   "--session", "operator-shell"]
+        try:
+            with Peer(options, env, workspace, 60, tmp_path / "original.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"Run the original shell check once.\r")
+                peer.terminal(b"/allow 1")
+                peer.send(b"/allow 1\r")
+                while not ledger.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.025)
+                assert ledger.is_file()
+                started = _recorded_darwin_status(workspace, env, profile)
+                turn, effect, cursor = started["turn_id"], started["effect"]["id"], started["through_seq"]
+                resolve = ("turn", "resolve-shell", turn, effect, "--at")
+                blocked = invoke(workspace, env, profile, *resolve, str(cursor), "--unknown", evidence)
+                peer.kill()
+        finally:
+            release.touch()
+        assert len(provider.requests) == 2
+        state = _recorded_darwin_status(workspace, env, profile)
+        assert state.get("resolvable_shell") == effect, "The interrupted terminal shell needs an operator observation"
+        assert state["through_seq"] == cursor and blocked.returncode and "coordinator owns" in blocked.stderr
+        stale = invoke(workspace, env, profile, *resolve, str(cursor - 1), "--unknown", evidence)
+        assert stale.returncode and "current recovery cursor" in stale.stderr
+        inspection = invoke(workspace, env, profile, "turn", "recovery", turn)
+        assert inspection.returncode == 0 and "wairu turn resolve-shell" in inspection.stdout
+
+        observation = tmp_path / "result.json"
+        observation.write_text(json.dumps({"returncode": 7, "stdout": "", "stderr": evidence}))
+        with Peer(options, env, workspace, 60, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/recovery\r")
+            peer.terminal(b"/resolve-shell")
+            if surface == "avui":
+                peer.send(f'/resolve-shell {turn} {effect} {cursor} --unknown "{evidence}"\r'.encode())
+                peer.terminal(b"Recorded unknown shell outcome")
+            else:
+                cli_resolve = (*resolve, str(cursor), "--result", str(observation))
+                saved = invoke(workspace, env, profile, *cli_resolve)
+                assert saved.returncode == 0, saved.stderr
+                repeated = invoke(workspace, env, profile, *cli_resolve)
+                assert repeated.returncode == 0 and json.loads(repeated.stdout) == json.loads(saved.stdout)
+            observed = _recorded_darwin_status(workspace, env, profile)
+            receipt = observed["shell_owner_observation"]
+            assert receipt["sequence"] == cursor + 1 and observed["pending_shell_observation"] == effect
+            assert receipt["outcome"] == ("unknown" if surface == "avui" else "observed")
+            assert "last_shell_exit" not in observed and len(provider.requests) == 2
+            peer.send(b"/resume-turn\r")
+            assert peer.terminal(b"Used the original operator observation.", b"/allow 1") == b"Used the original operator observation."
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        settled = _recorded_darwin_status(workspace, env, profile)
+        assert settled["state"] == "completed" and settled["shell_owner_observation"] == receipt
+        assert ledger.read_text().splitlines() == ["started"] and not post_hook.exists()
+        assert len(reflected_observation) == 1 and not provider.failures
+
+
 def test_avui_recovers_darwin_input_preflight_without_resend(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))

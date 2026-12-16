@@ -120,8 +120,7 @@ def read_darwin_provider_retry(journal, workspace, turn_id, at):
 
 def inspect_darwin_provider_retry(journal, workspace, turn_id):
     turn = _read_turn(journal, workspace, turn_id)
-    owner = DarwinVerifierReceipts(turn.writer.parent, journal=journal, workspace=workspace).writer
-    live = owner.claimed()
+    live = turn.recovery_coordinator.claimed()
     status = turn.status()
     attempt = turn.unconfirmed_provider_attempt if turn.pending else None
     active = turn.pending_shared_provider_retry
@@ -136,6 +135,8 @@ def inspect_darwin_provider_retry(journal, workspace, turn_id):
         "authorization": active,
         "retry_at": turn.writer.tail if candidate is not None and not live and active is None else None,
         **({"last_stale_file_review": stale} if (stale := status.get("last_stale_file_review")) else {}),
+        **({"resolvable_shell": shell} if (shell := status.get("resolvable_shell")) else {}),
+        **({"shell_owner_observation": observation} if (observation := status.get("shell_owner_observation")) else {}),
     }
 
 
@@ -167,6 +168,13 @@ def format_darwin_provider_retry(snapshot, *, can_authorize, surface="observer")
         lines.append("The owning client is active.")
     if stale := snapshot.get("last_stale_file_review"):
         lines.append(f"File review for {stale['tool']} became stale before dispatch at #{stale['sequence']}.")
+    if (effect := snapshot.get("resolvable_shell")) and surface == "cli" and not snapshot["coordinator_active"]:
+        lines.append("The reviewed shell command has no confirmed exit.")
+        lines.append(f"wairu turn resolve-shell {snapshot['turn_id']} {effect} --at {snapshot['through_seq']} "
+                     "--result RESULT.json")
+        lines.append('Use --unknown "REASON" in place of the result file if the exit is uncertain.')
+    if shell := snapshot.get("shell_owner_observation"):
+        lines.append(f"Operator shell observation recorded at #{shell['sequence']} · {shell['outcome']}.")
     if attempt := snapshot["unconfirmed_attempt"]:
         phase = f" · {snapshot['attempt_phase']}" if snapshot["attempt_phase"] else ""
         lines.append(f"Model attempt {attempt}{phase} · reply unconfirmed.")

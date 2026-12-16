@@ -712,7 +712,7 @@ def resolve_shell(
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         observation = read_shell_observation(result) if result is not None else {"unknown": unknown}
-        if darwin := find_darwin_recording(turn_id, journal=journal, workspace=workspace):
+        if darwin := find_darwin_recording(turn_id, include_interactive=True, journal=journal, workspace=workspace):
             receipt = asyncio.run(darwin.resolve_shell(UUID(effect).hex, at, observation))
         else:
             sequence = int(effect)

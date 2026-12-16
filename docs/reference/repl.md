@@ -96,7 +96,7 @@ commands. For shell syntax, see the [CLI](cli.md).
 | `/recovery` | — | Inspect the pending turn and spending holds. `/recovery` pick opens actions. `/recovery` route reviews a model change for a restorable first prompt. `/recovery` draft TURN_ID restores the archived prompt and any saved images. `/recovery` skip-hook CURSOR [--resume] keeps an interrupted hook outcome unknown |
 | `/reload` | — | Reload the profile and reopen this conversation in the same terminal |
 | `/resolve-mcp` | — | Attach an observed result. `/resolve-mcp` TURN_ID EFFECT CURSOR RESULT_FILE |
-| `/resolve-shell` | — | Settle a shell outcome. `/resolve-shell` TURN_ID EFFECT CURSOR [RESULT_FILE\|--unknown "REASON"] |
+| `/resolve-shell` | — | Record an interrupted shell outcome using the turn, effect and cursor shown by `/recovery`. Lite uses a numeric effect sequence. Darwin uses its invocation ID. `/resolve-shell TURN_ID EFFECT CURSOR RESULT_FILE` or `/resolve-shell TURN_ID EFFECT CURSOR --unknown "REASON"` |
 | `/resume` | — | List or reopen conversations |
 | `/resume-turn` | — | Reopen the pending recorded turn in this terminal |
 | `/retry-provider` | — | Authorize one resend with `/retry-provider` CURSOR [--retry-read-timeout SECONDS] [--resume] from `/recovery` |

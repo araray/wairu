@@ -316,7 +316,13 @@ class TurnRecovery:
         try:
             ident, effect, cursor, *source = shlex.split(args)
             turn_id = UUID(ident).hex
-            if not all(re.fullmatch(r"[1-9][0-9]{0,18}", value) and int(value) < 2**63 for value in (effect, cursor)):
+            if not re.fullmatch(r"[1-9][0-9]{0,18}", cursor) or int(cursor) >= 2**63:
+                raise ValueError
+            if re.fullmatch(r"[1-9][0-9]{0,18}", effect) and int(effect) < 2**63:
+                effect_id = int(effect)
+            elif kind == "shell":
+                effect_id = UUID(effect).hex
+            else:
                 raise ValueError
             if len(source) == 2 and kind == "shell" and source[0] == "--unknown":
                 observation = {"unknown": source[1]}
@@ -330,7 +336,7 @@ class TurnRecovery:
         review = RecoveryReview(str(Path.cwd().resolve()), turn_id, int(cursor))
         if observation is None:
             observation = await asyncio.to_thread(read, source[0])
-        return await self.record_observation(kind, review, int(effect), observation)
+        return await self.record_observation(kind, review, effect_id, observation)
 
     async def preview_observation(self, kind, review: RecoveryReview, effect: int, path: str) -> tuple[str, dict]:
         turn = await self._pending(review)
@@ -344,7 +350,19 @@ class TurnRecovery:
             target = describe_shell_effect(turn, effect)
         return target, await asyncio.to_thread(read, path)
 
-    async def record_observation(self, kind, review: RecoveryReview, effect: int, observation: dict) -> str:
+    async def record_observation(self, kind, review: RecoveryReview, effect: int | str, observation: dict) -> str:
+        if kind == "shell" and isinstance(effect, str):
+            from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, find_darwin_recording
+
+            turn = await asyncio.to_thread(
+                find_darwin_recording, review.turn_id, include_interactive=True, workspace=review.workspace,
+            )
+            if (turn is None or turn.writer.category != INTERACTIVE_DARWIN_RECORDING
+                    or turn.writer.parent != self._session.session_id):
+                raise ValueError("Open the original Darwin conversation before recording its shell outcome.")
+            receipt = await turn.resolve_shell(effect, review.cursor, observation)
+            status = "unknown" if receipt["outcome"] == "unknown" else "operator-observed"
+            return f"Recorded {status} shell outcome at #{receipt['sequence']}. Use /resume-turn to continue."
         _, record = _observation_handlers(kind)
         receipt = await asyncio.to_thread(record, self._turn(review), effect, review.cursor, observation)
         artifact = f" Full JSON retained as {receipt['artifact_id']}." if "artifact_id" in receipt else ""
@@ -566,7 +584,7 @@ class TurnRecovery:
             except ValueError:
                 pass
             else:
-                if blocked_charge:
+                if blocked_charge or status.get("resolvable_shell"):
                     resume_label = None
                 elif not guarded and (attempt := turn.unconfirmed_provider_attempt):
                     resume_label = None
@@ -751,7 +769,9 @@ class TurnRecovery:
         if question := status.get("pending_question"):
             lines.append(f"Question {question['question_id'][:12]} is waiting at #{question['sequence']}. "
                          "Use /resume-turn to reopen it.")
-        if status.get("pending_shell_observation"):
+        if shell := status.get("shell_owner_observation"):
+            lines.append(f"Operator shell observation recorded at #{shell['sequence']} · {shell['outcome']}.")
+        elif status.get("pending_shell_observation"):
             lines.append("Saved shell exit · ready to continue from its tool result.")
         if observation := status.get("pending_file_observation"):
             lines.append(f"Saved {observation['tool']} call · check its edit result for iteration {observation['iteration']}.")
@@ -798,6 +818,10 @@ class TurnRecovery:
             elif proof := turn.blocking_input_preflight():
                 lines.append(format_input_refusal(proof["rejection"]))
                 lines.append("Start a new turn with less input or a higher limit.")
+            elif effect := status.get("resolvable_shell"):
+                lines.append("The reviewed shell command has no confirmed exit.")
+                lines.append(f'/resolve-shell {turn.writer.id} {effect} {turn.writer.tail} RESULT.json')
+                lines.append('Use --unknown "REASON" in place of the result file if the exit is uncertain.')
             elif budget:
                 attempt = guard
                 if attempt is not None and attempt["reply_saved"]:
