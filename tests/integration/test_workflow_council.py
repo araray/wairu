@@ -990,6 +990,14 @@ def test_scheduled_council_recovers_an_affordable_voter_while_its_peer_waits(tmp
             watch = cli("workflow", "watch", run, "--step", "vote", "--once", "--json")["steps"][0]
             assert watch["recovery_pending"] and watch["reason"] == pending["reason"]
             assert ("child" in watch) == bool(through_seq)
+            if through_seq == 0 and importlib.util.find_spec("avui") is not None:
+                from tests.unit.test_avui_app import run_terminal_case
+
+                run_terminal_case(
+                    [str(harness), *flags[:2], "workflow", "attach", run], {**env, "TERM": "xterm-256color"},
+                    [(b"Recovery pending", b"\x1b[B"), (b"The Council client is unavailable.", b"\x11")],
+                    cwd=workspace, dimensions=(32, 122), line_input=False, visible=True,
+                )
             config.write_text(working_profile)
             return pending["service"]
 
