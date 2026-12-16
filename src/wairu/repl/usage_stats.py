@@ -1642,8 +1642,34 @@ def darwin_turn_usage_rows(report) -> Rows:
     timing = report["model_request_timing"]
     if timing["measured"]:
         rows.append(("Darwin · model time", f"{format_elapsed_us(timing['sum_us'])} · {timing['measured']:,}/{total:,} measured"))
+    if wall := report.get("wall_timing"):
+        rows.extend(_recorded_wall_timing_rows(wall))
     for effect in report["native_effects"]:
         rows.append(("Native effect", f"{_display(effect['tool'])} · {effect['state']} · {effect['count']:,}"))
+    return rows
+
+
+def _recorded_wall_timing_rows(wall) -> Rows:
+    from wairu.sessions.journal import format_elapsed_us
+
+    rows = []
+    categories = wall["categories"]
+    if (covered := wall["covered_us"]) is not None:
+        detail = (f"{format_elapsed_us(covered)} covered once · "
+                  f"{format_elapsed_us(wall['outside_measured_windows_us'])} outside measured windows")
+        if overlap := wall["cross_category_overlap_us"]:
+            detail += f" · {format_elapsed_us(overlap)} shared by categories"
+        rows.append(("Journal wall time", detail))
+        contributions = [
+            f"{label} {format_elapsed_us(value)}" for key, label in (
+                ("model_request", "requests"), ("approval_wait", "approvals"), ("effect_to_result", "tool effects"),
+            ) if (value := categories[key]["wall_us"]) is not None
+        ]
+        rows.append(("Wall time by category", " · ".join(contributions)))
+    unpaired = sum(category["open"] for category in categories.values())
+    unmeasured = sum(category["unmeasured"] for category in categories.values())
+    if unpaired or unmeasured:
+        rows.append(("Wall timing gaps", f"{unpaired:,} without an end receipt · {unmeasured:,} with unmeasurable bounds"))
     return rows
 
 
@@ -1837,24 +1863,7 @@ def _recorded_activity_rows(report) -> Rows:
                 coverage += f" · {total} summed · {longest} longest"
             rows.append((label, coverage))
     rows.extend(approval_activity_rows(tools.get("approvals", {})))
-    wall = report["wall_timing"]
-    categories = wall["categories"]
-    if (covered := wall["covered_us"]) is not None:
-        detail = (f"{format_elapsed_us(covered)} covered once · "
-                  f"{format_elapsed_us(wall['outside_measured_windows_us'])} outside measured windows")
-        if overlap := wall["cross_category_overlap_us"]:
-            detail += f" · {format_elapsed_us(overlap)} shared by categories"
-        rows.append(("Journal wall time", detail))
-        contributions = [
-            f"{label} {format_elapsed_us(value)}" for key, label in (
-                ("model_request", "requests"), ("approval_wait", "approvals"), ("effect_to_result", "tool effects"),
-            ) if (value := categories[key]["wall_us"]) is not None
-        ]
-        rows.append(("Wall time by category", " · ".join(contributions)))
-    unpaired = sum(category["open"] for category in categories.values())
-    unmeasured = sum(category["unmeasured"] for category in categories.values())
-    if unpaired or unmeasured:
-        rows.append(("Wall timing gaps", f"{unpaired:,} without an end receipt · {unmeasured:,} with unmeasurable bounds"))
+    rows.extend(_recorded_wall_timing_rows(report["wall_timing"]))
     transitions = report["request_transitions"]
     for key, label in (
         ("opening_to_request", "Turn opening to first request"),

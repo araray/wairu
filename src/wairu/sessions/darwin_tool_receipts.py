@@ -8,9 +8,12 @@ from wairu.sessions.darwin_read_observation import (
     DarwinReadObservation,
     read_observation_limit,
 )
-from wairu.sessions.darwin_recording import DARWIN_RECORDING, DARWIN_SHELL_OBSERVED
+from wairu.sessions.darwin_recording import (
+    DARWIN_RECORDING,
+    DARWIN_SHELL_OBSERVED,
+    load_darwin_turn_in,
+)
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED, approval_display_state
-from wairu.sessions.darwin_turn_usage import darwin_usage_recording_in
 from wairu.sessions.editor_line_reader import READ_EDITOR_TOOL
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.tool_inventory_receipts import (
@@ -30,11 +33,12 @@ _SAVED_READERS = SOURCE_READERS | {"read_file", READ_EDITOR_TOOL}
 
 
 class DarwinToolHistory:
-    def __init__(self):
+    def __init__(self, *, include_source_reads=True):
         self.effects = {}
         self.reviews = {}
         self.reads = {}
         self.stamps = {}
+        self.include_source_reads = include_source_reads
 
     def observe(self, event, recording):
         sequence, kind, body = event["seq"], event["kind"], event["body"]
@@ -46,7 +50,7 @@ class DarwinToolHistory:
                 self._effect(sequence, effect, recording, recovered=False)
             for effect in body.get("darwin_recovered_effects", ()):
                 self._effect(sequence, effect, recording, recovered=True)
-            if read := body.get(READ_OBSERVATION):
+            if self.include_source_reads and (read := body.get(READ_OBSERVATION)):
                 self._read(sequence, read, recording)
         elif kind == DARWIN_SHELL_OBSERVED:
             self._effect(sequence, recording.extra["darwin_effect"], recording, recovered=True)
@@ -114,6 +118,16 @@ class DarwinToolHistory:
         add_tool_timings(db, recording.writer.id, rows, stamps=self.stamps)
         return rows
 
+    def timing_windows(self):
+        """Return approval and effect boundaries, omitting unverifiable execution starts."""
+        return {
+            "approval_wait": [(row["receipts"]["approval_request"], row["receipts"].get("approval_decision"))
+                              for row in self.reviews.values()],
+            # A recovered result is settled, but its original execution end is unknown.
+            "effect_to_result": [(None if row["recovered"] else row["receipts"]["effect_start"],
+                                  row["receipts"].get("result")) for _, row in self.effects.values()],
+        }
+
 
 def _valid_label(value, pattern):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
@@ -121,7 +135,7 @@ def _valid_label(value, pattern):
 
 def darwin_tool_calls_in(db, journal, workspace, turn_id, *, parent=None, closed=False):
     history = DarwinToolHistory()
-    recording = darwin_usage_recording_in(db, journal, workspace, turn_id, parent=parent, on_receipt=history.observe)
+    recording = load_darwin_turn_in(db, journal, workspace, turn_id, parent=parent, on_receipt=history.observe)
     if recording is None or (closed and recording.completed is None):
         raise ValueError("Missing recorded Darwin turn.")
     return recording, history.calls(db, recording)

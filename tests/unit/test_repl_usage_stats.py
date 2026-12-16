@@ -1172,7 +1172,7 @@ async def test_mixed_usage_compares_closed_turns_with_matching_measurements(tmp_
 
     report = read_turn_comparison(journal, workspace, (lite.id, darwin), parent="owner")
     assert (report["left"]["engine"], report["right"]["engine"]) == ("lite", "darwin")
-    assert report["deltas"] == {"journal_span_us": 2_000_000, "request_wall_us": 1_000_000,
+    assert report["deltas"] == {"journal_span_us": 2_000_000, "request_wall_us": 1_000_000, "covered_wall_us": 1_000_000,
                                "provider_input_tokens": 6, "peak_provider_input_tokens": 6,
                                "provider_output_tokens": -5, "provider_total_tokens": 1, "reported_fees_usd": 0}
     assert report["right"]["metrics"]["provider_output_tokens"] == {"value": 0, "measured": 1, "possible": 1}
@@ -1315,16 +1315,28 @@ async def test_tool_profile_reports_closed_turns_and_links_slowest_receipt(tmp_p
 async def test_tool_profile_darwin_reopens_the_original_effect_and_distinguishes_recovery(tmp_path, monkeypatch):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.darwin_turn_usage import read_darwin_turn_usage
     from wairu.sessions.fly_checkpoint import FlyDarwinRoute
     from wairu.sessions.journal import JournalWriter, contract_digest
     from wairu.sessions.tool_inventory_receipts import format_tool_receipt, read_tool_receipt
-    from wairu.sessions.turn_comparison import read_tool_profile
+    from wairu.sessions.turn_comparison import read_tool_profile, read_turn_comparison, read_turn_usage_history
 
     journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
     lite = CodingReceipts(journal, workspace, parent="owner")
     await lite.open_interactive(llmcore_session_id="owner")
+    await lite.add("attempt.started", "0", step=0)
+    await lite.add("attempt.settled", "0", step=0, calls=[
+        {"id": "edit", "name": "patch_file", "arguments": {}},
+    ])
+    await lite.add("approval.requested", "0/edit", step=0, call_id="edit", tool="patch_file",
+                   request_id="fixture", file=None)
+    await lite.approval("edit", True, None)
+    await lite.add_call("effect.started", 0, "edit", call_id="edit", proof=None)
+    await lite.add_call("tool.result", 0, "edit", executed=True, result={
+        "tool_name": "patch_file", "call_id": "edit", "success": True, "result": {},
+    })
     await lite.add("turn.closed", "", response="Lite finished.")
     writer = JournalWriter(journal, workspace, "owner", INTERACTIVE_DARWIN_RECORDING)
     turn = DarwinRecording(writer)
@@ -1346,10 +1358,13 @@ async def test_tool_profile_darwin_reopens_the_original_effect_and_distinguishes
                 "signature": contract_digest({"tool": "patch_file", "arguments": arguments}),
                 "workspace": workspace, "session": turn.session_id}
 
+    requests = turn.model_attempts()
+    number = await requests.begin("deepseek", route.model, instance="deepseek", phase="think")
     request = await checkpoint(pending_approval=review("waiting", 1))
     decision = await checkpoint(pending_approval=review("approved", 1))
     start = await checkpoint(pending_approval=None, darwin_effect=effect("a", "started"))
     original = await checkpoint(darwin_effect={**effect("a", "succeeded"), "evidence": {"text": "fixture-private"}})
+    await requests.finish(number, {"outcome": "completed", "total_tokens": 0})
     await checkpoint(darwin_effect=effect("b", "started"))
     await checkpoint(darwin_effect=effect("b", "unknown"))
     copies = [effect("a", "succeeded"), effect("b", "failed")]
@@ -1363,9 +1378,13 @@ async def test_tool_profile_darwin_reopens_the_original_effect_and_distinguishes
         db.executemany("UPDATE events SET at=? WHERE stream=? AND seq=?", [
             (f"2026-12-16T12:00:{seq:02}+00:00", writer.id, seq) for seq in range(1, writer.tail + 1)
         ])
+        db.executemany("UPDATE events SET at=? WHERE stream=? AND seq=?", [
+            (f"2026-12-16T12:00:{offset:02}+00:00", lite.id, seq)
+            for seq, offset in enumerate((0, 1, 3, 4, 7, 8, 12, 13), 1)
+        ])
 
-    report = read_tool_profile(journal, workspace, "owner")
-    assert report["turns"] == [writer.id, lite.id] and report["turns_by_engine"] == {"darwin": 1, "lite": 1}
+    report = read_tool_profile(journal, workspace, "owner", tool="patch_file", limit=1)
+    assert report["turns"] == [writer.id] and report["turns_by_engine"] == {"darwin": 1}
     assert not report["unavailable_turns"]
     summary, = report["tools"]
     assert summary["calls"] == 3 and summary["outcomes"] == {"succeeded": 1, "failed": 1, "denied": 1}
@@ -1395,6 +1414,31 @@ async def test_tool_profile_darwin_reopens_the_original_effect_and_distinguishes
         read_tool_receipt(journal, workspace, original, turn_id=writer.id, parent="neighbor")
     with pytest.raises(ValueError, match="metadata only"):
         read_tool_receipt(journal, workspace, original, turn_id=writer.id, output=True)
+
+    turn_usage = read_darwin_turn_usage(journal, workspace, writer.id)
+    wall = turn_usage["wall_timing"]
+    assert wall["covered_us"] == 6_000_000 and wall["cross_category_overlap_us"] == 2_000_000
+    assert wall["categories"] == {
+        "model_request": {"measured": 1, "unmeasured": 0, "open": 0, "wall_us": 5_000_000},
+        "approval_wait": {"measured": 2, "unmeasured": 0, "open": 0, "wall_us": 2_000_000},
+        "effect_to_result": {"measured": 1, "unmeasured": 1, "open": 0, "wall_us": 1_000_000},
+    }
+    history = read_turn_usage_history(journal, workspace, "owner")
+    compare = read_turn_comparison(journal, workspace, (lite.id, writer.id), parent="owner")
+    assert history["turns"] == [compare["right"], compare["left"]]
+    metrics = compare["right"]["metrics"]
+    assert metrics["covered_wall_us"] == {"value": 6_000_000, "measured": 4, "possible": 5}
+    assert metrics["tool_wall_us"] == {"value": 1_000_000, "measured": 1, "possible": 2}
+    assert compare["deltas"]["approval_wall_us"] == -1_000_000
+    assert "covered_wall_us" not in compare["deltas"] and "tool_wall_us" not in compare["deltas"]
+    rows = dict(await usage_rows(session(), "history"))
+    assert "approvals 2.00 s (2/2)" in rows[writer.id] and "tool effects 1.00 s (1/2)" in rows[writer.id]
+    rows = dict(await usage_rows(session(), f"compare {lite.id} {writer.id}"))
+    assert rows["Approval wait wall time"] == "3.00 s (1/1) → 2.00 s (2/2) · -1.00 s"
+    assert rows["Tool effect wall time"] == "4.00 s (1/1) → 1.00 s (1/2)"
+    rows = dict(await usage_rows(session(), f"turn {writer.id}"))
+    assert rows["Wall time by category"] == "requests 5.00 s · approvals 2.00 s · tool effects 1.00 s"
+    assert rows["Wall timing gaps"] == "0 without an end receipt · 1 with unmeasurable bounds"
 
 
 def test_approval_summary_preserves_unanswered_unmeasured_and_unattributed_decisions():

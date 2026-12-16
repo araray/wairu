@@ -167,6 +167,23 @@ def latest_interactive_darwin(parent: str, *, prefer_pending: bool = False):
     return turn
 
 
+def load_darwin_turn_in(db, journal, workspace, turn_id, *, parent=None, include_headless=False, on_receipt=None):
+    """Verify a scoped turn in the caller's read transaction."""
+    scope = (workspace, turn_id, DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING,
+             parent, parent, include_headless, DARWIN_RECORDING)
+    selected = db.execute("""
+        SELECT parent, category FROM streams
+        WHERE workspace=? AND id=? AND category IN (?, ?)
+          AND (? IS NULL OR parent=? OR (? AND category=? AND parent=''))
+    """, scope).fetchone()
+    if selected is None:
+        return None
+    writer = JournalWriter(journal, workspace, selected["parent"], selected["category"], turn_id)
+    recording = DarwinRecording(writer)
+    recording.load_in(db, on_receipt=on_receipt)
+    return recording
+
+
 class DarwinRecording:
     def __init__(self, writer: JournalWriter):
         self.writer = writer

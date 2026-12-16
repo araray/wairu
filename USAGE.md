@@ -9717,9 +9717,11 @@ and headless runs in the same workspace.
 The report reads both turns at one journal snapshot and shows their receipt
 cursors. It includes admitted and serving routes, model request and tool
 outcomes, required checks, wall time, provider token counts, and spending
-as the journals recorded them. Lite also records approval and effect windows
-and time to first streamed text. Provider fees and local ledger values have
-separate rows. Token totals and peak input use provider-reported samples.
+as the journals recorded them. Both engines measure journaled approval and
+effect windows. Time covered by overlapping windows counts once. Darwin
+reports recovered effects as settled with unavailable execution time. Lite
+also shows time to first streamed text. Provider fees and local ledger
+values have separate rows. Token totals and peak input use provider-reported samples.
 Coverage shows the number of measured and possible observations. Wairu
 computes right-minus-left changes when both turns completed and the metric
 has full coverage on each side. Journal timing can include time spent offline

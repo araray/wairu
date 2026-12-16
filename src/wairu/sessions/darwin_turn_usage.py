@@ -3,14 +3,12 @@
 from collections import Counter
 from itertools import islice
 
-from wairu.sessions.darwin_attempts import _attempt_fields, attempt_total_tokens
-from wairu.sessions.darwin_recording import (
-    DARWIN_RECORDING,
-    INTERACTIVE_DARWIN_RECORDING,
-    DarwinRecording,
-)
+from wairu.sessions.darwin_attempts import FLY_ATTEMPTS, _attempt_fields, attempt_total_tokens
+from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, load_darwin_turn_in
+from wairu.sessions.darwin_tool_receipts import DarwinToolHistory
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
-from wairu.sessions.journal import JournalWriter, UninitializedJournal, summarize_intervals
+from wairu.sessions.journal import UninitializedJournal, journal_elapsed_us, summarize_intervals
+from wairu.sessions.turn_timing import covered_turn_timing
 from wairu.sessions.usage import TokenDetails
 
 
@@ -21,29 +19,47 @@ def read_darwin_turn_usage(
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            recording = darwin_usage_recording_in(db, journal, workspace, turn_id, parent=parent, include_headless=True)
+            timing = None if attempts else DarwinTurnTiming()
+            recording = load_darwin_turn_in(db, journal, workspace, turn_id, parent=parent, include_headless=True,
+                                            on_receipt=timing.observe if timing else None)
             if recording is None:
                 return None
-            return _read_usage(db, recording, attempts=attempts, limit=limit, before=before)
+            report = _read_usage(db, recording, attempts=attempts, limit=limit, before=before)
+            if timing:
+                report.update(timing.report(recording, dispatched_darwin_attempts(recording)))
+            return report
     except (FileNotFoundError, UninitializedJournal):
         return None
 
 
-def darwin_usage_recording_in(db, journal, workspace, turn_id, *, parent=None, include_headless=False, on_receipt=None):
-    """Load a scoped turn from the caller's read transaction."""
-    categories = DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING
-    scope = (workspace, turn_id, *categories, parent, parent, include_headless, DARWIN_RECORDING)
-    selected = db.execute("""
-        SELECT parent, category FROM streams
-        WHERE workspace=? AND id=? AND category IN (?, ?)
-          AND (? IS NULL OR parent=? OR (? AND category=? AND parent=''))
-    """, scope).fetchone()
-    if selected is None:
-        return None
-    writer = JournalWriter(journal, workspace, selected["parent"], selected["category"], turn_id)
-    recording = DarwinRecording(writer)
-    recording.load_in(db, on_receipt=on_receipt)
-    return recording
+class DarwinTurnTiming:
+    """Collect original receipt boundaries during one verified Darwin replay."""
+
+    def __init__(self):
+        self.tools = DarwinToolHistory(include_source_reads=False)
+        self.starts = {}
+        self.returns = {}
+
+    def observe(self, event, recording):
+        self.tools.observe(event, recording)
+        if event["kind"] != "darwin.checkpoint" or not (saved := event["body"].get(FLY_ATTEMPTS)):
+            return
+        for row in saved["recent"]:
+            number, outcome = row["number"], row["outcome"]
+            if outcome == "started":
+                self.starts.setdefault(number, event["seq"])
+            elif outcome != "unconfirmed":
+                self.returns.setdefault(number, event["seq"])
+
+    def report(self, recording, attempts):
+        stamps, tail = self.tools.stamps, recording.writer.tail
+        return {
+            "journal_span_us": journal_elapsed_us(stamps.get(1), stamps.get(tail)) if tail > 1 else None,
+            "wall_timing": covered_turn_timing(stamps, tail, {
+                "model_request": [(self.starts.get(number), self.returns.get(number)) for number in attempts],
+                **self.tools.timing_windows(),
+            }),
+        }
 
 
 def dispatched_darwin_attempts(turn):

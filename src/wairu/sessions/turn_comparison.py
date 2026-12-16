@@ -9,7 +9,7 @@ from wairu.sessions.conversation_index import (
     INTERACTIVE_DARWIN_RECORDING,
     MIXED_INTERACTIVE_TURN,
 )
-from wairu.sessions.journal import UninitializedJournal, format_elapsed_us, journal_elapsed_us
+from wairu.sessions.journal import UninitializedJournal, format_elapsed_us
 from wairu.sessions.required_check import required_check_summary
 from wairu.sessions.spending import format_usd
 from wairu.sessions.turn_usage import turn_usage_in
@@ -251,7 +251,9 @@ def read_turn_comparison(journal, workspace, turn_ids=(), *, parent=None):
     if left["closed"] and right["closed"]:
         for key, before in left["metrics"].items():
             after = right["metrics"][key]
-            if all(sample["value"] is not None and sample["measured"] == sample["possible"] for sample in (before, after)):
+            if (before["possible"] or after["possible"]) and all(
+                sample["value"] is not None and sample["measured"] == sample["possible"] for sample in (before, after)
+            ):
                 deltas[key] = after["value"] - before["value"]
     return {"schema": "wairu.turn.usage-comparison.v1", "left": left, "right": right, "deltas": deltas}
 
@@ -302,32 +304,31 @@ def _wall_sample(row):
     return _sample(row["wall_us"] if total else 0, row["measured"], total)
 
 
+def _wall_metrics(wall):
+    categories = wall["categories"]
+    measured = sum(row["measured"] for row in categories.values())
+    possible = measured + sum(row["unmeasured"] + row["open"] for row in categories.values())
+    return {
+        "covered_wall_us": _sample(wall["covered_us"], measured, possible),
+        "request_wall_us": _wall_sample(categories["model_request"]),
+        "approval_wall_us": _wall_sample(categories["approval_wait"]),
+        "tool_wall_us": _wall_sample(categories["effect_to_result"]),
+    }
+
+
 def _darwin_observation_in(db, journal, workspace, parent, turn_id):
-    from wairu.sessions.darwin_attempts import FLY_ATTEMPTS, attempt_has_token_counts
+    from wairu.sessions.darwin_attempts import attempt_has_token_counts
     from wairu.sessions.darwin_parent_spending import parent_usage_in
+    from wairu.sessions.darwin_recording import load_darwin_turn_in
     from wairu.sessions.darwin_turn_usage import (
+        DarwinTurnTiming,
         darwin_request_counts,
-        darwin_usage_recording_in,
         dispatched_darwin_attempts,
     )
     from wairu.sessions.fly_checkpoint import FlyDarwinRoute
-    from wairu.sessions.turn_timing import covered_turn_timing
 
-    stamps, starts, returns = {}, {}, {}
-
-    def observe(event, _recording):
-        sequence = event["seq"]
-        stamps[sequence] = event["at"]
-        if event["kind"] != "darwin.checkpoint" or not (saved := event["body"].get(FLY_ATTEMPTS)):
-            return
-        for row in saved["recent"]:
-            number = row["number"]
-            if row["outcome"] == "started":
-                starts.setdefault(number, sequence)
-            elif row["outcome"] != "unconfirmed":
-                returns.setdefault(number, sequence)
-
-    turn = darwin_usage_recording_in(db, journal, workspace, turn_id, parent=parent, on_receipt=observe)
+    timing = DarwinTurnTiming()
+    turn = load_darwin_turn_in(db, journal, workspace, turn_id, parent=parent, on_receipt=timing.observe)
     if turn is None:
         return None
     attempts = dispatched_darwin_attempts(turn)
@@ -337,14 +338,12 @@ def _darwin_observation_in(db, journal, workspace, parent, turn_id):
     routes = Counter((row.get("configured_instance") or row.get("provider", ""), row["model"])
                      for row in attempts.values() if row.get("model"))
     metrics = {key: _sample(None, 0, 0) for key, _, _ in _METRICS}
-    span = journal_elapsed_us(stamps.get(1), stamps.get(turn.writer.tail)) if turn.writer.tail > 1 else None
-    wall = covered_turn_timing(stamps, turn.writer.tail, {
-        "model_request": [(starts.get(number), returns.get(number)) for number in attempts],
-    })
+    clock = timing.report(turn, attempts)
+    span = clock["journal_span_us"]
     spending, _ = parent_usage_in(db, turn, ())
     metrics.update(
         journal_span_us=_sample(span, int(span is not None), 1),
-        request_wall_us=_wall_sample(wall["categories"]["model_request"]),
+        **_wall_metrics(clock["wall_timing"]),
         **_token_samples(attempts.values(), attempts.values(), len(attempts)),
         **_spending_samples(spending),
     )
@@ -377,20 +376,14 @@ def turn_usage_observation(report):
     routes = Counter((row.get("configured_instance") or row.get("provider", ""), row["model"], row.get("reported_model", ""))
                      for row in usage if row.get("model"))
     span, wall, first = report["journal_span_us"], report["wall_timing"], report["first_stream_text_timing"]
-    categories = wall["categories"]
-    measured = sum(category["measured"] for category in categories.values())
-    full = measured + sum(category["unmeasured"] + category["open"] for category in categories.values())
     metrics = {
         "journal_span_us": _sample(span, int(span is not None), 1),
-        "covered_wall_us": _sample(wall["covered_us"], measured, full),
+        **_wall_metrics(wall),
         "first_text_p50_ns": _sample(first["p50_ns"], first["measured"], first["requests"]),
         "first_text_p95_ns": _sample(first["p95_ns"], first["measured"], first["requests"]),
         **_token_samples(reported, usage, possible),
         **_spending_samples(report["spending"]),
     }
-    for field, category in (("request_wall_us", "model_request"), ("approval_wall_us", "approval_wait"),
-                            ("tool_wall_us", "effect_to_result")):
-        metrics[field] = _wall_sample(categories[category])
     return {
         "turn_id": report["turn_id"], "engine": "lite", "through_seq": report["through_seq"], "phase": report["phase"],
         "closed": report["closed"], "recorded_route": report["recorded_route"],
@@ -433,6 +426,8 @@ def turn_usage_history_rows(report):
         return [("Turn history", "No closed recorded turns in this conversation")]
     columns = (
         ("journal_span_us", "elapsed", "us"),
+        ("approval_wall_us", "approvals", "us"),
+        ("tool_wall_us", "tool effects", "us"),
         ("provider_input_tokens", "input", "tokens"),
         ("provider_output_tokens", "output", "tokens"),
         ("provider_total_tokens", "total", "tokens"),
@@ -450,6 +445,8 @@ def turn_usage_history_rows(report):
         for key, label, unit in columns:
             sample = turn["metrics"][key]
             if key == "ledger_settled_nano_usd" and turn["budget_id"] is None:
+                continue
+            if key in ("approval_wall_us", "tool_wall_us") and not sample["possible"]:
                 continue
             details.append(f"{label} {_format_sample(sample, unit)}")
         rows.append((ident, " · ".join(details)))

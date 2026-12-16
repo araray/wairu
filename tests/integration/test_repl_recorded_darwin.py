@@ -2276,6 +2276,15 @@ main()
         assert receipt["approved"] is approved
         if shell:
             assert ledger.read_text().splitlines() == ["run"]
+            reply = invoke(workspace, env, profile, "turn", "usage", turn_id, "--json")
+            assert reply.returncode == 0, reply.stderr
+            usage = json.loads(reply.stdout)
+            windows = usage["wall_timing"]
+            for category in ("approval_wait", "effect_to_result"):
+                row = windows["categories"][category]
+                assert row["measured"] == 1 and row["open"] == row["unmeasured"] == 0
+                assert 0 <= row["wall_us"] <= windows["covered_us"] <= usage["journal_span_us"]
+            assert "fixture.py" not in reply.stdout
         elif stale:
             assert stale_observed and refreshed
             assert source.read_text() == ("BEFORE\n" if boundary == "stale-cut" else "REFRESHED\nEXTERNAL CHANGE\n")

@@ -455,13 +455,13 @@ def _recorded_turn_set(db, journal, workspace, ids):
 
 def _read_darwin_model_usage(db, journal, workspace, row):
     from wairu.sessions.darwin_attempts import _attempt_fields, attempt_has_token_counts
+    from wairu.sessions.darwin_recording import load_darwin_turn_in
     from wairu.sessions.darwin_turn_usage import (
         darwin_request_counts,
-        darwin_usage_recording_in,
         dispatched_darwin_attempts,
     )
 
-    turn = darwin_usage_recording_in(db, journal, workspace, row["id"], parent=row["parent"])
+    turn = load_darwin_turn_in(db, journal, workspace, row["id"], parent=row["parent"])
     if turn is None:
         raise ValueError("The recorded Darwin turn is unavailable")
     attempts = dispatched_darwin_attempts(turn)
