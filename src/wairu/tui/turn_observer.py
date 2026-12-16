@@ -25,7 +25,7 @@ from avui.widgets import (
 
 from wairu.host.client import attach_host, interaction_arguments
 from wairu.host.job_access import HostJobAccess, JobNotices, plain_output, run_job_command
-from wairu.host.protocol import INTERACTION_DENIAL_REASON, TRANSCRIPT_WINDOW_LIMIT, HostError
+from wairu.host.protocol import INTERACTION_DENIAL_REASON, TRANSCRIPT_WINDOW_LIMIT, TURN_RECEIPT_DARWIN, HostError
 from wairu.sessions.coding_archive import describe_archive
 from wairu.sessions.conversation_goals import format_conversation_goal, format_upcoming_goals, parse_upcoming_goal
 from wairu.sessions.darwin_activity import format_darwin_receipt
@@ -513,9 +513,12 @@ class TurnObserver:
         await self._open_transcript(client)
         questions = client.hello.get("question_conversation_mixed") == 1
         methods = client.hello["capabilities"]
+        self.receipt_available = TURN_RECEIPT_DARWIN in methods
         approvals = "conversation.approvals" in methods
         live = client.hello.get("darwin_live") == 1 and "session.live" in methods
         hint = self.approval_hint
+        if self.receipt_available:
+            hint = f"/tools receipt POSITION · {hint}"
         if approvals:
             hint = f"Alt+R or /review · {hint}"
         if questions and "question.background.list" in methods:
@@ -601,6 +604,7 @@ class TurnObserver:
             return
         self.darwin = True
         self.client = client
+        self.receipt_available = TURN_RECEIPT_DARWIN in client.hello["capabilities"]
         previous_status = None
         interactive = page.get("interactive", True)
         live = interactive and client.hello.get("darwin_live") == 1 and "session.live" in client.hello["capabilities"]
@@ -611,6 +615,8 @@ class TurnObserver:
             hint = "/notices · Ctrl+Q"
         if self.darwin_transcript:
             hint = f"/history · /text SEQUENCE · {hint}"
+        if self.receipt_available:
+            hint = f"/tools receipt SEQUENCE · {hint}"
         if client.hello.get("darwin_provider_retry") == 1:
             hint = hint.replace("Ctrl+Q", "/recovery · Ctrl+Q")
         self.help.set_text(hint)
@@ -718,8 +724,11 @@ class TurnObserver:
             if not words:
                 raise ValueError("Enter /review, /allow, or /deny")
             command, *rest = words
+            receipt_command = command == "/tools" and rest[:1] == ["receipt"]
             if self.include_darwin:
                 allowed = {"/history", "/text", "/theme", "/notices", "/quit"}
+                if receipt_command and self.receipt_available:
+                    allowed.add("/tools")
                 if self.client is not None:
                     if self.client.hello.get("question_conversation_mixed") == 1:
                         allowed.update(FORM_COMMANDS, ("/questions", "/question", "/withdraw"))
@@ -758,6 +767,7 @@ class TurnObserver:
                 await self._theme_command(draft.split(maxsplit=1)[1] if rest else "")
             elif self.darwin and command not in ("/review", "/allow", "/deny", "/steer", "/pause", "/recovery", "/retry-provider", *FORM_COMMANDS) and not (
                 (self.darwin_transcript and command in ("/history", "/text"))
+                or (self.receipt_available and receipt_command)
                 or (self.darwin_background_questions and command in ("/questions", "/question", "/withdraw"))
             ):
                 extra = ", /history, /text SEQUENCE" if self.darwin_transcript else ""
@@ -769,7 +779,7 @@ class TurnObserver:
                     coordinate = "POSITION" if self.conversation else "SEQUENCE"
                     raise ValueError(f"Use /text {coordinate}, or open /history and press Enter on saved text")
                 await self._open_text(int(rest[0]))
-            elif command == "/tools" and rest[:1] == ["receipt"]:
+            elif receipt_command:
                 await self._show_tool_receipt(" ".join(rest[1:]))
             elif command == "/usage":
                 if rest or not self.conversation:

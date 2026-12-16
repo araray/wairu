@@ -1465,6 +1465,15 @@ async def test_attached_tool_receipts_preserve_source_scope_and_redact_output(tm
                         peer.terminal(b"succeeded")
                         peer.send(b"\x11")
                         assert peer.process.wait(timeout=8) == 0
+                    direct_cli = [str(launcher), "turn", "attach", writer.id, "--socket", str(endpoint)]
+                    with Peer(direct_cli, env, workspace, 35, tmp_path / "darwin-direct-receipt.log") as peer:
+                        peer.terminal(b"Shared Darwin")
+                        peer.send(f"/tools receipt {effect_result}\r".encode())
+                        peer.terminal(b"Tool result receipt #")
+                        peer.terminal(b"patch_file")
+                        peer.terminal(b"succeeded")
+                        peer.send(b"\x11")
+                        assert peer.process.wait(timeout=8) == 0
 
                 await asyncio.to_thread(drive)
 
