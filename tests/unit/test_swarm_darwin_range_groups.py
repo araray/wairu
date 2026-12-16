@@ -22,6 +22,18 @@ async def test_darwin_worker_checks_llmcore_capabilities_before_importing_replay
     assert stopped.value.state == "engine_changed"
 
 
+def test_darwin_worker_refuses_explicit_source_retirement_with_partial_projection_support():
+    def describe(engine, *, project_history_results=False):
+        pytest.fail("A partial runtime must not describe the advertised worker")
+
+    client = SimpleNamespace(
+        describe_hosted_tool_engine=describe, run_hosted_tool_engine=lambda: None,
+        supports_saved_buffered_tool_results=True,
+    )
+    with pytest.raises(ValueError, match="requires llmcore with hosted history projection"):
+        admit_darwin_binding(client, {"retire_stale_tool_sources": True})
+
+
 def test_native_range_groups_keep_the_order_and_the_readers_limit():
     def call(ident, *paths):
         return {"id": ident, "name": "read_file_ranges", "arguments": {

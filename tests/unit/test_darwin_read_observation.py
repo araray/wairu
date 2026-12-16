@@ -9,7 +9,25 @@ from llmcore.agents.cognitive.models import ActResumeCheckpoint
 from llmcore.models import ToolCall, ToolResult
 
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, DarwinReadObservation
+from wairu.sessions.darwin_source_history import plain_source_history_enabled, source_history_enabled
 from wairu.sessions.saved_commands import approval_evidence_allowed
+
+
+def test_explicit_foreground_source_retirement_requires_projection_and_edit_observation():
+    config = {"retire_stale_tool_sources": True}
+    legacy = SimpleNamespace()
+    modern = SimpleNamespace(with_history_summary_projection=lambda project: project)
+
+    assert not source_history_enabled({}, legacy, observe_edits=True)
+    with pytest.raises(ValueError, match="requires llmcore with Darwin history projection"):
+        source_history_enabled(config, legacy, observe_edits=True)
+    with pytest.raises(ValueError, match="requires Darwin file edit observation"):
+        source_history_enabled(config, modern, observe_edits=False)
+    assert source_history_enabled(config, modern, observe_edits=True)
+    assert not source_history_enabled({"retire_stale_tool_sources": False}, modern, observe_edits=True)
+    assert not plain_source_history_enabled({}, False)
+    with pytest.raises(ValueError, match="requires retire_stale_tool_sources"):
+        plain_source_history_enabled({"retire_whole_file_sources": True}, False)
 
 
 @pytest.fixture

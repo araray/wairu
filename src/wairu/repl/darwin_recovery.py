@@ -291,7 +291,7 @@ async def start_recorded_darwin(
         source_history_enabled,
     )
 
-    darwin_config["retire_stale_tool_sources"] = source_history_enabled(cfg, cycle) and observe_edits
+    darwin_config["retire_stale_tool_sources"] = source_history_enabled(cfg, cycle, observe_edits=observe_edits)
     darwin_config["retire_whole_file_sources"] = plain_source_history_enabled(cfg, darwin_config["retire_stale_tool_sources"])
     grouped = cfg.get("repl_grouped_patches", observe_edits)
     if type(grouped) is not bool or (grouped and not observe_edits):

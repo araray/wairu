@@ -277,6 +277,10 @@ def _supports_darwin_workers(client):
     )
 
 
+def supports_hosted_source_history(describe) -> bool:
+    return {"project_history_results", "project_history_context"} <= inspect.signature(describe).parameters.keys()
+
+
 def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=False):
     if not _supports_darwin_workers(client):
         raise ValueError("Darwin workers require llmcore with hosted tool replay and saved native responses")
@@ -315,14 +319,14 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         raise ValueError("Set wairu.swarm_darwin.compact_observation_actions to true or false")
     if compact_actions and policy.get("compact_context"):
         policy["compact_observation_actions"] = True
-    retire_history = config.get("retire_stale_tool_sources", True)
+    history_supported = supports_hosted_source_history(describe)
+    retire_history = config.get("retire_stale_tool_sources", history_supported)
     if type(retire_history) is not bool:
         raise ValueError("Set wairu.swarm_darwin.retire_stale_tool_sources to true or false")
     if retire_history:
-        supported = inspect.signature(describe).parameters
-        for setting in ("project_history_results", "project_history_context"):
-            if setting in supported:
-                policy[setting] = True
+        if not history_supported:
+            raise ValueError("[wairu.swarm_darwin].retire_stale_tool_sources requires llmcore with hosted history projection")
+        policy.update(project_history_results=True, project_history_context=True)
     batch_limit = config.get("max_calls_per_reply", 1)
     if type(batch_limit) is not int or batch_limit < 1:
         raise ValueError("Set wairu.swarm_darwin.max_calls_per_reply to a positive integer")

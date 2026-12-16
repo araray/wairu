@@ -153,6 +153,18 @@ def _darwin_act_resume() -> bool:
             and "act_resume" in signature(CognitiveCycle.run_streaming).parameters)
 
 
+def _darwin_source_history() -> bool:
+    from llmcore.agents.cognitive.phases.cycle import CognitiveCycle
+    from llmcore.api import LLMCore
+
+    from wairu.sessions.darwin_source_history import source_history_enabled
+    from wairu.sessions.swarm_darwin import supports_hosted_source_history
+
+    return source_history_enabled({}, CognitiveCycle, observe_edits=True) and supports_hosted_source_history(
+        LLMCore.describe_hosted_tool_engine,
+    )
+
+
 def _darwin_native_decision_resume() -> bool:
     from llmcore.agents.cognitive.models import NativeDecisionCheckpoint
     from llmcore.agents.cognitive.phases.cycle import CognitiveCycle
@@ -363,6 +375,7 @@ def preview_report(*, editable: bool = False, index_evidence: bool = False) -> d
             mcp_sdk=_mcp,
             acp_editor=_acp_editor,
             managed_docker=_managed_docker,
+            darwin_source_history=_darwin_source_history,
         )
     capabilities = {name: _probe(check) for name, check in checks.items()}
     available = all(row["status"] == "available" for row in capabilities.values())

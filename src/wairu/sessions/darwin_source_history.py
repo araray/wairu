@@ -24,18 +24,25 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _CURSOR_INTS = {"offset": 1, "column_offset": 0, "limit": 1, "max_chars": 1}
 
 
-def source_history_enabled(config, cycle):
-    enabled = config.get(SOURCE_POLICY, True)
+def source_history_enabled(config, cycle, *, observe_edits):
+    supported = callable(getattr(cycle, "with_history_summary_projection", None))
+    enabled = config.get(SOURCE_POLICY, supported and observe_edits)
     if type(enabled) is not bool:
         raise ValueError(f"[wairu.darwin].{SOURCE_POLICY} must be a boolean")
-    return enabled and callable(getattr(cycle, "with_history_summary_projection", None))
+    if enabled and not supported:
+        raise ValueError(f"[wairu.darwin].{SOURCE_POLICY} requires llmcore with Darwin history projection")
+    if enabled and not observe_edits:
+        raise ValueError(f"[wairu.darwin].{SOURCE_POLICY} requires Darwin file edit observation")
+    return enabled
 
 
 def plain_source_history_enabled(config, source_history):
-    enabled = config.get(PLAIN_SOURCE_POLICY, True)
+    enabled = config.get(PLAIN_SOURCE_POLICY, source_history)
     if type(enabled) is not bool:
         raise ValueError(f"[wairu.darwin].{PLAIN_SOURCE_POLICY} must be a boolean")
-    return enabled and source_history
+    if enabled and not source_history:
+        raise ValueError(f"[wairu.darwin].{PLAIN_SOURCE_POLICY} requires {SOURCE_POLICY}")
+    return enabled
 
 
 def _decode(text):

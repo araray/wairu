@@ -1766,9 +1766,8 @@ async def _run_headless(
                     enabled = recorded_config.setdefault(setting, effect_recovery)
                     if type(enabled) is not bool or (enabled and not effect_recovery):
                         raise ValueError(f"{setting} requires a boolean and a supporting Darwin runtime.")
-                recorded_config["retire_stale_tool_sources"] = (
-                    source_history_enabled(recorded_config, CognitiveCycle)
-                    and recorded_config["headless_observe_file_edits"]
+                recorded_config["retire_stale_tool_sources"] = source_history_enabled(
+                    recorded_config, CognitiveCycle, observe_edits=recorded_config["headless_observe_file_edits"],
                 )
                 recorded_config["retire_whole_file_sources"] = plain_source_history_enabled(
                     recorded_config, recorded_config["retire_stale_tool_sources"],
