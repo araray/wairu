@@ -1,4 +1,5 @@
 from wairu.plugins.text_edits import byte_revision
+from wairu.sessions import swarm_diagnostic_source
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_draft_checks import _profile_diagnostic_streams, _valid_profile_diagnostics
 from wairu.sessions.swarm_diagnostic_source import (
@@ -134,3 +135,30 @@ def test_failed_check_leaves_secret_lines_out_of_exact_source(tmp_path, monkeypa
     [excerpt] = collect_diagnostic_source(checked, diagnostics, profile, revisions)
     assert excerpt["lines"] == ["2|broken = expression"]
     assert collect_diagnostic_source(checked, {**diagnostics, "state": "passed"}, profile, revisions) == []
+
+
+def test_source_locations_are_distinct_and_share_the_budget_across_files(tmp_path, monkeypatch):
+    content = b"first\nsecond\nthird\nfourth\n"
+    revision = byte_revision(content)
+    revisions = {name: revision for name in ("first.py", "second.py")}
+    for name in revisions:
+        (tmp_path / name).write_bytes(content)
+
+    opened = []
+    open_file = swarm_diagnostic_source.open_canonical_file
+
+    def record_open(path):
+        opened.append(path.name)
+        return open_file(path)
+
+    monkeypatch.setattr(swarm_diagnostic_source, "open_canonical_file", record_open)
+    diagnostics = {"state": "failed", "stderr": (
+        f"first.py:999: invalid\nfirst.py:1: first\n{tmp_path / 'first.py'}:1: duplicate\n"
+        "first.py:2: second\nfirst.py:3: third\nfirst.py:4: fourth\nsecond.py:2: other file\n"
+    )}
+    profile = {"diagnostic_source_bytes": 1024, "diagnostic_context_lines": 0}
+    excerpts = collect_diagnostic_source(tmp_path, diagnostics, profile, revisions)
+    assert [(row["path"], row["line"]) for row in excerpts] == [
+        ("second.py", 2), ("first.py", 1), ("first.py", 2), ("first.py", 3),
+    ]
+    assert opened == ["first.py", "second.py"]

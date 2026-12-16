@@ -46,19 +46,21 @@ def diagnostic_edit_revisions(checkout, images):
     return revisions
 
 
-def _checked_text(path, revision):
+def _checked_lines(path, revision):
     with open_canonical_file(path) as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= _MAX_FILE_BYTES:
-            return None
+            return []
         content = stream.read(_MAX_FILE_BYTES + 1)
-    return decode_editable(content) if len(content) <= _MAX_FILE_BYTES and byte_revision(content) == revision else None
-
-
-def _quote(path, revision, line, text, radius, existing, limit):
-    rows = LINE_BREAK_RE.split(text)
-    if rows and not rows[-1]:
+    if len(content) > _MAX_FILE_BYTES or byte_revision(content) != revision:
+        return []
+    rows = LINE_BREAK_RE.split(decode_editable(content))
+    if not rows[-1]:
         rows.pop()
+    return rows
+
+
+def _quote(path, revision, line, rows, radius, limit):
     if not 1 <= line <= len(rows):
         return None
     for surrounding in range(radius, -1, -1):
@@ -66,9 +68,25 @@ def _quote(path, revision, line, text, radius, existing, limit):
         excerpt = {"path": path, "revision": revision, "line": line, "offset": first,
                    "lines": [f"{index}|{rows[index - 1]}" for index in range(first, last + 1)]}
         unescaped = "\n".join([path, *excerpt["lines"]])
-        if diagnostic_source_size([*existing, excerpt]) <= limit and redact_known_secrets(unescaped) == unescaped:
+        if diagnostic_source_size([excerpt]) <= limit and redact_known_secrets(unescaped) == unescaped:
             return excerpt
     return None
+
+
+def _diagnostic_coordinates(checked_root, diagnostics, revisions):
+    """Offer one distinct location per file before offering their later locations."""
+    locations = {}
+    for name, line in failed_diagnostic_locations(diagnostics, include_timeout=True):
+        path = Path(name)
+        if path.is_absolute():
+            if not path.is_relative_to(checked_root):
+                continue
+            path = path.relative_to(checked_root)
+        relative = path.as_posix()
+        if relative in revisions and (relative in locations or len(locations) < _MAX_EXCERPTS):
+            locations.setdefault(relative, {})[line] = None
+    for lines in zip_longest(*locations.values()):
+        yield from ((path, line) for path, line in zip(locations, lines, strict=True) if line is not None)
 
 
 def collect_diagnostic_source(checked_root, diagnostics, profile, revisions):
@@ -77,27 +95,19 @@ def collect_diagnostic_source(checked_root, diagnostics, profile, revisions):
     if not allowance:
         return []
     radius = profile.get("diagnostic_context_lines", DEFAULT_DIAGNOSTIC_CONTEXT_LINES)
-    excerpts, sampled = [], set()
-    for name, line in failed_diagnostic_locations(diagnostics, include_timeout=True):
-        path = Path(name)
-        if path.is_absolute():
-            if not path.is_relative_to(checked_root):
-                continue
-            path = path.relative_to(checked_root)
-        relative = path.as_posix()
-        if relative not in revisions or relative in sampled:
-            continue
-        sampled.add(relative)
+    excerpts, checked_lines = [], {}
+    for relative, line in _diagnostic_coordinates(checked_root, diagnostics, revisions):
         revision = revisions[relative]
-        try:
-            text = _checked_text(checked_root / relative, revision)
-        except (OSError, ValueError):
-            text = None
-        if text is not None and (excerpt := _quote(relative, revision, line, text, radius, excerpts, allowance)):
+        if relative not in checked_lines:
+            try:
+                checked_lines[relative] = _checked_lines(checked_root / relative, revision)
+            except (OSError, ValueError):
+                checked_lines[relative] = []
+        if excerpt := _quote(relative, revision, line, checked_lines[relative], radius, allowance):
             excerpts.append(excerpt)
-        if len(sampled) >= _MAX_EXCERPTS:
-            break
-    return excerpts
+            if len(excerpts) == _MAX_EXCERPTS:
+                break
+    return fit_profile_source_excerpts([excerpts], allowance)[0]
 
 
 def valid_diagnostic_source(excerpts):
