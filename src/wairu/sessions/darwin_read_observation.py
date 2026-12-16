@@ -4,6 +4,7 @@ from wairu.sessions.editor_line_reader import READ_EDITOR_TOOL, is_editor_line_r
 from wairu.sessions.journal import contract_digest
 
 READ_OBSERVATION = "pending_read_observation"
+READ_POST_HOOK = "pending_read_post_hook"
 SOURCE_READERS = frozenset({"read_file_lines", "read_file_ranges"})
 _OBSERVATION_READERS = SOURCE_READERS | {READ_EDITOR_TOOL}
 
@@ -31,19 +32,27 @@ def recover_read_decisions(config: dict) -> bool:
     return enabled
 
 
-def check_read_decision_policy(config: dict, cycle, hooks, *, headless: bool) -> bool:
+def check_read_decision_policy(config: dict, cycle, *, headless: bool) -> bool:
     if not recover_read_decisions(config):
         return False
     if not read_observation_limit(config, headless=headless):
         setting = "headless_read_observation_bytes" if headless else "repl_read_observation_bytes"
         raise ValueError(f"recover_read_decisions requires a positive {setting}.")
-    if getattr(hooks, "has_post_tool", False):
-        raise ValueError("recover_read_decisions requires a profile without a post-tool hook.")
     if not all(getattr(cycle, capability, False) is True for capability in (
         "supports_act_resume", "supports_native_decision_resume", "supports_observe_resume",
     )):
         raise ValueError("The installed llmcore cannot recover native Darwin read decisions.")
     return True
+
+
+def read_post_hook_scope(hooks):
+    from wairu.sessions.hooks import HookRunner
+
+    if getattr(hooks, "has_post_tool", False):
+        if not isinstance(hooks, HookRunner):
+            raise ValueError("Darwin read recovery requires a recordable post-tool hook.")
+        return hooks.post_tool_scope()
+    return None
 
 
 class DarwinReadObservation:
@@ -53,17 +62,17 @@ class DarwinReadObservation:
         self._snapshot_limits = snapshot_limits
         self._evidence_allowed = evidence_allowed
 
-    async def save(self, state, call, result, *, plain=None) -> None:
+    async def save(self, state, call, result, *, plain=None, post_hook=None) -> bool:
         from llmcore.agents.cognitive.models import ActResumeCheckpoint
 
         from wairu.sessions.darwin_stream import DarwinStop
 
         if result.is_error or not 0 < (size := len(result.content.encode("utf-8"))) <= self._limit:
-            return
+            return False
         try:
             act = ActResumeCheckpoint.capture(state)
         except ValueError:
-            return  # A synthetic action has no native OBSERVE continuation.
+            return False  # A synthetic action has no native OBSERVE continuation.
         eligible = _plain_observation_matches(plain, act, result) if plain is not None else act.action.name in _OBSERVATION_READERS
         if act.session_id != self._recording.session_id or act.action != call or not eligible or result.tool_call_id != call.id:
             raise DarwinStop("effect_checkpoint_failed", "The Darwin read result does not match the active action.")
@@ -71,7 +80,7 @@ class DarwinReadObservation:
         if plain is not None:
             row["plain"] = plain
         if not self._evidence_allowed(row):
-            return
+            return False
         decision = self._recording.extra.get("pending_native_decision")
         if decision is not None:
             expected = act.model_dump(mode="json", include={"session_id", "iteration", "action"})
@@ -80,14 +89,51 @@ class DarwinReadObservation:
         snapshot = state.to_resume_snapshot(**self._snapshot_limits)
         # ACT increments this count after ToolManager returns. Recovery starts at OBSERVE.
         snapshot["metrics"]["total_tool_calls"] += 1
+        digest = contract_digest(row)
         try:
             await self._recording.checkpoint(session_id=act.session_id, extra={
                 "state": snapshot,
-                READ_OBSERVATION: {**row, "digest": contract_digest(row)},
+                READ_OBSERVATION: {**row, "digest": digest},
                 **({"pending_native_decision": None} if decision is not None else {}),
+                **({READ_POST_HOOK: {**post_hook, "observation": digest}} if post_hook is not None else {}),
             })
         except Exception as exc:
             raise DarwinStop("effect_checkpoint_failed", "Could not save the Darwin read result.") from exc
+        return True
+
+    async def run_post_hook(self, state, call, result, *, plain, hooks, risk, payload, effects):
+        from wairu.sessions.hooks import build_post_tool_summary, observe_post_tool_hook, valid_post_tool_summary
+
+        scope = read_post_hook_scope(hooks)
+        if scope != self._recording.opening["darwin_config"].get("read_post_hook_scope") or scope is None:
+            raise ValueError("The saved Darwin read does not match the post-tool hook policy.")
+        summary = build_post_tool_summary(call.name, payload)
+        safe_summary = summary if valid_post_tool_summary(call.name, summary) and self._evidence_allowed(summary) else None
+        hook = {"tool": call.name, "scope": scope, "risk": risk, "summary": safe_summary}
+        observed = await self.save(state, call, result, plain=plain, post_hook=hook)
+        # Keep the original live hook contract even when no replayable result fit the cap.
+        started_fields = ({READ_POST_HOOK: {**hook, "summary": None, "observation": None},
+                           "pending_native_decision": None} if not observed else None)
+        return await effects.run_tool_hook(
+            "post_tool", call.name, observe_post_tool_hook, hooks, call.name, risk, payload,
+            started_fields=started_fields, settled_fields={READ_POST_HOOK: None} if observed else None,
+        )
+
+    async def restore_post_hook(self, hooks, effects):
+        from functools import partial
+
+        from wairu.sessions.hooks import observe_post_tool_hook, valid_post_tool_summary
+
+        hook = self._recording.extra[READ_POST_HOOK]
+        read = self._recording.extra[READ_OBSERVATION]
+        if (hook["observation"] != read["digest"] or hook["scope"] != read_post_hook_scope(hooks)
+                or not valid_post_tool_summary(hook["tool"], hook["summary"])
+                or not self._evidence_allowed(hook["summary"])):
+            raise ValueError("The saved Darwin read hook does not match its retained input or policy.")
+        await effects.run_tool_hook(
+            "post_tool", hook["tool"], partial(observe_post_tool_hook, prepared_summary=hook["summary"]),
+            hooks, hook["tool"], hook["risk"], None, settled_fields={READ_POST_HOOK: None},
+        )
 
     def load(self, saved: dict, eligible_tools: set[str]):
         from llmcore.agents.cognitive.models import ObserveResumeCheckpoint

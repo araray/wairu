@@ -14339,7 +14339,12 @@ file-read choice before the read returns. Use a positive
 recorded surface. When only the decision survived, Darwin reopens the
 original call in the same iteration and reads the current contents. A
 saved result takes precedence. A completed pre-tool guard is reused.
-This setting requires a profile without post-tool hooks.
+With a configured post-tool hook, Wairu saves the bounded read result
+before dispatching the hook. Resume runs an unstarted hook with its saved
+input and reuses a settled hook. For an interrupted hook with a saved read
+result, review it in `/recovery` or `wairu turn recovery TURN_ID` and use
+the reported skip action to continue. If the result could not be retained,
+review the turn before abandoning it.
 
 On compatible llmcore builds, Darwin carries the admitted workspace and
 persona guidance into reflection. Set `reflect_initial_context = false`

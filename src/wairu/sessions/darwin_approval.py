@@ -123,6 +123,9 @@ class DarwinApprovalRecorder:
         self._match(state, name, arguments, saved)
         return True
 
+    def retains_read(self, name: str) -> bool:
+        return name in self._read_tools
+
     def pre_tool_fields(self, outcome) -> dict:
         return {"pending_native_decision": {**self.decision, "pre_tool": outcome.receipt_fields()}}
 

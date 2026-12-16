@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
+from wairu.sessions.darwin_read_observation import READ_POST_HOOK
 from wairu.sessions.darwin_verifier_job import VERIFIER_PRE_HOOK
 
 if TYPE_CHECKING:
@@ -328,6 +329,7 @@ async def run_headless_darwin_turn(
             check_read_decision_policy,
             is_observation_reader,
             read_observation_limit,
+            read_post_hook_scope,
         )
         from wairu.sessions.darwin_recording import (
             DARWIN_COORDINATION_OBSERVATION_VERSION,
@@ -374,7 +376,10 @@ async def run_headless_darwin_turn(
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
         checkpoint_limits = snapshot_limits(darwin_config)
         cycle = cognitive_cycle_of(manager)
-        retains_read_decisions = check_read_decision_policy(darwin_config, cycle, hooks, headless=interactive is None)
+        retains_read_decisions = check_read_decision_policy(darwin_config, cycle, headless=interactive is None)
+        admitted_hooks = interactive.hook_runner if interactive is not None else hooks
+        if retains_read_decisions and darwin_config.get("read_post_hook_scope") != read_post_hook_scope(admitted_hooks):
+            raise ValueError("The recorded Darwin read decision requires its original post-tool hook policy.")
         if darwin_config.get("retire_stale_tool_sources") is True:
             from wairu.sessions.darwin_source_history import DarwinSourceHistory
 
@@ -807,6 +812,8 @@ async def run_headless_darwin_turn(
                 **({"answer_truncated": usage.answer_truncated} if final_ready and response_contract else {}),
                 **({"pending_approval": None} if approvals is not None and approvals.pending else {}),
                 **({"pending_native_decision": None} if approvals is not None and approvals.decision else {}),
+                **({READ_POST_HOOK: None} if (read_hook := recording.extra.get(READ_POST_HOOK))
+                   and read_hook["observation"] is None else {}),
                 **{key: None for key in OBSERVATION_KEYS
                    if (pending := recording.extra.get(key)) and state.iteration_count >= pending["act"]["iteration"]},
             })
@@ -843,6 +850,11 @@ async def run_headless_darwin_turn(
     cycle_timeout = asyncio.timeout_at(deadline)
     try:
         async with cycle_timeout, AsyncExitStack() as scope:
+            if (read_hook := earlier.get(READ_POST_HOOK)) and read_hook["observation"] is not None:
+                if observe_resume is None or read_observation is None or effects is None:
+                    raise ValueError("The saved Darwin read hook requires its original observation.")
+                check_deadline()
+                await read_observation.restore_post_hook(hook_runner, effects)
             if recover_local_hook:
                 check_deadline()
                 observe_resume = await effects.saved_local_hook_observation(earlier, hook_runner=hook_runner, state=state)

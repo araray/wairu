@@ -23,7 +23,7 @@ from wairu.sessions.darwin_attempts import (
 from wairu.sessions.darwin_edit_gate import terminal_verifier_edit_images, terminal_verifier_edit_plan
 from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
 from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED
-from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata, recover_read_decisions
+from wairu.sessions.darwin_read_observation import READ_OBSERVATION, READ_POST_HOOK, read_observation_metadata, recover_read_decisions
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
 from wairu.sessions.darwin_verifier_job import (
     CHECKPOINT_VERIFIER_JOB, EDIT_VERIFIER_JOB, TERMINAL_VERIFIER_JOB, VERIFIER_POST_HOOK, VERIFIER_PRE_HOOK,
@@ -74,6 +74,8 @@ _DARWIN_TEST_OUTPUT_OFFSET = 16
 _DARWIN_VITEST_OUTPUT_OFFSET = 32
 _DARWIN_INPUT_LIMIT_OFFSET = 128
 _DARWIN_READ_DECISION_OFFSET = 256
+_DARWIN_READ_POST_HOOK_OFFSET = 512
+_DARWIN_READ_OFFSETS = _DARWIN_READ_DECISION_OFFSET | _DARWIN_READ_POST_HOOK_OFFSET
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
 DARWIN_HOOK_SKIPPED = "darwin.hook.skipped"
@@ -97,7 +99,7 @@ _SKIPPED_UNSTARTED_HOOK_GUIDANCE = (
 def _base_recording_version(version: int | None) -> int | None:
     if type(version) is not int:
         return version
-    version &= ~_DARWIN_READ_DECISION_OFFSET
+    version &= ~_DARWIN_READ_OFFSETS
     if version >= _DARWIN_INPUT_LIMIT_OFFSET:
         version -= _DARWIN_INPUT_LIMIT_OFFSET
     for guarded in _EXTENDED_GUARDED_VERSIONS:
@@ -283,7 +285,7 @@ class DarwinRecording:
     def verifier_test_policy(self):
         from wairu.sessions.required_check import ShellTestPolicy
 
-        version = self.opening.get("version", 0) & ~_DARWIN_READ_DECISION_OFFSET
+        version = self.opening.get("version", 0) & ~_DARWIN_READ_OFFSETS
         if version >= _DARWIN_INPUT_LIMIT_OFFSET:
             version -= _DARWIN_INPUT_LIMIT_OFFSET
         if version in _EXTENDED_GUARDED_VERSIONS:
@@ -370,9 +372,15 @@ class DarwinRecording:
             version = _base_recording_version(body.get("version"))
             if type(version) is not int or version not in supported:
                 raise ValueError("This Darwin turn uses an unsupported recording version.")
-            recorded_version = body["version"] & ~_DARWIN_READ_DECISION_OFFSET
+            recorded_version = body["version"] & ~_DARWIN_READ_OFFSETS
             if bool(body["version"] & _DARWIN_READ_DECISION_OFFSET) != recover_read_decisions(body.get("darwin_config", {})):
                 raise ValueError("The Darwin opening has an invalid read-decision recovery policy.")
+            hook_scope = body.get("darwin_config", {}).get("read_post_hook_scope")
+            if bool(body["version"] & _DARWIN_READ_POST_HOOK_OFFSET) != (hook_scope is not None) or (
+                hook_scope is not None and (not recover_read_decisions(body["darwin_config"])
+                                            or not isinstance(hook_scope, str) or not re.fullmatch("[0-9a-f]{64}", hook_scope))
+            ):
+                raise ValueError("The Darwin opening has an invalid read post-tool hook policy.")
             streamed = not interactive and headless_stream_decision_limit(body.get("darwin_config", {})) > 0
             if not interactive and version not in (DARWIN_HEADLESS_COUNCIL_VERSION, *_GUARDED_HEADLESS_VERSIONS) and streamed != (
                 version in _HEADLESS_STREAM_VERSIONS
@@ -575,6 +583,13 @@ class DarwinRecording:
                     self._validate_verifier_pre_hook(body)
                 if VERIFIER_POST_HOOK in body or ("verifier_job" in hook and hook.get("phase") == "post_tool"):
                     self._validate_verifier_post_hook(body)
+                if READ_POST_HOOK in body:
+                    self._validate_read_post_hook(body)
+                elif (read_hook := self.extra.get(READ_POST_HOOK)) and read_hook["observation"] is not None:
+                    if (READ_OBSERVATION in body or "iteration" in body or ("pending_tool_hook" in body
+                            and (self.extra.get("pending_tool_hook") is not None
+                                 or hook != {"phase": "post_tool", "tool": read_hook["tool"]}))):
+                        raise ValueError("The saved Darwin read hook must settle before its observation advances.")
                 if "verifier_job" in hook and hook.get("phase") != "post_tool" and VERIFIER_PRE_HOOK not in body:
                     raise ValueError("A verifier pre-tool guard start requires its exact job receipt.")
                 if ("pending_native_decision" in body and body["pending_native_decision"] is None
@@ -965,6 +980,8 @@ class DarwinRecording:
             version += _DARWIN_INPUT_LIMIT_OFFSET
         if recover_read_decisions(body.get("darwin_config", {})):
             version += _DARWIN_READ_DECISION_OFFSET
+        if body.get("darwin_config", {}).get("read_post_hook_scope") is not None:
+            version += _DARWIN_READ_POST_HOOK_OFFSET
         await self._append("darwin.opened", {
             **body, "version": version, FLY_DARWIN_ROUTE: route.to_dict(),
             "deadline": time.time() + cycle_seconds if cycle_seconds is not None else None,
@@ -1050,6 +1067,8 @@ class DarwinRecording:
             return None
         if (job := self.extra.get(VERIFIER_POST_HOOK)) is not None and not self.has_skipped_verifier_hook(job):
             return {"effect": job, "tool": "run_command", "phase": "post_tool"}, {}
+        if (read_hook := self.extra.get(READ_POST_HOOK)) and read_hook["observation"]:
+            return {"effect": read_hook["observation"], "tool": read_hook["tool"], "phase": "post_tool"}, {READ_POST_HOOK: None}
         interactive = self.writer.category == INTERACTIVE_DARWIN_RECORDING
         if not interactive and self.opening.get("local_hook_recovery") is not True:
             return None
@@ -1092,10 +1111,47 @@ class DarwinRecording:
     def _due_local_hook_status(self) -> dict | None:
         from wairu.sessions.darwin_effects import DUE_LOCAL_POST_HOOK
 
+        if (read_hook := self.extra.get(READ_POST_HOOK)) and read_hook["observation"] and not self.extra.get("pending_tool_hook"):
+            return {"effect": read_hook["observation"], "tool": read_hook["tool"],
+                    "has_saved_input": read_hook["summary"] is not None}
         due = self.extra.get(DUE_LOCAL_POST_HOOK)
         if due and not self.extra.get("pending_tool_hook") and (effect := self.native_effects.get(due["effect"])):
             return {"effect": due["effect"], "tool": effect["tool"], "has_saved_input": due["summary"] is not None}
         return None
+
+    def _validate_read_post_hook(self, body: dict) -> None:
+        from wairu.sessions.hooks import valid_post_tool_summary
+
+        previous = self.extra.get(READ_POST_HOOK)
+        saved = body[READ_POST_HOOK]
+        if saved is None:
+            if previous is not None and (
+                (previous["observation"] is None and "iteration" in body and not self.extra.get("pending_tool_hook"))
+                or (previous["observation"] is not None and "pending_tool_hook" in body and body["pending_tool_hook"] is None
+                    and self.extra.get("pending_tool_hook") == {"phase": "post_tool", "tool": previous["tool"]})
+            ):
+                return
+            raise ValueError("The Darwin read hook cannot clear before its settlement.")
+        scope = self.opening["darwin_config"].get("read_post_hook_scope")
+        action = (self.extra.get("pending_native_decision") or {}).get("proposal", {}).get("action", {})
+        if (previous is not None or scope is None or not isinstance(saved, dict)
+                or saved.keys() != {"tool", "scope", "risk", "summary", "observation"}
+                or saved["scope"] != scope or saved["tool"] != action.get("name")
+                or saved["risk"] not in ("low", "medium", "high")
+                or "pending_native_decision" not in body or body["pending_native_decision"] is not None
+                or self.extra.get("pending_tool_hook")):
+            raise ValueError("The Darwin read hook does not match its recorded tool decision.")
+        if saved["observation"] is None:
+            if (saved["summary"] is None and READ_OBSERVATION not in body
+                    and body.get("pending_tool_hook") == {"phase": "post_tool", "tool": saved["tool"]}):
+                return
+        else:
+            read = body.get(READ_OBSERVATION) or {}
+            if (read.get("digest") == saved["observation"] and read.get("act", {}).get("action") == action
+                    and "pending_tool_hook" not in body and (saved["summary"] is None
+                    or valid_post_tool_summary(saved["tool"], saved["summary"]) and saved["summary"]["success"])):
+                return
+        raise ValueError("The Darwin read hook is missing its original observation or admission.")
 
     def _local_post_tool_hook_recovery(self, name: str) -> tuple[dict, dict] | None:
         from wairu.sessions.darwin_effects import FILE_OBSERVATION, LOCAL_POST_HOOK, DarwinEffectCheckpoint, confirmed_grouped_patch
@@ -1370,6 +1426,8 @@ class DarwinRecording:
             and effect.get("editor_handoff") else {}),
             **({READ_OBSERVATION: read_observation_metadata(read)}
                if (read := self.extra.get(READ_OBSERVATION)) else {}),
+            **({"unretained_hooked_read": read_hook["tool"]}
+               if (read_hook := self.extra.get(READ_POST_HOOK)) and read_hook["observation"] is None else {}),
             **({"pending_coordination_observation": {
                 "effect": observation["effect"], "tool": observation["act"]["action"]["name"],
                 "iteration": observation["act"]["iteration"],
@@ -1423,6 +1481,8 @@ class DarwinRecording:
             if self.writer.category == DARWIN_RECORDING and self._post_tool_hook_recovery():
                 message += self._headless_hook_skip_hint()
             raise ValueError(message)
+        if (read_hook := self.extra.get(READ_POST_HOOK)) and read_hook["observation"] is None:
+            raise ValueError("The Darwin read result was not retained at the post-tool hook boundary. Review the turn before abandoning it.")
         if (due := self._due_local_hook_status()) and not due["has_saved_input"]:
             message = "The saved post-tool hook input could not be retained."
             if self.writer.category == INTERACTIVE_DARWIN_RECORDING:

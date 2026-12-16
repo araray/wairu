@@ -105,6 +105,7 @@ class _HostToolCall:
     ref: int | None = None
     source_read: bool = False
     plain_source: dict | None = None
+    read_post_hook: Callable | None = None
 
     def event(self, kind: str, *, hook=None, argument_issue=None) -> None:
         if self.trace is not None and self.ref is not None:
@@ -742,14 +743,18 @@ def keep_wairu_tool_catalog(manager: Any) -> bool:
             result = await execute_tool(tool_call=tool_call, session_id=session_id)
             # Absent a host outcome, the call failed before a guarded handler
             # completed (for example, a tool name missing from the catalog).
-            if not call.succeeded and not result.is_error:
+            if call.read_post_hook is None and not call.succeeded and not result.is_error:
                 return result.model_copy(update={"is_error": True})
             if usage is not None:
                 state = _workspace_state.get()
                 plain = (usage.source_history.bind_plain(state, tool_call, result, call.plain_source)
                          if call.plain_source is not None and usage.source_history is not None else None)
-                if (call.source_read or plain is not None) and usage.read_observation is not None:
+                if call.read_post_hook is not None:
+                    await call.read_post_hook(state, tool_call, result, plain)
+                elif (call.source_read or plain is not None) and usage.read_observation is not None:
                     await usage.read_observation.save(state, tool_call, result, **({"plain": plain} if plain else {}))
+            if not call.succeeded and not result.is_error:
+                return result.model_copy(update={"is_error": True})
             return result
         finally:
             _host_tool_outcome.reset(token)
@@ -2119,9 +2124,31 @@ def build_darwin_tool_handler(
 
         # 7. post_tool — observational; exit code and failures ignored.
         post_tool = None
+        defer_read_hook = (active is not None and has_post_hook and pending_decision and approvals.retains_read(name)
+                           and usage.read_observation is not None and hook_checkpoint is not None)
+
+        def publish_outcome(hook):
+            _emit_outcome(on_outcome, name, True, ok, result,
+                          effect=receipt["id"] if source is not None and receipt is not None else None,
+                          hook=hook.trace_fields("post_tool") if hook is not None else None)
+
         try:
             payload = {**result, "success": ok}
-            if active_check is not None and active_check.post_hook_job is not None:
+            if defer_read_hook:
+                async def finish_read_hook(read_state, action, normalized, plain):
+                    outcome = None
+                    try:
+                        if not ok and not normalized.is_error:
+                            normalized = normalized.model_copy(update={"is_error": True})
+                        outcome = await usage.read_observation.run_post_hook(
+                            read_state, action, normalized, plain=plain, hooks=runner, risk=risk,
+                            payload=payload, effects=hook_checkpoint,
+                        )
+                    finally:
+                        publish_outcome(outcome)
+
+                active.read_post_hook = finish_read_hook
+            elif active_check is not None and active_check.post_hook_job is not None:
                 post_tool = await active_check.finish_post_hook(runner, structured)
             elif hook_checkpoint is not None and has_post_hook:
                 from wairu.sessions.darwin_effects import LOCAL_POST_HOOK
@@ -2149,9 +2176,8 @@ def build_darwin_tool_handler(
             else:
                 post_tool = await observe_post_tool_hook(runner, name, risk, payload)
         finally:
-            _emit_outcome(on_outcome, name, True, ok, result,
-                          effect=receipt["id"] if source is not None and receipt is not None else None,
-                          hook=post_tool.trace_fields("post_tool") if post_tool is not None else None)
+            if not defer_read_hook:
+                publish_outcome(post_tool)
         if active is not None and ok and source_read:
             active.source_read = True
         if active is not None and ok and record_plain:

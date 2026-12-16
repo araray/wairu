@@ -2754,6 +2754,146 @@ main()
         assert "pending_read_observation" not in shown and "pending_native_decision" not in shown
 
 
+@pytest.mark.parametrize("boundary", ["due", "running", "settled", "unretained", "unretained-live", "avui"])
+def test_darwin_recovers_a_read_and_its_post_tool_hook_in_order(tmp_path, monkeypatch, boundary):
+    if boundary == "avui":
+        pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "candidate.txt"
+    source.write_text("ORIGINAL_READ_FOR_HOOK\n")
+    barrier, ledger = tmp_path / "hook-boundary", tmp_path / "hook.jsonl"
+    hook = tmp_path / "hook.py"
+    hook.write_text(f"import sys\nwith open({str(ledger)!r}, 'a') as log: log.write(sys.stdin.read().strip() + '\\n')\n")
+    edge = "due" if boundary == "avui" else boundary
+    stop = [sys.executable, "-B", "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_read_observation import READ_OBSERVATION, READ_POST_HOOK
+from wairu.sessions.darwin_recording import DarwinRecording
+
+checkpoint = DarwinRecording.checkpoint
+
+async def hold(self, *, extra, **kwargs):
+    completing = "pending_tool_hook" in extra and extra["pending_tool_hook"] is None and self.extra.get(READ_POST_HOOK)
+    if {edge!r} == "running" and completing:
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(60)
+    await checkpoint(self, extra=extra, **kwargs)
+    if ({edge!r} == "due" and extra.get(READ_OBSERVATION)) or ({edge!r} in ("settled", "unretained") and completing):
+        Path({str(barrier)!r}).touch()
+        await asyncio.sleep(60)
+
+DarwinRecording.checkpoint = hold
+main()
+"""]
+    provider = Script()
+
+    def propose(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            return "1. Read the candidate.\n2. Report the line."
+        if boundary == "unretained-live" and "ORIGINAL_READ_FOR_HOOK" in messages:
+            return "Final Answer: The live read and hook settled."
+        return "hooked-read", "read_file_lines", {"path": source.name, "offset": 1, "limit": 1}
+
+    provider.answer = propose
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        limit = 32 if boundary.startswith("unretained") else 4096
+        surface = "repl" if boundary == "avui" else "headless"
+        command = [sys.executable, "-B", str(hook)]
+        profile.write_text(profile.read_text() + f"recover_read_decisions = true\n{surface}_read_observation_bytes = {limit}\n"
+                           + "headless_observe_shell_results = false\nheadless_observe_file_edits = false\nrepl_record_turns = true\n"
+                           + f"\n[wairu.hooks]\npost_tool = {json.dumps(command)}\n")
+        prompt = "Read the candidate and report its contents."
+        if boundary == "unretained-live":
+            complete = invoke(workspace, env, profile, "--engine", "darwin", "--record-turn", "--allowed-tools",
+                              "read_file_lines", "--output-format", "jsonl", "-p", prompt, timeout=75)
+            assert complete.returncode == 0 and "The live read and hook settled." in complete.stdout
+            turn = next(row["turn_id"] for line in complete.stdout.splitlines()
+                        if (row := json.loads(line))["type"] == "turn.opened")
+            shown = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
+            assert shown["state"] == "completed" and "unretained_hooked_read" not in shown
+            assert len(provider.requests) == 3 and len(ledger.read_text().splitlines()) == 1 and not provider.failures
+            return
+        if boundary == "avui":
+            terminal = ["--config", str(profile), "run", "--engine", "darwin", "--session", "owner", "--tui-backend", "avui"]
+            with Peer([*stop, *terminal], env, workspace, 70, tmp_path / "original.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(prompt.encode() + b"\r")
+                while not barrier.exists() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.04)
+                assert barrier.exists()
+                peer.kill()
+            [recorded] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+            turn = recorded["id"]
+        else:
+            turn = cut(workspace, env, profile, [
+                "--engine", "darwin", "--record-turn", "--allowed-tools", "read_file_lines",
+                "--output-format", "jsonl", "-p", prompt,
+            ], barrier.is_file, cli=stop, timeout=75)
+
+        def run(*args):
+            return invoke(workspace, env, profile, *args, timeout=75)
+
+        saved = json.loads(run("turn", "show", turn).stdout)
+        assert len(provider.requests) == 2 and not provider.failures
+        assert ledger.exists() == (edge != "due")
+        assert ("pending_read_observation" in saved) == (edge != "unretained")
+        assert ("pending_tool_hook" in saved) == (edge == "running")
+        assert ("unretained_hooked_read" in saved) == (edge == "unretained")
+        assert "pending_native_decision" not in saved
+        resume = ("--resume-turn", turn)
+        if edge == "running":
+            blocked = run(*resume)
+            assert blocked.returncode != 0 and "has an unknown outcome" in blocked.stderr
+            assert len(provider.requests) == 2
+            skipped = run("turn", "skip-hook", turn, "--at", str(saved["through_seq"]))
+            assert skipped.returncode == 0 and json.loads(skipped.stdout)["outcome"] == "unknown"
+        elif edge == "unretained":
+            blocked = run(*resume)
+            assert blocked.returncode != 0 and "read result was not retained" in blocked.stderr
+            assert len(provider.requests) == 2 and len(ledger.read_text().splitlines()) == 1
+            return
+        elif boundary == "due":
+            original = profile.read_text()
+            profile.write_text(original.replace(json.dumps(command), json.dumps([*command, "changed-scope"])))
+            blocked = run(*resume)
+            assert blocked.returncode != 0 and len(provider.requests) == 2 and not ledger.exists()
+            profile.write_text(original)
+        source.write_text("CHANGED_AFTER_READ\n")
+
+        def answer(body):
+            messages = json.dumps(body["messages"])
+            assert "ORIGINAL_READ_FOR_HOOK" in messages and "CHANGED_AFTER_READ" not in messages
+            assert "strategic planning agent" not in messages
+            return "Final Answer: The saved read and hook settled."
+
+        provider.answer = answer
+        if boundary == "avui":
+            entry = Path(sys.executable).with_name("wairu")
+            with Peer([str(entry), *terminal], env, workspace, 70, tmp_path / "resumed.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                peer.terminal(b"The saved read and hook settled.")
+                peer.send(b"/quit --after-turn\r")
+                assert peer.process.wait(timeout=10) == 0
+        else:
+            completed = run(*resume)
+            assert completed.returncode == 0 and "The saved read and hook settled." in completed.stdout, completed.stderr
+        assert len(provider.requests) == 3 and not provider.failures
+        [summary] = [json.loads(row) for row in ledger.read_text().splitlines()]
+        assert summary["tool"] == "read_file_lines" and "ORIGINAL_READ_FOR_HOOK" in summary["result"]
+
+
 @pytest.mark.parametrize("case", [
     "lines", "ranges", "stale-edit", "over-limit", "private", "interrupted-hook", "plain-interrupted-hook",
 ])

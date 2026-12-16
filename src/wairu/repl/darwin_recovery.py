@@ -28,7 +28,12 @@ from wairu.sessions.darwin_headless import (
     DarwinUnavailable,
     run_headless_darwin_turn,
 )
-from wairu.sessions.darwin_read_observation import check_read_decision_policy, read_observation_limit, recover_read_decisions
+from wairu.sessions.darwin_read_observation import (
+    check_read_decision_policy,
+    read_observation_limit,
+    read_post_hook_scope,
+    recover_read_decisions,
+)
 from wairu.sessions.darwin_parent_spending import PARENT_SPEND, DarwinParentSpending, prepare_parent_pool, prepare_parent_spend
 from wairu.sessions.darwin_recording import (
     DARWIN_COORDINATION_HOOK_VERSION,
@@ -276,7 +281,9 @@ async def start_recorded_darwin(
         darwin_config["repl_read_observation_bytes"] = read_bytes
     if recover_read_decisions(cfg):
         darwin_config["recover_read_decisions"] = True
-        check_read_decision_policy(darwin_config, cycle, session._hook_runner, headless=False)
+        check_read_decision_policy(darwin_config, cycle, headless=False)
+        if scope := read_post_hook_scope(session._hook_runner):
+            darwin_config["read_post_hook_scope"] = scope
     darwin_config["reflect_initial_context"] = reflection_context_enabled(
         cfg, supported=getattr(cycle, "supports_initial_context_in_reflection", False) is True,
     )

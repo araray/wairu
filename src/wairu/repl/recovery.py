@@ -865,6 +865,8 @@ class TurnRecovery:
                 lines.append(f"The {hook['phase']} hook for {hook['tool']} has an unknown outcome.")
                 if status.get("skippable_post_tool_hook"):
                     lines.append(f"/recovery skip-hook {turn.cursor} --resume continues from the saved result.")
+            elif name := status.get("unretained_hooked_read"):
+                lines.append(f"The {name} result was not retained at the post-tool hook boundary. Review the turn before abandoning it.")
             elif status.get("verifier_hook_due"):
                 lines.append("The verifier shell finished. Use /resume-turn to run its saved post-tool hook.")
                 lines.append(f"/recovery skip-hook {turn.cursor} --resume continues from the saved result.")
