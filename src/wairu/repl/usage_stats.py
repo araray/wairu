@@ -1317,7 +1317,8 @@ def _provider_tool_rows(observations, client, *, scope="Saved") -> Rows:
     return rows
 
 
-def turn_id_completions(session, fragment: str, *, include_darwin=False) -> Rows:
+def turn_id_completions(session, fragment: str, *, include_darwin=False, include_headless=True, closed_only=False,
+                        exclude=None) -> Rows:
     from wairu.sessions.conversation_index import recorded_turn_choices
     from wairu.sessions.journal import UninitializedJournal, default_journal
 
@@ -1328,7 +1329,8 @@ def turn_id_completions(session, fragment: str, *, include_darwin=False) -> Rows
     parent = _text(session.get_session_info().get("session_id"))
     try:
         with default_journal().transaction(timeout=0) as db:
-            choices = recorded_turn_choices(db, workspace, parent, prefix, limit=8, include_darwin=include_darwin)
+            choices = recorded_turn_choices(db, workspace, parent, prefix, limit=8, include_darwin=include_darwin,
+                                            include_headless=include_headless, closed_only=closed_only, exclude=exclude)
     except (FileNotFoundError, UninitializedJournal, sqlite3.OperationalError):
         return []
     rows = []

@@ -109,7 +109,8 @@ def coding_turn(db, workspace, parent, turn_id, *, include_headless=False):
     """, (workspace, turn_id, include_headless)).fetchone()
 
 
-def recorded_turn_choices(db, workspace, parent, prefix, *, limit, include_darwin=False):
+def recorded_turn_choices(db, workspace, parent, prefix, *, limit, include_darwin=False, include_headless=True,
+                          closed_only=False, exclude=None):
     """Return only the admission IDs visible to the local turn inspectors."""
     predicate = f"""(s.category='coding' AND opening.kind='turn.opened'
         AND (s.parent='' OR (s.parent=:parent AND {INTERACTIVE_TURN})))"""
@@ -118,11 +119,17 @@ def recorded_turn_choices(db, workspace, parent, prefix, *, limit, include_darwi
             (s.category='darwin-headless' AND s.parent='')
             OR (s.category='{INTERACTIVE_DARWIN_RECORDING}' AND s.parent=:parent)
         ))"""
+    closing = ""
+    if closed_only:
+        closing = f"""AND EXISTS (SELECT 1 FROM events closing WHERE closing.stream=s.id AND closing.kind=
+            CASE WHEN s.category='{INTERACTIVE_DARWIN_RECORDING}' THEN 'darwin.completed' ELSE 'turn.closed' END)"""
     return db.execute(f"""
         SELECT s.id, s.parent, s.category FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
         WHERE s.workspace=:workspace AND s.id LIKE :prefix AND ({predicate})
+          AND (:include_headless OR s.parent<>'') AND (:exclude IS NULL OR s.id<>:exclude) {closing}
         ORDER BY opening.rowid DESC LIMIT :limit
-    """, {"workspace": workspace, "prefix": prefix + "%", "parent": parent, "limit": limit}).fetchall()
+    """, {"workspace": workspace, "prefix": prefix + "%", "parent": parent, "limit": limit,
+          "include_headless": include_headless, "exclude": exclude}).fetchall()
 
 
 def conversation_positions(db, workspace, parent, *, include_darwin=False):

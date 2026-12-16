@@ -5,8 +5,12 @@ from collections import Counter
 from math import ceil, fsum
 from uuid import UUID
 
-from wairu.sessions.conversation_index import INTERACTIVE_TURN
-from wairu.sessions.journal import UninitializedJournal, format_elapsed_us
+from wairu.sessions.conversation_index import (
+    INTERACTIVE_DARWIN_RECORDING,
+    INTERACTIVE_TURN,
+    MIXED_INTERACTIVE_TURN,
+)
+from wairu.sessions.journal import UninitializedJournal, format_elapsed_us, journal_elapsed_us
 from wairu.sessions.required_check import required_check_summary
 from wairu.sessions.spending import format_usd
 from wairu.sessions.turn_usage import turn_usage_in
@@ -22,7 +26,9 @@ _METRICS = (
     ("provider_input_tokens", "Provider input tokens", "tokens"),
     ("peak_provider_input_tokens", "Peak input per request", "tokens"),
     ("provider_output_tokens", "Provider output tokens", "tokens"),
+    ("provider_total_tokens", "Provider total tokens", "tokens"),
     ("provider_cache_read_tokens", "Provider cache-read tokens", "tokens"),
+    ("provider_reasoning_tokens", "Provider reasoning tokens", "tokens"),
     ("reported_fees_usd", "Provider-reported fees", "usd"),
     ("ledger_settled_nano_usd", "Ledger settled", "nano_usd"),
     ("ledger_held_nano_usd", "Ledger held", "nano_usd"),
@@ -33,6 +39,13 @@ _CLOSED_TURNS = f"""
     JOIN events opening ON opening.stream=s.id AND opening.seq=1
     JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
     WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+"""
+_CLOSED_MIXED_TURNS = f"""
+    FROM streams s
+    JOIN events opening ON opening.stream=s.id AND opening.seq=1
+    JOIN events closing ON closing.stream=s.id AND closing.kind=
+        CASE WHEN s.category='{INTERACTIVE_DARWIN_RECORDING}' THEN 'darwin.completed' ELSE 'turn.closed' END
+    WHERE s.workspace=? AND s.parent=? AND {MIXED_INTERACTIVE_TURN}
 """
 TURN_HISTORY_MAX = 20
 
@@ -46,8 +59,9 @@ def _history_anchor(before, limit):
         raise ValueError("Enter a complete recorded turn ID after --before.") from None
 
 
-def _closed_page_in(db, workspace, parent, anchor, limit):
-    query = f"SELECT s.id, closing.rowid AS position {_CLOSED_TURNS}"
+def _closed_page_in(db, workspace, parent, anchor, limit, *, include_darwin=False):
+    selection = _CLOSED_MIXED_TURNS if include_darwin else _CLOSED_TURNS
+    query = f"SELECT s.id, closing.rowid AS position {selection}"
     position = None
     if anchor is not None:
         row = db.execute(f"{query} AND s.id=?", (workspace, parent, anchor)).fetchone()
@@ -70,13 +84,13 @@ def read_turn_usage_history(journal, workspace, parent, *, limit=8, before=None)
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            ids, next_before = _closed_page_in(db, workspace, parent, anchor, limit)
+            ids, next_before = _closed_page_in(db, workspace, parent, anchor, limit, include_darwin=True)
             for turn_id in ids:
                 try:
-                    report = turn_usage_in(db, journal, workspace, parent, turn_id)
-                    if report is None or not report["closed"]:
+                    observation = _turn_observation_in(db, journal, workspace, parent, turn_id)
+                    if observation is None or not observation["closed"]:
                         raise ValueError("Missing verified closed turn")
-                    turns.append(turn_usage_observation(report))
+                    turns.append(observation)
                 except (ValueError, KeyError, TypeError, OSError):
                     turns.append({"turn_id": turn_id, "unavailable": True})
     except (FileNotFoundError, UninitializedJournal):
@@ -219,20 +233,17 @@ def read_turn_comparison(journal, workspace, turn_ids=(), *, parent=None):
         with journal.transaction() as db:
             db.execute("BEGIN")
             if not turn_ids:
-                recent = db.execute(f"""
-                    SELECT s.id {_CLOSED_TURNS}
-                    ORDER BY closing.rowid DESC LIMIT 2
-                """, (workspace, parent)).fetchall()
+                recent, _ = _closed_page_in(db, workspace, parent, None, 2, include_darwin=True)
                 if len(recent) < 2:
                     raise ValueError("This conversation needs two closed recorded turns for comparison.")
-                turn_ids = (recent[1]["id"], recent[0]["id"])
-            reports = [turn_usage_in(db, journal, workspace, parent, ident) for ident in turn_ids]
+                turn_ids = tuple(reversed(recent))
+            reports = [_turn_observation_in(db, journal, workspace, parent, ident) for ident in turn_ids]
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded turns in this workspace.") from None
     if any(report is None for report in reports):
         scope = "conversation" if parent else "workspace"
         raise ValueError(f"Both recorded turns must belong to this {scope}.")
-    left, right = [turn_usage_observation(report) for report in reports]
+    left, right = reports
     deltas = {}
     if left["closed"] and right["closed"]:
         for key, before in left["metrics"].items():
@@ -249,6 +260,105 @@ def _sample(value, measured, possible):
 def _total(fields, key, possible, *, reduce=sum):
     values = [row[key] for row in fields if key in row]
     return _sample(reduce(values) if values else None, len(values), possible)
+
+
+def _turn_observation_in(db, journal, workspace, parent, turn_id):
+    if report := turn_usage_in(db, journal, workspace, parent, turn_id):
+        return turn_usage_observation(report)
+    return _darwin_observation_in(db, journal, workspace, parent, turn_id)
+
+
+def _token_samples(reported, usage, possible):
+    totals = []
+    for row in reported:
+        if "total_tokens" in row:
+            totals.append(row["total_tokens"])
+        elif "prompt_tokens" in row and "completion_tokens" in row:
+            totals.append(row["prompt_tokens"] + row["completion_tokens"])
+    return {
+        "provider_input_tokens": _total(reported, "prompt_tokens", possible),
+        "peak_provider_input_tokens": _total(reported, "prompt_tokens", possible, reduce=max),
+        "provider_output_tokens": _total(reported, "completion_tokens", possible),
+        "provider_total_tokens": _sample(sum(totals) if totals else None, len(totals), possible),
+        "provider_cache_read_tokens": _total(reported, "cached_tokens", possible),
+        "provider_reasoning_tokens": _total(reported, "reasoning_tokens", possible),
+        "reported_fees_usd": _total(usage, "reported_cost_usd", possible, reduce=fsum),
+    }
+
+
+def _spending_samples(spending):
+    metrics = {}
+    for field in ("settled", "held"):
+        value = (spending or {}).get(field)
+        metrics[f"ledger_{field}_nano_usd"] = _sample(value, int(value is not None), 1)
+    return metrics
+
+
+def _wall_sample(row):
+    total = row["measured"] + row["unmeasured"] + row["open"]
+    return _sample(row["wall_us"] if total else 0, row["measured"], total)
+
+
+def _darwin_observation_in(db, journal, workspace, parent, turn_id):
+    from wairu.sessions.darwin_attempts import FLY_ATTEMPTS, attempt_has_token_counts
+    from wairu.sessions.darwin_parent_spending import parent_usage_in
+    from wairu.sessions.darwin_turn_usage import darwin_usage_recording_in
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.turn_timing import covered_turn_timing
+
+    stamps, starts, returns = {}, {}, {}
+
+    def observe(event, _recording):
+        sequence = event["seq"]
+        stamps[sequence] = event["at"]
+        if event["kind"] != "darwin.checkpoint" or not (saved := event["body"].get(FLY_ATTEMPTS)):
+            return
+        for row in saved["recent"]:
+            number = row["number"]
+            if row["outcome"] == "started":
+                starts.setdefault(number, sequence)
+            elif row["outcome"] != "unconfirmed":
+                returns.setdefault(number, sequence)
+
+    turn = darwin_usage_recording_in(db, journal, workspace, turn_id, parent=parent, on_receipt=observe)
+    if turn is None:
+        return None
+    attempts = {number: row for number, row in turn.attempts.items() if number not in turn.input_preflights}
+    requests = Counter({"completed": "settled", "started": "unconfirmed"}.get(row["outcome"], row["outcome"])
+                       for row in attempts.values())
+    if turn.input_preflights:
+        requests["not sent"] = len(turn.input_preflights)
+    sources = Counter("provider-reported" if attempt_has_token_counts(row) else "unavailable"
+                      for row in attempts.values())
+    routes = Counter((row.get("configured_instance") or row.get("provider", ""), row["model"])
+                     for row in attempts.values() if row.get("model"))
+    metrics = {key: _sample(None, 0, 0) for key, _, _ in _METRICS}
+    span = journal_elapsed_us(stamps.get(1), stamps.get(turn.writer.tail)) if turn.writer.tail > 1 else None
+    wall = covered_turn_timing(stamps, turn.writer.tail, {
+        "model_request": [(starts.get(number), returns.get(number)) for number in attempts],
+    })
+    spending, _ = parent_usage_in(db, turn, ())
+    metrics.update(
+        journal_span_us=_sample(span, int(span is not None), 1),
+        request_wall_us=_wall_sample(wall["categories"]["model_request"]),
+        **_token_samples(attempts.values(), attempts.values(), len(attempts)),
+        **_spending_samples(spending),
+    )
+    route = FlyDarwinRoute.from_extra(turn.opening)
+    check = (turn.completed or {}).get("required_check")
+    verification = {key: check[key] for key in ("status", "exit_code", "test_summary_conflicts") if key in check} if check else None
+    return {
+        "turn_id": turn_id, "engine": "darwin", "through_seq": turn.writer.tail,
+        "phase": "abandoned" if turn.abandoned else ("open" if turn.pending else "completed"),
+        "closed": turn.completed is not None,
+        "recorded_route": {"provider": route.provider, "model": route.model} if route else None,
+        "serving_routes": [{"instance": instance or None, "model": model, "reported_model": None, "steps": count}
+                           for (instance, model), count in sorted(routes.items())],
+        "model_requests": dict(requests), "usage_sources": dict(sources),
+        "tool_outcomes": dict(Counter(effect["state"] for effect in turn.native_effects.values())), "metrics": metrics,
+        "verification": verification if verification and "status" in verification else None,
+        "tool_stop": None, "output_truncated": False, "budget_id": (spending or {}).get("budget_id"),
+    }
 
 
 def turn_usage_observation(report):
@@ -271,23 +381,14 @@ def turn_usage_observation(report):
         "covered_wall_us": _sample(wall["covered_us"], measured, full),
         "first_text_p50_ns": _sample(first["p50_ns"], first["measured"], first["requests"]),
         "first_text_p95_ns": _sample(first["p95_ns"], first["measured"], first["requests"]),
-        "provider_input_tokens": _total(reported, "prompt_tokens", possible),
-        "peak_provider_input_tokens": _total(reported, "prompt_tokens", possible, reduce=max),
-        "provider_output_tokens": _total(reported, "completion_tokens", possible),
-        "provider_cache_read_tokens": _total(reported, "cached_tokens", possible),
-        "reported_fees_usd": _total(usage, "reported_cost_usd", possible, reduce=fsum),
+        **_token_samples(reported, usage, possible),
+        **_spending_samples(report["spending"]),
     }
     for field, category in (("request_wall_us", "model_request"), ("approval_wall_us", "approval_wait"),
                             ("tool_wall_us", "effect_to_result")):
-        row = categories[category]
-        total = row["measured"] + row["unmeasured"] + row["open"]
-        metrics[field] = _sample(row["wall_us"] if total else 0, row["measured"], total)
-    spending = report["spending"]
-    for field in ("settled", "held"):
-        value = spending[field] if spending is not None else None
-        metrics[f"ledger_{field}_nano_usd"] = _sample(value, int(value is not None), 1)
+        metrics[field] = _wall_sample(categories[category])
     return {
-        "turn_id": report["turn_id"], "through_seq": report["through_seq"], "phase": report["phase"],
+        "turn_id": report["turn_id"], "engine": "lite", "through_seq": report["through_seq"], "phase": report["phase"],
         "closed": report["closed"], "recorded_route": report["recorded_route"],
         "serving_routes": [{"instance": instance or None, "model": model, "reported_model": actual or None, "steps": count}
                            for (instance, model, actual), count in sorted(routes.items())],
@@ -330,6 +431,7 @@ def turn_usage_history_rows(report):
         ("journal_span_us", "elapsed", "us"),
         ("provider_input_tokens", "input", "tokens"),
         ("provider_output_tokens", "output", "tokens"),
+        ("provider_total_tokens", "total", "tokens"),
         ("reported_fees_usd", "provider fees", "usd"),
         ("ledger_settled_nano_usd", "ledger settled", "nano_usd"),
     )
@@ -339,7 +441,8 @@ def turn_usage_history_rows(report):
             rows.append((ident, "Receipts unavailable"))
             continue
         route = turn["recorded_route"]
-        details = [recorded_route_row(route)[1] if route else "Route unavailable", turn["phase"]]
+        details = ["Darwin" if turn["engine"] == "darwin" else "Lite",
+                   recorded_route_row(route)[1] if route else "Route unavailable", turn["phase"]]
         for key, label, unit in columns:
             sample = turn["metrics"][key]
             if key == "ledger_settled_nano_usd" and turn["budget_id"] is None:
@@ -357,7 +460,8 @@ def turn_comparison_rows(report):
     left, right = report["left"], report["right"]
     rows = []
     for side, turn in (("Left", left), ("Right", right)):
-        rows.append((f"{side} turn", f"{turn['turn_id']} · #{turn['through_seq']} · {turn['phase']}"))
+        engine = "Darwin" if turn["engine"] == "darwin" else "Lite"
+        rows.append((f"{side} turn", f"{turn['turn_id']} · {engine} · #{turn['through_seq']} · {turn['phase']}"))
         if route := turn["recorded_route"]:
             _, label = recorded_route_row(route)
             rows.append((f"{side} recorded route", label))
@@ -368,7 +472,8 @@ def turn_comparison_rows(report):
                 if route["reported_model"] and route["reported_model"] != route["model"]:
                     label += f" ({route['reported_model']})"
                 count = route["steps"]
-                labels.append(f"{label} ({count} {'step' if count == 1 else 'steps'})")
+                unit = "request" if turn["engine"] == "darwin" else "step"
+                labels.append(f"{label} ({count} {unit}{'s' if count != 1 else ''})")
             rows.append((f"{side} serving routes", " · ".join(labels)))
         rows.append((f"{side} model requests", _format_counts(turn["model_requests"])))
         rows.append((f"{side} usage sources", _format_counts(turn["usage_sources"])))

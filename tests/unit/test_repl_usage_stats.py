@@ -1109,6 +1109,102 @@ async def test_turn_comparison_compares_exact_receipts_and_marks_partial_samples
         await usage_rows(session(), "history --limit 1 --limit 2")
 
 
+async def test_mixed_usage_compares_closed_turns_with_matching_measurements(tmp_path, monkeypatch):
+    from wairu.repl.commands import REPLCommandHandler
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.darwin_recording import DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.turn_comparison import read_turn_comparison, read_turn_usage_history
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+    client = StoredUsage()
+    owner = session(client, _record_coding_turns=True)
+
+    def stamp(turn_id, *offsets):
+        with journal.transaction(write=True) as db:
+            db.executemany("UPDATE events SET at=? WHERE stream=? AND seq=?", [
+                (f"2026-11-26T12:00:{second:02}+00:00", turn_id, sequence)
+                for sequence, second in enumerate(offsets, 1)
+            ])
+
+    async def add_darwin(parent, state="completed", *, partial=False):
+        category = INTERACTIVE_DARWIN_RECORDING if parent else DARWIN_RECORDING
+        writer = JournalWriter(journal, workspace, parent, category)
+        turn = DarwinRecording(writer)
+        route = FlyDarwinRoute("deepseek", "review-darwin", "0" * 64)
+        await turn.open({"prompt": "private fixture", "display_prompt": "private fixture"}, route, None)
+        attempts = turn.model_attempts()
+        number = await attempts.begin("deepseek", route.model, instance="deepseek", phase="think")
+        if state == "pending":
+            return writer.id
+        await attempts.finish(number, {"outcome": "completed", "prompt_tokens": 26, "reported_cost_usd": .001,
+                                       **({} if partial else {"completion_tokens": 0})})
+        if state == "abandoned":
+            await turn.abandon(turn.cursor)
+        else:
+            await turn.complete({"response": "private fixture"})
+        stamp(writer.id, 0, 1, 4, 6)
+        return writer.id
+
+    lite = CodingReceipts(journal, workspace, parent="owner")
+    await lite.open_interactive(llmcore_session_id="owner", provider="deepseek", model="review-lite")
+    await lite.add("attempt.started", "0", step=0)
+    await lite.add("attempt.settled", "0", step=0, text="private fixture", calls=[], model_usage={
+        "version": 1, "source": "provider-reported", "fields": {
+            "provider": "deepseek", "model": "review-lite", "prompt_tokens": 20, "completion_tokens": 5,
+            "reported_cost_usd": .001,
+        },
+    })
+    await lite.add("turn.closed", "", response="private fixture")
+    stamp(lite.id, 0, 1, 3, 4)
+    darwin = await add_darwin("owner")
+    headless = await add_darwin("")
+    foreign = await add_darwin("neighbor")
+    abandoned = await add_darwin("owner", "abandoned")
+    partial = await add_darwin("owner", partial=True)
+    pending = await add_darwin("owner", "pending")
+
+    report = read_turn_comparison(journal, workspace, (lite.id, darwin), parent="owner")
+    assert (report["left"]["engine"], report["right"]["engine"]) == ("lite", "darwin")
+    assert report["deltas"] == {"journal_span_us": 2_000_000, "request_wall_us": 1_000_000,
+                               "provider_input_tokens": 6, "peak_provider_input_tokens": 6,
+                               "provider_output_tokens": -5, "provider_total_tokens": 1, "reported_fees_usd": 0}
+    assert report["right"]["metrics"]["provider_output_tokens"] == {"value": 0, "measured": 1, "possible": 1}
+    assert report["right"]["model_requests"] == {"settled": 1}
+    rows = dict(await usage_rows(owner, f"compare {lite.id} {darwin}"))
+    assert "Darwin" in rows["Right turn"] and rows["Provider input tokens"] == "20 (1/1) → 26 (1/1) · +6"
+    assert "private fixture" not in str(report) and not client.session_reads and not client.price_checks
+
+    newest = read_turn_comparison(journal, workspace, parent="owner")
+    assert newest["left"]["turn_id"] == darwin and newest["right"]["turn_id"] == partial
+    assert newest["right"]["metrics"]["provider_output_tokens"] == {"value": None, "measured": 0, "possible": 1}
+    assert "provider_output_tokens" not in newest["deltas"] and "provider_total_tokens" not in newest["deltas"]
+    for unfinished in (pending, abandoned):
+        assert read_turn_comparison(journal, workspace, (lite.id, unfinished))["deltas"] == {}
+    for elsewhere in (headless, foreign):
+        assert read_turn_comparison(journal, workspace, (lite.id, elsewhere))["right"]["turn_id"] == elsewhere
+        with pytest.raises(ValueError, match="belong to this conversation"):
+            read_turn_comparison(journal, workspace, (lite.id, elsewhere), parent="owner")
+
+    history = read_turn_usage_history(journal, workspace, "owner", limit=2)
+    assert [row["turn_id"] for row in history["turns"]] == [partial, darwin] and history["next_before"] == darwin
+    older = read_turn_usage_history(journal, workspace, "owner", before=darwin)
+    assert older["turns"] == [report["left"]] and older["next_before"] is None
+    complete = REPLCommandHandler(owner).registry.complete
+    assert complete(f"/usage compare {lite.id} {darwin[:16]}") == [
+        (f"/usage compare {lite.id} {darwin}", "Recorded Darwin conversation turn"),
+    ]
+    assert complete(f"/usage compare {lite.id} {lite.id[:16]}") == []
+    assert complete(f"/usage compare {headless[:16]}") == []
+    assert complete(f"/usage history --before {pending[:16]}") == []
+    assert complete(f"/usage history --before {darwin[:16]}") == [
+        (f"/usage history --before {darwin}", "Recorded Darwin conversation turn"),
+    ]
+
+
 async def test_tool_profile_reports_closed_turns_and_links_slowest_receipt(tmp_path, monkeypatch):
     from typer.testing import CliRunner
 

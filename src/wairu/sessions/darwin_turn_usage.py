@@ -21,25 +21,29 @@ def read_darwin_turn_usage(
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            categories = DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING
-            scope = (workspace, turn_id, *categories, parent, parent)
-            selected = db.execute("""
-                SELECT parent, category FROM streams
-                WHERE workspace=? AND id=? AND category IN (?, ?)
-                  AND (? IS NULL OR parent IN ('', ?))
-            """, scope).fetchone()
-            if selected is None:
+            recording = darwin_usage_recording_in(db, journal, workspace, turn_id, parent=parent, include_headless=True)
+            if recording is None:
                 return None
-            writer = JournalWriter(
-                journal, workspace, selected["parent"], selected["category"], turn_id,
-            )
-            recording = DarwinRecording(writer)
-            recording.load_in(db)
-            if not recording.opening:
-                raise ValueError("The recorded Darwin turn has no opening receipt.")
             return _read_usage(db, recording, attempts=attempts, limit=limit, before=before)
     except (FileNotFoundError, UninitializedJournal):
         return None
+
+
+def darwin_usage_recording_in(db, journal, workspace, turn_id, *, parent=None, include_headless=False, on_receipt=None):
+    """Load a scoped turn from the caller's read transaction."""
+    categories = DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING
+    scope = (workspace, turn_id, *categories, parent, parent, include_headless, DARWIN_RECORDING)
+    selected = db.execute("""
+        SELECT parent, category FROM streams
+        WHERE workspace=? AND id=? AND category IN (?, ?)
+          AND (? IS NULL OR parent=? OR (? AND category=? AND parent=''))
+    """, scope).fetchone()
+    if selected is None:
+        return None
+    writer = JournalWriter(journal, workspace, selected["parent"], selected["category"], turn_id)
+    recording = DarwinRecording(writer)
+    recording.load_in(db, on_receipt=on_receipt)
+    return recording
 
 
 def _read_usage(db, recording, *, attempts, limit, before):

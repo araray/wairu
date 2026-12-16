@@ -327,11 +327,17 @@ class REPLCommandHandler:
             if command in {"status", "usage"}:
                 stem, space, fragment = suffix.rpartition(" ")
                 selector = stem.casefold().split()
-                if space and ((command == "usage" and selector == ["turn"])
-                              or (command == "status" and selector == ["attempts", "--turn"])):
+                compare = command == "usage" and selector[:1] == ["compare"] and len(selector) <= 2
+                history = command == "usage" and selector[:1] == ["history"] and selector[-1:] == ["--before"]
+                exact = ((command == "usage" and selector == ["turn"])
+                         or (command == "status" and selector == ["attempts", "--turn"]))
+                if space and (exact or compare or history):
                     from wairu.repl.usage_stats import turn_id_completions
 
-                    choices = turn_id_completions(self.session, fragment, include_darwin=command == "usage")
+                    choices = turn_id_completions(
+                        self.session, fragment, include_darwin=command == "usage", include_headless=exact,
+                        closed_only=history, exclude=selector[1] if compare and len(selector) == 2 else None,
+                    )
                     return [(f"{stem}{space}{ident}", hint) for ident, hint in choices]
             from wairu.repl.route_completion import route_argument_completions
 

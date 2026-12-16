@@ -9692,21 +9692,29 @@ keep reading the live response.
 
 #### Compare two recorded turns
 
-`/usage compare` compares the two most recently closed turns in the current
+`/usage history` pages through completed Lite and Darwin turns in the current
+conversation, newest completion first. Use `--limit N` and `--before TURN_ID`
+to browse older turns. The shell provides the same journal view through
+`wairu session usage-history SESSION_ID`.
+
+`/usage compare` compares the two most recently completed turns in this
 conversation. Use `/usage compare LEFT_TURN RIGHT_TURN` to select a pair,
-including a turn with work still pending. From the shell,
-`wairu turn compare LEFT_TURN RIGHT_TURN --json` also supports comparisons
-across conversations and headless runs in the same workspace.
+including a turn with work still pending. Tab completes both arguments and
+the history cursor. From the shell, `wairu turn compare LEFT_TURN RIGHT_TURN
+--json` supports Lite, Darwin, and mixed comparisons across conversations
+and headless runs in the same workspace.
 
 The report reads both turns at one journal snapshot and shows their receipt
 cursors. It includes admitted and serving routes, model request and tool
-outcomes, required checks, recorded wall time, first streamed text, provider
-token counts, and spending. Provider fees and local ledger values have
-separate rows. Token totals and peak input include provider-reported samples.
-The coverage beside each metric shows measured and possible observations.
-Wairu computes right-minus-left changes for closed turns with full coverage
-for that metric. Journal timing can include time spent offline during recovery.
-The comparison works without connecting to a model provider.
+outcomes, required checks, wall time, provider token counts, and spending
+as the journals recorded them. Lite also records approval and effect windows
+and time to first streamed text. Provider fees and local ledger values have
+separate rows. Token totals and peak input use provider-reported samples.
+Coverage shows the number of measured and possible observations. Wairu
+computes right-minus-left changes when both turns completed and the metric
+has full coverage on each side. Journal timing can include time spent offline
+during recovery. The comparison reads the local journal without connecting to
+a model provider.
 
 #### Ask a side question
 

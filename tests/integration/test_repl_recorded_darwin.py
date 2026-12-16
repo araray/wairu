@@ -1280,6 +1280,14 @@ main()
                 owner.send(b"/resume-turn\r")
             owner.visible(answer)
             assert asyncio.run(committed_answer()) == answer
+            if engine == "lite":
+                owner.send(f"/usage compare {anchor[:12]}".encode())
+                owner.terminal(f"{anchor} · Recorded Darwin conversation turn".encode())
+                owner.send(f"\t {submission.turn_id}\r".encode())
+                owner.terminal(b"Provider total tokens")
+                owner.send(b"/usage history --limit 1\r")
+                owner.terminal(b"Newest closed turns first")
+                assert len(provider.requests) == 3
             owner.send(b"/quit\r")
             assert owner.process.wait(timeout=10) == 0
         final = asyncio.run(receipt(digest=digest))
