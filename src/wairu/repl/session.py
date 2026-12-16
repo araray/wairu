@@ -1127,7 +1127,7 @@ class REPLSession:
                         self._next_prompt_draft = message
                     elif restore := getattr(self._ui, "restore_unsent_draft", None):
                         restore(message)
-            self._recorded_error(e, attempt=self._provider_attempts.since(previous_attempt))
+            await self._recorded_error(e, attempt=self._provider_attempts.since(previous_attempt))
             return False
         except Exception as e:
             if renderer is not None:
@@ -1671,30 +1671,25 @@ class REPLSession:
 
         require_detached_credentials(self, lambda: routes)
 
-    def _provider_recovery_hint(self) -> str:
+    async def _provider_recovery_hint(self) -> str:
         picker = (getattr(self._ui, "has_recovery_picker", False) is True
                   or (self._ui is None and sys.stdin.isatty() and sys.stdout.isatty()))
-        if picker:
-            hint = "Use /recovery pick to inspect the saved request."
-            if not self.recorded_pool_name:
-                hint += " Use /recovery route to review switching models for an interrupted first prompt."
-            return hint
-        return "Use /recovery to inspect the saved request."
+        return await self.turn_recovery.provider_failure_hint(picker=picker)
 
     async def _report_provider_failure(self, detail: str) -> None:
         logger.warning("%s", detail)
         if self._record_coding_turns:
             with suppress(OSError, ValueError, sqlite3.Error):
                 if await self._pending_recorded_turn():
-                    detail += "\n" + self._provider_recovery_hint()
+                    detail += "\n" + await self._provider_recovery_hint()
         self._recorded_notice(detail)
 
-    def _recorded_error(self, error: UnsettledTurn, *, attempt: ProviderAttempt | None = None) -> None:
+    async def _recorded_error(self, error: UnsettledTurn, *, attempt: ProviderAttempt | None = None) -> None:
         detail = str(error)
         if error.state == "provider_outcome_unknown":
             if attempt and attempt.status_code is not None and attempt.status_code >= 400:
                 detail = self._format_llm_error(error, attempt)
-            detail += "\n" + self._provider_recovery_hint()
+            detail += "\n" + await self._provider_recovery_hint()
         elif error.state == "outcome_unknown" and self._record_coding_turns:
             detail += " Use /archive-review to inspect the verified prefix and outstanding effects."
         elif error.state == "background_review_credentials":
@@ -3008,7 +3003,7 @@ class REPLSession:
         try:
             response = await resume_recorded_darwin(self, recording)
         except UnsettledTurn as exc:
-            self._recorded_error(exc, attempt=self._provider_attempts.since(previous_attempt))
+            await self._recorded_error(exc, attempt=self._provider_attempts.since(previous_attempt))
         except ValueError as exc:
             self._recorded_notice(str(exc))
         except Exception as exc:
@@ -3131,7 +3126,7 @@ class REPLSession:
         except SavedAnswerNeedsReview:
             self._recorded_notice("Turn is pending. Use /recovery to review what's needed next.")
         except UnsettledTurn as exc:
-            self._recorded_error(exc, attempt=self._provider_attempts.since(previous_attempt))
+            await self._recorded_error(exc, attempt=self._provider_attempts.since(previous_attempt))
         except ValueError as exc:
             self._recorded_notice(str(exc))
         except Exception as exc:

@@ -264,6 +264,22 @@ class TurnRecovery:
             raise ValueError(detail)
         return f"{format_turn_recovery(snapshot, surface='picker')}\n\n{detail}", archive, draft
 
+    async def provider_failure_hint(self, *, picker: bool) -> str:
+        hint = ("Use /recovery pick to inspect the saved request." if picker else
+                "Use /recovery to inspect the saved request.")
+        try:
+            snapshot, review = await self.inspect()
+            if snapshot is None or snapshot["coordinator_active"]:
+                return hint
+            if snapshot.get("saved_reply"):
+                return "Use /resume-turn to open the saved reply."
+            if picker and not getattr(self._session, "staged_images", ()):
+                await self.inspect_route_change(snapshot, review)
+                return hint + " Use /recovery route to review switching models for this prompt."
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+        return hint
+
     async def archived_draft(self, turn_id: str) -> ArchivedDraft:
         try:
             target = UUID(turn_id).hex

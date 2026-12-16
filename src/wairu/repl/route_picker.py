@@ -685,7 +685,7 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
     if getattr(session, "_record_coding_turns", False) and await session._pending_recorded_turn():
         raise ValueError(
             "Settle the pending recorded turn before selecting a new route. "
-            "Use /recovery route to review a model change for a restorable first prompt."
+            "Use /recovery to inspect the saved turn."
         )
     if saved_scope is not None:
         try:
