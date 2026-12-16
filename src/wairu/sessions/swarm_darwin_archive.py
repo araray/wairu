@@ -5,15 +5,147 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
+from wairu.plugins.base import ToolDefinition
+from wairu.plugins.line_reader import numbered_page_handoff
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.saved_text_reads import _numbered_window, saved_text_page, valid_saved_text_source
 from wairu.sessions.swarm_draft_checks import draft_check_at, draft_feedback
 from wairu.sessions.swarm_history import publish_worker_transcript
+from wairu.sessions.swarm_read_archive import READ_WORKER_HISTORY
+from wairu.sessions.swarm_reads import READ_PAGE_SIZE
+from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
 
 _SCHEMA = "wairu.swarm.darwin-transcript.v1"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _FOLLOW_HISTORY_SPELL = "wairu/subagents/follow_history"
+
+
+class DarwinReadArchive:
+    """Open a prior numbered tool result independently of the hosted context window."""
+
+    def __init__(self, turn, allowed):
+        self.turn = turn
+        self.allowed = allowed
+
+    def definition(self):
+        return ToolDefinition(
+            name=READ_WORKER_HISTORY,
+            description=(
+                "List earlier numbered reads from this Darwin assignment, including reads omitted from context. "
+                "Choose an iteration (zero-based, default current) and optional path. Use older_iteration to look back. "
+                "Use a listed receipt and batch_index to reopen its exact historical lines. Read the current file before editing."
+            ),
+            parameters={"type": "object", "properties": {
+                "iteration": {"type": "integer", "minimum": 0},
+                "path": {"type": "string", "description": "Exact path relative to your worktree."},
+                "before": {"type": "integer", "minimum": 1, "description": "Use next_before to page this iteration."},
+                "receipt": {"type": "integer", "minimum": 1, "description": "Receipt sequence from the listing."},
+                "batch_index": {"type": "integer", "minimum": 1, "description": "Original range position, if listed."},
+                "line": {"type": "integer", "minimum": 1},
+                "byte_offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MODEL_RANGE_LIMIT},
+            }, "additionalProperties": False},
+            handler=self.read, idempotent=True,
+        )
+
+    def _reads(self, turn, before, receipt, path, step):
+        root = self.turn.worker.checkout.root
+        limit_step = step if turn is self.turn else len(turn.steps)
+        for step, phase in reversed(turn.steps.items()):
+            if step >= limit_step:
+                continue
+            for call in reversed(phase["calls"]):
+                tool = call["name"]
+                if tool not in {"read_file_lines", "read_file_ranges"}:
+                    continue
+                key = turn.call_key(step, call["id"])
+                saved = turn.results.get(key)
+                if not saved or not saved["executed"] or not saved["result"]["success"]:
+                    continue
+                sequence = turn.result_sequences[key]
+                if (before is not None and sequence >= before) or (receipt is not None and sequence != receipt):
+                    continue
+                result = saved["result"]
+                if tool == "read_file_lines" and result.get("file_page") is True:
+                    pages = [(None, result["result"])]
+                elif tool == "read_file_ranges" and turn.effects.get(key, {}).get("proof") == {"local_read": True}:
+                    pages = enumerate(result["result"].get("results", ()), 1)
+                else:
+                    continue
+                rows = []
+                for index, page in pages:
+                    if numbered_page_handoff(page) is None:
+                        continue
+                    target = Path(page["path"])
+                    if not target.is_relative_to(root):
+                        continue
+                    source = target.relative_to(root).as_posix()
+                    if (not valid_saved_text_source(source) or page["path"] != str(root / source)
+                            or (path is not None and path != source) or not self.allowed(tool, source)):
+                        continue
+                    rows.append(({
+                        "receipt": sequence, "path": source, "revision": page["revision"],
+                        "first_line": page["offset"], "last_line": page["offset"] + len(page["lines"]) - 1,
+                        **({"batch_index": index} if index is not None else {}),
+                    }, page))
+                if rows:
+                    yield rows
+
+    def _read(self, iteration, path, before, receipt, batch_index, line, byte_offset, limit, step):
+        if iteration == self.turn.iteration:
+            turn = self.turn
+        else:
+            turn = self.turn.worker.turn(iteration)
+            if not turn.load_if_started() or not turn.closed:
+                raise ValueError("Saved worker read is unavailable")
+        reads = self._reads(turn, before, receipt, path, step)
+        if receipt is None:
+            listed = []
+            listing = {"iteration": iteration, "older_iteration": iteration - 1 if iteration else None, "reads": listed}
+            for rows in reads:
+                if listed and len(listed) + len(rows) > READ_PAGE_SIZE:
+                    return {**listing, "next_before": listed[-1]["receipt"]}
+                listed.extend(public for public, _ in rows)
+            return {**listing, "next_before": None}
+        for rows in reads:
+            for public, page in rows:
+                if public.get("batch_index") != batch_index:
+                    continue
+                if byte_offset is None:
+                    window = _numbered_window(page, public["first_line"] if line is None else line, limit, None)
+                    if window.get("error"):
+                        raise ValueError(window["error"].replace("byte paging", "byte_offset"))
+                    window.pop("path")
+                else:
+                    window = {"column_offset": page.get("column_offset", 0),
+                              "source_page_truncated": page["truncated"],
+                              **saved_text_page(("\n".join(page["lines"]) + "\n").encode(), byte_offset, limit)}
+                return {"scope": "historical worker source", "iteration": iteration, **public, **window}
+        raise ValueError("Saved worker read or batch range is unavailable")
+
+    async def read(self, **arguments):
+        return await self.read_before(max(self.turn.steps, default=-1), **arguments)
+
+    async def read_before(self, step, *, iteration=None, path=None, before=None, receipt=None, batch_index=None,
+                          line=None, byte_offset=None, limit=1024):
+        iteration = self.turn.iteration if iteration is None else iteration
+        if type(iteration) is not int or not 0 <= iteration <= self.turn.iteration:
+            raise ValueError("Choose an iteration from this worker's earlier history or current turn")
+        if path is not None and not valid_saved_text_source(path):
+            raise ValueError("Pass a path relative to the current worktree")
+        if any(value is not None and (type(value) is not int or not 0 < value < 2**63)
+               for value in (before, receipt, batch_index, line)):
+            raise ValueError("Invalid worker history cursor or line")
+        if receipt is not None and (path is not None or before is not None or (line is not None and byte_offset is not None)):
+            raise ValueError("Choose a receipt with line or byte_offset, or list with path and before")
+        if receipt is None and any(value is not None for value in (batch_index, line, byte_offset)):
+            raise ValueError("Choose a saved read receipt before selecting a position")
+        return await asyncio.to_thread(
+            self._read, iteration, path, before, receipt, batch_index, line, byte_offset, limit, step,
+        )
 
 
 def darwin_transcript_id(source_session: str, terminal_turn: str | None = None) -> str:
@@ -55,6 +187,16 @@ async def darwin_follow_history(client, source, max_bytes, runtime=None):
     }
 
 
+def darwin_assignment(worker, question):
+    first = worker.turn(0)
+    if not first.load_if_started() or not first.closed:
+        raise ValueError("Darwin continuation requires a settled original assignment")
+    original = first.opened["prompt"]
+    if question != original and not question.startswith(original + "\n\n"):
+        return f"Original admitted assignment:\n{original}\n\nCurrent continuation:\n{question}"
+    return question
+
+
 def darwin_turn_history(worker, iteration, question, max_bytes, *, max_turns):
     """Recover the original assignment and project a bounded window of settled turns."""
     from llmcore.models import Message
@@ -66,13 +208,7 @@ def darwin_turn_history(worker, iteration, question, max_bytes, *, max_turns):
     )
     from wairu.sessions.worktree_read_context import opening_worktree_read_evidence
 
-    first = worker.turn(0)
-    if not first.load_if_started() or not first.closed:
-        raise ValueError("Darwin continuation requires a settled original assignment")
-    original = first.opened["prompt"]
-    if question != original and not question.startswith(original + "\n\n"):
-        question = f"Original admitted assignment:\n{original}\n\nCurrent continuation:\n{question}"
-
+    question = darwin_assignment(worker, question)
     start = max(0, iteration - max_turns)
     openings = []
     rows, sources = _public_rows(worker, iteration, start=start, turn_openings=openings)

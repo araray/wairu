@@ -3224,7 +3224,13 @@ class ToolDispatcher:
             if saved_text_reads_enabled(policy):
                 raise UnsettledTurn("saved_text_reader_unavailable", "The saved and live file readers require the active persona grant")
             return None
-        return WorkerReadArchive(receipts, allowed) if tool_name == READ_WORKER_HISTORY else SavedTextReader(receipts, allowed)
+        if tool_name == READ_WORKER_HISTORY:
+            if receipts.worker.engine is not None:
+                from wairu.sessions.swarm_darwin_archive import DarwinReadArchive
+
+                return DarwinReadArchive(receipts, allowed)
+            return WorkerReadArchive(receipts, allowed)
+        return SavedTextReader(receipts, allowed)
 
     def _saved_command_reader(self, receipts, entries):
         if not receipts or not saved_commands_enabled(receipts.coding_rolling_policy):
@@ -8376,6 +8382,7 @@ class ToolDispatcher:
         """
         from llmcore.exceptions import ConfigError
         from wairu.plugins.swarm import LocalSwarm
+        from wairu.sessions.swarm_darwin_archive import DarwinReadArchive
 
         round_results: list[dict[str, Any]] = []
         recorder = self._recorder
@@ -9083,7 +9090,9 @@ class ToolDispatcher:
                 private_council = council_effect(receipts, step, call)
             # A scoped read can restart before its result receipt if no external hook ran.
             pure_output_read = (
-                tool_source is None and type(handler_owner) in (RecordedOutputReader, RecordedMCPOutputReader, SavedTextReader)
+                tool_source is None and type(handler_owner) in (
+                    RecordedOutputReader, RecordedMCPOutputReader, SavedTextReader, DarwinReadArchive,
+                )
                 and handler_owner.turn is receipts and not has_tool_hooks
             )
             pure_catalog_read = (

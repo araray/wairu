@@ -13,6 +13,7 @@ PUBLIC_WEB_TOOLS = frozenset({
     "research_report_page", "research_read_claim",
 })
 PUBLIC_TOOLS = frozenset({
+    "read_worker_history",
     "read_file", "read_file_lines", "read_file_ranges", "read_editor_lines", "write_file",
     "patch_file", "patch_files", "edit_file", "list_dir", "glob", "grep",
     "run_command", "read_saved_command", "read_saved_text", "search_code", "index_code", "get_context", "task", "batch_task",

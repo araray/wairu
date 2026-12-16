@@ -21,6 +21,7 @@ from wairu.sessions.swarm_retry import WORKER_BUDGET_WAIT
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
 from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn
+from wairu.sessions.swarm_read_archive import READ_WORKER_HISTORY
 from wairu.sessions.swarm_read_redirect import (
     DIRECTIVE,
     NUMBERED_MATCHING,
@@ -145,7 +146,7 @@ def read_darwin_binding(binding):
         "follow_history", "tool_budget_guidance", "edit_tool_reserve", "apply_edit_tool_reserve", "narrow_edit_corrections",
         "edit_correction_evidence", "scope_reserved_edit_decisions", "max_draft_repair_turns", "show_spend_availability",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
-        "workflow_reader",
+        "workflow_reader", "recall_source_reads", "preserve_original_assignment",
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -185,6 +186,8 @@ def read_darwin_binding(binding):
             binding["workflow_reader"] is not True or binding.keys() - _REVIEW_BINDING_FIELDS
             or descriptor.get("allow_host_handoff")
         ))
+        or ("recall_source_reads" in binding and binding["recall_source_reads"] is not True)
+        or ("preserve_original_assignment" in binding and binding["preserve_original_assignment"] is not True)
         or ("max_draft_repair_turns" in binding and (
             type(binding["max_draft_repair_turns"]) is not int or binding["max_draft_repair_turns"] < 1
         ))
@@ -445,9 +448,17 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
                 "excerpt_chars": edit_excerpt_chars, "probe_bytes": edit_probe_bytes,
                 "guidance": runtime.capture_spell(_EDIT_CORRECTION_SPELL, system=True),
             }
+    recall_source_reads = config.get("recall_source_reads", False)
+    if type(recall_source_reads) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.recall_source_reads to true or false")
+    preserve_assignment = config.get("preserve_original_assignment", False)
+    if type(preserve_assignment) is not bool:
+        raise ValueError("Set wairu.swarm_darwin.preserve_original_assignment to true or false")
     return read_darwin_binding({
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
+        **({"recall_source_reads": True} if recall_source_reads else {}),
+        **({"preserve_original_assignment": True} if preserve_assignment else {}),
         **({"max_phase_input_tokens": input_limit} if input_limit else {}),
         **({"pool_input_fallback": pool_input_policy} if pool_input_policy else {}),
         **({"continue_after_limit": True} if continue_after_limit else {}),
@@ -1110,7 +1121,10 @@ def project_phase(receipts, kind, body, sequence=None):
         or ("darwin_reserved_edit_tools" in prior
             and any(call["name"] not in prior["darwin_reserved_edit_tools"] for call in proposals))
         or len({call.id for call in phase.tool_calls}) != len(proposals)
-        or (proposals and (phase.operation != "cognitive.think" or any(call["name"] not in _TOOLS for call in proposals)))
+        or (proposals and (phase.operation != "cognitive.think"
+            or any(call["name"] not in _TOOLS and not (
+                call["name"] == READ_WORKER_HISTORY and binding.get("recall_source_reads")
+            ) for call in proposals)))
         or (proposals and sum(len(row["calls"]) for row in receipts.steps.values()) + len(proposals)
             > binding["max_tool_attempts"])
         or not isinstance(usage := body.get("worker_usage"), dict) or set(usage) != set(receipts._USAGE_FIELDS)
@@ -1524,8 +1538,15 @@ async def run_darwin_worker(dispatcher, receipts):
                 or str(scope.path) != expected["path"] or scope.read_revision != expected["revision"]
                 or scope.git_source != expected.get("git")):
             raise UnsettledTurn("tool_denied", "The approved Darwin review reader or file revision changed")
+    active_tools = _TOOLS
+    archive = None
+    if binding.get("recall_source_reads"):
+        archive = dispatcher._saved_text_reader(receipts, entries, archive=READ_WORKER_HISTORY)
+        if archive is not None:
+            entries.append((archive.definition(), None))
+            active_tools |= {READ_WORKER_HISTORY}
     tools = convert_tools_to_llmcore([
-        td for td, _ in entries if td.name in _TOOLS and dispatcher._is_tool_allowed(td.name)
+        td for td, _ in entries if td.name in active_tools and dispatcher._is_tool_allowed(td.name)
     ])
     names = {tool.name for tool in tools}
     if (scope_limit or (scope_edits and binding.get("apply_edit_tool_reserve"))) and not names & _WRITE_TOOLS:
@@ -1824,6 +1845,15 @@ async def run_darwin_worker(dispatcher, receipts):
         if batched and _batch_blocker(receipts, step, proposal["id"]) is not None:
             raise HostedToolDeferred("effect_unconfirmed")
         await asyncio.to_thread(worker.check_worktree_input)
+        if proposal["name"] == READ_WORKER_HISTORY:
+            saved = receipts.results.get(receipts.call_key(step, proposal["id"]), {}).get("result")
+            if saved and saved["success"]:
+                try:
+                    if archive is None or await archive.read_before(step, **proposal["arguments"]) != saved["result"]:
+                        raise ValueError("The archived source scope changed")
+                except (OSError, ValueError) as exc:
+                    local_failure = UnsettledTurn("worker_source_changed", str(exc))
+                    raise HostedToolDeferred("effect_unconfirmed") from None
         if approval_prefix is not None and step == approval_step and proposal == proposals[approval_prefix]:
             saved = [
                 receipts.results[receipts.call_key(step, call["id"])]["result"]
@@ -1888,6 +1918,13 @@ async def run_darwin_worker(dispatcher, receipts):
         if history:
             source = "preceding Darwin turn" if min(max_turns, receipts.iteration) == 1 else "recent Darwin turns"
             question += f"\n\nSettled evidence from the {source}:\n" + history
+    elif binding.get("preserve_original_assignment") and receipts.iteration:
+        from wairu.sessions.swarm_darwin_archive import darwin_assignment
+
+        try:
+            question = await asyncio.to_thread(darwin_assignment, worker, question)
+        except ValueError as exc:
+            raise UnsettledTurn("history_changed", str(exc)) from exc
     if history := binding.get("follow_history"):
         if "guidance" in history:
             context += "\n\nHistorical evidence from the previous assignment:\n" + history["text"]
