@@ -6151,6 +6151,25 @@ class ToolDispatcher:
                 prepared_options = {**prepared_options, "session_input_pin": SessionInputPin(**source["session"])}
             if initial is not None:
                 self._system_message_sent = not initial["send_system"]
+            recent_source_retirement = None
+            if step and receipts.opened.get("retire_recent_sources") is True:
+                from llmcore.exceptions import LLMCoreError
+
+                from wairu.sessions.swarm_source_retirement import coding_source_revisions, recent_source_projections
+
+                current = await asyncio.to_thread(coding_source_revisions, receipts, step)
+                if current:
+                    if not self._supports_chat_field("tool_result_projections") or completion is None:
+                        raise UnsettledTurn("contract_changed", "Recent source retirement requires pinned llmcore tool results")
+                    try:
+                        session = await self._llmcore.get_session(self._session_id)
+                    except LLMCoreError as exc:
+                        raise UnsettledTurn("history_unavailable", "Could not reopen native tool history") from exc
+                    projections, recent_source_retirement = await asyncio.to_thread(
+                        recent_source_projections, receipts, session.messages, prepared_options, current,
+                    )
+                    if projections:
+                        prepared_options = {**prepared_options, "tool_result_projections": projections}
             fingerprint_options = (
                 {**prepared_options, "disabled_tool_catalog_sha256": disabled_tool_catalog_sha256}
                 if verifier_cache else prepared_options
@@ -6163,6 +6182,8 @@ class ToolDispatcher:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "feedback_reuse": feedback_reuse})
             if replay_basis is not None and source_retirement:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "source_retirement": source_retirement})
+            if recent_source_retirement and replay_basis is None:
+                raise UnsettledTurn("contract_changed", "Recent source retirement requires a replayable request")
             if pool_input_limit:
                 if replay_basis is None:
                     raise UnsettledTurn("contract_changed", "Pool input fallback requires replayable native input")
@@ -6297,6 +6318,7 @@ class ToolDispatcher:
                        if (inherited_cut := receipts.retained_context_handoff_sequence) else {}),
                     **({"handoff_feedback_reuse": feedback_reuse} if feedback_reuse else {}),
                     **({"handoff_source_retirement": source_retirement} if source_retirement else {}),
+                    **({"recent_source_retirement": recent_source_retirement} if recent_source_retirement else {}),
                     **({"replay_pin": replay_pin, "replay_parts": parts} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),
                     **({"completion": completion} if completion is not None else {}),
@@ -10370,6 +10392,7 @@ class ToolDispatcher:
         require_inline_images: bool = False,
         history_handoff: Any = None,
         active_history_handoff: Any = None,
+        tool_result_projections: tuple[Any, ...] = (),
         request_guidance: str | None = None,
         context_recovery: Any = None,
         session_input_pin: Any = None,
@@ -10423,6 +10446,7 @@ class ToolDispatcher:
                 **({"require_inline_images": True} if require_inline_images else {}),
                 **({"history_handoff": history_handoff} if history_handoff is not None else {}),
                 **({"active_history_handoff": active_history_handoff} if active_history_handoff is not None else {}),
+                **({"tool_result_projections": tool_result_projections} if tool_result_projections else {}),
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 **({"session_input_pin": session_input_pin} if session_input_pin is not None else {}),
@@ -10460,6 +10484,7 @@ class ToolDispatcher:
         require_inline_images: bool = False,
         history_handoff: Any = None,
         active_history_handoff: Any = None,
+        tool_result_projections: tuple[Any, ...] = (),
         request_guidance: str | None = None,
         context_recovery: Any = None,
         session_input_pin: Any = None,
@@ -10520,6 +10545,8 @@ class ToolDispatcher:
             kwargs["history_handoff"] = history_handoff
         if active_history_handoff is not None:
             kwargs["active_history_handoff"] = active_history_handoff
+        if tool_result_projections:
+            kwargs["tool_result_projections"] = tool_result_projections
         if request_guidance is not None:
             kwargs["request_guidance"] = request_guidance
         if context_recovery is not None:
@@ -10747,7 +10774,7 @@ class ToolDispatcher:
         """
         required_context = kwargs.get("required_tool_result_ids") or (
             any(key in kwargs for key in (
-                "history_handoff", "active_history_handoff", "request_guidance", "context_recovery",
+                "history_handoff", "active_history_handoff", "tool_result_projections", "request_guidance", "context_recovery",
                 "session_input_pin", "request_schedule",
             ))
         )

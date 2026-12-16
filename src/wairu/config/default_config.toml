@@ -550,6 +550,7 @@ warn_usd = 0.0
 # interactive_threshold_bytes = 128000  # recorded Lite replay watermark, including opening when auto is enabled
 # interactive_threshold_tokens = 16000  # optional active-turn token watermark
 # interactive_retire_stale_sources = true  # same behavior for active-turn handoffs in the terminal
+# retire_recent_sources = true  # replace superseded numbered results still in native Lite history
 # interactive_tokenizer = "provider"  # count active-turn continuations on a pinned serving route
 # interactive_tokenizer_timeout_ms = 5000  # total time for one active-turn comparison
 # interactive_tokenizer_offload_feedback = true  # use saved tool output at the serving limit

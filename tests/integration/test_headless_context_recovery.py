@@ -1074,7 +1074,8 @@ main()
 
 
 @pytest.mark.parametrize("surface", ["headless", "interactive"])
-def test_foreground_rolling_handoff_retires_a_numbered_read_after_a_confirmed_edit(tmp_path, monkeypatch, surface):
+@pytest.mark.parametrize("storage", ["handoff", "native"])
+def test_foreground_retires_a_numbered_read_after_a_confirmed_edit(tmp_path, monkeypatch, surface, storage):
     from benchmarks import replacement as fixture
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
@@ -1083,6 +1084,7 @@ def test_foreground_rolling_handoff_retires_a_numbered_read_after_a_confirmed_ed
     from wairu.sessions.trace_timeline import inspect_timeline
 
     interactive = surface == "interactive"
+    rolling = storage == "handoff"
     if interactive:
         pytest.importorskip("avui")
         monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -1117,12 +1119,15 @@ def test_foreground_rolling_handoff_retires_a_numbered_read_after_a_confirmed_ed
             if position == 2:
                 assert old in fixture.native_feedback(messages, "old")[-1][1]
                 return "notes", "read_file_lines", {"path": "notes.txt", "limit": 1}
-            quotes = {row["result_for"]: row for message in messages if message["role"] == "assistant"
-                      for line in (message.get("content") or "").splitlines() if line.startswith("{")
-                      and "result_for" in (row := json.loads(line))}
-            assert sibling in json.dumps(quotes["neighbor"]), "The cut lost the unchanged source row"
+            if rolling:
+                quotes = {row["result_for"]: row for message in messages if message["role"] == "assistant"
+                          for line in (message.get("content") or "").splitlines() if line.startswith("{")
+                          and "result_for" in (row := json.loads(line))}
+            else:
+                quotes = {key: json.loads(fixture.native_feedback(messages, key)[-1][1]) for key in ("old", "neighbor")}
+            assert sibling in json.dumps(quotes["neighbor"]), "The request lost the unchanged source row"
             if position == 3:
-                assert old in json.dumps(quotes["old"]), "The cut did not retain the original source row"
+                assert old in json.dumps(quotes["old"]), "The request did not retain the original source row"
                 return "edit", "patch_file", {"path": "edited.txt", "old_string": old, "new_string": new}
             assert quotes["old"].get("source_revision_superseded") is True, "Stale numbered quote survived the edit"
             assert old not in json.dumps(quotes["old"])
@@ -1156,7 +1161,9 @@ CodingReceipts.add = stop_after_edit
             env["PYTHONPATH"] = pythonpath
         profile = Path(flags[1])
         with profile.open("a") as config:
-            config.write(f"\n[wairu.compaction]\n{surface}_threshold_bytes=8200\nkeep_recent=1\n")
+            config.write("\n[wairu.compaction]\n")
+            if rolling:
+                config.write(f"{surface}_threshold_bytes=8200\nkeep_recent=1\n")
         entry = Path(sys.executable).with_name("wairu-next" if interactive else "wairu")
         common = flags[:2]
         if interactive:
@@ -1180,10 +1187,12 @@ CodingReceipts.add = stop_after_edit
         [stream] = journal.streams(str(workspace), "coding")
         turn = CodingReceipts(journal, str(workspace), stream["id"])
         turn.load()
-        original_cut = turn.rolling_cut.copy()
-        assert old in original_cut["text"] and new in target.read_text() and old not in target.read_text()
+        original_cut = turn.rolling_cut
+        assert bool(original_cut) is rolling
+        assert new in target.read_text() and old not in target.read_text()
         with profile.open("a") as config:
-            config.write(f"{surface}_retire_stale_sources=false\n")
+            option = f"{surface}_retire_stale_sources" if rolling else "retire_recent_sources"
+            config.write(f"{option}=false\n")
         resume = [*common, "--resume-turn", turn.id, "--trace-context"]
         if interactive:
             traces = tmp_path / "traces"
@@ -1203,17 +1212,30 @@ CodingReceipts.add = stop_after_edit
         assert not script.failures, script.failures
         assert script.position == 5
     turn.load()
-    cut_row = next(row for row in journal.replay(str(workspace), "coding", turn.id)
-                   if row["seq"] == original_cut["sequence"])
-    assert cut_row["body"]["text"] == original_cut["text"]
+    rows = list(journal.replay(str(workspace), "coding", turn.id))
     events = inspect_timeline([trace], journal=journal, workspace=str(workspace))["events"]
     [first] = [event for event in events if event["kind"] == "attempt.started" and event["step"] == 3]
     edit = turn.result_sequences[turn.call_key(2, "edit")]
-    assert first["handoff_source_retirement"] == {"pages": 1, "edit_results": [edit]}
-    ancestry = inspect_ancestry(inspect_trace(trace, include_context=True), "1")
-    if interactive:
-        ancestry = ancestry["active_history"]
-    assert ancestry["state"] == "matched_at_adapter_input"
+    capture = inspect_trace(trace, include_context=True)
+    if rolling:
+        cut_row = next(row for row in rows if row["seq"] == original_cut["sequence"])
+        assert old in cut_row["body"]["text"] == original_cut["text"]
+        assert first["handoff_source_retirement"] == {"pages": 1, "edit_results": [edit]}
+        ancestry = inspect_ancestry(capture, "1")
+        if interactive:
+            ancestry = ancestry["active_history"]
+        assert ancestry["state"] == "matched_at_adapter_input"
+    else:
+        [attempt] = [row["body"] for row in rows if row["kind"] == "attempt.started" and row["body"]["step"] == 3]
+        assert attempt["recent_source_retirement"] == {
+            "pages": 1, "read_results": [turn.result_sequences[turn.call_key(0, "old")]], "edit_results": [edit],
+        }
+        assert first["recent_source_retirement"] == attempt["recent_source_retirement"]
+        assert ["history_tool_result", "tool_exchange", 1] in capture["provider_attempts"][0]["context"]["preparation"]["changes"]
+        session_id = attempt["completion"]["session"]["session_id"]
+        session = json.loads((tmp_path / "sessions" / f"{session_id}.json").read_text())
+        [stored] = [message for message in session["messages"] if message.get("tool_call_id") == "old"]
+        assert old in stored["content"]
     assert old not in trace.read_text()
 
 

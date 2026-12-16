@@ -459,6 +459,8 @@ def request_fingerprint(request, runtime, options):
            if "disabled_tool_catalog_sha256" in options else {}),
         **({"active_history_handoff": [active.version, active.source_message_ids, active.source_digest, active.text]}
            if active is not None else {}),
+        **({"tool_result_projections": [[item.message_id, item.source_digest, item.text] for item in projections]}
+           if (projections := options.get("tool_result_projections")) else {}),
     })
 
 
@@ -1174,6 +1176,10 @@ class CodingReceipts(JournalWriter):
                         or ("tokenizer_destination" in policy and ("budget_id" in body or not isinstance(route, dict)
                             or route.get("manual_route") is not True or not route.get("provider") or not route.get("model")))):
                     raise ValueError("Invalid interactive rolling compaction policy")
+            if "retire_recent_sources" in body and (
+                type(body["retire_recent_sources"]) is not bool or self.stream_category != "coding" or version == 1
+            ):
+                raise ValueError("Invalid recent source retirement policy")
             if structured_interactive or version in STRUCTURED_CODING_VERSIONS.values():
                 self.response_schema = ResponseSchema.from_record(body.get("response_schema"))
             elif "response_schema" in body:
@@ -1889,6 +1895,19 @@ class CodingReceipts(JournalWriter):
                             sequence for _, sequence in coding_source_revisions(self, step).values()
                         })):
                     raise ValueError("Invalid recorded handoff source retirement")
+            if "recent_source_retirement" in body:
+                from wairu.sessions.swarm_source_retirement import (
+                    coding_source_revisions,
+                    valid_recent_source_retirement,
+                )
+
+                reads = {self.result_sequences[key] for key, row in self.results.items()
+                         if row["step"] < step and row["result"]["tool_name"] in ("read_file_lines", "read_file_ranges")
+                         and row.get("executed") is True and row["result"].get("success") is True}
+                edits = {sequence for _, sequence in coding_source_revisions(self, step).values()}
+                if (self.opened.get("retire_recent_sources") is not True or not body.get("replay_pin")
+                        or not valid_recent_source_retirement(body["recent_source_retirement"], reads, edits)):
+                    raise ValueError("Invalid recent source retirement receipt")
             if "handoff_feedback_reuse" in body:
                 from wairu.sessions.swarm_feedback_reuse import feedback_reuse_version, valid_feedback_reuse
                 from wairu.sessions.worktree_read_context import native_numbered_pages

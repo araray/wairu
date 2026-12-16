@@ -1,11 +1,19 @@
 import json
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 from llmcore.context import HistoryHandoff
+from llmcore.models import Message
 
 from wairu.sessions.handoff_summary import json_line
-from wairu.sessions.swarm_source_retirement import recorded_source_revisions, retire_handoff_sources, valid_source_retirement
+from wairu.sessions.saved_text_reads import _saved_feedback
+from wairu.sessions.swarm_source_retirement import (
+    recent_source_projections,
+    recorded_source_revisions,
+    retire_handoff_sources,
+    valid_source_retirement,
+)
 from wairu.sessions.trace_worker_handoff import handoff_source_ranges
 
 
@@ -63,3 +71,33 @@ def test_recorded_source_revisions_adopt_latest_approved_edit_even_with_reused_w
         assert recorded_source_revisions(db, "turn", 1) == {Path(path): (new, 3)}
         assert recorded_source_revisions(db, "turn", 3) == {Path(path): (old, 6)}
         assert recorded_source_revisions(db, "other-turn", 3) == {}
+
+
+def test_recent_native_batch_retires_only_the_verified_changed_range(tmp_path):
+    target = tmp_path / "edited.txt"
+    before, after = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+    changed = {"path": str(target), "revision": before, "lines": ["1|old"]}
+    unchanged = {"path": str(tmp_path / "other.txt"), "revision": before, "lines": ["1|unchanged"]}
+    args = {"ranges": [{"path": "edited.txt"}, {"path": "other.txt"}]}
+    request = Message(role="assistant", content="", tool_calls=[
+        {"id": "pages", "type": "function", "function": {"name": "read_file_ranges", "arguments": json.dumps(args)}},
+    ])
+    execution = {"tool_name": "read_file_ranges", "success": True, "compact_range_feedback": True,
+                 "result": {"results": [changed, unchanged]}}
+    result = Message(role="tool", content=_saved_feedback(execution), tool_call_id="pages")
+    key = (0, "pages")
+    turn = SimpleNamespace(
+        steps={0: {"request_id": request.id, "calls": [{"id": "pages", "name": "read_file_ranges", "arguments": args}]}},
+        results={key: {"executed": True, "result": execution}}, result_sequences={key: 4},
+        call_key=lambda step, call_id: (step, call_id),
+    )
+    current = {target: (after, 12)}
+    [projected], proof = recent_source_projections(turn, [request, result], {}, current)
+    assert projected.message_id == result.id and proof == {"pages": 1, "edit_results": [12], "read_results": [4]}
+    assert json.loads(projected.text)["results"] == [
+        {"source_revision_superseded": True, "read_current": {"path": str(target), "expected_revision": after}},
+        unchanged,
+    ]
+    assert recent_source_projections(turn, [request, result], {"required_tool_result_ids": (result.id,)}, current) == ((), None)
+    forged = result.model_copy(update={"content": result.content.replace("unchanged", "different")})
+    assert recent_source_projections(turn, [request, forged], {}, current) == ((), None)

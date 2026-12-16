@@ -757,12 +757,17 @@ def print_command(
                 raise ValueError("The task and opening project guidance exceed the native request guidance limit")
         headless_context = None
         headless_compaction = None
+        recent_source_retirement = False
         direct_input_window = False
         settings = wairu_config.get("compaction")
         if record_turn:
             from wairu.sessions.headless_compaction import headless_compaction_policy
+            from wairu.sessions.swarm_source_retirement import recent_source_retirement_enabled
 
             headless_compaction = headless_compaction_policy(settings)
+            recent_source_retirement = (
+                resume_turn is None and effective_engine == "lite" and recent_source_retirement_enabled(settings)
+            )
             if ((headless_compaction or {}).get("native_tokenizer") and resume_turn is None
                     and effective_engine == "lite" and budget is None and pool is None):
                 direct_route = True
@@ -910,6 +915,7 @@ def print_command(
                 allow_steering = receipts.opened.get("headless_steering") is True
                 offload_shell_feedback = receipts.opened.get("offload_shell_feedback")
                 offload_file_feedback = receipts.opened.get("offload_file_feedback")
+                recent_source_retirement = receipts.opened.get("retire_recent_sources") is True
                 if capture_workers and not swarm_scope:
                     raise ValueError("Headless worker tracing requires a recorded swarm")
                 if (swarm_scope and swarm_scope["budget_id"] and not receipts.pool_name
@@ -1043,6 +1049,7 @@ def print_command(
                     **({"spec_workflow_scope": spec_workflow_scope} if spec_workflow_scope is not None else {}),
                     **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                     **({"headless_compaction": headless_compaction} if headless_compaction else {}),
+                    **({"retire_recent_sources": True} if recent_source_retirement else {}),
                     **({"compact_tool_annotations": True} if compact_tool_annotations else {}),
                     **({"headless_local_stall": local_stall} if local_stall is not None else {}),
                     **({"required_check": require_check} if require_check is not None else {}),
@@ -1161,6 +1168,7 @@ def print_command(
                            if allow_questions else {}),
                         **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
                         **({"offload_file_feedback": offload_file_feedback} if offload_file_feedback else {}),
+                        **({"retire_recent_sources": True} if recent_source_retirement else {}),
                         **({"headless_retry_idle_once": True} if headless_retry_idle_once else {}),
                         **({"output_reader": FLAT_SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,

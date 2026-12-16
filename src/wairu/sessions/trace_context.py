@@ -49,6 +49,7 @@ _ACTION_LABELS = {
     "item_clipped": "Clipped at item size limit",
     "orphan_result": "Removed orphan tool result",
     "request_repaired": "Repaired tool declaration",
+    "history_tool_result": "Refreshed historical tool result",
     "history_handoff": "Replaced by history handoff",
     "active_history_handoff": "Replaced by active-turn handoff",
 }

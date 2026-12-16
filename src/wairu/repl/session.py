@@ -1712,6 +1712,7 @@ class REPLSession:
     def _recorded_binding(
         self, policy: str | None = None, *, managed_source: bool = False, frozen_swarm_preset: bool = False,
         frozen_interactive_compaction: bool = False,
+        frozen_recent_source_policy: bool = False,
         frozen_context_retry_limit: bool = False,
         frozen_dialogue_policy: bool = False,
         frozen_dialogue_lookup: bool = False,
@@ -1757,14 +1758,17 @@ class REPLSession:
                     config["wairu"] = wairu
                 else:
                     config.pop("wairu")
-        if ((frozen_interactive_compaction or frozen_context_retry_limit) and isinstance(config, dict)
+        if (isinstance(config, dict)
                 and isinstance(settings := config.get("wairu"), dict)
-                and isinstance(compaction := settings.get("compaction"), dict)):
+                and isinstance(compaction := settings.get("compaction"), dict)
+                and (frozen_interactive_compaction or frozen_context_retry_limit or frozen_recent_source_policy)):
             wairu = dict(settings)
             admitted = {"interactive_threshold_tokens", "interactive_threshold_bytes", "interactive_reopen_text_reads",
                         "interactive_reopen_shell_commands", "interactive_tokenizer", "interactive_tokenizer_timeout_ms",
                         "interactive_tokenizer_offload_feedback", "interactive_retire_stale_sources",
                         "keep_recent"} if frozen_interactive_compaction else set()
+            if frozen_recent_source_policy:
+                admitted.add("retire_recent_sources")
             if frozen_context_retry_limit:
                 admitted.add("max_context_retries")
             other = {key: value for key, value in compaction.items() if key not in admitted}
@@ -2332,6 +2336,10 @@ class REPLSession:
             private_council_scope = council.recorded_scope() if council is not None and not planning and not restricted else None
             frozen_swarm_preset = bool(swarm_scope and swarm_scope.get("worker_preset"))
             context_options = {}
+            from wairu.sessions.swarm_source_retirement import recent_source_retirement_enabled
+
+            if not planning:
+                context_options["retire_recent_sources"] = recent_source_retirement_enabled(settings, self._llmcore)
             from wairu.sessions.context_retry_evidence import direct_input_window_from_config
 
             direct_input_window = not self.recorded_pool_name and direct_input_window_from_config(
@@ -2433,6 +2441,7 @@ class REPLSession:
                     RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset,
                     frozen_context_retry_limit=bool(compaction and compaction.get("reactive")),
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
+                    frozen_recent_source_policy=not planning,
                     offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
                     frozen_dialogue_lookup="dialogue_lookup" in instruction_options,
                     **tool_limits,
@@ -2456,6 +2465,7 @@ class REPLSession:
                 **({"managed_source_binding": self._recorded_binding(
                     managed_source=True, frozen_swarm_preset=frozen_swarm_preset,
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
+                    frozen_recent_source_policy=not planning,
                     offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
                     frozen_dialogue_lookup="dialogue_lookup" in instruction_options,
                     **tool_limits,
@@ -2797,6 +2807,7 @@ class REPLSession:
         binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
                            "frozen_context_retry_limit": receipts.reactive_context,
                            "frozen_interactive_compaction": bool(opened.get("interactive_compaction")),
+                           "frozen_recent_source_policy": "retire_recent_sources" in opened,
                            "frozen_dialogue_policy": "prior_dialogue" in opened,
                            "frozen_dialogue_lookup": "dialogue_lookup" in opened,
                            "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
