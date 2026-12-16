@@ -30,6 +30,7 @@ from wairu.sessions.darwin_headless import (
 )
 from wairu.sessions.darwin_read_observation import (
     check_read_decision_policy,
+    observe_workspace_searches,
     read_observation_limit,
     read_post_hook_scope,
     recover_read_decisions,
@@ -279,6 +280,7 @@ async def start_recorded_darwin(
         if getattr(cycle, "supports_observe_resume", False) is not True:
             raise ValueError("The installed llmcore cannot continue a recorded file read at OBSERVE.")
         darwin_config["repl_read_observation_bytes"] = read_bytes
+        darwin_config["observe_workspace_searches"] = observe_workspace_searches(cfg, default=True)
     if recover_read_decisions(cfg):
         darwin_config["recover_read_decisions"] = True
         check_read_decision_policy(darwin_config, cycle, headless=False)

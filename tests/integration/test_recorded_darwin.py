@@ -2754,6 +2754,147 @@ main()
         assert "pending_read_observation" not in shown and "pending_native_decision" not in shown
 
 
+@pytest.mark.parametrize("case", ["saved-grep", "live-glob", "stale-cursor", "avui-grep"])
+def test_darwin_recovers_workspace_search_without_losing_its_scope(tmp_path, monkeypatch, case):
+    import re
+
+    if case == "avui-grep":
+        pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    original = workspace / "original.txt"
+    original.write_text("NEEDLE original search match\nNEEDLE second match\n")
+    original_revision = hashlib.sha256(original.read_bytes()).hexdigest()
+    barrier = tmp_path / "search-cut"
+    saved_result = case.endswith("grep")
+    target = "glob" if case == "live-glob" else "grep"
+    pause = [sys.executable, "-B", "-c", f"""
+import asyncio
+from pathlib import Path
+from llmcore.agents.cognitive.phases import cycle
+from wairu.cli.main import main
+from wairu.sessions import tool_dispatch
+
+execute, act = tool_dispatch.execute_tool, cycle.act_phase
+marker = Path({str(barrier)!r})
+
+async def before_search(tool, arguments, **options):
+    if tool.name == {target!r} and ({case!r} == 'live-glob' or arguments.get('cursor')):
+        marker.touch()
+        await asyncio.sleep(60)
+    return await execute(tool, arguments, **options)
+
+async def after_search(*args, **kwargs):
+    result = await act(*args, **kwargs)
+    if kwargs['act_input'].tool_call.name == 'grep' and result.success:
+        marker.touch()
+        await asyncio.sleep(60)
+    return result
+
+if {saved_result!r}:
+    cycle.act_phase = after_search
+else:
+    tool_dispatch.execute_tool = before_search
+main()
+"""]
+    provider = Script()
+    search = {"pattern": "*.txt" if target == "glob" else "NEEDLE", "path": ".", "max_results": 1}
+
+    def propose(body):
+        context = json.dumps(body["messages"])
+        if "strategic planning agent" in context:
+            return "1. Search the checkout.\n2. Report the result."
+        if case == "stale-cursor" and (cursor := re.search(r"v1\.1\.[a-f0-9]{64}\.[a-f0-9]{64}", context)):
+            return "next-page", target, {**search, "cursor": cursor[0]}
+        return "first-search", target, search
+
+    provider.answer = propose
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        surface = "repl" if case == "avui-grep" else "headless"
+        profile.write_text(profile.read_text() + "recover_read_decisions = true\n"
+                           + f"{surface}_read_observation_bytes = 8192\n"
+                           + "headless_observe_shell_results = false\nheadless_observe_file_edits = false\n"
+                           + "repl_record_turns = true\n")
+        prompt = "Run the workspace search and report the evidence."
+        if case == "avui-grep":
+            terminal = ["--config", str(profile), "run", "--engine", "darwin", "--session", "owner", "--tui-backend", "avui"]
+            with Peer([*pause, *terminal], env, workspace, 75, tmp_path / "original.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(prompt.encode() + b"\r")
+                while not barrier.exists() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.04)
+                assert barrier.exists()
+                peer.kill()
+            [recorded] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+            turn = recorded["id"]
+        else:
+            turn = cut(workspace, env, profile, [
+                "--engine", "darwin", "--record-turn", "--allowed-tools", target, "--output-format", "jsonl", "-p", prompt,
+            ], barrier.is_file, cli=pause, timeout=75)
+
+        def run(*args):
+            return invoke(workspace, env, profile, *args, timeout=75)
+
+        initial = json.loads(run("turn", "show", turn).stdout)
+        if saved_result:
+            assert initial["pending_read_observation"]["tool"] == "grep" and "pending_native_decision" not in initial
+        else:
+            assert initial["pending_native_decision"]["tool"] == target and "pending_read_observation" not in initial
+        assert len(provider.requests) == (3 if case == "stale-cursor" else 2) and not provider.failures
+        original.rename(workspace / "replacement.txt")
+        (workspace / "replacement.txt").write_text("NEEDLE replacement content\n")
+        with profile.open("a") as config:
+            config.write("observe_workspace_searches = false\n")
+
+        def finish(body):
+            context = json.dumps(body["messages"])
+            assert "strategic planning agent" not in context
+            if saved_result:
+                assert "original search match" in context and original_revision in context
+                assert "replacement content" not in context
+            elif case == "live-glob":
+                assert "replacement.txt" in context and "original.txt" not in context
+            else:
+                assert "Earlier matches changed" in context and "replacement content" not in context
+                if "You are a reflective AI agent" in context:
+                    return "STEP_COMPLETED: no\nPROGRESS: 0.5"
+            return "Final Answer: The workspace search settled."
+
+        provider.answer = finish
+        if case == "avui-grep":
+            entry = Path(sys.executable).with_name("wairu")
+            with Peer([str(entry), *terminal], env, workspace, 75, tmp_path / "resumed.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                peer.terminal(b"The workspace search settled.")
+                peer.send(b"/quit --after-turn\r")
+                assert peer.process.wait(timeout=10) == 0
+        else:
+            completed = run("--resume-turn", turn)
+            assert completed.returncode == 0 and "The workspace search settled." in completed.stdout, (completed.stderr, provider.failures)
+        assert not provider.failures
+        status = json.loads(run("turn", "show", turn).stdout)
+        assert status["state"] == "completed" and status["native_effects_count"] == 0
+        with sqlite3.connect(Path(env["XDG_DATA_HOME"]).joinpath("wairu/journal/sessions.sqlite3").as_uri() + "?mode=ro",
+                             uri=True) as database:
+            observations = [seq for seq, body in database.execute(
+                "SELECT seq, body FROM events WHERE stream=? AND kind='darwin.checkpoint'", (turn,),
+            ) if json.loads(body).get("pending_read_observation")]
+        [sequence] = observations  # Only the completed first page is retained after a stale continuation.
+        detail = run("turn", "receipt", turn, str(sequence), "--json")
+        assert detail.returncode == 0, detail.stderr
+        receipt = json.loads(detail.stdout)
+        assert (receipt["tool"], receipt["state"], receipt["source_read"]) == (target, "succeeded", True)
+        assert receipt["receipts"] == {"result": sequence} and receipt["turn_id"] == turn
+
+
 @pytest.mark.parametrize("boundary", ["due", "running", "settled", "unretained", "unretained-live", "avui"])
 def test_darwin_recovers_a_read_and_its_post_tool_hook_in_order(tmp_path, monkeypatch, boundary):
     if boundary == "avui":

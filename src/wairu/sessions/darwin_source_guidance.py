@@ -4,7 +4,7 @@ from functools import partial
 
 from wairu.plugins.workspace import repeated_workspace_path, resolve_workspace_path
 
-_FILE_KINDS = {"read_file_lines": "file", "read_file_ranges": "file", "grep": None}
+_FILE_KINDS = {"read_file_lines": "file", "read_file_ranges": "file", "grep": None, "glob": "dir"}
 
 
 def workspace_read_resolver(tool):
@@ -26,7 +26,7 @@ def workspace_read_resolver(tool):
 
 def correct_workspace_reads(name: str, arguments: dict, resolve) -> tuple[dict, list[dict]]:
     """Correct a missing repeated workspace prefix while preserving other fields."""
-    if resolve is None or (name == "grep" and arguments.get("cursor")):
+    if resolve is None or name == "glob" or (name == "grep" and arguments.get("cursor")):
         return arguments, []
 
     resolutions = []

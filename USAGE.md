@@ -14333,6 +14333,12 @@ result, even if the source has since changed. Results above the limit
 and results flagged by secret detection follow the usual read path.
 `/recovery` and `wairu turn watch` show the tool, iteration and result size.
 
+Positive read limits also cover built-in workspace `grep` and `glob` for
+newly recorded turns. Set `[wairu.darwin].observe_workspace_searches = false`
+to omit search capture. A saved result keeps its original matches. A
+saved search decision runs with the same arguments, so `grep` still
+refuses a continuation cursor if the earlier matches have changed.
+
 Set `[wairu.darwin].recover_read_decisions = true` to preserve the native
 file-read choice before the read returns. Use a positive
 `repl_read_observation_bytes` or `headless_read_observation_bytes` for the

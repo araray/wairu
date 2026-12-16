@@ -6,15 +6,24 @@ from wairu.sessions.journal import contract_digest
 READ_OBSERVATION = "pending_read_observation"
 READ_POST_HOOK = "pending_read_post_hook"
 SOURCE_READERS = frozenset({"read_file_lines", "read_file_ranges"})
+WORKSPACE_SEARCH_READERS = frozenset({"grep", "glob"})
 _OBSERVATION_READERS = SOURCE_READERS | {READ_EDITOR_TOOL}
 
 
-def is_observation_reader(tool) -> bool:
+def is_observation_reader(tool, *, workspace_searches: bool = False) -> bool:
     from wairu.sessions.darwin_source_guidance import workspace_read_resolver
 
     if tool.name == READ_EDITOR_TOOL:
         return is_editor_line_reader(tool)
-    return tool.name in SOURCE_READERS and workspace_read_resolver(tool) is not None
+    names = SOURCE_READERS | WORKSPACE_SEARCH_READERS if workspace_searches else SOURCE_READERS
+    return tool.name in names and workspace_read_resolver(tool) is not None
+
+
+def observe_workspace_searches(config: dict, *, default: bool = False) -> bool:
+    enabled = config.get("observe_workspace_searches", default)
+    if type(enabled) is not bool:
+        raise ValueError("[wairu.darwin].observe_workspace_searches must be a boolean.")
+    return enabled
 
 
 def read_observation_limit(config: dict, *, headless: bool = False) -> int:
@@ -56,11 +65,12 @@ def read_post_hook_scope(hooks):
 
 
 class DarwinReadObservation:
-    def __init__(self, recording, limit: int, snapshot_limits: dict, evidence_allowed):
+    def __init__(self, recording, limit: int, snapshot_limits: dict, evidence_allowed, *, workspace_searches: bool = False):
         self._recording = recording
         self._limit = limit
         self._snapshot_limits = snapshot_limits
         self._evidence_allowed = evidence_allowed
+        self.workspace_searches = workspace_searches
 
     async def save(self, state, call, result, *, plain=None, post_hook=None) -> bool:
         from llmcore.agents.cognitive.models import ActResumeCheckpoint
@@ -73,7 +83,8 @@ class DarwinReadObservation:
             act = ActResumeCheckpoint.capture(state)
         except ValueError:
             return False  # A synthetic action has no native OBSERVE continuation.
-        eligible = _plain_observation_matches(plain, act, result) if plain is not None else act.action.name in _OBSERVATION_READERS
+        readers = _OBSERVATION_READERS | (WORKSPACE_SEARCH_READERS if self.workspace_searches else set())
+        eligible = _plain_observation_matches(plain, act, result) if plain is not None else act.action.name in readers
         if act.session_id != self._recording.session_id or act.action != call or not eligible or result.tool_call_id != call.id:
             raise DarwinStop("effect_checkpoint_failed", "The Darwin read result does not match the active action.")
         row = {"act": act.model_dump(mode="json"), "result": result.model_dump(mode="json"), "bytes": size}
@@ -149,6 +160,7 @@ class DarwinReadObservation:
         checkpoint = ObserveResumeCheckpoint(**row["act"], result=row["result"], **accounting)
         plain = row.get("plain")
         if (checkpoint.session_id != self._recording.session_id or checkpoint.action.name not in eligible_tools
+                or (checkpoint.action.name in WORKSPACE_SEARCH_READERS and not self.workspace_searches)
                 or checkpoint.result.is_error or not 0 < row["bytes"] <= self._limit
                 or ("plain" in row and not _plain_observation_matches(plain, checkpoint, checkpoint.result))
                 or (checkpoint.action.name == "read_file" and "plain" not in row)

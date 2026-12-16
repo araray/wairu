@@ -5,7 +5,9 @@ import re
 from wairu.sessions.darwin_read_observation import (
     READ_OBSERVATION,
     SOURCE_READERS,
+    WORKSPACE_SEARCH_READERS,
     DarwinReadObservation,
+    observe_workspace_searches,
     read_observation_limit,
 )
 from wairu.sessions.darwin_recording import (
@@ -29,7 +31,7 @@ _TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 _SETTLED = frozenset({"succeeded", "failed", "detached", "skipped"})
 _EFFECT_STATES = {"started": "effect pending", "unknown": "outcome unconfirmed"}
 _CHECKPOINT_STATES = _SETTLED | _EFFECT_STATES.keys()
-_SAVED_READERS = SOURCE_READERS | {"read_file", READ_EDITOR_TOOL}
+_SAVED_READERS = SOURCE_READERS | WORKSPACE_SEARCH_READERS | {"read_file", READ_EDITOR_TOOL}
 
 
 class DarwinToolHistory:
@@ -96,9 +98,11 @@ class DarwinToolHistory:
                 row.update(exit_code=shell["exit_code"], timed_out=shell["timed_out"])
 
     def _read(self, sequence, saved, recording):
-        limit = read_observation_limit(recording.opening["darwin_config"],
-                                       headless=recording.writer.category == DARWIN_RECORDING)
-        observation = DarwinReadObservation(recording, limit, {}, None).load(saved, _SAVED_READERS)
+        config = recording.opening["darwin_config"]
+        limit = read_observation_limit(config, headless=recording.writer.category == DARWIN_RECORDING)
+        observation = DarwinReadObservation(
+            recording, limit, {}, None, workspace_searches=observe_workspace_searches(config),
+        ).load(saved, _SAVED_READERS)
         self.reads.setdefault((observation.iteration, observation.action.id), {
             "tool": observation.action.name, "state": "succeeded", "source_read": True,
             "receipts": {"result": sequence},

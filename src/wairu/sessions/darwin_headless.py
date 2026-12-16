@@ -325,9 +325,11 @@ async def run_headless_darwin_turn(
         from wairu.sessions.darwin_read_observation import (
             READ_OBSERVATION,
             SOURCE_READERS,
+            WORKSPACE_SEARCH_READERS,
             DarwinReadObservation,
             check_read_decision_policy,
             is_observation_reader,
+            observe_workspace_searches,
             read_observation_limit,
             read_post_hook_scope,
         )
@@ -376,6 +378,7 @@ async def run_headless_darwin_turn(
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
         checkpoint_limits = snapshot_limits(darwin_config)
         cycle = cognitive_cycle_of(manager)
+        observes_searches = observe_workspace_searches(darwin_config)
         retains_read_decisions = check_read_decision_policy(darwin_config, cycle, headless=interactive is None)
         admitted_hooks = interactive.hook_runner if interactive is not None else hooks
         if retains_read_decisions and darwin_config.get("read_post_hook_scope") != read_post_hook_scope(admitted_hooks):
@@ -389,6 +392,8 @@ async def run_headless_darwin_turn(
         read_tools = ()
         if retains_read_decisions:
             names = SOURCE_READERS | ({"read_file"} if source_history is not None and source_history.plain_enabled else set())
+            if observes_searches:
+                names |= WORKSPACE_SEARCH_READERS
             read_tools = tuple(tool.name for tool in tools if (
                 tool.name in names and workspace_read_resolver(tool) is not None
                 and (persona_tool_allow is None or tool.name in persona_tool_allow)
@@ -403,6 +408,7 @@ async def run_headless_darwin_turn(
 
             read_observation = DarwinReadObservation(
                 recording, read_observation_bytes, checkpoint_limits, partial(approval_evidence_allowed, llmcore),
+                workspace_searches=observes_searches,
             )
         observe_shell_results = supports_observe_resume and (interactive is not None or policy_shell_review)
         if earlier.get("pending_shell_observation") and not observe_shell_results:
@@ -559,7 +565,7 @@ async def run_headless_darwin_turn(
         observe_resume = effects.saved_file_observation(earlier) or effects.saved_shell_observation(earlier)
         if (saved_read := earlier.get(READ_OBSERVATION)) is not None:
             eligible_readers = {
-                tool.name for tool in tools if is_observation_reader(tool)
+                tool.name for tool in tools if is_observation_reader(tool, workspace_searches=observes_searches)
                 and (persona_tool_allow is None or tool.name in persona_tool_allow)
             }
             if source_history is not None and source_history.plain_enabled and (

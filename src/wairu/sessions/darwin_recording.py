@@ -23,7 +23,14 @@ from wairu.sessions.darwin_attempts import (
 from wairu.sessions.darwin_edit_gate import terminal_verifier_edit_images, terminal_verifier_edit_plan
 from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
 from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED
-from wairu.sessions.darwin_read_observation import READ_OBSERVATION, READ_POST_HOOK, read_observation_metadata, recover_read_decisions
+from wairu.sessions.darwin_read_observation import (
+    READ_OBSERVATION,
+    READ_POST_HOOK,
+    observe_workspace_searches,
+    read_observation_metadata,
+    read_observation_limit,
+    recover_read_decisions,
+)
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
 from wairu.sessions.darwin_verifier_job import (
     CHECKPOINT_VERIFIER_JOB, EDIT_VERIFIER_JOB, TERMINAL_VERIFIER_JOB, VERIFIER_POST_HOOK, VERIFIER_PRE_HOOK,
@@ -413,6 +420,8 @@ class DarwinRecording:
                 elif {"private_council_scope", "private_council_deadline"} & body.keys():
                     raise ValueError("Unexpected Council authority in this headless Darwin recording.")
             config = body.get("darwin_config", {})
+            if observe_workspace_searches(config) and not read_observation_limit(config, headless=not interactive):
+                raise ValueError("Recorded Darwin workspace searches require a read-observation byte limit.")
             if "retire_stale_tool_sources" in config and (
                 type(config["retire_stale_tool_sources"]) is not bool
                 or (config["retire_stale_tool_sources"] and config.get(

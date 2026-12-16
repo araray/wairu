@@ -1751,6 +1751,7 @@ async def _run_headless(
                 from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
                 from wairu.sessions.darwin_read_observation import (
                     check_read_decision_policy,
+                    observe_workspace_searches,
                     read_observation_limit,
                     read_post_hook_scope,
                 )
@@ -1796,6 +1797,9 @@ async def _run_headless(
                 if read_bytes and getattr(CognitiveCycle, "supports_observe_resume", False) is not True:
                     raise ValueError("headless_read_observation_bytes requires Darwin observation recovery support.")
                 recorded_config["headless_read_observation_bytes"] = read_bytes
+                recorded_config["observe_workspace_searches"] = (
+                    observe_workspace_searches(recorded_config, default=True) and bool(read_bytes)
+                )
                 recorded_config.pop("read_post_hook_scope", None)
                 if check_read_decision_policy(recorded_config, CognitiveCycle, headless=True):
                     if scope := read_post_hook_scope(hooks):

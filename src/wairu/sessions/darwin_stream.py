@@ -1674,7 +1674,7 @@ def build_darwin_tool_handler(
     from wairu.sessions.coding_receipts import local_edit
     from wairu.sessions.darwin_approval import StaleDarwinFileReview, recorded_local_shell
     from wairu.sessions.darwin_effects import approved_file_image
-    from wairu.sessions.darwin_read_observation import is_observation_reader
+    from wairu.sessions.darwin_read_observation import WORKSPACE_SEARCH_READERS, is_observation_reader
     from wairu.sessions.darwin_source_guidance import correct_workspace_reads, workspace_read_resolver
     from wairu.sessions.tool_dispatch import (
         TOOL_NOT_ALLOWED_ERROR,
@@ -1698,11 +1698,10 @@ def build_darwin_tool_handler(
     batch = bound_patch(tool_def) if name == PATCH_FILES and tool_def.execution_target != "remote" else None
     records_headless_edit = (policy_file_review and metadata["requires_approval"] and not idempotent
                              and (native_edit or (batch is not None and batch.workspace_only)))
-    source_read = is_observation_reader(tool_def)
+    source_read = is_observation_reader(tool_def, workspace_searches=True)
     plain_reader = name == "read_file" and _is_builtin_whole_file_reader(tool_def)
     records_headless_hooks = (records_headless_edit or swarm is not None or private_council is not None
-                              or (policy_shell_review and recorded_local_shell(tool_def))
-                              or (policy_read_observation and source_read))
+                              or (policy_shell_review and recorded_local_shell(tool_def)))
     resolve_edit_path = None
     if native_edit and name in ("patch_file", "edit_file"):
         resolve_edit_path = partial(implementation.__self__._resolve, write=True)
@@ -1738,6 +1737,8 @@ def build_darwin_tool_handler(
     async def handler(**arguments: Any) -> Any:
         usage = _usage_observer.get()
         record_plain = plain_reader and usage is not None and usage.source_history is not None and usage.source_history.plain_enabled
+        record_source = (source_read and usage is not None and usage.read_observation is not None
+                         and (name not in WORKSPACE_SEARCH_READERS or usage.read_observation.workspace_searches))
         if usage is not None:
             usage.admit()
         risk = metadata["risk_level"]
@@ -1825,7 +1826,7 @@ def build_darwin_tool_handler(
         hook_checkpoint = checkpoint if (
             checkpoint is not None and checkpoint.record_tool_hooks
             and (
-                records_headless_hooks or (policy_read_observation and record_plain)
+                records_headless_hooks or (policy_read_observation and (record_plain or record_source))
                 or not (policy_shell_review or policy_file_review or policy_read_observation)
             )
         ) else None
@@ -2178,7 +2179,7 @@ def build_darwin_tool_handler(
         finally:
             if not defer_read_hook:
                 publish_outcome(post_tool)
-        if active is not None and ok and source_read:
+        if active is not None and ok and record_source:
             active.source_read = True
         if active is not None and ok and record_plain:
             from wairu.plugins.builtin.shell import LocalTextRead
