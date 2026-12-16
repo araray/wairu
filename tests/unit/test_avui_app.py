@@ -304,7 +304,8 @@ async def test_artifacts_command_reopens_verified_workspace_output(tmp_path, mon
         library.activate("older")
         await wait_for(lambda: "Workspace report" in backend.plain_text())
         press("Enter")
-        await wait_for(lambda: host.artifact_browser is not None)
+        # AVUI posts mount hooks separately from attaching the view.
+        await wait_for(lambda: host.artifact_browser is not None and host.artifact_browser.key_handler is not None)
         press("Enter")
         await wait_for(lambda: "Verified evidence in the saved report." in backend.plain_text())
         browser = host.artifact_browser
@@ -522,7 +523,7 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request(monke
         assert host.pending is pending and not pending.done()
         assert host.composer.value == "/new" and host.composer.cursor == caret
         press("Alt+R")
-        await wait_for(lambda: host.approval_view is not None)
+        await wait_for(lambda: host.approval_view is not None and host.approval_view._handler is not None)
         press("Alt+D")
         await wait_for(lambda: "Denied." in backend.plain_text())
         assert host.approval_view is None and host.composer.value == "/new"
@@ -1041,7 +1042,7 @@ async def test_upcoming_goal_manager_reorders_edits_and_removes_saved_objectives
         await wait_for(lambda: host.composer.mounted)
         host.composer.set_text("/goal next manage")
         assert host.composer.submit()
-        await wait_for(lambda: host.goal_queue is not None)
+        await wait_for(lambda: host.goal_queue is not None and bool(host.goal_queue.key_handlers))
         view = host.goal_queue
         key("Down")
         key("Space")
