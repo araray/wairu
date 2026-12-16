@@ -1436,6 +1436,55 @@ def test_first_throttle_uses_the_explicit_delay_without_compounding_backoff(tmp_
     assert scheduler.snapshot(batch, 1)[0]["blocked_until"] == 1008
 
 
+def test_staggered_throttles_reduce_capacity_once_per_admitted_burst(tmp_path, monkeypatch):
+    monkeypatch.setattr("wairu.sessions.swarm_scheduling.random.uniform", lambda start, end: end)
+    now = 1000.0
+    scheduler = RouteScheduler(SessionJournal(tmp_path), "repo", clock=lambda: now)
+    batch = uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    owner = scheduler.bind(batch, 1, 1, 2000)
+    route = ("primary", "chat")
+    scheduler.set_route_limit(*route, 60)
+    scheduler.set_capacity("account", 60, ["primary", "alias"], account=True)
+    for index in range(60):
+        assert scheduler.poll(f"first-{index}", owner, *route) == 0
+
+    # A second connection can settle the original tickets after the first reduction.
+    scheduler.finish("first-0", "throttled", 10)
+    reopened = RouteScheduler(SessionJournal(tmp_path), "repo", clock=lambda: now)
+    capacities = []
+    for wave in range(6):
+        now += 3
+        for index in range(max(1, wave * 10), (wave + 1) * 10):
+            reopened.finish(f"first-{index}", "throttled", 30 if index == 59 else None)
+        capacities.append(reopened.route_limits()[0]["capacity"])
+    assert capacities == [30] * 6
+    [snapshot] = reopened.snapshot(batch, 1)
+    assert snapshot["throttled"] == 60
+    assert snapshot["blocked_until"] == now + 30
+    [account] = reopened.capacities(account_only=True)
+    assert account["blocked_until"] == now + 30 and account["active"] == 0
+
+    assert reopened.poll("older", owner, *route) == POLL_SECONDS
+    assert reopened.poll("younger", owner, *route) == POLL_SECONDS
+    assert reopened.poll("alias", owner, "alias", "chat") == POLL_SECONDS
+    assert reopened.poll("independent", owner, "independent", "chat") == 0
+    reopened.finish("independent", "completed")
+    now = snapshot["blocked_until"]
+    assert reopened.poll("younger", owner, *route) == POLL_SECONDS
+    assert reopened.poll("older", owner, *route) == 0
+    assert reopened.poll("younger", owner, *route) == 0
+    assert reopened.poll("alias", owner, "alias", "chat") == 0
+    reopened.finish("alias", "completed")
+    for index in range(28):
+        assert reopened.poll(f"second-{index}", owner, *route) == 0
+    assert reopened.poll("waiting", owner, *route) == POLL_SECONDS
+
+    reopened.finish("older", "throttled", 2)
+    assert reopened.route_limits()[0]["capacity"] == 15
+    assert reopened.poll("waiting", owner, *route) == POLL_SECONDS
+
+
 @pytest.mark.asyncio
 async def test_transport_burst_cools_route_across_restart_and_admits_one_probe(tmp_path):
     from httpx import RemoteProtocolError

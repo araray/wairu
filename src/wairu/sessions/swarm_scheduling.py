@@ -1016,8 +1016,10 @@ class RouteScheduler:
             key,
         ).fetchone()
         if state == "throttled":
-            shrink = (
-                route["last_shrink"] is None or now - route["last_shrink"] >= SHRINK_INTERVAL
+            last_shrink = route["last_shrink"]
+            # Only requests admitted after the last reduction can trigger another one.
+            shrink = last_shrink is None or (
+                ticket["started_at"] > last_shrink and now - last_shrink >= SHRINK_INTERVAL
             )
             strikes = min(6, route["strikes"] + int(shrink))
             if not route["strikes"] and hint is not None and hint > 0:
@@ -1035,7 +1037,7 @@ class RouteScheduler:
                     max(1, route["capacity"] // 2) if shrink else route["capacity"],
                     strikes,
                     until,
-                    now if shrink else route["last_shrink"],
+                    now if shrink else last_shrink,
                     until + RECOVERY_SECONDS,
                     *key,
                 ),
