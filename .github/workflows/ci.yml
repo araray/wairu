@@ -32,6 +32,55 @@ jobs:
       - name: ruff check
         run: ruff check src/ tests/
 
+  base-install:
+    name: Base wheel dependency floors (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install the base wheel at its dependency floors
+        run: |
+          python -m pip install uv
+          wheelhouse="$RUNNER_TEMP/wairu-base-wheel"
+          python -m pip wheel --no-deps --wheel-dir "$wheelhouse" .
+          uv pip compile pyproject.toml --resolution lowest-direct --only-binary :all: \
+            --python "$(command -v python)" --output-file "$wheelhouse/floors.txt"
+          python -m venv "$RUNNER_TEMP/wairu-base-env"
+          base_bin="$RUNNER_TEMP/wairu-base-env/bin"
+          "$base_bin/python" -m pip install --only-binary=:all: -r "$wheelhouse/floors.txt" "$wheelhouse"/wairu-*.whl
+          "$base_bin/python" -m pip check
+          printf '%s\n' "$base_bin" >> "$GITHUB_PATH"
+
+      - name: Exercise installed launchers without optional packages
+        run: |
+          export HOME="$RUNNER_TEMP/wairu-base-home"
+          export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data" XDG_STATE_HOME="$HOME/state"
+          mkdir -p "$HOME/workspace"
+          cd "$HOME/workspace"
+          python -I - <<'PY'
+          import json
+          from importlib.util import find_spec
+          from subprocess import check_output
+
+          optional = ("acp", "avui", "chromadb", "docker", "mcp", "openai", "semantiscan", "textual")
+          assert not [name for name in optional if find_spec(name)], "Base install pulled in an optional package"
+          for launcher in ("wairu", "wairu-next"):
+              assert "wairu version" in check_output([launcher, "--version"], text=True, timeout=30)
+              assert "Usage" in check_output([launcher, "run", "--help"], text=True, timeout=30)
+          status = check_output(["wairu", "status"], text=True, timeout=30)
+          assert "Authentication and reachability untested" in status
+          batches = check_output(["wairu", "swarm", "list"], text=True, timeout=30)
+          assert json.loads(batches) == []
+          PY
+
   test:
     name: Test (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
