@@ -67,15 +67,24 @@ def test_stalled_disk_writer_keeps_concurrent_fragment_seals_within_the_run_budg
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     publish = bodies._publish
-    writing, release = Event(), Event()
+    sync_directory = bodies._sync_directory
+    writing, release, flushed = Event(), Event(), Event()
+    syncs = []
 
-    def stalled(path, receipt, data=b""):
+    def stalled(path, receipt, data=b"", **options):
         if path.suffix == ".body" and not writing.is_set():
             writing.set()
-            assert release.wait(3)
-        publish(path, receipt, data)
+            assert release.wait(15)
+        publish(path, receipt, data, **options)
+
+    def observe_sync(path):
+        sync_directory(path)
+        syncs.append(len(list(path.glob("*.body"))))
+        if syncs[-1] == 13:
+            flushed.set()
 
     monkeypatch.setattr(bodies, "_publish", stalled)
+    monkeypatch.setattr(bodies, "_sync_directory", observe_sync)
     initial = uuid4().hex
     attempts = [uuid4().hex for _ in range(12)]
     limit = 12 * 160 + 1
@@ -84,19 +93,23 @@ def test_stalled_disk_writer_keeps_concurrent_fragment_seals_within_the_run_budg
     try:
         _send(writer, initial, 0, b"a")
         _send(writer, initial, 1, None, "eof")
-        assert writing.wait(3)
+        assert writing.wait(15)
         for offset in range(160):
             for attempt in attempts:
                 _send(writer, attempt, offset, b"B")
         for attempt in attempts:
             _send(writer, attempt, 160, b"X")  # The shared byte reservation is fully used.
             _send(writer, attempt, 161, None, "eof")
+        release.set()
+        assert flushed.wait(30)
+        assert writer._thread.is_alive()
     finally:
         release.set()
         writer.close()
 
     writer._thread.join(timeout=10)
     assert not writer._thread.is_alive()
+    assert syncs == [0, 13]
     directory = bodies._workspace_root() / writer.run
     assert len(list(directory.glob("*.body"))) == 13
     for attempt in attempts:
@@ -227,11 +240,11 @@ def test_binding_publication_releases_the_workspace_lock_with_its_quota_reserved
     publish = bodies._publish
     writing, release = Event(), Event()
 
-    def stalled(path, receipt, data=b""):
+    def stalled(path, receipt, data=b"", **options):
         if path == workspace / first_run / "run.json":
             writing.set()
             assert release.wait(6)
-        publish(path, receipt, data)
+        publish(path, receipt, data, **options)
 
     monkeypatch.setattr(bodies, "_publish", stalled)
     first = bodies.HttpBodyWriter(first_run, 1, 1, expiry)
@@ -496,14 +509,14 @@ def test_wire_size_cli_checks_transport_and_accounts_for_original_bytes(tmp_path
     publish = bodies._publish
     writing, release, published = Event(), Event(), Event()
 
-    def held_publication(target, receipt, payload=b""):
+    def held_publication(target, receipt, payload=b"", **options):
         if target.suffix == ".body":
             writing.set()
             assert release.wait(30)
-            publish(target, receipt, payload)
+            publish(target, receipt, payload, **options)
             published.set()
         else:
-            publish(target, receipt, payload)
+            publish(target, receipt, payload, **options)
 
     monkeypatch.setattr(bodies, "_publish", held_publication)
     writer = bodies.HttpBodyWriter(run, info.st_dev, info.st_ino, expiry)

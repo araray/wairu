@@ -114,7 +114,7 @@ def _read_binding(directory=None, *, directory_fd=None):
         return binding
 
 
-def _publish(path, receipt, data=b""):
+def _publish(path, receipt, data=b"", *, sync_parent=True):
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".body-", delete=False) as stream:
         temporary = Path(stream.name)
         try:
@@ -125,7 +125,8 @@ def _publish(path, receipt, data=b""):
             stream.flush()
             os.fsync(stream.fileno())
             os.link(temporary, path)
-            _sync_directory(path.parent)
+            if sync_parent:
+                _sync_directory(path.parent)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -305,21 +306,31 @@ class HttpBodyWriter:
         try:
             with self._open() as directory:
                 remaining = RUN_LIMIT
-                while time.time() < self.expires_at:
-                    if self._closed.is_set() and self._queue.empty():
-                        break
-                    try:
-                        item = self._queue.get(timeout=0.05)
-                    except queue.Empty:
-                        continue
-                    if item is None:
-                        break
-                    name, prefix, frame = item
-                    pending = len(prefix.data)
-                    remaining -= self._seal(directory / name, prefix, frame, remaining)
-                    prefix.data.clear()
-                    with self._lock:
-                        self._pending_bytes -= pending
+                needs_sync = False
+                try:
+                    while time.time() < self.expires_at:
+                        if self._closed.is_set() and self._queue.empty():
+                            break
+                        try:
+                            item = self._queue.get(timeout=0.05)
+                        except queue.Empty:
+                            continue
+                        if item is None:
+                            break
+                        name, prefix, frame = item
+                        pending = len(prefix.data)
+                        needs_sync = True
+                        remaining -= self._seal(directory / name, prefix, frame, remaining)
+                        prefix.data.clear()
+                        with self._lock:
+                            self._pending_bytes -= pending
+                        if self._queue.empty():
+                            needs_sync = False
+                            _sync_directory(directory)
+                finally:
+                    # Close and expiry can end a burst before the queue clears.
+                    if needs_sync:
+                        _sync_directory(directory)
         except (OSError, ValueError) as exc:
             logger.debug("HTTP body storage unavailable (%s)", type(exc).__name__)
         finally:
@@ -367,7 +378,7 @@ class HttpBodyWriter:
             retained, gap = remaining, "run_limit"
         receipt = {"retained": retained, "observed": frame.offset, "outcome": frame.outcome,
                    "gap": gap, "sha256": hashlib.sha256(prefix.data).hexdigest(), **storage}
-        _publish(path, receipt, payload)
+        _publish(path, receipt, payload, sync_parent=False)
         return len(payload)
 
 
