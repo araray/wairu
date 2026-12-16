@@ -65,6 +65,7 @@ _PAUSE_REPLY_UNAVAILABLE = "Pause reply unavailable. Retry /pause after reconnec
 _CANCEL_REPLY_UNAVAILABLE = "Cancellation reply unavailable. Retry /cancel after reconnecting"
 _STEER_REPLY_UNAVAILABLE = "Steering reply unavailable. Retry the unchanged correction after reconnecting"
 _RESEND_REPLY_UNAVAILABLE = "Reply unavailable. Repeat the same /retry-provider command after reconnecting"
+_ARCHIVE_REPLY_UNAVAILABLE = "Archive reply unavailable. Checking the original receipt. Repeat /archive to retry"
 _ANSWER_REPLY_UNAVAILABLE = "Answer reply unavailable. Repeat the unchanged answer after reconnecting"
 _DECISION_REPLY_UNAVAILABLE = "Decision reply unavailable. Repeat the same decision after reconnecting"
 _PROMPT_REPLY_UNAVAILABLE = "Prompt reply unavailable. Retry the unchanged draft after reconnecting"
@@ -152,6 +153,7 @@ class TurnObserver:
         self.provider_retry_review = None
         self.provider_retry_unconfirmed = False
         self.archive_review = None
+        self.unconfirmed_archive = None
         self.question = None
         self.question_notice = None
         self.question_block = None
@@ -473,6 +475,7 @@ class TurnObserver:
                             await self._refresh_cancellation(client)
                             await self._refresh_pause(client)
                             await self._refresh_steering(client)
+                            await self._refresh_archive(client)
                         # A lost decision reply may remain unconfirmed even
                         # after the original coordinator closes the turn.
                         await asyncio.sleep(0.5)
@@ -566,6 +569,7 @@ class TurnObserver:
                 await self._refresh_pause(client)
                 await self._refresh_steering(client)
                 await self._refresh_submission(client)
+                await self._refresh_archive(client)
 
     def _mixed_control_targets(self, controls, methods, hint):
         self.mixed_steering_target = self.cancel_target = self.pause_target = None
@@ -1429,14 +1433,35 @@ class TurnObserver:
         self.model.append_block(TranscriptRole.SYSTEM, detail, int(datetime.now().timestamp() * 1000))
 
     async def _archive_turn(self, at):
-        client = self._connected("turn.archive")
+        self._connected("turn.archive")
         if not self.archive_review or self.archive_review[1] != at:
             raise ValueError("Use /archive-review to inspect the exact cursor first")
         turn_id, _ = self.archive_review
         try:
-            archived = await client.archive_turn(turn_id, at=at)
+            # The history store may take longer to open than the transcript
+            # poll. Keep that poll running on its own connection.
+            async with attach_host(self.endpoint, workspace=self.workspace) as control:
+                archived = await control.archive_turn(turn_id, at=at)
         except OSError as exc:
-            raise ValueError("Archive reply unavailable. Repeat the same /archive command after reconnecting") from exc
+            self.unconfirmed_archive = turn_id, at
+            raise ValueError(_ARCHIVE_REPLY_UNAVAILABLE) from exc
+        if (archived.get("turn_id"), archived.get("reviewed_at"), archived.get("state")) != (turn_id, at, "archived"):
+            self.unconfirmed_archive = turn_id, at
+            raise ValueError("Archive receipt does not match the original request")
+        self._show_archived(archived)
+
+    async def _refresh_archive(self, client):
+        if self.action or self.unconfirmed_archive is None or "turn.archive.inspect" not in client.hello["capabilities"]:
+            return
+        turn_id, at = self.unconfirmed_archive
+        archived = await client.inspect_archive(turn_id)
+        if (archived and archived.get("state") == "archived"
+                and (archived.get("turn_id"), archived.get("reviewed_at")) == (turn_id, at)):
+            self._show_archived(archived)
+
+    def _show_archived(self, archived):
+        self.archive_review = None
+        self.unconfirmed_archive = None
         self.model.append_block(TranscriptRole.SYSTEM, describe_archive(archived), int(datetime.now().timestamp() * 1000))
 
     async def _refresh_question(self, client, *, reconnect=False):

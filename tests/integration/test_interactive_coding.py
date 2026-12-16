@@ -510,16 +510,9 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
 
         LLMCore.fork_session = after_fork
     if crash == "archive-noise":
-        from wairu.sessions import coding_archive
+        from tests.fixtures.archive_host import add_archive_noise
 
-        complete_archive = coding_archive.complete_archive
-
-        async def noisy_archive(*args):
-            print("Archive fixture Python output", flush=True)
-            os.write(1, b"Archive fixture native output\n")
-            return await complete_archive(*args)
-
-        coding_archive.complete_archive = noisy_archive
+        add_archive_noise()
 
     class Prompt:
         def __init__(self, **kwargs):
@@ -555,11 +548,14 @@ def _run_archive_host():
     _interactive_host(Path.cwd(), ["host", *sys.argv[1:]], "archive-noise", asyncio.Event(), None, False, terminal=True)
 
 
-_ARCHIVE_HOST = (
-    sys.executable, "-c", python_test_entry(
-        "from tests.integration.test_interactive_coding import _run_archive_host\n_run_archive_host()"
-    ),
-)
+def archive_host_command(*, read_only: bool = False):
+    entry = "from tests.fixtures.archive_host import run\nrun()"
+    if not read_only:
+        from llmcore.api import LLMCore
+
+        if getattr(LLMCore, "supports_optional_default_provider", False) is not True:
+            entry = "from tests.integration.test_interactive_coding import _run_archive_host\n_run_archive_host()"
+    return sys.executable, "-c", python_test_entry(entry)
 
 
 def _start(root, command, *, crash=None, initial=False):
@@ -1282,10 +1278,15 @@ def test_attached_terminal_authorizes_a_reviewed_resend_without_dispatch(workspa
 
 
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
-def test_attached_terminal_archives_the_reviewed_unknown_effect(workspace, monkeypatch):
+@pytest.mark.parametrize("lost_reply", [False, True], ids=["reply", "lost-reply"])
+def test_attached_terminal_archives_the_reviewed_unknown_effect(workspace, monkeypatch, lost_reply):
     pytest.importorskip("avui")
+    from llmcore.api import LLMCore
+
     from tests.unit.test_avui_app import run_terminal_case
 
+    if lost_reply and getattr(LLMCore, "supports_optional_default_provider", False) is not True:
+        pytest.skip("requires a companion that can archive with an unavailable default provider")
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))
     _seed_conversation(workspace)
@@ -1303,9 +1304,10 @@ def test_attached_terminal_archives_the_reviewed_unknown_effect(workspace, monke
     turn.load()
     at = turn.tail
     requests = (workspace / "requests").read_text()
+    host_env = {**os.environ, **({"WAIRU_TEST_DROP_ARCHIVE_REPLY": "1"} if lost_reply else {})}
     with TemporaryDirectory(prefix="wairu-archive-") as directory:
         endpoint = Path(directory) / "host.sock"
-        with local_host(workspace, workspace, endpoint, command=_ARCHIVE_HOST):
+        with local_host(workspace, workspace, endpoint, command=archive_host_command(), env=host_env):
             command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
                        "turn", "attach", turn.id, "--socket", str(endpoint), "--conversation"]
             run_terminal_case(
@@ -1318,6 +1320,9 @@ def test_attached_terminal_archives_the_reviewed_unknown_effect(workspace, monke
             )
     turn.load()
     assert turn.archived["reviewed_at"] == at and turn.archived["message_count"] == 4
+    if lost_reply:
+        assert (workspace / "archive-reply-dropped").is_file()
+        assert (workspace / "archive-dispatches").read_text().splitlines() == ["archive"]
     assert (workspace / "requests").read_text() == requests
     assert "Verified conversation continued." in _complete(workspace, profile, initial=NEXT_PROMPT)
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]

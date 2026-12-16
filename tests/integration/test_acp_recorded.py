@@ -15,7 +15,6 @@ import pytest
 
 from tests import python_test_entry
 from tests.integration.test_interactive_coding import (
-    _ARCHIVE_HOST,
     ACP_RESOURCE_FOLLOWUP,
     ACP_RESOURCE_PROMPT,
     BACKGROUND_ANSWER,
@@ -40,6 +39,7 @@ from tests.integration.test_interactive_coding import (
     _seed_background_windows,
     _start,
     _stop,
+    archive_host_command,
 )
 from tests.integration.test_interactive_coding import workspace as coding_workspace
 from tests.integration.test_spec_workflows import incomplete_spec_close_fixture
@@ -1431,12 +1431,12 @@ async def test_acp_archives_an_uncertain_shell_effect_and_recovers_the_reserved_
         assert reserved["state"] == "reserved" and reserved["reviewed_at"] == at < reserved["through_seq"]
         assert (await _prompt(connection, session_id, "archive-review")).field_meta["wairu.dev/turnArchive"] == reserved
         env = {**os.environ, "HOME": str(workspace)}
-        async with connect_host(workspace, command=_ARCHIVE_HOST, env=env, read_only=True) as viewer:
+        async with connect_host(workspace, command=archive_host_command(read_only=True), env=env, read_only=True) as viewer:
             assert await viewer.inspect_archive(initial.field_meta["wairu.dev/turnId"], conversation=True) == reserved
             with pytest.raises(HostError) as denied:
                 await viewer.archive_turn(turn_id, at=at)
             assert denied.value.error["code"] == "forbidden"
-        async with connect_host(workspace, command=_ARCHIVE_HOST, env=env) as companion:
+        async with connect_host(workspace, command=archive_host_command(), env=env) as companion:
             finished = await companion.archive_turn(turn_id, at=at)
             assert await companion.inspect_archive(turn_id) == finished
         assert finished["state"] == "archived" and finished["unconfirmed"] == review["unconfirmed"]

@@ -337,6 +337,7 @@ async def archive_turn(turn, cursor, config_path, *, client=None, session_keys=N
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
 
+    from wairu.config import llmcore_config_path
     from wairu.credentials import llmcore_credential_options
 
     with turn.claim():
@@ -354,13 +355,23 @@ async def archive_turn(turn, cursor, config_path, *, client=None, session_keys=N
         try:
             if client is not None:
                 return await complete_archive(turn, cursor, client)
+            # Archive recovery reads and forks local session history. The
+            # model used for the original turn may no longer be available.
+            config_overrides = {
+                f"llmcore.default_{key}": turn.opened[key]
+                for key in ("provider", "model") if turn.opened.get(key)
+            }
+            config_overrides.update({
+                "llmcore.provider_warm_up_enabled": False,
+                "llmcore.embedding_warm_up_enabled": False,
+            })
+            startup = ({"require_default_provider": False}
+                       if getattr(LLMCore, "supports_optional_default_provider", False) is True else {})
             client = await LLMCore.create(
-                config_file_path=str(config_path) if config_path else None,
+                config_file_path=llmcore_config_path(config_path),
                 **llmcore_credential_options(LLMCore.create, session_keys=session_keys),
-                config_overrides={
-                    f"llmcore.default_{key}": turn.opened[key]
-                    for key in ("provider", "model") if turn.opened.get(key)
-                } or None,
+                config_overrides=config_overrides,
+                **startup,
             )
             try:
                 return await complete_archive(turn, cursor, client)
