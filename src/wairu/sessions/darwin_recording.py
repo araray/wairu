@@ -21,6 +21,7 @@ from wairu.sessions.darwin_attempts import (
     read_fly_attempts,
 )
 from wairu.sessions.darwin_edit_gate import terminal_verifier_edit_images, terminal_verifier_edit_plan
+from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
 from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
 from wairu.sessions.darwin_response import DARWIN_RESPONSE_VERSION, INTERACTIVE_DARWIN_RESPONSE_VERSION, DarwinResponse
@@ -199,6 +200,7 @@ class DarwinRecording:
         self.attempts: dict[int, dict] = {}
         self.attempt_sequences: dict[int, int] = {}
         self.native_inputs: dict[int, dict] = {}
+        self.native_stream_timings: dict[int, dict] = {}
         self.input_preflights: dict[int, dict] = {}
         self.input_pool_exhausted: int | None = None
         self.parent_attempts: dict[int, dict] = {}
@@ -610,6 +612,8 @@ class DarwinRecording:
                 saved = read_fly_attempts(body, self.writer.workspace, self.session_id)
                 if INPUT_PREFLIGHT in body:
                     self._save_input_preflight(body, saved, sequence)
+                if NATIVE_STREAM_TIMING in body:
+                    self._save_native_stream_timing(body, saved, sequence)
                 if POOL_INPUT_EXHAUSTED in body:
                     number = body[POOL_INPUT_EXHAUSTED]
                     if body.keys() != {POOL_INPUT_EXHAUSTED}:
@@ -1476,6 +1480,19 @@ class DarwinRecording:
         self.input_preflights[number] = {
             **proof, "phase": latest.get("phase", "model"), "sequence": sequence, "request_not_sent": True,
         }
+
+    def _save_native_stream_timing(self, body, saved, sequence):
+        timing = body[NATIVE_STREAM_TIMING]
+        latest = saved["recent"][-1] if saved and saved["recent"] else {}
+        if not valid_native_stream_timing(timing, latest):
+            raise ValueError("Invalid Darwin native stream timing receipt.")
+        number = timing["attempt"]
+        original = self.attempts.get(number, {})
+        if (number in self.native_stream_timings or number in self.input_preflights
+                or original.get("outcome") != "started" or latest["outcome"] == "started"
+                or any(original.get(key) != latest.get(key) for key in ("provider", "configured_instance", "model", "phase"))):
+            raise ValueError("Darwin native stream timing differs from its dispatched attempt.")
+        self.native_stream_timings[number] = {**timing, "sequence": sequence}
 
     def last_input_preflight(self) -> dict | None:
         return next(reversed(self.input_preflights.values()), None)

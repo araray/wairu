@@ -1873,6 +1873,12 @@ main()
             [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
             saved = json.loads(invoke(workspace, env, profile, "turn", "show", row["id"]).stdout)
             assert saved["usage"]["total_tokens"] == 50
+            attempt_page = json.loads(invoke(workspace, env, profile, "turn", "usage", row["id"], "--attempts", "--json").stdout)
+            [streamed] = [attempt for attempt in attempt_page["requests"] if "native_stream_timing" in attempt]
+            original_timing = streamed["native_stream_timing"]
+            assert original_timing["attempt"] == 2 and original_timing["confirmed"] is True
+            assert 0 <= original_timing["first_tool_fragment_ns"] <= streamed["elapsed_ns"]
+            assert "first_text_ns" not in original_timing
             # A saved turn keeps its transport setting across profile edits.
             profile.write_text(profile.read_text().replace("repl_stream_native_decisions = true",
                                                             "repl_stream_native_decisions = false"))
@@ -1914,6 +1920,10 @@ main()
             assert peer.process.wait(timeout=10) == 0
         if streams:
             assert provider.requests[-1]["body"]["stream"] is True
+            attempt_page = json.loads(invoke(workspace, env, profile, "turn", "usage", row["id"], "--attempts", "--json").stdout)
+            by_number = {attempt["number"]: attempt for attempt in attempt_page["requests"]}
+            assert by_number[2]["native_stream_timing"] == original_timing
+            assert any("first_text_ns" in attempt.get("native_stream_timing", {}) for attempt in by_number.values())
         if corrected:
             [row] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
             result = json.loads(invoke(workspace, env, profile, "turn", "show", row["id"]).stdout)
@@ -1992,6 +2002,10 @@ def test_avui_fences_unconfirmed_darwin_native_stream(tmp_path, monkeypatch, fai
             saved = json.loads(invoke(workspace, env, profile, "turn", "show", row["id"]).stdout)
             assert saved["pending_provider_at"] == 2 and saved["native_effects_count"] == 0
             assert "pending_native_decision" not in saved and "pending_approval" not in saved
+            usage = json.loads(invoke(workspace, env, profile, "turn", "usage", row["id"], "--json").stdout)
+            timing = usage["native_stream_timing"]
+            assert timing["streams"] == 1 and timing["confirmed"] == 0
+            assert timing["first_content"] == {"measured": 0, "p50_ns": None, "p95_ns": None}
             assert file.read_text() == "BEFORE\n"
             if failure == "truncated":
                 peer.send(b"/resume-turn --retry-provider-at 2\r")

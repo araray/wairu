@@ -1571,6 +1571,7 @@ def _format_darwin_attempt_rows(records) -> Rows:
 
 
 def _format_darwin_observation(record) -> str:
+    from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING
     from wairu.sessions.journal import format_elapsed_us
     from wairu.sessions.provider_failure import format_provider_failure
 
@@ -1580,6 +1581,13 @@ def _format_darwin_observation(record) -> str:
     parts.append(record.get("outcome") or "phase usage")
     if (elapsed := record.get("elapsed_ns")) is not None:
         parts.append(format_elapsed_us(elapsed // 1000))
+    if stream := record.get("native_stream_timing") or record.get(NATIVE_STREAM_TIMING):
+        if not stream["confirmed"]:
+            parts.append("native stream unconfirmed")
+        else:
+            for key, label in (("first_text_ns", "first native text"), ("first_tool_fragment_ns", "first native tool fragment")):
+                if (timing := stream.get(key)) is not None:
+                    parts.append(f"{label} {format_elapsed_us(timing // 1000)}")
     if "prompt_tokens" in record or "completion_tokens" in record:
         parts.append(f"{_tokens(record.get('prompt_tokens'))} in / {_tokens(record.get('completion_tokens'))} out")
     if "total_tokens" in record and not {"prompt_tokens", "completion_tokens"} <= record.keys():
@@ -1642,6 +1650,17 @@ def darwin_turn_usage_rows(report) -> Rows:
     timing = report["model_request_timing"]
     if timing["measured"]:
         rows.append(("Darwin · model time", f"{format_elapsed_us(timing['sum_us'])} · {timing['measured']:,}/{total:,} measured"))
+    if streams := report.get("native_stream_timing"):
+        count = streams["streams"]
+        rows.append(("Darwin native streams", f"{streams['confirmed']:,}/{count:,} confirmed"))
+        for key, label in (("first_content", "First native decision payload"), ("first_text", "First native response text"),
+                           ("first_tool_fragment", "First native tool fragment")):
+            sample = streams[key]
+            detail = f"{sample['measured']:,}/{count:,} measured"
+            if sample["measured"]:
+                p50, p95 = (format_elapsed_us(sample[percentile] // 1000) for percentile in ("p50_ns", "p95_ns"))
+                detail = f"p50 {p50} · p95 {p95} · {detail}"
+            rows.append((label, detail))
     if wall := report.get("wall_timing"):
         rows.extend(_recorded_wall_timing_rows(wall))
     if transitions := report.get("request_transitions"):

@@ -1266,6 +1266,65 @@ async def test_mixed_usage_compares_closed_turns_with_matching_measurements(tmp_
     assert usage["total_coverage"] == usage["provider_reported_total_coverage"] == 1
 
 
+async def test_darwin_native_timing_reopens_with_coverage_and_keeps_visible_text_separate(tmp_path, monkeypatch):
+    from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.darwin_turn_usage import read_darwin_turn_usage
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.turn_comparison import read_turn_comparison
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+    route = FlyDarwinRoute("deepseek", "fixture", "0" * 64)
+
+    async def record(include_interruption):
+        writer = JournalWriter(journal, workspace, "owner", INTERACTIVE_DARWIN_RECORDING)
+        recording = DarwinRecording(writer)
+        await recording.open({"prompt": "private fixture"}, route, None)
+        attempts = recording.model_attempts()
+        first = await attempts.begin("deepseek", route.model, instance="deepseek", phase="think")
+        await attempts.finish(first, {"outcome": "completed", "elapsed_ns": 100_000_000, NATIVE_STREAM_TIMING: {
+            "version": 1, "confirmed": True, "first_tool_fragment_ns": 20_000_000,
+        }})
+        second = await attempts.begin("deepseek", route.model, instance="deepseek", phase="think")
+        await attempts.finish(second, {"outcome": "completed", "elapsed_ns": 100_000_000, NATIVE_STREAM_TIMING: {
+            "version": 1, "confirmed": True, "first_text_ns": 80_000_000,
+        }})
+        if include_interruption:
+            third = await attempts.begin("deepseek", route.model, instance="deepseek", phase="think")
+            await attempts.finish(third, {"outcome": "interrupted", "elapsed_ns": 100_000_000,
+                                          NATIVE_STREAM_TIMING: {"version": 1, "confirmed": False}})
+        await recording.complete({"response": "private fixture"})
+        return writer.id
+
+    full, partial = await record(False), await record(True)
+    report = read_darwin_turn_usage(journal, workspace, partial)
+    timing = report["native_stream_timing"]
+    assert timing["streams"] == 3 and timing["confirmed"] == 2
+    assert timing["first_content"] == {"measured": 2, "p50_ns": 20_000_000, "p95_ns": 80_000_000}
+    assert timing["first_text"]["measured"] == timing["first_tool_fragment"]["measured"] == 1
+    requests = read_darwin_turn_usage(journal, workspace, partial, attempts=True)["requests"]
+    for request in requests:
+        sample = request["native_stream_timing"]
+        assert sample["attempt"] == request["number"] and sample["sequence"] > request["request_sequence"]
+    assert not requests[0]["native_stream_timing"]["confirmed"]
+    assert "first_tool_fragment_ns" not in requests[0]["native_stream_timing"]
+    assert not valid_native_stream_timing(
+        {"version": 1, "attempt": 1, "confirmed": True, "first_text_ns": 100_000_001}, requests[-1],
+    )
+    rows = dict(await usage_rows(session(), f"turn {partial}"))
+    assert rows["First native decision payload"] == "p50 20.0 ms · p95 80.0 ms · 2/3 measured"
+    assert "First streamed text" not in rows and "private fixture" not in json.dumps(report)
+    compare = read_turn_comparison(journal, workspace, (full, partial))
+    assert compare["right"]["metrics"]["first_text_p50_ns"] == {"value": None, "measured": 0, "possible": 0}
+    assert compare["right"]["metrics"]["native_first_content_p50_ns"] == {
+        "value": 20_000_000, "measured": 2, "possible": 3,
+    }
+    assert "native_first_content_p50_ns" not in compare["deltas"]
+
+
 async def test_tool_profile_reports_closed_turns_and_links_slowest_receipt(tmp_path, monkeypatch):
     from typer.testing import CliRunner
 

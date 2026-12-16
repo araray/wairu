@@ -187,6 +187,10 @@ allow_tools=["read_file_lines"]
         status = json.loads(state.stdout)
         if mixed:
             assert status["native_decision_stream_bytes"] == 4096
+        if guarded_parent:
+            usage = json.loads(run("turn", "usage", turn, "--json").stdout)
+            stream = usage["native_stream_timing"]
+            assert stream["confirmed"] >= 1 and stream["first_tool_fragment"]["measured"] >= 1
         resume = ["--resume-turn", turn, "--output-format", "json"]
         if boundary in ("parent", "seat"):
             child = status["council_child"]

@@ -4,6 +4,7 @@ from collections import Counter
 from itertools import islice
 
 from wairu.sessions.darwin_attempts import FLY_ATTEMPTS, _attempt_fields, attempt_total_tokens
+from wairu.sessions.darwin_native_timing import native_stream_summary
 from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, load_darwin_turn_in
 from wairu.sessions.darwin_tool_receipts import DarwinToolHistory
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
@@ -167,6 +168,8 @@ def _request(recording, number, spending_state):
         record["resend_of"] = original
     if number in recording.input_preflights:
         record["local_input_refused"] = True
+    if number in recording.native_stream_timings:
+        record["native_stream_timing"] = recording.native_stream_timings[number]
     if spending_state is not None:
         record["spending_state"] = spending_state
     return record
@@ -183,6 +186,7 @@ def _summary(recording):
     totals = [attempt_total_tokens(row) for row in records
               if "total_tokens" in row or {"prompt_tokens", "completion_tokens"} <= row.keys()]
     coverage["total"] = len(totals)
+    streams = native_stream_summary(recording.native_stream_timings.values())
     return {
         "usage": recording.usage_summary(),
         "model_attempt_outcomes": dict(Counter(row["outcome"] for row in records)),
@@ -194,6 +198,7 @@ def _summary(recording):
         "model_request_timing": summarize_intervals(
             row["elapsed_ns"] // 1_000 if "elapsed_ns" in row else None for row in records
         ),
+        **({"native_stream_timing": streams} if streams else {}),
         "native_effects": [{"tool": tool, "state": state, "count": count}
                            for (tool, state), count in sorted(effects.items())],
     }

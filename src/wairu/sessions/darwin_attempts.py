@@ -5,6 +5,7 @@ import json
 import re
 from dataclasses import dataclass
 
+from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
 from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.provider_failure import valid_provider_failure
 from wairu.sessions.trace_provider import valid_native_input
@@ -183,6 +184,10 @@ class FlyDarwinAttempts:
             tokens = attempt_total_tokens(record)
             cost = attempt_budget_cost(fields)
             row = {**recent[-1], "outcome": "unconfirmed", **fields}
+            if (stream := record.get(NATIVE_STREAM_TIMING)) is not None:
+                timing = {**stream, "attempt": number}
+                if valid_native_stream_timing(timing, row):
+                    extra = {**(extra or {}), NATIVE_STREAM_TIMING: timing}
             if valid_native_input(estimate := record.get("native_input")):
                 extra = {**(extra or {}), NATIVE_INPUT: {"attempt": number, "estimate": estimate}}
             refusal = record.get("input_refusal")

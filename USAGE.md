@@ -9659,6 +9659,16 @@ When the headless host enforces a deadline or model attempt cap, a separate
 **Host stop** row shows the reason and the activity since the last observed
 update. Shareable trace exports include the same row and call numbers.
 
+When native decision streaming is enabled, `/usage turn TURN_ID` reports
+when the first nonblank response text or tool fragment reached Darwin's
+stream reader. The timer starts at host dispatch and includes any route
+wait. Only confirmed decisions contribute samples. An opened stream that
+ends unconfirmed contributes to coverage with timing unavailable. The
+per-attempt view keeps the timing tied to the original receipt after a
+restart. `/usage compare` compares the first native payload separately
+from Lite's first visible streamed text. Darwin buffers native decisions
+until verification and displays the final answer after the turn settles.
+
 Recorded turn usage also counts local tool outcomes by tool name and shows
 the turn's journal span. Request, approval, and effect timings show coverage,
 summed durations, and the longest measured interval. The wall-time breakdown

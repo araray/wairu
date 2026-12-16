@@ -34,6 +34,7 @@ from wairu.sessions.manager import AutonomousSession, SessionManager
 @pytest.mark.asyncio
 @pytest.mark.parametrize("conflicting_trailer", [False, True])
 async def test_native_decision_verifies_fragments_and_drains_the_usage_trailer(conflicting_trailer):
+    from wairu.sessions.darwin_native_timing import NativeDecisionTiming
     from wairu.sessions.darwin_stream import DarwinStop, _collect_native_decision
 
     def frame(delta, finish_reason=None):
@@ -44,24 +45,35 @@ async def test_native_decision_verifies_fragments_and_drains_the_usage_trailer(c
     consumed = []
 
     async def stream():
+        yield frame({"content": "  ", "reasoning_content": "private reasoning"})
         yield frame({"tool_calls": [{
             "index": 0, "id": "edit", "function": {"name": "patch_file", "arguments": '{"path":'},
         }]})
         yield frame({"tool_calls": [{"index": 0, "function": {"arguments": '"file.txt"}'}}]})
+        yield frame({"content": "Private provider text"})
         yield frame({}, "tool_calls")
         consumed.append(trailer)
         yield trailer
 
-    provider = SimpleNamespace(extract_delta_content=lambda _: "")
-    if conflicting_trailer:
-        with pytest.raises(DarwinStop, match="native_stream_unconfirmed"):
-            await _collect_native_decision(provider, stream(), None, 1024)
-    else:
-        reply = await _collect_native_decision(provider, stream(), None, 1024)
-        assert reply["usage"] == usage
-        [call] = reply["choices"][0]["message"]["tool_calls"]
-        assert call["id"] == "edit"
-        assert call["function"] == {"name": "patch_file", "arguments": '{"path":"file.txt"}'}
+    provider = SimpleNamespace(extract_delta_content=lambda chunk: (
+        chunk["choices"][0]["delta"].get("content", "") if chunk["choices"] else ""
+    ))
+    timing = NativeDecisionTiming(100)
+    with patch("wairu.sessions.darwin_native_timing.monotonic_ns", side_effect=[110, 130]) as clock:
+        if conflicting_trailer:
+            with pytest.raises(DarwinStop, match="native_stream_unconfirmed"):
+                await _collect_native_decision(provider, stream(), None, 1024, timing=timing)
+            assert timing.receipt(confirmed=False) == {"version": 1, "confirmed": False}
+        else:
+            reply = await _collect_native_decision(provider, stream(), None, 1024, timing=timing)
+            assert reply["usage"] == usage
+            [call] = reply["choices"][0]["message"]["tool_calls"]
+            assert call["id"] == "edit"
+            assert call["function"] == {"name": "patch_file", "arguments": '{"path":"file.txt"}'}
+            assert timing.receipt(confirmed=True) == {
+                "version": 1, "confirmed": True, "first_text_ns": 30, "first_tool_fragment_ns": 10,
+            }
+        assert clock.call_count == 2
     assert consumed == [trailer]
 
 

@@ -58,6 +58,7 @@ from wairu.sessions.darwin_attempts import (
     attempt_has_token_counts,
     attempt_total_tokens,
 )
+from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, NativeDecisionTiming
 from wairu.sessions.darwin_response import reply_choice
 from wairu.sessions.hooks import HookRunner, check_pre_tool_hook, observe_post_tool_hook
 from wairu.sessions.tool_outcomes import (
@@ -219,7 +220,7 @@ def supports_native_decision_stream(client: Any, provider: Any, model: str) -> b
 
 
 async def _collect_native_decision(provider: Any, stream: AsyncIterator, observation: Any, byte_limit: int,
-                                   *, guarded=False, progress=None) -> dict:
+                                   *, guarded=False, progress=None, timing=None) -> dict:
     """Drain and verify a native stream before exposing a decision to Darwin."""
     from llmcore.routing.reservations import SpendError, reported_token_counts
     from llmcore.sessions.completion import NativeStreamEvidence, StreamCompletionUnconfirmed
@@ -241,13 +242,16 @@ async def _collect_native_decision(provider: Any, stream: AsyncIterator, observa
                     evidence.observe(chunk, text, reported_usage=counts is not None)
                     if evidence.invalid:
                         raise StreamCompletionUnconfirmed("Invalid stream frame")
+                    fragments = ()
                     if choices := chunk.get("choices"):
                         delta = choices[0].get("delta") or {}
-                        if fragments := delta.get("tool_calls"):
+                        if fragments := delta.get("tool_calls") or ():
                             size += len(json.dumps(fragments, ensure_ascii=False).encode("utf-8"))
                     size += len(text.encode("utf-8"))
                     if size > byte_limit:
                         raise StreamCompletionUnconfirmed("Native decision exceeds its byte limit")
+                    if timing is not None:
+                        timing.observe(text, fragments)
                     if progress is not None:
                         progress()
                     if text:
@@ -392,6 +396,7 @@ class _MeteredDarwinProvider:
         started = monotonic_ns()
         response = None
         failure = None
+        timing = None
         async with self._usage.live_phase(number) as progress:
             try:
                 if self._request is None and not input_options:
@@ -403,10 +408,14 @@ class _MeteredDarwinProvider:
                         self._provider, schedule=None, model=model, instance=self._instance,
                         observations=self._request, **input_options, **wire_kwargs,
                     )
-                response = reply if native_budget is None else await _collect_native_decision(
-                    self._provider, reply, self._request.latest if self._request is not None else None,
-                    native_budget, progress=progress,
-                )
+                if native_budget is None:
+                    response = reply
+                else:
+                    timing = NativeDecisionTiming(started)
+                    response = await _collect_native_decision(
+                        self._provider, reply, self._request.latest if self._request is not None else None,
+                        native_budget, progress=progress, timing=timing,
+                    )
                 if self._phase in {"think", "think.activity", "finalize"} and isinstance(response, dict):
                     self._usage.answer_truncated = reply_choice(response).get("finish_reason") == "length"
                 return response
@@ -421,6 +430,8 @@ class _MeteredDarwinProvider:
                     record = self._usage.observe(provider_name, model, response, instance=self._instance,
                                                  phase=self._phase.replace(".", "_"), elapsed_ns=monotonic_ns() - started, failure=failure,
                                                  usage_currency=getattr(self._provider, "usage_cost_currency", None))
+                    if timing is not None:
+                        record[NATIVE_STREAM_TIMING] = timing.receipt(confirmed=response is not None and failure is None)
                     if self._native_input is not None:
                         record["native_input"] = self._native_input
                     if checkpoint is not None:
@@ -533,6 +544,7 @@ class _MeteredDarwinProvider:
         failure = None
         response = None
         rejected = False
+        timing = None
         async with self._usage.live_phase(binding["number"]) as progress:
             try:
                 reply = await call_provider(adapter, schedule=spend.schedule, model=model, instance=instance,
@@ -540,9 +552,10 @@ class _MeteredDarwinProvider:
                                             guarded_attempt=spend.attempt(binding, read_native_input=self._single_exchange_input),
                                             **input_options, **wire)
                 if native_budget is not None:
+                    timing = NativeDecisionTiming(started)
                     await _collect_native_decision(
                         adapter, reply, self._request.latest if self._request is not None else None, native_budget,
-                        guarded=True, progress=progress,
+                        guarded=True, progress=progress, timing=timing,
                     )
                 response, _ = await spend.confirmed(binding, recover=False)
             except BaseException as exc:
@@ -557,7 +570,7 @@ class _MeteredDarwinProvider:
                 raise
             finally:
                 await self._finish_guarded(checkpoint, binding, response, kwargs, failure=failure,
-                                           elapsed=monotonic_ns() - started, rejected=rejected)
+                                           elapsed=monotonic_ns() - started, rejected=rejected, timing=timing)
         return response
 
     @staticmethod
@@ -585,7 +598,7 @@ class _MeteredDarwinProvider:
                 raise DarwinStop("native_stream_unconfirmed", "The saved native decision reached its output limit.")
 
     async def _finish_guarded(self, checkpoint, binding, response, kwargs, *, recovering=False, failure=None, elapsed=0,
-                              rejected=False, native_input=None):
+                              rejected=False, native_input=None, timing=None):
         from wairu.sessions.darwin_parent_spending import PARENT_REJECTION
 
         spend = self._usage.parent_spend
@@ -605,6 +618,8 @@ class _MeteredDarwinProvider:
         provider, instance, model = spend.route(binding)
         record = self._usage.observe(provider, model, response, instance=instance,
                                      phase=self._phase.replace(".", "_"), elapsed_ns=elapsed, failure=failure)
+        if timing is not None:
+            record[NATIVE_STREAM_TIMING] = timing.receipt(confirmed=response is not None and failure is None)
         if "input_refusal" in record:
             guard = partial(spend.check_input_refusal, binding)
         estimate = native_input if recovering else self._native_input

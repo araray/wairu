@@ -22,6 +22,8 @@ _METRICS = (
     ("tool_wall_us", "Tool effect wall time", "us"),
     ("first_text_p50_ns", "First streamed text p50", "ns"),
     ("first_text_p95_ns", "First streamed text p95", "ns"),
+    ("native_first_content_p50_ns", "First native decision payload p50", "ns"),
+    ("native_first_content_p95_ns", "First native decision payload p95", "ns"),
     ("provider_input_tokens", "Provider input tokens", "tokens"),
     ("peak_provider_input_tokens", "Peak input per request", "tokens"),
     ("provider_output_tokens", "Provider output tokens", "tokens"),
@@ -318,6 +320,7 @@ def _wall_metrics(wall):
 
 def _darwin_observation_in(db, journal, workspace, parent, turn_id):
     from wairu.sessions.darwin_attempts import attempt_has_token_counts
+    from wairu.sessions.darwin_native_timing import native_stream_summary
     from wairu.sessions.darwin_parent_spending import parent_usage_in
     from wairu.sessions.darwin_recording import load_darwin_turn_in
     from wairu.sessions.darwin_turn_usage import (
@@ -347,6 +350,11 @@ def _darwin_observation_in(db, journal, workspace, parent, turn_id):
         **_token_samples(attempts.values(), attempts.values(), len(attempts)),
         **_spending_samples(spending),
     )
+    if streams := native_stream_summary(turn.native_stream_timings.values()):
+        first = streams["first_content"]
+        for percentile in ("p50", "p95"):
+            key = f"{percentile}_ns"
+            metrics[f"native_first_content_{key}"] = _sample(first[key], first["measured"], streams["streams"])
     route = FlyDarwinRoute.from_extra(turn.opening)
     check = (turn.completed or {}).get("required_check")
     verification = {key: check[key] for key in ("status", "exit_code", "test_summary_conflicts") if key in check} if check else None
@@ -381,6 +389,8 @@ def turn_usage_observation(report):
         **_wall_metrics(wall),
         "first_text_p50_ns": _sample(first["p50_ns"], first["measured"], first["requests"]),
         "first_text_p95_ns": _sample(first["p95_ns"], first["measured"], first["requests"]),
+        "native_first_content_p50_ns": _sample(None, 0, 0),
+        "native_first_content_p95_ns": _sample(None, 0, 0),
         **_token_samples(reported, usage, possible),
         **_spending_samples(report["spending"]),
     }
