@@ -3,6 +3,8 @@ from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_draft_checks import _profile_diagnostic_streams, _valid_profile_diagnostics
 from wairu.sessions.swarm_diagnostic_source import (
     collect_diagnostic_source,
+    diagnostic_source_size,
+    fit_profile_source_excerpts,
     valid_diagnostic_source,
 )
 from wairu.sessions.swarm_worktrees import WorkerCheckout
@@ -42,6 +44,28 @@ def test_profile_streams_share_a_small_budget_and_respect_tail_only_checks():
     assert sum(len(item.get("stderr", "").encode()) for item in previews) <= 128
     assert all(preview["stderr"].endswith(f"-end-{i}") and preview["stderr_truncated"]
                and "start" not in preview["stderr"] for i, preview in enumerate(previews[1:-1]))
+
+
+def test_profile_source_budget_keeps_both_focus_lines_before_expanding_context():
+    revision = byte_revision(b"first\nsecond\nthird\n")
+    first, second = (
+        {"path": "source.py", "revision": revision, "line": line, "offset": 1,
+         "lines": ["1|first", "2|second", "3|third"]}
+        for line in (1, 2)
+    )
+    focus_first = {**first, "lines": ["1|first"]}
+    focus_second = {**second, "offset": 2, "lines": ["2|second"]}
+    allowance = diagnostic_source_size([focus_first, focus_second])
+    assert fit_profile_source_excerpts([[first], [second]], allowance) == [[focus_first], [focus_second]]
+
+    checks = [{"name": "lint", "state": "failed", "exit_code": 1}, {"name": "test", "state": "failed", "exit_code": 2}]
+    output = {**checks[0], "checks": checks, "source_excerpts": [focus_first],
+              "additional_diagnostics": [{"name": "test", "source_excerpts": [focus_second]}]}
+    assert _valid_profile_diagnostics(output, "@all", ["lint", "test"], 128, allowance)
+    assert not _valid_profile_diagnostics(output, "@all", ["lint", "test"], 128, allowance - 1)
+    assert not _valid_profile_diagnostics(output, "@all", ["lint", "test"], 128)
+    legacy = {key: value for key, value in output.items() if key != "additional_diagnostics"}
+    assert _valid_profile_diagnostics(legacy, "@all", ["lint", "test"], 128)
 
 
 def test_new_profiles_pin_default_source_excerpts_and_keep_legacy_profiles(tmp_path):

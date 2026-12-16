@@ -3,6 +3,7 @@
 import os
 import re
 import stat
+from itertools import zip_longest
 from pathlib import Path
 
 from wairu.plugins.line_reader import LINE_BREAK_RE
@@ -71,9 +72,8 @@ def _quote(path, revision, line, text, radius, existing, limit):
         first, last = max(1, line - surrounding), min(len(rows), line + surrounding)
         excerpt = {"path": path, "revision": revision, "line": line, "offset": first,
                    "lines": [f"{index}|{rows[index - 1]}" for index in range(first, last + 1)]}
-        rendered = json_line({"source_excerpts": [*existing, excerpt]})
         unescaped = "\n".join([path, *excerpt["lines"]])
-        if len(rendered.encode()) <= limit and redact_known_secrets(unescaped) == unescaped:
+        if diagnostic_source_size([*existing, excerpt]) <= limit and redact_known_secrets(unescaped) == unescaped:
             return excerpt
     return None
 
@@ -122,4 +122,40 @@ def valid_diagnostic_source(excerpts):
                 or any(not isinstance(row, str) or not row.startswith(f"{index}|") or LINE_BREAK_RE.search(row)
                        for index, row in enumerate(rows, start=first))):
             return False
-    return len(json_line({"source_excerpts": excerpts}).encode()) <= MAX_DIAGNOSTIC_SOURCE_BYTES
+    return diagnostic_source_size(excerpts) <= MAX_DIAGNOSTIC_SOURCE_BYTES
+
+
+def diagnostic_source_size(excerpts):
+    return len(json_line({"source_excerpts": excerpts}).encode())
+
+
+def fit_profile_source_excerpts(groups, allowance):
+    """Admit each check's focus lines before spending the remaining bytes on context."""
+    if not any(groups) or diagnostic_source_size([excerpt for group in groups for excerpt in group]) <= allowance:
+        return groups
+
+    fitted = [[] for _ in groups]
+    accepted = []
+    used = diagnostic_source_size([])
+    first = next(check for check, group in enumerate(groups) if group)
+    for candidates in zip_longest(*groups):
+        offers = []
+        for check, excerpt in enumerate(candidates):
+            if excerpt is not None:
+                line = excerpt["line"]
+                focus = {**excerpt, "offset": line, "lines": [excerpt["lines"][line - excerpt["offset"]]]}
+                offers.append((len(json_line(focus).encode()), check, focus, excerpt))
+        for size, check, focus, excerpt in sorted(offers, key=lambda row: (row[1] != first, row[0])):
+            separator = 1 if accepted else 0
+            cost = size + separator
+            if used + cost <= allowance:
+                accepted.append((check, len(fitted[check]), excerpt, size))
+                fitted[check].append(focus)
+                used += cost
+
+    for check, index, excerpt, focus_size in accepted:
+        extra = len(json_line(excerpt).encode()) - focus_size
+        if used + extra <= allowance:
+            fitted[check][index] = excerpt
+            used += extra
+    return fitted

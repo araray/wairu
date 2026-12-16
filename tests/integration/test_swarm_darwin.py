@@ -1681,7 +1681,9 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
         f"with Path({str(counter)!r}).open('a') as output:\n    output.write(text + '\\n')\n"
         + ("if text == 'incomplete':\n    print('source.txt:1: expected verified', flush=True)\n    time.sleep(30)\n"
            if timed_out else "")
-        + "if text != 'verified':\n    print('Expected the text verified.')\n    raise SystemExit(9)\n"
+        + "if text != 'verified':\n    print('Expected the text verified.')\n"
+        + ("    print('source.txt:1: candidate failure')\n" if multiple_checks else "")
+        + "    raise SystemExit(9)\n"
     )
     argv = json.dumps([sys.executable, "-B", "-c", verifier])
     profile = tmp_path / "verifier.toml"
@@ -1693,7 +1695,9 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
             "from pathlib import Path\n"
             "text = Path('source.txt').read_text()\n"
             f"with Path({str(second_counter)!r}).open('a') as output: output.write(text)\n"
-            "assert text == 'verified\\n', 'Acceptance expects the verified line and trailing newline.'\n"
+            "if text != 'verified\\n':\n"
+            "    print('source.txt:1: Acceptance expects the verified line and trailing newline.')\n"
+            "    raise SystemExit(2)\n"
         )
         profile_text += '[[checks]]\nname="acceptance"\ntimeout_seconds=10\n'
         profile_text += f"argv={json.dumps([sys.executable, '-B', '-c', acceptance])}\n"
@@ -1732,6 +1736,7 @@ def test_checked_darwin_writer_repairs_with_saved_feedback_and_publishes_deliver
                     assert "The selected verifier still fails" in text and "Expected the text verified." in text
                 if multiple_checks:
                     assert '"additional_diagnostics"' in text and '"name": "acceptance"' in text
+                    assert '"name": "acceptance", "source_excerpts":' in text and '1|incomplete' in text
                     assert "Acceptance expects the verified line and trailing newline." in text
                 if phase == 6:
                     assert not wire.get("tools")

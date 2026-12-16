@@ -14,6 +14,8 @@ from wairu.sessions.signals import GOAL_COMPLETE, NEEDS_ESCALATION
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_diagnostic_source import (
     collect_diagnostic_source,
+    diagnostic_source_size,
+    fit_profile_source_excerpts,
     valid_diagnostic_source,
 )
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, _valid_checkpoint
@@ -25,6 +27,7 @@ from wairu.sessions.worktree_verifiers import (
     DEFAULT_DIAGNOSTIC_BYTES,
     DIAGNOSTIC_STREAMS,
     DIAGNOSTIC_STREAM_FIELDS,
+    MAX_DIAGNOSTIC_SOURCE_BYTES,
     MAX_VERIFIER_TIMEOUT_SECONDS,
     VERIFIER_EXIT_FAILURES,
     VERIFIER_FAILURE_STATES,
@@ -97,7 +100,7 @@ def _valid_summary_conflicts(check):
     return "test_summary_conflicts" not in check
 
 
-def _valid_profile_diagnostics(output, selection, names, diagnostic_bytes):
+def _valid_profile_diagnostics(output, selection, names, diagnostic_bytes, source_bytes=None):
     if selection != ALL_DRAFT_CHECKS:
         return names is None and not ({"checks", "additional_diagnostics"} & output.keys())
     checks = output.get("checks")
@@ -107,14 +110,23 @@ def _valid_profile_diagnostics(output, selection, names, diagnostic_bytes):
     fields = ("state", "exit_code", "test_summary_conflicts")
     if any(output.get(field) != principal.get(field) for field in fields):
         return False
-    if "additional_diagnostics" not in output:
-        return True
-    diagnostics = output["additional_diagnostics"]
-    if not isinstance(diagnostics, list) or not 1 <= len(diagnostics) < len(checks) or any(
+    if source_bytes is not None and (type(source_bytes) is not int or not 0 <= source_bytes <= MAX_DIAGNOSTIC_SOURCE_BYTES):
+        return False
+    diagnostics = output.get("additional_diagnostics", [])
+    if not isinstance(diagnostics, list) or len(diagnostics) >= len(checks):
+        return False
+    if "additional_diagnostics" in output and not diagnostics:
+        return False
+    states = {row["name"]: row["state"] for row in checks}
+    if any(
         not isinstance(row, dict) or not isinstance(row.get("name"), str)
-        or row.keys() - {"name"} - DIAGNOSTIC_STREAM_FIELDS
+        or row.keys() - {"name", "source_excerpts"} - DIAGNOSTIC_STREAM_FIELDS
         or not valid_verifier_diagnostic_streams(row, diagnostic_bytes=diagnostic_bytes)
-        or not any(row.get(stream) for stream in DIAGNOSTIC_STREAMS)
+        or not (row.get("source_excerpts") or any(row.get(stream) for stream in DIAGNOSTIC_STREAMS))
+        or ("source_excerpts" in row and (
+            source_bytes is None or states.get(row["name"]) not in VERIFIER_FAILURE_STATES
+            or not valid_diagnostic_source(row["source_excerpts"])
+        ))
         for row in diagnostics
     ):
         return False
@@ -122,8 +134,16 @@ def _valid_profile_diagnostics(output, selection, names, diagnostic_bytes):
     if seen != [row["name"] for row in checks
                 if row is not principal and row["state"] != "passed" and row["name"] in seen]:
         return False
+    if "source_excerpts" in output and (
+        principal["state"] not in VERIFIER_FAILURE_STATES or not valid_diagnostic_source(output["source_excerpts"])
+    ):
+        return False
+    details = (output, *diagnostics)
+    excerpts = [excerpt for row in details for excerpt in row.get("source_excerpts", ())]
+    if excerpts and source_bytes is not None and diagnostic_source_size(excerpts) > source_bytes:
+        return False
     return valid_verifier_diagnostic_streams(output, diagnostic_bytes=diagnostic_bytes) and all(
-        sum(len(row.get(stream, "").encode()) for row in (output, *diagnostics)) <= diagnostic_bytes
+        sum(len(row.get(stream, "").encode()) for row in details) <= diagnostic_bytes
         for stream in DIAGNOSTIC_STREAMS
     )
 
@@ -156,7 +176,9 @@ def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=Fals
     run_id = _run_id(turn_id, step)
     row = db.execute("""SELECT admitted.body, admitted.digest, json_extract(settled.body,'$.state') AS state,
                admitted.at AS admitted_at, settled.at AS settled_at,
-               CASE WHEN ? THEN json_array_length(settled.body,'$.source_excerpts') END AS excerpt_count,
+               CASE WHEN ? THEN COALESCE(json_array_length(settled.body,'$.source_excerpts'), 0) +
+                   (SELECT COALESCE(SUM(json_array_length(value,'$.source_excerpts')), 0)
+                      FROM json_each(settled.body,'$.additional_diagnostics')) END AS excerpt_count,
                CASE WHEN ? THEN settled.body END AS settlement, settled.digest AS settlement_digest
         FROM streams s JOIN events admitted ON admitted.stream=s.id AND admitted.seq=1
         LEFT JOIN events settled ON settled.stream=s.id AND settled.seq=2 AND settled.kind='draft_check.settled'
@@ -193,6 +215,7 @@ def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=Fals
                         or not _valid_profile_diagnostics(
                             diagnostics, source["check"], admitted.get("profile_checks"),
                             admitted.get("diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES),
+                            admitted.get("diagnostic_source_bytes"),
                         )
                         or (diagnostics["exit_code"] is not None and type(diagnostics["exit_code"]) is not int)
                         or not _valid_summary_conflicts(diagnostics)
@@ -655,10 +678,12 @@ def _check_round(turn, step, calls, *, historical=False, edits=()):
                     (run_id, worker.workspace, turn.id, _CATEGORY),
                 ).fetchone() else []
             names = [check["name"] for check in run["profile_checks"]] if "profile_checks" in run else None
+            source_bytes = run["diagnostic_source_bytes"] if names is not None else None
             if saved:
                 admitted = saved[0]["body"]
                 if (any(admitted[key] != value for key, value in request.items())
                         or admitted.get("diagnostic_bytes") != run.get("diagnostic_bytes")
+                        or ("diagnostic_source_bytes" in admitted and admitted["diagnostic_source_bytes"] != source_bytes)
                         or admitted.get("profile_checks") != names
                         or manager._ref(ref) != admitted["head"]
                         or (not historical and admitted["checkpoint"] != manager.worker_checkpoint(binding))):
@@ -666,6 +691,7 @@ def _check_round(turn, step, calls, *, historical=False, edits=()):
                 output = saved[1]["body"] if len(saved) == 2 else {"state": "unconfirmed", "exit_code": None}
                 if len(saved) == 2 and not _valid_profile_diagnostics(
                     output, source["check"], names, run.get("diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES),
+                    admitted.get("diagnostic_source_bytes"),
                 ):
                     raise ValueError("Saved draft diagnostics differ from the admitted profile")
                 return _feedback(source, run_id, admitted["head"], output, base=base)
@@ -696,6 +722,7 @@ def _check_round(turn, step, calls, *, historical=False, edits=()):
                 expected_tail=0, command="admit", kind="draft_check.admitted",
                 body={**request, "checkpoint": checkpoint, "head": head, "worker_generation": worker.generation,
                       **({"profile_checks": names} if names is not None else {}),
+                      **({"diagnostic_source_bytes": source_bytes} if source_bytes is not None else {}),
                       **({"diagnostic_bytes": run["diagnostic_bytes"]} if "diagnostic_bytes" in run else {})},
                 before_insert=authorize,
             )
@@ -751,8 +778,14 @@ def _run_draft_verifier(manager, checkout, head, run, edits):
     fields = {"state", "exit_code"}
     if principal["state"] == "passed":
         return {**{key: principal[key] for key in fields}, "checks": stages}
-    fields |= {"source_excerpts", "timeout_seconds", "test_summary_conflicts"}
+    fields |= {"timeout_seconds", "test_summary_conflicts"}
     previews = _profile_diagnostic_streams(outputs, run["profile_checks"], run["diagnostic_bytes"])
+    groups = fit_profile_source_excerpts(
+        [result.get("source_excerpts", []) for result in outputs], run["diagnostic_source_bytes"],
+    )
+    for preview, excerpts in zip(previews, groups, strict=True):
+        if excerpts:
+            preview["source_excerpts"] = excerpts
     position = outputs.index(principal)
     additional = [{"name": stage["name"], **preview} for i, (stage, preview) in enumerate(zip(stages, previews, strict=True))
                   if i != position and preview]
@@ -791,7 +824,7 @@ def _feedback(source, run_id, head, output, *, base=False):
                 guidance += f" The main diagnostic is from {failure['name']}. Other diagnostics identify their check by name."
             else:
                 guidance += f" The detailed diagnostic is from {failure['name']}."
-    if output.get("source_excerpts"):
+    if output.get("source_excerpts") or any(row.get("source_excerpts") for row in output.get("additional_diagnostics", ())):
         guidance += " The numbered source excerpts match the checked file revisions."
     return {"check": source["check"], "run": run_id, "draft_commit": head, **output,
             "guidance": guidance}

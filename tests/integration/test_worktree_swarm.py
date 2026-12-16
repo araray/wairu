@@ -6367,13 +6367,20 @@ def test_worktree_recovers_a_timed_out_draft_without_resending_to_the_writer(tmp
         assert (origin / "source.txt").read_text() == "original\n"
 
 
-@pytest.mark.parametrize("selection", ["explicit", "profile-default", "masked", "multi-failure"])
+@pytest.mark.parametrize("selection", ["explicit", "profile-default", "masked", "multi-failure", "multi-source"])
 def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(tmp_path, selection):
     from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.handoff_summary import json_line
+    from wairu.sessions.session_redaction import redact_receipt_payload
 
     origin = tmp_path / "origin"
     origin.mkdir()
-    (origin / "source.txt").write_text("original\n")
+    with_source = selection == "multi-source"
+    context_line = "validation context for the second check"
+    suffix = f"\n{context_line}\n" if with_source else "\n"
+    final_text = "verified" + suffix
+    (origin / "source.txt").write_text("original" + suffix)
     fixture.git(origin, "init", "-q", "-b", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
@@ -6381,7 +6388,7 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
     check_log = tmp_path / "checks.log"
     profile_default = selection != "explicit"
     masked = selection == "masked"
-    multiple = selection == "multi-failure"
+    multiple = selection in {"multi-failure", "multi-source"}
     failure_state = "inconsistent" if masked else "failed"
     checks = {
         "smoke": "Path('test-cache').write_text('a local build artifact')",
@@ -6390,18 +6397,19 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
             + ("if Path('source.txt').read_text() != 'verified\\n':\n"
                "    print('expected verified', file=__import__('sys').stderr)\n"
                "    print('============== 1 failed in 0.02s ==============')\n"
-               if masked else "assert Path('source.txt').read_text() == 'verified\\n', 'expected verified'")
+               if masked else f"assert Path('source.txt').read_text() == {final_text!r}, 'expected verified'")
         ),
     }
     if multiple:
         checks = {
             name: (
-                "if Path('source.txt').read_text() != 'verified\\n':\n"
-                f"    print({name + ' start'!r} + 'é' * 384 + {name + ' end'!r}, file=__import__('sys').stderr)\n"
+                f"if Path('source.txt').read_text() != {final_text!r}:\n"
+                + (f"    print('source.txt:{line}: {name} failure', file=__import__('sys').stderr)\n" if with_source else "")
+                + f"    print({name + ' start'!r} + 'é' * 384 + {name + ' end'!r}, file=__import__('sys').stderr)\n"
                 "    raise SystemExit(3)\n"
                 + body
             )
-            for name, body in checks.items()
+            for line, (name, body) in enumerate(checks.items(), start=1)
         }
     entries = ["version=1"]
     if profile_default:
@@ -6415,6 +6423,8 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
         entries.extend(("[[checks]]", f'name="{name}"', "timeout_seconds=10"))
         if multiple:
             entries.append("diagnostic_bytes=256")
+        if with_source:
+            entries.append("diagnostic_source_bytes=370")
         entries.append(f"argv={json.dumps([sys.executable, '-B', '-c', script])}")
     profile.write_text("\n".join(entries) + "\n")
 
@@ -6439,8 +6449,20 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
                         assert second["name"] == "acceptance"
                         assert evidence["stderr_truncated"] is True and second["stderr_truncated"] is True
                         assert len(evidence["stderr"].encode()) + len(second["stderr"].encode()) <= 256
-                        assert "smoke start" in evidence["stderr"] and "smoke end" in evidence["stderr"]
-                        assert "acceptance start" in second["stderr"] and "acceptance end" in second["stderr"]
+                        assert "smoke end" in evidence["stderr"] and "acceptance end" in second["stderr"]
+                        if with_source:
+                            [primary_source] = evidence["source_excerpts"]
+                            assert "source_excerpts" in second, "The acceptance check lost its verified source excerpt"
+                            [secondary_source] = second["source_excerpts"]
+                            excerpts = [primary_source, secondary_source]
+                            assert [row["line"] for row in excerpts] == [1, 2]
+                            assert all(row["path"] == "source.txt" and
+                                       row["revision"] == byte_revision(("partial" + suffix).encode()) for row in excerpts)
+                            assert "1|partial" in primary_source["lines"]
+                            assert f"2|{context_line}" in secondary_source["lines"]
+                            assert len(json_line({"source_excerpts": excerpts}).encode()) <= 370
+                        else:
+                            assert "smoke start" in evidence["stderr"] and "acceptance start" in second["stderr"]
                     else:
                         assert "expected verified" in evidence["stderr"]
                     if masked:
@@ -6455,6 +6477,8 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
                 }
             if multiple:
                 assert "smoke end" in messages[-1]["content"] and "acceptance end" in messages[-1]["content"]
+                if with_source and self.after_recovery:
+                    assert '"name": "acceptance", "source_excerpts":' in messages[-1]["content"]
             else:
                 assert "expected verified" in messages[-1]["content"]
             return "read", "read_file_lines", {"path": "source.txt"}
@@ -6498,7 +6522,13 @@ def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(
             receipt = run("swarm", "receipt", first["batch_id"], recovery["turn_id"],
                           str(recovery["edit_receipt"]), "--json", "--output")
             saved = json.loads(receipt["output"]["text"])["draft_check"]
-            assert saved["additional_diagnostics"] == [second] and "smoke end" in saved["stderr"]
+            assert saved["additional_diagnostics"] == [redact_receipt_payload(second)] and "smoke end" in saved["stderr"]
+            if with_source:
+                assert second["source_excerpts"][0]["line"] == 2
+                timeline = run("swarm", "timeline", first["batch_id"], "--member", "1")
+                [item] = [row for row in timeline["worker_events"]
+                          if row.get("draft_check", {}).get("run") == recovery["check"]["run"]]
+                assert item["draft_check_source_excerpts"] == 2
         script.after_recovery = True
         repaired = launch(recovery["worktree"]["assignment"])
         [member] = repaired["members"]

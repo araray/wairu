@@ -11456,7 +11456,9 @@ turn and edit receipts.
 With `--draft-check "1=@all"`, the worker gets the outcomes of the
 full pinned profile and named output from the nonpassing checks.
 The profile shares its largest `diagnostic_bytes` allowance across
-those checks for each stream. Use the edit's saved receipt or
+those checks for each stream. Numbered excerpts from the exact checked
+edit share the profile's largest `diagnostic_source_bytes` allowance.
+Use the edit's saved receipt or
 `swarm recover-draft BATCH MEMBER --output` to inspect the diagnostics.
 
 `wairu swarm result BATCH MEMBER` and the AVUI result view show the passing

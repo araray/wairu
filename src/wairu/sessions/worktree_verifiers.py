@@ -429,6 +429,7 @@ def _profile_check(manifest, name):
             "name": name,
             "profile_checks": checks,
             "diagnostic_bytes": max(check.get("diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES) for check in checks),
+            "diagnostic_source_bytes": max(check.get("diagnostic_source_bytes", 0) for check in checks),
         }
     check = next((item for item in profile["checks"] if item["name"] == name), None)
     if check is None:
