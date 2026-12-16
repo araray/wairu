@@ -1732,6 +1732,7 @@ async def _run_headless(
                     DARWIN_HEADLESS_SWARM_STREAM_VERSION, DARWIN_HEADLESS_SWARM_VERSION,
                 )
                 from wairu.sessions.darwin_retry import headless_stream_retry_limit
+                from wairu.sessions.darwin_source_history import source_history_enabled
                 from wairu.sessions.darwin_stream import reflection_context_enabled, supports_native_decision_stream
                 from wairu.sessions.patch_undo import reviewed_file_undo_bytes
 
@@ -1751,6 +1752,10 @@ async def _run_headless(
                     enabled = recorded_config.setdefault(setting, effect_recovery)
                     if type(enabled) is not bool or (enabled and not effect_recovery):
                         raise ValueError(f"{setting} requires a boolean and a supporting Darwin runtime.")
+                recorded_config["retire_stale_tool_sources"] = (
+                    source_history_enabled(recorded_config, CognitiveCycle)
+                    and recorded_config["headless_observe_file_edits"]
+                )
                 grouped = recorded_config.setdefault("headless_grouped_patches", recorded_config["headless_observe_file_edits"])
                 if type(grouped) is not bool or (grouped and not recorded_config["headless_observe_file_edits"]):
                     raise ValueError("headless_grouped_patches requires a boolean and headless_observe_file_edits.")

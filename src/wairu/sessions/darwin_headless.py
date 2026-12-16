@@ -303,6 +303,7 @@ async def run_headless_darwin_turn(
     ) if source is not None)
     effects = attempts = approvals = act_resume = decision_resume = observe_resume = edit_gate = steering = None
     read_observation = None
+    source_history = None
     correct_read_prefixes = False
     correct_edit_prefixes = False
     policy_shell_review = False
@@ -358,6 +359,7 @@ async def run_headless_darwin_turn(
         ], **({"edit_path_correction": 1} if correct_edit_prefixes else {}),
            **({"edit_observation": 1} if observe_file_edits else {}),
            **({"read_observation_bytes": read_observation_bytes} if read_observation_bytes else {}),
+           **({"retire_stale_tool_sources": True} if darwin_config.get("retire_stale_tool_sources") is True else {}),
            **({"reflect_initial_context": True} if reflect_context else {}),
            **({"policy_shell_observation": 1} if policy_shell_review else {}),
            **({"swarm_scope": recording.opening["swarm_scope"]} if swarm is not None else {}),
@@ -368,6 +370,12 @@ async def run_headless_darwin_turn(
             raise ValueError("The recorded Darwin tool catalog or engine configuration changed.")
         checkpoint_limits = snapshot_limits(darwin_config)
         cycle = cognitive_cycle_of(manager)
+        if darwin_config.get("retire_stale_tool_sources") is True:
+            from wairu.sessions.darwin_source_history import DarwinSourceHistory
+
+            if not callable(getattr(cycle, "with_history_summary_projection", None)):
+                raise DarwinUnavailable("The installed llmcore cannot project this recorded Darwin source history.")
+            source_history = DarwinSourceHistory(recording, tools, checkpoint_limits["max_iterations"])
         supports_observe_resume = (interactive is not None or policy_effect_review or read_observation_bytes > 0) and getattr(
             cycle, "supports_observe_resume", False,
         ) is True
@@ -772,6 +780,7 @@ async def run_headless_darwin_turn(
             await recording.checkpoint(session_id=session_id, extra={
                 "state": snapshot, "iteration": iteration, "tool_calls": list(executed),
                 "final_ready": final_ready,
+                **(source_history.observe(state) if source_history is not None else {}),
                 **({"answer_truncated": usage.answer_truncated} if final_ready and response_contract else {}),
                 **({"pending_approval": None} if approvals is not None and approvals.pending else {}),
                 **({"pending_native_decision": None} if approvals is not None and approvals.decision else {}),
@@ -866,6 +875,7 @@ async def run_headless_darwin_turn(
                 decision_resume=decision_resume,
                 observe_resume=observe_resume,
                 reflect_initial_context=reflect_context,
+                **({"history_summary_projection": source_history.project} if source_history is not None else {}),
             )))
             finished = bool(response_contract and earlier.get("final_ready")
                             and (required_check is None or earlier.get("terminal_verified")))

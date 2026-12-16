@@ -2449,6 +2449,134 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
             """, (turn,)).fetchall() == [(attempt,)]
 
 
+@pytest.mark.parametrize("surface", ["headless", "interactive"])
+def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_path, monkeypatch, surface):
+    interactive = surface == "interactive"
+    if interactive:
+        pytest.importorskip("avui")
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+        from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    edited, neighbor = workspace / "candidate.txt", workspace / "neighbor.txt"
+    old, new, other = "ORIGINAL-NUMBERED-ROW", "CURRENT-NUMBERED-ROW", "UNCHANGED-NEIGHBOR-ROW"
+    edited.write_text(old + "\n" + ("padding " * 85 + "\n" if not interactive else ""), encoding="utf-8")
+    neighbor.write_text(other + "\n", encoding="utf-8")
+    final = "Verified the revised numbered source."
+    prompt = "Check the source, change the selected line, and read it again."
+    seen = []
+
+    def answer(body):
+        messages = body["messages"]
+        text = json.dumps(messages)
+        if "strategic planning agent" in text:
+            return "1. Inspect both source files.\n2. Edit the candidate and verify its current revision."
+        if "You are a reflective AI agent" in text:
+            return "STEP_COMPLETED: no\nPROGRESS: 0.5"
+        if replacement.TITLE in text and not body.get("tools"):
+            return "Darwin source freshness"
+        step = len(seen)
+        seen.append(step)
+        if step == 0:
+            return "original", "read_file_ranges", {"ranges": [{"path": edited.name}, {"path": neighbor.name}]}
+        prefix = '{"recent_iterations"'
+        history, = [content[content.index(prefix):] for message in messages
+                    if prefix in (content := message.get("content") or "")]
+        data, _ = json.JSONDecoder().raw_decode(history)
+        [read] = [row for row in data["recent_iterations"] if (row.get("action") or {}).get("id") == "original"]
+        result = read["tool_result"]["content"]
+        if step == 1:
+            assert old in result
+            return "edit", "patch_file", {"path": edited.name, "old_string": old, "new_string": new}
+        assert "source_revision_superseded" in result, "Darwin carried stale numbered source through the edit"
+        assert old not in result and old not in read["observation"]["content"]
+        changed, unaffected = json.loads(result)["results"]
+        if interactive:
+            assert other in json.dumps(unaffected)
+        else:
+            assert unaffected["read_again"]["path"] == str(neighbor)
+        if step == 2:
+            cursor = changed["read_current"]
+            assert cursor["path"] == str(edited)
+            assert cursor["expected_revision"] == "sha256:" + hashlib.sha256(edited.read_bytes()).hexdigest()
+            return "current", "read_file_lines", {**cursor, "limit": 1}
+        assert step == 3 and new in text
+        return f"Final Answer: {final}"
+
+    launcher = [sys.executable, "-B", "-c", """
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+
+original = DarwinEffectCheckpoint.settle
+async def stop_after_edit(self, receipt, result, **options):
+    await original(self, receipt, result, **options)
+    if receipt["tool"] == "patch_file" and result.get("success"):
+        os._exit(74)
+
+DarwinEffectCheckpoint.settle = stop_after_edit
+main()
+"""]
+    provider = Script()
+    provider.answer = answer
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        before = profile.read_text() + "repl_record_turns = true\n"
+        if not interactive:
+            before += "headless_resume_snapshot = {max_observation_chars = 560}\n"
+        batch = "\n[wairu.plugins.files]\nbatch_reads = true\n"
+        profile.write_text(before + batch)
+        entry = Path(sys.executable).with_name("wairu")
+        common = ["--config", str(profile)]
+        if interactive:
+            command = [*common, "run", "--engine", "darwin", "--session", "source-history", "--tui-backend", "avui"]
+            with Peer([*launcher, *command], env, workspace, 75, tmp_path / "original.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(prompt.encode() + b"\r")
+                peer.terminal(b"/allow 1")
+                peer.send(b"/allow 1\r")
+                assert peer.process.wait(timeout=25) == 74, provider.failures
+        else:
+            code, expired, output, error = replacement.invoke(launcher[0], [
+                *launcher[1:], *common, "--engine", "darwin", "--record-turn", "--output-format", "jsonl",
+                "--allowed-tools", "read_file_ranges,read_file_lines,patch_file", "-p", prompt,
+            ], env, workspace, 75)
+            assert (code, expired) == (74, False), (provider.failures, output, error)
+            turn = next(row["turn_id"] for line in output.splitlines()
+                        if (row := json.loads(line))["type"] == "turn.opened")
+        assert seen == [0, 1] and new in edited.read_text()
+        profile.write_text(before + "retire_stale_tool_sources = false\n" + batch)
+        if interactive:
+            with Peer([str(entry), *command], env, workspace, 75, tmp_path / "resumed.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                peer.terminal(final.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+        else:
+            code, expired, output, error = replacement.invoke(
+                entry, [*common, "--resume-turn", turn, "--output-format", "json"], env, workspace, 75,
+            )
+            assert (code, expired) == (0, False), (provider.failures, output, error)
+            assert final.encode() in output
+        assert not provider.failures and seen == [0, 1, 2, 3]
+
+    db = Path(env["XDG_DATA_HOME"]) / "wairu" / "journal" / "sessions.sqlite3"
+    with sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True) as connection:
+        checkpoints = [json.loads(value) for (value,) in connection.execute(
+            "SELECT body FROM events WHERE kind = 'darwin.checkpoint' ORDER BY seq",
+        )]
+    [read] = next(row["numbered_source_history"] for row in checkpoints if row.get("numbered_source_history"))
+    assert old not in json.dumps(read) and read["call"] == "original"
+    original_result = next(row["state"]["iterations"][0]["tool_result"] for row in checkpoints
+                           if row.get("numbered_source_history") and row.get("state", {}).get("iterations"))
+    assert old in original_result["content"]
+
+
 @pytest.mark.parametrize("case", ["lines", "ranges", "stale-edit", "over-limit", "private", "interrupted-hook"])
 def test_headless_darwin_recovers_an_original_source_read(tmp_path, case):
     import sqlite3

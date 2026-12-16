@@ -1248,6 +1248,7 @@ async def stream_cognitive_updates(
     decision_resume: NativeDecisionCheckpoint | None = None,
     observe_resume: ObserveResumeCheckpoint | None = None,
     reflect_initial_context: bool = False,
+    history_summary_projection: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
 
@@ -1285,6 +1286,7 @@ async def stream_cognitive_updates(
         decision_resume: The saved buffered decision to pass through validation.
         observe_resume: The settled native result to observe in the saved iteration.
         reflect_initial_context: Include admitted run context in reflection requests.
+        history_summary_projection: Apply a recorded run's prompt-only history projection.
 
     Yields:
         One :func:`normalize_streaming_update` dict per Darwin iteration.
@@ -1295,6 +1297,8 @@ async def stream_cognitive_updates(
     cycle = cognitive_cycle_of(manager)
     if cycle is None or not callable(getattr(cycle, "run_streaming", None)):
         raise RuntimeError("Darwin streaming surface unavailable on this llmcore")
+    if history_summary_projection is not None:
+        cycle = cycle.with_history_summary_projection(history_summary_projection)
     cycle_config = getattr(cycle, "agents_config", None)
     inventory = getattr(cycle_config, "tool_inventory", None)
     native_override = native_decision_prompt is not None and type(getattr(inventory, "native_decision_prompt", None)) is bool

@@ -381,6 +381,13 @@ class DarwinRecording:
                 elif {"private_council_scope", "private_council_deadline"} & body.keys():
                     raise ValueError("Unexpected Council authority in this headless Darwin recording.")
             config = body.get("darwin_config", {})
+            if "retire_stale_tool_sources" in config and (
+                type(config["retire_stale_tool_sources"]) is not bool
+                or (config["retire_stale_tool_sources"] and config.get(
+                    "repl_observe_file_edits" if interactive else "headless_observe_file_edits",
+                ) is not True)
+            ):
+                raise ValueError("Invalid recorded Darwin source history policy.")
             limited_input = body["version"] >= _DARWIN_INPUT_LIMIT_OFFSET
             if bool(phase_input_limit(config)) != limited_input:
                 raise ValueError("The Darwin recording version and native input limit disagree.")
@@ -511,6 +518,16 @@ class DarwinRecording:
             self.opening = body
         elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
+                from wairu.sessions.darwin_source_history import (
+                    SOURCE_HISTORY,
+                    validate_source_history,
+                )
+
+                if SOURCE_HISTORY in body:
+                    config = self.opening["darwin_config"]
+                    if config.get("retire_stale_tool_sources") is not True or "state" not in body:
+                        raise ValueError("Darwin source history requires its recorded policy and snapshot.")
+                    validate_source_history(body[SOURCE_HISTORY], snapshot_limits(config)["max_iterations"], sequence - 1)
                 if job_keys := body.keys() & {TERMINAL_VERIFIER_JOB, CHECKPOINT_VERIFIER_JOB, EDIT_VERIFIER_JOB}:
                     if len(job_keys) != 1:
                         raise ValueError("A Darwin verifier admission must bind one job.")
