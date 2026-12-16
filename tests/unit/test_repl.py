@@ -534,7 +534,7 @@ class TestResumeCommand:
         assert s.session_selection is None
         assert await handler.handle("/image clear") is True
         assert await handler.handle("/resume pending-parent") is False
-        assert s.session_selection == SessionSelection("pending-parent", turn)
+        assert s.session_selection == SessionSelection("pending-parent", turn, engine="lite")
         assert s.llmcore_session_id == s.session_id == "current"
 
     @pytest.mark.asyncio
