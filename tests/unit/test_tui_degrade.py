@@ -16,6 +16,7 @@ import sys
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 
@@ -74,7 +75,7 @@ def test_run_help_works_without_textual():
         main_mod = importlib.import_module("wairu.cli.main")
         result = CliRunner().invoke(main_mod.app, ["run", "--help"])
         assert result.exit_code == 0
-        assert "--tui" in result.stdout
+        assert "--tui" in Text.from_ansi(result.stdout).plain
 
 
 @pytest.mark.asyncio

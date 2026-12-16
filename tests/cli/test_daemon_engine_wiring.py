@@ -1,6 +1,7 @@
 from unittest.mock import patch
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 from wairu.cli.commands.daemon import daemon_command
@@ -91,4 +92,4 @@ def test_scheduled_daemon_can_capture_workers_and_councils_independently(tmp_pat
 def test_workflow_body_retention_requires_its_trace_directory(command, kind, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     result = CliRunner().invoke(app, [*command, "--worker-trace-dir", str(tmp_path), f"--trace-{kind}-http-bodies", "5"])
-    assert result.exit_code == 2 and f"requires --{kind}-trace-dir" in result.output
+    assert result.exit_code == 2 and f"requires --{kind}-trace-dir" in Text.from_ansi(result.output).plain

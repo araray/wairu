@@ -128,7 +128,7 @@ async def test_repl_swarm_approval_scope_real_reads_and_disable(tmp_path, monkey
     plugin.configure_parent(dispatcher=parent)
     swarm = LocalSwarm(parent, plugin)
     parent.add_source(swarm)
-    repl = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite"))
+    repl = REPLCommandHandler(SimpleNamespace(session_id="parent", _swarm=swarm, active_engine="lite"))
     assert swarm.get_tool_definitions() == []
     await repl.handle("/swarm on --member-timeout 1" if limited else "/swarm on")
     assert swarm.member_timeout_seconds == (1 if limited else None)
