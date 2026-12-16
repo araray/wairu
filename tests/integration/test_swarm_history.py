@@ -26,7 +26,7 @@ async def test_forked_workers_share_closed_parent_pairs_and_keep_their_own_tools
 ):
     from llmcore.api import LLMCore
     from llmcore.providers.base import BaseProvider
-    from llmcore.providers.manager import ProviderManager
+    from llmcore.providers.manager import PROVIDER_MAP
 
     if "system_message" not in inspect.signature(LLMCore.fork_session).parameters:
         pytest.skip("requires llmcore with history-only forks")
@@ -120,27 +120,30 @@ async def test_forked_workers_share_closed_parent_pairs_and_keep_their_own_tools
 
     provider.chat_completion.side_effect = respond
 
-    def register(manager):
-        manager._providers["fixture"] = provider
-        if routed:
-            # Both configurations expose the same adapter name. Only the routed one
-            # may receive the parent conversation or its forks.
-            other = copy.deepcopy(provider)
-            other.chat_destination_for_model.return_value = "b" * 64
-            other.chat_completion.side_effect = AssertionError("wrong configured instance")
-            manager._providers.update(fixture=other, routed=provider)
-        manager._default_provider_name = "fixture"
+    instances = {"fixture": provider}
+    if routed:
+        # Both configurations expose the same adapter name. Only the routed one
+        # may receive the parent conversation or its forks.
+        other = copy.deepcopy(provider)
+        other.chat_destination_for_model.return_value = "b" * 64
+        other.chat_completion.side_effect = AssertionError("wrong configured instance")
+        instances.update(fixture=other, routed=provider)
 
-    monkeypatch.setattr(ProviderManager, "_load_configured_providers", register)
+    def fixture_adapter(settings, *, log_raw_payloads):
+        return instances[settings["_instance_name"]]
+
+    monkeypatch.setitem(PROVIDER_MAP, "fixture", fixture_adapter)
     config = tmp_path / "fixture.toml"
     config.write_text(
         '[llmcore]\ndefault_provider="fixture"\ndefault_model="review"\n'
+        '[providers.fixture]\ntype="fixture"\napi_key="offline-fixture"\n'
         '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
         f"path={json.dumps(str(tmp_path / 'sessions'))}\n[embedding]\nenabled=false\n"
     )
     if routed:
         with config.open("a") as stream:
-            stream.write('[routing]\nenabled=true\ndefault_pool="parent"\n'
+            stream.write('[providers.routed]\ntype="fixture"\napi_key="offline-fixture"\n'
+                         '[routing]\nenabled=true\ndefault_pool="parent"\n'
                          '[routing.pools.parent]\ntargets=["fixture:review#routed"]\n')
     client = await _create_llmcore(config, "fixture", "review")
     calls = []

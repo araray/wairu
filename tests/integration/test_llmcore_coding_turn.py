@@ -12,9 +12,16 @@ import pytest
 from typer.testing import CliRunner
 
 
+def use_fixture_provider(monkeypatch, provider):
+    from llmcore.providers.manager import PROVIDER_MAP
+
+    # Supply an adapter at construction time so both credential-loading paths
+    # still use the configured route and the normal provider manager.
+    monkeypatch.setitem(PROVIDER_MAP, "fixture", Mock(return_value=provider))
+
+
 def test_real_llmcore_preserves_tool_evidence_and_metering(tmp_path, monkeypatch):
     from llmcore.providers.base import BaseProvider
-    from llmcore.providers.manager import ProviderManager
 
     from wairu.cli.main import app
 
@@ -67,11 +74,7 @@ def test_real_llmcore_preserves_tool_evidence_and_metering(tmp_path, monkeypatch
 
     provider.chat_completion.side_effect = respond
 
-    def load_fixture(manager):
-        manager._providers["fixture"] = provider
-        manager._default_provider_name = "fixture"
-
-    monkeypatch.setattr(ProviderManager, "_load_configured_providers", load_fixture)
+    use_fixture_provider(monkeypatch, provider)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
@@ -81,6 +84,7 @@ def test_real_llmcore_preserves_tool_evidence_and_metering(tmp_path, monkeypatch
         '[wairu]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
         '[wairu.interactive]\nrecord_turns=true\n'
         '[llmcore]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
+        '[providers.fixture]\ntype="fixture"\napi_key="offline-fixture"\n'
         '[storage.vector]\ntype=""\n'
         f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
         "[embedding]\nenabled=false\n"
@@ -374,7 +378,6 @@ def test_installed_openai_records_a_buffered_text_reply_in_avui(tmp_path, monkey
 def test_headless_darwin_rejects_text_activity_outside_the_tool_bridge(tmp_path, monkeypatch):
     from llmcore.agents.cognitive.phases import act
     from llmcore.providers.base import BaseProvider
-    from llmcore.providers.manager import ProviderManager
 
     from wairu.cli.main import app
 
@@ -410,11 +413,7 @@ def test_headless_darwin_rejects_text_activity_outside_the_tool_bridge(tmp_path,
 
     provider.chat_completion.side_effect = reject_native_tools
 
-    def load_fixture(manager):
-        manager._providers["fixture"] = provider
-        manager._default_provider_name = "fixture"
-
-    monkeypatch.setattr(ProviderManager, "_load_configured_providers", load_fixture)
+    use_fixture_provider(monkeypatch, provider)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
@@ -423,6 +422,7 @@ def test_headless_darwin_rejects_text_activity_outside_the_tool_bridge(tmp_path,
         '[wairu]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
         '[wairu.darwin]\nheadless_max_iterations=1\nskip_validation=true\n'
         '[llmcore]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
+        '[providers.fixture]\ntype="fixture"\napi_key="offline-fixture"\n'
         '[agents.activities]\nenabled=true\n'
         '[agents.capability_check]\nstrict_mode=false\n'
         '[storage.vector]\ntype=""\n'
@@ -448,7 +448,6 @@ def test_headless_darwin_rejects_text_activity_outside_the_tool_bridge(tmp_path,
 @pytest.fixture
 def darwin_provider(tmp_path, monkeypatch):
     from llmcore.providers.base import BaseProvider
-    from llmcore.providers.manager import ProviderManager
 
     provider = AsyncMock(spec=BaseProvider)
     provider.get_name.return_value = "fixture"
@@ -459,11 +458,7 @@ def darwin_provider(tmp_path, monkeypatch):
     provider.count_message_tokens.return_value = 20
     provider.extract_response_content.side_effect = lambda raw: raw["message"]["content"]
 
-    def load_fixture(manager):
-        manager._providers["fixture"] = provider
-        manager._default_provider_name = "fixture"
-
-    monkeypatch.setattr(ProviderManager, "_load_configured_providers", load_fixture)
+    use_fixture_provider(monkeypatch, provider)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
@@ -472,6 +467,7 @@ def darwin_provider(tmp_path, monkeypatch):
         '[wairu]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
         '[wairu.darwin]\nheadless_max_iterations=2\nskip_validation=true\n'
         '[llmcore]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
+        '[providers.fixture]\ntype="fixture"\napi_key="offline-fixture"\n'
         '[storage.vector]\ntype=""\n'
         f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
         '[embedding]\nenabled=false\n',
@@ -557,7 +553,7 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
     config.write_text(
         config.read_text().replace("skip_validation=true", "skip_validation=false")
         .replace('[llmcore]', '[llmcore]\nprovider_retry_base_delay_seconds=0.0')
-        + '\n[providers.fixture]\ntype="openai"\n[wairu.project]\nscoped_instructions=true\n'
+        + '\n[wairu.project]\nscoped_instructions=true\n'
     )
     provider.get_supported_parameters.return_value = {"effort": {"enum": ["high"]}}
     provider.supports_inline_chat_image_data = True
@@ -2009,7 +2005,6 @@ def test_fly_darwin_recovers_effect_checkpoint_after_process_death(tmp_path, mon
     from wairu.sessions.journal import contract_digest
 
     provider, config = darwin_provider
-    config.write_text(config.read_text() + '\n[providers.fixture]\ntype="openai"\ndefault_model="review-model"\n')
     goal = "Recover the local report."
     # Preserve coverage for an effect checkpoint written by an older Fly.
     goal_digest = contract_digest({"goal": goal}) if crash_point != "after" else ""
@@ -2141,9 +2136,9 @@ asyncio.run(main())
     refused_invocations = []
     check = DarwinEffectCheckpoint.check
 
-    def observe_check(checkpoint, name, arguments):
+    def observe_check(checkpoint, name, arguments, **options):
         try:
-            check(checkpoint, name, arguments)
+            return check(checkpoint, name, arguments, **options)
         except PermissionError:
             refused_invocations.append((name, arguments))
             raise
