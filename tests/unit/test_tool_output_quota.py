@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import time
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 
 import pytest
@@ -109,6 +110,62 @@ def test_workspace_quota_counts_live_reservations_and_recovers_abandoned_bytes(t
         if writer.is_alive():
             writer.kill()
         writer.join(5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["setup", "cleanup"])
+async def test_repeated_shell_cancellation_drains_the_output_reservation(tmp_path, monkeypatch, phase):
+    monkeypatch.setattr(artifacts, "ensure_output_reaper", lambda _root: None)
+    journal = SessionJournal(tmp_path / "journal")
+    turn = CodingReceipts(journal, str(tmp_path))
+    await turn.add("turn.opened", "", version=2)
+    spill = spill_for(turn)
+    loop = asyncio.get_running_loop()
+    blocked = asyncio.Event()
+    finished = asyncio.Event()
+    release = Event()
+    method = "__enter__" if phase == "setup" else "__exit__"
+    transition = getattr(spill, method)
+
+    def pause_transition():
+        try:
+            if phase == "setup":
+                transition()
+            loop.call_soon_threadsafe(blocked.set)
+            assert release.wait(10), "test did not release output storage"
+            return spill if phase == "setup" else transition()
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(spill, method, pause_transition)
+    entered_shell = False
+
+    async def run_shell():
+        nonlocal entered_shell
+        with turn.claim():
+            async with spill.open():
+                entered_shell = True
+
+    owner = asyncio.create_task(run_shell())
+    try:
+        await asyncio.wait_for(blocked.wait(), timeout=5)
+        assert spill.reserved
+        owner.cancel()
+        await asyncio.sleep(0)
+        owner.cancel()
+        await asyncio.wait({owner}, timeout=1)
+        with pytest.raises(CoordinatorBusy), turn.claim():
+            pass
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        await asyncio.wait_for(finished.wait(), timeout=5)
+
+    assert entered_shell is (phase == "cleanup")
+    assert list(turn.output_directory.iterdir()) == []
+    with journal.transaction() as db:
+        assert db.execute("SELECT 1 FROM tool_output_allocations WHERE turn=?", (turn.id,)).fetchone() is None
 
 
 def test_quota_maintenance_lease_is_shared_not_exclusive(tmp_path, monkeypatch):

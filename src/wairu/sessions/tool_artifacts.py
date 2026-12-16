@@ -16,7 +16,7 @@ from io import BytesIO
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, drain_write
 
 logger = logging.getLogger(__name__)
 
@@ -387,12 +387,15 @@ class ShellOutputSpill:
     @asynccontextmanager
     async def open(self):
         """Keep disk inventory and cleanup off the subprocess event loop."""
-        startup = asyncio.create_task(asyncio.to_thread(self.__enter__))
+        capture, cancelled = await drain_write(asyncio.to_thread(self.__enter__))
         try:
-            yield await asyncio.shield(startup)
+            if cancelled is not None:
+                raise cancelled
+            yield capture
         finally:
-            await startup
-            await asyncio.to_thread(self.__exit__)
+            _, cancelled = await drain_write(asyncio.to_thread(self.__exit__))
+            if cancelled is not None:
+                raise cancelled
 
 
 class ArtifactExpired(ValueError):
