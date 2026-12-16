@@ -9529,14 +9529,20 @@ coverage for completed attempts. Use `/usage darwin TURN_ID` for one turn.
 
 Use `/status tools [TOOL] [--limit N] [--before TURN_ID]` to see which
 local tools ran, how they ended, and where they spent time across up to 20
-closed Lite turns in the current conversation. Choose an exact tool name to
+closed Lite and Darwin turns in the current conversation. Choose an exact tool name to
 filter the report. The timings show p50, p95, and totals for recorded approval
 waits and effect-to-result intervals, with sample counts and a command to
 inspect the slowest call. Approval rows show counts and summed wait by
 recorded source, including remembered shell grants and workspace edits.
 Unattributed decisions come from receipts with no source label. The view
 also shows requests without a decision and decisions without a request
-receipt. Totals include overlapping intervals. For JSON, use
+receipt. Totals include overlapping intervals. Darwin counts retained source
+reads and recorded effect outcomes. The timing sample counts distinguish live
+effect intervals from results recovered later. Open the original result with
+`wairu turn receipt TURN_ID SEQUENCE` or the displayed `/tools receipt` command.
+Darwin result receipts expose metadata, with the original approval and effect
+coordinates when available. `--output` pages through retained Lite results.
+For JSON, use
 `wairu session tool-profile SESSION_ID [--tool TOOL] [--limit N] [--before TURN_ID]`.
 
 `/status routes` shows the current llmcore client's lanes, pools and per-route

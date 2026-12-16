@@ -1312,6 +1312,91 @@ async def test_tool_profile_reports_closed_turns_and_links_slowest_receipt(tmp_p
     }
 
 
+async def test_tool_profile_darwin_reopens_the_original_effect_and_distinguishes_recovery(tmp_path, monkeypatch):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter, contract_digest
+    from wairu.sessions.tool_inventory_receipts import format_tool_receipt, read_tool_receipt
+    from wairu.sessions.turn_comparison import read_tool_profile
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+    lite = CodingReceipts(journal, workspace, parent="owner")
+    await lite.open_interactive(llmcore_session_id="owner")
+    await lite.add("turn.closed", "", response="Lite finished.")
+    writer = JournalWriter(journal, workspace, "owner", INTERACTIVE_DARWIN_RECORDING)
+    turn = DarwinRecording(writer)
+    route = FlyDarwinRoute("deepseek", "review-darwin", "0" * 64)
+    await turn.open({"prompt": "fixture-private", "darwin_config": {}}, route, None)
+
+    async def checkpoint(**fields):
+        await turn.checkpoint(session_id=turn.session_id, extra=fields)
+        return writer.tail
+
+    arguments = {"path": "fixture-private", "old_string": "old", "new_string": "fixture-private"}
+
+    def review(decision, iteration):
+        return {"act": {"action": {"name": "patch_file", "arguments": arguments}, "iteration": iteration},
+                "decision": decision}
+
+    def effect(identity, state):
+        return {"id": identity * 32, "state": state, "tool": "patch_file", "version": 1,
+                "signature": contract_digest({"tool": "patch_file", "arguments": arguments}),
+                "workspace": workspace, "session": turn.session_id}
+
+    request = await checkpoint(pending_approval=review("waiting", 1))
+    decision = await checkpoint(pending_approval=review("approved", 1))
+    start = await checkpoint(pending_approval=None, darwin_effect=effect("a", "started"))
+    original = await checkpoint(darwin_effect={**effect("a", "succeeded"), "evidence": {"text": "fixture-private"}})
+    await checkpoint(darwin_effect=effect("b", "started"))
+    await checkpoint(darwin_effect=effect("b", "unknown"))
+    copies = [effect("a", "succeeded"), effect("b", "failed")]
+    recovered = await checkpoint(darwin_effect=None, darwin_recovered_effects=copies)
+    repeated = await checkpoint(darwin_effect=None, darwin_recovered_effects=copies)
+    await checkpoint(pending_approval=review("waiting", 2))
+    await checkpoint(pending_approval=review("denied", 2))
+    await checkpoint(pending_approval=None)
+    await turn.complete({"response": "fixture-private"})
+    with journal.transaction(write=True) as db:
+        db.executemany("UPDATE events SET at=? WHERE stream=? AND seq=?", [
+            (f"2026-12-16T12:00:{seq:02}+00:00", writer.id, seq) for seq in range(1, writer.tail + 1)
+        ])
+
+    report = read_tool_profile(journal, workspace, "owner")
+    assert report["turns"] == [writer.id, lite.id] and report["turns_by_engine"] == {"darwin": 1, "lite": 1}
+    assert not report["unavailable_turns"]
+    summary, = report["tools"]
+    assert summary["calls"] == 3 and summary["outcomes"] == {"succeeded": 1, "failed": 1, "denied": 1}
+    assert summary["approval_wait"]["measured"] == 2
+    timing = summary["effect_to_result"]
+    assert timing["paired"] == 2 and timing["measured"] == 1 and timing["sum_us"] == 1_000_000
+    assert timing["slowest"] == {"elapsed_us": 1_000_000, "turn_id": writer.id, "receipt": original}
+    rows = dict(await status_rows(session(), "tools patch_file --limit 1"))
+    assert rows["Scope"] == "1 closed Darwin turn in this conversation"
+    assert rows["Slowest call"] == f"1.00 s · /tools receipt {original} --turn {writer.id}"
+    assert read_tool_profile(journal, workspace, "owner", before=writer.id)["turns"] == [lite.id]
+
+    receipt = read_tool_receipt(journal, workspace, original, turn_id=writer.id[:8], parent="owner")
+    assert read_tool_receipt(journal, workspace, original, parent="owner") == receipt
+    assert receipt["receipts"] == {"approval_request": request, "approval_decision": decision,
+                                    "effect_start": start, "result": original}
+    assert receipt["effect"] == "a" * 32 and receipt["recovered"] is False and receipt["approval_granted"] is True
+    assert "fixture-private" not in json.dumps(receipt) + json.dumps(report)
+    assert "patch_file · succeeded · Darwin" in format_tool_receipt(receipt)
+    recovered_receipt = read_tool_receipt(journal, workspace, recovered, turn_id=writer.id)
+    assert recovered_receipt["state"] == "failed" and recovered_receipt["recovered"] is True
+    assert "effect_to_result_us" not in recovered_receipt
+    for boundary in (start, repeated):
+        with pytest.raises(ValueError, match="not a tool result"):
+            read_tool_receipt(journal, workspace, boundary, turn_id=writer.id)
+    with pytest.raises(ValueError, match="No matching recorded turn"):
+        read_tool_receipt(journal, workspace, original, turn_id=writer.id, parent="neighbor")
+    with pytest.raises(ValueError, match="metadata only"):
+        read_tool_receipt(journal, workspace, original, turn_id=writer.id, output=True)
+
+
 def test_approval_summary_preserves_unanswered_unmeasured_and_unattributed_decisions():
     from wairu.sessions.tool_inventory_receipts import approval_activity, approval_activity_rows
 

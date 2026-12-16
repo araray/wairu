@@ -39,6 +39,7 @@ _NOT_SENT = (
 )
 _REPLY = ("attempt.settled", "attempt.reconciled")
 ATTEMPT_OUTCOMES = frozenset({"unconfirmed", "reply recorded", "rate limited", "not sent", "context rejected"})
+DARWIN_TOOL_RECEIPT = "wairu.darwin.tool-result.v1"
 _TOOL_STATES = frozenset({"succeeded", "failed", "denied", "skipped", "detached", "effect pending",
                           "outcome unconfirmed", "not run", "approved", "awaiting approval", "proposed"})
 _REJECTIONS = frozenset({"malformed", "rejected", HOST_TOOL_REJECTION})
@@ -253,7 +254,7 @@ def _execution(db, turn, step, sequence, proposal, *, include_timing):
     rows = [{"ordinal": ordinal, **_call_record(turn, step, call, live=live, ended=ended)}
             for ordinal, call in enumerate(calls[:_ROW_LIMIT], 1)]
     if include_timing:
-        _add_tool_timings(db, turn.id, rows)
+        add_tool_timings(db, turn.id, rows)
     return {"state": "observed", "proposal_sequence": sequence, "count": len(calls), "calls": rows}
 
 
@@ -274,8 +275,9 @@ def _timing_pairs(receipts):
             yield field, first, last
 
 
-def _add_tool_timings(db, turn_id, rows, *, stamps=None):
-    pairs = [(row, field, first, last) for row in rows for field, first, last in _timing_pairs(row["receipts"])]
+def add_tool_timings(db, turn_id, rows, *, stamps=None):
+    pairs = [(row, field, first, last) for row in rows for field, first, last in _timing_pairs(row["receipts"])
+             if field != "effect_to_result_us" or not row.get("recovered")]
     if not pairs:
         return
     if stamps is None:
@@ -292,7 +294,7 @@ def recorded_tool_calls_in(db, turn, *, live=False, stamps=None):
     ended = _ended(turn)
     rows = [_call_record(turn, step, call, live=live and not ended, ended=ended)
             for step, proposal in turn.steps.items() for call in proposal["calls"]]
-    _add_tool_timings(db, turn.id, rows, stamps=stamps)
+    add_tool_timings(db, turn.id, rows, stamps=stamps)
     return rows
 
 
@@ -589,6 +591,10 @@ class ToolReceiptNotFound(ValueError):
     """The selected coordinate does not identify a settled tool result."""
 
 
+class ToolReceiptOutputUnavailable(ValueError):
+    """The selected receipt has no readable output page."""
+
+
 def _receipt_turn_id(value):
     if value is None:
         return None
@@ -604,7 +610,8 @@ def read_tool_receipt(journal, workspace, sequence, *, turn_id=None, parent=None
                       offset=0, limit=TOOL_OUTPUT_PAGE, db=None):
     """Resolve one committed result to its exact native call under the current scope."""
     from wairu.sessions.coding_receipts import CodingReceipts
-    from wairu.sessions.conversation_index import INTERACTIVE_TURN
+    from wairu.sessions.conversation_index import MIXED_INTERACTIVE_TURN
+    from wairu.sessions.darwin_recording import DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING
     from wairu.sessions.journal import UninitializedJournal
 
     prefix = _receipt_turn_id(turn_id)
@@ -617,16 +624,23 @@ def read_tool_receipt(journal, workspace, sequence, *, turn_id=None, parent=None
             if db is None:
                 connection.execute("BEGIN")
             streams = connection.execute(f"""
-                SELECT s.id, s.parent FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-                WHERE s.workspace=? AND s.category='coding' AND (? IS NULL OR (s.parent=? AND {INTERACTIVE_TURN}))
+                SELECT s.id, s.parent, s.category FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+                WHERE s.workspace=? AND s.category IN ('coding', ?, ?)
+                  AND (? IS NULL OR (s.parent=? AND {MIXED_INTERACTIVE_TURN}))
                   AND (? IS NULL OR s.id LIKE ?)
                 ORDER BY opening.rowid DESC LIMIT ?
-            """, (workspace, parent, parent, selector, selector, 2 if prefix else 1)).fetchall()
+            """, (workspace, DARWIN_RECORDING, INTERACTIVE_DARWIN_RECORDING,
+                  parent, parent, selector, selector, 2 if prefix else 1)).fetchall()
             if not streams:
                 raise ValueError(f"No matching recorded turn in this {scope}.")
             if len(streams) > 1:
                 raise ValueError("The turn prefix matches multiple turns. Use a longer prefix.")
             stream = streams[0]
+            if stream["category"] != "coding":
+                from wairu.sessions.darwin_tool_receipts import read_darwin_tool_receipt_in
+
+                return read_darwin_tool_receipt_in(connection, journal, workspace, stream["id"], sequence,
+                                                   parent=parent, output=output)
             turn = CodingReceipts(journal, workspace, stream["id"], parent=stream["parent"])
             return read_tool_receipt_in(connection, turn, sequence, output=output, offset=offset, limit=limit,
                                         research_scope="session" if parent is not None else None)
@@ -697,7 +711,7 @@ def verified_tool_result_in(db, turn, sequence):
     step, ordinal, call = matched
     record, result = _verified_projected_result(db, turn, step, call, sequence)
     record["tool"] = redact_known_secrets(record["tool"])
-    _add_tool_timings(db, turn.id, [record])
+    add_tool_timings(db, turn.id, [record])
     report = {"schema": "wairu.tool.result.v1", "turn_id": turn.id, "receipt": sequence,
               "proposal_sequence": turn.step_sequences[step], "tool_call": ordinal, **record}
     return report, step, call, result
@@ -774,8 +788,15 @@ def _tool_output_page(result, offset, limit, *, draft_check=None):
 
 def format_tool_receipt(report, *, command="/tools receipt", coordinate=None):
     receipt, turn = report["receipt"], report["turn_id"]
+    darwin = report.get("schema") == DARWIN_TOOL_RECEIPT
     lines = [f"Tool result receipt #{receipt} · turn {turn}",
-             f"{report['tool']} · {report['state']} · proposal #{report['proposal_sequence']} · call {report['tool_call']}"]
+             f"{report['tool']} · {report['state']}"]
+    if darwin:
+        lines[1] += " · Darwin"
+        if report.get("recovered"):
+            lines.append("Recovered result · Execution time unavailable")
+    else:
+        lines[1] += f" · proposal #{report['proposal_sequence']} · call {report['tool_call']}"
     if worker := report.get("worker"):
         lines.insert(1, f"Member {worker['member']} · origin {worker['origin']} · iteration {worker['iteration']}")
     if check := report.get("draft_check"):
@@ -806,7 +827,7 @@ def format_tool_receipt(report, *, command="/tools receipt", coordinate=None):
     lines.extend(format_test_output_rows(report))
     if error := report.get("error_code"):
         lines.append("Error · " + error.replace("_", " "))
-    if not command:
+    if not command or darwin:
         open_output = None
     elif coordinate is not None:
         open_output = f"{command} {coordinate} --output"

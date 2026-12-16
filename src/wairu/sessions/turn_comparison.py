@@ -7,7 +7,6 @@ from uuid import UUID
 
 from wairu.sessions.conversation_index import (
     INTERACTIVE_DARWIN_RECORDING,
-    INTERACTIVE_TURN,
     MIXED_INTERACTIVE_TURN,
 )
 from wairu.sessions.journal import UninitializedJournal, format_elapsed_us, journal_elapsed_us
@@ -34,12 +33,6 @@ _METRICS = (
     ("ledger_held_nano_usd", "Ledger held", "nano_usd"),
 )
 
-_CLOSED_TURNS = f"""
-    FROM streams s
-    JOIN events opening ON opening.stream=s.id AND opening.seq=1
-    JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
-    WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
-"""
 _CLOSED_MIXED_TURNS = f"""
     FROM streams s
     JOIN events opening ON opening.stream=s.id AND opening.seq=1
@@ -59,21 +52,19 @@ def _history_anchor(before, limit):
         raise ValueError("Enter a complete recorded turn ID after --before.") from None
 
 
-def _closed_page_in(db, workspace, parent, anchor, limit, *, include_darwin=False):
-    selection = _CLOSED_MIXED_TURNS if include_darwin else _CLOSED_TURNS
-    query = f"SELECT s.id, closing.rowid AS position {selection}"
+def _closed_page_in(db, workspace, parent, anchor, limit):
+    query = f"SELECT s.id, s.category, closing.rowid AS position {_CLOSED_MIXED_TURNS}"
     position = None
     if anchor is not None:
         row = db.execute(f"{query} AND s.id=?", (workspace, parent, anchor)).fetchone()
         if row is None:
             raise ValueError("The history cursor must be a closed turn from this conversation.")
         position = row["position"]
-    ids = db.execute(
+    rows = db.execute(
         f"{query} AND (? IS NULL OR closing.rowid < ?) ORDER BY closing.rowid DESC LIMIT ?",
         (workspace, parent, position, position, limit + 1),
     ).fetchall()
-    page = [row["id"] for row in ids[:limit]]
-    return page, page[-1] if len(ids) > limit else None
+    return rows[:limit], rows[limit - 1]["id"] if len(rows) > limit else None
 
 
 def read_turn_usage_history(journal, workspace, parent, *, limit=8, before=None):
@@ -84,8 +75,9 @@ def read_turn_usage_history(journal, workspace, parent, *, limit=8, before=None)
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            ids, next_before = _closed_page_in(db, workspace, parent, anchor, limit, include_darwin=True)
-            for turn_id in ids:
+            page, next_before = _closed_page_in(db, workspace, parent, anchor, limit)
+            for row in page:
+                turn_id = row["id"]
                 try:
                     observation = _turn_observation_in(db, journal, workspace, parent, turn_id)
                     if observation is None or not observation["closed"]:
@@ -100,32 +92,37 @@ def read_turn_usage_history(journal, workspace, parent, *, limit=8, before=None)
 
 
 def read_tool_profile(journal, workspace, parent, *, tool=None, limit=TURN_HISTORY_MAX, before=None):
-    """Profile recorded local tool activity across one page of closed Lite turns."""
+    """Profile recorded tool activity across one page of closed interactive turns."""
     from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.darwin_tool_receipts import darwin_tool_calls_in
     from wairu.sessions.session_redaction import redact_known_secrets
     from wairu.sessions.tool_inventory_receipts import approval_activity, recorded_tool_calls_in
 
     anchor = _history_anchor(before, limit)
     if tool is not None and (not isinstance(tool, str) or not 1 <= len(tool) <= 160 or not tool.isprintable()):
         raise ValueError("Choose a recorded tool name.")
-    ids, unavailable, rejected_groups = [], [], 0
+    page, unavailable, rejected_groups = [], [], 0
     groups = {}
     next_before = None
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            ids, next_before = _closed_page_in(db, workspace, parent, anchor, limit)
-            for turn_id in ids:
-                turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
+            page, next_before = _closed_page_in(db, workspace, parent, anchor, limit)
+            for row in page:
+                turn_id = row["id"]
                 try:
-                    turn.load_in(db)
-                    if turn.closed is None:
-                        raise ValueError("Missing closed turn")
-                    calls = recorded_tool_calls_in(db, turn)
+                    if row["category"] == INTERACTIVE_DARWIN_RECORDING:
+                        _, calls = darwin_tool_calls_in(db, journal, workspace, turn_id, parent=parent, closed=True)
+                    else:
+                        turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
+                        turn.load_in(db)
+                        if turn.closed is None:
+                            raise ValueError("Missing closed turn")
+                        calls = recorded_tool_calls_in(db, turn)
+                        rejected_groups += sum("tool_rejection" in step for step in turn.steps.values())
                 except (ValueError, KeyError, TypeError, OSError):
                     unavailable.append(turn_id)
                     continue
-                rejected_groups += sum("tool_rejection" in step for step in turn.steps.values())
                 for call in calls:
                     name = redact_known_secrets(call["tool"])
                     if tool is None or name == tool:
@@ -143,9 +140,11 @@ def read_tool_profile(journal, workspace, parent, *, tool=None, limit=TURN_HISTO
             **({"approvals": approvals} if (approvals := approval_activity(call for _, call in calls)) else {}),
         })
     tools.sort(key=lambda row: (-(row["effect_to_result"]["sum_us"] or 0), -row["calls"], row["tool"]))
+    engines = Counter("darwin" if row["category"] == INTERACTIVE_DARWIN_RECORDING else "lite" for row in page)
     return {
         "schema": "wairu.session.tool-profile.v1", "conversation": parent,
-        "turns": ids, "unavailable_turns": unavailable, "rejected_groups": rejected_groups,
+        "turns": [row["id"] for row in page], "turns_by_engine": dict(engines),
+        "unavailable_turns": unavailable, "rejected_groups": rejected_groups,
         "tools": tools, "next_before": next_before,
     }
 
@@ -182,7 +181,11 @@ def tool_profile_rows(report, *, tool=None, limit=TURN_HISTORY_MAX):
     from wairu.sessions.tool_inventory_receipts import approval_activity_rows
 
     row_count = len(report["turns"])
-    rows = [("Scope", f"{row_count:,} closed Lite {'turn' if row_count == 1 else 'turns'} in this conversation")]
+    engines = report.get("turns_by_engine", {})
+    label = "Lite"
+    if engines.get("darwin"):
+        label = "Lite and Darwin" if engines.get("lite") else "Darwin"
+    rows = [("Scope", f"{row_count:,} closed {label} {'turn' if row_count == 1 else 'turns'} in this conversation")]
     if count := len(report["unavailable_turns"]):
         rows.append(("Unreadable turns", f"{count:,}"))
     if rejected := report["rejected_groups"]:
@@ -233,10 +236,10 @@ def read_turn_comparison(journal, workspace, turn_ids=(), *, parent=None):
         with journal.transaction() as db:
             db.execute("BEGIN")
             if not turn_ids:
-                recent, _ = _closed_page_in(db, workspace, parent, None, 2, include_darwin=True)
+                recent, _ = _closed_page_in(db, workspace, parent, None, 2)
                 if len(recent) < 2:
                     raise ValueError("This conversation needs two closed recorded turns for comparison.")
-                turn_ids = tuple(reversed(recent))
+                turn_ids = tuple(row["id"] for row in reversed(recent))
             reports = [_turn_observation_in(db, journal, workspace, parent, ident) for ident in turn_ids]
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded turns in this workspace.") from None

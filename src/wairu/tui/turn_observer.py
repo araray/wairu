@@ -1050,6 +1050,7 @@ class TurnObserver:
         async with attach_host(self.endpoint, workspace=self.workspace) as client:
             report = await client.read_tool_receipt(
                 self.turn_id, coordinate, conversation=self.conversation, output=options.output,
+                include_darwin=self.include_darwin,
                 offset=options.offset or 0, limit=options.limit, expected=expected,
             )
         if options.output:

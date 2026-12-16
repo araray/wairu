@@ -3473,6 +3473,13 @@ main()
         assert "pending_read_observation" not in status
         assert decisions == ["plan", "read", "answer"] and not provider.failures
         assert [json.loads(line)["tool"] for line in post.read_text().splitlines()] == [tool]
+        profile_reply = invoke(workspace, env, profile, "session", "tool-profile", "read-recovery")
+        assert profile_reply.returncode == 0, profile_reply.stderr
+        tool_profile = json.loads(profile_reply.stdout)
+        summary, = tool_profile["tools"]
+        assert summary["tool"] == tool and summary["outcomes"] == {"succeeded": 1}
+        assert summary["effect_to_result"]["measured"] == 0
+        assert original not in profile_reply.stdout
         turn = status["turn_id"]
         watch = invoke(workspace, env, profile, "turn", "watch", turn, "--once", "--json")
         assert watch.returncode == 0, watch.stderr

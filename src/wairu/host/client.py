@@ -32,6 +32,7 @@ from wairu.host.protocol import (
     TURN_CONTEXT_CHANGE,
     TURN_PROVIDER_CLIENT_TIMING,
     TURN_PROVIDER_PHASES,
+    TURN_RECEIPT_DARWIN,
     TURN_RECEIPT_TIMING,
     TURN_TOOLS_TRANSPORT,
     TURN_TOOL_PROPOSAL_ISSUES,
@@ -612,13 +613,16 @@ class HostClient:
         return {"structured_response": value, "response_validation": validation}
 
     async def read_tool_receipt(
-        self, turn_id: str, coordinate: int, *, conversation=False, output=False, offset=0,
+        self, turn_id: str, coordinate: int, *, conversation=False, include_darwin=False, output=False, offset=0,
         limit=None, expected: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Read the verified receipt at one scoped turn sequence or conversation position."""
         selected = UUID(turn_id).hex
         if conversation:
-            scope = expected_scope = {"anchor_turn_id": selected, "position": coordinate}
+            expected_scope = {"anchor_turn_id": selected, "position": coordinate}
+            if include_darwin and TURN_RECEIPT_DARWIN not in self.hello["capabilities"]:
+                raise HostConnectionError("Mixed conversation tool receipts are unavailable on this host")
+            scope = {**expected_scope, **self._mixed_transcript(conversation, include_darwin)}
         else:
             scope = {"turn_id": selected, "seq": coordinate}
             expected_scope = {"turn_id": selected, "receipt": coordinate}
@@ -626,7 +630,7 @@ class HostClient:
                                              output=output, offset=offset, limit=limit, expected=expected)
 
     async def _read_tool_receipt(self, method, scope, expected_scope, coordinate, *, output, offset, limit, expected):
-        from wairu.sessions.tool_inventory_receipts import TOOL_OUTPUT_PAGE, TOOL_OUTPUT_PAGE_MAX
+        from wairu.sessions.tool_inventory_receipts import DARWIN_TOOL_RECEIPT, TOOL_OUTPUT_PAGE, TOOL_OUTPUT_PAGE_MAX
 
         if method not in self.hello["capabilities"]:
             raise HostConnectionError("Tool receipt inspection is unavailable on this host")
@@ -641,15 +645,25 @@ class HostClient:
         page_options = {"output": True, "offset": offset, "limit": limit} if output else {}
         report = await self.call(method, **scope, **page_options)
         turn, receipt, links = report.get("turn_id"), report.get("receipt"), report.get("receipts")
-        if (report.get("schema") != "wairu.tool.result.v1" or not isinstance(turn, str) or not _HANDLE.fullmatch(turn)
+        if (not isinstance(turn, str) or not _HANDLE.fullmatch(turn)
                 or type(receipt) is not int or receipt < 1 or not isinstance(links, dict)
                 or type(links.get("result")) is not int or links["result"] != receipt
-                or type(report.get("proposal_sequence")) is not int or not 1 <= report["proposal_sequence"] < receipt
-                or type(report.get("tool_call")) is not int or report["tool_call"] < 1
                 or any(not isinstance(report.get(key), str) for key in ("tool", "state"))
                 or any(type(report.get(key)) is not type(value) or report[key] != value
                        for key, value in expected_scope.items())
                 or ("output" in report) is not output):
+            raise HostConnectionError("The host returned a different tool receipt")
+        if report.get("schema") != "wairu.tool.result.v1":
+            from wairu.sessions.darwin_tool_receipts import valid_darwin_tool_receipt
+
+            if (method != "turn.receipt" or report.get("schema") != DARWIN_TOOL_RECEIPT or output
+                    or TURN_RECEIPT_DARWIN not in self.hello["capabilities"] or not valid_darwin_tool_receipt(report)
+                    or (expected is not None and any(report.get(key) != expected.get(key)
+                         for key in ("schema", "turn_id", "receipt", "effect", "receipts", "tool", "state")))):
+                raise HostConnectionError("The host returned a different tool receipt")
+            return report
+        if (type(report.get("proposal_sequence")) is not int or not 1 <= report["proposal_sequence"] < receipt
+                or type(report.get("tool_call")) is not int or report["tool_call"] < 1):
             raise HostConnectionError("The host returned a different tool receipt")
         if output:
             page = report["output"]

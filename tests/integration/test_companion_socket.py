@@ -1356,6 +1356,10 @@ async def test_attached_tool_receipts_preserve_source_scope_and_redact_output(tm
     from replacement_interactive import Peer
 
     from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.conversation_index import conversation_positions
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter, contract_digest
 
     workspace, home, reader_home, foreign_workspace = (tmp_path / name for name in ("project", "home", "reader", "foreign"))
     for directory in (workspace, reader_home, foreign_workspace):
@@ -1378,9 +1382,25 @@ async def test_attached_tool_receipts_preserve_source_scope_and_redact_output(tm
         return turn
 
     first = await seed(workspace, "owner", "First write was blocked.")
+    writer = JournalWriter(journal, str(workspace), "owner", INTERACTIVE_DARWIN_RECORDING)
+    darwin = DarwinRecording(writer)
+    await darwin.open({"prompt": "Read and edit.", "darwin_config": {}},
+                      FlyDarwinRoute("deepseek", "fixture", "0" * 64), None)
+    effect = {"id": uuid4().hex, "tool": "patch_file", "signature": contract_digest(arguments), "version": 1,
+              "workspace": str(workspace), "session": darwin.session_id}
+    await darwin.checkpoint(session_id=darwin.session_id, extra={"darwin_effect": {**effect, "state": "started"}})
+    await darwin.checkpoint(session_id=darwin.session_id, extra={
+        "darwin_effect": {**effect, "state": "succeeded", "evidence": {"content": secret}},
+    })
+    effect_result = writer.tail
+    await darwin.complete({"response": "Darwin edited the file."})
     second = await seed(workspace, "owner", "Second write was blocked.")
     await seed(workspace, "neighbor", "Unrelated write was blocked.")
     foreign = await seed(foreign_workspace, "owner", "Foreign write was blocked.")
+    with journal.transaction() as db:
+        query, scope = conversation_positions(db, str(workspace), "owner", include_darwin=True)
+        effect_position = db.execute(f"SELECT position FROM ({query}) WHERE stream=? AND seq=?",
+                                     (*scope, writer.id, effect_result)).fetchone()["position"]
     launcher = Path(sys.executable).with_name("wairu")
     with TemporaryDirectory(prefix="wairu-sock-") as directory:
         endpoint = Path(directory) / "host.sock"
@@ -1407,6 +1427,13 @@ async def test_attached_tool_receipts_preserve_source_scope_and_redact_output(tm
                     await client.read_tool_receipt(first.id, 1, conversation=True)
                 with pytest.raises(HostError, match="Unknown stream in this workspace"):
                     await client.read_tool_receipt(foreign.id, seq)
+                direct = await client.read_tool_receipt(writer.id, effect_result)
+                mixed = await client.read_tool_receipt(first.id, effect_position, conversation=True, include_darwin=True)
+                assert mixed == {**direct, "anchor_turn_id": first.id, "position": effect_position}
+                assert direct["tool"] == "patch_file" and direct["state"] == "succeeded"
+                assert direct["effect"] == effect["id"] and secret not in json.dumps(direct)
+                with pytest.raises(HostError, match="metadata only"):
+                    await client.read_tool_receipt(writer.id, effect_result, output=True)
 
                 def drive():
                     env = {**os.environ, "HOME": str(reader_home), "TERM": "xterm-256color"}
@@ -1430,6 +1457,13 @@ async def test_attached_tool_receipts_preserve_source_scope_and_redact_output(tm
                         assert peer.process.wait(timeout=8) == 0
                     captured = log.read_bytes()
                     assert b"[REDACTED]" in captured and secret.encode() not in captured
+                    with Peer([*cli, "--include-darwin"], env, workspace, 35, tmp_path / "darwin-receipt.log") as peer:
+                        peer.terminal(b"Shared host connected")
+                        peer.send(f"/tools receipt {effect_position}\r".encode())
+                        peer.terminal(b"patch_file")
+                        peer.terminal(b"succeeded")
+                        peer.send(b"\x11")
+                        assert peer.process.wait(timeout=8) == 0
 
                 await asyncio.to_thread(drive)
 

@@ -19,6 +19,7 @@ from wairu.host.protocol import (
     TURN_CONTEXT_CHANGE,
     TURN_PROVIDER_CLIENT_TIMING,
     TURN_PROVIDER_PHASES,
+    TURN_RECEIPT_DARWIN,
     TURN_RECEIPT_TIMING,
     TURN_TOOLS_TRANSPORT,
     TURN_TOOL_PROPOSAL_ISSUES,
@@ -136,7 +137,8 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "turn.steer.status", "turn.steer.receipt", "turn.provider_retry.inspect", "turn.provider_retry.receipt", "turn.archive.inspect",
          "interaction.read", "conversation.approvals",
          "darwin.review.read", "darwin.turn.follow", "darwin.response", "darwin.response.page",
-         "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.receipt", "turn.attempts", "turn.attempts.page", TURN_RECEIPT_TIMING,
+         "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.receipt", TURN_RECEIPT_DARWIN,
+         "turn.attempts", "turn.attempts.page", TURN_RECEIPT_TIMING,
          TURN_PROVIDER_PHASES, TURN_PROVIDER_CLIENT_TIMING, TURN_CONTEXT_CHANGE, TURN_TOOL_PROPOSAL_ISSUES,
          TURN_TOOL_PROPOSAL_SCHEMA_LIMITS,
          TURN_TOOL_PROPOSAL_SCHEMA_FIELDS,
@@ -530,22 +532,28 @@ class HostService:
             case "turn.receipt":
                 from wairu.sessions.tool_inventory_receipts import (
                     ToolReceiptNotFound,
+                    ToolReceiptOutputUnavailable,
                     read_tool_receipt,
                 )
 
                 conversation = "anchor_turn_id" in params
                 identity, index = ("anchor_turn_id", "position") if conversation else ("turn_id", "seq")
-                require_fields(params, (identity, index), ("output", "offset", "limit"))
+                require_fields(params, (identity, index), ("output", "offset", "limit", "include_darwin")
+                               if conversation else ("output", "offset", "limit"))
                 selected = _stream_id(params[identity], identity)
                 coordinate = _number(params[index], index, 1)
                 options = _receipt_output_options(params)
+                include_darwin = _boolean(params.get("include_darwin", False), "include_darwin")
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    turn, seq = text_source(db, self.workspace, selected, coordinate, conversation=conversation)
+                    turn, seq = text_source(db, self.workspace, selected, coordinate,
+                                            conversation=conversation, include_darwin=include_darwin)
                     try:
                         report = read_tool_receipt(self.journal, self.workspace, seq, turn_id=turn, db=db, **options)
                     except ToolReceiptNotFound as exc:
                         raise HostError("not_found", str(exc)) from exc
+                    except ToolReceiptOutputUnavailable as exc:
+                        raise HostError("unavailable", str(exc)) from exc
                     return {**report, identity: selected, index: coordinate} if conversation else report
             case "session.live" if live_response_supported():
                 require_fields(params, optional=("turn_id", "anchor_turn_id", "include_darwin"))
