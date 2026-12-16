@@ -2678,7 +2678,9 @@ def test_real_terminal_reads_swarm_timeline_during_pending_approval(tmp_path, ac
 from tests.unit.test_avui_app import ReviewSession
 from wairu.tui.avui_app import WairuAvui
 
-asyncio.run(WairuAvui(ReviewSession()).run())
+session = ReviewSession()
+session.session_id = 'original-session'
+asyncio.run(WairuAvui(session).run())
 """
     selector = {
         "watch": batch, "lineage": f"{batch}/1", "find": f'"retry finding" --batch {batch}',
