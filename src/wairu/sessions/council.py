@@ -2487,6 +2487,7 @@ async def deliberate(
     attempts = {}
     retry_target = None
     retry_timeout = None
+    parked_workflow_seats = set()
     previous_records = []
     if previous and intent:
         seal = previous.seals[-1]["body"]
@@ -2563,9 +2564,13 @@ async def deliberate(
             selected = next((seat for seat in seats if pending and seat.name == pending["seat"]), None)
             if not hold_read_timeouts or selected is None or not _supports_read_timeout_retry(llm, selected):
                 raise ValueError("A retry read timeout requires a pinned direct seat with HTTP read-timeout support")
-        retry_target = await previous.authorize_retry(
-            writer, intent, retry_unknown_at, retry_request, http_read_timeout=retry_read_timeout,
-        )
+        if (workflow_owned and retry_unknown_at is None and retry_request is None
+                and retry_read_timeout is None and not pending_retry):
+            parked_workflow_seats = previous.parallel_budget_waiters(previous.unconfirmed())
+        if not parked_workflow_seats:
+            retry_target = await previous.authorize_retry(
+                writer, intent, retry_unknown_at, retry_request, http_read_timeout=retry_read_timeout,
+            )
         if retry_target:
             retry_timeout = (previous.undispatched_retry or {}).get("http_read_timeout")
         if trace and writer.tail != tail:
@@ -3028,6 +3033,8 @@ async def deliberate(
         seat: Seat, brief: str, number: int, peer_ballots: list[dict] | None = None,
         voting_order_sequence: int | None = None,
     ) -> dict | None:
+        if seat.name in parked_workflow_seats:
+            return None
         memory = seat_memories.get(seat.name)
         if memory is None:
             brief_digest = hashlib.sha256(brief.encode()).hexdigest()

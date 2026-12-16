@@ -66,6 +66,7 @@ async def interrupt(self, command, kind, body, **kwargs):
     if ((cut == "after_first_ballot" and kind == "seat.returned")
         or (cut == "after_first_round" and kind == "round.sealed")
         or (cut == "after_darwin_plan" and kind == "seat.phase_returned" and body["phase"] == "cognitive.plan")
+        or (cut == "after_budget_queue_recovery" and kind == "owner.queue_recovered")
         or (cut == "after_budget_wait" and kind == "request.awaiting_budget")):
         os.killpg(os.getpid(), signal.SIGKILL)
     return sequence
@@ -743,7 +744,6 @@ def test_workflow_council_resends_one_parked_request(tmp_path, participant, retr
     pytest.param(True, True, 6000, 2, "1", id="strict-agreement-with-override"),
     pytest.param(True, True, 6000, 20, "5", id="strict-wide-roster"),
     pytest.param(True, True, 6000, 8, "0.4", id="strict-tight-budget"),
-    pytest.param(True, True, 6000, 2, "0.000001", id="strict-exhausted-budget"),
 ])
 def test_workflow_council_keeps_the_approved_decision_and_output_policy(
     tmp_path, required, agrees, requested, seat_count, usd,
@@ -753,7 +753,6 @@ def test_workflow_council_keeps_the_approved_decision_and_output_policy(
 
     wide = seat_count > 2
     tight = usd == "0.4"
-    exhausted = usd == "0.000001"
     expected_parallel = 5 if wide else 3
     expected_timeout = 125 if wide else 90
 
@@ -864,7 +863,7 @@ def test_workflow_council_keeps_the_approved_decision_and_output_policy(
                           "count_reasoning_tokens=true\nworkflow_max_seats=2\nworkflow_seat_seconds=1\n"
                           "max_parallel=1\nworkflow_wait_for_peer_reservations=false\n")
         cli("workflow", "run", run, binary=harness, expected=-signal.SIGKILL, cut="after_memo")
-        assert len(script.requests) == (0 if exhausted else seat_count) and not script.failures
+        assert len(script.requests) == seat_count and not script.failures
         if wide and not tight:
             assert script.peak == expected_parallel
         seat_limits = {seat["model"]: seat["generation"]["max_output_tokens"] for seat in roster["seats"]}
@@ -872,11 +871,11 @@ def test_workflow_council_keeps_the_approved_decision_and_output_policy(
             body = call["body"]
             assert body["max_tokens"] == seat_limits[body["model"]]
 
-    failed = exhausted or (required and not agrees)
+    failed = required and not agrees
     recovered = cli("workflow", "run", run, expected=int(failed))
     vote = recovered["steps"]["vote"]
     memo = cli("council", "show", offered["call_id"])
-    assert memo["recommendation"] == ("accept" if agrees and not exhausted else None)
+    assert memo["recommendation"] == ("accept" if agrees else None)
     assert memo["generation_policy"]["max_output_tokens"] == (requested or 15000)
     assert memo["generation_policy"]["count_reasoning_tokens"] is False
     assert memo.get("max_parallel", 3) == expected_parallel
@@ -890,7 +889,7 @@ def test_workflow_council_keeps_the_approved_decision_and_output_policy(
     if failed:
         assert recovered["state"] == "partial"
         assert vote["state"] == "failed"
-        assert vote["reason"] == ("council_budget_denied" if exhausted else "council_recommendation_required")
+        assert vote["reason"] == "council_recommendation_required"
         assert recovered["steps"]["record"]["state"] == "skipped"
         assert recovered["steps"]["record"]["reason"] == "dependency_unsatisfied"
         assert "approval" not in recovered["steps"]["record"]
@@ -905,6 +904,115 @@ def test_workflow_council_keeps_the_approved_decision_and_output_policy(
     if tight:
         assert events[0]["body"]["wait_for_peer_reservations"] is True
     assert sum(event["kind"] == "council.closed" for event in events) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+def test_scheduled_council_recovers_an_affordable_voter_while_its_peer_waits(tmp_path):
+    from benchmarks import replacement as fixture
+    from llmcore.routing.reservations import SpendQuote
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.schedule_rules import format_due
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.workflow_schedules import WorkflowSchedules
+    from wairu.sessions.workflows import Workflows
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Recorded check passed.\n")
+    decision = workspace / "decision.txt"
+    decision.write_text("Pending\n")
+    grimoire = tmp_path / "grimoire"
+    (grimoire / "rituals").mkdir(parents=True)
+    (grimoire / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    ritual = RITUAL.replace("        options: [accept, reject]\n",
+                            "        options: [accept, reject]\n        require_recommendation: true\n")
+    (grimoire / "rituals" / "decide.ritual.yaml").write_text(ritual)
+    harness = tmp_path / "cut"
+    harness.write_text(f"#!{sys.executable}\n" + CLI)
+    harness.chmod(0o700)
+    models = {"first": fixture.MODEL, "second": "deepseek-chat"}
+    class Provider:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert body["stream"] and not body.get("tools") and body["model"] in models.values()
+            return json.dumps({
+                "choice": "accept", "rationale": "The check passed.",
+                "strongest_objection": "One edge case remains.", "verification": "Run the original check.",
+            })
+
+    script = Provider()
+
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            seats = [f"{name}=deepseek:{model}" for name, model in models.items()]
+            profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n'
+                          f'[wairu.council.presets.release]\nrevision=1\nseats={json.dumps(seats)}\n')
+
+        def cli(*args, expected=0, cut=None):
+            child = {**env, **({"COUNCIL_CUT": cut} if cut else {})}
+            code, expired, out, err = fixture.invoke(harness, [*flags[:2], *args], child, workspace, 60)
+            assert code == expected and not expired and not script.failures, (out, err, script.failures)
+            return json.loads(out) if out else None
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        schedules = WorkflowSchedules(Workflows(journal, workspace))
+        budget = ledger.create(1_000, 6000)
+        cli("workflow", "schedule", "create", "team/decide", "--budget", budget, "--council-preset", "release",
+            "--council-tokens", "6000", "--at", format_due(int(time.time()) - 1))
+        worker = ("workflow", "schedule", "worker", "--once")
+        offered = cli(*worker)
+        run = offered["id"]
+        vote = offered["steps"]["vote"]
+        child = vote["call_id"]
+        cli("workflow", "decide", run, vote["approval"], "approve")
+        unfunded = cli(*worker)
+        assert unfunded["state"] == "recovery_pending" and unfunded["steps"]["record"]["state"] == "pending"
+        waiting = unfunded["steps"]["vote"]["service"]["budget_waiting"]
+        cheap, expensive = sorted(waiting, key=lambda row: row["denial"]["required_nusd"])
+        cost = cheap["denial"]["required_nusd"]
+        assert 1_000 < cost < expensive["denial"]["required_nusd"] and not script.requests
+
+        ceiling = 10**9
+        ledger.extend(budget, ceiling)
+        for key, amount in (("remaining", ceiling - cost), ("release-first", cost - 1_000)):
+            ledger.reserve(budget, "other-work", key, SpendQuote("fixture", "other-work", "fixture", amount, 1, 1, 0))
+        parked = cli(*worker)
+        service = parked["steps"]["vote"]["service"]
+        parked_by_name = {row["seat"]: row for row in service["budget_waiting"]}
+        assert service["unconfirmed"] == [] and set(parked_by_name) == models.keys() and not script.requests
+        assert schedules.due(int(time.time())) == []
+
+        ledger.transition_reserved(budget, "other-work", "release-first", release=True)
+        cli(*worker, expected=-signal.SIGKILL, cut="after_budget_queue_recovery")
+        assert not script.requests
+        recovery = list(journal.replay(str(workspace), "council", child))[-1]
+        assert recovery["kind"] == "owner.queue_recovered" and recovery["body"]["proof"] == "no_reservation"
+        assert recovery["body"]["requests"] == [
+            {key: value for key, value in parked_by_name[cheap["seat"]].items() if key != "denial"},
+        ]
+        partial = cli(*worker)
+        partial_vote = partial["steps"]["vote"]
+        assert partial["id"] == run and partial_vote["reason"] == "council_budget_wait"
+        assert partial_vote["service"]["unconfirmed"] == []
+        assert partial_vote["service"]["budget_waiting"] == [parked_by_name[expensive["seat"]]]
+        assert [row["body"]["model"] for row in script.requests] == [models[cheap["seat"]]]
+        assert schedules.due(int(time.time())) == [] and partial["steps"]["record"]["state"] == "pending"
+
+        ledger.transition_reserved(budget, "other-work", "remaining", release=True)
+        finished = cli(*worker)
+        assert finished["id"] == run and finished["steps"]["vote"]["state"] == "succeeded"
+        assert finished["steps"]["vote"]["approval"] == vote["approval"]
+        assert finished["steps"]["record"]["state"] == "awaiting_approval" and decision.read_text() == "Pending\n"
+        assert [row["body"]["model"] for row in script.requests] == [models[cheap["seat"]], models[expensive["seat"]]]
+        events = list(journal.replay(str(workspace), "council", child))
+        assert sum(row["kind"] == "council.closed" for row in events) == 1
+        assert sum(row["state"] == "settled" for row in ledger.status(budget, attempts=True)["attempts"]) == 2
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")

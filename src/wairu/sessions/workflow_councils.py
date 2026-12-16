@@ -283,7 +283,11 @@ async def run_council(
                     await previous.recover_queued(writer, before_dispatch=proof)
                     unresolved = previous.unconfirmed()
                     if unresolved:
-                        return await asyncio.to_thread(_pending, previous, unresolved)
+                        parked = previous.parallel_budget_waiters(unresolved)
+                        settled, _ = previous.settled_routes(current_round_only=True)
+                        roster_names = {seat["name"] for seat in previous.opened["pinned_seats"]}
+                        if not parked or roster_names <= parked | settled:
+                            return await asyncio.to_thread(_pending, previous, unresolved)
                     retry_request = None
         try:
             capture_options = {"workspace": writer.workspace} if isinstance(capture, CouncilCapture) else {}
