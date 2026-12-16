@@ -1,7 +1,9 @@
 """Inspect recorded council evidence delivery through native model endpoints."""
 
 import json
+import os
 import shlex
+import signal
 import subprocess
 import sys
 from copy import deepcopy
@@ -22,6 +24,141 @@ from tests.integration.test_openai_responses_recovery import responses_completio
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.trace import inspect_trace
 from wairu.sessions.trace_council_inputs import VOTER_PRIOR_BALLOTS, inspect_local_council_inputs
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in a fresh process")
+@pytest.mark.parametrize(("order", "guarded"), [("concurrent", False), ("concurrent", True), ("fixed", False)],
+                         ids=("buffered", "guarded", "fixed"))
+def test_council_resume_during_a_direct_provider_outage(tmp_path, order, guarded):
+    from types import SimpleNamespace
+
+    from wairu.cli.commands.council import format_memo
+    from wairu.sessions.council import Seat
+    from wairu.sessions.spending import BudgetLedger
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    launcher = tmp_path / "wairu-cut"
+    launcher.write_text(f"#!{sys.executable}\n" + """\
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+original = JournalWriter.record
+async def record(self, command, kind, body, **kwargs):
+    result = await original(self, command, kind, body, **kwargs)
+    if kind == "council.opened" and os.getenv("STOP_AT_OPENING"):
+        print(self.id, flush=True)
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return result
+
+JournalWriter.record = record
+main()
+""")
+    launcher.chmod(0o700)
+
+    def answer(body):
+        user = next(row["content"] for row in body["messages"] if row["role"] == "user")
+        brief = json.loads(user)
+        assert brief["question"] == "Can we ship?"
+        return json.dumps({
+            "choice": "ship", "rationale": "The independent check passed.",
+            "strongest_objection": "Recheck the target.", "verification": "Run the fixture.",
+        })
+
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[], answer=answer)
+    with replacement.serve(script) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        profile = Path(flags[1])
+
+        def configure(*, first=False, second=False):
+            profile.write_text(
+                '[llmcore]\ndefault_provider="east"\nprovider_warm_up_enabled=false\n'
+                '[storage.vector]\ntype=""\n[embedding]\nenabled=false\n'
+                + "".join(
+                    f'[providers.{route}]\ntype="deepseek"\nbase_url="{endpoint}/{route}/v1"\n'
+                    f'default_model="{replacement.MODEL}"\nthinking="disabled"\n'
+                    + (f'api_key="{replacement.KEY}"\n' if available else "")
+                    for route, available in [("east", first), ("west", second)]
+                )
+            )
+
+        def cli(*args, expected, **extra_env):
+            code, expired, out, err = replacement.invoke(
+                launcher, [*flags[:2], "council", *args], {**env, **extra_env}, workspace, 45,
+            )
+            assert not expired and not script.failures and code == expected, (
+                f"exit {code}, expected {expected}\n{out.decode()}\n{err.decode()}\n{script.failures}"
+            )
+            return out
+
+        def providers():
+            return [row["path"].split("/")[1] for row in script.requests]
+
+        configure(first=True, second=True)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        budget = ledger.create(10**9, 4096) if guarded else None
+        budget_args = ["--budget", budget, "--guarded-stream"] if budget else []
+        council = cli(
+            "run", "--question", "Can we ship?", "--option", "ship", "--option", "hold",
+            "--seat", f"review-east=east:{replacement.MODEL}", "--seat", f"review-west=west:{replacement.MODEL}",
+            "--record", "--max-rounds", "2", "--order", order, *budget_args,
+            expected=-signal.SIGKILL, STOP_AT_OPENING="1",
+        ).decode().strip()
+
+        def history():
+            return list(journal.replay(str(workspace), "council", council))
+
+        [opened] = history()
+        assert providers() == []
+        configure(second=True)
+        if order == "fixed":
+            cli("resume", council, expected=2)
+            assert providers() == [] and history() == [opened]
+            configure(first=True, second=True)
+            cli("resume", council, expected=0)
+            assert providers() == ["east", "west", "east", "west"]
+            return
+
+        assert all(Seat.from_record(seat).destination_bindings() for seat in opened["body"]["pinned_seats"])
+        partial = json.loads(cli("resume", council, expected=1))
+        assert partial["status"] == "incomplete"
+        assert partial["deferred_voters"] == [{"seat": "review-east", "provider": "east"}]
+        assert "review-east · provider east unavailable" in format_memo(partial)
+        assert not partial.get("unconfirmed")
+        assert providers() == ["west"]
+        [west_vote] = [event for event in history() if event["kind"] == "seat.returned"]
+        assert west_vote["body"]["record"]["seat"] == "review-west"
+        assert not any(event["kind"] == "round.sealed" for event in history())
+
+        configure()
+        saved = history()
+        stalled = json.loads(cli("resume", council, expected=1))
+        assert stalled["deferred_voters"] == partial["deferred_voters"]
+        assert history() == saved and providers() == ["west"]
+
+        configure(first=True)
+        profile.write_text(profile.read_text().replace(f"{endpoint}/east/v1", f"{endpoint}/changed/v1"))
+        cli("resume", council, expected=2)
+        assert history() == saved and providers() == ["west"]
+
+        configure(first=True)
+        cli("resume", council, expected=2)
+        assert history()[west_vote["seq"] - 1] == west_vote
+        assert providers() == ["west", "east"]
+        assert [event["body"]["round"] for event in history() if event["kind"] == "round.sealed"] == [1]
+
+        configure(first=True, second=True)
+        memo = json.loads(cli("resume", council, expected=0))
+        assert len(memo["rounds"]) == 2
+        assert sorted(providers()) == ["east", "east", "west", "west"]
+        assert len([event for event in history() if event["kind"] == "council.closed"]) == 1
+        if budget:
+            assert [attempt["state"] for attempt in ledger.status(budget, attempts=True)["attempts"]] == ["settled"] * 4
 
 
 def test_retry_ballots_keeps_cited_vote_and_dispatches_only_the_replacement(tmp_path):

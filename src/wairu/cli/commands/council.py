@@ -1767,20 +1767,24 @@ def _recorded_conversation_owner(opened: dict, session: REPLSession | None) -> s
     return opened["owner_parent"]
 
 
-async def _create_seat_client(config: Path | None, seat: Seat | None, runtime: GrimoireRuntime | None):
+async def _create_seat_client(
+    config: Path | None, seat: Seat | None, runtime: GrimoireRuntime | None, *, independent: bool = False,
+):
     """Open the Council client using its first explicit route."""
     from wairu.cli.commands.print_cmd import _create_llmcore
 
     startup = runtime.llmcore_options() if runtime else {}
-    if seat and seat.pool_name:
+    if independent or (seat and seat.pool_name):
         startup["require_default_provider"] = False
+    if independent:
+        startup["disable_warm_up"] = True
     return await _create_llmcore(
         config, seat.provider if seat else None, seat.model if seat else None,
         startup.pop("grimoire_instance", None), **startup,
     )
 
 
-async def interactive_council_client(session, seats):
+async def interactive_council_client(session, seats, *, independent: bool = False):
     """Borrow the chat client, or open a separate client when chat is unconfigured."""
     from llmcore.exceptions import InitializationError
 
@@ -1793,7 +1797,8 @@ async def interactive_council_client(session, seats):
         raise ValueError("Choose a configured provider or pool for the Council.")
     try:
         return await session._build_route_client(
-            first.provider, first.model, **({"require_default_provider": False} if first.pool_name else {}),
+            None if independent else first.provider, None if independent else first.model,
+            **({"require_default_provider": False} if independent or first.pool_name else {}),
         )
     except InitializationError as exc:
         if exc.stage == "providers":
@@ -1808,11 +1813,14 @@ async def interactive_council_client(session, seats):
 async def _drive(
     session, config, grimoire, seats, writer, trace_file, *,
     trace_context=False, trace_http=False, trace_http_bodies=None, recorder: TraceRecorder | None = None,
-    require_recommendation=False, **round_options,
+    require_recommendation=False, allow_route_deferrals=False, **round_options,
 ) -> dict:
     from types import SimpleNamespace
 
-    from wairu.credentials import ProviderStartupError, first_missing_provider_credential, format_missing_provider_credential
+    from wairu.credentials import (
+        ProviderStartupError, compatible_provider_needs_key, first_missing_provider_credential,
+        format_missing_provider_credential,
+    )
     from wairu.sessions.swarm_scheduling import RouteScheduler
 
     previous = round_options.get("previous")
@@ -1856,6 +1864,12 @@ async def _drive(
                 needed = pending
                 round_options["stop_after_current_round"] = True
                 replay_only = ready
+    independent = bool(
+        allow_route_deferrals and continuing and not replay_only and previous.automatic
+        and not (previous.ordered or previous.decision_method or previous.undispatched_retry or facilitator or refresh)
+        and retry_request is None and round_options.get("retry_unknown_at") is None and round_options.get("intent") is None
+        and needed and all(seat.provider and not seat.pool_name and seat.destination_bindings() for seat in needed)
+    )
     if replay_only:
         runtime = llm = None
     elif session is None:
@@ -1863,13 +1877,29 @@ async def _drive(
         first = needed[0] if needed else None
         if continuing:
             first = next((seat for seat in needed if seat.provider), first)
-        llm = await _create_seat_client(config, first, runtime)
+        if independent:
+            llm = await _create_seat_client(config, None, runtime, independent=True)
+        else:
+            llm = await _create_seat_client(config, first, runtime)
     else:
         runtime = None if continuing else session._require_grimoire_runtime()
-        llm = await interactive_council_client(session, needed)
+        if independent:
+            llm = await interactive_council_client(session, needed, independent=True)
+        else:
+            llm = await interactive_council_client(session, needed)
     trace = recorder
     exit_code = 1
     try:
+        deferred_voters = []
+        if independent:
+            available = set(llm.get_available_providers())
+            deferred_voters = [
+                {"seat": seat.name, "provider": seat.provider}
+                for seat in needed
+                if seat.provider not in available or compatible_provider_needs_key(llm.get_provider(seat.provider))
+            ]
+            if len(deferred_voters) == len(needed):
+                return {**await asyncio.to_thread(previous.inspect), "deferred_voters": deferred_voters}
         capacity_owner = None
         if writer is None:
             journal, workspace = default_journal(), str(Path.cwd().resolve())
@@ -1883,6 +1913,11 @@ async def _drive(
                 trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
             )
         phase_options = {**round_options, "stop_after_current_round": True} if resume_current_round else round_options
+        if deferred_voters:
+            phase_options = {
+                **phase_options, "stop_after_current_round": True,
+                "deferred_voters": frozenset(row["seat"] for row in deferred_voters),
+            }
         async with AsyncExitStack() as resources:
             if capacity_owner:
                 resources.enter_context(capacity_owner.claim())
@@ -1890,6 +1925,8 @@ async def _drive(
                 llm, runtime, seats, writer=writer, trace=trace, capacity_owner=capacity_owner,
                 journal_lifetime=resources, **phase_options,
             )
+        if deferred_voters and report["status"] == "incomplete":
+            report["deferred_voters"] = deferred_voters
         if ((deferred or resume_current_round) and report.get("status") == "incomplete" and (events := report.get("events"))
                 and events[-1]["kind"] == "round.sealed" and events[-1]["seq"] > previous.events[-1]["seq"]):
             round_number = events[-1]["body"]["round"]
@@ -1912,6 +1949,7 @@ async def _drive(
                     report = await _drive(
                         session, config, grimoire, seats, writer, None, recorder=trace,
                         require_recommendation=require_recommendation,
+                        allow_route_deferrals=allow_route_deferrals,
                         **{**round_options, "previous": snapshot},
                     )
                 except ProviderStartupError as exc:
@@ -2342,6 +2380,7 @@ async def _continue_council(
                 retry_unknown_at=retry_unknown_at,
                 retry_request=retry_request,
                 retry_read_timeout=retry_read_timeout,
+                allow_route_deferrals=control is None,
                 expected_roster=(opened["roster_preview"]["sha256"]
                                  if saved.profiled_worktree or saved.finding_owned or private_call else None),
                 **({"private_call": private_call} if private_call else {}),
@@ -3198,6 +3237,8 @@ def format_memo(report: dict) -> str:
                 pause += f" --after {active['resume_seq']}"
             lines.append(pause)
         if report["status"] == "incomplete" and "through_seq" in report:
+            for voter in report.get("deferred_voters", ()):
+                lines.append(f"{voter['seat']} · provider {voter['provider']} unavailable")
             command = ["/council", "resume", report["council_id"]]
             if receipt := report.get("authorized_retry"):
                 selected = receipt["request"]["started_seq"]

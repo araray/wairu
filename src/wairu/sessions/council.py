@@ -1979,6 +1979,7 @@ async def deliberate(
     capacity_owner: JournalWriter | None = None,
     journal_lifetime: AsyncExitStack | None = None,
     stop_after_current_round: bool = False,
+    deferred_voters: frozenset[str] = frozenset(),
 ) -> dict:
     from wairu.sessions.council_consultation import (
         bounded_findings, consultation_round, findings_response_format,
@@ -2369,6 +2370,13 @@ async def deliberate(
         previous.parallel_budget_waiters() if previous and workflow_owned and retry_unknown_at is None
         and retry_request is None and retry_read_timeout is None else set()
     )
+    if deferred_voters and (
+        previous is None or previous.ordered or not stop_after_current_round or facilitator
+        or retry_unknown_at is not None or retry_request is not None or intent is not None
+        or not deferred_voters <= review_seats - retained_routes
+    ):
+        raise ValueError("Only pending independent voters may be deferred")
+    retained_routes.update(deferred_voters)
     retained_routes.update(parked_workflow_seats)
     live_facilitator = facilitator if not facilitator_settled else None
     if previous is not None and retry_request is not None:
@@ -2415,13 +2423,20 @@ async def deliberate(
                 binding_required = bind_decision_destinations or workflow_owned or finding_owned or bool(
                     evidence and evidence.get("reviewer_profile_version") == 2
                 )
+                independent_stream = (
+                    previous is None and owner_review and not pause_between_rounds and not ordered
+                    and facilitator is None and guarded_stream and all(seat.provider for seat in seats)
+                )
                 seats, facilitator, preview = reviewed_council_roster(
                     llm, seats, facilitator, rounds, budget_id, output_limit, roles=roles,
                     generation_policy=generation_policy, workspace_output_limit=budget_limit,
                     order=order, knowledge=knowledge, guarded_stream=guarded_stream, quorum=quorum,
                     evidence_requests=evidence_requests, decision_method=decision_method,
                     decision_prompts_sha256=(reviewer_prompts_digest(system, facilitator_system) if decision_method else None),
-                    bind_destinations=True if binding_required else (None if expected_roster or ballot_retry or hold_read_timeouts else False),
+                    bind_destinations=(
+                        True if binding_required else
+                        None if expected_roster or ballot_retry or hold_read_timeouts or independent_stream else False
+                    ),
                     expected=expected_roster, live_efforts=live_efforts, require_citations=require_citations,
                     max_parallel=max_parallel, required_rationale=required_rationale, carried_seats=retry_ballots,
                     retained_rows=retained_rows,
@@ -3034,7 +3049,7 @@ async def deliberate(
         seat: Seat, brief: str, number: int, peer_ballots: list[dict] | None = None,
         voting_order_sequence: int | None = None,
     ) -> dict | None:
-        if seat.name in parked_workflow_seats:
+        if seat.name in parked_workflow_seats or seat.name in deferred_voters:
             return None
         memory = seat_memories.get(seat.name)
         if memory is None:
