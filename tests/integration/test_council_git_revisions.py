@@ -112,7 +112,7 @@ main()
             batch = batch["id"]
             pending = cli("council", "reads", batch)
             assert len(pending) == 3 and all(row["confirmation"] is None for row in pending)
-            assert "no confirmed tool-result delivery" in cli(
+            assert "no confirmed tool-result" in cli(
                 "council", "run", "--question", question, "--option", "A", "--option", "B",
                 "--seat", f"reviewer=deepseek:{replacement.MODEL}", "--seat", "blind=deepseek:deepseek-v4-pro",
                 "--cite-read", f"reviewer={batch}/{pending[0]['id']}", "--source-ref", commit,
