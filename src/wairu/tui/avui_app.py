@@ -4456,6 +4456,7 @@ class WairuAvui:
                     "Provider-reported fees", "This run · provider-reported fees", "Current turn · provider-reported fees",
                     "Recorded input / output", "This run · token sources", "This run · cache read", "This run · reasoning output",
                     "This run · input / output", "This run · Darwin input / output", "Model requests",
+                    "Provider capacity", "Current provider attempt", "Provider recovery",
                 ))}
                 rows.sort(key=lambda row: priority.get(row[0], len(priority)))
             elif self.streaming_block is None and not live:

@@ -1066,15 +1066,15 @@ def test_recorded_avui_stream_and_headless_turns_share_one_slot(tmp_path, monkey
                 peer.kill()
             [batch] = [row for row in journal.streams(str(second), "coding") if row["parent"] == "owner"]
             resume = [*argv, "--resume-turn", batch["id"], "--trace-dir", str(captures), "--trace-http"]
-            with Peer(resume, harness.env, second, 90, tmp_path / "capacity.log") as peer:
+            with Peer(resume, harness.env, second, 90, tmp_path / "capacity.log", screen=True) as peer:
                 expect_queued(second, after=before_restart)
                 assert len(harness.calls) == 1
                 release_buffer.set()
                 finish(holder)
                 peer.terminal(prefix.encode())
                 peer.send(b"/status\r")
-                peer.terminal("Provider capacity · deepseek:deepseek-chat · Slot held".encode())
-                peer.terminal("Current provider attempt · deepseek:deepseek-chat · Reading response stream".encode())
+                peer.visible("Provider capacity · deepseek:deepseek-chat · Slot held",
+                             "Current provider attempt · deepseek:deepseek-chat · Reading response stream")
                 assert len(harness.calls) == 2
                 peer.send(b"\x1b")
                 waiter = launch("Finish after the stream")
@@ -1323,6 +1323,22 @@ def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, provider
         asyncio.run(inspect_rejected())
 
 
+THROTTLE_CUT = """
+import asyncio
+from wairu.cli.main import main
+from wairu.sessions import recorded_throttle
+
+wait = recorded_throttle.wait_for_throttle_retry
+
+async def hold_before_dispatch(*args, **kwargs):
+    await wait(*args, **kwargs)
+    await asyncio.Future()
+
+recorded_throttle.wait_for_throttle_retry = hold_before_dispatch
+main()
+"""
+
+
 @pytest.mark.parametrize(("before_stream", "cancel"), [(True, False), (False, False), (True, True)],
                          ids=["http-rejection", "stream-error", "cancel-cooldown"])
 def test_avui_recovers_only_a_rate_limit_before_the_stream_opens(tmp_path, monkeypatch, before_stream, cancel):
@@ -1376,8 +1392,11 @@ def test_avui_recovers_only_a_rate_limit_before_the_stream_opens(tmp_path, monke
         workspace = str(tmp_path)
         RouteScheduler(journal, workspace).set_capacity("team", 1, ["deepseek"])
         argv = [*harness.exe, "run", "--engine", "lite", "--tui-backend", "avui"]
-        with Peer([*argv, "--record-turns", "--session", "owner"], harness.env, tmp_path, 35,
-                  tmp_path / "before-retry.log") as peer:
+        # The first process can observe an expired cooldown under load. Keep
+        # its next dispatch behind the cut while the UI reads the original receipt.
+        opening = [*argv[:2], THROTTLE_CUT, *argv[3:]] if before_stream and not cancel else argv
+        with Peer([*opening, "--record-turns", "--session", "owner"], harness.env, tmp_path, 35,
+                  tmp_path / "before-retry.log", screen=True) as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Check the saved cooldown.\r")
             if cancel:
@@ -1425,7 +1444,7 @@ def test_avui_recovers_only_a_rate_limit_before_the_stream_opens(tmp_path, monke
                 assert sum(row["kind"] == "attempt.started" for row in events) == 2
                 return
             peer.send(b"/status\r")
-            peer.terminal("Provider recovery · HTTP 429 · retry in".encode())
+            peer.visible("Provider recovery · HTTP 429 · retry")
             assert len(harness.calls) == 1
             peer.kill()
         [turn] = records
@@ -2039,7 +2058,7 @@ def test_pending_avui_reports_ordered_guarded_provider_failover(tmp_path):
             [(b"Enter sends", b"Set the fixture answer to one.\r"), (b"/allow 1", b"/usage budget\r"),
              ((b"deepseek-primary:deepseek-chat", b"kimi:moonshot-v1-8k"), inspect_and_approve),
              (b"tokens: in", b"/quit\r")],
-            cwd=tmp_path, dimensions=(25, 100), line_input=False,
+            cwd=tmp_path, dimensions=(25, 100), line_input=False, visible=True,
         )
         assert len(harness.calls) == 3 and harness.source.read_text() == harness.updated
 

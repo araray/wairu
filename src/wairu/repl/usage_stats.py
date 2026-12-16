@@ -893,16 +893,8 @@ async def _budget_usage_rows(session, selector: str | None) -> Rows:
     rows = [
         ("Workspace budget", budget),
         ("Workspace spending · USD", _format_balance(balance)),
-        ("Limits", f"{format_usd(balance['limit'])} total · {balance['output_token_limit']:,} output tokens per call"),
     ]
-    for kind, usage in balance["workloads"].items():
-        label = SPEND_WORKLOAD_LABELS[kind]
-        count = usage["attempts"]
-        rows.append((label, f"{format_usd(usage['settled'])} settled · {format_usd(usage['held'])} held "
-                           f"· {count:,} {'attempt' if count == 1 else 'attempts'}"))
-        rows.extend(_hold_rows(usage["holds"], label))
-    if not balance["workloads"]:
-        rows.append(("Recorded spending", "No attempts on this budget"))
+    route_holds = []
     for route in balance["routes"][:12]:
         instance, provider, model = route["configured_instance"], route["provider"], route["model"]
         name = f"{_display(instance or provider)}:{_display(model)}"
@@ -916,9 +908,19 @@ async def _budget_usage_rows(session, selector: str | None) -> Rows:
         overrun = " · quote exceeded" if route["quote_breached"] else ""
         rows.append((label, f"{format_usd(route['settled'])} settled · {format_usd(route['held'])} held "
                             f"· {tokens} · {counted:,}/{attempts:,} with token receipts{overrun}"))
-        rows.extend(_hold_rows(route["holds"], label))
+        route_holds.extend(_hold_rows(route["holds"], label))
     if len(balance["routes"]) > 12:
         rows.append((f"All {len(balance['routes']):,} routes", f"wairu budget show {budget} --by-route"))
+    rows.append(("Limits", f"{format_usd(balance['limit'])} total · {balance['output_token_limit']:,} output tokens per call"))
+    rows.extend(route_holds)
+    for kind, usage in balance["workloads"].items():
+        label = SPEND_WORKLOAD_LABELS[kind]
+        count = usage["attempts"]
+        rows.append((label, f"{format_usd(usage['settled'])} settled · {format_usd(usage['held'])} held "
+                           f"· {count:,} {'attempt' if count == 1 else 'attempts'}"))
+        rows.extend(_hold_rows(usage["holds"], label))
+    if not balance["workloads"]:
+        rows.append(("Recorded spending", "No attempts on this budget"))
     return rows
 
 
