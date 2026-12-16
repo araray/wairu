@@ -993,8 +993,8 @@ def test_workflow_council_finishes_the_current_round_without_its_settled_provide
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
-@pytest.mark.parametrize("key_loss", [None, "before-opening", "after-queue-recovery"],
-                         ids=["available", "missing-at-opening", "missing-at-recovery"])
+@pytest.mark.parametrize("key_loss", [None, "before-opening", "after-queue-recovery", "parked-peer"],
+                         ids=["available", "missing-at-opening", "missing-at-recovery", "missing-parked-peer"])
 def test_scheduled_council_recovers_an_affordable_voter_while_its_peer_waits(tmp_path, key_loss):
     from benchmarks import replacement as fixture
     from llmcore.routing.reservations import SpendQuote
@@ -1019,6 +1019,10 @@ def test_scheduled_council_recovers_an_affordable_voter_while_its_peer_waits(tmp
     harness.write_text(f"#!{sys.executable}\n" + CLI)
     harness.chmod(0o700)
     models = {"first": fixture.MODEL, "second": "deepseek-chat"}
+    instances = dict.fromkeys(models, "deepseek")
+    if key_loss == "parked-peer":
+        instances["second"] = "other"
+
     class Provider:
         def __init__(self):
             self.lock = threading.Lock()
@@ -1037,7 +1041,10 @@ def test_scheduled_council_recovers_an_affordable_voter_while_its_peer_waits(tmp
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         config = Path(flags[1])
         with config.open("a") as profile:
-            seats = [f"{name}=deepseek:{model}" for name, model in models.items()]
+            if key_loss == "parked-peer":
+                profile.write(f'\n[providers.other]\ntype="deepseek"\nbase_url="{endpoint}/v1"\n'
+                              f'api_key="{fixture.KEY}"\ndefault_model="{models["second"]}"\nthinking="disabled"\n')
+            seats = [f"{name}={instances[name]}:{model}" for name, model in models.items()]
             profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n'
                           f'[wairu.council.presets.release]\nrevision=1\nseats={json.dumps(seats)}\n')
         working_profile = config.read_text()
@@ -1123,6 +1130,9 @@ def test_scheduled_council_recovers_an_affordable_voter_while_its_peer_waits(tmp
             assert {row["seat"]: row for row in unavailable["budget_waiting"]} == parked_by_name
             partial = cli("workflow", "run", run, expected=1)
         else:
+            if key_loss == "parked-peer":
+                assert (cheap["seat"], expensive["seat"]) == ("second", "first")
+                config.write_text(working_profile.replace(f'api_key="{fixture.KEY}"\n', "", 1))
             partial = cli(*worker)
         partial_vote = partial["steps"]["vote"]
         assert partial["id"] == run and partial_vote["reason"] == "council_budget_wait"
@@ -1132,7 +1142,19 @@ def test_scheduled_council_recovers_an_affordable_voter_while_its_peer_waits(tmp
         assert schedules.due(int(time.time())) == [] and partial["steps"]["record"]["state"] == "pending"
 
         ledger.transition_reserved(budget, "other-work", "remaining", release=True)
-        finished = cli(*worker)
+        if key_loss == "parked-peer":
+            blocked = cli(*worker)["steps"]["vote"]
+            assert blocked["reason"] == "council_client_unavailable" and blocked["approval"] == vote["approval"]
+            assert blocked["service"]["budget_waiting"] == [parked_by_name[expensive["seat"]]]
+            assert blocked["service"]["unconfirmed"] == [] and len(script.requests) == 1
+            config.write_text(working_profile.replace(f'{endpoint}/v1', f'{endpoint}/moved/v1', 1))
+            drifted = cli("workflow", "run", run, expected=1)["steps"]["vote"]
+            assert drifted["reason"] == "council_roster_changed" and drifted["service"] == blocked["service"]
+            assert len(script.requests) == 1
+            config.write_text(working_profile)
+            finished = cli("workflow", "run", run)
+        else:
+            finished = cli(*worker)
         assert finished["id"] == run and finished["steps"]["vote"]["state"] == "succeeded"
         assert finished["steps"]["vote"]["approval"] == vote["approval"]
         assert finished["steps"]["record"]["state"] == "awaiting_approval" and decision.read_text() == "Pending\n"

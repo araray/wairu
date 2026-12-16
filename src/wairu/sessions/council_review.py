@@ -1349,10 +1349,12 @@ class CouncilReview:
                 waiting[sequence] = {**starts[sequence], "denial": body["denial"]}
         return list(waiting.values())
 
-    def parallel_budget_waiters(self, pending: list[dict]) -> set[str]:
+    def parallel_budget_waiters(self, pending: list[dict] | None = None) -> set[str]:
         """Identify deferred voters when no other request outcome is unresolved."""
-        if not self.workflow_owned or self.ordered:
+        if not self.workflow_owned or self.ordered or self.undispatched_retry:
             return set()
+        if pending is None:
+            pending = self.unconfirmed()
         waiting = self.waiting_for_budget(pending)
         if len(waiting) != len(pending) or any(row["role"] != "seat" for row in waiting):
             return set()

@@ -252,9 +252,11 @@ def _workflow_council_phase(previous, seats, facilitator, retry_request):
         role, name = previous.retry_participant(retry_request)
         return (facilitator if role == "facilitator" else next(seat for seat in seats if seat.name == name)), False
 
+    parked = previous.parallel_budget_waiters()
+
     def participants(*, current_round_only=False):
         settled, agenda = previous.settled_routes(current_round_only=current_round_only)
-        needed = [seat for seat in seats if seat.name not in settled]
+        needed = [seat for seat in seats if seat.name not in settled and seat.name not in parked]
         if facilitator is not None and not agenda:
             needed.append(facilitator)
         return needed
