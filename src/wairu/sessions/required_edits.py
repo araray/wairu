@@ -41,10 +41,13 @@ def prepare_edit_paths(workspace, paths):
     return selected
 
 
-def native_edit_images(turn):
+def native_edit_images(turn, *, through_step=None):
     """Yield the approved postimages covered by successful native tool receipts."""
     for key in sorted(turn.results, key=turn.result_sequences.__getitem__):
-        for image, size in approved_native_images(turn.results[key], turn.approvals.get(key), turn.effects.get(key)):
+        row = turn.results[key]
+        if through_step is not None and row["step"] > through_step:
+            continue
+        for image, size in approved_native_images(row, turn.approvals.get(key), turn.effects.get(key)):
             yield image, turn.result_sequences[key], size
 
 

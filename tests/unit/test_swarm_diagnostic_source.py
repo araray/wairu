@@ -3,6 +3,7 @@ from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_draft_checks import _profile_diagnostic_streams, _valid_profile_diagnostics
 from wairu.sessions.swarm_diagnostic_source import (
     collect_diagnostic_source,
+    diagnostic_edit_revisions,
     diagnostic_source_size,
     fit_profile_source_excerpts,
     valid_diagnostic_source,
@@ -98,25 +99,26 @@ def test_failed_check_quotes_only_exact_checked_post_images(tmp_path):
     (checked / "link.py").symlink_to(checked / "source.py")
     checkout = WorkerCheckout(None, {"path": str(writer), "owned_paths": ["source.py", "other.py", "link.py"]})
     revision = byte_revision(data)
-    edits = [
-        {"tool_name": "patch_file", "result": {"path": str(writer / "source.py"), "revision": revision}},
-        {"tool_name": "patch_files", "result": {"files": [
-            {"path": "link.py", "after": revision, "state": "after"},
-            {"path": "unowned.py", "after": revision, "state": "after"},
-        ]}},
-    ]
+    images = [({"path": str(writer / name), "after": after}, sequence, None)
+              for sequence, (name, after) in enumerate([
+                  ("source.py", byte_revision(b"old edit\n")), ("source.py", revision),
+                  ("link.py", revision), ("unowned.py", revision),
+                  ("other.py", revision), ("other.py", "absent"),
+              ], start=1)]
+    revisions = diagnostic_edit_revisions(checkout, images)
+    assert revisions == {"source.py": revision, "link.py": revision}
     diagnostics = {"state": "failed", "stderr": 'File "/different/checkout/source.py", line 1',
                    "stdout": "other.py:2: not edited\nlink.py:1: failed\nsource.py:2:5: failed\n"}
     profile = {"diagnostic_source_bytes": 512, "diagnostic_context_lines": 1}
     expected = {"path": "source.py", "revision": revision, "line": 2, "offset": 1,
                 "lines": ["1|first", "2|line two", "3|third"]}
-    assert collect_diagnostic_source(checkout, checked, diagnostics, profile, edits) == [expected]
+    assert collect_diagnostic_source(checked, diagnostics, profile, revisions) == [expected]
     assert valid_diagnostic_source([expected])
     assert not valid_diagnostic_source([{**expected, "path": "../source.py"}])
     assert not valid_diagnostic_source([{**expected, "line": 6}])
-    assert collect_diagnostic_source(checkout, checked, diagnostics, {"diagnostic_source_bytes": 10}, edits) == []
+    assert collect_diagnostic_source(checked, diagnostics, {"diagnostic_source_bytes": 10}, revisions) == []
     (checked / "source.py").write_bytes(b"the verifier edited the snapshot\n")
-    assert collect_diagnostic_source(checkout, checked, diagnostics, profile, edits) == []
+    assert collect_diagnostic_source(checked, diagnostics, profile, revisions) == []
 
 
 def test_failed_check_leaves_secret_lines_out_of_exact_source(tmp_path, monkeypatch):
@@ -126,12 +128,9 @@ def test_failed_check_leaves_secret_lines_out_of_exact_source(tmp_path, monkeypa
     checked.mkdir()
     source = f'key = "{secret}"\nbroken = expression\n'
     (checked / "source.py").write_text(source)
-    writer = tmp_path / "writer"
-    checkout = WorkerCheckout(None, {"path": str(writer), "owned_paths": ["source.py"]})
-    edits = [{"tool_name": "patch_file",
-              "result": {"path": str(writer / "source.py"), "revision": byte_revision(source.encode())}}]
+    revisions = {"source.py": byte_revision(source.encode())}
     profile = {"diagnostic_source_bytes": 1024, "diagnostic_context_lines": 2}
     diagnostics = {"state": "failed", "stderr": f'File "{checked / "source.py"}", line 2'}
-    [excerpt] = collect_diagnostic_source(checkout, checked, diagnostics, profile, edits)
+    [excerpt] = collect_diagnostic_source(checked, diagnostics, profile, revisions)
     assert excerpt["lines"] == ["2|broken = expression"]
-    assert collect_diagnostic_source(checkout, checked, {**diagnostics, "state": "passed"}, profile, edits) == []
+    assert collect_diagnostic_source(checked, {**diagnostics, "state": "passed"}, profile, revisions) == []

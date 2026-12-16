@@ -10,10 +10,12 @@ from uuid import NAMESPACE_URL, uuid5
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import JournalWriter, _is_contention, contract_digest
+from wairu.sessions.required_edits import native_edit_images
 from wairu.sessions.signals import GOAL_COMPLETE, NEEDS_ESCALATION
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_diagnostic_source import (
     collect_diagnostic_source,
+    diagnostic_edit_revisions,
     diagnostic_source_size,
     fit_profile_source_excerpts,
     valid_diagnostic_source,
@@ -640,8 +642,7 @@ def with_draft_check(turn, step, calls, results, *, historical=False):
     if not historical:
         verify_worktree_feedback(turn.worker.checkout, calls, results, ordered=turn.worker.engine is not None)
     try:
-        edits = [results[index] for index in edited]
-        check = _check_round(turn, step, [result["call_id"] for result in edits], historical=historical, edits=edits)
+        check = _check_round(turn, step, [results[index]["call_id"] for index in edited], historical=historical)
     except (OSError, ValueError) as exc:
         raise UnsettledTurn("draft_check_unavailable", str(exc)) from exc
     index = edited[-1]
@@ -649,7 +650,7 @@ def with_draft_check(turn, step, calls, results, *, historical=False):
     return [*results[:index], {**result, "result": {**result["result"], "draft_check": check}}, *results[index + 1:]]
 
 
-def _check_round(turn, step, calls, *, historical=False, edits=()):
+def _check_round(turn, step, calls, *, historical=False):
     worker = turn.worker
     checkout = worker.checkout
     manager, binding = checkout.worktrees, checkout.binding
@@ -726,7 +727,8 @@ def _check_round(turn, step, calls, *, historical=False, edits=()):
                       **({"diagnostic_bytes": run["diagnostic_bytes"]} if "diagnostic_bytes" in run else {})},
                 before_insert=authorize,
             )
-        output = _run_draft_verifier(manager, checkout, head, run, edits)
+        revisions = {} if base else diagnostic_edit_revisions(checkout, native_edit_images(turn, through_step=step))
+        output = _run_draft_verifier(manager, head, run, revisions)
         settlement = dict(
             stream=run_id, workspace=worker.workspace, parent=turn.id, category=_CATEGORY,
             expected_tail=1, command="settle", kind="draft_check.settled", body=output,
@@ -747,16 +749,16 @@ def _check_round(turn, step, calls, *, historical=False, edits=()):
         return _feedback(source, run_id, head, output, base=base)
 
 
-def _run_draft_verifier(manager, checkout, head, run, edits):
+def _run_draft_verifier(manager, head, run, revisions):
     def execute(check):
         options = {key: check[key] for key in (
             "report", "diagnostic_head_bytes", "diagnostic_bytes", "test_summaries",
         ) if key in check}
         diagnostic_bytes = check.get("diagnostic_bytes", DEFAULT_DIAGNOSTIC_BYTES)
-        if check.get("diagnostic_source_bytes") and edits:
+        if check.get("diagnostic_source_bytes") and revisions:
             def failure_source(checked_root, result):
                 evidence = verifier_output(result, diagnostic_bytes=diagnostic_bytes)
-                return collect_diagnostic_source(checkout, checked_root, evidence, check, edits)
+                return collect_diagnostic_source(checked_root, evidence, check, revisions)
 
             options["failure_source"] = failure_source
         result = manager._execute_verifier(head, check["argv"], check["timeout_seconds"], **options)

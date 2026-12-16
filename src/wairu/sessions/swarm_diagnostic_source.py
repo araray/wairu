@@ -7,7 +7,6 @@ from itertools import zip_longest
 from pathlib import Path
 
 from wairu.plugins.line_reader import LINE_BREAK_RE
-from wairu.plugins.patch_files import PATCH_FILES
 from wairu.plugins.text_edits import byte_revision, decode_editable
 from wairu.plugins.workspace import open_canonical_file
 from wairu.sessions.handoff_summary import json_line
@@ -31,25 +30,19 @@ def _is_local_path(path):
             and not any(part.casefold() in {"..", ".git"} for part in target.parts))
 
 
-def _edited_revisions(checkout, edits):
+def diagnostic_edit_revisions(checkout, images):
+    """Select the latest approved revision for each owned file in receipt order."""
     revisions = {}
-    for edit in edits:
-        payload = edit["result"]
-        if edit["tool_name"] == PATCH_FILES:
-            paths = ((item["path"], item["after"]) for item in payload.get("files", ()) if item["state"] == "after")
+    for image, _, _ in images:
+        path = Path(image["path"])
+        if not checkout.owns(path):
+            continue
+        relative = path.relative_to(checkout.root).as_posix()
+        revision = image["after"]
+        if _is_local_path(relative) and _REVISION.fullmatch(revision):
+            revisions[relative] = revision
         else:
-            paths = ((payload.get("path"), payload.get("revision")),)
-        for path, revision in paths:
-            if not isinstance(path, str):
-                continue
-            absolute = checkout.root / path
-            if not checkout.owns(absolute):
-                continue
-            relative = absolute.relative_to(checkout.root).as_posix()
-            if _is_local_path(relative) and isinstance(revision, str) and _REVISION.fullmatch(revision):
-                revisions[relative] = revision
-            else:
-                revisions.pop(relative, None)
+            revisions.pop(relative, None)
     return revisions
 
 
@@ -78,13 +71,12 @@ def _quote(path, revision, line, text, radius, existing, limit):
     return None
 
 
-def collect_diagnostic_source(checkout, checked_root, diagnostics, profile, edits):
-    """Resolve diagnostics only against exact post-images from this tool round."""
+def collect_diagnostic_source(checked_root, diagnostics, profile, revisions):
+    """Resolve diagnostics only against exact approved postimages in the checked snapshot."""
     allowance = profile.get("diagnostic_source_bytes", 0)
     if not allowance:
         return []
     radius = profile.get("diagnostic_context_lines", DEFAULT_DIAGNOSTIC_CONTEXT_LINES)
-    revisions = _edited_revisions(checkout, edits)
     excerpts, sampled = [], set()
     for name, line in failed_diagnostic_locations(diagnostics, include_timeout=True):
         path = Path(name)

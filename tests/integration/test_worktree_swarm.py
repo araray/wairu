@@ -6367,6 +6367,96 @@ def test_worktree_recovers_a_timed_out_draft_without_resending_to_the_writer(tmp
         assert (origin / "source.txt").read_text() == "original\n"
 
 
+def test_draft_check_quotes_an_earlier_edit_in_the_same_writer_turn(tmp_path):
+    from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    for name in ("first.txt", "second.txt", "untouched.txt"):
+        (origin / name).write_text("original\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    check_log = tmp_path / "checks.log"
+    profile = tmp_path / "verifier.toml"
+    first_check = (
+        "from pathlib import Path\n"
+        f"with Path({str(check_log)!r}).open('a') as log: log.write('first\\n')\n"
+        "if Path('first.txt').read_text() != 'verified\\n':\n"
+        "    print('first.txt:1: expected verified')\n"
+        "    print('untouched.txt:1: unrelated observation')\n"
+        "    raise SystemExit(1)\n"
+    )
+    second_check = (
+        "from pathlib import Path\n"
+        f"with Path({str(check_log)!r}).open('a') as log: log.write('second\\n')\n"
+        "assert Path('second.txt').read_text() == 'verified\\n'\n"
+    )
+    entries = ['version=1', 'writer_check="@all"']
+    for name, check in (("first", first_check), ("second", second_check)):
+        entries.extend(("[[checks]]", f'name="{name}"', "timeout_seconds=10", "diagnostic_source_bytes=512",
+                        f"argv={json.dumps([sys.executable, '-B', '-c', check])}"))
+    profile.write_text("\n".join(entries) + "\n")
+
+    def patch(call, path, old, new, revision):
+        return call, "patch_file", {"path": path, "old_string": old, "new_string": new, "expected_revision": revision}
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.first_source = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            if repair := fixture.native_feedback(messages, "repair"):
+                assert json.loads(repair[-1][1])["draft_check"]["state"] == "passed"
+                return "Delivered both checked files. GOAL_COMPLETE"
+            if second := fixture.native_feedback(messages, "second"):
+                check = json.loads(second[-1][1])["draft_check"]
+                assert [row["state"] for row in check["checks"]] == ["failed", "passed"]
+                assert "first.txt:1: expected verified" in check["stdout"]
+                assert check.get("source_excerpts") == self.first_source, "The later check lost the earlier edit's exact source"
+                [excerpt] = check["source_excerpts"]
+                return patch("repair", excerpt["path"], excerpt["lines"][0].split("|", 1)[1],
+                             "verified", excerpt["revision"])
+            if first := fixture.native_feedback(messages, "first"):
+                check = json.loads(first[-1][1])["draft_check"]
+                self.first_source = check["source_excerpts"]
+                assert self.first_source == [{"path": "first.txt", "revision": byte_revision(b"partial\n"),
+                                              "line": 1, "offset": 1, "lines": ["1|partial"]}]
+                return patch("second", "second.txt", "original", "verified", byte_revision(b"original\n"))
+            return patch("first", "first.txt", "original", "partial", byte_revision(b"original\n"))
+
+    cli = Path(sys.executable).with_name("wairu")
+    writer = Writer()
+    checkout = tmp_path / "writer"
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["XDG_DATA_HOME"] = str(tmp_path / "data")
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+
+        def run(*args):
+            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, origin, 70)
+            assert not expired and code == 0 and not writer.failures, (error.decode(), output.decode(), writer.failures)
+            return json.loads(output)
+
+        assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "first.txt",
+                         "--owns", "second.txt", "--require-verification", "--verifier-profile", str(profile))["assignment"]
+        batch = run("swarm", "run", "--task", "Verify both file changes.", "--model", f"deepseek:{fixture.MODEL}",
+                    "--worktree", f"1={assignment}", "--require-edit", "1")
+        [member] = batch["members"]
+        assert member["state"] == "completed"
+        assert member["result"]["verified_draft"]["state"] == "passed"
+        assert member["result"]["worktree_writes"] == 3
+        assert len(writer.requests) == 4
+        assert check_log.read_text().splitlines() == ["first", "second"] * 3
+        for name in ("first.txt", "second.txt"):
+            assert (checkout / name).read_text() == "verified\n"
+            assert (origin / name).read_text() == "original\n"
+
+
 @pytest.mark.parametrize("selection", ["explicit", "profile-default", "masked", "multi-failure", "multi-source"])
 def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(tmp_path, selection):
     from benchmarks import replacement as fixture
