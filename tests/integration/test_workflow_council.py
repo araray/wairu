@@ -907,6 +907,92 @@ def test_workflow_council_keeps_the_approved_decision_and_output_policy(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+@pytest.mark.parametrize("rounds", [1, 2], ids=["final-round", "later-round"])
+def test_workflow_council_finishes_the_current_round_without_its_settled_provider(tmp_path, rounds):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.spending import BudgetLedger
+
+    workspace, grimoire = tmp_path / "workspace", tmp_path / "grimoire"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Recorded check passed.\n")
+    decision = workspace / "decision.txt"
+    decision.write_text("Pending\n")
+    (grimoire / "rituals").mkdir(parents=True)
+    (grimoire / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (grimoire / "rituals" / "decide.ritual.yaml").write_text(RITUAL)
+    harness = tmp_path / "cut"
+    harness.write_text(f"#!{sys.executable}\n" + CLI)
+    harness.chmod(0o700)
+    models = [fixture.MODEL, "deepseek-chat"]
+
+    class Provider:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert body["stream"] and body["model"] in models
+            return json.dumps({"choice": "accept", "rationale": "The check passed.",
+                               "strongest_objection": "Verify the boundary.", "verification": "Repeat the check."})
+
+    script = Provider()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        config = Path(flags[1])
+        profile = config.read_text() + (
+            f'\n[providers.other]\ntype="deepseek"\nbase_url="{endpoint}/v1"\napi_key="{fixture.KEY}"\n'
+            f'default_model="{models[1]}"\nthinking="disabled"\n'
+            f'[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n'
+            f'[wairu.council.presets.release]\nrevision=1\norder="fixed"\nmax_rounds={rounds}\n'
+            f'seats=["first=deepseek:{models[0]}", "second=other:{models[1]}"]\n'
+        )
+        config.write_text(profile)
+
+        def cli(*args, status=0, cut=False):
+            child = {**env, **({"COUNCIL_CUT": "after_first_ballot"} if cut else {})}
+            code, expired, out, err = fixture.invoke(harness, [*flags[:2], *args], child, workspace, 60)
+            assert not expired and code == status and not script.failures, (out, err, code, script.failures)
+            return json.loads(out) if out else None
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        budget = ledger.create(10**9, 4096)
+        run = cli("workflow", "open", "team/decide", "--council-preset", "release", "--budget", budget)["id"]
+        offered = cli("workflow", "run", run)["steps"]["vote"]
+        child = offered["call_id"]
+        cli("workflow", "decide", run, offered["approval"], "approve")
+        cli("workflow", "run", run, status=-signal.SIGKILL, cut=True)
+
+        def replay():
+            return list(journal.replay(str(workspace), "council", child))
+
+        first_ballot = next(event for event in replay() if event["kind"] == "seat.returned")
+        assert first_ballot["body"]["record"]["seat"] == "first"
+        assert [row["body"]["model"] for row in script.requests] == models[:1]
+
+        config.write_text(profile.replace(f'api_key="{fixture.KEY}"\n', "", 1))
+        result = cli("workflow", "run", run, status=int(rounds > 1))
+        events = replay()
+        assert [row["body"]["model"] for row in script.requests] == models
+        assert events[first_ballot["seq"] - 1] == first_ballot
+        assert [event["body"]["round"] for event in events if event["kind"] == "round.sealed"] == [1]
+        if rounds > 1:
+            pending = result["steps"]["vote"]
+            assert result["state"] == "recovery_pending" and pending["reason"] == "council_client_unavailable"
+            assert pending["service"]["unconfirmed"] == [] and pending["service"]["through_seq"] == events[-1]["seq"]
+            assert result["steps"]["record"]["state"] == "pending"
+            config.write_text(profile)
+            result = cli("workflow", "run", run)
+        assert result["steps"]["vote"]["outputs"]["rounds"] == rounds
+        assert result["steps"]["vote"]["approval"] == offered["approval"]
+        assert result["steps"]["record"]["state"] == "awaiting_approval" and decision.read_text() == "Pending\n"
+        assert [row["body"]["model"] for row in script.requests] == models * rounds
+        assert sum(event["kind"] == "council.closed" for event in replay()) == 1
+        assert [row["state"] for row in ledger.status(budget, attempts=True)["attempts"]] == ["settled"] * (2 * rounds)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
 @pytest.mark.parametrize("key_loss", [None, "before-opening", "after-queue-recovery"],
                          ids=["available", "missing-at-opening", "missing-at-recovery"])
 def test_scheduled_council_recovers_an_affordable_voter_while_its_peer_waits(tmp_path, key_loss):

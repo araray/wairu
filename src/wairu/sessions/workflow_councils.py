@@ -242,6 +242,31 @@ def _unreserved_starts(db, requests, *, review, writer):
     return proved
 
 
+def _workflow_council_phase(previous, seats, facilitator, retry_request):
+    """Choose a startup route from the work that still needs a provider."""
+    if previous is None:
+        return seats[0], False
+    if previous.needs_no_provider():
+        return None, False
+    if retry_request is not None:
+        role, name = previous.retry_participant(retry_request)
+        return (facilitator if role == "facilitator" else next(seat for seat in seats if seat.name == name)), False
+
+    def participants(*, current_round_only=False):
+        settled, agenda = previous.settled_routes(current_round_only=current_round_only)
+        needed = [seat for seat in seats if seat.name not in settled]
+        if facilitator is not None and not agenda:
+            needed.append(facilitator)
+        return needed
+
+    needed = participants()
+    pending = participants(current_round_only=True) if previous.automatic else needed
+    finish_round = pending != needed
+    if finish_round and previous.ready_to_seal():
+        return None, True
+    return next((seat for seat in pending if seat.provider), (pending or needed or seats)[0]), finish_round
+
+
 async def run_council(
     client_factory, runtime_factory, workflow_writer, step, call_id, request, *, capture=None, retry_request=None,
 ):
@@ -335,9 +360,6 @@ async def run_council(
                         role_selectors=preset.roles,
                         guarded_stream=True,
                         max_parallel=roster.get("max_parallel", LEGACY_COUNCIL_PARALLEL),
-                        previous=previous,
-                        retry_unknown_at=retry_cursor,
-                        retry_request=retry_request if retry_cursor is not None else None,
                         workflow_effect=effect,
                         item_budget_nusd=request.get("item", {}).get("max_spend_nusd"),
                         wait_for_peer_reservations=authority.get("wait_for_peer_reservations", False),
@@ -345,17 +367,29 @@ async def run_council(
                         **({} if previous else roster.get("generation_policy", {})),
                         **request["arguments"],
                     )
-                    if previous and previous.needs_no_provider():
-                        await drive(None, None)
-                    else:
-                        first = preset.seats[0]
-                        async with client_factory(first.provider, first.model) as client:
-                            await drive(client, None if previous else runtime_factory())
-                            if retry_cursor is not None:
-                                resumed = await asyncio.to_thread(_load, writer, effect)
-                                if (resumed.events[-1]["kind"] != "council.closed"
-                                        and not resumed.unconfirmed() and not resumed.undispatched_retry):
-                                    await drive(client, None, previous=resumed, retry_unknown_at=None, retry_request=None)
+                    current = previous
+                    while True:
+                        selected = retry_request if retry_cursor is not None else None
+                        first, finish_round = _workflow_council_phase(current, seats, facilitator, selected)
+                        phase = partial(
+                            drive, previous=current, retry_unknown_at=retry_cursor, retry_request=selected,
+                            stop_after_current_round=finish_round,
+                        )
+                        if first is None:
+                            await phase(None, None)
+                        else:
+                            async with client_factory(first.provider, first.model) as client:
+                                await phase(client, None if current else runtime_factory())
+                        if retry_cursor is None and not finish_round:
+                            break
+                        resumed = await asyncio.to_thread(_load, writer, effect)
+                        last = resumed.events[-1]
+                        if (last["kind"] == "council.closed" or resumed.unconfirmed() or resumed.undispatched_retry
+                                or (finish_round and (
+                                    last["kind"] != "round.sealed" or last["seq"] <= current.events[-1]["seq"]
+                                ))):
+                            break
+                        current, retry_cursor = resumed, None
         except (CouncilRosterChanged, AdviceReplayConflict, LLMCoreError, ProviderStartupError) as exc:
             if isinstance(exc, AdviceReplayConflict):
                 reason = "council_phase_changed"
