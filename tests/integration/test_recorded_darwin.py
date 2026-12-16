@@ -2701,6 +2701,7 @@ main()
             hook = tmp_path / "pre.py"
             hook.write_text(f"with open({str(ledger)!r}, 'a') as stream: print('pre-tool', file=stream)\n")
             with profile.open("a") as config:
+                config.write("max_phase_input_tokens = 65536\n")
                 config.write(f"\n[wairu.hooks]\npre_tool = {json.dumps([sys.executable, '-B', str(hook)])}\n")
         prompt = "Read the candidate and report its contents."
         if surface == "headless":
