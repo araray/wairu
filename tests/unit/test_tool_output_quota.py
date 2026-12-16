@@ -24,6 +24,8 @@ from wairu.plugins.builtin.shell import (
 from wairu.sessions import tool_artifacts as artifacts
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, default_journal
+from wairu.sessions.local_process import run_local_command
+from wairu.sessions.test_output import CapturedTestTails
 
 
 def open_turn(journal, workspace):
@@ -246,6 +248,103 @@ async def test_shell_publication_keeps_the_loop_responsive_and_settles_the_exit(
     for stream, expected in (("stdout", b"first output\n"), ("stderr", b"second output\n")):
         record = receipt["output_artifacts"][stream]
         assert artifacts.read_artifact(turn.output_directory, record, 0, len(expected)) == expected
+    assert not list(turn.output_directory.glob("*.part"))
+    with journal.transaction() as db:
+        assert db.execute("SELECT 1 FROM tool_output_allocations WHERE turn=?", (turn.id,)).fetchone() is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="exercises both Linux shell runners")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accounted", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_shell_pipe_writes_apply_backpressure_without_blocking_the_loop(tmp_path, monkeypatch, accounted, cancel):
+    monkeypatch.setattr(artifacts, "ensure_output_reaper", lambda _root: None)
+    journal = SessionJournal(tmp_path / "journal")
+    turn = CodingReceipts(journal, str(tmp_path))
+    await turn.add("turn.opened", "", version=2)
+    spill = spill_for(turn)
+    loop = asyncio.get_running_loop()
+    loop_thread = get_ident()
+    writing = asyncio.Event()
+    reached_limit = asyncio.Event()
+    release = Event()
+    writer_threads = set()
+    observed = {1: 0, 2: 0}
+    append_stdout = spill.streams[1].append
+
+    def pause_write(data, budget):
+        writer_threads.add(get_ident())
+        loop.call_soon_threadsafe(writing.set)
+        if get_ident() != loop_thread:
+            assert release.wait(10), "test did not release the spill writer"
+        return append_stdout(data, budget)
+
+    def observe(fd, data):
+        assert get_ident() == loop_thread
+        observed[fd] += len(data)
+        if observed[1] >= 256 * 1024:
+            reached_limit.set()
+
+    monkeypatch.setattr(spill.streams[1], "append", pause_write)
+    spill.observe = observe
+    captured = CapturedTestTails(spill) if accounted else None
+    size = 2 * 1024 * 1024
+    source = (
+        "import os, sys; from pathlib import Path; Path('pid').write_text(str(os.getpid())); "
+        f"os.write(1, b'A' * {size} + b'TAIL'); Path('drained').touch(); "
+        "os.write(2, b'warning'); sys.exit(7)"
+    )
+
+    async def run_shell():
+        with turn.claim():
+            async with spill.open():
+                token = shell_output_sink.set(captured or spill)
+                try:
+                    return await run_local_command([sys.executable, "-B", "-c", source], cwd=tmp_path,
+                                                   timeout_seconds=10, output_limit=4,
+                                                   on_usage=(lambda _: None) if accounted else None)
+                finally:
+                    shell_output_sink.reset(token)
+
+    owner = asyncio.create_task(run_shell())
+    try:
+        await asyncio.wait_for(writing.wait(), timeout=5)
+        assert writer_threads and loop_thread not in writer_threads
+        await asyncio.wait_for(reached_limit.wait(), timeout=5)
+        paused_at = observed[1]
+        await asyncio.sleep(0.05)
+        assert observed[1] == paused_at < size
+        assert not (tmp_path / "drained").exists()
+        if cancel:
+            owner.cancel()
+            await asyncio.sleep(0)
+            owner.cancel()
+            pid = int((tmp_path / "pid").read_text())
+            process = Path(f"/proc/{pid}")
+            async with asyncio.timeout(5):
+                while await asyncio.to_thread(process.exists):  # noqa: ASYNC110
+                    await asyncio.sleep(0.01)
+            assert not owner.done()
+            with pytest.raises(CoordinatorBusy), turn.claim():
+                pass
+    finally:
+        release.set()
+        await asyncio.gather(owner, return_exceptions=True)
+
+    if cancel:
+        assert owner.cancelled()
+        assert not list(turn.output_directory.glob("*.bin"))
+    else:
+        result = owner.result()
+        assert result["returncode"] == 7 and not result["timed_out"]
+        stdout = result["output_artifacts"]["stdout"]
+        stderr = result["output_artifacts"]["stderr"]
+        assert stdout["retained_bytes"] == observed[1] == size + 4
+        assert stderr["retained_bytes"] == observed[2] == 7
+        assert artifacts.read_artifact(turn.output_directory, stdout, size, 4) == b"TAIL"
+        assert artifacts.read_artifact(turn.output_directory, stderr, 0, 7) == b"warning"
+        if captured is not None:
+            assert captured.text()["stderr"] == "warning"
     assert not list(turn.output_directory.glob("*.part"))
     with journal.transaction() as db:
         assert db.execute("SELECT 1 FROM tool_output_allocations WHERE turn=?", (turn.id,)).fetchone() is None

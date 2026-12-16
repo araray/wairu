@@ -17,6 +17,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, drain_write
+from wairu.sessions.local_process import ShellPipeCapture
 
 logger = logging.getLogger(__name__)
 
@@ -365,6 +366,14 @@ class ShellOutputSpill:
     def append(self, descriptor: int, data: bytes) -> None:
         if self.observe is not None:
             self.observe(descriptor, data)
+        self._append(descriptor, data)
+
+    def split_capture(self) -> ShellPipeCapture | None:
+        if self.remaining:
+            return ShellPipeCapture(self.observe, self._append)
+        return None
+
+    def _append(self, descriptor: int, data: bytes) -> None:
         self.remaining -= self.streams[descriptor].append(data, self.remaining)
 
     async def publish(self, truncated: tuple[bool, bool]) -> dict:

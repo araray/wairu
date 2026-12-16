@@ -33,7 +33,15 @@ from wairu.plugins.lexical_search import SearchSkip, snapshot_text
 from wairu.plugins.patch_files import PatchDirectoryBusy, StalePatchTarget, write_revision_when_ready
 from wairu.plugins.text_edits import REVISIONED_TEXT_FEEDBACK, byte_revision, decode_editable
 from wairu.plugins.workspace import missing_workspace_read_path, open_canonical_file, resolve_workspace_path
-from wairu.sessions.local_process import BASH_PATH, MAX_OUTPUT_TAIL_LINES, shell_command_argv, valid_output_tail_lines
+from wairu.sessions.local_process import (
+    BASH_PATH,
+    DEFAULT_SPILL_BUFFER_BYTES,
+    MAX_OUTPUT_TAIL_LINES,
+    MAX_SPILL_BUFFER_BYTES,
+    shell_command_argv,
+    valid_output_tail_lines,
+    valid_spill_buffer_bytes,
+)
 from wairu.sessions.local_process import (
     ShellOutputSink as ShellOutputSink,
 )
@@ -105,6 +113,7 @@ class ShellPlugin(WairuPlugin):
 
         timeout = 30            # command timeout in seconds
         max_output = 50000      # max stdout/stderr chars
+        spill_buffer_bytes = 262144  # pending bytes before pausing both output pipes
         max_read_size = 1000000 # max file read size in chars
         pipefail = false        # opt in to Bash pipeline exit statuses
         allowed_dirs = []       # restrict file ops to these dirs (empty = no restriction)
@@ -129,6 +138,9 @@ class ShellPlugin(WairuPlugin):
             raise ValueError(f"[wairu.plugins.shell] pipefail requires executable {BASH_PATH}")
         self.timeout: int = int(self.config.get("timeout", _DEFAULT_TIMEOUT))
         self.max_output: int = int(self.config.get("max_output", _DEFAULT_MAX_OUTPUT))
+        self.spill_buffer_bytes = self.config.get("spill_buffer_bytes", DEFAULT_SPILL_BUFFER_BYTES)
+        if not valid_spill_buffer_bytes(self.spill_buffer_bytes):
+            raise ValueError(f"[wairu.plugins.shell] spill_buffer_bytes must be an integer from 1 through {MAX_SPILL_BUFFER_BYTES}")
         self.max_read_size: int = int(self.config.get("max_read_size", _DEFAULT_MAX_READ))
         self.allowed_dirs: list[str] = self.config.get("allowed_dirs", [])
         self.managed_foreground = self.config.get("managed_foreground") is True and os.name in ("posix", "nt")
@@ -230,6 +242,7 @@ class ShellPlugin(WairuPlugin):
                 shell_command_argv(command, pipefail=True) if self.pipefail else command,
                 timeout_seconds=effective_timeout, output_limit=self.max_output,
                 output_excerpt=shell_output_excerpt.get(), output_tail_lines=output_tail_lines,
+                spill_buffer_bytes=self.spill_buffer_bytes,
                 cwd=shell_execution_cwd.get(), env=self.command_environment(),
                 on_usage=shell_resource_usage.get(), on_process_sample=shell_process_sample.get(),
                 on_exit=commit_exit if receipt is not None else None,

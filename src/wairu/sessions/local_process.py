@@ -13,7 +13,7 @@ from contextlib import AbstractContextManager, closing, nullcontext, suppress
 from contextvars import ContextVar
 from inspect import isawaitable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeVar
 
 from wairu.sessions.journal import drain_write
 from wairu.sessions.live_process_usage import observe_local_process
@@ -24,7 +24,10 @@ if TYPE_CHECKING:
 
 BASH_PATH = "/bin/bash"
 MAX_OUTPUT_TAIL_LINES = 2_000
+DEFAULT_SPILL_BUFFER_BYTES = 256 * 1024
+MAX_SPILL_BUFFER_BYTES = 4 * 1024 * 1024
 _PipeText = TypeVar("_PipeText", str, bytes)
+_PipeChunk = Callable[[int, bytes], None]
 
 
 def last_output_lines(text: _PipeText, limit: int, newline: _PipeText) -> _PipeText:
@@ -40,6 +43,10 @@ def last_output_lines(text: _PipeText, limit: int, newline: _PipeText) -> _PipeT
 
 def valid_output_tail_lines(value: Any) -> bool:
     return type(value) is int and 0 <= value <= MAX_OUTPUT_TAIL_LINES
+
+
+def valid_spill_buffer_bytes(value: Any) -> bool:
+    return type(value) is int and 0 < value <= MAX_SPILL_BUFFER_BYTES
 
 
 def shell_command_argv(command: str, *, pipefail: bool) -> list[str]:
@@ -60,6 +67,16 @@ class ShellOutputSink(Protocol):
     def append(self, descriptor: int, data: bytes) -> None: ...
 
     def publish(self, truncated: tuple[bool, bool]) -> dict | Awaitable[dict]: ...
+
+
+class ShellPipeCapture(NamedTuple):
+    observe: _PipeChunk | None
+    write: _PipeChunk
+
+
+def split_shell_pipe_capture(sink: ShellOutputSink | None) -> ShellPipeCapture | None:
+    split = getattr(sink, "split_capture", None)
+    return split() if split is not None else None
 
 
 shell_output_sink: ContextVar[ShellOutputSink | None] = ContextVar("shell_output_sink", default=None)
@@ -154,9 +171,70 @@ class _OutputPreview:
         return text
 
 
+class _SpillBuffer:
+    """Serialize staged writes and pause both pipes while storage falls behind."""
+
+    def __init__(self, write: _PipeChunk, limit: int, set_reading: Callable[[bool], None]) -> None:
+        self.write = write
+        self.limit = limit
+        self.set_reading = set_reading
+        self.pending: list[tuple[int, bytes]] = []
+        self.buffered_bytes = 0
+        self.writer: asyncio.Task[None] | None = None
+        self.paused = False
+        self.failure: Exception | None = None
+
+    def append(self, fd: int, data: bytes) -> None:
+        if self.failure is not None:
+            return
+        self.pending.append((fd, data))
+        self.buffered_bytes += len(data)
+        if self.buffered_bytes >= self.limit and not self.paused:
+            self.paused = True
+            self.set_reading(False)
+        if self.writer is None:
+            self.writer = asyncio.create_task(self._flush())
+
+    def _write_batch(self, chunks: list[tuple[int, bytes]]) -> int:
+        total = 0
+        for fd, data in chunks:
+            self.write(fd, data)
+            total += len(data)
+        return total
+
+    def _resume_reading(self) -> None:
+        if self.paused:
+            self.paused = False
+            self.set_reading(True)
+
+    async def _flush(self) -> None:
+        try:
+            while self.pending:
+                batch, self.pending = self.pending, []
+                written = await asyncio.to_thread(self._write_batch, batch)
+                self.buffered_bytes -= written
+                if self.buffered_bytes < self.limit:
+                    self._resume_reading()
+        except Exception as exc:
+            self.failure = exc
+            self.pending.clear()
+            self.buffered_bytes = 0
+        finally:
+            self.writer = None
+            self._resume_reading()
+
+    async def drain(self) -> None:
+        if self.writer is not None:
+            _, cancelled = await drain_write(self.writer)
+            if cancelled is not None:
+                raise cancelled
+        if self.failure is not None:
+            raise self.failure
+
+
 class _CommandCapture(asyncio.SubprocessProtocol):
     def __init__(
-        self, limit: int, *, excerpt: bool, tail_lines: int,
+        self, limit: int, *, excerpt: bool, tail_lines: int, spill_buffer_bytes: int,
         on_exit: Callable[[dict[str, Any]], Awaitable[None]] | None,
     ) -> None:
         self.stdout = _OutputPreview(limit, excerpt=excerpt, tail_lines=tail_lines)
@@ -164,11 +242,46 @@ class _CommandCapture(asyncio.SubprocessProtocol):
         self.sink = shell_output_sink.get()
         self.on_exit = on_exit
         self.closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.set_pipe_reading: Callable[[bool], None] | None = None
+        self.output_closed = False
+        split = split_shell_pipe_capture(self.sink)
+        self.observe = split.observe if split else None
+        self.spill = _SpillBuffer(split.write, spill_buffer_bytes, self._set_reading) if split else None
+
+    def _set_reading(self, enabled: bool) -> None:
+        if self.set_pipe_reading is not None:
+            self.set_pipe_reading(enabled)
+
+    def connection_made(self, transport: asyncio.SubprocessTransport) -> None:
+        def set_reading(enabled: bool) -> None:
+            for descriptor in (1, 2):
+                if pipe := transport.get_pipe_transport(descriptor):
+                    if enabled:
+                        pipe.resume_reading()
+                    else:
+                        pipe.pause_reading()
+
+        self.set_pipe_reading = set_reading
 
     def pipe_data_received(self, fd: int, data: bytes) -> None:
-        if self.sink is not None:
+        if self.output_closed:
+            return
+        if self.spill is not None:
+            if self.observe is not None:
+                self.observe(fd, data)
+            self.spill.append(fd, data)
+        elif self.sink is not None:
             self.sink.append(fd, data)
         (self.stdout if fd == 1 else self.stderr).append(data)
+
+    async def drain_storage(self) -> None:
+        if self.spill is not None:
+            await self.spill.drain()
+
+    async def close_storage(self) -> None:
+        self.output_closed = True
+        self.set_pipe_reading = None
+        await self.drain_storage()
 
     async def result(self, returncode: int, *, timeout_diagnostic: str = "") -> dict[str, Any]:
         stdout, stderr = self.stdout.finish(), self.stderr.finish()
@@ -180,6 +293,7 @@ class _CommandCapture(asyncio.SubprocessProtocol):
         }
 
         async def settle() -> None:
+            await self.drain_storage()
             if self.sink is not None:
                 publication = self.sink.publish((self.stdout.truncated, self.stderr.truncated))
                 outputs = await publication if isawaitable(publication) else publication
@@ -267,7 +381,7 @@ async def _run_accounted_command(command, capture, options, timeout_seconds, on_
     process = subprocess.Popen(command, shell=isinstance(command, str), bufsize=0, **options)  # noqa: ASYNC220
     loop = asyncio.get_running_loop()
     pipes = ((1, process.stdout), (2, process.stderr))
-    readers = {}
+    readers: dict[int, tuple[int, asyncio.Future[None]]] = {}
     timed_out = False
     settled = False
 
@@ -287,6 +401,15 @@ async def _run_accounted_command(command, capture, options, timeout_seconds, on_
             done.set_result(None)
         loop.remove_reader(fd)
 
+    def set_reading(enabled: bool) -> None:
+        for fd, (descriptor, done) in readers.items():
+            if not done.done():
+                if enabled:
+                    loop.add_reader(fd, read_pipe, descriptor, fd, done)
+                else:
+                    loop.remove_reader(fd)
+
+    capture.set_pipe_reading = set_reading
     async with observe_local_process(process.pid, on_process_sample):
         try:
             async with asyncio.timeout(timeout_seconds):
@@ -294,9 +417,9 @@ async def _run_accounted_command(command, capture, options, timeout_seconds, on_
                     fd = pipe.fileno()
                     os.set_blocking(fd, False)
                     done = loop.create_future()
-                    loop.add_reader(fd, read_pipe, descriptor, fd, done)
-                    readers[fd] = done
-                await asyncio.gather(*readers.values())
+                    readers[fd] = (descriptor, done)
+                set_reading(True)
+                await asyncio.gather(*(done for _, done in readers.values()))
                 await _await_child_exit(process.pid)
             settled = True
         except TimeoutError:
@@ -307,7 +430,7 @@ async def _run_accounted_command(command, capture, options, timeout_seconds, on_
                 # even when a descendant has held a stdout or stderr descriptor open.
                 with suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL)
-            for fd, done in readers.items():
+            for fd, (_, done) in readers.items():
                 loop.remove_reader(fd)
                 done.cancel()
             for _, pipe in pipes:
@@ -324,34 +447,11 @@ async def _run_accounted_command(command, capture, options, timeout_seconds, on_
     return await capture.result(process.returncode)
 
 
-async def run_local_command(
-    command: str | list[str],
-    *,
-    timeout_seconds: float,
-    output_limit: int,
-    output_excerpt: bool = False,
-    output_tail_lines: int = 0,
-    cwd: Path | None = None,
-    env: dict[str, str] | None = None,
-    stdin_data: bytes | None = None,
-    termination_grace: float = 0,
-    on_started: Callable[[], None] | None = None,
-    on_usage: Callable[[dict], None] | None = None,
-    on_process_sample: Callable[[dict], None] | None = None,
-    on_exit: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
-    shell_executable: str | None = None,
-) -> dict[str, Any]:
-    """Run a bounded command, then call on_exit with the retained exit result."""
-    capture = _CommandCapture(output_limit, excerpt=output_excerpt, tail_lines=output_tail_lines, on_exit=on_exit)
+async def _run_protocol_command(
+    command, capture, options, *, timeout_seconds, stdin_data, termination_grace,
+    on_started, on_process_sample, shell_executable,
+):
     loop = asyncio.get_running_loop()
-    options = {
-        "cwd": cwd, "env": env, "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE,
-        "start_new_session": os.name == "posix",
-        "stdin": asyncio.subprocess.DEVNULL if stdin_data is None else asyncio.subprocess.PIPE,
-    }
-    if (sys.platform == "linux" and on_usage is not None
-            and stdin_data is None and on_started is None and not termination_grace):
-        return await _run_accounted_command(command, capture, options, timeout_seconds, on_usage, on_process_sample)
     job_scope: AbstractContextManager[WindowsCommandJob | None] = nullcontext()
     if sys.platform == "win32":
         from wairu.sessions.windows_command_job import WindowsCommandJob
@@ -398,3 +498,46 @@ async def run_local_command(
     if timed_out:
         return await capture.result(-1, timeout_diagnostic=f"Command timed out after {timeout_seconds}s")
     return await capture.result(transport.get_returncode())
+
+
+async def run_local_command(
+    command: str | list[str],
+    *,
+    timeout_seconds: float,
+    output_limit: int,
+    output_excerpt: bool = False,
+    output_tail_lines: int = 0,
+    spill_buffer_bytes: int = DEFAULT_SPILL_BUFFER_BYTES,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    stdin_data: bytes | None = None,
+    termination_grace: float = 0,
+    on_started: Callable[[], None] | None = None,
+    on_usage: Callable[[dict], None] | None = None,
+    on_process_sample: Callable[[dict], None] | None = None,
+    on_exit: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    shell_executable: str | None = None,
+) -> dict[str, Any]:
+    """Run a bounded command, then call on_exit with the retained exit result."""
+    if not valid_spill_buffer_bytes(spill_buffer_bytes):
+        raise ValueError(f"spill_buffer_bytes must be an integer from 1 through {MAX_SPILL_BUFFER_BYTES}.")
+    capture = _CommandCapture(
+        output_limit, excerpt=output_excerpt, tail_lines=output_tail_lines,
+        spill_buffer_bytes=spill_buffer_bytes, on_exit=on_exit,
+    )
+    options = {
+        "cwd": cwd, "env": env, "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE,
+        "start_new_session": os.name == "posix",
+        "stdin": asyncio.subprocess.DEVNULL if stdin_data is None else asyncio.subprocess.PIPE,
+    }
+    try:
+        if (sys.platform == "linux" and on_usage is not None
+                and stdin_data is None and on_started is None and not termination_grace):
+            return await _run_accounted_command(command, capture, options, timeout_seconds, on_usage, on_process_sample)
+        return await _run_protocol_command(
+            command, capture, options, timeout_seconds=timeout_seconds, stdin_data=stdin_data,
+            termination_grace=termination_grace, on_started=on_started,
+            on_process_sample=on_process_sample, shell_executable=shell_executable,
+        )
+    finally:
+        await capture.close_storage()
