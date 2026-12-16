@@ -1458,7 +1458,7 @@ async def test_attached_tool_receipts_preserve_source_scope_and_redact_output(tm
                     captured = log.read_bytes()
                     assert b"[REDACTED]" in captured and secret.encode() not in captured
                     with Peer([*cli, "--include-darwin"], env, workspace, 35, tmp_path / "darwin-receipt.log") as peer:
-                        peer.terminal(b"Shared host connected")
+                        peer.terminal(b"Mixed transcript connected")
                         peer.send(f"/tools receipt {effect_position}\r".encode())
                         peer.terminal(b"Tool result receipt #")
                         peer.terminal(b"patch_file")
