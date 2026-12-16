@@ -6369,6 +6369,7 @@ one explicit lookup at the official OpenRouter API with the selected
 profile's credential. The report keeps the provider fee and native tokens
 separate from the local attempt outcome. An unsealed or expired response, or
 one with no complete frame carrying an ID, produces no accounting request.
+A verified compressed prefix can supply the ID from its complete frames.
 
 The response view counts leading JSON whitespace and SSE comment lines.
 When the retained body matches cumulative HTTP observations, the view

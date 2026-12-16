@@ -31,7 +31,7 @@ def _generation_from_body(receipt, data):
     if encoding not in ("identity", "gzip", "deflate"):
         return "unsupported_encoding", None
     try:
-        decoded = _inflate(data, encoding)
+        decoded = _inflate(data, encoding, prefix=prefix)
         if len(decoded) > _MAX_DECODED:
             return "observation_limit", None
         text = codecs.getincrementaldecoder("utf-8-sig")().decode(decoded, final=not prefix)

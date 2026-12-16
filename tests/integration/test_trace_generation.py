@@ -1,6 +1,7 @@
 """Read the fee for a trace-bound generation without making a model request."""
 
 import json
+import zlib
 from types import SimpleNamespace
 
 import pytest
@@ -110,6 +111,19 @@ def test_generation_lookup_reads_only_the_fee_for_one_retained_exchange(tmp_path
 def test_generation_identity_requires_a_consistent_complete_protocol_frame(body, expected):
     pytest.importorskip("llmcore.providers.openrouter_generation")
     assert _generation_from_body({"state": "prefix"}, body) == (expected, None)
+
+
+def test_generation_identity_recovers_from_complete_events_in_a_gzip_prefix():
+    pytest.importorskip("llmcore.providers.openrouter_generation")
+    compressor = zlib.compressobj(wbits=31)
+    data = compressor.compress(_event("gen-original") + b'data: {"id":"gen-unsent')
+    data += compressor.flush(zlib.Z_SYNC_FLUSH)
+    assert _generation_from_body({"state": "prefix", "content_encoding": "gzip"}, data) == (
+        "generation_observed", "gen-original",
+    )
+    assert _generation_from_body({"state": "complete", "content_encoding": "gzip"}, data) == (
+        "unreadable_response", None,
+    )
 
 
 def test_buffered_generation_identity_requires_a_complete_chat_completion():
