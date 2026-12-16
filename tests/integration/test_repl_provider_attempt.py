@@ -384,7 +384,7 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
                 assert peer.process.wait(timeout=8) == 0
 
     assert len(script.requests) == 3 and script.requests[1] == script.requests[2] and not script.failures
-    assert b"/recovery route" not in (tmp_path / "owner-retry.log").read_bytes()
+    assert b"review switching models" not in (tmp_path / "owner-retry.log").read_bytes()
     turn.load()
     assert turn.closed and len(turn.results) == 1
     assert profile.read_bytes() == original
@@ -452,7 +452,7 @@ def test_installed_terminal_archives_a_refused_route_and_restores_the_draft(tmp_
             assert peer.terminal(rejected, b"HTTP 400") == rejected, (
                 script.failures, [(req["path"], tuple(req["body"])) for req in script.requests],
             )
-            peer.terminal(b"/recovery route")
+            peer.terminal(b"review switching models for this prompt.")
             if with_image:
                 screenshot.unlink()
             # Keep the original nested action covered in the AVUI image case.
