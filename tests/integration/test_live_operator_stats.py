@@ -233,13 +233,17 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
             assert (balance["held"] > 0) is waiting
             assert (balance["settled"] == 0) is waiting
             values = " · ".join(f"{format_usd(balance[key])} {key}" for key in ("available", "held", "settled"))
-            peer.terminal(f"Workspace spending · USD · {values}".encode())
+            if waiting:
+                peer.visible("Usage", f"Workspace spending · USD · {values}",
+                             "Workspace · Dispatched, awaiting receipt")
+            else:
+                peer.terminal(f"Workspace spending · USD · {values}".encode())
 
         command = [
             str(entry), *launch, "run", "--engine", "lite", "--provider", "deepseek", "--model", fixture.MODEL,
             "--session", "owner", "--budget", budget, "--record-turns", "--tui-backend", "avui",
         ]
-        with Peer(command, env, workspace, 65, tmp_path / "stats.log") as peer:
+        with Peer(command, env, workspace, 65, tmp_path / "stats.log", screen=True) as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Please make the test change to quote.py.\r")
             try:
@@ -253,13 +257,12 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
                 peer.terminal(f"deepseek:{fixture.MODEL}".encode())
                 peer.terminal(b"No observed outcomes for deepseek", b"outcome unconfirmed")
                 peer.send(b"/usage last\r")
-                peer.terminal(b"Current recorded turn")
-                peer.terminal("Model requests · 1 recorded · 1 in progress".encode())
-                peer.terminal(b"No settled model usage observed yet")
-                peer.terminal(b"Turn \xc2\xb7 Dispatched, awaiting receipt")
+                peer.visible(
+                    "Usage", "Current recorded turn", "Model requests · 1 recorded · 1 in progress",
+                    "No settled model usage observed yet", "Turn · Dispatched, awaiting receipt",
+                )
                 peer.send(b"/usage run\r")
                 verify_budget_line(peer, waiting=True)
-                peer.terminal(b"Workspace \xc2\xb7 Dispatched, awaiting receipt")
                 assert len(model.requests) == 1 and source.read_text() == fixture.ORIGINAL
             finally:
                 release.set()
@@ -737,13 +740,14 @@ def test_avui_usage_keeps_an_interrupted_spending_hold_after_switching_budgets(t
         command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite",
                    "--provider", "deepseek", "--model", fixture.MODEL, "--session", "owner", "--record-turns",
                    "--tui-backend", "avui", "--budget"]
-        with Peer([*command, prior], env, workspace, 55, tmp_path / "before.log") as peer:
+        with Peer([*command, prior], env, workspace, 55, tmp_path / "before.log", screen=True) as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Review the current change.\r")
             try:
                 assert entered.wait(20)
                 peer.send(b"/status\r")
-                peer.terminal(b"Workspace \xc2\xb7 Dispatched, awaiting receipt")
+                peer.visible("Session Status", "Current provider attempt", "Workspace spending · USD",
+                             "Workspace · Dispatched, awaiting receipt")
                 before = ledger.status(prior, attempts=True)
                 assert before["holds"]["started"]["attempts"] == 1 and before["settled"] == 0
                 peer.kill()
