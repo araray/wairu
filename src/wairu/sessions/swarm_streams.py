@@ -2046,7 +2046,10 @@ class RecordedWorkerTurn(CodingReceipts):
             try:
                 pending = prepare_reads(self.worker, self.worker.session, request, results, feedback,
                                         guarded=True, reader_tools=observe,
-                                        checkout=self.worker.checkout if "worker_read_archive_through" in self.opened else None)
+                                        checkout=self.worker.checkout if (
+                                            "worker_read_archive_through" in self.opened
+                                            or (self.worker.engine or {}).get("observe_source_reads")
+                                        ) else None)
                 return [messages[0], *feedback], pending
             except sqlite3.OperationalError as exc:
                 if not _is_contention(exc):

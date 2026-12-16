@@ -1,13 +1,149 @@
 """Compare the exact base and head across a recorded, seat-scoped council."""
 
 import json
+import os
+import signal
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
 from benchmarks import replacement
 from tests.integration.test_operator_swarm import DirectReviews
+
+
+@pytest.mark.parametrize("guarded", [False, True], ids=["scheduled", "guarded-recovery"])
+def test_council_cites_darwin_worktree_reads_after_native_delivery(tmp_path, guarded):
+    pytest.importorskip("semantiscan.indexing.passages")
+    workspace, checkout = tmp_path / "workspace", tmp_path / "checkout"
+    workspace.mkdir()
+    replacement.git(workspace, "init", "-qb", "main")
+    author = ("-c", "user.name=Fixture", "-c", "user.email=fixture@invalid")
+    quotes = {"rule.txt": "The primary rule is to preserve the reference.",
+              "check.txt": "The independent check is to open the retained file.",
+              "detail.txt": "The final detail was supplied by a separate range."}
+    for path, quote in quotes.items():
+        (workspace / path).write_text(quote + "\n")
+    replacement.git(workspace, "add", ".")
+    replacement.git(workspace, *author, "commit", "-qm", "original evidence")
+    commit = replacement.git(workspace, "rev-parse", "HEAD").strip()
+    question = "Which option preserves the reviewed reference?"
+    entry = Path(sys.executable).with_name("wairu")
+    cutter = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+original = RecordedWorkerTurn.add
+async def add(self, kind, key, **options):
+    if kind == "attempt.settled" and self.provider_attempt.get("observe_results"):
+        os.kill(os.getpid(), signal.SIGKILL)
+    return await original(self, kind, key, **options)
+RecordedWorkerTurn.add = add
+main()
+"""
+
+    class Review:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.council = False
+
+        def answer(self, wire):
+            messages = wire["messages"]
+            if not self.council:
+                text = "\n".join(message.get("content") or "" for message in messages)
+                assert wire.get("stream") is True
+                phase = len(self.requests)
+                if phase == 1:
+                    return "Plan:\n1. Read the assigned rule and compare the two checks."
+                if phase == 2:
+                    return [("rule", "read_file_lines", {"path": "rule.txt", "limit": 1}),
+                            ("checks", "read_file_ranges", {"ranges": [
+                                {"path": path, "limit": 1} for path in ("check.txt", "detail.txt")
+                            ]})]
+                assert phase == 3
+                native = [row for row in messages if row["role"] == "tool"]
+                assert len(native) == 2 and len({row["tool_call_id"] for row in native}) == 2
+                assert all(text.count(quote) == 1 and any(quote in row["content"] for row in native)
+                           for quote in quotes.values())
+                return "Final Answer: The rule and both checks support preserving the reference. GOAL_COMPLETE"
+            brief = json.loads(next(message["content"] for message in messages if message["role"] == "user"))
+            assert brief["question"] == question
+            pages = brief["source_passages"]
+            expected = quotes if wire["model"] == replacement.MODEL else {}
+            assert {row["source"]: row["text"].strip() for row in pages} == expected
+            return json.dumps({"choice": "A", "rationale": "Keep the reference stable.",
+                               "strongest_objection": "The change could need a separate check.",
+                               "verification": "Compare the committed text.", "citations": [
+                                   {"field": "rationale", "entry_id": row["entry_id"], "quote": row["text"].strip()}
+                                   for row in pages
+                               ]})
+
+    with replacement.serve(script := Review()) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile = Path(flags[1])
+        with profile.open("a") as stream:
+            stream.write("\n[wairu.swarm_darwin]\nobserve_source_reads=true\n[wairu.plugins.files]\nbatch_reads=true\n")
+
+        def cli(*args, cut=False, expected=0):
+            command, prefix = (sys.executable, ["-c", cutter]) if cut else (entry, [])
+            code, expired, output, error = replacement.invoke(command, [*prefix, *flags[:2], *args], env, workspace, 80)
+            assert not script.failures and not expired and code == (-signal.SIGKILL if cut else expected), (
+                output, error, script.failures,
+            )
+            if not cut:
+                return error.decode() if expected == 2 else json.loads(output)
+
+        assignment = cli("worktree", "create", str(checkout), "--target", "main",
+                         *(arg for path in quotes for arg in ("--owns", path)))
+        budget_flags = ()
+        if guarded:
+            budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "256")["budget_id"]
+            budget_flags = ("--budget", budget)
+        result = cli("swarm", "run", "--task", "Review the rule, check and detail in their numbered ranges.",
+                     "--model", f"deepseek:{replacement.MODEL}", "--worktree", f"1={assignment['assignment']}",
+                     "--member-engine", "1=darwin", *budget_flags, cut=guarded)
+        if guarded:
+            [batch] = cli("swarm", "list")
+            batch = batch["id"]
+            pending = cli("council", "reads", batch)
+            assert len(pending) == 3 and all(row["confirmation"] is None for row in pending)
+            assert "no confirmed tool-result delivery" in cli(
+                "council", "run", "--question", question, "--option", "A", "--option", "B",
+                "--seat", f"reviewer=deepseek:{replacement.MODEL}", "--seat", "blind=deepseek:deepseek-v4-pro",
+                "--cite-read", f"reviewer={batch}/{pending[0]['id']}", "--source-ref", commit,
+                "--preview-roster", expected=2,
+            )
+            assert len(script.requests) == 3
+            result = cli("swarm", "resume", batch, "--generation", "1", "--member", "1")
+        assert result["state"] == "completed" and len(script.requests) == 3
+        batch = result["batch_id"]
+        receipts = cli("council", "reads", batch, "--member", "1")
+        assert {row["source"] for row in receipts} == set(quotes)
+        for row in receipts:
+            assert row["source_checkout"] == assignment["assignment"] and row["source_root"] == str(checkout)
+            assert row["confirmation"]["recovered"] is guarded
+            assert row["confirmation"]["confirmed_generation"] == (2 if guarded else 1)
+            read = cli("swarm", "read", batch, row["id"], "--member", "1")
+            assert read["status"] == "verified" and read["lines"] == [f"1|{quotes[row['source']]}"]
+        ref = workspace / "rule.txt"
+        ref.write_text("Current checkout uses a different rule.\n")
+        replacement.git(workspace, *author, "commit", "-qam", "new revision")
+        command = ("council", "run", "--record", "--question", question, "--option", "A", "--option", "B",
+                   "--seat", f"reviewer=deepseek:{replacement.MODEL}", "--seat", "blind=deepseek:deepseek-v4-pro",
+                   "--max-rounds", "1", "--prompt-ballots",
+                   *(arg for row in receipts for arg in ("--cite-read", f"reviewer={batch}/{row['id']}")))
+        failure = cli(*command, "--source-ref", "HEAD", "--preview-roster", expected=2)
+        assert "different file revision" in failure and len(script.requests) == 3
+        script.council = True
+        memo = cli(*command, "--source-ref", commit)
+        seats = {row["seat"]: row for row in memo["seats"]}
+        assert len(seats["reviewer"]["source_citations"]) == 3 and not seats["blind"].get("source_citations")
+        assert len(script.requests) == 5
 
 
 def test_quote_recovery_seals_both_votes_with_the_same_two_provider_requests(tmp_path):

@@ -8640,6 +8640,11 @@ a new receipt to review fresher web evidence.
 
 ### Inspect recorded workspace reads
 
+To capture reads from Darwin Swarm worktrees, set
+`observe_source_reads = true` under `[wairu.swarm_darwin]` before launching the
+batch. With a supported scheduled or budgeted route, confirmed single reads
+and individual pages from `read_file_ranges` can be selected in a Council.
+
 To reopen the historical rows, run `wairu swarm reads BATCH --member 1`,
 then `wairu swarm read BATCH READ_ID --member 1`. In `wairu swarm attach BATCH`,
 select a worker and press `l` to open its reads. In council evidence, select
