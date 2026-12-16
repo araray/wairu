@@ -1768,7 +1768,7 @@ class REPLSession:
                         "interactive_tokenizer_offload_feedback", "interactive_retire_stale_sources",
                         "keep_recent"} if frozen_interactive_compaction else set()
             if frozen_recent_source_policy:
-                admitted.add("retire_recent_sources")
+                admitted.update({"retire_recent_sources", "retire_whole_file_sources"})
             if frozen_context_retry_limit:
                 admitted.add("max_context_retries")
             other = {key: value for key, value in compaction.items() if key not in admitted}
@@ -2336,10 +2336,16 @@ class REPLSession:
             private_council_scope = council.recorded_scope() if council is not None and not planning and not restricted else None
             frozen_swarm_preset = bool(swarm_scope and swarm_scope.get("worker_preset"))
             context_options = {}
-            from wairu.sessions.swarm_source_retirement import recent_source_retirement_enabled
+            from wairu.sessions.swarm_source_retirement import (
+                recent_source_retirement_enabled,
+                whole_file_source_history_enabled,
+            )
 
             if not planning:
-                context_options["retire_recent_sources"] = recent_source_retirement_enabled(settings, self._llmcore)
+                recent = recent_source_retirement_enabled(settings, self._llmcore)
+                context_options["retire_recent_sources"] = recent
+                if whole_file_source_history_enabled(settings, recent, rolling):
+                    context_options["whole_file_source_history"] = True
             from wairu.sessions.context_retry_evidence import direct_input_window_from_config
 
             direct_input_window = not self.recorded_pool_name and direct_input_window_from_config(

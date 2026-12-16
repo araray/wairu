@@ -62,21 +62,23 @@ shell_process_sample: ContextVar[Callable[[dict], None] | None] = ContextVar("sh
 
 
 observe_text_read_source: ContextVar[bool] = ContextVar("observe_text_read_source", default=False)
+observe_text_read_revision: ContextVar[bool] = ContextVar("observe_text_read_revision", default=False)
 bound_whole_file_read: ContextVar[tuple[Path, int] | None] = ContextVar("bound_whole_file_read", default=None)
 
 
 class LocalTextRead(dict):
     """The text payload and the canonical source opened by the native reader."""
 
-    def __init__(self, content: str, size: int, source: Path):
+    def __init__(self, content: str, size: int, source: Path, revision: str | None = None):
         super().__init__(content=content, size=size)
         self.source = source
+        self.revision = revision
 
 
 def _text_read_result(content: str, size: int, path: Path, *,
                       revision_status: str | None = None, revision: str | None = None) -> dict:
     if observe_text_read_source.get():
-        result = LocalTextRead(content, size, path)
+        result = LocalTextRead(content, size, path, revision)
     else:
         result = {"content": content, "size": size}
     if revision_status is not None:
@@ -265,15 +267,21 @@ class ShellPlugin(WairuPlugin):
                 return {"error": f"Not a file: {path}"}
 
             revision_status = "unavailable" if revisioned else None
-            if revisioned and limit >= 0:
+            if (revisioned or observe_text_read_revision.get()) and limit >= 0:
                 try:
                     payload = snapshot_text(file_path, 4 * limit, stop)
                 except SearchSkip as exc:
                     reason = str(exc)
                     if reason == "changed_during_search":
                         return {"error": "File changed during the read. Read it again.", "error_code": "stale_target"}
-                    revision_status = {"too_large": "truncated", "binary": "not_editable"}.get(reason, "unavailable")
+                    if revisioned:
+                        revision_status = {"too_large": "truncated", "binary": "not_editable"}.get(reason, "unavailable")
                 else:
+                    if not revisioned:
+                        text = payload.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+                        if len(text) > limit:
+                            text = text[:limit] + f"\n... (truncated at {limit} chars)"
+                        return _text_read_result(text, len(payload), file_path, revision=byte_revision(payload))
                     try:
                         text = decode_editable(payload)
                     except ValueError:

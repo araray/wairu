@@ -6084,6 +6084,7 @@ class ToolDispatcher:
             original_handoff = prepared_options.get("history_handoff")
             original_active_handoff = prepared_options.get("active_history_handoff")
             source_retirement = None
+            source_session = source_revisions = whole_files = None
             retirement_key = None
             feedback_reuse = None
             if (worker_turn and step and worker_turn.worker.checkout
@@ -6094,11 +6095,26 @@ class ToolDispatcher:
                     retirement_key = "active_history_handoff"
                 elif receipts.opened.get("headless_compaction") and (receipts.rolling_cut or receipts.context_retry_handoff):
                     retirement_key = "history_handoff"
+            if (step and (retirement_key or receipts.opened.get("retire_recent_sources") is True)
+                    and receipts.opened.get("whole_file_source_history") is True
+                    and any(row["step"] < step and row["result"].get("local_text_observation") for row in receipts.results.values())):
+                from wairu.sessions.swarm_source_retirement import (
+                    coding_source_revisions,
+                    whole_file_retirements,
+                )
+
+                source_revisions = await asyncio.to_thread(coding_source_revisions, receipts, step)
+                if source_revisions:
+                    source_session = await self._saved_source_session()
+                    whole_files = await asyncio.to_thread(
+                        whole_file_retirements, receipts, source_session.messages, source_revisions,
+                    )
             if retirement_key and (handoff := prepared_options.get(retirement_key)):
                 from wairu.sessions.swarm_source_retirement import retire_recorded_handoff_sources
 
                 projected, source_retirement = await asyncio.to_thread(
                     retire_recorded_handoff_sources, handoff, receipts, step,
+                    current=source_revisions, whole_files=whole_files,
                 )
                 if source_retirement:
                     prepared_options = {**prepared_options, retirement_key: projected}
@@ -6153,23 +6169,21 @@ class ToolDispatcher:
                 self._system_message_sent = not initial["send_system"]
             recent_source_retirement = None
             if step and receipts.opened.get("retire_recent_sources") is True:
-                from llmcore.exceptions import LLMCoreError
-
                 from wairu.sessions.swarm_source_retirement import (
                     coding_source_revisions,
                     recent_source_projections,
                 )
 
-                current = await asyncio.to_thread(coding_source_revisions, receipts, step)
-                if current:
+                if source_revisions is None:
+                    source_revisions = await asyncio.to_thread(coding_source_revisions, receipts, step)
+                if source_revisions:
                     if not self._supports_chat_field("tool_result_projections") or completion is None:
                         raise UnsettledTurn("contract_changed", "Recent source retirement requires pinned llmcore tool results")
-                    try:
-                        session = await self._llmcore.get_session(self._session_id)
-                    except LLMCoreError as exc:
-                        raise UnsettledTurn("history_unavailable", "Could not reopen native tool history") from exc
+                    if source_session is None:
+                        source_session = await self._saved_source_session()
                     projections, recent_source_retirement = await asyncio.to_thread(
-                        recent_source_projections, receipts, session.messages, prepared_options, current,
+                        recent_source_projections, receipts, source_session.messages, prepared_options, source_revisions,
+                        whole_files=whole_files,
                     )
                     if projections:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}
@@ -6776,6 +6790,14 @@ class ToolDispatcher:
         self._last_response_streamed = bool(attempt["completion"].get("stream"))
         self._system_message_sent = True
         return saved.assistant.content
+
+    async def _saved_source_session(self):
+        from llmcore.exceptions import LLMCoreError
+
+        try:
+            return await self._llmcore.get_session(self._session_id)
+        except LLMCoreError as exc:
+            raise UnsettledTurn("history_unavailable", "Could not reopen native tool history") from exc
 
     def _supports_deferred_accounting(self):
         return getattr(self._llmcore, "supports_deferred_openrouter_accounting", False) is True
@@ -9197,6 +9219,10 @@ class ToolDispatcher:
                     handler = tool_source.direct_handler(call["name"]) if tool_source else tool_def.handler
                     pure_worker_read = type(getattr(handler, "__self__", None)) in (FilesPlugin, ShellPlugin)
             planning_read = participant_read or bool(receipts and receipts.planning)
+            track_whole_file_revision = (
+                receipts is not None and receipts.opened.get("whole_file_source_history") is True
+                and not (has_tool_hooks or planning_read) and _is_repeatable_whole_file_reader(tool_def, tool_source)
+            )
             if planning_read:
                 from wairu.sessions.session_plans import trusted_plan_read
 
@@ -9540,15 +9566,21 @@ class ToolDispatcher:
 
                 with bound_workspace_text_search(code_search):
                     exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
-            elif whole_file is not None or (tool_source is None and receipts and call["name"] == "read_file"
+            elif track_whole_file_revision or whole_file is not None or (tool_source is None and receipts and call["name"] == "read_file"
                     and retains_whole_file_source(receipts) and _is_builtin_whole_file_reader(tool_def)):
-                from wairu.plugins.builtin.shell import bound_whole_file_read, observe_text_read_source
+                from wairu.plugins.builtin.shell import (
+                    bound_whole_file_read,
+                    observe_text_read_revision,
+                    observe_text_read_source,
+                )
 
                 bound_token = bound_whole_file_read.set(whole_file)
-                source_token = observe_text_read_source.set(retains_whole_file_source(receipts))
+                source_token = observe_text_read_source.set(track_whole_file_revision or retains_whole_file_source(receipts))
+                revision_token = observe_text_read_revision.set(track_whole_file_revision)
                 try:
                     exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
                 finally:
+                    observe_text_read_revision.reset(revision_token)
                     observe_text_read_source.reset(source_token)
                     bound_whole_file_read.reset(bound_token)
             elif tool_source is None:
@@ -9619,12 +9651,17 @@ class ToolDispatcher:
                 and valid_local_text_result(exec_result["result"])
             ):
                 exec_result["local_text_read"] = True
-                if retains_whole_file_source(receipts):
+                saved_text = retains_whole_file_source(receipts)
+                if saved_text or track_whole_file_revision:
                     from wairu.plugins.builtin.shell import LocalTextRead
 
                     result = exec_result["result"]
                     if type(result) is LocalTextRead and result.source.is_relative_to(receipts.workspace):
-                        exec_result["local_text_source"] = result.source.relative_to(receipts.workspace).as_posix()
+                        relative_source = result.source.relative_to(receipts.workspace).as_posix()
+                        if saved_text:
+                            exec_result["local_text_source"] = relative_source
+                        if track_whole_file_revision:
+                            exec_result["local_text_observation"] = {"path": relative_source, "revision": result.revision}
             if undo_snapshot is not None and not _mutation_succeeded(exec_result):
                 # The tool failed (or reported an error): usually nothing
                 # was mutated and the snapshot would make /undo a no-op

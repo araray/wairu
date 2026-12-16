@@ -62,7 +62,17 @@ async def test_prefix_matches_previous_text_and_size(tmp_path, limit):
         content = path.read_text(encoding="utf-8", errors="replace")
         if len(content) > limit:
             content = content[:limit] + f"\n... (truncated at {limit} chars)"
-        assert await plugin.read_file(str(path)) == {"content": content, "size": len(raw)}
+        expected = {"content": content, "size": len(raw)}
+        assert await plugin.read_file(str(path)) == expected
+        source_token = shell.observe_text_read_source.set(True)
+        revision_token = shell.observe_text_read_revision.set(True)
+        try:
+            observed = await plugin.read_file(str(path))
+        finally:
+            shell.observe_text_read_revision.reset(revision_token)
+            shell.observe_text_read_source.reset(source_token)
+        assert observed == expected and observed.source == path
+        assert observed.revision == (byte_revision(raw) if len(raw) <= 4 * limit else None)
 
 
 async def test_short_preview_uses_only_a_prefix_and_reports_its_open_file_size(tmp_path, monkeypatch):

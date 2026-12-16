@@ -13,6 +13,7 @@ from wairu.sessions.swarm_source_retirement import (
     recorded_source_revisions,
     retire_handoff_sources,
     valid_source_retirement,
+    whole_file_retirements,
 )
 from wairu.sessions.trace_worker_handoff import handoff_source_ranges
 
@@ -103,3 +104,44 @@ def test_recent_native_batch_retires_only_the_verified_changed_range(tmp_path):
     assert recent_source_projections(turn, [request, forged], {}, current) == ((), None)
     turn.result_sequences[key] = 14
     assert recent_source_projections(turn, [request, result], {}, current) == ((), None)
+
+
+def test_whole_file_retirement_binds_offloaded_feedback_and_clipped_handoff(tmp_path):
+    target = tmp_path / "notes.txt"
+    before, after = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+    args = {"path": "notes.txt"}
+    request = Message(role="assistant", content="", tool_calls=[
+        {"id": "plain", "type": "function", "function": {"name": "read_file", "arguments": json.dumps(args)}},
+    ])
+    result = Message(role="tool", content='{"path":"notes.txt","saved_text":"known"}', tool_call_id="plain")
+    key = (0, "plain")
+    turn = SimpleNamespace(
+        workspace=str(tmp_path),
+        steps={0: {"request_id": request.id, "calls": [{"id": "plain", "name": "read_file", "arguments": args}]}},
+        results={key: {"executed": True, "result": {
+            "tool_name": "read_file", "success": True, "local_text_read": True,
+            "local_text_observation": {"path": "notes.txt", "revision": before},
+            "result": {"size": 13, "content": "original text"},
+        }}},
+        result_sequences={key: 4},
+        offloaded_feedback={1: {"saved_text_calls": ["plain"], "feedback": {"plain": result.content}}},
+        call_key=lambda step, call_id: (step, call_id),
+    )
+    current = {target: (after, 12)}
+    retired = whole_file_retirements(turn, [request, result], current)
+    marker = {"source_revision_superseded": True, "read_current": {"path": str(target), "expected_revision": after}}
+    assert retired == {result.id: (marker, 4, 12)}
+    assert whole_file_retirements(turn, [request, result], {target: (before, 12)}) == {}
+    forged = result.model_copy(update={"content": result.content.replace("known", "forged")})
+    assert whole_file_retirements(turn, [request, forged], current) == {}
+    archive = [
+        {"source": request.id, "role": "assistant", "calls": [{"id": "plain", "name": "read_file"}]},
+        {"source": result.id, "role": "tool", "result_for": "plain", "head": "original", "tail": "text",
+         "omitted_chars": 1, "saved_text": "known"},
+    ]
+    handoff = HistoryHandoff((request.id, result.id), "sha256:" + "c" * 64, "\n".join(map(json_line, archive)))
+    projected, receipt = retire_handoff_sources(handoff, current, live_cursor=True, whole_files=retired)
+    assert json.loads(projected.text.splitlines()[-1]) == {
+        "source": result.id, "role": "tool", "result_for": "plain", "saved_text": "known", **marker,
+    }
+    assert receipt["edit_results"] == [12] and receipt["pages"] == 1

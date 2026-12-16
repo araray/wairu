@@ -274,6 +274,15 @@ def _matches_compacted_page(turn, step, call_id, execution, content):
         return False
 
 
+def matches_saved_file_feedback(turn, step, call_id, execution, content, *, full=None):
+    if content == (full if full is not None else _saved_feedback(execution)):
+        return True
+    projection = turn.offloaded_feedback.get(step + 1, {})
+    return (
+        call_id in projection.get("saved_text_calls", ()) and content == projection["feedback"].get(call_id)
+    ) or _matches_compacted_page(turn, step + 1, call_id, execution, content)
+
+
 def match_saved_text_reads(turn, covered):
     """Bind covered native result messages to the original assistant and host receipt."""
     from wairu.sessions.saved_search_reads import (
@@ -307,12 +316,8 @@ def match_saved_text_reads(turn, covered):
         if execution is None:
             continue
         full = _saved_feedback(execution)
-        if message.content != full:
-            projection = turn.offloaded_feedback.get(step + 1, {})
-            offloaded = (call_id in projection.get("saved_text_calls", ())
-                         and message.content == projection["feedback"].get(call_id))
-            if not offloaded and not _matches_compacted_page(turn, step + 1, call_id, execution, message.content):
-                continue
+        if not matches_saved_file_feedback(turn, step, call_id, execution, message.content, full=full):
+            continue
         sequence = turn.result_sequences[turn.call_key(step, call_id)]
         matched[message.id] = {
             "ref": _selector(turn, message.id, sequence), "source": message.id,

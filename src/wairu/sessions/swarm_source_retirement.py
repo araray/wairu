@@ -25,8 +25,10 @@ def coding_source_revisions(turn, step):
     return latest_native_revisions(native_edit_images(turn, through_step=step - 1))
 
 
-def retire_recorded_handoff_sources(handoff, turn, step):
-    return retire_handoff_sources(handoff, coding_source_revisions(turn, step), live_cursor=turn.category == "coding")
+def retire_recorded_handoff_sources(handoff, turn, step, *, current=None, whole_files=None):
+    if current is None:
+        current = coding_source_revisions(turn, step)
+    return retire_handoff_sources(handoff, current, live_cursor=turn.category == "coding", whole_files=whole_files)
 
 
 def recent_source_retirement_enabled(settings, client=None):
@@ -43,7 +45,35 @@ def recent_source_retirement_enabled(settings, client=None):
         return False
 
 
-def recent_source_projections(turn, messages, options, current):
+def whole_file_source_history_enabled(settings, recent, rolling):
+    value = (settings or {}).get("retire_whole_file_sources", True)
+    if type(value) is not bool:
+        raise ValueError("wairu.compaction.retire_whole_file_sources must be a boolean")
+    return value and (recent or (rolling or {}).get("retire_stale_sources") is True)
+
+
+def whole_file_retirements(turn, messages, current):
+    """Bind superseded plain text to its canonical native read and later edit."""
+    from wairu.sessions.saved_text_reads import covered_tool_results, matches_saved_file_feedback
+
+    root = Path(turn.workspace)
+    retired = {}
+    for message, _, step, call in covered_tool_results(turn, messages, "read_file"):
+        key = turn.call_key(step, call["id"])
+        execution = turn.results.get(key, {}).get("result", {})
+        if execution.get("local_text_read") is not True or not (source := execution.get("local_text_observation")):
+            continue
+        read_at = turn.result_sequences[key]
+        path = root / source["path"]
+        edit = current.get(path)
+        if (not edit or edit[1] <= read_at or edit[0] == source["revision"]
+                or not matches_saved_file_feedback(turn, step, call["id"], execution, message.content)):
+            continue
+        retired[message.id] = (_retired_page({"path": str(path)}, current, True), read_at, edit[1])
+    return retired
+
+
+def recent_source_projections(turn, messages, options, current, *, whole_files=None):
     """Replace only native reads matched to an executed result from this turn."""
     from llmcore.context import ToolResultProjection, history_handoff_digest
 
@@ -85,6 +115,17 @@ def recent_source_projections(turn, messages, options, current):
             reads.add(read_at)
             edits.update(retired)
             pages += len(retired)
+    if whole_files:
+        for message in messages:
+            if message.id in excluded or not (plain := whole_files.get(message.id)):
+                continue
+            payload, read_at, edit_at = plain
+            projections.append(ToolResultProjection(
+                message.id, history_handoff_digest((message,)), json_line(payload),
+            ))
+            reads.add(read_at)
+            edits.add(edit_at)
+            pages += 1
     proof = {"read_results": sorted(reads), "edit_results": sorted(edits), "pages": pages} if projections else None
     return tuple(projections), proof
 
@@ -150,7 +191,7 @@ def retire_native_read_payload(tool, payload, current, *, live_cursor=False):
     return payload, []
 
 
-def _retire_source_text(text, current, sources=None, *, live_cursor=False):
+def _retire_source_text(text, current, sources=None, *, live_cursor=False, whole_files=None):
     lines = text.split("\n")
     calls, edits, pages = {}, set(), 0
     for position, line in enumerate(lines):
@@ -174,6 +215,11 @@ def _retire_source_text(text, current, sources=None, *, live_cursor=False):
             retired = [sequence] if sequence else []
         elif name == "read_file_ranges":
             edited, retired = _retire_batch(quote, current, live_cursor=live_cursor)
+        elif name == "read_file" and whole_files and (plain := whole_files.get(source)):
+            replacement, _, edit_at = plain
+            content_fields = {"text", "head", "tail", "omitted_chars", "same_text_as"}
+            edited = {key: value for key, value in quote.items() if key not in content_fields} | replacement
+            retired = [edit_at]
         else:
             continue
         if retired:
@@ -188,11 +234,13 @@ def retire_archived_source_text(text, current):
     return _retire_source_text(text, current)[0] if current else text
 
 
-def retire_handoff_sources(handoff, current, *, live_cursor=False):
+def retire_handoff_sources(handoff, current, *, live_cursor=False, whole_files=None):
     """Replace stale per-file quotes while preserving the original occurrence and call IDs."""
     if handoff is None or not current:
         return handoff, None
-    text, edits, pages = _retire_source_text(handoff.text, current, set(handoff.source_message_ids), live_cursor=live_cursor)
+    text, edits, pages = _retire_source_text(
+        handoff.text, current, set(handoff.source_message_ids), live_cursor=live_cursor, whole_files=whole_files,
+    )
     if not edits:
         return handoff, None
     return replace(handoff, text=text), {

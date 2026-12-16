@@ -1180,6 +1180,13 @@ class CodingReceipts(JournalWriter):
                 type(body["retire_recent_sources"]) is not bool or self.stream_category != "coding" or version == 1
             ):
                 raise ValueError("Invalid recent source retirement policy")
+            if "whole_file_source_history" in body and (
+                body["whole_file_source_history"] is not True or self.stream_category != "coding" or version == 1
+                or (body.get("retire_recent_sources") is not True and not (
+                    body.get("interactive_compaction") or body.get("headless_compaction") or {}
+                ).get("retire_stale_sources"))
+            ):
+                raise ValueError("Invalid whole-file source history policy")
             if structured_interactive or version in STRUCTURED_CODING_VERSIONS.values():
                 self.response_schema = ResponseSchema.from_record(body.get("response_schema"))
             elif "response_schema" in body:
@@ -1902,7 +1909,8 @@ class CodingReceipts(JournalWriter):
                 )
 
                 reads = {self.result_sequences[key] for key, row in self.results.items()
-                         if row["step"] < step and row["result"]["tool_name"] in ("read_file_lines", "read_file_ranges")
+                         if row["step"] < step and (row["result"]["tool_name"] in ("read_file_lines", "read_file_ranges")
+                                                   or row["result"].get("local_text_observation"))
                          and row.get("executed") is True and row["result"].get("success") is True}
                 edits = {sequence for _, sequence in coding_source_revisions(self, step).values()}
                 if (self.opened.get("retire_recent_sources") is not True or not body.get("replay_pin")
@@ -2869,6 +2877,17 @@ class CodingReceipts(JournalWriter):
                                    for call in self.steps.get(body.get("step"), {}).get("calls", ()))
                     ):
                         raise ValueError("Recorded numbered page does not match a settled local read_file_lines invocation")
+            if "local_text_observation" in result:
+                source = result["local_text_observation"]
+                if (self.opened.get("whole_file_source_history") is not True or result.get("local_text_read") is not True
+                        or not isinstance(source, dict) or source.keys() != {"path", "revision"}
+                        or not valid_saved_text_source(source["path"])
+                        or ("local_text_source" in result and source["path"] != result["local_text_source"])
+                        or ((revision := source["revision"]) is not None
+                            and (not isinstance(revision, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", revision)))
+                        or (result["result"].get("revision_status") == "complete"
+                            and source["revision"] != result["result"].get("revision"))):
+                    raise ValueError("Invalid local whole-file source observation")
             if "terminal_control" in proof or result.get("recovery") == TERMINAL_CONTROL_ADOPTED:
                 step = body.get("step")
                 call = next((row for row in self.steps.get(step, {}).get("calls", ()) if row["id"] == result["call_id"]), None)

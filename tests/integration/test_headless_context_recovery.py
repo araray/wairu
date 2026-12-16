@@ -1075,7 +1075,8 @@ main()
 
 @pytest.mark.parametrize("surface", ["headless", "interactive"])
 @pytest.mark.parametrize("storage", ["handoff", "native"])
-def test_foreground_retires_a_numbered_read_after_a_confirmed_edit(tmp_path, monkeypatch, surface, storage):
+@pytest.mark.parametrize("reader", ["numbered", "plain"])
+def test_foreground_retires_a_source_read_after_a_confirmed_edit(tmp_path, monkeypatch, surface, storage, reader):
     from benchmarks import replacement as fixture
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
@@ -1085,6 +1086,7 @@ def test_foreground_retires_a_numbered_read_after_a_confirmed_edit(tmp_path, mon
 
     interactive = surface == "interactive"
     rolling = storage == "handoff"
+    plain = reader == "plain"
     if interactive:
         pytest.importorskip("avui")
         monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -1095,7 +1097,9 @@ def test_foreground_retires_a_numbered_read_after_a_confirmed_edit(tmp_path, mon
     old, new = "ORIGINAL-SOURCE-ROW", "CURRENT-SOURCE-ROW"
     sibling = "UNCHANGED-NEIGHBOR-ROW"
     target = workspace / "edited.txt"
-    target.write_text(old + "\n" + "z! " * 420 + "\n")
+    ending = "\r\n" if plain else "\n"
+    target.write_bytes((old + ending + "z! " * 420 + ending).encode())
+    original_bytes = target.read_bytes()
     (workspace / "untouched.txt").write_text(sibling + "\n" + "y! " * 420 + "\n")
     (workspace / "notes.txt").write_text("x! " * 1300 + "\n")
     task = "Read the numbered source, repair its first row, and inspect the live revision."
@@ -1114,6 +1118,9 @@ def test_foreground_retires_a_numbered_read_after_a_confirmed_edit(tmp_path, mon
             self.position += 1
             position = self.position
             if position == 1:
+                if plain:
+                    return [("old", "read_file", {"path": "edited.txt"}),
+                            ("neighbor", "read_file", {"path": "untouched.txt"})]
                 return [("old", "read_file_lines", {"path": "edited.txt", "limit": 2}),
                         ("neighbor", "read_file_lines", {"path": "untouched.txt", "limit": 2})]
             if position == 2:
@@ -1124,7 +1131,10 @@ def test_foreground_retires_a_numbered_read_after_a_confirmed_edit(tmp_path, mon
                           for line in (message.get("content") or "").splitlines() if line.startswith("{")
                           and "result_for" in (row := json.loads(line))}
             else:
-                quotes = {key: json.loads(fixture.native_feedback(messages, key)[-1][1]) for key in ("old", "neighbor")}
+                quotes = {}
+                for key in ("old", "neighbor"):
+                    content = fixture.native_feedback(messages, key)[-1][1]
+                    quotes[key] = {"text": content} if plain and content.startswith("File size:") else json.loads(content)
             assert sibling in json.dumps(quotes["neighbor"]), "The request lost the unchanged source row"
             if position == 3:
                 assert old in json.dumps(quotes["old"]), "The request did not retain the original source row"
@@ -1176,7 +1186,8 @@ CodingReceipts.add = stop_after_edit
                 peer.send(b"/allow 1\r")
                 assert peer.process.wait(timeout=20) == 74, script.failures
         else:
-            common += ["--engine", "lite", "--allowed-tools", "read_file_lines,patch_file", "--output-format", "jsonl"]
+            tools = "read_file_lines,patch_file,read_file" if plain else "read_file_lines,patch_file"
+            common += ["--engine", "lite", "--allowed-tools", tools, "--output-format", "jsonl"]
             code, expired, output, error = fixture.invoke(
                 sys.executable, ["-B", "-c", cut, *common, "--record-turn", "-p", task], env, workspace, 45,
             )
@@ -1193,6 +1204,8 @@ CodingReceipts.add = stop_after_edit
         with profile.open("a") as config:
             option = f"{surface}_retire_stale_sources" if rolling else "retire_recent_sources"
             config.write(f"{option}=false\n")
+            if plain:
+                config.write("retire_whole_file_sources=false\n")
         resume = [*common, "--resume-turn", turn.id, "--trace-context"]
         if interactive:
             traces = tmp_path / "traces"
@@ -1216,6 +1229,13 @@ CodingReceipts.add = stop_after_edit
     events = inspect_timeline([trace], journal=journal, workspace=str(workspace))["events"]
     [first] = [event for event in events if event["kind"] == "attempt.started" and event["step"] == 3]
     edit = turn.result_sequences[turn.call_key(2, "edit")]
+    if plain:
+        from wairu.plugins.text_edits import byte_revision
+
+        saved = turn.results[turn.call_key(0, "old")]["result"]
+        assert saved["local_text_observation"] == {"path": target.name, "revision": byte_revision(original_bytes)}
+        assert "\r" not in saved["result"]["content"]
+        assert target.read_bytes().startswith((new + "\r\n").encode())
     capture = inspect_trace(trace, include_context=True)
     if rolling:
         cut_row = next(row for row in rows if row["seq"] == original_cut["sequence"])
