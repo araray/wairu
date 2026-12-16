@@ -5331,7 +5331,8 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
 
     if coding_loop and importlib.util.find_spec("avui"):
         with config.open("a") as handle:
-            handle.write('\n[wairu.council.presets.picker]\nrevision=1\n'
+            handle.write('\n[providers.fixture]\ntype="fixture"\ndefault_model="model"\n'
+                         '\n[wairu.council.presets.picker]\nrevision=1\n'
                          'seats=["reader=fixture/one","critic=fixture/two"]\n')
         down = b"\x1b[B"
         selected_read = seen["deepseek-fixture"]
