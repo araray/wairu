@@ -2130,12 +2130,12 @@ def test_headless_pool_resume_uses_its_saved_members_after_defaults_change(tmp_p
 
 
 @contextmanager
-def rate_limited_pool(tmp_path, *, retry_after=60):
+def rate_limited_pool(tmp_path, *, retry_after=60, limited_models=("deepseek-chat", "moonshot-v1-8k")):
     rejected = set()
 
     def respond(handler, wire):
         model = wire["model"]
-        if model not in rejected:
+        if model in limited_models and model not in rejected:
             rejected.add(model)
             body = b'{"error":{"message":"Fixture rate limit","type":"rate_limit_error"}}'
             handler.send_response(429)
@@ -2156,6 +2156,30 @@ def rate_limited_pool(tmp_path, *, retry_after=60):
 
     with guarded_coding(tmp_path, "kimi", "moonshot-v1-8k", pool=True, respond=respond) as harness:
         yield harness
+
+
+def test_guarded_pool_prefers_an_available_account_in_a_fresh_process(tmp_path):
+    """A previous process's account cooldown must not park an available pool."""
+    with rate_limited_pool(tmp_path, retry_after=120, limited_models=("deepseek-chat",)) as harness:
+        cli = harness.cli
+        cli("swarm", "capacity", "set", "primary", "--account", "--limit", "1", "deepseek-primary")
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        launch = ["--output-format", "json", "--record-turn", "--budget", budget, "--pool", "review"]
+        opened = cli(*launch, "-p", "Finish the first independent task.")
+        assert opened["response"] == "The pool recovered."
+        original = cli("budget", "show", budget, "--attempts")
+        assert [row["state"] for row in original["attempts"]] == ["unknown", "settled"]
+        [account] = cli("swarm", "capacity", "list", "--account")
+        assert account["blocked_until"] > time.time()
+
+        second = cli(*launch, "-p", "Finish the second independent task.")
+        assert opened["turn_id"] != second["turn_id"] and second["response"] == "The pool recovered."
+        assert [request["model"] for request in harness.calls] == [
+            "deepseek-chat", "moonshot-v1-8k", "moonshot-v1-8k",
+        ]
+        after = cli("budget", "show", budget, "--attempts")
+        assert after["attempts"][:2] == original["attempts"] and after["held"] == original["held"]
+        assert len(after["attempts"]) == 3 and after["attempts"][-1]["state"] == "settled"
 
 
 def test_headless_exhausted_pool_waits_without_spending_again(tmp_path):

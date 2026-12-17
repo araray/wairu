@@ -583,6 +583,16 @@ class RouteScheduler:
         except FileNotFoundError:
             return []
 
+    def pool_account_cooldowns(self, instances: tuple[str, ...]) -> dict[str, float]:
+        """Read the explicitly grouped account deadlines for a pool in one snapshot."""
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            now = self.clock()
+            return {
+                instance: deadline for instance in instances
+                if (deadline := account_cooldown(db, instance)) > now
+            }
+
     def has_configured_limits(self, route: tuple[str, str] | None = None) -> bool:
         """Check current route ceilings and capacity groups in one snapshot."""
         instance, model = route if route is not None else (None, None)
@@ -1270,6 +1280,9 @@ class MemberSchedule:
 
     def handles_retry_delay(self, exc: BaseException) -> bool:
         return exc is self._delay_managed_error
+
+    async def pool_cooldowns(self, instances: tuple[str, ...]) -> dict[str, float]:
+        return await asyncio.to_thread(self.scheduler.pool_account_cooldowns, instances)
 
     @asynccontextmanager
     async def slot(self, provider: str, model: str):
