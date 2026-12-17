@@ -9,7 +9,7 @@ import shlex
 import sqlite3
 import time
 from argparse import Namespace
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -380,8 +380,8 @@ class WairuAvui:
         self._temporary_decisions = 0
         self.streaming_block: int | None = None
         self._stream_report: _InlineReport | None = None
-        self._tower_reports: deque[tuple[str, TranscriptStatus]] = deque(maxlen=64)
-        self._tower_reports_omitted = 0
+        self._deferred_reports: deque[tuple[str, TranscriptStatus, str]] = deque(maxlen=64)
+        self._omitted_reports: Counter[str] = Counter()
         self.prediction = PromptPrediction(session)
         self._prediction_task: asyncio.Task | None = None
         self._prediction_hint = None
@@ -406,7 +406,7 @@ class WairuAvui:
         if report is not None and (not tool_activity or not self._owns_live_report(report.owner)):
             self._close_stream_report()
             self._append(TranscriptRole.SYSTEM, report.transcript, report.status)
-        self._flush_tower_reports()
+        self._flush_deferred_reports()
 
     def assistant_message(self, text: str) -> None:
         streamed = (
@@ -634,7 +634,7 @@ class WairuAvui:
             if self.approval_view is not None:
                 self._close_approval_view(self.approval_view)
             self.notices.resolved(notice)
-            self._flush_tower_reports()
+            self._flush_deferred_reports()
             self.status.set_text("Decision closed")
             if self.question_inbox:
                 self.question_inbox.attention.set_text("")
@@ -710,7 +710,7 @@ class WairuAvui:
             elif block is not None:
                 self.model.set_status(block, TranscriptStatus.COMPLETE)
             self.status.set_text("Question closed")
-            self._flush_tower_reports()
+            self._flush_deferred_reports()
             if self.question_inbox:
                 self.question_inbox.attention.set_text("")
             if self.swarm_board:
@@ -4834,22 +4834,24 @@ class WairuAvui:
     def _tower_report(self, text: str, status=TranscriptStatus.COMPLETE) -> None:
         from wairu.repl.commands import _escape_terminal_controls
 
+        self._defer_report(_escape_terminal_controls(text), status, "Tower updates · /tower batches")
+
+    def _defer_report(self, text: str, status: TranscriptStatus, label: str) -> None:
         if self._closing:
             return
-        if len(self._tower_reports) == self._tower_reports.maxlen:
-            self._tower_reports_omitted += 1
-        self._tower_reports.append((_escape_terminal_controls(text), status))
-        self._flush_tower_reports()
+        if len(self._deferred_reports) == self._deferred_reports.maxlen:
+            self._omitted_reports[self._deferred_reports[0][2]] += 1
+        self._deferred_reports.append((text, status, label))
+        self._flush_deferred_reports()
 
-    def _flush_tower_reports(self) -> None:
+    def _flush_deferred_reports(self) -> None:
         if self._closing or self.streaming_block is not None or self.pending is not None or self.pending_question:
             return
-        if self._tower_reports_omitted:
-            message = f"{self._tower_reports_omitted} earlier Tower updates · /tower batches"
-            self._append(TranscriptRole.SYSTEM, message)
-            self._tower_reports_omitted = 0
-        while self._tower_reports:
-            text, status = self._tower_reports.popleft()
+        for label, count in self._omitted_reports.items():
+            self._append(TranscriptRole.SYSTEM, f"{count} earlier {label}")
+        self._omitted_reports.clear()
+        while self._deferred_reports:
+            text, status, _ = self._deferred_reports.popleft()
             self._append(TranscriptRole.SYSTEM, text, status)
 
     async def _run_tower(self, args: str) -> None:
@@ -4931,17 +4933,24 @@ class WairuAvui:
         self, report: str, status: TranscriptStatus = TranscriptStatus.COMPLETE, *, lines=8,
         owner: asyncio.Task | None = None, transcript: str | None = None,
     ) -> None:
-        if owner is None and self._stream_report is not None:
-            owner = self._stream_report.owner
-        if not self._owns_live_report(owner):
-            owner = None
-        text = report if transcript is None else transcript
-        if self.streaming_block is None and owner is None:
-            self._append(TranscriptRole.SYSTEM, text, status)
+        if owner is None:
+            current = self._stream_report
+            if current is not None and self._owns_live_report(current.owner):
+                owner = current.owner
+            inline = self.streaming_block is not None or owner is not None
         else:
-            # Keep active tool output and answer chunks independent of the inspection.
-            self._stream_report = _InlineReport(text, status, owner)
-            self._show_inline(f"Esc hides · Tab to scroll\n{report}", lines=lines)
+            inline = self._owns_live_report(owner)
+        text = report if transcript is None else transcript
+        if not inline:
+            if self.streaming_block is not None:
+                # AVUI appends chunks only to the last transcript block.
+                self._defer_report(text, status, "inspection reports")
+            else:
+                self._append(TranscriptRole.SYSTEM, text, status)
+            return
+        # Keep active tool output and answer chunks independent of the inspection.
+        self._stream_report = _InlineReport(text, status, owner)
+        self._show_inline(f"Esc hides · Tab to scroll\n{report}", lines=lines)
 
     def _show_inline(self, text: str, *, lines: int) -> None:
         self.inline_view.set_text(text)

@@ -1901,7 +1901,7 @@ async def test_background_notices_preserve_stream_and_pending_approval(monkeypat
     from avui.runtime import Event
 
     async def run_tower(args, config, notify):
-        for index in range(50):
+        for index in range(70):
             notify(f"Tower member update {index}")
         return "Final Tower report"
 
@@ -1965,7 +1965,8 @@ async def test_background_notices_preserve_stream_and_pending_approval(monkeypat
         host.composer.set_text("/deny 1")
         assert host.composer.submit()
         assert await approval is False
-        assert host.model.blocks[-2].content == "Tower member update 49"
+        assert any(row.content == "7 earlier Tower updates · /tower batches" for row in host.model.blocks)
+        assert host.model.blocks[-2].content == "Tower member update 69"
         assert host.model.blocks[-1].content == "Final Tower report"
     finally:
         host.app.stop(reason="test complete")
@@ -2222,10 +2223,11 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
         previous = host._stream_report
         host.composer.set_text(command)
         assert host.composer.submit()
-        await wait_for(lambda: host._stream_report is not None and host._stream_report is not previous
-                       and marker in host._stream_report.text)
+        await wait_for(lambda: host._stream_report is not None and host._stream_report is not previous)
+        text = host.inline_view.buffer.text
+        assert marker in text, text
         await wait_for(lambda: "Esc hides" in backend.plain_text())
-        return host._stream_report.text
+        return text
 
     try:
         await wait_for(lambda: getattr(session, "ui", None) is host)
@@ -2271,6 +2273,7 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
         await inspect(f"/swarm usage {batch.id} --attempts", "tokens from 1/2 entries")
         await inspect(f"/usage swarm {batch.id}", "Route · Unavailable")
         await inspect("/usage invalid-scope", "Use /usage [session|run|last|recorded|history|workspace|darwin]")
+        saved_report = host._stream_report
         assert host.turn is turn and not turn.done()
         assert host.streaming_block == block and host.model.block(block).content == "Alpha "
         settle.set()
@@ -2279,6 +2282,71 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
         assert host.model.block(block).content == "Alpha beta"
         assert sum(row.content == "Alpha beta" for row in host.model.blocks) == 1
         assert host._stream_report is None
+        [reported] = [row for row in host.model.blocks if row.content == saved_report.transcript]
+        assert reported.status == saved_report.status
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["finish", "cancel"])
+async def test_delayed_statistics_for_a_finished_turn_leave_the_next_stream_alone(monkeypatch, cancel):
+    inspecting = asyncio.Event()
+    finish_inspection = asyncio.Event()
+    finish = {prompt: asyncio.Event() for prompt in ("First", "Second")}
+
+    class Session(ReviewSession):
+        async def _chat(self, prompt):
+            self.ui.token(f"{prompt} ")
+            await finish[prompt].wait()
+            self.ui.token("done")
+            self.ui.assistant_message(f"{prompt} done")
+
+    async def delayed_status(session, args, *, activity):
+        assert activity.label == "Receiving a response"
+        inspecting.set()
+        await finish_inspection.wait()
+        return [("First turn", "Saved status")]
+
+    monkeypatch.setattr("wairu.tui.avui_app.status_rows", delayed_status)
+    backend = HeadlessBackend(HeadlessConfig(Size(98, 25)))
+    host = WairuAvui(Session(), backend)
+    run = asyncio.create_task(host.run())
+
+    async def submit(text):
+        await wait_for(lambda: not host.composer.submission_pending)
+        host.composer.set_text(text)
+        assert host.composer.submit()
+
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        await submit("First")
+        await wait_for(lambda: host.streaming_block is not None)
+        first_turn = host.turn
+        await submit("/status")
+        await wait_for(inspecting.is_set)
+        finish["First"].set()
+        await wait_for(first_turn.done)
+
+        await submit("Second")
+        await wait_for(lambda: host.turn is not first_turn and host.streaming_block is not None)
+        second_block = host.streaming_block
+        finish_inspection.set()
+        await wait_for(host.inspection.done)
+
+        assert host._stream_report is None
+        assert host.streaming_block == second_block and host.model.block(second_block).content == "Second "
+        assert all("First turn · Saved status" not in row.content for row in host.model.blocks)
+        if cancel:
+            host.turn.cancel()
+        else:
+            finish["Second"].set()
+        await wait_for(host.turn.done)
+        response = host.model.block(second_block)
+        assert response.content == ("Second " if cancel else "Second done")
+        assert response.status.value == ("CANCELLED" if cancel else "COMPLETE")
+        [report] = [row for row in host.model.blocks if "First turn · Saved status" in row.content]
+        assert report.id > second_block
     finally:
         host.app.stop(reason="test complete")
         await run
