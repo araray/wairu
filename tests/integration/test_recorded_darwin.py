@@ -1225,13 +1225,18 @@ main()
         refused = invoke(workspace, env, profile, "--resume-turn", turn, "--permission-mode", "approve-all")
         assert refused.returncode == 1 and "recorded Darwin tool approval policy" in refused.stderr
         assert not ledger.exists()
-        recovered = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        trace = tmp_path / "verifier-resume.jsonl"
+        recovered = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", "--trace-file", str(trace))
         assert recovered.returncode == (0 if approved else 9), recovered.stdout + recovered.stderr
         payload = json.loads(recovered.stdout)
         assert payload["response"] == "Ready for verification."
         assert payload["required_check"]["status"] == ("passed" if approved else "denied")
         assert payload["usage"]["model_attempts"] == before == len(provider.requests)
         assert (ledger.read_text().splitlines() if ledger.exists() else []) == (["verified"] if approved else [])
+        kinds = [row["kind"] for row in map(json.loads, trace.read_text().splitlines())]
+        assert "call.proposed" in kinds and "attempt.started" not in kinds
+        assert ("approval.granted" if approved else "approval.denied") in kinds
+        assert ("effect.succeeded" in kinds) is approved
         replayed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
         assert replayed.returncode == recovered.returncode and json.loads(replayed.stdout) == payload
         assert not provider.failures

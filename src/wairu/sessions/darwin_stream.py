@@ -717,9 +717,20 @@ def darwin_model_calls_metered(manager: Any) -> bool:
 
 def keep_wairu_tool_catalog(manager: Any) -> bool:
     """Use Wairu's tool catalog and report whether model calls are wrapped."""
+    if not wrap_wairu_tool_calls(getattr(manager, "_tool_manager", None)):
+        return False
+    cycle = cognitive_cycle_of(manager)
+    provider_manager = getattr(cycle, "provider_manager", None)
+    if callable(getattr(type(provider_manager), "chat_completion_with_retry", None)):
+        cycle.provider_manager = _MeteredDarwinProviderManager(provider_manager)
+        return True
+    return False
+
+
+def wrap_wairu_tool_calls(registry: Any) -> bool:
+    """Keep host tool outcomes and tracing on a fresh Darwin tool manager."""
     from llmcore.agents.tools import ToolManager
 
-    registry = getattr(manager, "_tool_manager", None)
     if not isinstance(registry, ToolManager):
         return False
     if registry.get_tool_definitions() or registry.get_tool_names():
@@ -765,12 +776,7 @@ def keep_wairu_tool_catalog(manager: Any) -> bool:
     registry.execute_tool = execute_host_tool
     if callable(getattr(type(registry), "restrict_tool_catalog", None)):
         registry.registered_activities_only = True
-    cycle = cognitive_cycle_of(manager)
-    provider_manager = getattr(cycle, "provider_manager", None)
-    if callable(getattr(type(provider_manager), "chat_completion_with_retry", None)):
-        cycle.provider_manager = _MeteredDarwinProviderManager(provider_manager)
-        return True
-    return False
+    return True
 
 
 def darwin_tool_catalog_scope(manager: Any, tool_allow: Iterable[str] | None):

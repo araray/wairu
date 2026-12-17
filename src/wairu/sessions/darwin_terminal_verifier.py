@@ -23,14 +23,14 @@ def terminal_verifier_pending(recording) -> bool:
     return not saved.get("pending_verifier")
 
 
-async def resume_terminal_verifier(recording, *, shell_config, provider_config, tool_policy, hooks, make_handler):
+async def resume_terminal_verifier(recording, *, shell_config, provider_config, tool_policy, hooks, make_handler, trace=None):
     """Reapply the saved shell and approval policy under the caller's turn claim."""
     from llmcore.agents.tools import ToolManager
 
     from wairu.plugins.builtin.shell import ShellPlugin
     from wairu.plugins.rune_catalog import RuneCatalog
     from wairu.sessions.darwin_check import DarwinCompletionCheck
-    from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage, darwin_tool_metadata
+    from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage, darwin_tool_metadata, wrap_wairu_tool_calls
     from wairu.sessions.tool_dispatch import convert_tools_to_llmcore
 
     if not terminal_verifier_pending(recording):
@@ -53,8 +53,11 @@ async def resume_terminal_verifier(recording, *, shell_config, provider_config, 
         async with asyncio.timeout(remaining):
             if pending_verifier_job(recording):
                 await restore_verifier_job(recording, shell=shell, hooks=hooks)
+                if trace is not None and recording.extra.get("terminal_verified"):
+                    trace.receipt("effect.reconciled", recording.writer.tail)
                 return
             manager = ToolManager(memory_manager=None, storage_manager=None)
+            wrap_wairu_tool_calls(manager)
             [native] = convert_tools_to_llmcore([tool])
             manager.register_runtime_tool(native, "wairu.darwin.terminal_verifier", make_handler(tool),
                                           metadata=darwin_tool_metadata(tool))
@@ -63,7 +66,7 @@ async def resume_terminal_verifier(recording, *, shell_config, provider_config, 
                 await recording.checkpoint(session_id=recording.session_id, extra=extra)
 
             calls = list(recording.extra.get("tool_calls", ()))
-            with DarwinUsage(required_check=check, on_tool_outcome=calls.append).track():
+            with DarwinUsage(required_check=check, on_tool_outcome=calls.append, trace=trace).track():
                 await check.run_recorded(manager, recording.session_id, checkpoint=checkpoint, tool_calls=calls,
                                          recording=recording)
     except TimeoutError:

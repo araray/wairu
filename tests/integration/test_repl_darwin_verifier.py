@@ -398,7 +398,9 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
             schema.unlink()
         if offline:
             env.pop(key_variable)
-        with Peer([str(entry), *options], env, workspace, 45, tmp_path / "recovered.log") as peer:
+        traces = tmp_path / "verifier-traces"
+        trace_flags = ["--trace-dir", str(traces)] if offline else []
+        with Peer([str(entry), *options, *trace_flags], env, workspace, 45, tmp_path / "recovered.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/recovery\r")
             marker = {"approval": b"to run its required shell check" if offline else b"Ready for shell approval", "admitted": b"Outcome unknown",
@@ -427,6 +429,11 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
     assert target.read_text() == "AFTER\n"
     assert (ledger.read_text().splitlines() if ledger.exists() else []) == ([] if denied else ["AFTER"])
     assert len(provider.requests) == attempts and not provider.failures
+    if offline:
+        [trace] = traces.glob("darwin-*.jsonl")
+        kinds = [row["kind"] for row in map(json.loads, trace.read_text().splitlines())]
+        assert "call.proposed" in kinds and "attempt.started" not in kinds
+        assert ("approval.denied" if denied else "effect.succeeded") in kinds
     if structured:
         from wairu.sessions.darwin_recording import find_darwin_recording
         from wairu.sessions.journal import SessionJournal

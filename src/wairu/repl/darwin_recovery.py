@@ -618,6 +618,7 @@ async def resume_recorded_darwin(
 async def _resume_interactive_terminal_check(session, recording, moderation):
     from wairu.plugins.registry import workspace_plugin_config
     from wairu.sessions.darwin_terminal_verifier import resume_terminal_verifier
+    from wairu.sessions.trace_catalog import index_capture
 
     if started := getattr(session._ui, "darwin_turn_started", None):
         started(recording)
@@ -625,27 +626,40 @@ async def _resume_interactive_terminal_check(session, recording, moderation):
     monitor = (DarwinPauseMonitor(recording.writer, opening.get("pause_poll_seconds", DEFAULT_DARWIN_PAUSE_POLL_SECONDS))
                if opening.get(SHARED_DARWIN_PAUSE) else None)
     plugins = workspace_plugin_config(session._wairu_config_section("plugins"))
+    trace = None
+    exit_code = 1
     try:
+        trace = await session._open_darwin_trace(turn_id=recording.writer.id)
+        if trace is not None:
+            await asyncio.to_thread(index_capture, recording.writer, trace.path, trace)
         await resume_terminal_verifier(
             recording, shell_config=plugins.get("shell"), provider_config=session._config,
             tool_policy=session._wairu_config_section("grimoire").get("tool_policy"), hooks=session._hook_runner,
-            make_handler=partial(session._make_repl_darwin_tool_handler, moderation=lambda: moderation),
+            make_handler=partial(session._make_repl_darwin_tool_handler, moderation=lambda: moderation), trace=trace,
         )
+        if (paused := await _settle_shared_pause(recording, monitor, trace)) is not None:
+            exit_code = 130
+            return paused
+        exit_code = _completion_exit({"required_check": recording.extra.get("check_report")})
     except asyncio.CancelledError:
         if (monitor is not None and monitor.claim_interrupt()) or _claim_operator_interrupt(session):
-            if (paused := await _settle_shared_pause(recording, monitor, None)) is not None:
+            exit_code = 130
+            if (paused := await _settle_shared_pause(recording, monitor, trace)) is not None:
                 return paused
-            response, _ = await _operator_interrupt(session, recording)
+            response, exit_code = await _operator_interrupt(session, recording, trace)
             return response
         raise
     except (ValueError, sqlite3.IntegrityError):
-        if (paused := await _settle_shared_pause(recording, monitor, None)) is not None:
+        if (paused := await _settle_shared_pause(recording, monitor, trace)) is not None:
+            exit_code = 130
             return paused
         raise
     finally:
         if monitor is not None:
             await monitor.close()
-    return await _settle_shared_pause(recording, monitor, None)
+        if trace is not None:
+            await trace.aclose(exit_code)
+    return None
 
 
 async def _finish_recovered_darwin(session, recording, payload):

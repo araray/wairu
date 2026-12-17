@@ -37,6 +37,14 @@ def run_recorded_darwin(
             stream.replayed = True
         return _emit_headless(payload, output_format, stream)
 
+    def start_trace():
+        nonlocal recorder
+        if recorder is None and trace_file is not None:
+            recorder = TraceRecorder(
+                trace_file, provider_attempts=True, trace_context=trace_context, trace_http=trace_http,
+                trace_http_bodies=trace_http_bodies, agent_turn=True, darwin_timeline=True, turn_id=recording.writer.id,
+            )
+
     try:
         with recording.writer.claim(), recording.writer.journal.retain_wal_sync(enabled=keep_journal_open):
             if resume:
@@ -77,13 +85,20 @@ def run_recorded_darwin(
                 saved_mode, saved_tools = opening["policy"]
                 approval = build_approval_callback(saved_mode, saved_tools)
                 if retry_provider_at is None and terminal_verifier_pending(recording):
-                    asyncio.run(_resume_headless_verifier(recording, options, provider_config, approval, stream))
+                    start_trace()
+                    if recorder is not None:
+                        from wairu.sessions.trace_catalog import index_capture
+
+                        index_capture(recording.writer, recorder.path, recorder)
+                    asyncio.run(_resume_headless_verifier(recording, options, provider_config, approval, stream, recorder))
                     if (ready := recording.recover_completion()) is not None:
-                        return publish(ready)
+                        exit_code = publish(ready)
+                        return exit_code
                 if retry_provider_at is None and (ready := asyncio.run(recover_unpublished_darwin_response(
                     recording, moderation=options.get("moderation"),
                 ))) is not None:
-                    return publish(ready)
+                    exit_code = publish(ready)
+                    return exit_code
                 if (options.get("key_from_dotenv") is not None) != opening["isolated_key"]:
                     raise ValueError("Resume with the recorded Darwin credential loading mode.")
                 asyncio.run(recover_retained_parent_usage(recording))
@@ -98,11 +113,7 @@ def run_recorded_darwin(
                     validate_config=route.verify_config,
                 )
             snapshot_limits(options.get("darwin_config") or {})
-            if trace_file is not None:
-                recorder = TraceRecorder(
-                    trace_file, provider_attempts=True, trace_context=trace_context, trace_http=trace_http,
-                    trace_http_bodies=trace_http_bodies, agent_turn=True, darwin_timeline=True, turn_id=recording.writer.id,
-                )
+            start_trace()
             if worker_trace is not None:
                 grant = recording.opening.get("swarm_scope") if resume else options.get("darwin_swarm_scope")
                 if grant is None:
@@ -128,7 +139,7 @@ def run_recorded_darwin(
             recorder.close(exit_code)
 
 
-async def _resume_headless_verifier(recording, options, provider_config, approval, stream):
+async def _resume_headless_verifier(recording, options, provider_config, approval, stream, trace):
     from wairu.sessions.darwin_headless import _invoke_policy_approval
     from wairu.sessions.darwin_stream import build_darwin_tool_handler
 
@@ -146,5 +157,5 @@ async def _resume_headless_verifier(recording, options, provider_config, approva
     await resume_terminal_verifier(
         recording, shell_config=(options.get("plugin_config") or {}).get("shell"), provider_config=provider_config,
         tool_policy=(options.get("grimoire_config") or {}).get("tool_policy"), hooks=options.get("hooks"),
-        make_handler=make_handler,
+        make_handler=make_handler, trace=trace,
     )
