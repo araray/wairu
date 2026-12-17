@@ -17,13 +17,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Callable
 from unittest.mock import AsyncMock
 
 import pytest
 
+from wairu.plugins.base import ToolDefinition
 from wairu.sessions.hooks import (
     DEFAULT_HOOK_TIMEOUT,
     PRE_TOOL_BLOCKED_ERROR,
@@ -206,15 +206,8 @@ class TestPostAndSessionStartHooks:
 # =========================================================================
 
 
-@dataclass
-class _ToolDef:
-    name: str
-    handler: Callable[..., Any]
-    description: str = "d"
-    parameters: dict[str, Any] = field(default_factory=dict)
-    requires_approval: bool = False
-    risk_level: str = "low"
-    idempotent: bool = False
+def _tool_definition(name: str, handler: Callable[..., Any]) -> ToolDefinition:
+    return ToolDefinition(name=name, description="fixture tool", parameters={}, handler=handler)
 
 
 def _tool_call_raw(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -241,7 +234,7 @@ class TestDispatcherHookWiring:
 
     async def test_pre_tool_block_prevents_execution(self):
         handler = AsyncMock(return_value="never")
-        tool = _ToolDef(name="run_command", handler=handler)
+        tool = _tool_definition(name="run_command", handler=handler)
         llm = _FakeLLMCore(
             chat_texts=["", "acknowledged"],
             raw_seq=[_tool_call_raw("run_command", {"command": "ls"}), None],
@@ -262,7 +255,7 @@ class TestDispatcherHookWiring:
 
         hooks = build_hook_runner({"pre_tool": command, "timeout": .1, "require_pre_tool": True})
         handler = AsyncMock(return_value={"changed": True})
-        tool = _ToolDef(name="write_file", handler=handler)
+        tool = _tool_definition(name="write_file", handler=handler)
         llm = _FakeLLMCore(["", "done"], [_tool_call_raw("write_file", {"path": "fixture-private"}), None])
         capture = tmp_path / "trace.jsonl"
         recorder = TraceRecorder(capture)
@@ -288,7 +281,7 @@ class TestDispatcherHookWiring:
     async def test_pre_tool_env_and_stdin_from_dispatcher(self, tmp_path):
         capture = tmp_path / "capture.txt"
         handler = AsyncMock(return_value="ok")
-        tool = _ToolDef(name="grep", handler=handler, risk_level="low")
+        tool = _tool_definition(name="grep", handler=handler)
         llm = _FakeLLMCore(
             chat_texts=["", "done"],
             raw_seq=[_tool_call_raw("grep", {"pattern": "x", "path": "."}), None],
@@ -312,7 +305,7 @@ class TestDispatcherHookWiring:
         from wairu.sessions.trace import TraceRecorder, inspect_trace
 
         handler = AsyncMock(return_value="ok")
-        tool = _ToolDef(name="grep", handler=handler)
+        tool = _tool_definition(name="grep", handler=handler)
         llm = _FakeLLMCore(
             chat_texts=["", "final"],
             raw_seq=[_tool_call_raw("grep", {"pattern": "x"}), None],
@@ -353,7 +346,7 @@ class TestDispatcherHookWiring:
         hooks = HookRunner(HookSettings(post_tool="true"))
         monkeypatch.setattr(hooks, "observe_post_tool", observe)
         handler = AsyncMock(return_value={"written": True})
-        tool = _ToolDef(name=call["name"], handler=handler)
+        tool = _tool_definition(name=call["name"], handler=handler)
         dispatcher = ToolDispatcher(_FakeLLMCore([], []), "owner", tools=[tool], hooks=hooks)
         entries = [(tool, None)]
 
@@ -391,7 +384,7 @@ class TestDispatcherHookWiring:
     async def test_post_tool_receives_execution_summary(self, tmp_path):
         capture = tmp_path / "capture.json"
         handler = AsyncMock(return_value={"count": 2})
-        tool = _ToolDef(name="grep", handler=handler)
+        tool = _tool_definition(name="grep", handler=handler)
         llm = _FakeLLMCore(
             chat_texts=["", "final"],
             raw_seq=[_tool_call_raw("grep", {"pattern": "x"}), None],
@@ -405,7 +398,7 @@ class TestDispatcherHookWiring:
 
     async def test_no_hooks_configured_no_behavior_change(self):
         handler = AsyncMock(return_value="ok")
-        tool = _ToolDef(name="grep", handler=handler)
+        tool = _tool_definition(name="grep", handler=handler)
         llm = _FakeLLMCore(
             chat_texts=["", "final"],
             raw_seq=[_tool_call_raw("grep", {"pattern": "x"}), None],
@@ -472,7 +465,7 @@ class TestDarwinHookWiring:
 
     async def test_pre_tool_block_prevents_execution(self):
         handler = AsyncMock(return_value="never")
-        tool = _ToolDef(name="write_file", handler=handler)
+        tool = _tool_definition(name="write_file", handler=handler)
         session = _darwin_session(HookRunner(HookSettings(pre_tool="exit 1")))
         darwin_handler = session._make_darwin_tool_handler(tool)
         with pytest.raises(RuntimeError, match=PRE_TOOL_BLOCKED_ERROR):
@@ -482,7 +475,7 @@ class TestDarwinHookWiring:
     async def test_pre_tool_allow_executes_and_post_tool_gets_summary(self, tmp_path):
         capture = tmp_path / "capture.json"
         handler = AsyncMock(return_value={"count": 2})
-        tool = _ToolDef(name="grep", handler=handler)
+        tool = _tool_definition(name="grep", handler=handler)
         session = _darwin_session(
             HookRunner(HookSettings(pre_tool="true", post_tool=f'cat > "{capture}"'))
         )
@@ -496,14 +489,14 @@ class TestDarwinHookWiring:
 
     async def test_post_tool_failure_is_non_fatal(self):
         handler = AsyncMock(return_value="ok")
-        tool = _ToolDef(name="grep", handler=handler)
+        tool = _tool_definition(name="grep", handler=handler)
         session = _darwin_session(HookRunner(HookSettings(post_tool="exit 7")))
         darwin_handler = session._make_darwin_tool_handler(tool)
         assert await darwin_handler(pattern="x") == "ok"
 
     async def test_no_hooks_no_behavior_change(self):
         handler = AsyncMock(return_value="ok")
-        tool = _ToolDef(name="grep", handler=handler)
+        tool = _tool_definition(name="grep", handler=handler)
         session = _darwin_session(None)
         darwin_handler = session._make_darwin_tool_handler(tool)
         assert await darwin_handler(pattern="x") == "ok"
