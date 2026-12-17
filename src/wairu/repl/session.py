@@ -2114,7 +2114,7 @@ class REPLSession:
                 )
                 pressure_preview = partial(
                     preview_context_pressure, self._llmcore, default_journal(), str(workspace), self.session_id,
-                    self.llmcore_session_id, compaction, exact=exact,
+                    self.llmcore_session_id, compaction, exact=exact, pool_input_limit=pool_input_limit,
                 )
         try:
             details, tools, pressure = await self._tool_dispatcher.preview_context(

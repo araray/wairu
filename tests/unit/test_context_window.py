@@ -66,6 +66,34 @@ def test_opening_byte_pressure_allows_only_subthreshold_token_growth():
     assert _replacement_outcome({**pressure, "after_bytes": 180_000}) == "no_reduction"
 
 
+def test_pool_pressure_accounts_for_each_members_output_reserve_before_selecting_an_allowance():
+    from types import SimpleNamespace
+
+    from llmcore.context.budgeting import build_context_budget
+
+    from wairu.sessions.automatic_compaction import _capped_pool_pressure_budget, _replacement_outcome
+    from wairu.sessions.trace_context import context_pressure_fields
+
+    base = build_context_budget(context_window_tokens=8000, reserved_output_tokens=500,
+                                safety_margin_tokens=100, tool_schema_tokens=1000)
+    pool = SimpleNamespace(offers=[
+        {"instance": "small-window", "model": "small", "quote": {"input_limit": 8000, "output_limit": 100}},
+        {"instance": "large-reserve", "model": "large", "quote": {"input_limit": 9000, "output_limit": 2500}},
+    ])
+    budget, native = _capped_pool_pressure_budget(pool, base, "model-window")
+    assert native["instance"] == "large-reserve" and budget.context_window_tokens == 9000
+    assert native["input_limit_tokens"] == 6400 and native["message_limit_tokens"] == 5400
+
+    budget, native = _capped_pool_pressure_budget(pool, base, 2300)
+    assert budget.prompt_tokens_available == 5400 and native["input_limit_tokens"] == 2300
+    assert native["message_limit_tokens"] == 1300
+    pressure = {"before_tokens": 3000, "after_tokens": 1301, "budget": budget.to_dict(), "pool_input_budget": native}
+    assert _replacement_outcome(pressure) == "still_over_budget"
+    assert _replacement_outcome({**pressure, "after_tokens": 1300}) == "compacted"
+    observed = context_pressure_fields(pressure)
+    assert observed["input_limit_tokens"] == 2300 and observed["message_limit_tokens"] == 1300
+
+
 def _role_value(role: Any) -> str:
     """Normalise a Message.role (enum or str) to its string value."""
     return str(getattr(role, "value", role))

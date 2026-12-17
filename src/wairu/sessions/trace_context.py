@@ -108,6 +108,9 @@ def context_pressure_fields(body):
         **({"saved_command_count": len(commands)} if isinstance(commands := body.get("saved_commands"), list) else {}),
         **({"retired_read_count": len(retired)} if isinstance(retired := body.get("retired_read_sources"), list) else {}),
     }
+    if isinstance(pool_budget := body.get("pool_input_budget"), dict):
+        fields.update({key: value for key in ("input_limit_tokens", "message_limit_tokens")
+                       if _count(value := pool_budget.get(key))})
     # Rolling cuts already retain the exact handoff on the decision itself.
     if isinstance(text := body.get("text"), str) and isinstance(sources := body.get("source_ids"), list) and sources:
         fields.update(handoff_bytes=len(text.encode()), handoff_source_messages=len(sources))

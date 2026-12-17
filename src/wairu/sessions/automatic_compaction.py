@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from functools import partial
 
 from wairu.sessions.coding_archive import storage_binding
@@ -37,6 +38,7 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
+from wairu.sessions.pool_input import local_pool_input_allowance, opening_message_allowance
 from wairu.sessions.research_handoff import build_research_footer
 from wairu.sessions.worktree_read_context import (
     BATCHED_WORKTREE_HISTORY,
@@ -171,12 +173,15 @@ def _opening_inputs(session, handoff, prompt, guidance, attachments):
 
 async def _measure(
     client, session, before_handoff, *, provider, model, tools, prompt, guidance, attachments,
-    target=None, windows=None, byte_watermark=None, context_reserves=None, response_token_reserve=None,
+    target=None, windows=None, pool=None, pool_input_limit=0, byte_watermark=None,
+    context_reserves=None, response_token_reserve=None,
 ):
     from llmcore.context.budgeting import build_context_budget, estimate_tool_schema_tokens
     from llmcore.tokens import EstimateCounter, LocalMessageCounter
 
-    if windows is None:
+    if pool is not None:
+        windows = _pool_windows(pool)
+    elif windows is None:
         windows = _route_windows(client, provider, model, target=target)
     if not windows:
         return None
@@ -189,12 +194,17 @@ async def _measure(
         safety_margin_tokens=config.get("safety_margin_tokens", 0),
         tool_schema_tokens=estimate_tool_schema_tokens(tools, counter=EstimateCounter()),
     )
+    pool_budget = None
+    if pool is not None and pool_input_limit:
+        budget, pool_budget = _capped_pool_pressure_budget(pool, budget, pool_input_limit)
     inputs = _opening_inputs(session, before_handoff, prompt, guidance, attachments)
     media = _media_tokens(inputs)
     measure = {
         "method": "local", "routes": windows, "budget": budget.to_dict(), "media_tokens": media,
         "before_tokens": await LocalMessageCounter().count_message_tokens(inputs) + media,
     }
+    if pool_budget is not None:
+        measure["pool_input_budget"] = pool_budget
     if byte_watermark is not None:
         measure["before_bytes"] = await asyncio.to_thread(_replay_bytes, inputs)
         measure["watermark_bytes"] = byte_watermark
@@ -251,7 +261,7 @@ async def _closed_source(journal, workspace, parent, source, latest):
 def _above_watermark(policy, measure, *, continuation=False):
     from llmcore.context.budgeting import should_compress_prompt
 
-    ceiling = measure["budget"]["prompt_tokens_available"]
+    ceiling = opening_message_allowance(measure)
     threshold = policy["threshold"]
     measure["watermark_tokens"] = int(threshold * ceiling)
     if "watermark_bytes" in measure and measure["before_bytes"] >= measure["watermark_bytes"]:
@@ -322,14 +332,14 @@ def valid_opening_pressure_bytes(policy, measure):
 def _replacement_outcome(measure):
     if not opening_pressure_reduced(measure):
         return "no_reduction"
-    if measure["after_tokens"] > measure["budget"]["prompt_tokens_available"]:
+    if measure["after_tokens"] > opening_message_allowance(measure):
         return "still_over_budget"
     return "compacted"
 
 
 async def preview_context_pressure(
     client, journal, workspace, parent, source, policy, *, provider, model, tools,
-    prompt, guidance, attachments, handoff, pool=None, exact=False,
+    prompt, guidance, attachments, handoff, pool=None, pool_input_limit=0, exact=False,
 ):
     """Project a possible foreground cut using the same read-only inputs as launch."""
     from llmcore.exceptions import LLMCoreError
@@ -353,7 +363,7 @@ async def preview_context_pressure(
         store = storage_binding(client)
         if previous is not None and previous["storage"] != store:
             return {"outcome": "stale_source"}
-        route_options = {"windows": _pool_windows(pool)} if pool is not None else {}
+        route_options = {}
         if exact and pool is None:
             from llmcore.routing.models import Target
 
@@ -363,6 +373,7 @@ async def preview_context_pressure(
         measure = await _measure(
             client, session, handoff, provider=provider, model=model, tools=tools, prompt=prompt,
             guidance=guidance, attachments=attachments, byte_watermark=policy.get("opening_threshold_bytes"),
+            pool=pool, pool_input_limit=pool_input_limit,
             **route_options,
         )
     except (ValueError, LLMCoreError):
@@ -399,6 +410,23 @@ def _pool_windows(pool):
         {"instance": offer["instance"], "model": offer["model"], "window": offer["quote"]["input_limit"]}
         for offer in pool.offers
     ]
+
+
+def _capped_pool_pressure_budget(pool, base, configured_limit):
+    """Choose the smallest estimated message allowance across the admitted members."""
+    candidates = []
+    for offer in pool.offers:
+        quote = offer["quote"]
+        budget = replace(base, context_window_tokens=quote["input_limit"],
+                         reserved_output_tokens=max(base.reserved_output_tokens, quote["output_limit"]))
+        reserve = budget.reserved_output_tokens + budget.safety_margin_tokens
+        native_limit = local_pool_input_allowance(configured_limit, budget.context_window_tokens, reserve)
+        candidates.append((budget, {
+            "configured_limit": configured_limit, "input_limit_tokens": native_limit,
+            "message_limit_tokens": max(0, native_limit - budget.tool_schema_tokens),
+            "instance": offer["instance"], "model": offer["model"],
+        }))
+    return min(candidates, key=lambda pair: (pair[1]["message_limit_tokens"], pair[0].prompt_tokens_available))
 
 
 async def _fit_literal_opening(body, excerpts, result, *, build, measure, attempts):
@@ -640,7 +668,9 @@ async def record_context_pressure(
         try:
             route_options = {"target": target} if target else {}
             if receipts.pool:
-                route_options["windows"] = _pool_windows(receipts.pool)
+                route_options["pool"] = receipts.pool
+                if worker is None:
+                    route_options["pool_input_limit"] = receipts.opened.get("pool_input_limit", 0)
             elif route := receipts.opened.get("budget_route"):
                 from wairu.sessions.swarm_routes import MemberRoute
 

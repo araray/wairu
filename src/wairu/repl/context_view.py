@@ -51,6 +51,8 @@ def format_saved_context(details, observed_at):
 
 
 def pressure_rows(pressure):
+    from wairu.sessions.pool_input import opening_message_allowance
+
     labels = {
         "below_watermark": "below watermark",
         "compacted": "literal handoff would fit",
@@ -69,7 +71,7 @@ def pressure_rows(pressure):
     if "before_tokens" in pressure:
         rows.append(
             f"Pressure {pressure['before_tokens']:,} tokens · watermark {pressure['watermark_tokens']:,}"
-            f" · smallest message budget {pressure['budget']['prompt_tokens_available']:,}"
+            f" · smallest message budget {opening_message_allowance(pressure):,}"
         )
     if "before_bytes" in pressure:
         before = f"{pressure['before_bytes']:,}"

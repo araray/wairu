@@ -33,13 +33,16 @@ def native_input_limit_options(limit):
     return {"max_input_tokens": limit} if limit else {}
 
 
-def pool_input_forecast(details, configured_limit):
-    """Compare an offline estimate to the native input policy's local allowance."""
+def local_pool_input_allowance(configured_limit, window, reserve):
     from llmcore.context.recovery import ContextRecovery
 
-    policy = ContextRecovery(**native_input_limit_options(configured_limit))
+    return ContextRecovery(**native_input_limit_options(configured_limit)).input_limit(window, reserve)
+
+
+def pool_input_forecast(details, configured_limit):
+    """Compare an offline estimate to the native input policy's local allowance."""
     reserve = details["reserved_response_tokens"] + details["safety_margin_tokens"]
-    limit = policy.input_limit(details["max_context_length"], reserve)
+    limit = local_pool_input_allowance(configured_limit, details["max_context_length"], reserve)
     estimated = details["final_token_count"] + details["tool_schema_tokens"]
     return {
         "status": "estimated_overflow" if estimated > limit else "within_estimate",
@@ -47,6 +50,12 @@ def pool_input_forecast(details, configured_limit):
         "estimated_input_tokens": estimated,
         "input_limit_tokens": limit,
     }
+
+
+def opening_message_allowance(pressure):
+    if pool_budget := pressure.get("pool_input_budget"):
+        return pool_budget["message_limit_tokens"]
+    return pressure["budget"]["prompt_tokens_available"]
 
 
 def require_pool_input_policy(client, expected=None, *, input_limit=None):

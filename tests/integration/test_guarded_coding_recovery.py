@@ -1922,6 +1922,106 @@ def test_pool_preview_distinguishes_the_native_input_cap_from_the_quote(tmp_path
         assert harness.requests == inspected_requests and cli("budget", "show", budget, "--attempts") == before
 
 
+def test_capped_pool_compacts_a_settled_opening_before_dispatch(tmp_path, monkeypatch):
+    from tests.integration import test_interactive_handoff as history_fixture
+    from wairu.sessions.coding_handoff import CATEGORY
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    cap = 4100
+    settings = (f'coding_pool_input_limit={cap}\ntool_schema_budget=3072\n'
+                '[wairu.compaction]\nauto="literal"\nkeep_recent=2\nthreshold=0.8\n')
+    with guarded_coding(tmp_path, "kimi", "moonshot-v1-8k", pool=True, primary_serves=True,
+                        settings=settings) as harness:
+        transcript = history_fixture.conversation()
+        transcript.messages[3].content = "VERIFIER START\n" + " repeated output" * 600 + "\nVERIFIED RESULT"
+        store = tmp_path / "sessions"
+        store.mkdir()
+        snapshot = store / "owner.json"
+        snapshot.write_text(transcript.model_dump_json())
+        original_bytes = snapshot.read_bytes()
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        workspace = str(tmp_path)
+        monkeypatch.setattr(history_fixture, "default_journal", lambda: journal)
+        original = history_fixture._closed_turn(tmp_path, transcript.messages, "owner", "deepseek-primary", "deepseek-chat")
+        budget = harness.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        original_spend = harness.cli("budget", "show", budget, "--attempts")
+        crash = '''
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_handoff import KIND
+from wairu.sessions.journal import JournalWriter
+
+record = JournalWriter.record
+
+async def stop_after_handoff(self, command, kind, body, **options):
+    sequence = await record(self, command, kind, body, **options)
+    if kind == KIND:
+        os.write(1, b"\\r\\nFixture cut after handoff\\r\\n")
+        os._exit(75)
+    return sequence
+
+JournalWriter.record = stop_after_handoff
+main()
+'''
+        interactive = ["run", "--engine", "lite", "--tui-backend", "avui"]
+        command = [*harness.exe[:2], crash, *harness.exe[3:], *interactive, "--record-turns",
+                   "--session", "owner", "--budget", budget, "--pool", "review"]
+        task = "Check the budget again. Keep other files untouched."
+        with Peer(command, harness.env, tmp_path, 140, tmp_path / "terminal.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/context {task}\r".encode())
+            forecast = peer.terminal(b"literal handoff would fit", b"below watermark", b"still exceed the budget")
+            assert not harness.calls and not journal.streams(workspace, CATEGORY)
+            assert snapshot.read_bytes() == original_bytes
+            assert harness.cli("budget", "show", budget, "--attempts") == original_spend
+            peer.send((task + "\r").encode())
+            outcome = peer.terminal(b"Fixture cut after handoff", b"context_request_overflow")
+            if outcome == b"context_request_overflow":
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=20) == 0
+            else:
+                assert peer.process.wait(timeout=20) == 75
+
+        [fresh] = [item for item in journal.streams(workspace, "coding") if item["id"] != original.id]
+        turn = CodingReceipts(journal, workspace, fresh["id"], parent="owner")
+        turn.load()
+        assert forecast == b"literal handoff would fit" and outcome == b"Fixture cut after handoff", turn.context_pressure
+        assert not harness.calls and turn.context_pressure is None and not turn.steps
+        assert harness.cli("budget", "show", budget, "--attempts") == original_spend
+        harness.config.write_text(harness.config.read_text().replace(
+            f"coding_pool_input_limit={cap}", "coding_pool_input_limit=0",
+        ))
+        command = [*harness.exe, *interactive, "--resume-turn", turn.id]
+        with Peer(command, harness.env, tmp_path, 140, tmp_path / "resumed.log") as resumed:
+            resumed.terminal(b"Budget still active.")
+            resumed.terminal(b"tokens: in")
+            resumed.send(b"/quit\r")
+            assert resumed.process.wait(timeout=20) == 0
+
+        turn.load()
+        pressure = turn.context_pressure
+        assert pressure["outcome"] == "compacted", pressure
+        assert turn.opened["pool_input_limit"] == cap
+        policy = pressure["pool_input_budget"]
+        assert policy["configured_limit"] == policy["input_limit_tokens"] == cap
+        assert pressure["before_tokens"] > policy["message_limit_tokens"] >= pressure["after_tokens"]
+        assert pressure["before_tokens"] < 0.8 * pressure["budget"]["prompt_tokens_available"]
+        [stream] = journal.streams(workspace, CATEGORY)
+        [handoff] = journal.events(workspace, CATEGORY, stream["id"])
+        assert handoff["body"]["source_turn"] == original.id and handoff["seq"] == pressure["handoff"]["sequence"]
+        [call] = harness.calls
+        texts = [row["content"] for row in call["messages"]]
+        assert handoff["body"]["text"] in texts and "VERIFIED RESULT" in handoff["body"]["text"]
+        assert transcript.messages[-2].content in texts and transcript.messages[3].content not in texts
+        [settled] = harness.cli("budget", "show", budget, "--attempts")["attempts"]
+        assert settled["state"] == "settled" and turn.closed["response"] == "Budget still active."
+
+
 @pytest.mark.parametrize(("surface", "input_limit"), [
     ("headless", 8000), ("avui", 8000), ("headless-verifier", 8000),
     ("headless-verifier", "model-window"), ("avui", "model-window"),

@@ -45,6 +45,11 @@ serving window and serialized input are checked at dispatch. If every
 locally prepared candidate exceeds the estimated limit, the headless
 preview reports `estimated_input_overflow` and exits with status 1.
 
+With automatic compaction enabled, a pool's native input policy also
+sets the watermark for saved history. `/context DRAFT` forecasts the
+smallest message allowance after reserving space for tools. A reopened
+turn reuses the handoff and allowance it recorded before dispatch.
+
 ### Read the estimate
 
 ![The context window and the breakdown of the allocated portion](../diagrams/context-budget.svg)
