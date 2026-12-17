@@ -14,6 +14,7 @@ from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_pool import checked_destination
 from wairu.sessions.coding_receipts import pending_interactive
 from wairu.sessions.goal_rounds import (
+    GoalDeadlineReached,
     deadline_reached,
     effect_for,
     prepare_round,
@@ -24,11 +25,11 @@ from wairu.sessions.goal_rounds import (
     stop_expired,
 )
 from wairu.sessions.goal_run_requests import next_goal_run
-from wairu.sessions.journal import JournalWriter, contract_digest
+from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_compaction import admit_worker_compaction, worker_compaction_policy
 from wairu.sessions.swarm_parent import recorded_swarm_result
-from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import retry_candidate
 from wairu.sessions.swarm_routes import MemberRoute, split_worker_route
 from wairu.sessions.swarm_worktrees import WORKTREE_SEARCHES, WORKTREE_TOOLS
@@ -110,7 +111,7 @@ async def _runtime(client, journal, workspace, session, assignment, route, budge
                    **({"code_index": index_grant} if index_grant is not None else {})}
 
 
-async def _drive_round(swarm, journal, workspace, session, goal, arguments):
+async def _drive_round(runtime, journal, workspace, session, goal, arguments):
     effect = effect_for(goal)
 
     async def observe():
@@ -128,18 +129,67 @@ async def _drive_round(swarm, journal, workspace, session, goal, arguments):
             fresh["_goal_baseline"] = baseline["checkpoint"]
         if compaction := execution["authority"].get("compaction"):
             fresh["_goal_compaction"] = compaction
+        swarm, _ = await runtime()
         outcome = await swarm.run(**arguments, _parent_effect=effect, _goal_at=goal["at"],
                                   **fresh)
     else:
-        sealed = await swarm.reconcile_recorded_parent(effect)
+        receipt = SwarmReceipts(journal, workspace, session, effect["batch"], goal_at=goal["at"])
+        sealed = await receipt.reconcile_parent(effect)
         if sealed is not None:
             return sealed, None
         roster = await asyncio.to_thread(read_swarm, journal, workspace, effect["batch"], reconcile_stops=True)
         members = [m["ordinal"] for m in roster["members"] if retry_candidate(m)]
+        if "dispatch_paused_at" in roster:
+            return None, "Swarm dispatch is paused. Continue the batch before running this goal again."
+        if not members:
+            return None, "Worker result is unconfirmed"
+        swarm, _ = await runtime()
         outcome = await swarm.resume(effect["batch"], generation=roster["generation"], members=members,
-                                     goal_effect=effect, goal_at=goal["at"]) if members else {}
+                                     goal_effect=effect, goal_at=goal["at"])
     _, sealed = await observe()
     return sealed, None if sealed is not None else outcome.get("error", "Worker result is unconfirmed")
+
+
+def _needs_round_client(journal, workspace, session, goal):
+    if goal["execution"]["round"]["state"] == "checking_base":
+        return False
+    effect = effect_for(goal)
+    admitted, sealed = recorded_swarm_result(journal, workspace, session, effect)
+    if admitted and sealed is None:
+        roster = read_swarm(journal, workspace, effect["batch"], reconcile_stops=True)
+        return "dispatch_paused_at" not in roster and any(retry_candidate(member) for member in roster["members"])
+    return not admitted
+
+
+async def _open_goal_runtime(scope, client_factory, lease, goal, route, budget, config, worker_capture):
+    journal, workspace, session = lease.journal, lease.workspace, lease.parent
+    instance, model, _ = split_worker_route(route)
+    saved = (goal.get("execution") or {}).get("authority")
+    if saved is None:
+        code_index = config.get("wairu", {}).get("goal", {}).get("code_index")
+    else:
+        index = saved.get("code_index")
+        code_index = f"{index['collection']}@{index['generation']}" if index else None
+    client = await scope.enter_async_context(client_factory(instance, model))
+    swarm, authority = await _runtime(
+        client, journal, workspace, session, goal["assignment"], route, budget, config,
+        worktree_catalog_digest=saved.get("catalog_sha256") if saved else None,
+        worker_capture=worker_capture, search=saved is None or saved.get("worktree_search") == 1, code_index=code_index,
+    )
+    if grant := authority.get("code_index"):
+        from wairu.sessions.swarm_index import bind_review_index
+
+        scoped, _ = await asyncio.to_thread(swarm.plugin.review_scope)
+        await scope.enter_async_context(bind_review_index(journal, workspace, scoped,
+                                                          collection=grant["collection"], saved=grant))
+    if saved is not None:
+        if "compaction" in saved:
+            authority["compaction"] = saved["compaction"]
+        if authority != saved:
+            raise JournalConflict("The original goal runner route, store, budget or tool policy changed")
+    elif policy := worker_compaction_policy(config.get("wairu", {}).get("swarm_compaction", {})):
+        authority["compaction"] = await asyncio.to_thread(admit_worker_compaction, client, lease, policy)
+    return swarm, authority
 
 
 async def run_verified_goal(client_factory, journal, workspace, session, at, *, limit, route, budget, config,
@@ -175,38 +225,32 @@ async def run_verified_goal(client_factory, journal, workspace, session, at, *, 
             worktrees = await asyncio.to_thread(Worktrees, journal, Path(workspace))
             binding = await asyncio.to_thread(worktrees.bind_worker, goal["assignment"])
             baseline = await asyncio.to_thread(baseline_input, worktrees, binding, goal)
-        instance, model, _ = split_worker_route(route)
-        async with client_factory(instance, model) as client, AsyncExitStack() as scope:
-            saved_authority = (goal.get("execution") or {}).get("authority")
-            catalog = saved_authority.get("catalog_sha256") if saved_authority else None
-            if saved_authority is None:
-                code_index = config.get("wairu", {}).get("goal", {}).get("code_index")
-            else:
-                index = saved_authority.get("code_index")
-                code_index = f"{index['collection']}@{index['generation']}" if index else None
-            swarm, authority = await _runtime(
-                client, journal, workspace, session, goal["assignment"], route, budget, config,
-                worktree_catalog_digest=catalog, worker_capture=worker_capture,
-                search=saved_authority is None or saved_authority.get("worktree_search") == 1, code_index=code_index,
-            )
-            if grant := authority.get("code_index"):
-                from wairu.sessions.swarm_index import bind_review_index
+        async with AsyncExitStack() as scope:
+            opened_runtime = None
 
-                scoped, _ = await asyncio.to_thread(swarm.plugin.review_scope)
-                # The goal can verify its baseline before the first worker batch is opened.
-                await scope.enter_async_context(bind_review_index(journal, workspace, scoped,
-                                                                  collection=grant["collection"], saved=grant))
-            if saved_authority is not None:
-                if "compaction" in saved_authority:
-                    authority["compaction"] = saved_authority["compaction"]
-            elif policy := worker_compaction_policy(config.get("wairu", {}).get("swarm_compaction", {})):
-                authority["compaction"] = await asyncio.to_thread(admit_worker_compaction, client, lease, policy)
+            async def runtime():
+                nonlocal opened_runtime
+                if opened_runtime is None:
+                    opened_runtime = await _open_goal_runtime(scope, client_factory, lease, goal, route, budget, config,
+                                                               worker_capture)
+                return opened_runtime
+
             arguments = None
             while True:
                 if local_idle is not None and (changed := await _while_busy(journal, workspace, session, at, local_idle, submission)):
                     return {"goal": changed, "outcome": "disarmed"}
                 try:
                     if arguments is None:
+                        execution = goal.get("execution")
+                        if execution and execution["round"]["state"] in {"pending", "checking_base"}:
+                            authority = execution["authority"]
+                            # Validate a queued dispatch before consuming its operator request.
+                            if submission is not None and await asyncio.to_thread(
+                                _needs_round_client, journal, workspace, session, goal,
+                            ):
+                                _, authority = await runtime()
+                        else:
+                            _, authority = await runtime()
                         goal, arguments = await asyncio.to_thread(
                             prepare_round, journal, workspace, session, at, authority, limit=limit,
                             verify_rounds=verify_rounds,
@@ -234,7 +278,9 @@ async def run_verified_goal(client_factory, journal, workspace, session, at, *, 
                             return {"goal": goal, "outcome": outcome}
                         at = goal["at"]
                         continue
-                    sealed, error = await _drive_round(swarm, journal, workspace, session, goal, arguments)
+                    sealed, error = await _drive_round(runtime, journal, workspace, session, goal, arguments)
+                except GoalDeadlineReached:
+                    return await record_expiry()
                 except GoalConversationBusy:
                     if local_idle is None:
                         raise

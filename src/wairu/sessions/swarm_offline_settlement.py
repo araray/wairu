@@ -93,7 +93,7 @@ def commit_offline_swarm_settlement(receipt, state, members, *, parent_effect=No
                     or not keeps_member_completions(manifest)
                     or any(not member.get("retained_completion") for member in members)):
                 raise JournalConflict("These saved workers do not belong to the recorded parent effect")
-            opening = manifest if {"workflow", "root_batch"}.intersection(parent_effect) else None
+            opening = manifest if {"workflow", "root_batch", "goal"}.intersection(parent_effect) else None
             require_parent_effect(db, receipt, parent_effect, opened=opening)
         elif manifest.get("parent_effect"):
             raise JournalConflict("Recover these saved workers through their original parent")

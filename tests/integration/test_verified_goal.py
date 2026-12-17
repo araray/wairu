@@ -1971,6 +1971,120 @@ app()
     assert capped == result and len(seen) == before + new_requests
 
 
+@pytest.mark.skipif(os.name != "posix", reason="cuts the goal coordinator at an exact journal boundary")
+@pytest.mark.parametrize("cut_at", ["member_result", "verified_round", "changed_candidate"])
+async def test_goal_recovers_finished_candidate_without_a_provider(plan_host, candidate, cut_at):
+    workspace, _, model, transport, command, env = plan_host
+    cli, assignment, checkout, _, entered = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = (await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "200"))["budget_id"]
+
+    def answer(body):
+        if receipt := transport.native_feedback(body["messages"], "repair"):
+            assert receipt[-1][1] and (checkout / "answer.py").read_text() == "value = 2\n"
+            return "Candidate addresses the plan. GOAL_COMPLETE"
+        return "repair", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
+
+    model.answer = answer
+    cut = """\
+import os, signal, sys
+from wairu.cli.main import app
+from wairu.sessions import goal_runner
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+boundary = sys.argv.pop(1)
+record = SwarmReceipts.record
+
+def stop(*args):
+    os.kill(os.getpid(), signal.SIGKILL)
+
+async def before_publication(self, command, kind, body, **options):
+    if kind == 'member.result' and body['result']['ok'] and self.goal_at is not None:
+        stop()
+    return await record(self, command, kind, body, **options)
+
+if boundary == 'member_result':
+    SwarmReceipts.record = before_publication
+else:
+    goal_runner.settle_round = stop
+app()
+"""
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", cut, cut_at, *command[1:], "goal", "run", str(goal["at"]), "--session", session,
+        "--rounds", "1", "--verify-rounds", "--route", f"deepseek/{transport.MODEL}", "--budget", budget,
+        cwd=workspace, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(child.communicate(), 60)
+        assert child.returncode == -signal.SIGKILL, (out + err).decode(errors="replace")
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+
+    pending = _goal_snapshot(plan_host, session)
+    round_ = pending["execution"]["round"]
+    assert round_["state"] == "pending"
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    batch = round_["batch"]
+    original = await asyncio.to_thread(cli, "swarm", "status", batch)
+    if cut_at == "member_result":
+        from wairu.sessions.swarm_recovery_view import format_swarm_recovery
+
+        assert original["members"][0]["retained_completion"] and not entered.exists()
+        recovery = await asyncio.to_thread(cli, "swarm", "recovery", batch)
+        assert not recovery["choices"] and recovery["goal"]["id"] == goal["id"]
+        assert f"wairu goal run AT --session {session}" in format_swarm_recovery(recovery)
+        with journal.transaction() as db:
+            [saved] = db.execute("SELECT payload FROM swarm_completed_members WHERE batch=?", (batch,))
+            exact = json.loads(saved["payload"])["result"]
+    else:
+        assert original["coding_result_sealed"] and entered.read_text().splitlines() == ["checked"]
+        exact = original["members"][0]["result"]
+    requests = len(model.requests)
+    ledger = (await asyncio.to_thread(cli, "budget", "show", budget, "--attempts"))["attempts"]
+    assert len(ledger) == 2 and all(row["state"] == "settled" for row in ledger)
+    assert (checkout / "answer.py").read_text() == "value = 2\n"
+    changed = cut_at == "changed_candidate"
+    if changed:
+        (checkout / "answer.py").write_text("value = 7\n")
+
+    profile = Path(command[2])
+    profile.write_text(profile.read_text().replace(f'api_key="{transport.KEY}"\n', ""))
+    recover = """\
+from wairu.cli.main import app
+from wairu.sessions import goal_runner
+
+def offline(*args):
+    raise ValueError('Goal recovery tried to initialize a provider')
+
+goal_runner.goal_model_client = offline
+app()
+"""
+    code, expired, output, error = await asyncio.to_thread(
+        transport.invoke, sys.executable,
+        ["-c", recover, *command[1:], "goal", "run", str(pending["at"]), "--session", session], env, workspace, 45,
+    )
+    assert code == int(changed) and not expired, (output + error).decode(errors="replace")
+    recovered = json.loads(output)
+    finished = recovered["goal"]["execution"]["round"]
+    assert recovered["outcome"] == ("blocked" if changed else "ready_for_review")
+    assert recovered["goal"]["state"] == "active"
+    assert finished["batch"] == batch and finished["generation"] == 1
+    assert finished["verification"]["state"] == ("candidate_changed" if changed else "passed")
+    if changed:
+        assert finished["blocker"]["code"] == "candidate_changed"
+        assert (checkout / "answer.py").read_text() == "value = 7\n"
+    assert entered.read_text().splitlines() == ["checked"] and len(model.requests) == requests
+    assert (await asyncio.to_thread(cli, "budget", "show", budget, "--attempts"))["attempts"] == ledger
+    saved = await asyncio.to_thread(cli, "swarm", "status", batch)
+    assert saved["members"][0]["result"] == exact
+    if cut_at == "member_result":
+        timeline = await asyncio.to_thread(cli, "swarm", "timeline", batch)
+        [publication] = [row for row in timeline["batch_events"] if "retained_completion" in row]
+        assert publication["generation"] == 1 and publication["retained_completion"]["settled_from"] == original["through_seq"]
+
+
 async def test_goal_run_pause_disarms_even_if_resumed_during_work(plan_host, candidate):
     workspace, connect, model, transport, command, env = plan_host
     cli, assignment, _, _, _ = candidate

@@ -518,6 +518,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
         **({"operator_conversation": operator_conversation} if operator_conversation else {}),
         **({"workflow": roster["workflow"]} if "workflow" in roster else {}),
         **({"delegated_by": roster["delegated_by"]} if "delegated_by" in roster else {}),
+        **({"goal": roster["goal"]} if "goal" in roster else {}),
     }
 
 
@@ -530,6 +531,10 @@ def format_swarm_recovery(report: dict) -> str:
         lines.append(f"wairu workflow run {shlex.quote(workflow['run'])}")
     if (delegation := report.get("delegated_by")) and "parent_settled" not in report["blockers"]:
         lines.append(f"wairu swarm recovery {shlex.quote(delegation['root_batch'])} --text")
+    if report.get("goal") and "parent_settled" not in report["blockers"]:
+        session = shlex.quote(report["session_id"])
+        lines.append(f"wairu goal status --session {session}")
+        lines.append(f"Use the current revision with wairu goal run AT --session {session}.")
     for worker in report["workers"]:
         action = f" · {worker['action']}" if worker["action"] else ""
         pending = " · provider reply unconfirmed" if _can_check_saved_reply(worker) else ""

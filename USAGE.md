@@ -612,6 +612,11 @@ pending round, inspect the recorded batch and reason before resuming. Native
 worker recovery reconciles recorded effects and preserves an uncertain
 provider attempt.
 
+If the writer finished before the coordinator exited, `goal run` can publish
+its saved result and run or reopen the pinned verifier checks locally. Wairu
+opens a model client when the current round still needs a request or when
+it starts another round. A changed candidate requires new verification.
+
 In a recorded Lite AVUI or ACP session, arm the same driver from the composer.
 The command returns immediately so goal controls and ordinary prompts stay
 available. Each later round waits for the foreground conversation to settle.

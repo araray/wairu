@@ -580,9 +580,10 @@ class SwarmReceipts(JournalWriter):
         state = "completed" if result["ok"] else "partial"
 
         def verify(db):
-            require_parent_effect(db, self, effect)
             opened = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
-            if json.loads(opened["body"]).get("member_memory") and result != owner_swarm_feedback(result):
+            manifest = json.loads(opened["body"])
+            require_parent_effect(db, self, effect, opened=manifest if "goal" in effect else None)
+            if manifest.get("member_memory") and result != owner_swarm_feedback(result):
                 raise ValueError("The parent result exposes an owner-only Swarm.")
             close_member_completions_in(db, self, state)
             supersede_queued_retries(db, self.id)
