@@ -840,6 +840,7 @@ def print_command(
             policy=(permission_mode, policy_tools), authority=authority, route_hint=(provider, model),
             verifier_supervision=verifier_supervision,
             retry_provider_at=retry_provider_at, keep_journal_open=keep_coding_journal_open,
+            provider_config=early_config,
             options={
                 "prompt": resolved_prompt, "provider": effective_provider, "model": effective_model, "config": config,
                 "approval_callback": approval_callback, "hooks": hook_runner, "moderation": moderation_guard,

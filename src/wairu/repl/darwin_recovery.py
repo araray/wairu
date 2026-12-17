@@ -5,6 +5,7 @@ import math
 import sqlite3
 from contextlib import AsyncExitStack
 from copy import copy
+from functools import partial
 from pathlib import Path
 
 from wairu.sessions.compiler_feedback import DEFAULT_COMPILER_PREFIX_BYTES, MAX_COMPILER_PREFIX_BYTES
@@ -532,7 +533,9 @@ async def resume_recorded_darwin(
     session, recording, *, retry_provider_at: int | None = None, reviewed_at: int | None = None,
 ) -> str:
     from wairu.sessions.darwin_response import recover_unpublished_darwin_response
+    from wairu.sessions.darwin_terminal_verifier import terminal_verifier_pending
     from wairu.sessions.darwin_verifier_job import pending_verifier_job, restore_verifier_job
+    from wairu.sessions.moderation import build_moderation_guard
 
     keep_wal = keep_coding_journal_open_from_config(session._wairu_config_section("protocol"))
     async with AsyncExitStack() as turn_scope:
@@ -568,10 +571,21 @@ async def resume_recorded_darwin(
         if (payload := latest.recover_completion()) is not None:
             return await _finish_recovered_darwin(session, latest, payload)
         authority_matches = latest.opening["authority"] == _authority(session)
-        if retry_provider_at is None and authority_matches and (payload := await recover_unpublished_darwin_response(
-            latest, moderation=session._moderation_guard,
-        )) is not None:
-            return await _finish_recovered_darwin(session, latest, payload)
+        if retry_provider_at is None and authority_matches:
+            terminal_check = terminal_verifier_pending(latest)
+            if terminal_check or latest.response_contract is not None and latest.final_response_snapshot() is not None:
+                moderation = session._moderation_guard
+                if moderation is None:
+                    try:
+                        moderation = build_moderation_guard(session._wairu_config_section("moderation"))
+                    except Exception:
+                        raise ValueError("The configured moderation service is unavailable. Restore it to resume Darwin.") from None
+                if terminal_check:
+                    if (interrupted := await _resume_interactive_terminal_check(session, latest, moderation)) is not None:
+                        return interrupted
+                payload = latest.recover_completion() or await recover_unpublished_darwin_response(latest, moderation=moderation)
+                if payload is not None:
+                    return await _finish_recovered_darwin(session, latest, payload)
         await recover_retained_parent_usage(latest)
         if session._llmcore is None:
             raise ValueError("The recorded Darwin turn needs its configured provider to resume.")
@@ -599,6 +613,39 @@ async def resume_recorded_darwin(
                 return await _finish_recovered_darwin(session, latest, payload)
         session._recorded_notice(f"Resuming recorded Darwin turn {latest.writer.id}.")
         return await _drive(session, manager, latest, saved, check)
+
+
+async def _resume_interactive_terminal_check(session, recording, moderation):
+    from wairu.plugins.registry import workspace_plugin_config
+    from wairu.sessions.darwin_terminal_verifier import resume_terminal_verifier
+
+    if started := getattr(session._ui, "darwin_turn_started", None):
+        started(recording)
+    opening = recording.opening
+    monitor = (DarwinPauseMonitor(recording.writer, opening.get("pause_poll_seconds", DEFAULT_DARWIN_PAUSE_POLL_SECONDS))
+               if opening.get(SHARED_DARWIN_PAUSE) else None)
+    plugins = workspace_plugin_config(session._wairu_config_section("plugins"))
+    try:
+        await resume_terminal_verifier(
+            recording, shell_config=plugins.get("shell"), provider_config=session._config,
+            tool_policy=session._wairu_config_section("grimoire").get("tool_policy"), hooks=session._hook_runner,
+            make_handler=partial(session._make_repl_darwin_tool_handler, moderation=lambda: moderation),
+        )
+    except asyncio.CancelledError:
+        if (monitor is not None and monitor.claim_interrupt()) or _claim_operator_interrupt(session):
+            if (paused := await _settle_shared_pause(recording, monitor, None)) is not None:
+                return paused
+            response, _ = await _operator_interrupt(session, recording)
+            return response
+        raise
+    except (ValueError, sqlite3.IntegrityError):
+        if (paused := await _settle_shared_pause(recording, monitor, None)) is not None:
+            return paused
+        raise
+    finally:
+        if monitor is not None:
+            await monitor.close()
+    return await _settle_shared_pause(recording, monitor, None)
 
 
 async def _finish_recovered_darwin(session, recording, payload):

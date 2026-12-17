@@ -7,6 +7,7 @@ from wairu.sessions.darwin_headless import DarwinHeadlessLimits
 from wairu.sessions.darwin_parent_spending import recover_retained_parent_usage
 from wairu.sessions.darwin_recording import DarwinRecording, snapshot_limits
 from wairu.sessions.darwin_response import recover_unpublished_darwin_response
+from wairu.sessions.darwin_terminal_verifier import resume_terminal_verifier, terminal_verifier_pending
 from wairu.sessions.darwin_verifier_job import restore_verifier_job
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import CoordinatorBusy
@@ -15,7 +16,7 @@ from wairu.sessions.trace import TraceRecorder
 
 def run_recorded_darwin(
     recording, *, output_format, stream, trace_file, trace_context, trace_http, trace_http_bodies,
-    policy, authority, route_hint, retry_provider_at, keep_journal_open, options, verifier_supervision,
+    policy, authority, route_hint, retry_provider_at, keep_journal_open, options, verifier_supervision, provider_config=None,
     worker_trace=None, council_trace=None,
 ):
     from wairu.cli.commands.print_cmd import _emit_headless, _run_headless, headless_council_capture, headless_worker_capture
@@ -73,6 +74,12 @@ def run_recorded_darwin(
                 effort = opening.get("effort")
                 if options.get("effort") is not None and options["effort"] != effort:
                     raise ValueError("Resume with the recorded Darwin reasoning effort.")
+                saved_mode, saved_tools = opening["policy"]
+                approval = build_approval_callback(saved_mode, saved_tools)
+                if retry_provider_at is None and terminal_verifier_pending(recording):
+                    asyncio.run(_resume_headless_verifier(recording, options, provider_config, approval, stream))
+                    if (ready := recording.recover_completion()) is not None:
+                        return publish(ready)
                 if retry_provider_at is None and (ready := asyncio.run(recover_unpublished_darwin_response(
                     recording, moderation=options.get("moderation"),
                 ))) is not None:
@@ -80,13 +87,12 @@ def run_recorded_darwin(
                 if (options.get("key_from_dotenv") is not None) != opening["isolated_key"]:
                     raise ValueError("Resume with the recorded Darwin credential loading mode.")
                 asyncio.run(recover_retained_parent_usage(recording))
-                saved_mode, saved_tools = opening["policy"]
                 options.update(
                     prompt=opening["prompt"], provider=route.provider, model=route.model, effort=effort,
                     attachments=opening["attachments"], request_guidance=opening["request_guidance"],
                     darwin_config=opening["darwin_config"], darwin_verifier=saved_check or None,
                     darwin_limits=DarwinHeadlessLimits.from_config(opening["darwin_config"]),
-                    approval_callback=build_approval_callback(saved_mode, saved_tools), permission_mode=saved_mode,
+                    approval_callback=approval, permission_mode=saved_mode,
                     saved_route=StartupRoute(RouteChoice(route.provider, route.model, effort), route.scope,
                                              opening["listed_effort"]),
                     validate_config=route.verify_config,
@@ -120,3 +126,25 @@ def run_recorded_darwin(
     finally:
         if recorder is not None:
             recorder.close(exit_code)
+
+
+async def _resume_headless_verifier(recording, options, provider_config, approval, stream):
+    from wairu.sessions.darwin_headless import _invoke_policy_approval
+    from wairu.sessions.darwin_stream import build_darwin_tool_handler
+
+    async def approve(tool, arguments):
+        if not await _invoke_policy_approval(approval, tool, arguments):
+            raise PermissionError(f"Tool '{tool.name}' denied by approval policy")
+
+    def make_handler(tool):
+        return build_darwin_tool_handler(
+            tool, persona_allow=lambda: options.get("persona_tool_allow"), hooks=lambda: options.get("hooks"),
+            moderation=lambda: options.get("moderation"), approval=approve,
+            on_outcome=stream.tool_outcome if stream is not None else None,
+        )
+
+    await resume_terminal_verifier(
+        recording, shell_config=(options.get("plugin_config") or {}).get("shell"), provider_config=provider_config,
+        tool_policy=(options.get("grimoire_config") or {}).get("tool_policy"), hooks=options.get("hooks"),
+        make_handler=make_handler,
+    )

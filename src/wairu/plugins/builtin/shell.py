@@ -129,6 +129,7 @@ class ShellPlugin(WairuPlugin):
     async def initialize(self) -> None:
         """Read configuration and set up constraints."""
         self._llmcore = None
+        self._provider_key_names: set[str] = set()
         if type(self.config.get("native_read_advice", False)) is not bool:
             raise ValueError("[wairu.plugins.shell] native_read_advice must be a boolean")
         self.pipefail = self.config.get("pipefail", False)
@@ -158,8 +159,13 @@ class ShellPlugin(WairuPlugin):
     def set_llmcore(self, client) -> None:
         self._llmcore = client
 
+    def protect_provider_keys(self, config) -> None:
+        from wairu.credentials import provider_command_key_names
+
+        self._provider_key_names.update(provider_command_key_names(config))
+
     def command_environment(self) -> dict[str, str]:
-        env = provider_command_environment(self._llmcore)
+        env = provider_command_environment(self._llmcore, key_names=self._provider_key_names)
         if self.pipefail:
             # Noninteractive Bash can still source BASH_ENV and import functions.
             env = {

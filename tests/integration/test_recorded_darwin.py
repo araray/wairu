@@ -907,7 +907,11 @@ def test_recorded_darwin_recovers_a_verifier_pre_tool_guard(tmp_path, boundary):
                                   else "Final Answer: The synthesized answer.")
     with replacement.serve(script) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
-        original = profile.read_text() + (
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        key_variable = "WAIRU_TEST_GUARDED_CHECK_KEY"
+        env[key_variable] = replacement.KEY
+        original = profile.read_text().replace(f'api_key="{replacement.KEY}"', f'api_key_env_var="{key_variable}"') + (
             "\nheadless_cycle_timeout_seconds = 140\n[wairu.hooks]\nrequire_pre_tool = true\n"
             f"pre_tool = {json.dumps([sys.executable, str(guard)])}\n"
         )
@@ -920,6 +924,7 @@ def test_recorded_darwin_recovers_a_verifier_pre_tool_guard(tmp_path, boundary):
         ], barrier.is_file, cli=hold_verifier_pre_guard(barrier, boundary))
         count = len(script.requests)
         assert not ledger.exists() and not post_log.exists()
+        env.pop(key_variable)
         resume = ("--resume-turn", turn, "--output-format", "json")
         recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
         assert recovery.returncode == 0, recovery.stderr
@@ -1164,13 +1169,15 @@ def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_
     assert ledger.read_text() == "verified\n"
 
 
-def test_recorded_darwin_can_review_verifier_again_before_the_shell_starts(tmp_path):
+@pytest.mark.parametrize("approved", [True, False], ids=["approved", "denied"])
+def test_recorded_darwin_can_review_verifier_again_before_the_shell_starts(tmp_path, approved):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     ledger = tmp_path / "invocations"
     barrier = tmp_path / "waiting-for-approval"
     (tmp_path / "verify.py").write_text(
-        "from pathlib import Path\n"
+        "import os\nfrom pathlib import Path\n"
+        "assert 'WAIRU_TEST_DORMANT_PROVIDER_TOKEN' not in os.environ\n"
         f"with Path({str(ledger)!r}).open('a') as log: print('verified', file=log)\n"
     )
     launcher = [sys.executable, "-c", f"""
@@ -1192,8 +1199,16 @@ main()
                                     else "Final Answer: Ready for verification.")
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        key_variable = "WAIRU_TEST_TERMINAL_CHECK_KEY"
+        env[key_variable] = replacement.KEY
+        env["WAIRU_TEST_DORMANT_PROVIDER_TOKEN"] = replacement.KEY
+        profile.write_text(profile.read_text().replace(f'api_key="{replacement.KEY}"', f'api_key_env_var="{key_variable}"')
+                           + '\n[providers.dormant]\ntype="deepseek"\napi_key_env_var="WAIRU_TEST_DORMANT_PROVIDER_TOKEN"\n')
         turn = cut(workspace, env, profile, [
             "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
+            "--permission-mode", "default" if approved else "deny-all",
             "--require-check", f"{sys.executable} -B ../verify.py", "-p", "Answer the fixture.",
         ], barrier.is_file, cli=launcher)
         assert not ledger.exists()
@@ -1204,13 +1219,21 @@ main()
         assert saved["state"] == "open" and saved["pending_verifier"] is False
         assert saved["required_check"] is None
 
+        env.pop(key_variable)
+        recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
+        assert recovery.returncode == 0 and json.loads(recovery.stdout)["recovery"]["kind"] == "recover_terminal_verifier"
+        refused = invoke(workspace, env, profile, "--resume-turn", turn, "--permission-mode", "approve-all")
+        assert refused.returncode == 1 and "recorded Darwin tool approval policy" in refused.stderr
+        assert not ledger.exists()
         recovered = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
-        assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+        assert recovered.returncode == (0 if approved else 9), recovered.stdout + recovered.stderr
         payload = json.loads(recovered.stdout)
         assert payload["response"] == "Ready for verification."
-        assert payload["required_check"]["status"] == "passed"
+        assert payload["required_check"]["status"] == ("passed" if approved else "denied")
         assert payload["usage"]["model_attempts"] == before == len(provider.requests)
-        assert ledger.read_text().splitlines() == ["verified"]
+        assert (ledger.read_text().splitlines() if ledger.exists() else []) == (["verified"] if approved else [])
+        replayed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        assert replayed.returncode == recovered.returncode and json.loads(replayed.stdout) == payload
         assert not provider.failures
 
 

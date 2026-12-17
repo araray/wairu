@@ -19,6 +19,7 @@ from wairu.sessions.coding_archive import (
     read_bound_saved_completion,
 )
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
+from wairu.sessions.darwin_terminal_verifier import terminal_verifier_pending
 from wairu.sessions.handoff_images import validate_draft_images
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.provider_replay import parse_retry_read_timeout
@@ -921,6 +922,8 @@ class TurnRecovery:
                 lines.append("The reviewed shell command has no confirmed exit.")
                 lines.append(f'/resolve-shell {turn.writer.id} {effect} {turn.writer.tail} RESULT.json')
                 lines.append('Use --unknown "REASON" in place of the result file if the exit is uncertain.')
+            elif terminal_verifier_pending(turn):
+                lines.append("The final answer is saved. Use /resume-turn to run its required shell check.")
             elif budget:
                 attempt = guard
                 if attempt is not None and attempt["reply_saved"]:

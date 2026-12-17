@@ -307,7 +307,8 @@ def test_recorded_avui_adopts_the_supervised_darwin_verifier_after_exit(tmp_path
     assert len(provider.requests) == attempts and not provider.failures
 
 
-@pytest.mark.parametrize("boundary", ["approval", "admitted", "settled", "settled-conflict", "settled-structured"])
+@pytest.mark.parametrize("boundary", ["approval", "approval-offline", "approval-offline-denied", "admitted", "settled",
+                                      "settled-conflict", "settled-structured"])
 def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -326,8 +327,12 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
     barrier = tmp_path / "native-exit"
     conflict = boundary == "settled-conflict"
     structured = boundary == "settled-structured"
+    offline = boundary.startswith("approval-offline")
+    denied = boundary == "approval-offline-denied"
     if conflict or structured:
         boundary = "settled"
+    elif offline:
+        boundary = "approval"
     schema = tmp_path / "answer.schema.json"
     if structured:
         schema.write_text('{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}')
@@ -355,10 +360,12 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
-        if source := os.environ.get("PYTHONPATH"):
-            env["PYTHONPATH"] = source
         profile.write_text(profile.read_text() + "repl_record_verifier = true\nrepl_max_iterations = 3\n")
-        if structured:
+        key_variable = "WAIRU_TEST_INTERACTIVE_CHECK_KEY"
+        if offline:
+            profile.write_text(profile.read_text().replace(f'api_key="{replacement.KEY}"', f'api_key_env_var="{key_variable}"'))
+            env[key_variable] = replacement.KEY
+        if structured or offline:
             with profile.open("a") as output:
                 output.write("repl_record_turns = true\n")
         if pythonpath := os.environ.get("PYTHONPATH"):
@@ -389,10 +396,12 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
             profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
         if structured:
             schema.unlink()
+        if offline:
+            env.pop(key_variable)
         with Peer([str(entry), *options], env, workspace, 45, tmp_path / "recovered.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/recovery\r")
-            marker = {"approval": b"Ready for shell approval", "admitted": b"Outcome unknown",
+            marker = {"approval": b"to run its required shell check" if offline else b"Ready for shell approval", "admitted": b"Outcome unknown",
                       "settled": b"continue with the saved route" if structured else b"view the saved answer"}[boundary]
             peer.terminal(marker)
             if boundary == "admitted":
@@ -408,14 +417,15 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
                 if boundary == "approval":
                     peer.terminal(b"/allow 1")
                     assert not ledger.exists()
-                    peer.send(b"/allow 1\r")
-                peer.terminal(b"Required shell check inconsistent" if conflict else b"Required shell check passed")
+                    peer.send(b"/deny 1\r" if denied else b"/allow 1\r")
+                verdict = b"denied" if denied else b"inconsistent" if conflict else b"passed"
+                peer.terminal(b"Required shell check " + verdict)
                 peer.terminal(answer_text.encode())
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
     assert target.read_text() == "AFTER\n"
-    assert ledger.read_text().splitlines() == ["AFTER"]
+    assert (ledger.read_text().splitlines() if ledger.exists() else []) == ([] if denied else ["AFTER"])
     assert len(provider.requests) == attempts and not provider.failures
     if structured:
         from wairu.sessions.darwin_recording import find_darwin_recording

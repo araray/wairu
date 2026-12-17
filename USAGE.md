@@ -14667,6 +14667,13 @@ committed before shell execution or, when configured, before the pre-tool
 hook. An admitted verifier with no saved outcome requires inspection.
 A saved early verifier supplies its diagnosis on resume.
 
+Once Darwin saves the final answer, a pending local required verifier can
+resume without the model credential. Use `wairu --resume-turn TURN_ID` or
+`/resume-turn` in the owning recorded terminal. Wairu restores the shell
+policy and reruns approval if the command had yet to be admitted. An
+already queued check uses its original job. A check with an unknown exit
+still requires inspection.
+
 On a budgeted Darwin turn, resume can settle a saved provider reply's
 original charge before loading provider credentials. `turn recovery` and
 the terminal's `/recovery` show when the charge is settled. Restore the

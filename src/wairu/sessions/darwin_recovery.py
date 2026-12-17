@@ -7,6 +7,7 @@ import subprocess
 import time
 from datetime import datetime, timezone
 
+from wairu.sessions.darwin_terminal_verifier import terminal_verifier_pending
 from wairu.sessions.darwin_verifier_job import (
     VERIFIER_POST_HOOK,
     DarwinVerifierJob,
@@ -77,6 +78,9 @@ def _next_boundary(recording, snapshot):
             if snapshot["verifier_guard_allowed"] else "The verifier pre-tool guard blocked the call. Resume records that verdict."
         )
         return "resume", detail, resume
+
+    if terminal_verifier_pending(recording):
+        return "recover_terminal_verifier", "The final answer is saved. Resume its required shell check.", resume
 
     if "parent_budget_id" in snapshot:
         from wairu.sessions.darwin_parent_spending import parent_recovery_status
