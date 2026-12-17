@@ -19,7 +19,7 @@ from wairu.sessions.darwin_dialogue import (
     validate_dialogue,
 )
 from wairu.sessions.darwin_edit_gate import DarwinEditGate
-from wairu.sessions.darwin_pause import DEFAULT_DARWIN_PAUSE_POLL_SECONDS, DarwinPauseMonitor, move_darwin_pause
+from wairu.sessions.darwin_pause import DEFAULT_DARWIN_PAUSE_POLL_SECONDS, DarwinPauseMonitor, move_darwin_pause, settle_darwin_pause
 from wairu.sessions.darwin_questions import (
     DARWIN_QUESTION_POLICY, DEFAULT_QUESTION_POLL_SECONDS, DarwinQuestions, question_context_bytes, validate_question_policy,
 )
@@ -81,7 +81,7 @@ from wairu.sessions.required_check import (
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema, response_failure_text
 from wairu.sessions.trace_darwin import BREAKER_LABELS, HOST_STOP_MESSAGES
 from wairu.sessions.tool_dispatch import keep_coding_journal_open_from_config
-from wairu.sessions.turn_pausing import DARWIN_PAUSE_FENCE, SHARED_DARWIN_PAUSE, pending_pause
+from wairu.sessions.turn_pausing import DARWIN_PAUSE_FENCE, SHARED_DARWIN_PAUSE
 from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
 
 
@@ -158,13 +158,7 @@ async def _settle_shared_pause(recording, monitor, trace):
     if monitor is None:
         return None
     await monitor.close()
-    receipt = await asyncio.to_thread(pending_pause, recording.writer)
-    if receipt is None or receipt["state"] not in ("queued", "paused"):
-        return None
-    await move_darwin_pause(recording)
-    if trace is not None:
-        trace.darwin_stop("operator_pause")
-    return _paused_reply(recording)
+    return _paused_reply(recording) if await settle_darwin_pause(recording, trace) else None
 
 
 def _live_council(session):

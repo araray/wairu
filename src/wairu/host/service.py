@@ -112,7 +112,7 @@ from wairu.sessions.tool_outcomes import TOOL_SCHEMA_BOUND_RULES
 from wairu.sessions.turn_cancellation import (
     cancel_headless_turn, cancel_status, cancel_target, headless_cancel_target, queue_cancel,
 )
-from wairu.sessions.turn_pausing import pause_darwin_turn, pause_headless_turn, pause_receipt_in, pause_target
+from wairu.sessions.turn_pausing import DARWIN_PAUSE_CATEGORIES, pause_darwin_turn, pause_headless_turn, pause_receipt_in, pause_target
 from wairu.sessions.turn_steering import attached_steering_at, queue_steering, steering_status, validate_steer_text
 from wairu.sessions.turn_submissions import queue_submission, submission_status, submission_target, validate_prompt
 from wairu.sessions.user_questions import darwin_question_scope, question_status, resolve_question
@@ -665,16 +665,20 @@ class HostService:
                 require_fields(params, ("turn_id", *extra))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 command = _stream_id(params["command_id"], "command_id") if "command_id" in params else None
-                darwin = self._is_interactive_darwin(turn)
+                with self.journal.transaction() as db:
+                    category = db.execute(
+                        "SELECT category FROM streams WHERE workspace=? AND id=? AND category IN ('coding',?,?)",
+                        (self.workspace, turn, *DARWIN_PAUSE_CATEGORIES),
+                    ).fetchone()
+                if category is None:
+                    raise HostError("not_found", "Unknown recorded turn in this workspace")
                 if method == "turn.pause":
                     args = (self.journal, self.workspace, turn, command, _number(params["at"], "at", 1))
-                    if darwin:
+                    if category["category"] in DARWIN_PAUSE_CATEGORIES:
                         return pause_darwin_turn(*args)
-                    self._scope("coding", turn)
                     return asyncio.run(pause_headless_turn(*args))
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    self._scope_in(db, "darwin-interactive" if darwin else "coding", turn)
                     if method == "turn.pause.target":
                         return pause_target(db, self.workspace, turn)
                     receipt = pause_receipt_in(db, self.workspace, turn, command_id=command)

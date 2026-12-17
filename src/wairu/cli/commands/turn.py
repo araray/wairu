@@ -272,8 +272,8 @@ def pause(
     at: int = typer.Option(..., "--at", min=1, help="Reviewed journal cursor from turn watch or turn show."),
     command_id: str | None = typer.Option(None, "--command-id", help="Reuse this UUID to retry the same pause."),
 ) -> None:
-    """Pause a recorded headless or interactive Darwin turn at its reviewed cursor."""
-    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, find_darwin_recording
+    """Pause a recorded headless Lite or recorded Darwin turn at its reviewed cursor."""
+    from wairu.sessions.darwin_recording import find_darwin_recording
     from wairu.sessions.turn_pausing import pause_darwin_turn, pause_headless_turn
 
     try:
@@ -281,8 +281,7 @@ def pause(
         command = UUID(command_id).hex if command_id else uuid4().hex
         darwin = find_darwin_recording(turn, include_interactive=True, journal=journal, workspace=workspace)
         args = (journal, workspace, turn, command, at)
-        result = (pause_darwin_turn(*args) if darwin and darwin.writer.category == INTERACTIVE_DARWIN_RECORDING
-                  else asyncio.run(pause_headless_turn(*args)))
+        result = pause_darwin_turn(*args) if darwin is not None else asyncio.run(pause_headless_turn(*args))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(result))

@@ -79,7 +79,7 @@ def _next_boundary(recording, snapshot):
         )
         return "resume", detail, resume
 
-    if terminal_verifier_pending(recording):
+    if terminal_verifier_pending(recording, allow_paused=True):
         return "recover_terminal_verifier", "The final answer is saved. Resume its required shell check.", resume
 
     if "parent_budget_id" in snapshot:
@@ -157,8 +157,9 @@ def _next_boundary(recording, snapshot):
 
 def format_headless_darwin_recovery(snapshot):
     recovery = snapshot["recovery"]
+    state = "paused" if snapshot.get("paused") else snapshot["state"]
     lines = [
-        f"Darwin turn {snapshot['turn_id']} · {snapshot['state']} · journal #{snapshot['through_seq']}",
+        f"Darwin turn {snapshot['turn_id']} · {state} · journal #{snapshot['through_seq']}",
         f"Model {snapshot['provider']}:{snapshot['model']}",
         recovery["detail"],
     ]

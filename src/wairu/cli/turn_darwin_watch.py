@@ -13,6 +13,7 @@ from wairu.sessions.darwin_parent_spending import (
 )
 from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
 from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
+from wairu.sessions.turn_pausing import SHARED_DARWIN_PAUSE, pending_pause
 
 
 def watch_darwin_turn(recording, emit, *, schema, after, once, captures, recorded_captures):
@@ -42,9 +43,16 @@ def watch_darwin_turn(recording, emit, *, schema, after, once, captures, recorde
             state = "closed"
         elif recording.abandoned:
             state = "abandoned"
+        elif recording.paused:
+            state = "paused"
         else:
             state = "active" if coordinator.claimed() else "idle"
         details = parent_pool_operator_status(recording)
+        if recording.pending and recording.opening.get(SHARED_DARWIN_PAUSE):
+            if pause := pending_pause(writer):
+                details["pause"] = pause
+                if pause["state"] == "queued":
+                    state = "pausing"
         if recording.pending and (phase := parent_recovery_status(recording, pin_cursor=True)):
             details["parent_phase"] = phase
         position = writer.tail, state, details

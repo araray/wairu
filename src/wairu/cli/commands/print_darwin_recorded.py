@@ -1,10 +1,14 @@
 """Launch or restore a recorded headless Darwin turn."""
 
 import asyncio
+import json
+import sqlite3
 import sys
+from contextlib import ExitStack
 
 from wairu.sessions.darwin_headless import DarwinHeadlessLimits
 from wairu.sessions.darwin_parent_spending import recover_retained_parent_usage
+from wairu.sessions.darwin_pause import move_darwin_pause, settle_darwin_pause
 from wairu.sessions.darwin_recording import DarwinRecording, snapshot_limits
 from wairu.sessions.darwin_response import recover_unpublished_darwin_response
 from wairu.sessions.darwin_terminal_verifier import resume_terminal_verifier, terminal_verifier_pending
@@ -12,12 +16,39 @@ from wairu.sessions.darwin_verifier_job import restore_verifier_job
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import CoordinatorBusy
 from wairu.sessions.trace import TraceRecorder
+from wairu.sessions.turn_pausing import DARWIN_PAUSE_FENCE, EXIT_HEADLESS_PAUSED, SHARED_DARWIN_PAUSE, pending_pause
+
+
+def emit_darwin_pause(pause, output_format, stream):
+    if stream is not None:
+        stream.pause = pause
+        stream.emit("darwin.paused", at=pause["pause_seq"], command_id=pause["command_id"])
+    elif output_format == "json":
+        print(json.dumps({"turn_id": pause["turn_id"], "state": "paused", "pause": pause}))
+    else:
+        print(f"Darwin turn paused at journal #{pause['pause_seq']}. Resume with wairu --resume-turn {pause['turn_id']}",
+              file=sys.stderr)
+    return EXIT_HEADLESS_PAUSED
+
+
+async def resume_headless_darwin_pause(recording, stream):
+    if recording.paused is None:
+        return
+    sequence = recording.paused["sequence"]
+    retry_at = recording.retry_provider_at
+    resumed = await move_darwin_pause(recording, resume=True)
+    if resumed is None or resumed["state"] != "resumed" or resumed["pause_seq"] != sequence:
+        raise ValueError("The recorded Darwin pause changed before continuation.")
+    # Reloading the journal for the pause transition clears the validated retry cursor.
+    recording.retry_provider_at = retry_at
+    if stream is not None:
+        stream.emit("darwin.resumed", at=resumed["resume_seq"], pause_seq=resumed["pause_seq"])
 
 
 def run_recorded_darwin(
     recording, *, output_format, stream, trace_file, trace_context, trace_http, trace_http_bodies,
     policy, authority, route_hint, retry_provider_at, keep_journal_open, options, verifier_supervision, provider_config=None,
-    worker_trace=None, council_trace=None, question_policy=None,
+    worker_trace=None, council_trace=None, question_policy=None, pause_policy=None,
 ):
     from wairu.cli.commands.print_cmd import _emit_headless, _run_headless, headless_council_capture, headless_worker_capture
     from wairu.repl.route_picker import RouteChoice
@@ -32,7 +63,11 @@ def run_recorded_darwin(
         stream.turn_id = recording.writer.id
 
     def publish(saved):
-        payload = asyncio.run(recording.complete(saved))
+        async def complete():
+            await resume_headless_darwin_pause(recording, stream)
+            return await recording.complete(saved)
+
+        payload = asyncio.run(complete())
         if stream is not None:
             stream.replayed = True
         return _emit_headless(payload, output_format, stream)
@@ -45,8 +80,27 @@ def run_recorded_darwin(
                 trace_http_bodies=trace_http_bodies, agent_turn=True, darwin_timeline=True, turn_id=recording.writer.id,
             )
 
-    try:
-        with recording.writer.claim(), recording.writer.journal.retain_wal_sync(enabled=keep_journal_open):
+    def validate_resume_route():
+        opening = recording.opening
+        if opening["authority"] != authority:
+            raise ValueError("The recorded Darwin tool authority changed. Restore the original profile to resume.")
+        mode, tools = policy
+        if ((mode != "default" and mode != opening["policy"][0])
+                or (tools is not None and tools != opening["policy"][1])):
+            raise ValueError("Resume with the recorded Darwin tool approval policy.")
+        saved_check = opening.get("verifier_arguments") or {}
+        if any(saved_check.get(key) != value for key, value in (options.get("darwin_verifier") or {}).items()):
+            raise ValueError("Resume with the recorded Darwin verifier.")
+        route = FlyDarwinRoute.from_extra(opening)
+        route.assert_selection(*route_hint, engine="darwin", research=False)
+        if options.get("effort") is not None and options["effort"] != opening.get("effort"):
+            raise ValueError("Resume with the recorded Darwin reasoning effort.")
+        return route, saved_check
+
+    with ExitStack() as ownership:
+        try:
+            ownership.enter_context(recording.writer.claim())
+            ownership.enter_context(recording.writer.journal.retain_wal_sync(enabled=keep_journal_open))
             if resume:
                 recording.load()
                 if options.get("swarm_retry") is not None:
@@ -62,29 +116,28 @@ def run_recorded_darwin(
                     if stream is not None:
                         stream.replayed = True
                     return _emit_headless(recording.completed, output_format, stream)
+                verified_route = None
+                if recording.opening.get(SHARED_DARWIN_PAUSE) and (pause := pending_pause(recording.writer)):
+                    if pause["state"] == "queued":
+                        start_trace()
+                        if paused := asyncio.run(settle_darwin_pause(recording, recorder)):
+                            exit_code = emit_darwin_pause(paused, output_format, stream)
+                            return exit_code
+                    elif pause["state"] == "paused":
+                        verified_route = validate_resume_route()
+                        if retry_provider_at is not None:
+                            recording.assert_can_resume(retry_provider_at)
                 if retry_provider_at is None:
                     asyncio.run(restore_verifier_job(recording))
                 if (ready := recording.recover_completion()) is not None:
                     return publish(ready)
                 opening = recording.opening
                 recording.assert_can_resume(retry_provider_at)
-                if opening["authority"] != authority:
-                    raise ValueError("The recorded Darwin tool authority changed. Restore the original profile to resume.")
-                mode, tools = policy
-                if ((mode != "default" and mode != opening["policy"][0])
-                        or (tools is not None and tools != opening["policy"][1])):
-                    raise ValueError("Resume with the recorded Darwin tool approval policy.")
-                saved_check = opening.get("verifier_arguments") or {}
-                if any(saved_check.get(key) != value for key, value in (options.get("darwin_verifier") or {}).items()):
-                    raise ValueError("Resume with the recorded Darwin verifier.")
-                route = FlyDarwinRoute.from_extra(opening)
-                route.assert_selection(*route_hint, engine="darwin", research=False)
+                route, saved_check = verified_route or validate_resume_route()
                 effort = opening.get("effort")
-                if options.get("effort") is not None and options["effort"] != effort:
-                    raise ValueError("Resume with the recorded Darwin reasoning effort.")
                 saved_mode, saved_tools = opening["policy"]
                 approval = build_approval_callback(saved_mode, saved_tools)
-                if retry_provider_at is None and terminal_verifier_pending(recording):
+                if retry_provider_at is None and terminal_verifier_pending(recording, allow_paused=True):
                     start_trace()
                     if recorder is not None:
                         from wairu.sessions.trace_catalog import index_capture
@@ -95,7 +148,7 @@ def run_recorded_darwin(
                         exit_code = publish(ready)
                         return exit_code
                 if retry_provider_at is None and (ready := asyncio.run(recover_unpublished_darwin_response(
-                    recording, moderation=options.get("moderation"),
+                    recording, moderation=options.get("moderation"), allow_paused=True,
                 ))) is not None:
                     exit_code = publish(ready)
                     return exit_code
@@ -127,19 +180,24 @@ def run_recorded_darwin(
                 **options, output_format=output_format, stream=stream, engine="darwin", recorder=recorder,
                 darwin_recording=recording,
                 darwin_opening={
-                    "policy": list(policy), "authority": authority, **verifier_supervision,
+                    "policy": list(policy), "authority": authority, **verifier_supervision, **(pause_policy or {}),
                     **({"darwin_questions": question_policy} if question_policy is not None else {}),
                 },
             ))
             return exit_code
-    except (ValueError, CoordinatorBusy) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        if stream is not None:
-            stream.state, stream.detail = "darwin_recovery_refused", str(exc)
-        return exit_code
-    finally:
-        if recorder is not None:
-            recorder.close(exit_code)
+        except sqlite3.IntegrityError as exc:
+            if str(exc) == DARWIN_PAUSE_FENCE and (paused := asyncio.run(settle_darwin_pause(recording, recorder))):
+                exit_code = emit_darwin_pause(paused, output_format, stream)
+                return exit_code
+            raise
+        except (ValueError, CoordinatorBusy) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            if stream is not None:
+                stream.state, stream.detail = "darwin_recovery_refused", str(exc)
+            return exit_code
+        finally:
+            if recorder is not None:
+                recorder.close(exit_code)
 
 
 async def _resume_headless_verifier(recording, options, provider_config, approval, stream, trace):
@@ -157,6 +215,7 @@ async def _resume_headless_verifier(recording, options, provider_config, approva
             on_outcome=stream.tool_outcome if stream is not None else None,
         )
 
+    await resume_headless_darwin_pause(recording, stream)
     await resume_terminal_verifier(
         recording, shell_config=(options.get("plugin_config") or {}).get("shell"), provider_config=provider_config,
         tool_policy=(options.get("grimoire_config") or {}).get("tool_policy"), hooks=options.get("hooks"),

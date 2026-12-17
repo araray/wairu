@@ -174,7 +174,7 @@ class DarwinResponse:
         return outcome
 
 
-async def recover_unpublished_darwin_response(recording, *, moderation):
+async def recover_unpublished_darwin_response(recording, *, moderation, allow_paused=False):
     """Apply the original schema to the completed local answer or retained correction."""
     from wairu.sessions.darwin_parent_spending import PARENT_SPEND, recover_retained_parent_repair
 
@@ -182,7 +182,7 @@ async def recover_unpublished_darwin_response(recording, *, moderation):
     snapshot = recording.final_response_snapshot()
     saved = recording.extra
     if (contract is None or snapshot is None or moderation is not None or saved.get("structured_outcome")
-            or recording.pending_question or recording.paused):
+            or recording.pending_question or (recording.paused and not allow_paused)):
         return None
     if request := saved.get("response_repair"):
         if PARENT_SPEND in recording.opening:

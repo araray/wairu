@@ -8,6 +8,7 @@ from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, cancellation_
 EXIT_HEADLESS_PAUSED = 10
 PAUSE_FENCED = PROTECTED_ADMISSIONS - {"attempt.owner_retry"}
 SHARED_DARWIN_PAUSE = "darwin_shared_pause"
+DARWIN_PAUSE_CATEGORIES = ("darwin-interactive", "darwin-headless")
 DARWIN_PAUSED = "darwin_paused"
 DARWIN_RESUMED = "darwin_resumed"
 DARWIN_PAUSED_EVENT = "darwin.paused"
@@ -81,7 +82,9 @@ def _scope(db, workspace, turn_id):
         SELECT s.tail,s.category,s.parent FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
         WHERE s.workspace=? AND s.id=? AND (
             (s.category='coding' AND s.parent='' AND e.kind='turn.opened' AND json_type(e.body,'$.headless_pause')='true')
-            OR (s.category='darwin-interactive' AND e.kind='darwin.opened' AND json_type(e.body,'$.darwin_shared_pause')='true')
+            OR (s.category IN ('darwin-interactive','darwin-headless')
+                AND (s.category='darwin-interactive' OR s.parent='')
+                AND e.kind='darwin.opened' AND json_type(e.body,'$.darwin_shared_pause')='true')
         )
     """, (workspace, turn_id)).fetchone()
 
@@ -94,9 +97,14 @@ def pause_target(db, workspace, turn_id):
     return {"turn_id": turn_id, "at": scope["tail"], "state": pending["state"] if pending else "ready"}
 
 
-def _install_darwin_pause_fence(db):
+def _install_darwin_pause_fence(db, category):
+    # Install a separate headless trigger so existing interactive triggers stay valid.
+    if category == "darwin-interactive":
+        trigger, scoped_category = "protect_darwin_pause", "darwin-interactive"
+    else:
+        trigger, scoped_category = "protect_headless_darwin_pause", "darwin-headless"
     db.execute(f"""
-        CREATE TRIGGER IF NOT EXISTS protect_darwin_pause BEFORE INSERT ON events
+        CREATE TRIGGER IF NOT EXISTS {trigger} BEFORE INSERT ON events
         WHEN (NEW.kind='darwin.completed' OR (NEW.kind='darwin.checkpoint' AND (
             json_extract(NEW.body,'$.darwin_model_attempts.recent[#-1].outcome')='started'
             OR json_extract(NEW.body,'$.darwin_effect.state')='started'
@@ -107,7 +115,7 @@ def _install_darwin_pause_fence(db):
         ))) AND EXISTS (
             SELECT 1 FROM headless_turn_pauses p JOIN streams s ON s.id=p.turn_id
             WHERE p.turn_id=NEW.stream AND p.workspace=s.workspace
-            AND s.category='darwin-interactive' AND p.resume_seq IS NULL
+            AND s.category='{scoped_category}' AND p.resume_seq IS NULL
         ) BEGIN SELECT RAISE(ABORT,'{DARWIN_PAUSE_FENCE}'); END
     """)
 
@@ -115,7 +123,7 @@ def _install_darwin_pause_fence(db):
 def queue_pause(journal, workspace, turn_id, command_id, at, *, darwin=False):
     with journal.transaction(write=True) as db:
         scope = _scope(db, workspace, turn_id)
-        if scope is None or (scope["category"] == "darwin-interactive") != darwin:
+        if scope is None or (scope["category"] in DARWIN_PAUSE_CATEGORIES) != darwin:
             raise ValueError("Choose a recorded turn with pause support enabled")
         prior = pause_receipt_in(db, workspace, turn_id, command_id=command_id)
         if prior:
@@ -129,7 +137,7 @@ def queue_pause(journal, workspace, turn_id, command_id, at, *, darwin=False):
             raise JournalConflict("A different pause is already recorded for this turn")
         _install(db)
         if darwin:
-            _install_darwin_pause_fence(db)
+            _install_darwin_pause_fence(db, scope["category"])
         db.execute("INSERT INTO headless_turn_pauses VALUES (?,?,?,?,NULL,NULL)", (workspace, turn_id, command_id, at))
         return pause_receipt_in(db, workspace, turn_id, command_id=command_id)
 
@@ -191,7 +199,7 @@ def advance_darwin_pause(journal, workspace, turn_id, *, resume=False):
     """Record the transition under the original Darwin coordinator's lease."""
     with journal.transaction(write=True) as db:
         scope = _scope(db, workspace, turn_id)
-        if scope is None or scope["category"] != "darwin-interactive":
+        if scope is None or scope["category"] not in DARWIN_PAUSE_CATEGORIES:
             return None
         pause = pause_receipt_in(db, workspace, turn_id, pending=True)
         state = "paused" if resume else "queued"
@@ -210,12 +218,15 @@ def advance_darwin_pause(journal, workspace, turn_id, *, resume=False):
 
 def pause_darwin_turn(journal, workspace, turn_id, command_id, at):
     from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
+    from wairu.sessions.journal import JournalWriter
 
     pause = queue_pause(journal, workspace, turn_id, command_id, at, darwin=True)
     if pause["state"] == "queued":
         with journal.transaction() as db:
             scope = _scope(db, workspace, turn_id)
-        owner = DarwinVerifierReceipts(scope["parent"], journal=journal, workspace=workspace).writer
+        owner = (DarwinVerifierReceipts(scope["parent"], journal=journal, workspace=workspace).writer
+                 if scope["category"] == "darwin-interactive"
+                 else JournalWriter(journal, workspace, "", scope["category"], turn_id))
         try:
             with owner.claim():
                 advance_darwin_pause(journal, workspace, turn_id)

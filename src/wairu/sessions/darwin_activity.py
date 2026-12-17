@@ -262,6 +262,8 @@ def format_cooldown_deadline(milliseconds):
 
 
 def format_darwin_watch_state(record):
+    if (pause := record.get("pause")) and pause["state"] == "queued":
+        yield f"Pause requested at journal #{pause['at']}."
     if phase := record.get("parent_phase"):
         charge = phase["charge_state"] or "unreserved"
         reply = " · reply saved" if phase["reply_saved"] else ""

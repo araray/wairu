@@ -42,12 +42,12 @@ async def run_local_verifier(check, tool, *, session_id, make_handler, checkpoin
         raise ValueError(exc.detail or exc.reason) from None
 
 
-def terminal_verifier_pending(recording) -> bool:
+def terminal_verifier_pending(recording, *, allow_paused=False) -> bool:
     saved = recording.extra
     opening = recording.opening
     if (not recording.pending or not saved.get("final_ready") or saved.get("terminal_verified")
             or not saved.get("state", {}).get("final_answer") or not opening.get("verifier_arguments")
-            or opening.get("verify_after_edits") or recording.pending_question or recording.paused
+            or opening.get("verify_after_edits") or recording.pending_question or (recording.paused and not allow_paused)
             or recording.unconfirmed_provider_attempt is not None
             or len(recording.parent_attempts) > recording.parent_phase_anchor
             or saved.get("pending_native_decision") or saved.get("pending_approval")

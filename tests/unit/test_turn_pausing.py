@@ -66,22 +66,32 @@ async def test_parallel_pause_drains_already_admitted_reads():
     assert drained.is_set()
 
 
-async def test_darwin_pause_fences_old_admissions_and_reconciles_an_offline_owner(tmp_path):
+@pytest.mark.parametrize("interactive", [True, False], ids=["interactive", "headless"])
+async def test_darwin_pause_fences_old_admissions_and_reconciles_an_offline_owner(tmp_path, interactive):
     from wairu.sessions.darwin_pause import move_darwin_pause
-    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.darwin_recording import (
+        DARWIN_RECORDING,
+        INTERACTIVE_DARWIN_RECORDING,
+        DarwinRecording,
+    )
     from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
     from wairu.sessions.fly_checkpoint import FlyDarwinRoute
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.turn_pausing import pause_darwin_turn
 
     journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
-    writer = JournalWriter(journal, workspace, "owner", INTERACTIVE_DARWIN_RECORDING)
-    turn = DarwinRecording(writer)
     route = FlyDarwinRoute("deepseek", "deepseek-chat", "0" * 64)
+    if not interactive:
+        existing = DarwinRecording(JournalWriter(journal, workspace, "other", INTERACTIVE_DARWIN_RECORDING))
+        await existing.open({"prompt": "Existing companion turn", "darwin_shared_pause": True}, route, None)
+        pause_darwin_turn(journal, workspace, existing.writer.id, uuid4().hex, 1)
+    parent = "owner" if interactive else ""
+    writer = JournalWriter(journal, workspace, parent, INTERACTIVE_DARWIN_RECORDING if interactive else DARWIN_RECORDING)
+    turn = DarwinRecording(writer)
     await turn.open({"prompt": "Start", "darwin_shared_pause": True}, route, None)
-    verifier = DarwinVerifierReceipts(writer.parent, journal=journal, workspace=workspace).writer
+    owner = DarwinVerifierReceipts(writer.parent, journal=journal, workspace=workspace).writer if interactive else writer
     command = uuid4().hex
-    with verifier.claim():
+    with owner.claim():
         queued = pause_darwin_turn(journal, workspace, writer.id, command, 1)
         assert queued["state"] == "queued"
         for body in (
@@ -100,13 +110,13 @@ async def test_darwin_pause_fences_old_admissions_and_reconciles_an_offline_owne
     assert paused["state"] == "paused" and paused["pause_seq"] == 3
     turn.load()
     assert turn.paused == {"at": 1, "command_id": command, "sequence": 3}
-    with verifier.claim():
+    with owner.claim():
         resumed = await move_darwin_pause(turn, resume=True)
         assert resumed["state"] == "resumed" and resumed["resume_seq"] == 4
         await turn.complete({"response": "Saved turn completed"})
     assert pause_darwin_turn(journal, workspace, writer.id, command, 1) == resumed
 
-    private = DarwinRecording(JournalWriter(journal, workspace, "owner", INTERACTIVE_DARWIN_RECORDING))
+    private = DarwinRecording(JournalWriter(journal, workspace, parent, writer.category))
     await private.open({"prompt": "Private"}, route, None)
     with pytest.raises(ValueError, match="pause support enabled"):
         pause_darwin_turn(journal, workspace, private.writer.id, uuid4().hex, 1)

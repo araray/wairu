@@ -518,7 +518,12 @@ class DarwinRecording:
                                                                   *_GUARDED_HEADLESS_VERSIONS)
                 ):
                     raise ValueError("Invalid recorded Darwin local hook policy.")
-            if SHARED_DARWIN_PAUSE in body and (not interactive or body[SHARED_DARWIN_PAUSE] is not True):
+            if SHARED_DARWIN_PAUSE in body and (
+                body[SHARED_DARWIN_PAUSE] is not True or (not interactive and self.writer.parent)
+                or ("pause_poll_seconds" in body and (
+                    type(body["pause_poll_seconds"]) not in (int, float) or not 0 < body["pause_poll_seconds"] < math.inf
+                ))
+            ):
                 raise ValueError("Invalid recorded Darwin pause authority.")
             if "darwin_questions" in body:
                 from wairu.sessions.darwin_questions import validate_question_policy

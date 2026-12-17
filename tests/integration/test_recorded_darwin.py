@@ -1096,7 +1096,8 @@ main()
 
 
 @pytest.mark.parametrize("structured", [False, True], ids=["settled", "before-schema-validation"])
-def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_path, structured):
+@pytest.mark.parametrize("park", [False, True], ids=["interrupted", "paused"])
+def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_path, structured, park):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     ledger = tmp_path / "verification"
@@ -1152,6 +1153,13 @@ def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_
     offer = json.loads(recovery.stdout)
     assert offer["state"] == "open" and offer["required_check"]["status"] == "passed"
     assert offer["recovery"]["kind"] == ("resume" if structured else "replay") and "A settled answer" not in recovery.stdout
+    through = offer["through_seq"]
+    if park:
+        paused = invoke(workspace, env, profile, "turn", "pause", turn, "--at", str(through))
+        assert paused.returncode == 0, paused.stdout + paused.stderr
+        pause = json.loads(paused.stdout)
+        assert pause["state"] == "paused" and pause["pause_seq"] == through + 1
+        through += 2  # The pause and its eventual continuation.
     recovered = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
     assert recovered.returncode == 0, recovered.stdout + recovered.stderr
     payload = json.loads(recovered.stdout)
@@ -1165,7 +1173,7 @@ def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_
     assert payload["native_effects"] == []
     status = invoke(workspace, env, profile, "turn", "show", turn)
     finished = json.loads(status.stdout)
-    assert finished["state"] == "completed" and finished["through_seq"] == offer["through_seq"] + (2 if structured else 1)
+    assert finished["state"] == "completed" and finished["through_seq"] == through + (2 if structured else 1)
     assert ledger.read_text() == "verified\n"
 
 

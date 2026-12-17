@@ -124,7 +124,7 @@ main()
         assert not provider.failures
 
 
-@pytest.mark.parametrize("mode", ["live-choice", "offline-form", "offline-expiry"])
+@pytest.mark.parametrize("mode", ["live-choice", "offline-form", "offline-expiry", "paused-form"])
 def test_headless_darwin_answers_its_original_question(tmp_path, mode):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -132,7 +132,8 @@ def test_headless_darwin_answers_its_original_question(tmp_path, mode):
     item = {"question": question, "choices": [{"id": "three", "label": "3D"}, {"id": "flat", "label": "2D"}]}
     choice = {"choice_id": "three"}
     note = "PRIVATE-ANSWER " + "A" * 3900 + " ANSWER-TAIL-FIXTURE"
-    form, expiry = mode == "offline-form", mode == "offline-expiry"
+    form, expiry = mode.endswith("-form"), mode == "offline-expiry"
+    pause = mode == "paused-form"
     tool = "ask_user_questions" if form else "ask_user_question"
     prefix = "question.form" if form else "question"
     spec = {"questions": [{"id": "ui", **item},
@@ -192,7 +193,15 @@ def test_headless_darwin_answers_its_original_question(tmp_path, mode):
                     owner.kill()
                     stdout, stderr = owner.communicate(timeout=5)
                     pytest.fail(stdout + stderr)
-                if mode != "live-choice":
+                if pause:
+                    queued = invoke(workspace, env, profile, "turn", "pause", turn, "--at", str(events[-1]["seq"]))
+                    assert queued.returncode == 0, queued.stdout + queued.stderr
+                    pause_request = json.loads(queued.stdout)
+                    initial, stderr = owner.communicate(timeout=20)
+                    assert owner.returncode == 10, initial + stderr
+                    final = json.loads(initial.splitlines()[-1])
+                    assert final["status"] == "paused" and final["pause"]["command_id"] == pause_request["command_id"]
+                elif mode != "live-choice":
                     owner.kill()
                     initial, _ = owner.communicate(timeout=5)
                 before = len(provider.requests)
@@ -275,6 +284,8 @@ def test_headless_darwin_answers_its_original_question(tmp_path, mode):
         assert observed.returncode == 0, observed.stdout + observed.stderr
         assert question not in observed.stdout and "PRIVATE-ANSWER" not in observed.stdout
         assert question_id in observed.stdout
+        if pause:
+            assert "darwin.paused" in observed.stdout and "darwin.resumed" in observed.stdout
         events = list(journal.replay(str(workspace), DARWIN_RECORDING, turn))
         assert sum(event["kind"] == f"{prefix}.requested" for event in events) == 1
         assert sum(event["kind"] == f"{prefix}.resolved" for event in events) == 1

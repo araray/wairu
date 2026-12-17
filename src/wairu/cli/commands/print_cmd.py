@@ -807,6 +807,7 @@ def print_command(
         return EXIT_FATAL
     if recorded_darwin:
         from wairu.cli.commands.print_darwin_recorded import run_recorded_darwin
+        from wairu.sessions.darwin_pause import headless_pause_policy
         from wairu.sessions.darwin_questions import DEFAULT_QUESTION_POLL_SECONDS, question_context_bytes, validate_question_policy
 
         if council_preset is not None and council_budget is None:
@@ -827,6 +828,7 @@ def print_command(
         })
         policy_tools = sorted(parse_allowed_tools(allowed_tools)) if allowed_tools is not None else None
         try:
+            pause_policy = headless_pause_policy(darwin_section) if resume_turn is None else None
             question_policy = validate_question_policy({
                 "version": 1, "shared": darwin_section.get("headless_share_questions", True),
                 "poll_seconds": darwin_section.get("headless_question_poll_seconds", DEFAULT_QUESTION_POLL_SECONDS),
@@ -846,6 +848,7 @@ def print_command(
             policy=(permission_mode, policy_tools), authority=authority, route_hint=(provider, model),
             verifier_supervision=verifier_supervision,
             question_policy=question_policy,
+            pause_policy=pause_policy,
             retry_provider_at=retry_provider_at, keep_journal_open=keep_coding_journal_open,
             provider_config=early_config,
             options={
@@ -1930,8 +1933,11 @@ async def _run_headless(
                 print(f"Recorded Darwin turn {darwin_recording.writer.id}", file=sys.stderr, flush=True)
                 if stream:
                     stream.turn_id = darwin_recording.writer.id
+                    from wairu.sessions.turn_pausing import SHARED_DARWIN_PAUSE
+
                     stream.emit("turn.opened", engine="darwin",
-                                **({"headless_questions": True} if darwin_recording.opening.get("darwin_questions") else {}))
+                                **({"headless_questions": True} if darwin_recording.opening.get("darwin_questions") else {}),
+                                **({"headless_pause": True} if darwin_recording.opening.get(SHARED_DARWIN_PAUSE) else {}))
             if PARENT_SPEND in darwin_recording.opening:
                 parent_spend = await asyncio.to_thread(
                     DarwinParentSpending, llmcore, darwin_recording, provider=provider, model=model,
@@ -1942,6 +1948,10 @@ async def _run_headless(
                 from wairu.sessions.trace_catalog import index_capture
 
                 await asyncio.to_thread(index_capture, darwin_recording.writer, recorder.path, recorder)
+            if darwin_recording.paused is not None:
+                from wairu.cli.commands.print_darwin_recorded import resume_headless_darwin_pause
+
+                await resume_headless_darwin_pause(darwin_recording, stream)
             darwin_session_start = darwin_recording.extra.get("session_start") is None
             if darwin_session_start:
                 await darwin_recording.checkpoint(session_id=session_id, extra={"session_start": "started"})
@@ -2728,9 +2738,11 @@ async def _run_headless_darwin(
         run_headless_darwin_turn,
     )
     from wairu.sessions.darwin_attempts import phase_input_limit
+    from wairu.sessions.darwin_pause import DEFAULT_DARWIN_PAUSE_POLL_SECONDS, DarwinPauseMonitor, settle_darwin_pause
     from wairu.sessions.darwin_recording import snapshot_limits
     from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE, tool_argument_feedback_enabled
     from wairu.sessions.trace_darwin import HOST_STOP_MESSAGES
+    from wairu.sessions.turn_pausing import SHARED_DARWIN_PAUSE
 
     def _as_bool(value: Any, default: bool) -> bool:
         if isinstance(value, bool):
@@ -2767,7 +2779,18 @@ async def _run_headless_darwin(
             print(f"Error: {exc}", file=sys.stderr)
             return True, EXIT_FATAL
 
-    with _observe_headless_sigint() as claim_interrupt:
+    from wairu.cli.commands.print_darwin_recorded import emit_darwin_pause
+
+    shared_pause = recording is not None and recording.opening.get(SHARED_DARWIN_PAUSE) is True
+    if shared_pause and (paused := await settle_darwin_pause(recording, recorder)):
+        return True, emit_darwin_pause(paused, output_format, stream)
+    with _observe_headless_sigint() as claim_sigint:
+        monitor = (DarwinPauseMonitor(recording.writer, recording.opening.get("pause_poll_seconds", DEFAULT_DARWIN_PAUSE_POLL_SECONDS))
+                   if shared_pause else None)
+
+        def claim_interrupt():
+            return (monitor is not None and monitor.claim_interrupt()) or claim_sigint()
+
         try:
             if recording is not None and pending_verifier_job(recording):
                 shell = check.bind_native_shell(tools).handler.__self__
@@ -2826,6 +2849,12 @@ async def _run_headless_darwin(
                 "image_unavailable" if attachments else "limits_unavailable"
             )
             result = DarwinHeadlessResult("", 0, "interrupted", termination_reason=reason)
+        finally:
+            if monitor is not None:
+                await monitor.close()
+
+    if shared_pause and (paused := await settle_darwin_pause(recording, recorder)):
+        return True, emit_darwin_pause(paused, output_format, stream)
 
     structured = getattr(result, "structured_output", None)
     response = clean_assistant_text(result.response) if response_contract is None else ""
