@@ -972,6 +972,9 @@ def print_command(
                         raise UnsettledTurn("contract_changed", "Resume with the recorded provider and model")
                     direct_route = True
                     effective_provider, effective_model = selected.provider, selected.model
+                elif receipts.headless_pool_scope:
+                    if provider is not None or model is not None:
+                        raise UnsettledTurn("contract_changed", "Resume with the recorded pool and its member routes")
                 elif legacy_budget_route := receipts.headless_budget_route:
                     if provider not in (None, legacy_budget_route.instance) or model not in (None, legacy_budget_route.model):
                         raise UnsettledTurn("contract_changed", "Resume with the recorded provider and model")
@@ -1054,9 +1057,13 @@ def print_command(
                         prompt_profile = HEADLESS_TASK_RECALL_PROMPT_VERSION if recall_enabled else HEADLESS_TASK_PROMPT_VERSION
                         if headless_compaction:
                             prompt_profile = HEADLESS_COMPACT_RECALL_PROMPT_VERSION if recall_enabled else HEADLESS_COMPACT_PROMPT_VERSION
+                pinned_pool = pool if resume_turn is None else None
+                if receipts.headless_pool_scope:
+                    pinned_pool = receipts.pool_name
                 binding_fields = {
-                    "provider": effective_provider,
-                    "model": effective_model,
+                    "provider": None if pinned_pool else effective_provider,
+                    "model": None if pinned_pool else effective_model,
+                    **({"headless_pool_scope": True, "pool_name": pinned_pool} if pinned_pool else {}),
                     "tool_role": tool_role,
                     "hooks": wairu_config.get("hooks"),
                     "moderation": wairu_config.get("moderation"),
@@ -1176,7 +1183,7 @@ def print_command(
                         **({"workspace_instructions": workspace_instructions} if workspace_instructions else {}),
                         **({"program_profile_version": profile_version} if program_opt_in else {}),
                         **({"budget_id": budget} if budget is not None else {}),
-                        **({"pool_name": pool} if pool is not None else {}),
+                        **({"pool_name": pool, "headless_pool_scope": True} if pool is not None else {}),
                         **({"response_schema": response_schema.record} if response_schema else {}),
                         **({"native_response_repair": True} if native_response_repair else {}),
                         **({"required_check": require_check} if require_check is not None else {}),

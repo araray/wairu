@@ -1238,6 +1238,13 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Missing configured guarded pool")
             elif "pool_name" in body:
                 raise ValueError("Unsupported guarded pool receipt version")
+            if "headless_pool_scope" in body and (
+                body["headless_pool_scope"] is not True or self.stream_category != "coding"
+                or self.parent or body.get("parent_session") or version not in (
+                    POOLED_CODING_RECEIPT_VERSION, STRUCTURED_CODING_VERSIONS[POOLED_CODING_RECEIPT_VERSION],
+                )
+            ):
+                raise ValueError("Invalid recorded headless pool scope")
             if version in _BUDGETED_INTERACTIVE_VERSIONS:
                 profile = body.get("profile_version")
                 if type(profile) is not int or profile not in _BUDGETED_INTERACTIVE_PROFILES:
@@ -1651,8 +1658,10 @@ class CodingReceipts(JournalWriter):
             if not self.pool_name or self.pool is not None or self.provider_attempt or self.steps:
                 raise ValueError("Unexpected guarded pool admission")
             self.pool = CodingPool.from_record(self.pool_name, body.get("pool"))
-            if (self.headless_context or self.opened.get("pool_input_limit")) and not self.pool.destination_bindings():
-                raise ValueError("Guarded pool context recovery requires pinned destinations")
+            if (self.headless_pool_scope or self.headless_context or self.opened.get("pool_input_limit")) and not (
+                self.pool.destination_bindings()
+            ):
+                raise ValueError("The recorded pool requires pinned destinations")
         elif kind == "attempt.pool_input_refused":
             member = self._lite_pool_refusal(body)
             self.lite_pool_input_refusals[member] = {**body, "sequence": sequence}
@@ -4601,6 +4610,10 @@ class CodingReceipts(JournalWriter):
     @property
     def pool_name(self) -> str | None:
         return self.opened.get("pool_name")
+
+    @property
+    def headless_pool_scope(self) -> bool:
+        return self.opened.get("headless_pool_scope") is True
 
     @property
     def headless_budget_route(self) -> MemberRoute | None:

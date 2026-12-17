@@ -110,7 +110,7 @@ async def show_opening_context(
         ledger = BudgetLedger(default_journal(), str(workspace))
         balance = await asyncio.to_thread(ledger.status, options["budget_id"])
         if pool_name:
-            pool = CodingPool.preview(client, pool_name, balance["output_token_limit"])
+            pool = CodingPool.preview(client, pool_name, balance["output_token_limit"], bind_destinations=True)
         else:
             omissions.append("Guarded input and output caps are applied at send time.")
     recall = options.get("recall_preview")

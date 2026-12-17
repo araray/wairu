@@ -1703,6 +1703,59 @@ def test_budgeted_headless_resume_keeps_its_route_after_defaults_change(tmp_path
         assert all(row["state"] == "settled" and row["quote"]["configured_instance"] == instance for row in charges)
 
 
+@pytest.mark.parametrize("fallback", [False, True], ids=["unadmitted-feedback", "saved-fallback"])
+def test_headless_pool_resume_uses_its_saved_members_after_defaults_change(tmp_path, fallback):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    with guarded_coding(tmp_path, "kimi", "moonshot-v1-8k", pool=True, primary_serves=not fallback) as harness:
+        cli = harness.cli
+        profile = harness.config.read_text()
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        launch = ["--record-turn", "--budget", budget, "--pool", "review", "--allowed-tools", "edit_file",
+                  "--output-format", "json", "-p", "Set the fixture answer to one."]
+        kill_at_spend_cut(harness, "after-save" if fallback else "before-next-admission", launch,
+                         expected_calls=2 if fallback else 1, edited=not fallback)
+        workspace = str(tmp_path)
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        [stream] = journal.streams(workspace, "coding")
+        turn = CodingReceipts(journal, workspace, stream["id"])
+        turn.load()
+        assert turn.pool is not None
+        balance = cli("budget", "show", budget, "--attempts")
+        saved = balance["attempts"]
+        assert [row["state"] for row in saved] == (["unknown", "settled"] if fallback else ["settled"])
+
+        changed = profile.replace('default_provider="kimi"\ndefault_model="moonshot-v1-8k"',
+                                  'default_provider="unavailable"\ndefault_model="different-model"', 1)
+        changed += '\n[wairu.darwin]\nengine="darwin"\n'
+        harness.config.write_text(changed)
+        resume = ["--output-format", "json", "--resume-turn", turn.id]
+        assert cli(*resume, "--provider", "kimi", expected=1)["state"] == "contract_changed"
+        harness.config.write_text(changed.replace("/v1\"", "/changed/v1\"", 1))
+        refused = cli(*resume, expected=1)
+        assert refused["state"] == "contract_changed" and "pool membership" in refused["detail"]
+        assert cli("budget", "show", budget, "--attempts") == balance
+        assert len(harness.calls) == len(saved)
+
+        harness.config.write_text(changed)
+        result = cli(*resume)
+        assert result["response"] == "Updated the fixture." and result["pool"] == "review"
+        assert result["engine"] == "lite" and result["budget_id"] == budget
+        assert result["tokens_used"] == 42 and cli(*resume) == result
+        turn.load()
+        assert turn.closed == result and len(turn.effects) == 1 and harness.source.read_text() == harness.updated
+        assert turn.pool.destination_bindings().keys() == {
+            "deepseek:deepseek-chat#deepseek-primary", "kimi:moonshot-v1-8k#kimi",
+        }
+        assert turn.steps[0]["spend"]["attempt"] == saved[-1]["id"]
+        assert sum(row["model"] == "moonshot-v1-8k" for row in harness.calls) == (2 if fallback else 0)
+        final = cli("budget", "show", budget, "--attempts")
+        assert final["attempts"][:len(saved)] == saved and final["held"] >= balance["held"]
+        assert len(final["attempts"]) == len(harness.calls)
+        assert sum(row["state"] == "settled" for row in final["attempts"]) == 2
+
+
 @pytest.mark.parametrize(("surface", "input_limit"), [
     ("headless", 8000), ("avui", 8000), ("headless-verifier", 8000),
     ("headless-verifier", "model-window"), ("avui", "model-window"),

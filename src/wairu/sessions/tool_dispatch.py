@@ -4277,7 +4277,7 @@ class ToolDispatcher:
                 if history != receipts.opened["history"]:
                     raise UnsettledTurn("history_changed", "The saved llmcore history changed before dispatch")
             active_provider = None
-            if not (worker_turn and self._coding_pool):
+            if not (self._coding_pool and (worker_turn or receipts.headless_pool_scope)):
                 from llmcore.exceptions import ConfigError
 
                 try:

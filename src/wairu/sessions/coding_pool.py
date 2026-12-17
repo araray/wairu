@@ -89,7 +89,7 @@ class CodingPool:
             client, self.name, output_limit,
             bind_destinations=bool(self.destination_bindings()), reactive=reactive, stream=stream,
         ):
-            raise ValueError("The guarded pool membership, tariffs or routing policy changed")
+            raise ValueError("The guarded pool membership, destinations, tariffs or routing policy changed")
 
     def require_spend(self, spending, completion_key):
         from llmcore.sessions.completion import pooled_spend_attempt
@@ -147,6 +147,7 @@ class CodingPool:
 
 async def prepare_coding_pool(
     client, receipts, budget_id, name, *, admitted=None, reactive=False, input_policy=None, input_limit=None,
+    bind_destinations=False,
 ):
     from wairu.sessions.coding_receipts import UnsettledTurn
     from wairu.sessions.pool_input import require_pool_input_policy
@@ -161,10 +162,10 @@ async def prepare_coding_pool(
             require_pool_input_policy(client, input_policy, input_limit=input_limit)
         pool = CodingPool.preview(
             client, name, guard.output_limit, reactive=reactive or input_policy is not None,
-            bind_destinations=bool(admitted and admitted.destination_bindings()),
+            bind_destinations=bind_destinations or bool(admitted and admitted.destination_bindings()),
         )
         if admitted is not None and admitted != pool:
-            raise ValueError("The guarded pool membership, tariffs or routing policy changed")
+            raise ValueError("The guarded pool membership, destinations, tariffs or routing policy changed")
     except UnsettledTurn:
         raise
     except ValueError as exc:
@@ -178,6 +179,7 @@ async def bind_coding_pool(client, receipts):
         admitted=receipts.pool, reactive=receipts.reactive_context,
         input_policy=receipts.opened.get("pool_input_policy"),
         input_limit=receipts.opened.get("pool_input_limit"),
+        bind_destinations=receipts.headless_pool_scope,
     )
     if receipts.pool is None:
         await receipts.add("turn.pool_admitted", "", pool=asdict(pool))
