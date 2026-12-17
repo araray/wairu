@@ -11,7 +11,8 @@ as reported by llmcore's ``AttemptContextPolicy.stream_activity_observer``
 — resets the deadline. An increase in the raw chunk count or in HTTP bytes
 alone is not activity. An idle expiry closes the active async iterator
 through the existing cleanup while the durable state stays
-``provider_outcome_unknown``.
+``provider_outcome_unknown``. A verified drain ends the provider idle
+deadline before local reply staging and accounting.
 """
 from __future__ import annotations
 
@@ -123,9 +124,12 @@ class StreamIdleGuard:
             self._counts = counts
             self.text_chunks = max(self.text_chunks, counts["text_chunks"])
         timeout = self._timeout
-        if increased and timeout is not None and not timeout.expired():
-            # Activity runs in the stream-consuming task between its awaits.
-            timeout.reschedule(asyncio.get_running_loop().time() + self.idle_seconds)
+        if timeout is not None and not timeout.expired():
+            if getattr(activity, "drained", False) is True:
+                timeout.reschedule(None)
+            elif increased and timeout.when() is not None:
+                # Activity runs in the stream-consuming task between its awaits.
+                timeout.reschedule(asyncio.get_running_loop().time() + self.idle_seconds)
 
     def admit(self) -> None:
         """Start a previously unarmed timer at the provider admission boundary."""
@@ -142,9 +146,10 @@ class StreamIdleGuard:
         """One idle deadline spanning stream opening AND draining.
 
         The same original task carries the single active timer from the
-        moment the stream is opened until draining (and its ``aclosing``
-        cleanup) ends, so activity between opening and the first drained
-        chunk cannot reset the clock.
+        moment the stream is opened until the adapter verifies its drain.
+        Local staging and accounting after that signal remain subject to
+        the caller's outer deadline. Older observers leave the idle timer
+        active through iterator cleanup.
 
         ``asyncio.timeout`` converts the cancellation of an expired deadline
         into ``TimeoutError`` in its ``__aexit__`` — outside the body — so

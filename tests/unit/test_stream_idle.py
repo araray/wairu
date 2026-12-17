@@ -27,9 +27,9 @@ def test_parser_defaults_and_validation():
             stream_idle_seconds_from_config({"stream_idle_seconds": bad})
 
 
-def activity(reasoning=0, text=0, tool=0, usage=0):
+def activity(reasoning=0, text=0, tool=0, usage=0, *, drained=False):
     return SimpleNamespace(reasoning_chunks=reasoning, text_chunks=text,
-                           tool_call_chunks=tool, usage_chunks=usage)
+                           tool_call_chunks=tool, usage_chunks=usage, drained=drained)
 
 
 def test_guard_counts_only_model_progress():
@@ -100,6 +100,16 @@ def test_guard_activity_resets_deadline():
 
     assert asyncio.run(asyncio.wait_for(progress(), 10)) == "done"
     assert not guard.expired
+
+
+@pytest.mark.asyncio
+async def test_verified_drain_disarms_idle_during_terminal_settlement():
+    guard = StreamIdleGuard(0.05)
+    async with guard.guarded():
+        guard.observe(activity(text=1, drained=True))
+        guard.observe(activity(text=1, usage=1))  # Accounting can publish a later usage sample.
+        await asyncio.sleep(0.12)
+    assert not guard.expired and guard.text_chunks == 1
 
 
 def test_guard_covers_stream_opening_too():

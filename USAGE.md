@@ -10623,8 +10623,9 @@ Watch and AVUI identify the authorized reviewer and the budget wait.
 
 Set `stream_idle_seconds` under `[wairu.protocol]` before opening the
 workflow to pin the model-progress deadline for Lite and Darwin.
-Set it to `0` to disable the watchdog. The workflow generation
-deadline still governs the whole batch.
+Set it to `0` to disable the watchdog. Once llmcore confirms the provider
+stream has drained, local reply storage and spending reconciliation run
+under the workflow generation deadline.
 
 #### Trace a workflow review and its recovery
 

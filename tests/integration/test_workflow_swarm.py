@@ -74,6 +74,15 @@ if os.getenv("SWARM_CUT") == "review_resend_arrival":
     from pathlib import Path
     Path(os.environ["SWARM_RESEND_PID"]).write_text(str(os.getpid()))
 
+if os.getenv("SWARM_CUT") == "slow_stream_settlement":
+    from llmcore.routing.reservations import GuardedAttempt
+
+    finish_reply = GuardedAttempt._finish_reply
+    async def delay_after_charge(self, *args, **kwargs):
+        await finish_reply(self, *args, **kwargs)
+        await asyncio.sleep(4)
+    GuardedAttempt._finish_reply = delay_after_charge
+
 async def cut_after_left(self, workspace, batch):
     async with asyncio.timeout(10):
         while read_swarm(self.journal, workspace, batch)["members"][0]["state"] != "completed":
@@ -756,9 +765,10 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
             '[wairu.swarm_darwin]\nplanning_mode="first"\n'
         ))
 
-        def cli(*args, status=0, cut=None, raw=False):
-            prefix = ["-B", "-c", CLI] if cut else ["-B", "-m", "wairu.cli.main"]
-            child = {**env, **({"SWARM_CUT": cut} if cut else {})}
+        def cli(*args, status=0, cut=None, raw=False, slow_stream_settlement=False):
+            fault = cut or ("slow_stream_settlement" if slow_stream_settlement else None)
+            prefix = ["-B", "-c", CLI] if fault else ["-B", "-m", "wairu.cli.main"]
+            child = {**env, **({"SWARM_CUT": fault} if fault else {})}
             code, expired, stdout, stderr = fixture.invoke(
                 sys.executable, [*prefix, *flags[:2], *args], child, workspace, 100,
             )
@@ -901,7 +911,7 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
                 assert schedules.due(int(time.time())) == []
                 ledger.transition_reserved(budget, "other-work", "hold", release=True)
                 assert len(schedules.due(int(time.time()))) == 1
-                finished = cli(*worker)
+                finished = cli(*worker, slow_stream_settlement=not darwin)
             native = journal.events(str(workspace), "swarm-turn", waiter["turn_id"])
             assert sum(row["kind"] == "attempt.owner_retry" for row in native) == 1
         else:
