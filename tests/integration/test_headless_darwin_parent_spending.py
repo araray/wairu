@@ -200,6 +200,13 @@ main()
         assert recovery.get("parent_phase", {}).get("reply_saved", False) is saved_reply
         assert recovery["recovery"]["kind"] == ("recover_provider_reply" if saved_reply else "resume")
         assert "--retry-provider-at" not in recovery["recovery"]["command"]
+        if boundary == "plan" and capture:
+            watch = invoke(workspace, env, profile, "turn", "watch", turn, "--json", "--once",
+                           "--after", str(recovery["through_seq"]), timeout=85)
+            assert watch.returncode == 0, watch.stderr
+            [snapshot] = [json.loads(line) for line in watch.stdout.splitlines()]
+            assert snapshot["type"] == "watch.state" and snapshot["state"] == "idle"
+            assert snapshot["parent_phase"] == recovery["parent_phase"]
         if saved_reply:
             with ledger.journal.transaction() as db:
                 proof = db.execute("SELECT proof FROM darwin_guarded_replies WHERE turn=? AND number=?",

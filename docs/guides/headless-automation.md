@@ -177,6 +177,13 @@ keeps the authorization pending. The retry keeps the original phase,
 budget and held charges. The original per-walk and turn-wide limits
 still apply.
 
+`wairu turn watch TURN_ID` follows guarded Darwin phases from a second
+terminal. It shows the current route, charge state, and whether a reply
+is saved. For pools it prints rate limits, cooldown deadlines, and retry
+authorizations. The view also updates when a deadline expires while the
+owner is idle. Add `--json` for structured records or `--once --after
+CURSOR` to inspect the current state without replaying earlier events.
+
 ## Pattern 5: structured answers
 
 The checkout includes a [review schema](../examples/review.schema.json).
