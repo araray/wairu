@@ -3412,6 +3412,12 @@ closes. Live text, tool proposals and recovery use the turn's original stream
 contract. This requires the scheduled native-stream support in the pinned
 preview llmcore build.
 
+A scheduled guarded pool can choose a ready member while another
+member's account is cooling down. If every otherwise eligible member
+must wait, the pool queues on the earliest account deadline. The
+account group remains the source of admission and cooldown state
+across sessions.
+
 If a process dies while an ordinary recorded request is waiting for capacity,
 `wairu turn show TURN_ID` reports `provider_wait: capacity` where the journal
 proves that no provider call was admitted. Resume the turn normally. Wairu
