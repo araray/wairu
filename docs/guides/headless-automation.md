@@ -134,6 +134,13 @@ effort and budget. If you pass route flags on resume, they must match the
 saved choice. A verified final answer with a matching settled charge can
 publish locally after credential loss.
 
+For a pooled Lite turn, launch with `--pool NAME` in place of
+`--model`. Continue with `wairu --resume-turn TURN_ID`. The turn keeps
+its original pool, member destinations, tariffs, routing policy and
+budget even if the profile's default provider, model or engine changes.
+Resume checks the recorded pool before sending more work. If its
+members or their settings changed, restore the original pool settings.
+
 Add `--engine darwin` to the command above to cover the recorded parent
 cycle on a direct card-priced native route. The parent stores a verified
 reply and its spending evidence before using it. Run `wairu turn recovery
