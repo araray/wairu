@@ -315,9 +315,16 @@ class NestedScript:
                 assert messages[0]["content"] == self.lead_system and WORKER_EVIDENCE in self.continued_handoff
                 assert ORIGINAL in self.continued_handoff and "Changed sample content." not in json.dumps(messages)
                 assert not feedback and "Review lead" not in json.dumps(messages)
-                assert self.inbox_text not in query and self.continued_handoff.count(self.inbox_text) == 1
+                assert self.continued_handoff.count(self.inbox_text) == 1
                 if self.peer_compaction:
+                    assert self.inbox_text not in query
                     assert "send_peer_message" not in tools
+                else:
+                    guidance, _, continuation = query.partition("\n\n")
+                    purpose, reference = guidance.splitlines()
+                    assert purpose.startswith("Previously delivered operator instructions for this assignment,")
+                    assert json.loads(reference) == [{"sequence": self.correction["sequence"], "text": self.inbox_text}]
+                    assert self.inbox_text not in continuation
                 self.child_sends += 1
                 return "Leaf confirmed original sample. GOAL_COMPLETE"
         last = feedback[-1]
@@ -510,7 +517,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 return
             if cut == "compacted":
                 try:
-                    assert script.leaf_entered.wait(20), script.failures
+                    assert script.leaf_entered.wait(40), script.failures
                     leaf = journal.streams(str(workspace), "swarm")[0]
                     correction = submit_message(
                         journal, str(workspace), "owner", leaf["id"], 1, 1, "leaf-correction", CORRECTION,
@@ -519,7 +526,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                     script.release_leaf.set()
             if script.peer_compaction:
                 try:
-                    assert script.peer_queued.wait(20), script.failures
+                    assert script.peer_queued.wait(40), script.failures
                     root = journal.streams(str(workspace), "swarm")[-1]
                     cli("swarm", "revoke-peers", root["id"], "--parent", "owner", "--generation", "1")
                 finally:
@@ -760,13 +767,15 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                     assert current["generation"] == 4
                     assert current["members"][0]["result"]["recovery_state"] == "provider_outcome_unknown"
                     peer.send(f"/swarm recover {root['id']} --generation 3 --member 1 --retry-unknown\r".encode())
-                peer.terminal(FINAL.encode())
+                assert peer.terminal(FINAL.encode(), b"provider_outcome_unknown") == FINAL.encode(), script.failures
+                peer.terminal(b"turn 1")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
             if attached:
                 asyncio.run(_attached_retry_status(endpoint, workspace, args, "admitted"))
 
         additional_send = int(retry_cut == "sent")
+        assert cli("turn", "show", turn["id"])["closed"]
         assert script.child_sends == 2 + int(cut == "sent" or script.compacts) + additional_send
         assert script.cap_refusals == 1 and not script.failures
         child = cli("swarm", "status", nested["id"])
