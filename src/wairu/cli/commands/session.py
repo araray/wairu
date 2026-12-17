@@ -193,21 +193,13 @@ def session_tool_profile(
 
 
 def _run(ctx: typer.Context, operation: Callable[..., Awaitable[dict]], *args) -> dict:
-    from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
 
-    from wairu.credentials import llmcore_credential_options
+    from wairu.sessions.coding_archive import session_store_client
 
     async def execute() -> dict:
-        path = (ctx.obj or {}).get("config_path")
-        client = await LLMCore.create(
-            config_file_path=str(path) if path else None,
-            **llmcore_credential_options(LLMCore.create),
-        )
-        try:
+        async with session_store_client((ctx.obj or {}).get("config_path")) as client:
             return await operation(client, *args)
-        finally:
-            await client.close()
 
     try:
         return asyncio.run(execute())

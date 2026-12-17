@@ -23,6 +23,7 @@ def test_fork_replays_earlier_native_history_and_recovers_publication(tmp_path, 
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
+    from llmcore.api import LLMCore
     from replacement_interactive import Peer
 
     import wairu
@@ -75,7 +76,11 @@ def test_fork_replays_earlier_native_history_and_recovers_publication(tmp_path, 
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
         entry = str(Path(sys.executable).with_name("wairu"))
-        config = ["--config", str(tmp_path / "wairu.toml")]
+        config_path = tmp_path / "wairu.toml"
+        config = ["--config", str(config_path)]
+        profile = config_path.read_text()
+        offline = (getattr(LLMCore, "supports_scoped_provider_startup", False)
+                   and getattr(LLMCore, "supports_optional_default_provider", False))
         launch = ["run", "--engine", "lite", "--record-turns", "--tui-backend", "avui",
                   "--provider", "deepseek", "--model", fixture.MODEL, "--session"]
         terminal = None
@@ -89,8 +94,20 @@ def test_fork_replays_earlier_native_history_and_recovers_publication(tmp_path, 
                 if terminal is not None:
                     terminal.deadline += time.monotonic() - started
 
-        def cli(*args, cwd=workspace, succeeds=True):
-            proc = run_cli([entry, *config, *args], cwd)
+        def cli(*args, cwd=workspace, succeeds=True, store_only=False, user_profile=False):
+            command = [entry]
+            if store_only:
+                command = [sys.executable, "-I", "-B", "-c", """\
+from llmcore.providers.manager import ProviderManager
+from wairu.cli.main import main
+
+def unexpected_provider(*args, **kwargs):
+    raise AssertionError('A history operation attempted to initialize a provider')
+
+ProviderManager._initialize_configured_provider = unexpected_provider
+main()
+"""]
+            proc = run_cli([*command, *([] if user_profile else config), *args], cwd)
             if succeeds:
                 assert proc.returncode == 0, proc.stderr
                 return json.loads(proc.stdout)
@@ -140,8 +157,32 @@ app()
             assert cli("session", "search", "Interrupted branch")["sessions"] == []
             store = tmp_path / "sessions"
             before_retry = sorted(store.glob("*.json"))
-            retrieved = cli("session", "fork", first, "--name", "Interrupted branch")
-            assert sorted(store.glob("*.json")) == before_retry
+            before_transfer = len(script.requests)
+            local_profile = Path(env["HOME"]) / ".config/wairu/config.toml"
+            if offline:
+                without_key = profile.replace(f'api_key="{fixture.KEY}"\n', "", 1)
+                config_path.write_text(without_key)
+                local_profile.parent.mkdir(parents=True, exist_ok=True)
+                local_profile.write_text(without_key)
+            try:
+                retrieved = cli("session", "fork", first, "--name", "Interrupted branch", store_only=offline)
+                assert sorted(store.glob("*.json")) == before_retry
+                archive = tmp_path / "fork.archive.json"
+                exported = cli("session", "export", retrieved["session_id"], str(archive),
+                               store_only=offline, user_profile=offline)
+                copied = cli("session", "import", str(archive), store_only=offline)
+                assert copied["sha256"] == exported["sha256"] and copied["tool_results"] == 1
+                assert copied["session_id"] != retrieved["session_id"] and copied["reused"] is False
+                assert cli("session", "import", str(archive), store_only=offline) == {**copied, "reused": True}
+                copied_history = json.loads((store / (copied["session_id"] + ".json")).read_text())["messages"]
+                assert [(row["role"], row["content"]) for row in copied_history if row["role"] != "system"][-1] == (
+                    "assistant", initial_reply,
+                )
+                assert later_reply not in json.dumps(copied_history) and len(script.requests) == before_transfer
+            finally:
+                if offline:
+                    config_path.write_text(profile)
+                    local_profile.unlink()
             assert retrieved["source_turn"] == first and retrieved["session_id"] != ident
             assert any(retrieved["session_id"] in path.name for path in before_retry)
 

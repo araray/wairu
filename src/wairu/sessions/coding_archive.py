@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 from wairu.sessions.coding_receipts import PROVIDER_NO_SEND_SOURCES, UnsettledTurn, history_receipt
@@ -15,6 +16,37 @@ from wairu.sessions.turn_cancellation import cancellation_requested_in
 
 _EFFECT_PREVIEW = 12
 _PROVED_PROVIDER_OUTCOMES = (*PROVIDER_NO_SEND_SOURCES, "rate_limit")
+
+
+@asynccontextmanager
+async def session_store_client(config_path, *, route=None, session_keys=None):
+    """Open the same session store as the live harness without starting model providers."""
+    from llmcore.api import LLMCore
+
+    from wairu.config import llmcore_config_path
+    from wairu.credentials import llmcore_credential_options
+
+    route = route or {}
+    overrides = {
+        **{f"llmcore.default_{key}": route[key] for key in ("provider", "model") if route.get(key)},
+        "llmcore.provider_warm_up_enabled": False,
+        "llmcore.embedding_warm_up_enabled": False,
+    }
+    startup = {}
+    if getattr(LLMCore, "supports_optional_default_provider", False) is True:
+        startup["require_default_provider"] = False
+        if getattr(LLMCore, "supports_scoped_provider_startup", False) is True:
+            startup["startup_providers"] = ()
+    client = await LLMCore.create(
+        config_file_path=llmcore_config_path(config_path),
+        config_overrides=overrides,
+        **llmcore_credential_options(LLMCore.create, session_keys=session_keys),
+        **startup,
+    )
+    try:
+        yield client
+    finally:
+        await client.close()
 
 
 def storage_binding(client):
@@ -334,11 +366,7 @@ async def complete_archive(turn, cursor, client):
 
 
 async def archive_turn(turn, cursor, config_path, *, client=None, session_keys=None):
-    from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
-
-    from wairu.config import llmcore_config_path
-    from wairu.credentials import llmcore_credential_options
 
     with turn.claim():
         await asyncio.to_thread(turn.load)
@@ -355,27 +383,7 @@ async def archive_turn(turn, cursor, config_path, *, client=None, session_keys=N
         try:
             if client is not None:
                 return await complete_archive(turn, cursor, client)
-            # Archive recovery reads and forks local session history. The
-            # model used for the original turn may no longer be available.
-            config_overrides = {
-                f"llmcore.default_{key}": turn.opened[key]
-                for key in ("provider", "model") if turn.opened.get(key)
-            }
-            config_overrides.update({
-                "llmcore.provider_warm_up_enabled": False,
-                "llmcore.embedding_warm_up_enabled": False,
-            })
-            startup = ({"require_default_provider": False}
-                       if getattr(LLMCore, "supports_optional_default_provider", False) is True else {})
-            client = await LLMCore.create(
-                config_file_path=llmcore_config_path(config_path),
-                **llmcore_credential_options(LLMCore.create, session_keys=session_keys),
-                config_overrides=config_overrides,
-                **startup,
-            )
-            try:
-                return await complete_archive(turn, cursor, client)
-            finally:
-                await client.close()
+            async with session_store_client(config_path, route=turn.opened, session_keys=session_keys) as store:
+                return await complete_archive(turn, cursor, store)
         except LLMCoreError as exc:
             raise ValueError("Could not complete the archive in the configured llmcore store") from exc

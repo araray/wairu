@@ -393,7 +393,9 @@ async def drive_workflow(workflows, workflow, config, config_path, *, cursor=Non
 
         if (getattr(LLMCore, "supports_scoped_provider_startup", False)
                 and getattr(LLMCore, "supports_optional_default_provider", False)):
-            return client(None, None, startup_providers=())
+            from wairu.sessions.coding_archive import session_store_client
+
+            return session_store_client(config_path)
         return serve_model(instance, model)
 
     return await workflows.run(
