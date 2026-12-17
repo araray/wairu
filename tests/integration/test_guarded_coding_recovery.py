@@ -1703,14 +1703,21 @@ def test_budgeted_headless_resume_keeps_its_route_after_defaults_change(tmp_path
         assert all(row["state"] == "settled" and row["quote"]["configured_instance"] == instance for row in charges)
 
 
-@pytest.mark.parametrize("fallback", [False, True], ids=["unadmitted-feedback", "saved-fallback"])
-def test_headless_pool_resume_uses_its_saved_members_after_defaults_change(tmp_path, fallback):
+@pytest.mark.parametrize(("fallback", "configured_target"), [
+    pytest.param(False, "deepseek-primary", id="unadmitted-feedback"),
+    pytest.param(True, "deepseek-primary", id="saved-fallback"),
+    pytest.param(True, "DeepSeek-Primary", id="saved-fallback-route-alias"),
+])
+def test_headless_pool_resume_uses_its_saved_members_after_defaults_change(tmp_path, fallback, configured_target):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
 
     with guarded_coding(tmp_path, "kimi", "moonshot-v1-8k", pool=True, primary_serves=not fallback) as harness:
         cli = harness.cli
-        profile = harness.config.read_text()
+        profile = harness.config.read_text().replace(
+            'targets=["deepseek-primary:', f'targets=["{configured_target}:',
+        )
+        harness.config.write_text(profile)
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
         launch = ["--record-turn", "--budget", budget, "--pool", "review", "--allowed-tools", "edit_file",
                   "--output-format", "json", "-p", "Set the fixture answer to one."]
