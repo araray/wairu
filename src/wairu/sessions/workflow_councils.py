@@ -21,7 +21,7 @@ from wairu.sessions.council import (
 )
 from wairu.sessions.council_decision import completed_recommendation, terminal_seal
 from wairu.sessions.council_engine import DARWIN_COUNCIL_PHASES
-from wairu.sessions.council_presets import restore_preset
+from wairu.sessions.council_presets import CouncilPreset, restore_preset
 from wairu.sessions.council_review import QUEUE_RECOVERY, CouncilReview
 from wairu.sessions.council_roles import facilitator_system, voter_roles, voter_system
 from wairu.sessions.council_search import RANKED_SEARCH_REVOKED
@@ -44,6 +44,41 @@ from wairu.sessions.worktree_advice import reviewer_prompts_digest
 COUNCIL_BUDGET_WAIT = "council_budget_wait"
 COUNCIL_CLIENT_UNAVAILABLE = "council_client_unavailable"
 COUNCIL_UNCONFIRMED = "council_request_unconfirmed"
+
+
+def council_preset_providers(config_path, preset: CouncilPreset) -> tuple[str, ...]:
+    """What the preview must load to resolve a preset and its configured pools."""
+    seats = (*preset.seats, preset.facilitator) if preset.facilitator else preset.seats
+    providers = [seat.provider for seat in seats if seat.provider]
+    if pools := {seat.pool_name for seat in seats if seat.pool_name}:
+        from types import SimpleNamespace
+
+        from llmcore.routing.pools import Pool
+
+        from wairu.credentials import _load_provider_config
+
+        config = _load_provider_config(SimpleNamespace(config_path=config_path))
+        configured = {
+            str(name).strip().lower(): section for name, section in dict(config.get("routing.pools", {}) or {}).items()
+        }
+        for name in sorted(pools):
+            if name not in configured:
+                raise ValueError(f"Unknown Council provider pool {name!r}")
+            pool = Pool.from_config(name, configured[name])
+            providers.extend(target.instance or target.provider for target in pool.targets)
+    return tuple(dict.fromkeys(providers))
+
+
+def _roster_startup_providers(roster):
+    """Use the admitted instances, including every fallback and the facilitator."""
+    return tuple(dict.fromkeys(
+        name for row in roster["seats"]
+        for name in (
+            [candidate["instance"] for candidate in row["candidates"]] if row.get("candidates")
+            else [row.get("instance") or row.get("provider")]
+        )
+        if name
+    ))
 
 
 def waiting_council_budget(record):
@@ -278,6 +313,7 @@ def _workflow_council_phase(previous, seats, facilitator, retry_request):
 
 async def run_council(
     client_factory, runtime_factory, workflow_writer, step, call_id, request, *, capture=None, retry_request=None,
+    scoped_client=None,
 ):
     from llmcore.exceptions import LLMCoreError
 
@@ -288,6 +324,8 @@ async def run_council(
     )
     authority = request["council"]
     roster = authority["roster"]
+    if scoped_client is not None:
+        client_factory = partial(scoped_client, startup_providers=_roster_startup_providers(roster))
     batch_size = authority.get("provider_checkpoint_batch_size")
     required = request.get("require_recommendation") is True
     with writer.claim():

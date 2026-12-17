@@ -76,6 +76,17 @@ async def interrupt(self, command, kind, body, **kwargs):
     return sequence
 
 JournalWriter.record = interrupt
+if path := os.getenv("COUNCIL_INITIALIZED_PROVIDERS"):
+    from llmcore.providers.manager import ProviderManager
+
+    initialize = ProviderManager._initialize_configured_provider
+
+    def observe(self, name, *args, **kwargs):
+        with open(path, "a", encoding="utf-8") as output:
+            output.write(name + "\\n")
+        return initialize(self, name, *args, **kwargs)
+
+    ProviderManager._initialize_configured_provider = observe
 if os.getenv("COUNCIL_MODEL_CATALOG"):
     from wairu.sessions import council
 
@@ -1181,6 +1192,8 @@ def test_scheduled_council_recovers_an_affordable_voter_while_its_peer_waits(tmp
 def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
     tmp_path, monkeypatch, pooled, directed
 ):
+    from llmcore import LLMCore
+
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
@@ -1282,20 +1295,37 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        startup_log = tmp_path / "provider-startup.out"
+        env["COUNCIL_INITIALIZED_PROVIDERS"] = str(startup_log)
+        expected_providers = {"deepseek", "moderator"}
+        if pooled:
+            expected_providers.add("fallback")
+        scoped_startup = getattr(LLMCore, "supports_scoped_provider_startup", False)
+
+        def check_provider_startup():
+            initialized = set(startup_log.read_text(encoding="utf-8").splitlines())
+            assert expected_providers <= initialized
+            if scoped_startup:
+                assert initialized == expected_providers
+            startup_log.write_text("", encoding="utf-8")
+
         config = tmp_path / "wairu.toml"
         route = "pool:review" if pooled else f"deepseek/{fixture.MODEL}"
         order = 'order="facilitator"\nknowledge="latest"\n' if directed else ""
         with config.open("a") as stream:
+            for name in ("moderator", "fallback", "unrelated"):
+                stream.write(f'\n[providers.{name}]\ntype="deepseek"\napi_key="{fixture.KEY}"\n'
+                             f'base_url="{endpoint}/v1"\nthinking="disabled"\n')
             if pooled:
                 stream.write(
                     '\n[routing.pools.review]\nstrategy="priority"\n'
-                    f'targets=["deepseek:{fixture.MODEL}", "deepseek:deepseek-chat"]\n'
+                    f'targets=["deepseek:{fixture.MODEL}", "deepseek:deepseek-chat#fallback"]\n'
                 )
             stream.write(
                 f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(grimoire))}\n"
                 f"\n[wairu.council.presets.release]\nrevision=1\nmax_rounds=2\n"
                 f'seats=["primary={route}", "second=deepseek/deepseek-chat"]\n'
-                f'facilitator="deepseek/{fixture.MODEL}"\n'
+                f'facilitator="moderator/{fixture.MODEL}"\n'
                 f"{order}"
                 '[wairu.council.presets.release.roles]\nprimary="wairu/council/roles/verifier"\n'
             )
@@ -1314,6 +1344,7 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
         options = ("team/decide", "--council-preset", "release", "--budget", budget)
         plan = cli("workflow", "plan", *options)
+        check_provider_startup()
         assert plan["version"] == 16
         assert plan["council"]["roster"]["max_model_calls"] == 5
         assert plan["council"]["roster"]["output_token_limit"] == 200
@@ -1363,6 +1394,7 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         command = ("workflow", "schedule", "worker", "--once") if pooled else ("workflow", "run", run)
         drift, _ = approve()
         assert not script.requests and not list(trace_dir.iterdir())
+        check_provider_startup()
         if pooled:
             cli(*command, *tracing, cut="before_memo", status=-signal.SIGKILL)
         else:
@@ -1388,6 +1420,7 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
                 finally:
                     script.release.set()
                 coordinator.result()
+        check_provider_startup()
         [initial_capture] = trace_dir.glob("*.jsonl")
         assert initial_capture.stat().st_mode & 0o777 == 0o600
         attempts = cli("budget", "show", budget, "--attempts")["attempts"]
@@ -1413,6 +1446,7 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         cli(*command, *tracing, cut="after_memo", status=-signal.SIGKILL)
         [recovered_capture] = set(trace_dir.glob("*.jsonl")) - {initial_capture}
         finished = cli(*command, *tracing)
+        assert startup_log.read_text(encoding="utf-8") == ""
         assert set(trace_dir.glob("*.jsonl")) == {initial_capture, recovered_capture}
         vote = finished["steps"]["vote"]
         assert vote["state"] == "succeeded" and vote["recovery"] == "sealed_council"

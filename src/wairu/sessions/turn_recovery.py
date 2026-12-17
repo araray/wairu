@@ -336,10 +336,18 @@ async def authorize_retry_read_timeout(turn, at, seconds, config_path=None, *, c
             "llmcore.embedding_warm_up_enabled": False,
             **{f"llmcore.default_{key}": bootstrap[key] for key in ("provider", "model") if bootstrap.get(key)},
         }
+        startup = {}
+        if getattr(LLMCore, "supports_scoped_provider_startup", False) is True:
+            instance = bootstrap.get("provider")
+            startup = {
+                "startup_providers": (instance, retry_route["provider"]) if instance else (retry_route["provider"],),
+                "require_default_provider": instance is not None,
+            }
         try:
             client = await LLMCore.create(
                 config_file_path=llmcore_config_path(config_path), config_overrides=overrides,
                 **llmcore_credential_options(LLMCore.create),
+                **startup,
             )
         except (LLMCoreError, ValueError) as exc:
             raise ValueError("Could not check the recorded provider route and store.") from exc

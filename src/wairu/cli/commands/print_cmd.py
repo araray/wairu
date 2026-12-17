@@ -2794,6 +2794,7 @@ async def _create_llmcore(
     expected_key_destination: str | None = None,
     validate_config: Callable[[Any], None] | None = None,
     disable_warm_up: bool = False,
+    startup_providers: tuple[str, ...] | None = None,
     require_default_provider: bool = True,
 ) -> Any:
     """Create the LLMCore instance (module-level indirection for tests).
@@ -2847,6 +2848,8 @@ async def _create_llmcore(
             **dotenv_options,
             **({"require_default_provider": False} if not require_default_provider
                and getattr(LLMCore, "supports_optional_default_provider", False) is True else {}),
+            **({"startup_providers": startup_providers} if startup_providers is not None
+               and getattr(LLMCore, "supports_scoped_provider_startup", False) is True else {}),
             **({"validate_config": validate_config} if validate_config is not None else {}),
             **({"defer_grimoire_rune_requirement": defer_grimoire_rune_requirement}
                if defer_grimoire_rune_requirement is not None else {}),

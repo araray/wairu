@@ -134,14 +134,19 @@ def _config(ctx: typer.Context) -> dict:
 
 
 @asynccontextmanager
-async def _model_client(config_path: Path | None, instance: str, model: str):
+async def _model_client(config_path: Path | None, instance: str | None, model: str | None, *, startup_providers=None):
     from llmcore.exceptions import LLMCoreError
 
     from wairu.cli.commands.print_cmd import _create_llmcore
     from wairu.credentials import ProviderStartupError
 
     try:
-        client = await _create_llmcore(config_path, instance, model)
+        options = {} if startup_providers is None else {
+            "startup_providers": startup_providers,
+            "disable_warm_up": True,
+            "require_default_provider": instance is not None,
+        }
+        client = await _create_llmcore(config_path, instance, model, **options)
     except LLMCoreError as exc:
         raise ProviderStartupError("The workflow model client could not be initialized") from exc
     try:
@@ -259,13 +264,14 @@ async def _prepare(
         if council_preset:
             from wairu.sessions.council import council_effort_catalogs
             from wairu.sessions.council_presets import council_presets_for_profile, resolve_preset
-            from wairu.sessions.workflow_councils import enroll_council
+            from wairu.sessions.workflow_councils import council_preset_providers, enroll_council
 
             settings = section.get("council", {})
             presets = await asyncio.to_thread(council_presets_for_profile, config_path, settings)
             selected = resolve_preset(presets, council_preset)
             first = selected.seats[0]
-            async with _model_client(config_path, first.provider, first.model) as client:
+            providers = await asyncio.to_thread(council_preset_providers, config_path, selected)
+            async with _model_client(config_path, first.provider, first.model, startup_providers=providers) as client:
                 live_efforts = await council_effort_catalogs(client, selected.seats, selected.facilitator)
                 council = await asyncio.to_thread(
                     enroll_council, client, ledger, selected, runtime, budget,
@@ -377,6 +383,7 @@ async def drive_workflow(workflows, workflow, config, config_path, *, cursor=Non
         workflow,
         host,
         model_client=lambda instance, model: _model_client(config_path, instance, model),
+        council_client=partial(_model_client, config_path),
         grimoire_runtime=lambda: build_grimoire_runtime(
             config.get("wairu", {}).get("grimoire", {}), validate=False
         ),

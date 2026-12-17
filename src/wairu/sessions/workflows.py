@@ -793,6 +793,7 @@ class Workflows:
         host: WorkflowTools,
         *,
         model_client=None,
+        council_client=None,
         grimoire_runtime=None,
         worker_cursor: int | None = None,
         worker_capture=None,
@@ -855,7 +856,7 @@ class Workflows:
             jobs = plan.get("jobs", 1)
             if "model" in plan and model_client is None:
                 raise ValueError("This workflow requires its configured guarded model client")
-            if "council" in plan and (model_client is None or grimoire_runtime is None):
+            if "council" in plan and ((model_client is None and council_client is None) or grimoire_runtime is None):
                 raise ValueError(
                     "This workflow requires its guarded council client and Grimoire runtime"
                 )
@@ -946,6 +947,7 @@ class Workflows:
                         record["call_id"],
                         request,
                         capture=council_capture,
+                        scoped_client=council_client,
                         **({"retry_request": council_retry[1]} if council_retry and step["id"] == council_retry[0] else {}),
                     )
                 if step["tool"] == REVIEW:
