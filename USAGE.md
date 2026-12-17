@@ -13030,6 +13030,23 @@ Dense and hybrid retrieval can call the configured embedding provider.
 Budgeted conversations fall back to the keyword index for embedding searches,
 then to live keyword search if the index supplies no verified matches.
 
+Use `/search what includes board.hpp?` to find C++ callers or
+`/search what does src/engine.cpp transitively include?` to follow headers.
+The graph uses literal quoted includes in the current checkout. It checks
+the including file's directory first, then the ordered include roots you
+configure in the profile.
+
+```toml
+[wairu.plugins.semantiscan]
+cpp_include_roots = ["include", "generated/include"]
+```
+
+Directories are checkout-relative and must lie within the search scope
+and file grants. Conditional directives show their source without
+evaluating the condition. The search uses no compiler invocation or
+embedding request. A saved search receipt detects changed source and a
+new header that takes precedence over the recorded match.
+
 Use `/index --keyword-only` or `wairu index build --keyword-only` to build a
 BM25 snapshot with local SQLite FTS5. Add `--foreground` to wait in the shell.
 The build publishes a generation with verified source coordinates. Hybrid

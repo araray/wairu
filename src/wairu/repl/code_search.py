@@ -139,10 +139,13 @@ def search_hit_label(hit):
 
 
 def search_hit_relationships(hit):
-    return tuple(
-        f"Imports {edge['imported']} · {edge['depth']} {'hop' if edge['depth'] == 1 else 'hops'}"
-        for edge in hit.get("relationships", ())
-    )
+    rows = []
+    for edge in hit.get("relationships", ()):
+        kind = "Includes" if edge.get("kind") == "includes" else "Imports"
+        scope = " · conditional directive" if edge.get("resolution", {}).get("conditional") else ""
+        hops = f"{edge['depth']} {'hop' if edge['depth'] == 1 else 'hops'}"
+        rows.append(f"{kind} {edge['imported']} · {hops}{scope}")
+    return tuple(rows)
 
 
 def search_summary(report):

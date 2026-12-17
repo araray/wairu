@@ -214,13 +214,14 @@ class DraftFiles:
             if byte_revision(target) != expected:
                 raise ValueError("Imported source changed since the search. Run /search again.")
         if any("resolution" in edge for edge in hit.get("relationships", ())):
-            from wairu.plugins.ecmascript_imports import relative_resolution_is_current
+            from wairu.plugins.code_dependencies import dependency_resolution_is_current
 
             roots = [root.resolve() for root in self.allowed_dirs] or [self.workspace]
             for edge in hit["relationships"]:
                 if "resolution" in edge and (edge["importer"] != hit["file_path"]
-                        or not relative_resolution_is_current(self.workspace, edge, roots)):
-                    raise ValueError("Import resolution changed since the search. Run /search again.")
+                        or not dependency_resolution_is_current(self.workspace, edge, roots)):
+                    kind = "Include" if edge["kind"] == "includes" else "Import"
+                    raise ValueError(f"{kind} resolution changed since the search. Run /search again.")
         return relative, revision, span, excerpt
 
     def quote_navigation(self, entry):

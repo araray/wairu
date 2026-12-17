@@ -10,6 +10,13 @@ from functools import lru_cache
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 
+from wairu.plugins.cpp_includes import (
+    CPP_FILE_SUFFIXES,
+    CPP_INCLUDE_RESOLUTION,
+    build_cpp_include_graph,
+    cpp_resolution_is_current,
+    prepare_include_roots,
+)
 from wairu.plugins.ecmascript_imports import (
     ECMASCRIPT_EXTENSIONS,
     JAVASCRIPT_EXTENSIONS,
@@ -38,10 +45,10 @@ _TRANSITIVE_DEPTH = 6
 _WORD = r"(?P<target>\S+)"
 _DEPTH = r"(?:(?P<depth>transitive(?:ly)?|direct(?:ly)?) )?"
 _QUERIES = (
-    ("importers", rf"(?:who|what|(?:which|what) (?:modules?|files?)) {_DEPTH}(?:imports?|depends? on) {_WORD}"),
-    ("imports", rf"what (?:does|do) {_WORD} {_DEPTH}(?:import|depend on)"),
-    ("importers", rf"(?:(?:list|show(?: me)?) (?:the )?)?{_DEPTH}(?:importers|dependents)(?: of| for)? {_WORD}"),
-    ("imports", rf"(?:what are the |(?:list|show(?: me)?) (?:the )?)?{_DEPTH}(?:imports|dependencies)(?: of| for)? {_WORD}"),
+    ("importers", rf"(?:who|what|(?:which|what) (?:modules?|files?)) {_DEPTH}(?:imports?|includes?|depends? on) {_WORD}"),
+    ("imports", rf"what (?:does|do) {_WORD} {_DEPTH}(?:import|include|depend on)"),
+    ("importers", rf"(?:(?:list|show(?: me)?) (?:the )?)?{_DEPTH}(?:importers|includers|dependents)(?: of| for)? {_WORD}"),
+    ("imports", rf"(?:what are the |(?:list|show(?: me)?) (?:the )?)?{_DEPTH}(?:imports|includes|dependencies)(?: of| for)? {_WORD}"),
 )
 
 
@@ -57,7 +64,7 @@ def _module_target(value: str) -> str | None:
     if not name or len(name) > 256:
         return None
     path = PurePosixPath(name)
-    if path.suffix in ECMASCRIPT_EXTENSIONS:
+    if path.suffix in ECMASCRIPT_EXTENSIONS or path.suffix.lower() in CPP_FILE_SUFFIXES:
         if not path.is_absolute() and ".." not in path.parts and name.isprintable() and not any(
             char in name for char in "\\:*?\"<>|`"
         ):
@@ -81,6 +88,12 @@ def parse_dependency_query(query: str, *, explicit: bool = False) -> DependencyQ
     return None
 
 
+def dependency_resolution_is_current(checkout: Path, edge: dict, roots: list[Path]) -> bool:
+    if edge["kind"] == "includes":
+        return cpp_resolution_is_current(checkout, edge, roots)
+    return relative_resolution_is_current(checkout, edge, roots)
+
+
 def find_dependencies(
     checkout: Path,
     source: Path,
@@ -91,6 +104,7 @@ def find_dependencies(
     budget: SearchBudget,
     *,
     python_only: bool = False,
+    cpp_include_roots: list | None = None,
 ) -> dict:
     """Build the graph from bounded working-tree reads and verify the traversed edges."""
     from semantiscan.analysis import (
@@ -102,14 +116,27 @@ def find_dependencies(
 
     suffix = PurePosixPath(request.target).suffix
     ecmascript = not python_only and suffix in ECMASCRIPT_EXTENSIONS
+    cpp = not python_only and suffix.lower() in CPP_FILE_SUFFIXES
+    file_graph = ecmascript or cpp
     project = ProjectStructure(root_path=str(checkout))
     modules: dict[Path, list[EcmascriptImport]] = {}
+    cpp_modules = {}
     revisions: dict[str, str] = {}
     degraded: list[str] = []
     skipped: Counter[str] = Counter()
     total_bytes = 0
     import_sites = 0
     seen_target_file = False
+    if cpp:
+        from semantiscan.analysis import extract_cpp_local_includes
+
+        include_roots, excluded = prepare_include_roots(
+            [] if cpp_include_roots is None else cpp_include_roots, checkout, roots,
+        )
+        if excluded:
+            degraded.append("cpp_include_root_outside_scope")
+            skipped["cpp_include_root_outside_scope"] = excluded
+        relative_include_roots = [path.relative_to(checkout).as_posix() for path in include_roots]
 
     def candidates():
         for root in roots:
@@ -124,13 +151,18 @@ def find_dependencies(
             rules = inherited_ignore_rules(grant, root, directory=True, budget=budget)
             if rules is not None:
                 paths = discover_files(
-                    root, Path("*" if ecmascript else "*.py"), recursive=True, budget=budget, skipped=skipped,
+                    root, Path("*" if file_graph else "*.py"), recursive=True, budget=budget, skipped=skipped,
                     rules=rules, excluded_directories=frozenset({"node_modules"}) if ecmascript else frozenset(),
                 )
-                yield from (path for path in paths if not ecmascript or path.suffix in ECMASCRIPT_EXTENSIONS)
+                if cpp:
+                    yield from (path for path in paths if path.suffix.lower() in CPP_FILE_SUFFIXES)
+                elif ecmascript:
+                    yield from (path for path in paths if path.suffix in ECMASCRIPT_EXTENSIONS)
+                else:
+                    yield from paths
 
     for index, path in enumerate(candidates()):
-        seen_target_file |= ecmascript and path.name == request.target
+        seen_target_file |= file_graph and path.name == request.target
         if index >= _MAX_FILES:
             degraded.append("graph_file_limit")
             break
@@ -144,6 +176,14 @@ def find_dependencies(
             if ecmascript:
                 js_imports = extract_ecmascript_imports(path, data, budget, max_sites=_MAX_IMPORT_SITES - import_sites + 1)
                 count = len(js_imports)
+            elif cpp:
+                text = data.decode("utf-8")
+                if text and text.splitlines() != text.replace("\r\n", "\n").removesuffix("\n").split("\n"):
+                    raise SearchSkip("unsupported_line_endings")
+                cpp_includes = extract_cpp_local_includes(
+                    data, max_sites=_MAX_IMPORT_SITES - import_sites + 1, check=budget.check,
+                )
+                count = len(cpp_includes)
             else:
                 encoding, _ = tokenize.detect_encoding(BytesIO(data).readline)
                 if encoding not in {"utf-8", "utf-8-sig"}:
@@ -158,10 +198,13 @@ def find_dependencies(
             skipped[str(exc)] += 1
             continue
         except ImportError:
-            skipped["ecmascript_parser_unavailable"] += 1
+            skipped["cpp_parser_unavailable" if cpp else "ecmascript_parser_unavailable"] += 1
             continue
         except (SyntaxError, UnicodeError, RecursionError, ValueError):
-            skipped["unparseable_ecmascript" if ecmascript else "unparseable_python"] += 1
+            if cpp:
+                skipped["unparseable_cpp"] += 1
+            else:
+                skipped["unparseable_ecmascript" if ecmascript else "unparseable_python"] += 1
             continue
         except OSError:
             skipped["unreadable_source"] += 1
@@ -172,6 +215,8 @@ def find_dependencies(
             break
         if ecmascript:
             modules[path] = js_imports
+        elif cpp:
+            cpp_modules[path] = cpp_includes
         else:
             project.add_module(ModuleStructure(label, "python", import_sites=python_imports))
         revisions[label] = byte_revision(data)
@@ -188,14 +233,23 @@ def find_dependencies(
         if ambiguous:
             skipped["ambiguous_relative_import"] = ambiguous
             degraded.append("ambiguous_relative_import")
+    elif cpp:
+        graph, edge_sites, unresolved = build_cpp_include_graph(checkout, cpp_modules, include_roots, budget)
+        component = "cpp_include_graph"
+        language = "cpp"
+        if skipped["cpp_parser_unavailable"]:
+            degraded.append("cpp_parser_unavailable")
+        if unresolved:
+            skipped["unresolved_quoted_include"] = unresolved
     else:
         graph = build_dependency_graph(project)
         component = "python_import_graph"
         language = "python"
     if any(reason in skipped for reason in (
-        "unparseable_python", "unparseable_ecmascript", "unreadable_source", "search_root_changed",
+        "unparseable_python", "unparseable_ecmascript", "unparseable_cpp", "unreadable_source", "search_root_changed",
         "unsupported_encoding", "unsupported_line_endings", "changed_during_search", "too_large",
         "unavailable_directory", "ecmascript_parser_unavailable", "unresolved_relative_import", "ambiguous_relative_import",
+        "cpp_parser_unavailable", "unresolved_quoted_include", "cpp_include_root_outside_scope",
     )):
         degraded.append("partial_dependency_graph")
     detail = {
@@ -204,6 +258,9 @@ def find_dependencies(
     }
     if ecmascript:
         detail["resolution"] = "workspace_relative_paths"
+    elif cpp:
+        detail["resolution"] = CPP_INCLUDE_RESOLUTION
+        detail["include_roots"] = relative_include_roots
     report = {
         "status": "success",
         "dependency": detail,
@@ -214,14 +271,17 @@ def find_dependencies(
         "results": [],
     }
     targets = graph.resolve_modules(request.target, match_basename=True)
-    if not targets and (ecmascript or request.target.endswith(".py")) and source != checkout:
+    if not targets and (file_graph or request.target.endswith(".py")) and source != checkout:
         relative = source.relative_to(checkout) / request.target
         targets = graph.resolve_modules(relative.as_posix())
-    if ecmascript and not targets and "/" not in request.target:
-        targets = {path.relative_to(checkout).as_posix() for path in modules if path.name == request.target}
+    if file_graph and not targets and "/" not in request.target:
+        targets = {
+            path.relative_to(checkout).as_posix() for path in (cpp_modules if cpp else modules)
+            if path.name == request.target
+        }
     if not targets:
         # An existing Python module like acme.ts has the same spelling as a TypeScript filename.
-        if ecmascript and not seen_target_file and all(part.isidentifier() for part in request.target.split(".")):
+        if file_graph and not seen_target_file and all(part.isidentifier() for part in request.target.split(".")):
             python_report = find_dependencies(checkout, source, roots, grants, request, limit, budget, python_only=True)
             if python_report["status"] != "unavailable":
                 return python_report
@@ -289,7 +349,7 @@ def find_dependencies(
                 queue.clear()
                 break
             seen_edges.add(edge)
-            sites = edge_sites.get(edge) if ecmascript else graph.get_import_sites(origin, destination)
+            sites = edge_sites.get(edge) if file_graph else graph.get_import_sites(origin, destination)
             if not sites:
                 continue
             importer = graph.get_dependency(origin).file_path
@@ -305,7 +365,7 @@ def find_dependencies(
                 continue
             site = sites[0]
             relationship = {
-                "kind": "imports", "importer": origin_path, "imported": destination_path,
+                "kind": "includes" if cpp else "imports", "importer": origin_path, "imported": destination_path,
                 "imported_revision": revisions[imported], "depth": distance + 1,
             }
             if ecmascript:
@@ -318,6 +378,18 @@ def find_dependencies(
                         report["withheld"].append({"file_path": origin_path, "status": "unverifiable",
                                                    "reason": "dependency_resolution_changed"})
                         continue
+            elif cpp:
+                for site in sorted(sites, key=lambda item: item.conditional):
+                    relationship["resolution"] = {
+                        "policy": CPP_INCLUDE_RESOLUTION, "specifier": site.source,
+                        "include_roots": relative_include_roots, "conditional": site.conditional,
+                    }
+                    if cpp_resolution_is_current(checkout, relationship, roots):
+                        break
+                else:
+                    report["withheld"].append({"file_path": origin_path, "status": "unverifiable",
+                                               "reason": "dependency_resolution_changed"})
+                    continue
             if not 1 <= site.start_line <= site.end_line <= len(lines):
                 report["withheld"].append({"file_path": origin_path, "status": "unverifiable", "reason": "invalid_span"})
                 continue

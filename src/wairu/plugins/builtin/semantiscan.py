@@ -186,6 +186,7 @@ class SemantiscanPlugin(WairuPlugin):
         strategy = "auto"
         rewrite_queries = true
         max_context_tokens = 8000
+        cpp_include_roots = []
     """
 
     name = "semantiscan"
@@ -529,6 +530,7 @@ class SemantiscanPlugin(WairuPlugin):
                 if strategy == "dependency":
                     graph = await self._workspace_index.search_dependencies(
                         query, target, top_k=limit, target_path=self.target_path, files_config=files,
+                        cpp_include_roots=self.config.get("cpp_include_roots"),
                     )
                     if automatic and graph["status"] == "unavailable":
                         strategy = "sparse" if budgeted or requested == "local" else "hybrid"

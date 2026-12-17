@@ -854,6 +854,7 @@ class WorkspaceCodeIndex:
 
     async def search_dependencies(
         self, query: str, collection: str, *, top_k: int, target_path: str, files_config: dict,
+        cpp_include_roots: list | None = None,
     ) -> dict:
         from wairu.plugins.builtin.files import FilesPlugin
 
@@ -862,7 +863,7 @@ class WorkspaceCodeIndex:
         if request is None:
             return {
                 **report, "status": "error",
-                "error": "Supply a Python module, a Python/JavaScript/TypeScript file, or a dependency question",
+                "error": "Supply a Python module, a Python, JavaScript, TypeScript or C++ file, or a dependency question",
             }
         source, roots, grants = await self._live_scope(collection, target_path)
         files = FilesPlugin(files_config)
@@ -873,6 +874,7 @@ class WorkspaceCodeIndex:
                 dependency = await asyncio.to_thread(
                     find_dependencies, self.root, source, roots, grants, request,
                     max(1, min(top_k, _MAX_HITS)), budget,
+                    cpp_include_roots=cpp_include_roots,
                 )
         except ImportError:
             return {**report, "status": "unavailable", "degradation": ["dependency_reader_unavailable"]}

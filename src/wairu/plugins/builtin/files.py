@@ -49,6 +49,7 @@ import regex
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from wairu.plugins.base import WairuPlugin, tool
+from wairu.plugins.cpp_includes import CPP_FILE_SUFFIXES
 from wairu.plugins.lexical_search import (
     GREP_CONTEXT_LIMIT,
     IgnoreRules,
@@ -196,14 +197,6 @@ CPP_PYTHON_SYMBOL_PROPERTY_DESCRIPTION = (
 )
 _ECMASCRIPT_SUFFIXES = frozenset({
     ".js", ".jsx", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx",
-})
-# Fallback mirror of the producer's C++ suffix mapping.  Only consulted when
-# ``semantiscan.analysis.cpp_language`` cannot be imported, so a known C++
-# extension reports the missing optional package (``symbol_parser_unavailable``)
-# instead of an unknown language.
-_CPP_FALLBACK_SUFFIXES = frozenset({
-    ".c++", ".cc", ".cpp", ".cxx", ".h", ".h++", ".hh", ".hpp", ".hxx",
-    ".inl", ".ipp", ".tcc", ".tpp", ".txx",
 })
 _ECMASCRIPT_LABELS = {
     "javascript": "JavaScript",
@@ -403,7 +396,7 @@ def _cpp_suffix_language(path: str) -> str | None:
     try:
         from semantiscan.analysis import cpp_language
     except (ImportError, OSError):
-        return "cpp" if Path(path).suffix.lower() in _CPP_FALLBACK_SUFFIXES else None
+        return "cpp" if Path(path).suffix.lower() in CPP_FILE_SUFFIXES else None
     return "cpp" if cpp_language(path) == "cpp" else None
 
 
