@@ -516,6 +516,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
         **({"parent_turn": parent_turn} if parent_turn else {}),
         **({"parent_surface": "headless"} if headless_parent else {}),
         **({"operator_conversation": operator_conversation} if operator_conversation else {}),
+        **({"workflow": roster["workflow"]} if "workflow" in roster else {}),
     }
 
 
@@ -524,6 +525,8 @@ def format_swarm_recovery(report: dict) -> str:
 
     lines = [f"Swarm recovery · {report['batch_id']} · generation {report['generation']} · journal #{report['through_seq']}"]
     lines.extend(_BLOCKERS[code] for code in report["blockers"])
+    if (workflow := report.get("workflow")) and "parent_settled" not in report["blockers"]:
+        lines.append(f"wairu workflow run {shlex.quote(workflow['run'])}")
     for worker in report["workers"]:
         action = f" · {worker['action']}" if worker["action"] else ""
         pending = " · provider reply unconfirmed" if _can_check_saved_reply(worker) else ""

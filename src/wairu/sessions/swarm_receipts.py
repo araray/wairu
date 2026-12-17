@@ -541,7 +541,7 @@ class SwarmReceipts(JournalWriter):
                     return None
                 if reviewed_at is not None and roster["through_seq"] != reviewed_at:
                     raise ValueError("The reviewed Swarm roster changed.")
-                if is_foreground_swarm_effect(effect) and "dispatch_paused_at" not in roster:
+                if "dispatch_paused_at" not in roster:
                     roster = await self.publish_parent_completions(effect, roster)
                 result = swarm_parent_report(roster, {
                     "description": roster["description"], "batch_id": self.id, "generation": roster["generation"],

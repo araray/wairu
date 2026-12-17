@@ -56,7 +56,7 @@ import signal
 from wairu.cli.main import main
 from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED
 from wairu.sessions.journal import JournalWriter
-from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 from wairu.sessions.tool_outcomes import tool_error_summary
 
@@ -124,6 +124,17 @@ async def interrupt(self, command, kind, body, **kwargs):
     return sequence
 
 JournalWriter.record = interrupt
+swarm_record = SwarmReceipts.record
+async def before_publication(self, command, kind, body, **kwargs):
+    cut = os.getenv("SWARM_CUT")
+    if kind == "member.result" and (
+        cut == "review_retained_all" and body["ordinal"] == 3
+        or cut == "review_retained_first" and body["ordinal"] == 1
+    ):
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return await swarm_record(self, command, kind, body, **kwargs)
+
+SwarmReceipts.record = before_publication
 add = RecordedWorkerTurn.add
 async def saved_reply(self, kind, key, **body):
     cut = os.getenv("SWARM_CUT")
@@ -1388,11 +1399,14 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
-@pytest.mark.parametrize("cut", ["review_before_workers", "review_after_members"], ids=["subset", "offline-seal"])
+@pytest.mark.parametrize("cut", [
+    "review_before_workers", "review_after_members", "review_retained_all", "review_retained_first",
+], ids=["subset", "offline-seal", "retained-offline", "retained-selective"])
 def test_workflow_swarm_recovers_with_reviewers_offline(tmp_path, cut):
     from llmcore.api import LLMCore
 
     from benchmarks import replacement as fixture
+    from wairu.sessions.swarm_recovery_view import format_swarm_recovery
 
     root = tmp_path / "workspace"
     root.mkdir()
@@ -1433,6 +1447,8 @@ def test_workflow_swarm_recovers_with_reviewers_offline(tmp_path, cut):
         config = Path(flags[1])
         profile = config.read_text().replace(f'api_key="{fixture.KEY}"\n', "", 1)
         profile += f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n"
+        if cut.startswith("review_retained_"):
+            profile += "\n[wairu.subagents]\nmax_parallel=1\n"
         for name in (*route_names[1:], "unrelated"):
             profile += (
                 f'\n[providers.{name}]\ntype="deepseek"\nbase_url="{endpoint}/{name}/v1"\n'
@@ -1478,6 +1494,14 @@ def test_workflow_swarm_recovers_with_reviewers_offline(tmp_path, cut):
         cli("workflow", "run", run, interrupt=True, startup=route_names)
         before = cli("swarm", "status", batch)
         assert before["generation"] == 1
+        if cut.startswith("review_retained_"):
+            recovery = cli("swarm", "recovery", batch)
+            assert not recovery["choices"] and recovery["workflow"] == {"run": run, "step": "review"}
+            assert f"wairu workflow run {run}" in format_swarm_recovery(recovery)
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            with journal.transaction() as db:
+                [row] = db.execute("SELECT ordinal, payload FROM swarm_completed_members WHERE batch=?", (batch,))
+                saved_ordinal, saved_result = row["ordinal"], json.loads(row["payload"])["result"]
         if cut == "review_before_workers":
             assert [member["state"] for member in before["members"]] == ["queued"] * 3
             assert not script.requests
@@ -1494,15 +1518,53 @@ def test_workflow_swarm_recovers_with_reviewers_offline(tmp_path, cut):
             finished = cli("swarm", "status", batch)
             assert finished["generation"] == 3
             assert finished["members"][1] == middle["members"][1]
+        elif cut == "review_retained_first":
+            assert [member["state"] for member in before["members"]] == ["started", "queued", "queued"]
+            assert before["members"][0]["retained_completion"] and len(script.requests) == 2
+            cli("swarm", "resume", batch, "--generation", "1", "--settle", "--at", str(before["through_seq"]), expected=2)
+            assert cli("swarm", "status", batch) == before
+            credentials()
+            cli("swarm", "pause", batch, "--generation", "1")
+            held = cli("workflow", "run", run, expected=1, startup=())["steps"]["review"]
+            assert held["recovery_pending"] and held["reason"] == "swarm_dispatch_paused"
+            assert held["service"]["pending_reviewers"][0] == {"ordinal": 1, "state": "result_settlement_pending"}
+            paused_batch = cli("swarm", "status", batch)
+            assert paused_batch["through_seq"] == before["through_seq"] and paused_batch["members"][0]["retained_completion"]
+            cli("swarm", "continue", batch, "--generation", "1")
+            pending = cli("workflow", "run", run, expected=1, startup=route_names[1:])["steps"]["review"]
+            assert pending["approval"] == offer["approval"] and pending["recovery_pending"]
+            assert [member["ordinal"] for member in pending["service"]["pending_reviewers"]] == [2, 3]
+            local = cli("swarm", "status", batch)
+            assert local["state"] == "open" and local["generation"] == 1
+            assert [member["state"] for member in local["members"]] == ["completed", "queued", "queued"]
+            assert len(script.requests) == 2
+            credentials(*route_names[1:])
+            recovered = cli("workflow", "run", run, startup=route_names[1:])
+            finished = cli("swarm", "status", batch)
+            assert finished["generation"] == 2 and finished["members"][0] == local["members"][0]
         else:
-            assert [member["state"] for member in before["members"]] == ["completed"] * 3
+            staged = cut == "review_retained_all"
+            assert [member["state"] for member in before["members"]] == [
+                "completed", "completed", "started" if staged else "completed",
+            ]
+            if staged:
+                assert before["members"][2]["retained_completion"]
             assert len(script.requests) == 6
             old_attempts = cli("budget", "show", budget, "--attempts")["attempts"]
             credentials()
             recovered = cli("workflow", "run", run, startup=())
             finished = cli("swarm", "status", batch)
-            assert finished["generation"] == 1 and finished["members"] == before["members"]
+            assert finished["generation"] == 1 and finished["members"][:2] == before["members"][:2]
+            assert [member["state"] for member in finished["members"]] == ["completed"] * 3
+            if not staged:
+                assert finished["members"][2] == before["members"][2]
             assert cli("budget", "show", budget, "--attempts")["attempts"] == old_attempts
+        if cut.startswith("review_retained_"):
+            assert finished["members"][saved_ordinal - 1]["result"] == saved_result
+            timeline = cli("swarm", "timeline", batch)
+            [publication] = [event for event in timeline["batch_events"] if "retained_completion" in event]
+            assert publication["member"] == saved_ordinal and publication["generation"] == 1
+            assert publication["retained_completion"]["settled_from"] == before["through_seq"]
         review = recovered["steps"]["review"]
         assert review["state"] == "succeeded" and review["approval"] == offer["approval"]
         assert review["outputs"]["batch"] == batch and review["outputs"]["count"] == 3

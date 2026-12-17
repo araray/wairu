@@ -54,6 +54,7 @@ MAX_REVIEW_FILE_BYTES = 16 * 1024 * 1024
 _READ_RECEIPT_LIMIT = 500
 REVIEW_BUDGET_WAIT = "review_budget_wait"
 REVIEW_CLIENT_UNAVAILABLE = "swarm_client_unavailable"
+REVIEW_DISPATCH_PAUSED = "swarm_dispatch_paused"
 REVIEW_UNCONFIRMED = "swarm_result_unconfirmed"
 
 
@@ -334,6 +335,8 @@ async def _local_swarm(client, journal, parent, host, review, *, worker_capture=
 
 def _review_recovery_members(journal, workspace, batch, review, retry_member):
     roster = read_swarm(journal, workspace, batch, reconcile_stops=True)
+    if "dispatch_paused_at" in roster:
+        return roster, []
     balance = None
     if any(member.get("budget_wait") for member in roster["members"]):
         balance = BudgetLedger(journal, workspace).status(review["budget"])
@@ -403,6 +406,8 @@ async def run_review(
                 _review_recovery_members, journal, workspace, call_id, review, retry_member,
             )
             if not members:
+                if "dispatch_paused_at" in roster:
+                    pending_reason = REVIEW_DISPATCH_PAUSED
                 return await asyncio.to_thread(
                     _review_pending, journal, workspace, call_id, review, admitted, pending_reason,
                 )
@@ -510,7 +515,10 @@ def _review_pending(journal, workspace, call_id, review, admitted, reason):
                if member.get("budget_wait") and retry_candidate(member)]
     waiting_ordinals = {row["ordinal"] for row in waiting}
     service["pending_reviewers"] = [
-        {"ordinal": member["ordinal"], "state": (member.get("result") or {}).get("recovery_state") or member["state"]}
+        {"ordinal": member["ordinal"], "state": (
+            "result_settlement_pending" if member.get("retained_completion")
+            else (member.get("result") or {}).get("recovery_state") or member["state"]
+        )}
         for member in roster["members"]
         if member["ordinal"] not in waiting_ordinals
         and (member["state"] in {"queued", "started"} or (member.get("result") or {}).get("recovery_state"))

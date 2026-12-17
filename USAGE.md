@@ -10601,6 +10601,11 @@ working-tree review.
 When a review shows **Recovery pending**, run `wairu workflow run RUN`
 again to recover saved model replies and continue requests that can
 safely resume. Confirmed sibling findings stay in the original Swarm.
+Wairu publishes finished reviewers whose results were saved before the
+coordinator exited. If all reviewers are accounted for, the workflow
+finishes the review without starting a model client. If dispatch is paused,
+clear the hold with `wairu swarm continue BATCH --generation G` and run the
+workflow again.
 
 If the provider outcome is still unknown, inspect the affected member
 with `wairu swarm timeline BATCH --member 2`. To allow a resend for

@@ -29,9 +29,13 @@ def is_foreground_swarm_effect(effect):
 def keeps_member_completions(manifest):
     operator = manifest.get("operator_submission")
     parent = manifest.get("parent_effect")
-    if parent:
-        return not operator and is_foreground_swarm_effect(parent)
-    return bool(operator and not operator.get("tower"))
+    if not parent:
+        return bool(operator and not operator.get("tower"))
+    if operator or not isinstance(parent, dict):
+        return False
+    return is_foreground_swarm_effect(parent) or (
+        isinstance(parent.get("workflow"), str) and isinstance(parent.get("review"), dict)
+    )
 
 
 def _has_completions(db):

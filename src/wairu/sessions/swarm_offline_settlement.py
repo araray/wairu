@@ -5,7 +5,7 @@ from wairu.sessions.context_retry_evidence import format_context_retry_stop, sav
 from wairu.sessions.journal import JournalConflict
 from wairu.sessions.swarm_completed_members import (
     discard_member_completions_in,
-    is_foreground_swarm_effect,
+    keeps_member_completions,
     retained_member_body_in,
     validate_member_result_in,
 )
@@ -89,11 +89,11 @@ def commit_offline_swarm_settlement(receipt, state, members, *, parent_effect=No
         if tail["sequence"] != receipt.tail or tail["generation"] != generation or tail["kind"] == "batch.closed":
             raise JournalConflict("The reviewed roster has changed")
         if parent_effect is not None:
-            if (state != "open" or not is_foreground_swarm_effect(parent_effect)
-                    or manifest.get("parent_effect") != parent_effect or manifest.get("operator_submission")
+            if (state != "open" or manifest.get("parent_effect") != parent_effect
+                    or not keeps_member_completions(manifest)
                     or any(not member.get("retained_completion") for member in members)):
                 raise JournalConflict("These saved workers do not belong to the recorded parent effect")
-            require_parent_effect(db, receipt, parent_effect)
+            require_parent_effect(db, receipt, parent_effect, opened=manifest if "workflow" in parent_effect else None)
         elif manifest.get("parent_effect"):
             raise JournalConflict("Recover these saved workers through their original parent")
         ensure_dispatch_control(db)

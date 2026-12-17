@@ -25,7 +25,12 @@ from wairu.sessions.workflow_model_observation import (
 )
 from wairu.sessions.workflow_model_trace_watch import WorkflowModelTraceWatch
 from wairu.sessions.workflow_plan import ASK, COUNCIL, REVIEW
-from wairu.sessions.workflow_swarms import REVIEW_BUDGET_WAIT, REVIEW_CLIENT_UNAVAILABLE, REVIEW_UNCONFIRMED
+from wairu.sessions.workflow_swarms import (
+    REVIEW_BUDGET_WAIT,
+    REVIEW_CLIENT_UNAVAILABLE,
+    REVIEW_DISPATCH_PAUSED,
+    REVIEW_UNCONFIRMED,
+)
 from wairu.sessions.workflow_views import observed_workflow
 from wairu.sessions.workflows import ACTIVE_STATES
 
@@ -218,6 +223,7 @@ def workflow_runtime_notice(reason):
                                    "configuration, then run this workflow again.",
         "swarm_store_changed": "Approved Swarm session storage changed. Restore it and run this workflow again.",
         "swarm_policy_changed": "Approved Swarm policy changed. Restore it and run this workflow again.",
+        REVIEW_DISPATCH_PAUSED: "Swarm dispatch is paused. Continue the batch before running the workflow again.",
         "swarm_recovery_blocked": "Swarm recovery is blocked. Check the batch status before running this workflow again.",
         "model_destination_changed": "Approved model destination changed. Restore it and run this workflow again.",
         "model_client_unavailable": "The model client is unavailable. Restore it and run this workflow again.",
