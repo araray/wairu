@@ -18,7 +18,7 @@ from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_receipts import read_swarm
 
 
-@pytest.mark.parametrize("boundary", ["parent", "partial", "retained", "seal", "stream-seal", "denied"])
+@pytest.mark.parametrize("boundary", ["parent", "parent-tools", "partial", "retained", "seal", "stream-seal", "denied"])
 def test_headless_darwin_recovers_its_original_swarm(tmp_path, boundary):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -28,6 +28,7 @@ def test_headless_darwin_recovers_its_original_swarm(tmp_path, boundary):
     prompt = "Ask two independent reviewers to check the evidence and report both findings."
     assignment = "Review only "
     entered = {name: 0 for name in files}
+    per_member_tools = boundary == "parent-tools"
     parent_calls = 0
     provider = Script()
     parallel = Event()
@@ -46,6 +47,7 @@ def test_headless_darwin_recovers_its_original_swarm(tmp_path, boundary):
                 return "assign-reviews", "agent_swarm", {
                     "description": "Two independent file checks",
                     "items": list(files), "prompt_template": assignment + "{{item}}.",
+                    **({"member_tool_schema_eager": [["read_file_lines"], []]} if per_member_tools else {}),
                 }
             if boundary == "denied":
                 assert "denied by approval policy" in wire or "denied at the saved approval" in wire
@@ -56,9 +58,14 @@ def test_headless_darwin_recovers_its_original_swarm(tmp_path, boundary):
                 return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
             return "Final Answer: Delivered the recorded review outcome."
         [name] = [name for name in files if assignment + name in wire]
-        assert names <= {"read_file_lines"} and prompt not in wire
+        assert names <= {"read_file_lines", "find_tools"} and prompt not in wire
         entered[name] += 1
-        if entered[name] == 1:
+        discovery = per_member_tools and name == "beta.txt"
+        if discovery and entered[name] == 1:
+            assert names == {"find_tools"}
+            return "find-reader", "find_tools", {"names": ["read_file_lines"]}
+        if entered[name] == (2 if discovery else 1):
+            assert "read_file_lines" in names
             call = "same-reader-id", "read_file_lines", {"path": name, "limit": 1}
             if boundary != "seal":
                 return call
@@ -70,7 +77,8 @@ def test_headless_darwin_recovers_its_original_swarm(tmp_path, boundary):
                 return call
 
             return respond_after_sibling
-        assert entered[name] == 2 and files[name] in json.dumps(replacement.native_feedback(messages, "same-reader-id"))
+        assert entered[name] == (3 if discovery else 2)
+        assert files[name] in json.dumps(replacement.native_feedback(messages, "same-reader-id"))
         assert all(value not in wire for other, value in files.items() if other != name)
         return f"Verified {files[name]}\nGOAL_COMPLETE"
 
@@ -95,7 +103,8 @@ async def publish(self, command, kind, body, **kwargs):
 async def checkpoint(self, command, kind, body, **kwargs):
     sequence = await write(self, command, kind, body, **kwargs)
     effect = body.get('darwin_effect') or {{}}
-    if ({boundary!r} == 'parent' and kind == 'darwin.checkpoint' and effect.get('swarm') and effect['state'] == 'started'
+    if ({boundary!r} in ('parent', 'parent-tools') and kind == 'darwin.checkpoint'
+            and effect.get('swarm') and effect['state'] == 'started'
             or {boundary!r} == 'partial' and kind == 'member.result' and body['ordinal'] == 1
             or {boundary!r} in ('seal', 'stream-seal') and kind == 'batch.closed' and body.get('coding_result')):
         Path({str(barrier)!r}).touch()
@@ -115,6 +124,8 @@ main()
                 settings.write("headless_stream_decision_bytes = 4096\n")
             settings.write(f'\n[wairu.subagents]\nmax_parallel={2 if boundary == "seal" else 1}'
                            '\nallow_tools=["read_file_lines"]\n')
+            if per_member_tools:
+                settings.write('tool_schema_budget=1200\ntool_search_exact_names=true\n')
         args = ["--engine", "darwin", "--swarm", "-p", prompt]
 
         def run(*options):
@@ -132,15 +143,16 @@ main()
         if boundary == "stream-seal":
             args.extend(("--trace-file", str(tmp_path / "trace.jsonl"), "--trace-workers"))
         turn = cut(workspace, env, profile, args, barrier.is_file, cli=launcher, timeout=120)
-        assert list(entered.values()) == {"parent": [0, 0], "partial": [2, 0], "retained": [2, 0],
+        assert list(entered.values()) == {"parent": [0, 0], "parent-tools": [0, 0], "partial": [2, 0], "retained": [2, 0],
                                           "seal": [2, 2], "stream-seal": [2, 2]}[boundary]
         status = json.loads(run("turn", "recovery", turn, "--json").stdout)
-        expected = {"parent": "recover_swarm", "partial": "review_swarm", "retained": "review_swarm"}
+        expected = {"parent": "recover_swarm", "parent-tools": "recover_swarm",
+                    "partial": "review_swarm", "retained": "review_swarm"}
         assert status["recovery"]["kind"] == expected.get(boundary, "resume")
         resume = ["--resume-turn", turn, "--output-format", "json"]
         batch = status["swarm_batch"]
         calls = len(provider.requests)
-        if boundary == "parent":
+        if boundary in {"parent", "parent-tools"}:
             refused = run(*resume, "--swarm-retry", uuid.uuid4().hex)
             assert refused.returncode != 0 and len(provider.requests) == calls
             original_profile = profile.read_bytes()
@@ -150,6 +162,8 @@ main()
                 assert "Darwin tool authority changed" in refused.stderr and len(provider.requests) == calls
             finally:
                 profile.write_bytes(original_profile)
+            if per_member_tools:
+                profile.write_bytes(original_profile.replace(b'tool_schema_budget=1200', b'tool_schema_budget=0'))
             resume.extend(("--swarm-retry", batch))
         if boundary in {"partial", "retained"}:
             report = json.loads(run("swarm", "recovery", batch).stdout)
@@ -180,10 +194,12 @@ main()
         journal = SessionJournal(tmp_path / "home/.local/share/wairu/journal")
         saved = read_swarm(journal, str(workspace), batch)
         assert all(member["state"] == "completed" for member in saved["members"])
+        if per_member_tools:
+            assert saved["worker_tool_schema"]["member_tool_schema_eager"] == [["read_file_lines"], []]
         if boundary == "stream-seal":
             assert list((tmp_path / "trace.jsonl.workers").rglob("*.jsonl"))
             assert provider.requests[1]["body"].get("stream") is True
-        assert list(entered.values()) == [2, 2]
+        assert list(entered.values()) == ([2, 3] if per_member_tools else [2, 2])
         calls = len(provider.requests)
         assert json.loads(run(*resume[:4]).stdout) == final and len(provider.requests) == calls
 

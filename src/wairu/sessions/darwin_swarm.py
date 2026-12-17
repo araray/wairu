@@ -37,7 +37,8 @@ async def prepare_headless_darwin_swarm(client, writer, parent_route, scope, *, 
         destination = await asyncio.to_thread(checked_destination, client, route.target)
         route = replace(route, destination_revision=destination)
         await verify_worker_efforts(client, [route])
-    saved = {**headless_swarm_scope(budget, grant, compaction=scope.get("worker_compaction")),
+    saved = {**headless_swarm_scope(budget, grant, compaction=scope.get("worker_compaction"),
+                                    worker_tool_schema=scope.get("worker_tool_schema")),
              "worker_default": route.record()}
     validate_headless_darwin_swarm_scope(saved)
     return saved

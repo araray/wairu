@@ -1711,6 +1711,7 @@ class REPLSession:
 
     def _recorded_binding(
         self, policy: str | None = None, *, managed_source: bool = False, frozen_swarm_preset: bool = False,
+        frozen_worker_tools: bool = False,
         frozen_interactive_compaction: bool = False,
         frozen_recent_source_policy: bool = False,
         frozen_context_retry_limit: bool = False,
@@ -1736,6 +1737,10 @@ class REPLSession:
         else:
             project = project_context.prompt
         config = self._config if config is None else config
+        if frozen_worker_tools and isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
+            from wairu.sessions.deferred_tools import without_worker_tool_schema_settings
+
+            config = {**config, "wairu": without_worker_tool_schema_settings(settings)}
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
             frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback", "stream_text",
@@ -2372,6 +2377,7 @@ class REPLSession:
                 council = None
             private_council_scope = council.recorded_scope() if council is not None and not planning and not restricted else None
             frozen_swarm_preset = bool(swarm_scope and swarm_scope.get("worker_preset"))
+            frozen_worker_tools = bool(swarm_scope and swarm_scope.get("worker_tool_schema"))
             context_options = {}
             from wairu.sessions.swarm_source_retirement import (
                 recent_source_retirement_enabled,
@@ -2496,6 +2502,7 @@ class REPLSession:
                 **tool_limits,
                 binding=self._recorded_binding(
                     RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset,
+                    frozen_worker_tools=frozen_worker_tools,
                     frozen_context_retry_limit=bool(compaction and compaction.get("reactive")),
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
                     frozen_recent_source_policy=not planning,
@@ -2521,6 +2528,7 @@ class REPLSession:
                 **({"program_profile": program_profile} if program_profile else {}),
                 **({"managed_source_binding": self._recorded_binding(
                     managed_source=True, frozen_swarm_preset=frozen_swarm_preset,
+                    frozen_worker_tools=frozen_worker_tools,
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
                     frozen_recent_source_policy=not planning,
                     offload_file_feedback=file_offload, frozen_dialogue_policy="prior_dialogue" in instruction_options,
@@ -2881,6 +2889,11 @@ class REPLSession:
             if not self._swarm.enabled:
                 resume_scope.callback(self._swarm.set_enabled, False)
                 await asyncio.to_thread(self._swarm.restore_recorded_scope, scope)
+            elif scope.get("worker_tool_schema"):
+                current = self._swarm.recorded_scope()
+                if current != scope and {**current, "worker_tool_schema": scope["worker_tool_schema"]} == scope:
+                    resume_scope.callback(self._swarm.restore_recorded_scope, current)
+                    await asyncio.to_thread(self._swarm.restore_recorded_scope, scope)
             if self._swarm.recorded_scope() != scope:
                 raise UnsettledTurn("contract_changed", "The recorded swarm grant changed")
         await self._validate_recorded_turn(receipts, self._llmcore)
@@ -2991,6 +3004,7 @@ class REPLSession:
         await self._refresh_reference_dirs()
         frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
         binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
+                           "frozen_worker_tools": bool(opened.get("swarm_scope", {}).get("worker_tool_schema")),
                            "frozen_context_retry_limit": receipts.reactive_context,
                            "frozen_interactive_compaction": bool(opened.get("interactive_compaction")),
                            "frozen_recent_source_policy": "retire_recent_sources" in opened,
@@ -3817,6 +3831,7 @@ class REPLSession:
                 worker_capture=self._worker_trace_capture(),
                 worker_compaction_config=self._wairu_config_section("swarm_compaction"),
                 spec_config=self._wairu_config_section("spec_workflows"),
+                recorded_parent=lambda: self._record_coding_turns or self._recorded_darwin_swarm(),
             )
             self._tool_dispatcher.add_source(self._swarm)
         except Exception as e:

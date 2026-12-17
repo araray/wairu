@@ -4002,6 +4002,15 @@ the shared list and `[]` starts with discovery. The normal worker
 grants determine which named tools can be offered. The roster retains
 the choices for queued starts and resumes under the same batch.
 
+In a recorded conversation with a Swarm grant, ask Wairu to use specific
+tools for the assignments it delegates. For example, ask it to start one
+reviewer with `read_file` and another with `read_file_lines`. With a
+positive worker schema budget, Wairu's `agent_swarm` tool uses the same
+`member_tool_schema_eager` array. Entries refer to newly assigned items
+or board tasks in order. The usual Swarm approval applies. The recorded
+parent retains the policy and the proposed lists if it needs to reopen
+before the workers start.
+
 ### Keep the Lite worker's assignment with its tool results
 
 Guarded Lite workers pin their full assignment alongside tool results by

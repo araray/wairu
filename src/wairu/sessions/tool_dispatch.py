@@ -8754,6 +8754,9 @@ class ToolDispatcher:
                 try:
                     validate_tool_arguments(proposed_arguments, tool_argument_schema(tool_def), label=name,
                                             schema_limits=True, schema_fields=True)
+                    if "member_tool_schema_eager" in proposed_arguments and not (
+                            receipts and (receipts.opened.get("swarm_scope") or {}).get("worker_tool_schema")):
+                        raise ValueError("Per-worker initial tool choices require a recorded Swarm tool policy")
                     if "board_tasks" in proposed_arguments and (
                             not receipts or not receipts.interactive or not receipts.step_scoped
                             or not receipts.opened.get("swarm_scope")

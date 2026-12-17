@@ -523,7 +523,7 @@ def test_headless_swarm_measures_context_on_the_inherited_route(tmp_path):
         assert (len(script.requests), len(probes)) == requests
 
 
-@pytest.mark.parametrize("profile", ["unrecorded", "buffered", "guarded"])
+@pytest.mark.parametrize("profile", ["unrecorded", "buffered", "guarded", "member-tools"])
 def test_one_turn_swarm_releases_its_grant_and_recovers_pending_approval(tmp_path, monkeypatch, profile):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
@@ -533,10 +533,27 @@ def test_one_turn_swarm_releases_its_grant_and_recovers_pending_approval(tmp_pat
 
     plain = "Check the original conclusion once more."
     reuse = "Explain which configured routes are available to the reviewer."
+    per_member_tools = profile == "member-tools"
 
     class TemporarySwarm(SwarmScript):
+        def answer_parent(self, messages, advertised):
+            proposing = not self.parent
+            result = super().answer_parent(messages, advertised)
+            if per_member_tools and proposing:
+                call, tool, args = result
+                return call, tool, {**args, "member_tool_schema_eager": [["read_file_lines", "run_command"], None, None]}
+            return result
+
+        def answer_worker(self, path, messages, advertised):
+            if per_member_tools:
+                assert set(advertised) == {"find_tools", "read_file_lines"}
+            return super().answer_worker(path, messages, advertised)
+
         def answer(self, body):
             last = body["messages"][-1]["content"]
+            if profile in {"unrecorded", "member-tools"} and last == PROMPT:
+                [swarm] = [tool["function"] for tool in body.get("tools", ()) if tool["function"]["name"] == "agent_swarm"]
+                assert ("member_tool_schema_eager" in swarm["parameters"]["properties"]) is per_member_tools
             if last == plain:
                 if "agent_swarm" in {tool["function"]["name"] for tool in body.get("tools") or ()}:
                     raise ValueError("A temporary swarm leaked into an ordinary turn")
@@ -558,7 +575,11 @@ def test_one_turn_swarm_releases_its_grant_and_recovers_pending_approval(tmp_pat
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
         env["XDG_DATA_HOME"] = str(tmp_path / "xdg-data")
-        config = ["--config", str(tmp_path / "wairu.toml")]
+        profile_file = tmp_path / "wairu.toml"
+        if per_member_tools or profile == "unrecorded":
+            with profile_file.open("a") as settings:
+                settings.write('\n[wairu.subagents]\ntool_schema_budget=1200\ntool_schema_eager=["read_file_lines"]\n')
+        config = ["--config", str(profile_file)]
         ready = tmp_path / "turn-ready"
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
 
@@ -624,6 +645,9 @@ def test_one_turn_swarm_releases_its_grant_and_recovers_pending_approval(tmp_pat
             [opening] = journal.events(str(workspace), "coding", turn["id"], limit=1)
             scope = opening["body"]["swarm_scope"]
             assert scope["budget_id"] == budget and scope["guarded_streams"] == bool(budget)
+            if per_member_tools:
+                assert scope["worker_tool_schema"]["tool_schema_budget"] == 1200
+                profile_file.write_text(profile_file.read_text().replace("tool_schema_budget=1200", "tool_schema_budget=0"))
             with tty("reopened", "--resume-turn", turn["id"]) as peer:
                 peer.terminal(b"/allow 1")
                 assert len(script.requests) == 1
@@ -633,6 +657,8 @@ def test_one_turn_swarm_releases_its_grant_and_recovers_pending_approval(tmp_pat
         [batch] = cli("swarm", "list")
         roster = cli("swarm", "status", batch["id"])
         assert roster["state"] == "completed" and roster.get("budget_id") == budget
+        if per_member_tools:
+            assert roster["worker_tool_schema"]["member_tool_schema_eager"] == [["read_file_lines", "run_command"], None, None]
         if budget:
             spending = cli("budget", "show", budget, "--attempts")
             assert spending["held"] == 0 and len(spending["attempts"]) == len(script.requests)

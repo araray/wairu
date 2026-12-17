@@ -7,6 +7,7 @@ from dataclasses import replace
 from uuid import uuid4
 
 from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.deferred_tools import normalize_member_eager_tools, validate_worker_tool_schema
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_index import parse_review_index, reviewed_index
 from wairu.sessions.swarm_member_limits import check_member_timeout
@@ -33,11 +34,12 @@ from wairu.sessions.workflow_parent import (
 )
 
 
-def headless_swarm_scope(budget, route=None, *, compaction=None):
+def headless_swarm_scope(budget, route=None, *, compaction=None, worker_tool_schema=None):
     return {
         "allow_fork": False, "allow_peers": False, "peer_group": None, "budget_id": budget,
         "routes": [route] if route else [], "roles": [], "guarded_streams": budget is not None, "history": None,
         **({"worker_compaction": compaction} if compaction else {}),
+        **({"worker_tool_schema": worker_tool_schema} if worker_tool_schema else {}),
     }
 
 
@@ -47,7 +49,8 @@ def validate_headless_swarm_scope(scope, budget, pool):
     route = routes[0] if len(routes) == 1 else None
     if ((budget is not None) != (route is not None) or (pool and route != f"pool:{pool}")
             or (not pool and route and route.startswith("pool:"))
-            or scope != headless_swarm_scope(budget, route, compaction=scope.get("worker_compaction"))):
+            or scope != headless_swarm_scope(budget, route, compaction=scope.get("worker_compaction"),
+                                             worker_tool_schema=scope.get("worker_tool_schema"))):
         raise ValueError("Invalid headless swarm reader or spending scope")
 
 
@@ -59,7 +62,8 @@ def validate_headless_darwin_swarm_scope(scope):
     route = read_member_route(scope["worker_default"])
     if not route.destination_bindings() or (isinstance(route, MemberRoute) and route.openrouter_quote is not None):
         raise ValueError("Headless Darwin Swarm requires an exact recorded reviewer destination")
-    base = headless_swarm_scope(scope["budget_id"], route.grant, compaction=scope.get("worker_compaction"))
+    base = headless_swarm_scope(scope["budget_id"], route.grant, compaction=scope.get("worker_compaction"),
+                                worker_tool_schema=scope.get("worker_tool_schema"))
     if scope != {**base, "worker_default": route.record()}:
         raise ValueError("Invalid recorded headless Darwin Swarm route or budget")
 
@@ -71,11 +75,13 @@ def validate_swarm_scope(scope, session):
     optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "nested_compaction",
                 "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
                 "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds",
-                "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees"}
+                "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees", "worker_tool_schema"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "member_timeout_seconds" in scope:
         check_member_timeout(scope["member_timeout_seconds"])
+    if "worker_tool_schema" in scope:
+        validate_worker_tool_schema(scope["worker_tool_schema"])
     if "worker_compaction" in scope:
         from wairu.sessions.swarm_compaction import validate_worker_compaction_policy
 
@@ -372,7 +378,9 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
             if ((request and json.loads(request["body"]).get("swarm_routes_sha256") != reviewed)
                     or swarm_route_digest(manifest_routes(opened), continuation_records(opened)) != reviewed):
                 raise ValueError("Swarm routes differ from the approved routing")
-        if inherited := opened.get("inherited_worker_route"):
+        inherited = opened.get("inherited_worker_route")
+        check_tools = "worker_tool_schema" in scope or "member_tool_schema_eager" in opened.get("worker_tool_schema", {})
+        if inherited or check_tools:
             step = effect["step"]
             settled = db.execute(
                 "SELECT body FROM events WHERE stream=? AND seq<? AND command IN (?,?)",
@@ -382,12 +390,17 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
             call = next((c for c in attempt.get("calls", ()) if (c["name"], c["id"]) == (
                 "agent_swarm", effect["call_id"],
             )), None)
+        if inherited:
             route = worker_grant(inherited["instance"], inherited["model"], None)
             if (attempt.get("tool_route") != inherited or call is None
                     or {"model", "member_models"} & call["arguments"].keys() or call["arguments"].get("fork")
                     or parent_scope.get("budget_id") or (scope["routes"] and route not in scope["routes"])
                     or "worker_default" in scope or "worker_preset" in scope or scope["guarded_streams"]):
                 raise ValueError("Inherited worker route differs from the recorded parent request or grant")
+        if check_tools:
+            if call is None:
+                raise ValueError("Swarm worker tools require the recorded parent proposal")
+            _require_worker_tool_schema(scope, opened, call["arguments"])
         _require_scope_manifest(scope, receipt, effect, opened)
     return started["seq"]
 
@@ -432,6 +445,7 @@ def darwin_parent_start(db, receipt, effect, *, opened=None, current=False):
         if (reviewed := effect.get("reviewed_routes")) and (
                 swarm_route_digest(manifest_routes(opened), continuation_records(opened)) != reviewed):
             raise ValueError("Swarm routes differ from the approved Darwin routing")
+        _require_worker_tool_schema(scope, opened, arguments)
         if inherited := opened.get("inherited_worker_route"):
             route = FlyDarwinRoute.from_extra(opening)
             if (inherited != {"instance": route.provider, "model": route.model}
@@ -451,6 +465,20 @@ def darwin_parent_start(db, receipt, effect, *, opened=None, current=False):
                 raise ValueError("The opened reviewers differ from the recorded Darwin route or transport")
         _require_scope_manifest(scope, receipt, effect, opened)
     return rows[1]["seq"]
+
+
+def _require_worker_tool_schema(scope, opened, arguments):
+    policy = scope.get("worker_tool_schema")
+    recorded = opened.get("worker_tool_schema", {})
+    if "member_tool_schema_eager" in arguments:
+        continued = len(continuation_records(opened))
+        choices = normalize_member_eager_tools(arguments["member_tool_schema_eager"], len(opened["items"]) - continued)
+        if any(choice is not None for choice in choices):
+            if policy is None or recorded != {**policy, "member_tool_schema_eager": [None] * continued + choices}:
+                raise ValueError("Swarm initial tools differ from the approved parent proposal")
+            return
+    if "member_tool_schema_eager" in recorded or (recorded and policy is not None and recorded != policy):
+        raise ValueError("Swarm worker tool policy differs from the recorded parent grant")
 
 
 def _require_scope_manifest(scope, receipt, effect, opened):

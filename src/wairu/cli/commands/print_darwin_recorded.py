@@ -13,8 +13,9 @@ from wairu.sessions.darwin_recording import DarwinRecording, snapshot_limits
 from wairu.sessions.darwin_response import recover_unpublished_darwin_response
 from wairu.sessions.darwin_terminal_verifier import resume_terminal_verifier, terminal_verifier_pending
 from wairu.sessions.darwin_verifier_job import restore_verifier_job
+from wairu.sessions.deferred_tools import without_worker_tool_schema_settings
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
-from wairu.sessions.journal import CoordinatorBusy
+from wairu.sessions.journal import CoordinatorBusy, contract_digest
 from wairu.sessions.trace import TraceRecorder
 from wairu.sessions.turn_pausing import DARWIN_PAUSE_FENCE, EXIT_HEADLESS_PAUSED, SHARED_DARWIN_PAUSE, pending_pause
 
@@ -47,7 +48,7 @@ async def resume_headless_darwin_pause(recording, stream):
 
 def run_recorded_darwin(
     recording, *, output_format, stream, trace_file, trace_context, trace_http, trace_http_bodies,
-    policy, authority, route_hint, retry_provider_at, keep_journal_open, options, verifier_supervision, provider_config=None,
+    policy, authority_fields, route_hint, retry_provider_at, keep_journal_open, options, verifier_supervision, provider_config=None,
     worker_trace=None, council_trace=None, question_policy=None, pause_policy=None,
 ):
     from wairu.cli.commands.print_cmd import _emit_headless, _run_headless, headless_council_capture, headless_worker_capture
@@ -80,9 +81,16 @@ def run_recorded_darwin(
                 trace_http_bodies=trace_http_bodies, agent_turn=True, darwin_timeline=True, turn_id=recording.writer.id,
             )
 
+    def tool_authority():
+        scope = recording.opening.get("swarm_scope") if resume else options.get("darwin_swarm_scope")
+        fields = authority_fields
+        if scope and scope.get("worker_tool_schema"):
+            fields = {**authority_fields, "plugins": without_worker_tool_schema_settings(authority_fields["plugins"])}
+        return contract_digest(fields)
+
     def validate_resume_route():
         opening = recording.opening
-        if opening["authority"] != authority:
+        if opening["authority"] != tool_authority():
             raise ValueError("The recorded Darwin tool authority changed. Restore the original profile to resume.")
         mode, tools = policy
         if ((mode != "default" and mode != opening["policy"][0])
@@ -180,7 +188,7 @@ def run_recorded_darwin(
                 **options, output_format=output_format, stream=stream, engine="darwin", recorder=recorder,
                 darwin_recording=recording,
                 darwin_opening={
-                    "policy": list(policy), "authority": authority, **verifier_supervision, **(pause_policy or {}),
+                    "policy": list(policy), "authority": tool_authority(), **verifier_supervision, **(pause_policy or {}),
                     **({"darwin_questions": question_policy} if question_policy is not None else {}),
                 },
             ))

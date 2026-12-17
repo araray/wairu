@@ -507,6 +507,7 @@ def print_command(
                           if swarm_retry is not None else None)
         swarm_scope = None
         if swarm:
+            from wairu.sessions.deferred_tools import worker_tool_schema_from_config
             from wairu.sessions.swarm_compaction import worker_compaction_policy
 
             worker_route = f"pool:{pool}" if pool else None
@@ -517,7 +518,9 @@ def print_command(
                     raise ValueError("Choose --model INSTANCE:MODEL or --pool for a budgeted swarm.")
                 worker_route = worker_grant(effective_provider, effective_model, None)
             compaction = worker_compaction_policy(wairu_config.get("swarm_compaction", {}))
-            swarm_scope = headless_swarm_scope(budget, worker_route, compaction=compaction)
+            worker_tool_schema = worker_tool_schema_from_config(wairu_config.get("subagents", {}))
+            swarm_scope = headless_swarm_scope(budget, worker_route, compaction=compaction,
+                                               worker_tool_schema=worker_tool_schema)
             validate_headless_swarm_scope(swarm_scope, budget, pool)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -829,10 +832,10 @@ def print_command(
             darwin_verifier = {key: value for key, value in (
                 ("command", require_check), ("timeout", check_timeout), ("output_tail_lines", check_tail_lines),
             ) if value is not None}
-        authority = contract_digest({
+        authority_fields = {
             "plugins": plugin_config, "hooks": hooks_section, "moderation": moderation_section,
             "persona": persona_tool_allow, "grimoire": grimoire_section,
-        })
+        }
         policy_tools = sorted(parse_allowed_tools(allowed_tools)) if allowed_tools is not None else None
         try:
             pause_policy = headless_pause_policy(darwin_section) if resume_turn is None else None
@@ -852,7 +855,7 @@ def print_command(
         return run_recorded_darwin(
             darwin_recording, output_format=output_format, stream=stream, trace_file=trace_file,
             trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
-            policy=(permission_mode, policy_tools), authority=authority, route_hint=(provider, model),
+            policy=(permission_mode, policy_tools), authority_fields=authority_fields, route_hint=(provider, model),
             verifier_supervision=verifier_supervision,
             question_policy=question_policy,
             pause_policy=pause_policy,
@@ -1079,6 +1082,11 @@ def print_command(
                 pinned_pool = pool if resume_turn is None else None
                 if receipts.headless_pool_scope:
                     pinned_pool = receipts.pool_name
+                binding_plugins = plugin_config
+                if swarm_scope and swarm_scope.get("worker_tool_schema"):
+                    from wairu.sessions.deferred_tools import without_worker_tool_schema_settings
+
+                    binding_plugins = without_worker_tool_schema_settings(plugin_config)
                 binding_fields = {
                     "provider": None if pinned_pool else effective_provider,
                     "model": None if pinned_pool else effective_model,
@@ -1086,7 +1094,7 @@ def print_command(
                     "tool_role": tool_role,
                     "hooks": wairu_config.get("hooks"),
                     "moderation": wairu_config.get("moderation"),
-                    "plugins": plugin_config,
+                    "plugins": binding_plugins,
                     "grimoire": grimoire_section,
                     "allowed_tools": sorted(parse_allowed_tools(allowed_tools)),
                     "permission_mode": permission_mode,

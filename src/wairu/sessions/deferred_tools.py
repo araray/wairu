@@ -76,6 +76,15 @@ def validate_worker_tool_schema(policy: object) -> None:
         raise ValueError("Invalid recorded Swarm tool schema budget")
 
 
+def without_worker_tool_schema_settings(settings: dict) -> dict:
+    """Project settings whose worker schema policy is already bound by a turn."""
+    subagents = settings.get("subagents")
+    if not isinstance(subagents, dict) or not TOOL_SCHEMA_FIELDS.intersection(subagents):
+        return settings
+    other = {key: value for key, value in subagents.items() if key not in TOOL_SCHEMA_FIELDS}
+    return {**settings, "subagents": other} if other else {key: value for key, value in settings.items() if key != "subagents"}
+
+
 def normalize_member_eager_tools(entries, count: int) -> list[list[str] | None]:
     if (not isinstance(entries, list) or not count or len(entries) != count
             or any(entry is not None and not valid_tool_names(entry) for entry in entries)):

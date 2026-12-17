@@ -10,7 +10,7 @@ import sqlite3
 import time
 import uuid
 from collections import Counter
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import asdict, replace
@@ -287,11 +287,13 @@ class LocalSwarm:
         worktree_catalog_digest=None,
         on_batch_receipt=None,
         on_worker_receipt=None,
+        recorded_parent: Callable[[], bool] | None = None,
     ) -> None:
         self.runtime = runtime
         self.worker_capture = worker_capture
         self._on_batch_receipt = on_batch_receipt
         self._on_worker_receipt = on_worker_receipt
+        self._recorded_parent = recorded_parent
         self._worker_compaction_config = worker_compaction_config or {}
         self._worker_darwin_config = worker_darwin_config or {}
         self._spec_config = spec_config or {}
@@ -309,6 +311,7 @@ class LocalSwarm:
         self._preset_routes: dict[str, WorkerRoute] = {}
         self.worktree_grants: tuple[str, ...] = ()
         self.required_edit_worktrees: tuple[str, ...] = ()
+        self._worker_tool_schema: dict = {}
         self.board_draft_checks: dict = {}
         self.foreground_draft_checks: dict = {}
         self.code_index: str | None = None
@@ -403,12 +406,19 @@ class LocalSwarm:
         worker_default: str | dict | None = None,
         code_index: str | None = None,
         member_timeout_seconds: int | None = None,
+        worker_tool_schema: dict | None = None,
     ) -> None:
         from wairu.sessions.swarm_compaction import worker_compaction_policy
         from wairu.sessions.swarm_task_proposals import SPEC_BOARD_TASKS
 
         if member_timeout_seconds is not None:
             check_member_timeout(member_timeout_seconds)
+        schema_policy = {}
+        if enabled and (guarded_streams or not (allow_peers or peer_group)):
+            if worker_tool_schema is not None:
+                schema_policy = worker_tool_schema
+            elif self._recorded_parent is not None and self._recorded_parent():
+                schema_policy = self._configured_worker_tool_schema()
         compaction = worker_compaction_policy(self._worker_compaction_config) if enabled else None
         if routes is not None:
             routes = [canonical_worker_route(route) for route in routes]
@@ -558,9 +568,22 @@ class LocalSwarm:
         self.foreground_draft_checks = deepcopy(foreground_draft_checks or {}) if enabled else {}
         self.code_index = code_index if enabled else None
         self._enabled_for = self.dispatcher.session_id if enabled else None
+        self._worker_tool_schema = deepcopy(schema_policy)
         self.allow_fork = enabled and allow_fork
         self._history = None
         properties = self._tool.parameters["properties"]
+        if self._worker_tool_schema:
+            properties["member_tool_schema_eager"] = {
+                "type": "array", "minItems": 1, "maxItems": MAX_MEMBERS,
+                "items": {"anyOf": [
+                    {"type": "array", "uniqueItems": True, "items": {"type": "string", "minLength": 1}},
+                    {"type": "null"},
+                ]},
+                "description": "Initial permitted Lite tools per fresh item or board task in order. "
+                               "Use null to inherit the profile or [] to start with tool discovery.",
+            }
+        else:
+            properties.pop("member_tool_schema_eager", None)
         description = _SWARM_DESCRIPTION
         if any("memory" in profile for profile in profiles.values()):
             description += (
@@ -987,6 +1010,7 @@ class LocalSwarm:
             "budget_id": self.budget_id, "routes": list(self.route_grants), "roles": list(self.role_grants),
             "guarded_streams": self.guarded_streams, "history": history,
             **({"member_timeout_seconds": self.member_timeout_seconds} if self.member_timeout_seconds is not None else {}),
+            **({"worker_tool_schema": deepcopy(self._worker_tool_schema)} if self._worker_tool_schema else {}),
             **({"code_index": self.code_index} if self.code_index else {}),
             **({"worker_preset": deepcopy(self.worker_preset),
                 "worker_preset_routes": [route.record() for route in self._preset_routes.values()]} if self.worker_preset else {}),
@@ -1008,7 +1032,7 @@ class LocalSwarm:
 
     def restore_recorded_scope(self, scope: dict) -> None:
         validate_swarm_scope(scope, self.dispatcher.session_id)
-        self.set_enabled(True, **{key: value for key, value in scope.items()
+        self.set_enabled(True, **{key: value for key, value in {"worker_tool_schema": {}, **scope}.items()
                                  if key not in {"history", "worker_compaction", "nested_compaction", "nested_peers",
                                                 "nested_peer_group", "nested_peer_wakes"}})
         self.worker_compaction = scope.get("worker_compaction")
@@ -1060,14 +1084,16 @@ class LocalSwarm:
                 items=arguments.get("items", _OMITTED), continuations=arguments.get("resume_agent_ids", _OMITTED),
                 fork=arguments.get("fork", False), worktrees=arguments.get("member_worktrees", _OMITTED),
             )
+            self._review_member_eager(arguments, len(prompts))
             checks = {key: self.board_draft_checks[key] for key in arguments.get("member_worktrees", ())
                       if key in self.board_draft_checks}
             return {**arguments, "board": binding["id"], "assignments": prompts,
                     **({"draft_checks": checks} if checks else {}),
                     **({"required_edit_worktrees": list(self.required_edit_worktrees)} if self.required_edit_worktrees else {})}
-        _review_inputs(arguments.get("description"), arguments.get("prompt_template"),
-                       arguments.get("items", _OMITTED), arguments.get("resume_agent_ids", _OMITTED),
-                       minimum=1)
+        items, _, _ = _review_inputs(arguments.get("description"), arguments.get("prompt_template"),
+                                     arguments.get("items", _OMITTED), arguments.get("resume_agent_ids", _OMITTED),
+                                     minimum=1)
+        self._review_member_eager(arguments, len(items))
         if self.required_edit_worktrees or self.foreground_draft_checks:
             return {
                 **arguments,
@@ -1075,6 +1101,16 @@ class LocalSwarm:
                 **({"draft_checks": deepcopy(self.foreground_draft_checks)} if self.foreground_draft_checks else {}),
             }
         return None
+
+    def _configured_worker_tool_schema(self) -> dict:
+        config = getattr(self.dispatcher._llmcore, "config", {}) or {}
+        return worker_tool_schema_from_config(config.get("wairu", {}).get("subagents", {}))
+
+    def _review_member_eager(self, arguments: dict, fresh_count: int) -> None:
+        if "member_tool_schema_eager" in arguments:
+            if not self._worker_tool_schema:
+                raise ValueError("Enable wairu.subagents.tool_schema_budget for per-worker initial tool choices")
+            normalize_member_eager_tools(arguments["member_tool_schema_eager"], fresh_count)
 
     def review_worker_routes(self, arguments: dict[str, Any], step: dict | None) -> tuple[list[dict], str] | None:
         """Resolve the destinations shown in a direct, unguarded Swarm approval."""
@@ -1580,6 +1616,7 @@ class LocalSwarm:
         member_required_reads: list | None = None,
         member_required_findings: list | None = None,
         board_tasks: object = _OMITTED,
+        member_tool_schema_eager: object = _OMITTED,
         *,
         _wake_request: str | None = None,
         _parent_effect: dict | None = None,
@@ -1649,6 +1686,11 @@ class LocalSwarm:
             )
             if _operator_submission and _operator_submission.member_tool_schema_eager is not None:
                 member_eager = normalize_member_eager_tools(_operator_submission.member_tool_schema_eager, len(items))
+            if member_tool_schema_eager is not _OMITTED:
+                if (not _parent_effect or not self._worker_tool_schema
+                        or _operator_submission or workflow_review or goal_round or nested_parent):
+                    raise ValueError("Per-worker initial tool choices require an approved recorded Swarm call")
+                member_eager = normalize_member_eager_tools(member_tool_schema_eager, len(items))
             if member_required_reads is not None or (_operator_submission and _operator_submission.requires_reads):
                 from wairu.sessions.swarm_evidence import validate_required_reads
 
@@ -1956,8 +1998,7 @@ class LocalSwarm:
                 engine_names.extend(fresh_engines or [None] * (len(items) - len(sources)))
                 worker_tool_schema = {}
                 if (guarded or worker_store) and any(name != "darwin" for name in engine_names):
-                    config = getattr(self.dispatcher._llmcore, "config", {}) or {}
-                    worker_tool_schema = worker_tool_schema_from_config(config.get("wairu", {}).get("subagents", {}))
+                    worker_tool_schema = dict(self._worker_tool_schema or self._configured_worker_tool_schema())
                 if any(entry is not None for entry in member_eager):
                     if not worker_tool_schema:
                         raise ValueError("Set wairu.subagents.tool_schema_budget for recorded Lite initial tool choices")

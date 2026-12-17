@@ -1499,7 +1499,7 @@ next_main()
             assert len(script.requests) == 3 * len(workers)
 
 
-@pytest.mark.parametrize("surface", ["manifest", "inline"])
+@pytest.mark.parametrize("surface", ["manifest", "inline", "agent"])
 def test_swarm_member_initial_tools_keep_their_scope_and_batch_binding(tmp_path, surface):
     from benchmarks import replacement as fixture
     from tests.integration.test_repl_route_picker import Script
@@ -1513,10 +1513,25 @@ def test_swarm_member_initial_tools_keep_their_scope_and_batch_binding(tmp_path,
 
     class Review(Script):
         def answer(self, body):
-            history = json.dumps(body["messages"])
+            messages = body["messages"]
+            names = {item["function"]["name"] for item in body["tools"]}
+            if "agent_swarm" in names:
+                if batch := fixture.native_feedback(messages, "reviews"):
+                    assert batch[0] == ("call", "agent_swarm")
+                    assert "Reviewed the recorded observation" in batch[-1][1]
+                    return "All four reviews delivered."
+                schema = next(item["function"]["parameters"] for item in body["tools"]
+                              if item["function"]["name"] == "agent_swarm")
+                assert "member_tool_schema_eager" in schema["properties"]
+                proposal = {"description": "Read observations", "prompt_template": "{{item}}", "items": tasks}
+                invalid = fixture.native_feedback(messages, "wrong_count")
+                if not invalid:
+                    return "wrong_count", "agent_swarm", {**proposal, "member_tool_schema_eager": [["read_file"]]}
+                assert "per assignment in member_tool_schema_eager" in invalid[-1][1]
+                return "reviews", "agent_swarm", {**proposal, "member_tool_schema_eager": preferences}
+            history = json.dumps(messages)
             [index] = [n for n, task in enumerate(tasks) if task in history]
             reader = expected_tools[index]
-            names = {item["function"]["name"] for item in body["tools"]}
             if feedback := fixture.native_feedback(body["messages"], "file"):
                 assert names == {"find_tools", reader}
                 assert feedback[0] == ("call", reader) and "Verified observation." in feedback[-1][1]
@@ -1557,7 +1572,25 @@ next_main()
             assert not expired, error.decode()
             return code, output, error.decode()
 
-        if surface == "manifest":
+        if surface == "agent":
+            from tests.integration.test_recorded_swarm_parent import FAULT_HOST
+
+            parent_args = [*flags[:2], "--output-format", "jsonl", "--allowed-tools", "agent_swarm", "--engine", "lite"]
+            env["WAIRU_SWARM_TEST_CUT"] = "slot"
+            code, _, error = invoke(sys.executable, [
+                "-c", FAULT_HOST, *parent_args, "--model", model, "--swarm", "-p", "Collect four independent reviews.",
+            ])
+            assert code == -signal.SIGKILL and len(script.requests) == 2 and not script.failures, (code, error, script.failures)
+            saved = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            assert not saved.streams(str(workspace), "swarm")
+            [parent] = saved.streams(str(workspace), "coding")
+            events = list(saved.replay(str(workspace), "coding", parent["id"]))
+            assert events[0]["body"]["swarm_scope"]["worker_tool_schema"]["tool_schema_budget"] == 1200
+            assert [row["body"]["call_id"] for row in events if row["kind"] == "effect.started"] == ["reviews"]
+            profile.write_text(base + 'tool_schema_budget=0\n')
+            code, output, error = invoke(entry, [*parent_args, "--resume-turn", parent["id"]])
+            assert code == 0 and b"All four reviews delivered." in output, (error, output, script.failures)
+        elif surface == "manifest":
             manifest = tmp_path / "assignments.json"
             manifest.write_text(json.dumps({"description": "Read observations", "prompt_template": "{{item}}",
                                             "items": tasks, "model": model, "member_tool_schema_eager": preferences}))
@@ -1579,7 +1612,8 @@ next_main()
             profile.write_text(base + 'tool_schema_budget=0\n')
             code, _, error = invoke(entry, [*flags[:2], "swarm", "resume", batch["id"], "--generation", "1"])
             assert code == 0, (error, script.failures)
-        assert [len([row for row in script.requests if task in json.dumps(row["body"]["messages"])])
+        assert [len([row for row in script.requests if task in json.dumps(row["body"]["messages"])
+                     and not any(tool["function"]["name"] == "agent_swarm" for tool in row["body"].get("tools", ()))])
                 for task in tasks] == [2, 2, 2, 3]
         assert not script.failures
         roster = read_swarm(journal, str(workspace), batch["id"])
