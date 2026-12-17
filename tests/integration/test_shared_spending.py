@@ -5223,9 +5223,10 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
         import sys
         from tests.unit import test_avui_app
 
+        terminal_entry = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
         read_command = f"/council reads {batch} --member 1".encode()
         test_avui_app.run_terminal_case(
-            [sys.executable, "-c", "from wairu.cli.main import main; main()", "--config", str(config),
+            [*terminal_entry, "--config", str(config),
              "run", "--tui-backend", "avui", "--engine", "lite", "--provider", "deepseek", "--model", "deepseek-fixture"],
             {**os.environ, "TERM": "xterm-256color"},
             [(b"Enter sends", read_command), (seen["kimi-fixture"]["id"][:8].encode(), b"/quit")],
@@ -5277,8 +5278,8 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
         from tests.integration.test_companion_socket import local_host
 
         test_avui_app.run_terminal_case(
-            [sys.executable, test_avui_app.__file__, "--config", str(config),
-             "run", "--tui-backend", "avui", "--engine", "lite", "--provider", "fixture", "--model", "model"],
+            [*terminal_entry, "--config", str(config),
+             "run", "--tui-backend", "avui", "--engine", "lite", "--provider", "deepseek", "--model", "deepseek-fixture"],
             {**os.environ, "TERM": "xterm-256color"},
             [(b"Enter sends", f"/swarm watch {batch}\r".encode()), (b"Generation 1", b"\x1b[Bl"),
              (f"#{read['sequence']} · kimi-fixture".encode(), b"\r"),
@@ -5295,7 +5296,7 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
                 endpoint = Path(directory) / "host.sock"
                 with local_host(config.parent, config.parent, endpoint, "--read-only"):
                     test_avui_app.run_terminal_case(
-                        [sys.executable, test_avui_app.__file__, "swarm", "attach", batch, "--socket", str(endpoint)],
+                        [*terminal_entry, "swarm", "attach", batch, "--socket", str(endpoint)],
                         {**os.environ, "HOME": str(observer), "TERM": "xterm-256color"},
                         [(b"roster verified", b"\x1b[Bl"), (f"#{read['sequence']} · kimi-fixture".encode(), b"\r"),
                          (b"Verified native read", b"\x1b"), (b"Read-only roster", b"\x11")],
@@ -5399,7 +5400,7 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
     assert historical_passage["status"] == "verified_sealed_passage" and historical_passage["lines"] == exact_rows
     if coding_loop and importlib.util.find_spec("avui"):
         test_avui_app.run_terminal_case(
-            [sys.executable, test_avui_app.__file__, *base, "inspect", identifier, "--recorded", "--round", "1", *selection[:4]],
+            [*terminal_entry, *base, "inspect", identifier, "--recorded", "--round", "1", *selection[:4]],
             {**os.environ, "TERM": "xterm-256color"},
             [(b"Linked finding", b"\x1b[F\x1b[A\r"), (b"Verified from the sealed passage", b"\x1b"),
              (b"Close evidence", b"\x1b[F\r")], cwd=config.parent, dimensions=(31, 115), line_input=False,
@@ -5437,6 +5438,7 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
         down = b"\x1b[B"
         selected_read = seen["deepseek-fixture"]
         position = [row["id"] for row in rows].index(selected_read["id"])
+        # This invocation uses the terminal fixture's synthetic voting provider.
         test_avui_app.run_terminal_case(
             [sys.executable, test_avui_app.__file__, "--config", str(config),
              "run", "--tui-backend", "avui", "--engine", "lite", "--provider", "fixture", "--model", "model"],
