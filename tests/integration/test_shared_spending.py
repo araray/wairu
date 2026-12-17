@@ -5225,8 +5225,8 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
 
         read_command = f"/council reads {batch} --member 1".encode()
         test_avui_app.run_terminal_case(
-            [sys.executable, test_avui_app.__file__, "--config", str(config),
-             "run", "--tui-backend", "avui", "--engine", "lite", "--provider", "fixture", "--model", "model"],
+            [sys.executable, "-c", "from wairu.cli.main import main; main()", "--config", str(config),
+             "run", "--tui-backend", "avui", "--engine", "lite", "--provider", "deepseek", "--model", "deepseek-fixture"],
             {**os.environ, "TERM": "xterm-256color"},
             [(b"Enter sends", read_command), (seen["kimi-fixture"]["id"][:8].encode(), b"/quit")],
             cwd=config.parent, dimensions=(24, 80),
