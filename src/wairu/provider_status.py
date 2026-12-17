@@ -10,6 +10,8 @@ from wairu.credentials import (
     CredentialError,
     ProviderStartupError,
     format_missing_provider_credential,
+    provider_adapter_class,
+    provider_adapter_names,
     provider_credential_env,
     provider_dependency_failure,
     provider_dependency_issue,
@@ -88,7 +90,7 @@ def provider_startup_issue(session, provider: str | None, failure: BaseException
     if diagnostic := llmcore_startup_diagnostic(failure):
         return diagnostic["detail"]
     try:
-        from llmcore.providers.manager import PROVIDER_MAP
+        adapter_names = provider_adapter_names()
     except ImportError:
         return "Could not load llmcore. Check the Wairu installation."
 
@@ -101,7 +103,7 @@ def provider_startup_issue(session, provider: str | None, failure: BaseException
         return f"Could not read the configuration for {name}. {status_hint}"
     if settings is None:
         return f"Provider instance {name} is missing from this profile. Use /provider to choose one."
-    if settings["adapter"] not in PROVIDER_MAP:
+    if settings["adapter"] not in adapter_names:
         return f"Provider instance {name} uses an unsupported adapter. {status_hint}"
     source = settings["credential"]
     if source in NEEDS_PROVIDER_KEY:
@@ -165,10 +167,9 @@ def _model_card(name, adapter, model, adapter_class):
 
 def provider_status(config_path=None, *, session=None, instance: str | None = None) -> dict:
     """Read configured settings, keyring metadata and any existing client inventory."""
-    from llmcore.providers.manager import PROVIDER_MAP
-
     from wairu.config.resolver import resolve_config
 
+    adapter_names = set(provider_adapter_names())
     if instance is not None:
         name = provider_instance_name(instance)
         if name is None:
@@ -205,15 +206,15 @@ def provider_status(config_path=None, *, session=None, instance: str | None = No
     if selected and selected["provider"] != "pool":
         names.add(selected["provider"])
     if instance is not None:
-        if instance not in names and instance not in PROVIDER_MAP and config_error is None:
+        if instance not in names and instance not in adapter_names and config_error is None:
             raise ValueError("Provider instance is unavailable in the local inventory.")
         names = {instance}
 
     rows = []
     for name in sorted(names):
         settings = configured.get(name, {})
-        adapter = settings.get("adapter", name if name in PROVIDER_MAP else None)
-        adapter_class = PROVIDER_MAP.get(adapter)
+        adapter = settings.get("adapter", name if name in adapter_names else None)
+        adapter_class = provider_adapter_class(adapter)
         default_model = _model_id(settings.get("default_model"))
         model = default_model
         for route in (configured_default, selected):

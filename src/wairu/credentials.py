@@ -183,9 +183,23 @@ def _origin(url: str) -> str:
         raise CredentialError("This provider needs an HTTPS address or an HTTP loopback address without URL credentials.") from None
 
 
-def _binding(instance: str, provider_type: str, settings: Mapping[str, Any]) -> _Binding:
-    from llmcore.providers.manager import PROVIDER_MAP
+def provider_adapter_names() -> tuple[str, ...]:
+    """Read adapter names from the current llmcore registry."""
+    from llmcore.providers import manager
 
+    names = getattr(manager, "provider_type_names", None)
+    return names() if names is not None else tuple(manager.PROVIDER_MAP)
+
+
+def provider_adapter_class(name: str | None) -> type | None:
+    """Load the requested adapter when its class supplies model metadata."""
+    from llmcore.providers import manager
+
+    resolve = getattr(manager, "get_provider_type", None)
+    return resolve(name) if resolve is not None else manager.PROVIDER_MAP.get(name)
+
+
+def _binding(instance: str, provider_type: str, settings: Mapping[str, Any]) -> _Binding:
     kind = _ALIASES.get(provider_type, provider_type)
     if kind == "openai" and instance in _OPENAI_COMPATIBLE:
         kind = instance
@@ -228,7 +242,8 @@ def _binding(instance: str, provider_type: str, settings: Mapping[str, Any]) -> 
     fallback = settings.get("api_key_env_var")
     if isinstance(fallback, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", fallback):
         env_names = (fallback,) if kind in _OPENAI_COMPATIBLE else (fallback, *env_names)
-    elif not managed_compatible and instance != provider_type and instance not in PROVIDER_MAP and "-" not in instance:
+    elif (not managed_compatible and instance != provider_type and "-" not in instance
+          and instance not in provider_adapter_names()):
         env_names = (instance.upper() + "_API_KEY", *env_names)
     digest = hashlib.sha256(json.dumps([instance, provider_type, urls]).encode()).hexdigest()
     return _Binding(instance, provider_type, digest, origins, tuple(dict.fromkeys(env_names)))
@@ -504,11 +519,10 @@ def provider_command_environment(client: Any = None, *, key_names: Iterable[str]
 
 
 def _provider_settings(session: Any, *, config=None, load_dotenv_file=True) -> dict[str, dict[str, Any]]:
-    from llmcore.providers.manager import PROVIDER_MAP
-
+    adapter_names = set(provider_adapter_names())
     effective = _load_provider_config(session, load_dotenv_file=load_dotenv_file) if config is None else config
     return {name: settings for name, settings in _provider_entries(effective).items()
-            if settings["type"] in PROVIDER_MAP}
+            if settings["type"] in adapter_names}
 
 
 def _managed_gateway(settings):
@@ -540,8 +554,7 @@ def pending_gateway_changes(session, *, client=None, instance=None) -> dict[str,
     active = getattr(client, "config", None)
     if active is None:
         return {}
-    from llmcore.providers.manager import PROVIDER_MAP
-
+    adapter_names = set(provider_adapter_names())
     current = _provider_entries(active)
     saved = _provider_entries(_load_provider_config(session))
 
@@ -550,7 +563,7 @@ def pending_gateway_changes(session, *, client=None, instance=None) -> dict[str,
         entries = (current.get(name), saved.get(name))
         return any(
             _managed_gateway(settings)
-            or (isinstance(settings, Mapping) and settings.get("type") in PROVIDER_MAP)
+            or (isinstance(settings, Mapping) and settings.get("type") in adapter_names)
             for settings in entries
         )
 
@@ -561,11 +574,10 @@ def pending_gateway_changes(session, *, client=None, instance=None) -> dict[str,
 
 def provider_inventory(session: Any, *, instance: str | None = None, config=None) -> dict[str, dict[str, Any]]:
     """Read provider definitions and keyring metadata without returning private configuration."""
-    from llmcore.providers.manager import PROVIDER_MAP
-
+    adapter_names = set(provider_adapter_names())
     entries = _provider_entries(_load_provider_config(session) if config is None else config)
     known = {name: settings for name, settings in entries.items()
-             if settings["type"] in PROVIDER_MAP and (instance is None or instance == name)}
+             if settings["type"] in adapter_names and (instance is None or instance == name)}
     sources, _ = _credential_rows(known, _system_keyring(), getattr(session, "_session_provider_keys", None))
     live = getattr(getattr(session, "_llmcore", None), "config", None)
     active = _provider_entries(live) if live is not None else {}

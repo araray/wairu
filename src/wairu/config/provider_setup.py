@@ -14,7 +14,7 @@ from pathlib import Path
 
 from wairu.config import get_user_config_path
 from wairu.config.profile_write import update_profile
-from wairu.credentials import CredentialError, _origin, configured_openrouter_endpoint
+from wairu.credentials import CredentialError, _origin, configured_openrouter_endpoint, provider_adapter_names
 from wairu.repl.model_catalog import MODEL_ID
 
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
@@ -286,11 +286,9 @@ def _write_profile(config_path, transform):
 
 
 def _write_new_provider(config_path, name, settings, occupied):
-    from llmcore.providers.manager import PROVIDER_MAP
-
     def add(logical, original):
         existing, effective = _provider_tables(logical, original)
-        if name in {instance.casefold() for instance in (*occupied, *existing, *effective, *PROVIDER_MAP)}:
+        if name in {instance.casefold() for instance in (*occupied, *existing, *effective, *provider_adapter_names())}:
             raise ValueError("That provider name already exists. Choose a new name.")
         return _update_table(original, name, settings)
 
@@ -364,11 +362,9 @@ def _managed_gateway(existing, name):
 
 
 def _remove_provider(config_path, name):
-    from llmcore.providers.manager import PROVIDER_MAP
-
     def remove(logical, original):
         existing, _ = _provider_tables(logical, original)
-        if name in PROVIDER_MAP:
+        if name in provider_adapter_names():
             raise ValueError("Choose a gateway created with /provider add or a named OpenRouter endpoint profile.")
         settings = existing.get(name)
         if not isinstance(settings, Mapping) or not configured_openrouter_endpoint(settings):
