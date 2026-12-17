@@ -476,22 +476,28 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             with tty("operator-inline", "--resume-turn", turn, *trace_workers,
                      fault="mixed-admitted" if mixed_crash else None) as peer:
                 peer.terminal(b"swarm_pending")
-                peer.send(b"/swarm recover 00000000000000000000000000000000 --generation 1\r")
+
+                def operate(command):
+                    # Each operator action has a bounded wait, separate from CLI inspections.
+                    peer.deadline = time.monotonic() + timeout
+                    peer.send(command)
+
+                operate(b"/swarm recover 00000000000000000000000000000000 --generation 1\r")
                 peer.terminal(b"Choose the batch and generation")
                 stale = retry_generation + 1
-                peer.send(f"/swarm recover {batch} --generation {stale} --retry-unknown\r".encode())
+                operate(f"/swarm recover {batch} --generation {stale} --retry-unknown\r".encode())
                 peer.terminal(f"Stale generation {stale}".encode())
-                peer.send(f"/swarm recover {batch} --generation {retry_generation} --member 2 --member 3\r".encode())
+                operate(f"/swarm recover {batch} --generation {retry_generation} --member 2 --member 3\r".encode())
                 peer.terminal(b"Ineligible swarm members")
                 assert len(script.requests) == requests_at_death
                 assert cli("swarm", "status", batch)["generation"] == retry_generation
                 if cut == "partial-inline":
-                    peer.send(f"/swarm recover {batch} --generation {retry_generation} --at 1 "
-                              "--member 2 --member 3 --retry-unknown\r".encode())
+                    operate(f"/swarm recover {batch} --generation {retry_generation} --at 1 "
+                            "--member 2 --member 3 --retry-unknown\r".encode())
                     peer.terminal(b"The reviewed roster has changed")
                     assert len(script.requests) == requests_at_death
                     assert cli("swarm", "status", batch)["generation"] == retry_generation
-                    peer.send(f"/swarm watch {batch}\r".encode())
+                    operate(f"/swarm watch {batch}\r".encode())
                     peer.terminal(b"r Retry workers")
                     peer.send(b"\x1b[B\x1b[B \x1b[B ")
                     peer.read("the marked worker selection")
@@ -500,11 +506,11 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                                          b"Save or clear the chat draft", b"Finish the active turn",
                                          b"Worker retry staged") == b"Enter may incur another charge"
                     assert len(script.requests) == requests_at_death
-                    peer.send(b"\r")
+                    operate(b"\r")
                 elif mixed:
-                    peer.send(f"/swarm recover {batch} --generation {retry_generation} --member 3 --retry-unknown\r".encode())
+                    operate(f"/swarm recover {batch} --generation {retry_generation} --member 3 --retry-unknown\r".encode())
                 else:
-                    peer.send(f"/swarm recover {batch} --generation {retry_generation} --member 2 --member 3 --retry-unknown\r".encode())
+                    operate(f"/swarm recover {batch} --generation {retry_generation} --member 2 --member 3 --retry-unknown\r".encode())
                 if mixed:
                     peer.terminal(b"Member 3: worker_source_changed")
                     refused = cli("swarm", "status", batch)
@@ -524,14 +530,14 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     assert choice["action"] == "mixed" and choice["members"] == [2, 3]
                     assert choice["restart_members"] == [3] and "--restart-member 3" in choice["command"]
                     assert len(script.requests) == requests_at_death
-                    peer.send(f"/swarm watch {batch}\r".encode())
+                    operate(f"/swarm watch {batch}\r".encode())
                     peer.terminal(b"r Retry workers")
                     peer.send(b"\x1b[B\x1b[B \x1b[B ")
                     peer.read("the marked worker selection")
                     peer.send(b"r")
                     peer.terminal(b"Mixed recovery staged")
                     assert len(script.requests) == requests_at_death
-                    peer.send(b"\r")
+                    operate(b"\r")
                 if mixed_crash:
                     assert peer.process.wait(timeout=timeout) == -signal.SIGKILL
                 else:
@@ -540,7 +546,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                         assert cli("turn", "show", turn)["closed"]
                     else:
                         peer.terminal(b"turn 1")
-                        peer.send(b"/swarm status\r")
+                        operate(b"/swarm status\r")
                         peer.terminal(b"Local swarm off.")
             if mixed_crash:
                 assert len(script.requests) == requests_at_death
