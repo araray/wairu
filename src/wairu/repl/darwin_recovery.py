@@ -277,11 +277,15 @@ async def start_recorded_darwin(
     if questions or background_questions:
         if not all(getattr(cycle, flag, False) is True for flag in ("supports_act_resume", "supports_native_decision_resume")):
             raise ValueError("The installed llmcore cannot reopen a recorded Darwin question.")
+        exact_feedback = cfg.get("repl_exact_question_feedback", True)
+        if type(exact_feedback) is not bool:
+            raise ValueError("[wairu.darwin].repl_exact_question_feedback must be a boolean.")
         question_policy = validate_question_policy({
             "version": 1, "shared": cfg.get("repl_share_questions", False),
             "poll_seconds": cfg.get("repl_question_poll_seconds", DEFAULT_QUESTION_POLL_SECONDS),
             **({"background": True} if background_questions else {}),
             **({"blocking": False} if not questions else {}),
+            **({"exact_feedback": True} if exact_feedback else {}),
         })
     if read_bytes := read_observation_limit(cfg):
         if getattr(cycle, "supports_observe_resume", False) is not True:
@@ -776,9 +780,11 @@ async def _drive(session, manager, recording, route, check) -> str:
             if name := _register_repl_tool(session, manager, definition):
                 admitted_tools.add(name)
         question_tools = []
-        if opening.get(DARWIN_QUESTION_POLICY):
+        question_host = None
+        if question_policy := opening.get(DARWIN_QUESTION_POLICY):
+            question_host = DarwinQuestions(recording, session._prompt_recorded_question)
             registered_names = {tool.name for tool in tools}
-            for definition in DarwinQuestions(recording, session._prompt_recorded_question).definitions():
+            for definition in question_host.definitions():
                 if definition.name in registered_names:
                     raise ValueError("A plugin conflicts with an admitted Darwin question tool.")
                 if name := _register_repl_tool(session, manager, definition, operator_interaction=True):
@@ -823,6 +829,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                     verifier_post_hook=getattr(session._hook_runner, "has_post_tool", False),
                     coordination_tools=reviewed_coordination, recovered_coordination=recovered_coordination,
                     hook_runner=session._hook_runner, editor_handoff=handoff, question_tools=tuple(question_tools),
+                    question_feedback=question_host if question_policy and question_policy.get("exact_feedback") else None,
                 ),
                 **{key: opening["options"][key]
                    for key in ("skip_validation", "max_iterations", "synthesis_on_progress_stall")},

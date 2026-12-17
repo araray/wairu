@@ -21,6 +21,7 @@ from wairu.host.protocol import HostError
 from wairu.sessions.darwin_recording import DARWIN_RECORDING
 from wairu.sessions.journal import SessionJournal, UninitializedJournal
 
+LONG_OPERATOR_ANSWER = "PRIVATE-FULL-ANSWER " + "A" * 3880 + " FULL-ANSWER-TAIL"
 
 @pytest.mark.parametrize("mode", ["live-choice", "offline-form", "offline-expiry"])
 def test_headless_darwin_answers_its_original_question(tmp_path, mode):
@@ -202,7 +203,7 @@ def test_headless_darwin_requires_opt_in_for_questions(tmp_path):
         assert not provider.failures
 
 
-@pytest.mark.parametrize("mode", ["choice", "form", "expiry", "mixed-choice", "mixed-form"])
+@pytest.mark.parametrize("mode", ["choice", "form", "expiry", "mixed-choice", "mixed-form", "long-form", "guarded-long-form"])
 def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monkeypatch, mode):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -213,6 +214,8 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
     launcher = str(Path(sys.executable).with_name("wairu"))
     form, expiry = mode.endswith("form"), mode == "expiry"
     mixed = mode.startswith("mixed-")
+    long_form = mode.endswith("long-form")
+    guarded = mode == "guarded-long-form"
     tool = "ask_user_questions" if form else "ask_user_question"
     question = "Which delivery road should be used?"
     item = {"question": question, "choices": [{"id": "north", "label": "North route"}, {"id": "south", "label": "South route"}]}
@@ -221,7 +224,8 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
     proposal = {"questions": [{"id": "route", **item}, second]} if form else item
     if expiry:
         proposal = {**proposal, "timeout_seconds": 5}
-    answer = {"answers": [{"id": "route", "answer": selection}, {"id": "label", "answer": {"text": "PARCEL-FIXTURE"}}]} if form else selection
+    note = LONG_OPERATOR_ANSWER if long_form else "PARCEL-FIXTURE"
+    answer = {"answers": [{"id": "route", "answer": selection}, {"id": "label", "answer": {"text": note}}]} if form else selection
     provider = Script()
     proposed, observations = [], []
 
@@ -235,10 +239,13 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
             return "operator-choice", tool, proposal
         assert ("expired" if expiry else "north") in messages
         if form:
-            assert "PARCEL-FIXTURE" in messages
-        observations.append(True)
+            assert note in messages, "The Darwin continuation lost operator answer text"
+        if long_form:
+            assert messages.count(note) == 1
         if "You are a reflective AI agent" in messages:
+            observations.append("reflection")
             return "STEP_COMPLETED: yes\nPROGRESS: 0.5"
+        observations.append("decision")
         return "Final Answer: The recorded answer was used."
 
     provider.answer = reply
@@ -250,6 +257,10 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
             assert client.hello["darwin_questions"] == 1
             request = await client.pending_question(turn_id, form=form)
             assert request["call_id"] == tool
+            if long_form:
+                assert request["iteration"] == 1 and request["native_call_id"] == "operator-choice"
+            if mode == "form":
+                assert "native_call_id" not in request
             address = (turn_id, request["question_id"])
             command = uuid4().hex
             if mixed:
@@ -276,11 +287,11 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
                 await client.answer_question(*address, command, at=request["at"],
                                              answer={"choice_id": "invalid"}, form=form)
 
-        if form or mixed:
+        if (form or mixed) and not long_form:
             await asyncio.to_thread(submit, request["question_id"][:12])
 
         async with ready_socket(hosts[-1], sock, workspace) as client:
-            if form or mixed:
+            if (form or mixed) and not long_form:
                 receipt = await client.read_question(*address, form=form)
                 command = receipt["command_id"]
             args = dict(turn_id=turn_id, question_id=request["question_id"], at=request["at"], command_id=command, answer=answer)
@@ -310,9 +321,12 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
         if "PYTHONPATH" in os.environ:
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         profile.write_text(profile.read_text() + "repl_record_turns = true\nrepl_questions = true\nrepl_share_questions = true\n")
+        if long_form:
+            profile.write_text(profile.read_text().replace('mode = "on_failure"', 'mode = "always"'))
+        if mode == "form":
+            profile.write_text(profile.read_text() + "repl_exact_question_feedback = false\n")
         if mixed:
             from tests.unit.test_session_history import add_turn
-            from wairu.sessions.journal import SessionJournal
 
             viewer_home = tmp_path / "viewer-home"
             viewer_home.mkdir()
@@ -327,6 +341,13 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
                                workspace=str(tmp_path))
         options = [launcher, "--config", str(profile), "run", "--engine", "darwin", "--tui-backend", "avui",
                    "--session", "question-owner"]
+        if guarded:
+            from wairu.sessions.spending import BudgetLedger
+
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            ledger = BudgetLedger(journal, str(workspace))
+            budget = ledger.create(1_000_000_000, 256)
+            options += ["--model", f"deepseek:{replacement.MODEL}", "--budget", budget]
         with Peer(options, env, workspace, 120, tmp_path / "original.log") as owner:
             owner.terminal(b"Enter sends")
             owner.send(b"Ask me about the delivery before reporting.\r")
@@ -385,9 +406,39 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
 
             address = asyncio.run(settle(hosts, turn["id"], submit))
             assert len(provider.requests) == 2
-            with Peer(options, env, workspace, 120, tmp_path / "resumed.log") as owner:
-                owner.terminal(b"Enter sends")
-                owner.send(b"/resume-turn\r")
+            if long_form:
+                profile.write_text(profile.read_text() + "repl_exact_question_feedback = false\n")
+            reopen = options
+            if guarded:
+                from tests.integration.test_repl_darwin_spending import wait_for
+
+                reopen = [launcher, "--config", str(profile), "run", "--tui-backend", "avui", "--resume-turn", turn["id"]]
+                retained = tmp_path / "reflection-reply-retained"
+                cut_after_reflection = [sys.executable, "-c", f"""
+from pathlib import Path
+from threading import Event
+from wairu.cli.main import main
+from wairu.sessions.darwin_parent_spending import DarwinParentSpending
+
+save = DarwinParentSpending._save
+
+def save_then_hold(self, binding, key, proof):
+    save(self, binding, key, proof)
+    if binding["phase"] == "reflect":
+        Path({str(retained)!r}).touch()
+        Event().wait()
+
+DarwinParentSpending._save = save_then_hold
+main()
+"""]
+                with Peer([*cut_after_reflection, *reopen[1:]], env, workspace, 120, tmp_path / "reflect.log") as owner:
+                    wait_for(owner, retained.exists)
+                    assert len(provider.requests) == 3
+                    owner.kill()
+            with Peer(reopen, env, workspace, 120, tmp_path / "resumed.log") as owner:
+                if not guarded:
+                    owner.terminal(b"Enter sends")
+                    owner.send(b"/resume-turn\r")
                 assert owner.terminal(b"The recorded answer was used.", question.encode()) == b"The recorded answer was used."
             if expiry:
                 async def check_expiry():
@@ -396,10 +447,17 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
 
                 asyncio.run(check_expiry())
         assert proposed == [tool] and observations and not provider.failures
+        if long_form:
+            assert observations == ["reflection", "decision"]
+            assert LONG_OPERATOR_ANSWER not in (tmp_path / "resumed.log").read_text(errors="replace")
+        if guarded:
+            attempts = ledger.status(budget, attempts=True)["attempts"]
+            assert len(attempts) == len(provider.requests) == 4
+            assert all(attempt["state"] == "settled" for attempt in attempts)
 
 
-@pytest.mark.parametrize("native_form", [True, False], ids=("elicitation", "reopened-composer"))
-async def test_acp_darwin_answers_one_private_question(tmp_path, native_form):
+@pytest.mark.parametrize("surface", ["elicitation", "reopened-composer", "reopened-long-answer", "elicitation-long-answer"])
+async def test_acp_darwin_answers_one_private_question(tmp_path, surface):
     acp = pytest.importorskip("acp")
     from tests.integration.test_acp_recorded import EditorClient, _initialize, _prompt
     from wairu.host.client import connect_host
@@ -409,6 +467,10 @@ async def test_acp_darwin_answers_one_private_question(tmp_path, native_form):
     launcher = str(Path(sys.executable).with_name("wairu"))
     provider = Script()
     question = "Which private delivery road should be used?"
+    native_form = surface.startswith("elicitation")
+    long_answer = surface.endswith("long-answer")
+    spec = ({"allow_text": True} if long_answer else
+            {"choices": [{"id": "north", "label": "Northern route"}, {"id": "south", "label": "Southern route"}]})
     proposals = []
 
     def reply(body):
@@ -417,10 +479,11 @@ async def test_acp_darwin_answers_one_private_question(tmp_path, native_form):
             return "1. Ask for the route.\n2. Confirm the supplied answer."
         if not proposals:
             proposals.append(True)
-            return ("operator-route", "ask_user_question", {"question": question,
-                    "choices": [{"id": "north", "label": "Northern route"}, {"id": "south", "label": "Southern route"}]})
-        assert "choice_id" in messages
-        assert "north" in messages
+            return ("operator-route", "ask_user_question", {"question": question, **spec})
+        if long_answer:
+            assert messages.count(LONG_OPERATOR_ANSWER) == 1, "The Darwin continuation lost operator answer text"
+        else:
+            assert "choice_id" in messages and "north" in messages
         if "You are a reflective AI agent" in messages:
             return "STEP_COMPLETED: yes\nPROGRESS: 0.5"
         return "Final Answer: The private answer was used."
@@ -437,7 +500,8 @@ async def test_acp_darwin_answers_one_private_question(tmp_path, native_form):
         def launch(editor):
             return acp.spawn_agent_process(editor, *command, cwd=workspace, env=env, use_unstable_protocol=True)
 
-        editor = EditorClient(workspace, form_reply={"action": "accept", "content": {"q1": "north"}})
+        fields = {"q1_text": LONG_OPERATOR_ANSWER} if long_answer else {"q1": "north"}
+        editor = EditorClient(workspace, form_reply={"action": "accept", "content": fields})
         async with launch(editor) as (connection, _):
             await _initialize(connection, forms=native_form)
             session = (await connection.new_session(cwd=str(workspace), mcp_servers=[])).session_id
@@ -466,7 +530,9 @@ async def test_acp_darwin_answers_one_private_question(tmp_path, native_form):
                 await _initialize(connection)
                 loaded = await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
                 assert loaded.field_meta["wairu.dev/darwinRecovery"]["pending_question"] == pending
-                result = await _prompt(connection, session, f"/choose {pending['question_id'][:12]} north", timeout=30)
+                token = pending["question_id"][:12]
+                response = f"/answer {token} {LONG_OPERATOR_ANSWER}" if long_answer else f"/choose {token} north"
+                result = await _prompt(connection, session, response, timeout=30)
                 assert result.field_meta["wairu.dev/question"]["state"] == "answered" and len(provider.requests) == 2
                 result = await _prompt(connection, session, "/resume", timeout=80)
                 assert result.stop_reason == "end_turn"

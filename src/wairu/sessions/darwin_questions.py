@@ -29,10 +29,12 @@ DEFAULT_QUESTION_POLL_SECONDS = 0.1
 
 
 def validate_question_policy(policy):
-    if (not isinstance(policy, dict) or policy.keys() - {"blocking", "background"} != {"version", "shared", "poll_seconds"}
+    if (not isinstance(policy, dict)
+            or policy.keys() - {"blocking", "background", "exact_feedback"} != {"version", "shared", "poll_seconds"}
             or type(policy["version"]) is not int or policy["version"] != 1
             or ("blocking" in policy and policy["blocking"] is not False)
             or ("background" in policy and policy["background"] is not True)
+            or ("exact_feedback" in policy and policy["exact_feedback"] is not True)
             or not (policy.get("blocking", True) or policy.get("background"))
             or type(policy["shared"]) is not bool
             or type(seconds := policy["poll_seconds"]) not in (int, float) or not 0 < seconds <= 60
@@ -57,10 +59,13 @@ def question_from_decision(recording, opened_at):
     background = name == BACKGROUND_QUESTION_TOOL.name
     spec = question_spec(action.get("arguments"), form=name != QUESTION_TOOL.name, background=background)
     request = question_request(recording.writer.id, attempt, {"id": name}, spec, opened_at)
-    if recording.writer.category == DARWIN_RECORDING:
+    headless = recording.writer.category == DARWIN_RECORDING
+    if headless or policy.get("exact_feedback"):
         request["iteration"] = decision["proposal"]["iteration"]
-        if (deadline := recording.opening.get("deadline")) is not None:
-            request["deadline_ms"] = min(request["deadline_ms"], int(deadline * 1000))
+    if policy.get("exact_feedback"):
+        request["native_call_id"] = action["id"]
+    if headless and (deadline := recording.opening.get("deadline")) is not None:
+        request["deadline_ms"] = min(request["deadline_ms"], int(deadline * 1000))
     return request
 
 
@@ -138,6 +143,8 @@ class DarwinQuestions:
             return messages
         for request in reversed(self.recording.questions.values()):
             if (request.get("iteration"), request["call_id"]) != (iteration.iteration_number, action.name):
+                continue
+            if request.get("native_call_id", action.id) != action.id:
                 continue
             if (resolution := self.recording.question_resolutions.get(request["question_id"])) is not None:
                 return self._complete_feedback(messages, question_feedback(request, resolution))

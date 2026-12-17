@@ -56,6 +56,7 @@ from wairu.sessions.darwin_verifier_job import VERIFIER_PRE_HOOK
 
 if TYPE_CHECKING:
     from wairu.sessions.darwin_check import DarwinCompletionCheck
+    from wairu.sessions.darwin_questions import DarwinQuestions
     from wairu.sessions.darwin_recording import DarwinRecording
     from wairu.sessions.darwin_response import DarwinResponse
     from wairu.sessions.mutation_preview import MutationPreview
@@ -136,6 +137,7 @@ class DarwinInteractiveHost:
     hook_runner: Any = None
     editor_handoff: Any = None
     question_tools: tuple[str, ...] = ()
+    question_feedback: DarwinQuestions | None = None
 
 
 async def run_headless_darwin_turn(
@@ -305,7 +307,7 @@ async def run_headless_darwin_turn(
     ) if source is not None)
     effects = attempts = approvals = act_resume = decision_resume = observe_resume = edit_gate = steering = None
     read_observation = None
-    headless_questions = None
+    question_feedback = interactive.question_feedback if interactive is not None else None
     headless_question_tools = ()
     source_history = None
     correct_read_prefixes = False
@@ -350,8 +352,8 @@ async def run_headless_darwin_turn(
 
         darwin_config = recording.opening["darwin_config"]
         if interactive is None and recording.opening.get(DARWIN_QUESTION_POLICY):
-            headless_questions = DarwinQuestions(recording, on_question=on_question)
-            definitions = headless_questions.definitions()
+            question_feedback = DarwinQuestions(recording, on_question=on_question)
+            definitions = question_feedback.definitions()
             headless_question_tools = tuple(tool.name for tool in definitions)
             if any(tool.name in headless_question_tools for tool in tools):
                 raise ValueError("A plugin conflicts with an admitted Darwin question tool.")
@@ -764,7 +766,7 @@ async def run_headless_darwin_turn(
         correct_read_prefixes=correct_read_prefixes,
         correct_edit_prefixes=correct_edit_prefixes,
         native_decision_stream_bytes=native_decision_stream_bytes,
-        headless_questions=headless_questions,
+        question_feedback=question_feedback,
         steering=steering,
         parent_spend=parent_spend,
         capture_native_input=recording is not None and native_context_receipts(recording.opening["darwin_config"]),

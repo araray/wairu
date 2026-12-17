@@ -15557,6 +15557,12 @@ own form. If it uses the composer, `/recovery` shows the question and exact
 answer syntax. Enter the answer, then `/resume`. The owner uses the saved
 answer to continue the original tool call.
 
+`[wairu.darwin].repl_exact_question_feedback` defaults to true. If the
+engine's context excerpt clips an answer, Wairu supplies the full saved
+answer to the immediate reflection or decision that uses it. Set this to
+false for new turns that should use ordinary context excerpting. An existing
+turn keeps the feedback policy recorded at launch.
+
 #### Let Darwin work while an answer is pending
 
 Set `[wairu.darwin].repl_background_questions = true` in the recorded profile,
