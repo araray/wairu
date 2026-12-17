@@ -1497,6 +1497,11 @@ finish = BudgetGuard.finish
 cut = os.environ["WAIRU_TEST_CUT"]
 verified_replies = 0
 
+if os.environ.get("WAIRU_TEST_LEGACY_POOL"):
+    from llmcore.api import LLMCore
+
+    LLMCore.supports_guarded_pool_cooldown_recovery = False
+
 async def wait_at_cut():
     Path("at-settlement-cut").touch()
     await asyncio.Future()
@@ -1588,10 +1593,12 @@ main()
 """
 
 
-def kill_at_spend_cut(harness, cut, args, *, interactive=False, expected_calls=1, edited=False):
+def kill_at_spend_cut(harness, cut, args, *, interactive=False, expected_calls=1, edited=False, legacy_pool=False):
     env = {**harness.env, "WAIRU_TEST_CUT": cut}
     if interactive:
         env["WAIRU_TEST_INTERACTIVE"] = "1"
+    if legacy_pool:
+        env["WAIRU_TEST_LEGACY_POOL"] = "1"
     child = subprocess.Popen(
         [*harness.exe[:2], CUT_SCRIPT, *harness.exe[3:], *args],
         cwd=harness.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1863,6 +1870,11 @@ async def test_acp_reopens_a_retained_reply_with_the_provider_key_removed(
             load_hint = _messages(client, "agent_message_chunk")
             assert recovery["card_native_reply"] == winner["state"] and not recovery["recovery"]["retry_eligible"]
             assert recovery["through_seq"] == turn.tail
+            if pool:
+                [cooldown] = recovery["pool_cooldowns"]
+                assert cooldown["target"] == "deepseek:deepseek-chat#deepseek-primary"
+                assert cooldown["until_ms"] == turn.pool_cooldowns[cooldown["target"]]
+                assert "pool_retry_at_ms" not in recovery
             assert harness.cli("budget", "show", recorded.budget, "--attempts")["attempts"][-1] == winner
             assert not client.permissions and harness.requests == recorded.model_requests
             result = await _prompt(peer, "owner", "/resume")
@@ -1909,11 +1921,7 @@ async def test_acp_reopens_a_retained_reply_with_the_provider_key_removed(
             assert turn.closed["response"] == "Updated the fixture." and len(turn.effects) == 1
             assert harness.source.read_text() == harness.updated
         continuation = harness.calls[calls:]
-        models = [request["model"] for request in continuation]
-        if pool:
-            assert models in (["moonshot-v1-8k"], ["deepseek-chat", "moonshot-v1-8k"])
-        else:
-            assert models == ["deepseek-chat"]
+        assert [request["model"] for request in continuation] == ["moonshot-v1-8k" if pool else "deepseek-chat"]
         assert all(any(row.get("tool_call_id") == "edit" for row in request["messages"]) for request in continuation)
 
 
@@ -2102,8 +2110,8 @@ def test_headless_pool_resume_uses_its_saved_members_after_defaults_change(tmp_p
         assert sum(row["state"] == "settled" for row in final["attempts"]) == 2
 
 
-def test_headless_exhausted_pool_waits_without_spending_again(tmp_path):
-    retry_after = 60
+@contextmanager
+def rate_limited_pool(tmp_path, *, retry_after=60):
     rejected = set()
 
     def respond(handler, wire):
@@ -2128,6 +2136,11 @@ def test_headless_exhausted_pool_waits_without_spending_again(tmp_path):
         handler.wfile.write(body)
 
     with guarded_coding(tmp_path, "kimi", "moonshot-v1-8k", pool=True, respond=respond) as harness:
+        yield harness
+
+
+def test_headless_exhausted_pool_waits_without_spending_again(tmp_path):
+    with rate_limited_pool(tmp_path) as harness:
         def invoke(*args, expected=0):
             result = subprocess.run(
                 [*harness.exe, *args], cwd=tmp_path, env=harness.env, capture_output=True, text=True, timeout=35,
@@ -2190,6 +2203,77 @@ def test_headless_exhausted_pool_waits_without_spending_again(tmp_path):
         assert final["held"] == balance["held"]
         closed = cli("turn", "show", turn)
         assert closed["closed"] and "pool_cooldowns" not in closed
+
+
+async def test_acp_respects_a_terminal_pools_cooldown_before_an_authorized_retry(tmp_path, monkeypatch):
+    acp = pytest.importorskip("acp")
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from tests.integration.test_acp_recorded import EditorClient, _initialize, _messages, _prompt
+    from wairu.sessions.journal import SessionJournal
+
+    with rate_limited_pool(tmp_path) as harness:
+        cli = harness.cli
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        argv = [*harness.exe, "run", "--engine", "lite", "--record-turns", "--tui-backend", "avui",
+                "--pool", "review", "--budget", budget, "--session", "owner"]
+        with Peer(argv, harness.env, tmp_path, 45, tmp_path / "opening.terminal") as terminal:
+            terminal.terminal(b"Enter sends")
+            terminal.send(b"Confirm the original pool can complete a request.\r")
+            terminal.terminal(b"budget_unconfirmed")
+            terminal.kill()
+
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        [opening] = journal.streams(str(tmp_path), "coding")
+        ident = opening["id"]
+        status = cli("turn", "show", ident)
+        deadline = status["pool_retry_at_ms"]
+        assert len(status["pool_cooldowns"]) == 2
+        before = cli("budget", "show", budget, "--attempts")
+        assert [row["state"] for row in before["attempts"]] == ["unknown", "unknown"]
+        assert [request["model"] for request in harness.calls] == ["deepseek-chat", "moonshot-v1-8k"]
+
+        def connection(client):
+            return acp.spawn_agent_process(client, *harness.exe, "acp", cwd=tmp_path,
+                                           env=harness.env, use_unstable_protocol=True)
+
+        editor = EditorClient(tmp_path)
+        async with connection(editor) as (peer, _):
+            await _initialize(peer)
+            loaded = await peer.load_session(session_id="owner", cwd=str(tmp_path), mcp_servers=[])
+            view = loaded.field_meta["wairu.dev/providerRecovery"]
+            assert view["pool_cooldowns"] == status["pool_cooldowns"] and view["pool_retry_at_ms"] == deadline
+            assert view["recovery"]["retry_eligible"]
+            assert "All recorded pool members are cooling down" in _messages(editor, "agent_message_chunk")
+            assert "HTTP 429" in _messages(editor, "agent_message_chunk")
+            review = await _prompt(peer, "owner", "resume")
+            pending = review.field_meta["wairu.dev/providerRecovery"]
+            assert pending["blocked"] == "provider_outcome_unknown"
+            assert pending["pool_retry_at_ms"] == deadline and pending["recovery"]["retry_eligible"]
+            authorized = await _prompt(peer, "owner", f"retry-provider {ident} {pending['through_seq']}")
+            retry = authorized.field_meta["wairu.dev/providerRetry"]
+            early = await _prompt(peer, "owner", "resume")
+            waiting = early.field_meta["wairu.dev/providerRecovery"]
+            assert early.stop_reason == "end_turn" and waiting["blocked"] == "pool_cooling_down"
+            assert waiting["pool_retry_at_ms"] == deadline and waiting["recovery"]["authorization_sequence"] == retry["sequence"]
+        assert not editor.permissions and len(harness.calls) == 2
+        assert cli("budget", "show", budget, "--attempts") == before
+        assert cli("turn", "show", ident)["provider_retry"]["pending"]
+
+        await asyncio.sleep(max(0, (deadline + 30 - time.time_ns() // 1_000_000) / 1_000))
+        recovered = EditorClient(tmp_path)
+        async with connection(recovered) as (peer, _):
+            await _initialize(peer)
+            await peer.load_session(session_id="owner", cwd=str(tmp_path), mcp_servers=[])
+            complete = await _prompt(peer, "owner", "resume")
+        assert complete.stop_reason == "end_turn" and complete.field_meta["wairu.dev/turnId"] == ident
+        assert "The pool recovered." in _messages(recovered, "agent_message_chunk")
+        assert len(harness.calls) == 3 and not recovered.permissions
+        after = cli("budget", "show", budget, "--attempts")
+        assert after["attempts"][:2] == before["attempts"] and after["held"] == before["held"]
+        assert len(after["attempts"]) == 3 and after["attempts"][-1]["state"] == "settled"
 
 
 def test_pool_preview_distinguishes_the_native_input_cap_from_the_quote(tmp_path, monkeypatch):
@@ -2915,7 +2999,7 @@ def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_a
         kill_at_spend_cut(harness, "after-save", [
             "run", "--engine", "lite", *launch_route,
             "--record-turns", "--budget", budget, "--session", "owner", "--no-tui",
-        ], interactive=True, expected_calls=initial_calls)
+        ], interactive=True, expected_calls=initial_calls, legacy_pool=pool)
         journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
         workspace = str(tmp_path)
         [identity] = journal.streams(workspace, "coding")
@@ -2932,7 +3016,7 @@ def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_a
         if pool:
             first = balance["attempts"][0]
             assert turn.pool_name == "review" and "budget_route" not in turn.opened
-            assert not turn.pool.destination_bindings()
+            assert not turn.pool.destination_bindings() and not turn.pool_cooldown_recovery
             assert turn.status()["pending_pool_attempts"] == [first["id"], attempt]
             assert first["state"] == "unknown" and balance["held"] == first["ceiling"]
             assert winner["quote"]["configured_instance"] == "kimi" and winner["state"] == "settled"
@@ -3037,7 +3121,7 @@ def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_a
             followup.load()
             if pool and followup.closed:
                 assert followup.opened["pool_input_limit"] == 8000
-                assert followup.pool.destination_bindings()
+                assert followup.pool.destination_bindings() and followup.pool_cooldown_recovery
             return followup.closed is not None
 
         actions = []

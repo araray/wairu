@@ -813,7 +813,7 @@ class CodingReceipts(JournalWriter):
         deadline = body.get("until_ms")
         if (
             body.keys() != {"attempt_sequence", "target", "destination", "until_ms"}
-            or not self.headless_pool_scope or self.pool is None or self.inflight is None
+            or not self.pool_cooldown_recovery or self.pool is None or self.inflight is None
             or current.get("step") != self.inflight or current.get("sequence") != body["attempt_sequence"]
             or not (current.get("completion") or {}).get("spend")
             or not isinstance(target, str)
@@ -1264,6 +1264,11 @@ class CodingReceipts(JournalWriter):
                 )
             ):
                 raise ValueError("Invalid recorded headless pool scope")
+            if "pool_cooldown_recovery" in body and (
+                body["pool_cooldown_recovery"] is not True or version != POOLED_INTERACTIVE_RECEIPT_VERSION
+                or self.stream_category != "coding"
+            ):
+                raise ValueError("Invalid foreground pool cooldown policy")
             if version in _BUDGETED_INTERACTIVE_VERSIONS:
                 profile = body.get("profile_version")
                 if type(profile) is not int or profile not in _BUDGETED_INTERACTIVE_PROFILES:
@@ -1283,8 +1288,10 @@ class CodingReceipts(JournalWriter):
                     ):
                         raise ValueError("Invalid pooled interactive route")
                     self.pool = CodingPool.from_record(body["pool_name"], body.get("budget_pool"))
-                    if (guarded_recovery or body.get("pool_input_limit")) and not self.pool.destination_bindings():
-                        raise ValueError("Guarded pool context recovery requires pinned destinations")
+                    if (guarded_recovery or body.get("pool_input_limit") or body.get("pool_cooldown_recovery")) and not (
+                        self.pool.destination_bindings()
+                    ):
+                        raise ValueError("Guarded pool recovery requires pinned destinations")
                 else:
                     route = body.get("budget_route")
                     if not isinstance(route, dict):
@@ -4645,6 +4652,10 @@ class CodingReceipts(JournalWriter):
     @property
     def headless_pool_scope(self) -> bool:
         return self.opened.get("headless_pool_scope") is True
+
+    @property
+    def pool_cooldown_recovery(self) -> bool:
+        return self.headless_pool_scope or self.opened.get("pool_cooldown_recovery") is True
 
     @property
     def headless_budget_route(self) -> MemberRoute | None:

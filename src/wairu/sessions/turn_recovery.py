@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from contextlib import suppress
+from datetime import datetime, timezone
 from pathlib import Path
 
 from wairu.sessions.coding_archive import archive_provider_lines, read_bound_saved_completion
@@ -171,6 +172,8 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         approvals=approvals, approved=approved, questions=questions, effects=effects,
         context=context, blocked=blocked, settled_tools=len(turn.results),
     )
+    if open_turn:
+        snapshot.update(turn.pool_cooldown_status())
     if phase == "provider":
         recovery = snapshot["recovery"]
         if turn.interactive and turn.allows_owner_retry_timeout and (
@@ -274,6 +277,8 @@ def describe_recovery_phase(snapshot):
         return format_openrouter_reply_state(accounting)
     if snapshot.get("credential_rejected"):
         return "Provider rejected authentication (HTTP 401)"
+    if snapshot.get("pool_retry_at_ms"):
+        return "All recorded pool members are cooling down"
     if phase == "provider" and snapshot.get("interactive") is False and (recovery := snapshot.get("recovery")):
         state, source = recovery["state"], recovery.get("source")
         if source == "rate_limit":
@@ -512,6 +517,9 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     if route := snapshot.get("recorded_route"):
         label, value = recorded_route_row(route)
         lines.append(f"{label} · {value}")
+    for cooldown in snapshot.get("pool_cooldowns", ()):
+        deadline = datetime.fromtimestamp(cooldown["until_ms"] / 1000, timezone.utc)
+        lines.append(f"{_tool_text(cooldown['target'])} · HTTP 429 · until {deadline.isoformat(timespec='milliseconds')}")
     if requirement := snapshot.get("credential_required"):
         detail = f"API key required for {_tool_text(requirement['provider'])}"
         if requirement["provider"] != snapshot.get("recorded_route", {}).get("provider"):
@@ -650,13 +658,14 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         else:
             lines.append("Use /archive-review to inspect the verified conversation prefix.")
     elif not live:
+        when = " after a pool member becomes eligible" if snapshot.get("pool_retry_at_ms") else ""
         if surface == "cli":
             prefix = "wairu run" if snapshot.get("interactive") else "wairu"
-            lines.append(f"Use {prefix} --resume-turn {ident} with the original options.")
+            lines.append(f"Use {prefix} --resume-turn {ident} with the original options{when}.")
         elif surface == "observer":
-            lines.append("Resume from the owner client.")
+            lines.append(f"Resume from the owner client{when}.")
         elif surface == "acp":
-            lines.append("Enter `resume` to reopen the saved turn.")
+            lines.append(f"Enter `resume` to reopen the saved turn{when}.")
         else:
-            lines.append("Use /resume-turn to reopen the saved turn.")
+            lines.append(f"Use /resume-turn to reopen the saved turn{when}.")
     return "\n".join(lines)

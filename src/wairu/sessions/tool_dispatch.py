@@ -6550,7 +6550,7 @@ class ToolDispatcher:
                                         pool_input_limit, client=self._llmcore,
                                     ),
                                 }}
-                            if receipts.headless_pool_scope and completion:
+                            if receipts.pool_cooldown_recovery and completion:
                                 from wairu.sessions.coding_pool import pool_cooldown_recovery
 
                                 cooldown = pool_cooldown_recovery(self._llmcore, receipts)

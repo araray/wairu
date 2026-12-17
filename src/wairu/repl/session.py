@@ -1694,6 +1694,8 @@ class REPLSession:
             detail += " Use /archive-review to inspect the verified prefix and outstanding effects."
         elif error.state == "background_review_credentials":
             detail += " Use /resume-turn after resolving the credential."
+        elif error.state == "pool_cooling_down":
+            detail += " Use /recovery to inspect the deadline."
         elif error.state == BUDGET_ADMISSION_BUSY:
             detail += " Use /resume-turn to check the original reservation before continuing."
         message = f"{error.state}: {detail}"
@@ -2331,14 +2333,18 @@ class REPLSession:
 
                     cap = configured_pool_input_limit(protocol)
                     input_policy = require_pool_input_policy(self._llmcore, input_limit=cap) if cap else None
+                    cooldown_recovery = getattr(self._llmcore, "supports_guarded_pool_cooldown_recovery", False) is True
                     admitted = self._recorded_pool
-                    if cap and admitted and not admitted.destination_bindings():
+                    if (cap or cooldown_recovery) and admitted and not admitted.destination_bindings():
                         admitted = admitted.bind_destinations(self._llmcore)
                     spending = await prepare_coding_pool(
                         self._llmcore, receipts, self._recorded_budget, self.recorded_pool_name,
                         admitted=admitted, reactive=reactive, input_policy=input_policy, input_limit=cap,
+                        bind_destinations=cooldown_recovery,
                     )
                     budget_fields.update(pool_name=self.recorded_pool_name, budget_pool=asdict(spending[1]))
+                    if cooldown_recovery:
+                        budget_fields["pool_cooldown_recovery"] = True
                     if cap:
                         budget_fields.update(pool_input_limit=cap, pool_input_policy=input_policy)
                 else:

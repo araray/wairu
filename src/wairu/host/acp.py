@@ -144,10 +144,11 @@ def _submission_hint(turn_id):
 
 
 def _provider_recovery_hint(snapshot, *, blocked=False):
-    if snapshot.get("coordinator_active"):
+    if (snapshot.get("coordinator_active") or snapshot.get("pool_retry_at_ms")
+            or snapshot.get("blocked") == "pool_cooling_down"):
         from wairu.sessions.turn_recovery import format_turn_recovery
 
-        return format_turn_recovery(snapshot, surface="acp")
+        return format_turn_recovery(snapshot, surface="acp", can_authorize=not snapshot.get("coordinator_active"))
     recovery = snapshot["recovery"]
     step, attempt = recovery["step"] + 1, recovery["attempt_sequence"]
     if snapshot.get("blocked") == "provider_credentials_required":
@@ -889,7 +890,7 @@ class WairuAcp:
                             await bridge.send_text(format_swarm_status(view) + "\nSend `/resume` to reconcile the recorded swarm.")
                             meta["wairu.dev/swarm"] = view
                     snapshot = await self._provider_recovery(turn.id)
-                    if snapshot["recovery"]:
+                    if snapshot["recovery"] or snapshot.get("pool_retry_at_ms"):
                         await bridge.send_text("\n\n" + _provider_recovery_hint(snapshot))
                         meta["wairu.dev/providerRecovery"] = snapshot
                     review = await asyncio.to_thread(inspect_archive, turn)
@@ -1742,16 +1743,21 @@ class WairuAcp:
                 await bridge.send_text(format_swarm_recovery(view, blocked["detail"]))
                 return PromptResponse(stop_reason="end_turn", field_meta=meta)
             snapshot = receipts.provider_recovery_status()
-            if snapshot["recovery"] and blocked.get("state") in {
-                "provider_outcome_unknown", "provider_rate_limited", "history_changed", "history_unavailable", "provider_retry_changed",
-                "contract_changed", "provider_retry_refused", "provider_credentials_required", "budget_unconfirmed",
+            has_provider_recovery = snapshot["recovery"] is not None or blocked.get("state") == "pool_cooling_down"
+            if has_provider_recovery and blocked.get("state") in {
+                "provider_outcome_unknown", "provider_rate_limited", "history_changed", "history_unavailable",
+                "provider_retry_changed", "contract_changed", "provider_retry_refused", "provider_credentials_required",
+                "budget_unconfirmed", "pool_cooling_down",
             }:
                 self.replayed_tools[bridge.session_id] = bridge.tools
                 snapshot = await self._provider_recovery(receipts.id)
                 if blocked["state"] in {"provider_outcome_unknown", "provider_rate_limited",
-                                       "provider_credentials_required", "budget_unconfirmed"}:
-                    hint = (_provider_recovery_hint(snapshot, blocked=True) if snapshot["recovery"]
-                            else "The recorded turn advanced. Enter `recovery` to review its current state.")
+                                       "provider_credentials_required", "budget_unconfirmed", "pool_cooling_down"}:
+                    hint = (
+                        _provider_recovery_hint(snapshot, blocked=True)
+                        if snapshot["recovery"] or snapshot.get("blocked") == "pool_cooling_down"
+                        else "The recorded turn advanced. Enter `recovery` to review its current state."
+                    )
                 else:
                     hint = "The recorded input could not be verified. Restore the original Wairu profile and session, then enter `resume`."
                     if labels := replay_change_labels(snapshot.get("replay_changes")):

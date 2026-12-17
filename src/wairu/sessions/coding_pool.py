@@ -191,12 +191,16 @@ async def prepare_coding_pool(
 
 
 async def bind_coding_pool(client, receipts):
+    if receipts.opened.get("pool_cooldown_recovery") and not getattr(client, "supports_guarded_pool_cooldown_recovery", False):
+        from wairu.sessions.coding_receipts import UnsettledTurn
+
+        raise UnsettledTurn("contract_changed", "This llmcore build cannot restore the recorded pool cooldown policy")
     guard, pool = await prepare_coding_pool(
         client, receipts, receipts.budget_id, receipts.pool_name,
         admitted=receipts.pool, reactive=receipts.reactive_context,
         input_policy=receipts.opened.get("pool_input_policy"),
         input_limit=receipts.opened.get("pool_input_limit"),
-        bind_destinations=receipts.headless_pool_scope,
+        bind_destinations=receipts.pool_cooldown_recovery,
     )
     if receipts.pool is None:
         await receipts.add("turn.pool_admitted", "", pool=asdict(pool))
