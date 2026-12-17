@@ -50,7 +50,7 @@ subcommand; put them after `run` instead.
 | `--permission-mode default\|allow-low\|deny-all\|approve-all` | Policy for approval-gated tools. |
 | `--allowed-tools A,B` | Auto-approve these tool names under `default` and `allow-low`. This grants every permitted invocation of the named tool. |
 | `--record-turn` | Record a recoverable Lite or Darwin coding turn. The CLI prints its ID on stderr. |
-| `--resume-turn TURN_ID` | Continue a recorded turn. Takes the prompt from the journal. |
+| `--resume-turn TURN_ID` | Continue a recorded turn. Takes the prompt and any saved route from the journal. |
 | `--retry-provider-at CURSOR` | With `--resume-turn`, authorize one resend at the reviewed cursor. |
 | `--retry-read-timeout SECONDS` | With `--retry-provider-at`, adjust the read timeout of an eligible authorized retry. |
 | `--review-tools` [`--review-only TOOLS`] | Wait for an operator decision on gated calls (`wairu turn decide`). |

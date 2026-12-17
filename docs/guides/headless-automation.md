@@ -127,6 +127,13 @@ wairu budget show "$budget" --by-workload
 set with `--max-output-tokens`). Budgets live in the workspace journal and
 can be shared by turns, swarms, and councils.
 
+For a direct Lite turn, keep its printed turn ID. Run
+`wairu --resume-turn TURN_ID` from the original workspace with the same
+configuration profile. The turn supplies its saved instance, model,
+effort and budget. If you pass route flags on resume, they must match the
+saved choice. A verified final answer with a matching settled charge can
+publish locally after credential loss.
+
 Add `--engine darwin` to the command above to cover the recorded parent
 cycle on a direct card-priced native route. The parent stores a verified
 reply and its spending evidence before using it. Run `wairu turn recovery
