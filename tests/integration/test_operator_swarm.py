@@ -1200,7 +1200,7 @@ def test_operator_swarm_starts_all_members_of_a_selected_pool(tmp_path):
         if getattr(LLMCore, "supports_scoped_provider_startup", False):
             assert initialized == {"deepseek", "fallback"}
         usage = cli("swarm", "usage", result["batch_id"], "--attempts")["attempts"]
-        assert [(row["quote"]["configured_instance"], row["state"]) for row in usage] == [
+        assert [(row["configured_instance"], row["state"]) for row in usage] == [
             ("deepseek", "unknown"), ("fallback", "settled"),
         ]
 
