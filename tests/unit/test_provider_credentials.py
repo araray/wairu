@@ -99,6 +99,33 @@ def test_startup_failure_routes_configured_credentials_to_provider_diagnostics(v
     assert "test-startup-secret" not in str(configured)
 
 
+@pytest.mark.parametrize("standalone", [True, False], ids=["standalone", "legacy"])
+def test_provider_profile_loader_respects_isolated_launch(tmp_path, monkeypatch, standalone):
+    from llmcore import config
+
+    configured = {"providers": {"review": {"type": "deepseek"}}}
+    profile = tmp_path / "profile.toml"
+    session = SimpleNamespace(config_path=profile, _session_provider_keys=credentials.SessionProviderKeys(
+        isolated_launch=True,
+    ))
+
+    def read(path, *, load_dotenv_file=True, probe_vector_backend=True):
+        assert path == str(profile)
+        assert load_dotenv_file is False
+        assert probe_vector_backend is not standalone
+        return configured
+
+    if standalone:
+        monkeypatch.setattr(config, "load_config", read, raising=False)
+    else:
+        from llmcore.api import LLMCore
+
+        monkeypatch.delattr(config, "load_config", raising=False)
+        monkeypatch.setattr(LLMCore, "load_config", staticmethod(read))
+
+    assert credentials._load_provider_config(session) is configured
+
+
 async def test_selecting_an_environment_provider_skips_unrelated_keyring_entries(vault, session, monkeypatch):
     from wairu.repl.route_picker import ensure_provider_credential
 

@@ -449,17 +449,22 @@ async def openrouter_account_settings(name: str, config_path: Path | None) -> di
 
 
 def _load_provider_config(session: Any, *, load_dotenv_file: bool = True) -> Any:
-    from llmcore.api import LLMCore
-
     from wairu.config import llmcore_config_path
 
     path = llmcore_config_path(getattr(session, "config_path", None))
-    loader = getattr(LLMCore, "load_config", None)
+    try:
+        from llmcore.config import load_config as loader
+    except ImportError:
+        from llmcore.api import LLMCore
+
+        loader = getattr(LLMCore, "load_config", None)
+        options = {}
+    else:
+        options = {"probe_vector_backend": False}
     keys = getattr(session, "_session_provider_keys", None)
     if (isinstance(keys, SessionProviderKeys) and keys.isolated_launch
             or getattr(session, "_staging_profile_reload", False) is True):
         load_dotenv_file = False
-    options = {}
     if not load_dotenv_file:
         if not callable(loader) or "load_dotenv_file" not in inspect.signature(loader).parameters:
             raise CredentialError("Named key import requires llmcore's isolated configuration reader.")
