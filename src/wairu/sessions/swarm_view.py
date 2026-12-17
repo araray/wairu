@@ -182,7 +182,7 @@ def _provider_activity(roster: dict, now: float) -> dict[int, tuple[str, str]]:
             denial = waiter["denial"]
             required, available = (format_usd(denial[key]) for key in ("required_nusd", "available_nusd"))
             budget_activity[waiter["member"]] = (
-                "waiting for budget", f"{target} · needs {required} reserved · {available} available",
+                "waiting for budget", f"{target} · needs {required} reserved · {available} available when the wait began",
             )
     activity.update(budget_activity)
     return activity

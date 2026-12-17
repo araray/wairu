@@ -57,6 +57,7 @@ POLL_SECONDS = 0.15
 logger = logging.getLogger(__name__)
 _wait_observer: ContextVar[Callable[[str, str, str], None] | None] = ContextVar("route_wait_observer", default=None)
 _active_ticket: ContextVar[tuple[MemberSchedule, str] | None] = ContextVar("swarm_active_ticket", default=None)
+_worker_request: ContextVar[tuple[str, int] | None] = ContextVar("swarm_budget_observed_request", default=None)
 _ADMISSION_COUNT = "count(CASE WHEN state<>'expired_before_dispatch' THEN started_at END)"
 _UNSENT_COUNT = "sum(state IN ('queued','held','abandoned','cancelled','expired','expired_before_dispatch'))"
 
@@ -70,20 +71,30 @@ def observe_schedule_wait(observer: Callable[[str, str, str], None] | None):
         _wait_observer.reset(token)
 
 
-def live_swarm_budget_ticket(journal: SessionJournal, workspace: str, owner: str) -> str | None:
+@contextmanager
+def observe_swarm_budget_request(request: tuple[str, int] | None):
+    token = _worker_request.set(request)
+    try:
+        yield
+    finally:
+        _worker_request.reset(token)
+
+
+def live_swarm_budget_ticket(
+    journal: SessionJournal, workspace: str, owner: str,
+) -> tuple[str, tuple[str, int]] | None:
     """Locate the active route ticket of this exact recorded worker request."""
-    if active := _active_ticket.get():
+    if (active := _active_ticket.get()) and (request := _worker_request.get()):
         schedule, token = active
         expected = f"swarm/{schedule.batch}/generation/{schedule.generation}/member/{schedule.member}"
-        if (owner == expected and schedule.request_start_seq is not None
-                and schedule.scheduler.journal is journal and schedule.scheduler.workspace == workspace):
-            return token
+        if owner == expected and schedule.scheduler.journal is journal and schedule.scheduler.workspace == workspace:
+            return token, request
     return None
 
 
-def set_peer_budget_wait_in(db: Connection, token: str, denial: dict | None) -> None:
+def set_peer_budget_wait_in(db: Connection, token: str, evidence: dict | None) -> None:
     db.execute("UPDATE swarm_slots SET peer_budget_wait=? WHERE id=? AND state='active'",
-               (json.dumps(denial) if denial is not None else None, token))
+               (json.dumps(evidence) if evidence is not None else None, token))
 
 
 class ScheduleDeadline(ValueError):
@@ -1144,22 +1155,22 @@ class RouteScheduler:
         if "peer_budget_wait" not in _slot_columns(db):
             return waits
         rows = db.execute(
-            """SELECT provider,model,member,request_start_seq,peer_budget_wait FROM swarm_slots
+            """SELECT provider,model,member,peer_budget_wait FROM swarm_slots
             WHERE workspace=? AND batch=? AND generation=? AND state='active'
-              AND request_start_seq IS NOT NULL AND peer_budget_wait IS NOT NULL
+              AND peer_budget_wait IS NOT NULL
             ORDER BY member,seq""", (self.workspace, batch, generation),
         ).fetchall()
         if not rows or not JournalWriter(self.journal, self.workspace, "", "swarm", batch).claimed():
             return waits
         for row in rows:
             try:
-                denial = json.loads(row["peer_budget_wait"])
+                evidence = json.loads(row["peer_budget_wait"])
             except (TypeError, ValueError):
                 continue
-            if valid_budget_denial(denial):
-                waits.setdefault((row["provider"], row["model"]), []).append({
-                    "member": row["member"], "attempt_sequence": row["request_start_seq"], "denial": denial,
-                })
+            if (isinstance(evidence, dict) and evidence.keys() == {"turn_id", "attempt_sequence", "denial"}
+                    and isinstance(evidence["turn_id"], str) and type(evidence["attempt_sequence"]) is int
+                    and evidence["attempt_sequence"] > 0 and valid_budget_denial(evidence["denial"])):
+                waits.setdefault((row["provider"], row["model"]), []).append({"member": row["member"], **evidence})
         return waits
 
 

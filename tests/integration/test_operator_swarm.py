@@ -4452,7 +4452,7 @@ def test_installed_watch_distinguishes_peer_budget_wait_from_request_dispatch(tm
                     waiting = [waiter for route in roster["routes"] for waiter in route.get("peer_budget_waiters", ())]
                     if waiting:
                         break
-                    assert time.monotonic() < deadline and owner.poll() is None
+                    assert time.monotonic() < deadline and owner.poll() is None, roster["routes"]
                     time.sleep(0.05)
                 [waiter] = waiting
                 assert waiter["denial"]["scope"] == "workspace"
@@ -4465,7 +4465,10 @@ def test_installed_watch_distinguishes_peer_budget_wait_from_request_dispatch(tm
                 snapshot = json.loads(cli(*selected, "--json"))
                 [member] = snapshot["members"]
                 assert snapshot["coordinator_active"] and member["scheduling"]["state"] == "waiting for budget"
-                assert member["peer_budget_wait"] == waiter and member["activity"]["at"] == waiter["attempt_sequence"]
+                assert member["peer_budget_wait"] == waiter
+                assert (member["activity"]["turn_id"], member["activity"]["at"]) == (
+                    waiter["turn_id"], waiter["attempt_sequence"],
+                )
                 rendered = cli(*selected).decode()
                 assert "waiting for budget" in rendered and "reserved" in rendered
                 assert len(script.requests) == 1
