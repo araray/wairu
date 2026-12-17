@@ -415,6 +415,7 @@ next_main()
 def test_headless_model_reports_wait_and_http_boundary_without_a_trace(tmp_path):
     from benchmarks import replacement as fixture
     from llmcore.routing.context_manifest import AttemptContextPolicy
+    from llmcore.routing.observations import StreamActivity
 
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -524,6 +525,10 @@ runpy.run_path(entry, run_name="__main__")
             activity = progress[-1]["stream_activity"]
             assert activity["text_chunks"] == activity["usage_chunks"] == 1
             assert activity["chunks"] == 2 and activity["latest_payload"] == "text"
+        if hasattr(StreamActivity, "drained"):
+            assert progress[-1]["activity"] == "settling_reply"
+            drain = progress[-1]["stream_drain"]
+            assert drain["at_ns"] <= drain["finish_ns"]
         prepared = next(row for row in progress if "http_transfer" in row)
         if hasattr(AttemptContextPolicy, "capture_preparation"):
             assert prepared["context_packing"]["estimated_budget"]["tool_schema_tokens"] >= 0

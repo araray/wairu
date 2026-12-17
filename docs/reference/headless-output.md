@@ -106,6 +106,11 @@ Notes:
   answer is `result.result.response`.
 - A resumed turn can emit an earlier `model.started` frame with
   `replayed: true`. Count a live model start only when replay is false.
+- During recorded model progress, `activity: "settling_reply"` means the
+  producer confirmed the stream drain. `stream_drain.at_ns` is an offset
+  from the host's monotonic request start. `finish_ns` appears when the
+  provider route observation ends. The `model.settled` receipt confirms
+  the recorded reply separately.
 - `model.context_retry_stopped` carries a stable `code` and a
   `request_not_sent` flag. Known codes are `retry_exhausted`,
   `request_changed`, `projection_unavailable`, `mandatory_input_overflow`,

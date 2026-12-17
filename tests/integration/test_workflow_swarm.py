@@ -75,11 +75,18 @@ if os.getenv("SWARM_CUT") == "review_resend_arrival":
     Path(os.environ["SWARM_RESEND_PID"]).write_text(str(os.getpid()))
 
 if os.getenv("SWARM_CUT") == "slow_stream_settlement":
+    from pathlib import Path
     from llmcore.routing.reservations import GuardedAttempt
 
+    settling = Path(os.environ["SWARM_SETTLING"])
+    release_settlement = Path(os.environ["SWARM_RELEASE_SETTLEMENT"])
     finish_reply = GuardedAttempt._finish_reply
     async def delay_after_charge(self, *args, **kwargs):
         await finish_reply(self, *args, **kwargs)
+        settling.touch()
+        async with asyncio.timeout(30):
+            while not release_settlement.exists():
+                await asyncio.sleep(0.025)
         await asyncio.sleep(4)
     GuardedAttempt._finish_reply = delay_after_charge
 
@@ -693,6 +700,7 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
     tmp_path, engine, source_changed, scheduled, retry_budget,
 ):
     from benchmarks import replacement as fixture
+    from llmcore.routing.observations import StreamActivity
     from llmcore.routing.reservations import SpendQuote
     from wairu.sessions.spending import BudgetLedger
     from wairu.sessions.swarm_reads import read_receipts
@@ -713,6 +721,8 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
     release, stalled = threading.Event(), threading.Event()
     darwin = engine == "darwin"
     resend_pid = tmp_path / "swarm-resend.pid"
+    settling = tmp_path / "settling"
+    release_settlement = tmp_path / "release-settlement"
     idle_seconds = 8 if retry_budget == "route-drift" else 3
 
     class Script:
@@ -757,6 +767,8 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         env["SWARM_RESEND_PID"] = str(resend_pid)
+        env["SWARM_SETTLING"] = str(settling)
+        env["SWARM_RELEASE_SETTLEMENT"] = str(release_settlement)
         config = Path(flags[1])
         config.write_text(config.read_text().replace(
             "[wairu.protocol]\n", f"[wairu.protocol]\nstream_idle_seconds={idle_seconds}\n",
@@ -911,7 +923,35 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
                 assert schedules.due(int(time.time())) == []
                 ledger.transition_reserved(budget, "other-work", "hold", release=True)
                 assert len(schedules.due(int(time.time()))) == 1
-                finished = cli(*worker, slow_stream_settlement=True)
+                if hasattr(StreamActivity, "drained"):
+                    with ThreadPoolExecutor(max_workers=1) as caller:
+                        dispatched = caller.submit(cli, *worker, slow_stream_settlement=True)
+                        try:
+                            deadline = time.monotonic() + 30
+                            while not settling.exists() and not dispatched.done() and time.monotonic() < deadline:
+                                time.sleep(0.025)
+                            assert settling.is_file() and not dispatched.done()
+                            watch = ("swarm", "watch", batch, "--member", "2", "--once")
+                            [live] = cli(*watch, "--json")["members"]
+                            activity = live["activity"]
+                            assert activity["phase"] == "model_request" and live["state"] == "started"
+                            drain = activity["stream_drain"]
+                            assert drain.keys() == {"at_ns"} and drain["at_ns"] >= activity["dispatch_timing"]["adapter_entered_ns"]
+                            assert "provider stream drained" in cli(*watch, raw=True)
+                        finally:
+                            release_settlement.touch()
+                        finished = dispatched.result(timeout=50)
+                    timeline = cli("swarm", "timeline", batch, "--member", "2")
+                    [attempt] = [entry for entry in timeline["worker_events"]
+                                 if entry["kind"] == "attempt.started" and entry["sequence"] == activity["at"]]
+                    [route] = attempt["provider_diagnostics"]["routes"]
+                    assert route["stream_drain"]["at_ns"] == drain["at_ns"]
+                    assert route["stream_drain"]["finish_ns"] - drain["at_ns"] >= 4_000_000_000
+                    usage = cli("swarm", "usage", batch, "--member", "2", "--generation", str(live["generation"]))
+                    timing = usage["provider_latency"]["stages"]["stream_drain_to_finish"]
+                    assert timing["measured"] == 1 and timing["p95_ns"] >= 4_000_000_000
+                else:
+                    finished = cli(*worker)
             native = journal.events(str(workspace), "swarm-turn", waiter["turn_id"])
             assert sum(row["kind"] == "attempt.owner_retry" for row in native) == 1
         else:

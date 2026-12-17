@@ -70,6 +70,7 @@ _ROUTE_ATTACHMENTS = {
     "client_timing": "client_timing",
     "context_packing": "context_packing",
     "stream_activity": "stream_activity",
+    "stream_drain": "stream_drain",
     "native_input": "native_input",
     "route_transport_failures": "transport_failure",
 }
@@ -173,6 +174,8 @@ class ProviderObservation:
                     route["context_packing"] = self._current["context_packing"]
                 if "stream_activity" in self._current:
                     route["stream_activity"] = self._current["stream_activity"]
+                if drain := self._current.get("stream_drain"):
+                    route["stream_drain"] = {**drain, "finish_ns": monotonic_ns() - self.started_ns}
             if "prepared_context" in self._current:
                 route["prepared_context"] = self._current["prepared_context"]
             if "native_input" in self._current:
@@ -244,22 +247,29 @@ class ProviderObservation:
     def observe_stream_activity(self, event):
         if self.resolved is None or self.resolved[0] != (event.request_id, event.attempt_id):
             return
+        dispatch = self._current.get("dispatch_timing", {})
+        drained = (getattr(event, "drained", False) is True and "adapter_entered_ns" in dispatch
+                   and "stream_drain" not in self._current)
+        if drained:
+            self._current["stream_drain"] = {"at_ns": monotonic_ns() - self.started_ns}
         sample = {key: getattr(event, key) for key in (*_STREAM_COUNTS, "latest_payload")}
-        if not _valid_stream_activity(sample):
+        previous = self._current.get("stream_activity")
+        if not _valid_stream_activity(sample) or (previous and (
+            sample["chunks"] <= previous["chunks"] or any(sample[key] < previous[key] for key in _STREAM_COUNTS)
+        )):
+            if drained:
+                self._publish()
             return
-        if previous := self._current.get("stream_activity"):
-            if sample["chunks"] <= previous["chunks"] or any(sample[key] < previous[key] for key in _STREAM_COUNTS):
-                return
         self._current["stream_activity"] = sample
         timing = self._current.get("client_timing", {})
-        dispatch = self._current.get("dispatch_timing", {})
         if "first_payload" not in timing and "adapter_entered_ns" in dispatch:
             kinds = [kind for kind, key in _STREAM_PAYLOAD_FIELDS.items() if sample[key]]
             if kinds:
+                observed_ns = self._current["stream_drain"]["at_ns"] if drained else monotonic_ns() - self.started_ns
                 self._current["client_timing"] = {**timing, "first_payload": {
-                    "at_ns": monotonic_ns() - self.started_ns, "kinds": kinds,
+                    "at_ns": observed_ns, "kinds": kinds,
                 }}
-        self._publish(progress=True)
+        self._publish(progress=not drained)
 
     def observe_queue_wait(self, instance, model, state):
         route = self._current
@@ -353,6 +363,17 @@ def _valid_route_packing(packing, route):
             and valid_context_packing(packing, route.get("prepared_context", {}).get("messages")))
 
 
+def _valid_stream_drain(drain, route):
+    if not isinstance(drain, dict) or drain.keys() not in ({"at_ns"}, {"at_ns", "finish_ns"}):
+        return False
+    entered = route.get("dispatch_timing", {}).get("adapter_entered_ns")
+    observed = drain["at_ns"]
+    finished = drain.get("finish_ns", observed)
+    return (entered is not None and type(observed) is int and type(finished) is int
+            and entered <= observed <= finished < 2**63
+            and ("finish_ns" not in drain or route["phases"][-1]["phase"] == "finished"))
+
+
 def _valid_stream_activity(sample):
     if not isinstance(sample, dict) or sample.keys() != {*_STREAM_COUNTS, "latest_payload"}:
         return False
@@ -414,6 +435,7 @@ def _valid_route(route):
         and ("dispatch_timing" not in route or _valid_dispatch_timing(route["dispatch_timing"], route.get("phases")))
         and ("context_packing" not in route or _valid_route_packing(route["context_packing"], route))
         and ("stream_activity" not in route or _valid_stream_activity(route["stream_activity"]))
+        and ("stream_drain" not in route or _valid_stream_drain(route["stream_drain"], route))
         and ("client_timing" not in route or _valid_client_timing(route["client_timing"], route))
     )
 
@@ -995,6 +1017,10 @@ def _read_outcome(row, attempt_sequence, step):
             for route, values in _evidence_items(result, raw, row["client_timing"]):
                 if _valid_client_timing(values, route):
                     route["client_timing"] = values
+        if "stream_drain" in columns:
+            for route, values in _evidence_items(result, raw, row["stream_drain"]):
+                if _valid_stream_drain(values, route):
+                    route["stream_drain"] = values
         if "native_input" in columns:
             for route, values in _evidence_items(result, raw, row["native_input"]):
                 if valid_native_input(values):
@@ -1124,17 +1150,19 @@ def parse_turn_attempt_options(terms, *, default_turn=None, usage_command=False)
     return options
 
 
-def trim_provider_timing(route, *, include_phases, include_client_timing):
+def trim_provider_timing(route, *, include_phases, include_client_timing, include_stream_drain=True):
     if not include_phases:
         for key in ("phases", "dispatch_timing", "context_packing"):
             route.pop(key, None)
     if not include_phases or not include_client_timing:
         route.pop("client_timing", None)
+    if not include_phases or not include_stream_drain:
+        route.pop("stream_drain", None)
 
 
 def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, before=None,
                        include_timing=True, include_usage=False, include_phases=True, include_context_change=True,
-                       include_headless=False, include_client_timing=True):
+                       include_headless=False, include_client_timing=True, include_stream_drain=True):
     """Read request boundaries and optional transport evidence from the same journal snapshot."""
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.turn_recovery import turn_recovery_in
@@ -1193,7 +1221,8 @@ def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, be
                         if change := prepared_request_change(outcome, prior):
                             row["context_change"] = change
                     for route in outcome["routes"]:
-                        trim_provider_timing(route, include_phases=include_phases, include_client_timing=include_client_timing)
+                        trim_provider_timing(route, include_phases=include_phases, include_client_timing=include_client_timing,
+                                             include_stream_drain=include_stream_drain)
                     row["provider_outcome"] = outcome
             return {
                 "schema": TURN_ATTEMPTS_SCHEMA, "turn_id": turn.id, "through_seq": turn.tail,
@@ -1374,6 +1403,8 @@ def provider_activity_fields(summary):
         fields["context_change"] = change
     if activity := route.get("stream_activity"):
         fields["stream_activity"] = activity
+    if drain := route.get("stream_drain"):
+        fields["stream_drain"] = drain
     if http := route.get("http"):
         fields["http_state"] = http["state"]
         if exchanges := http["exchanges"]:
@@ -1494,6 +1525,12 @@ def format_client_timing(route):
         elapsed = payload["at_ns"] - route["dispatch_timing"]["adapter_entered_ns"]
         kinds = ", ".join(kind.replace("_", " ") for kind in payload["kinds"])
         parts.append(f"first model payload ({kinds}) {format_elapsed_us(elapsed // 1_000)} after adapter entry")
+    if (drain := route.get("stream_drain")) and (dispatch := route.get("dispatch_timing")):
+        elapsed = drain["at_ns"] - dispatch["adapter_entered_ns"]
+        parts.append(f"provider stream drained {format_elapsed_us(elapsed // 1_000)} after adapter entry")
+        if "finish_ns" in drain:
+            elapsed = drain["finish_ns"] - drain["at_ns"]
+            parts.append(f"route observation ended {format_elapsed_us(elapsed // 1_000)} after drain")
     return parts
 
 
@@ -1510,6 +1547,8 @@ def format_stream_activity(activity):
 
 def live_model_activity(fields, *, visible_text=False):
     """Describe the latest observed output separately from the request lifecycle."""
+    if fields.get("stream_drain"):
+        return "settling_reply"
     payload = (fields.get("stream_activity") or {}).get("latest_payload")
     if payload in ("reasoning", "tool_call", "text", "usage"):
         return payload

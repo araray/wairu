@@ -574,6 +574,7 @@ async def test_observation_sidecars_are_keyed_to_the_original_status_row(tmp_pat
         "prepared_context": {"messages": 1},
         "stream_activity": {"chunks": 6, "reasoning_chunks": 3, "text_chunks": 1,
                             "tool_call_chunks": 1, "usage_chunks": 1, "latest_payload": "tool_call"},
+        "stream_drain": {"at_ns": 29},
         "client_timing": {"queue_wait": {"state": "admitted", "queued_ns": 13, "end_ns": 19},
                           "first_payload": {"at_ns": 27, "kinds": ["reasoning"]}},
         "context_packing": {"estimated_budget": {"final_token_count": 17, "available_context_tokens": 99},
@@ -587,7 +588,14 @@ async def test_observation_sidecars_are_keyed_to_the_original_status_row(tmp_pat
         [raw] = db.execute("SELECT result FROM coding_provider_outcomes WHERE turn_id=?", (writer.id,)).fetchone()
         core = json.loads(raw)
         assert {"http_transfers", "dispatch_timing", "context_packing", "stream_activity",
-                "client_timing"}.isdisjoint(core["routes"][0])
+                "client_timing", "stream_drain"}.isdisjoint(core["routes"][0])
+        [drain] = db.execute("SELECT stream_drain FROM coding_provider_outcomes").fetchone()
+        invalid = json.loads(drain)
+        invalid["routes"][0]["at_ns"] = 7
+        db.execute("UPDATE coding_provider_outcomes SET stream_drain=?", (json.dumps(invalid),))
+        checked = provider_outcomes_in(db, writer.id, attempt_sequence=at, step=0)["routes"][0]
+        assert "stream_drain" not in checked and checked["stream_activity"] == route["stream_activity"]
+        db.execute("UPDATE coding_provider_outcomes SET stream_drain=?", (drain,))
         [client] = db.execute("SELECT client_timing FROM coding_provider_outcomes").fetchone()
         invalid = json.loads(client)
         invalid["routes"][0]["first_payload"]["at_ns"] = 7
@@ -635,6 +643,7 @@ async def test_provider_latency_keeps_fallbacks_http_retries_and_gaps_scoped(tmp
     second = {"instance": "fallback", "model": "team/chess", "outcome": "returned", "duration_ns": 73 * ms,
               "phases": [resolved, entering, {"phase": "finished", "elapsed_ns": 73 * ms}],
               "dispatch_timing": {"resolved_ns": 76 * ms, "adapter_entered_ns": 79 * ms},
+              "stream_drain": {"at_ns": 120 * ms, "finish_ns": 149 * ms},
               "http": {"state": "observed", "missing": 0, "limited": False, "exchanges": [
                   {"exchange": 1, "outcome": "eof", "status_code": 200, "duration_ns": 35 * ms},
               ]}, "http_transfers": [
@@ -660,6 +669,9 @@ async def test_provider_latency_keeps_fallbacks_http_retries_and_gaps_scoped(tmp
                                        routes_with_http_observations=2, observed_http_exchanges=3,
                                        http_observation_gaps=1, routes_with_http_limit=1)
     stages = profile["stages"]
+    assert stages["adapter_to_stream_drain"]["p50_ns"] == 41 * ms
+    assert stages["stream_drain_to_finish"]["p95_ns"] == 29 * ms
+    assert stages["stream_drain_to_finish"]["measured"] == 1
     opening = stages["dispatch_to_first_resolution"]
     assert (opening["measured"], opening["possible"], opening["p50_ns"], opening["p95_ns"]) == (2, 4, 0, 7 * ms)
     assert opening["longest"]["request_sequence"] == 2 and opening["longest"]["route_position"] == 1
@@ -841,6 +853,47 @@ def test_late_http_progress_advances_only_the_bound_open_exchange():
     observation.observe_response_progress(SimpleNamespace(**{**progress, "fragments": 900}))
     assert len(publications) == previous
     assert provider_activity_fields(publications[-1])["http_transfer"]["response_bytes"] == 4100
+
+
+def test_stream_drain_publishes_without_new_chunks_and_keeps_its_original_time(monkeypatch):
+    from wairu.sessions import recorded_provider
+    from wairu.tui.avui_app import _ModelRequest
+
+    published = []
+    observation = recorded_provider.ProviderObservation(
+        lambda summary, *, progress: published.append((summary, progress)), started_ns=0,
+    )
+    clock = 10
+    monkeypatch.setattr(recorded_provider, "monotonic_ns", lambda: clock)
+    origin = {"request_id": "b" * 32, "attempt_id": "c" * 32}
+    route = {**origin, "ordinal": 1, "provider": "fixture", "model": "model", "streaming": True, "dropped_before": 0}
+    observation.observe(SimpleNamespace(**route, sequence=1, elapsed_ns=0, phase="resolved"))
+    clock = 20
+    observation.observe(SimpleNamespace(**route, sequence=2, elapsed_ns=10, phase="adapter_entered"))
+    sample = {**origin, "reasoning_chunks": 0, "text_chunks": 1, "tool_call_chunks": 0, "usage_chunks": 0,
+              "chunks": 1, "latest_payload": "text"}
+    clock = 30
+    observation.observe_stream_activity(SimpleNamespace(**sample))
+    clock = 40
+    observation.observe_stream_activity(SimpleNamespace(**{**sample, "attempt_id": "d" * 32}, drained=True))
+    assert "stream_drain" not in published[-1][0]["routes"][0]
+    observation.observe_stream_activity(SimpleNamespace(**sample, drained=True))
+    live, progress = published[-1]
+    fields = recorded_provider.provider_activity_fields(live)
+    assert progress is False and fields["stream_drain"] == {"at_ns": 40}
+    assert recorded_provider.live_model_activity(fields) == "settling_reply"
+    request = _ModelRequest(step=0, sequence=2, started_ns=0)
+    request.observe(live)
+    assert "Provider stream drained · settling reply" in request.label()
+
+    clock = 50
+    observation.observe_stream_activity(SimpleNamespace(**{**sample, "chunks": 2, "usage_chunks": 1}, drained=True))
+    clock = 90
+    observation.observe(SimpleNamespace(**route, sequence=3, elapsed_ns=80, phase="finished", outcome="returned"))
+    [finished] = published[-1][0]["routes"]
+    assert finished["stream_drain"] == {"at_ns": 40, "finish_ns": 90}
+    assert finished["stream_activity"]["usage_chunks"] == 1
+    assert fields["stream_drain"] == {"at_ns": 40}
 
 
 def test_input_comparison_uses_only_the_successful_native_exchange():

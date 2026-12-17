@@ -12,14 +12,20 @@ _STAGES = {
     "route_queue_to_admission": ("Observed route wait to slot grant", "observed_routes"),
     "route_queue_to_exit": ("Observed route wait to exit before grant", "observed_routes"),
     "adapter_to_first_payload": ("Adapter entry to first observed model payload", "observed_routes"),
+    "adapter_to_stream_drain": ("Adapter entry to verified stream drain", "observed_routes"),
+    "stream_drain_to_finish": ("Verified stream drain to route observation end", "observed_routes"),
     "http_to_headers": ("HTTP request to headers", "observed_http_exchanges"),
     "headers_to_body_sample": ("HTTP headers to first observed body sample", "observed_http_exchanges"),
     "body_sample_to_end": ("HTTP first observed body sample to end", "observed_http_exchanges"),
     "http_to_end": ("HTTP request to end", "observed_http_exchanges"),
 }
-_OPTIONAL_STAGES = {"route_queue_to_admission", "route_queue_to_exit", "adapter_to_first_payload"}
+_OPTIONAL_STAGES = {
+    "route_queue_to_admission", "route_queue_to_exit", "adapter_to_first_payload",
+    "adapter_to_stream_drain", "stream_drain_to_finish",
+}
 _COORDINATION_TEXT_STAGES = (
     "route_queue_to_admission", "route_queue_to_exit", "http_to_headers", "adapter_to_first_payload", "adapter_to_finish",
+    "adapter_to_stream_drain", "stream_drain_to_finish",
 )
 
 
@@ -90,6 +96,14 @@ class _LatencyProfile:
                 **coordinate, "elapsed_ns": payload["at_ns"] - timing["adapter_entered_ns"],
                 "payload_kinds": payload["kinds"],
             })
+        if drain := route.get("stream_drain"):
+            samples["adapter_to_stream_drain"].append({
+                **coordinate, "elapsed_ns": drain["at_ns"] - timing["adapter_entered_ns"],
+            })
+            if "finish_ns" in drain:
+                samples["stream_drain_to_finish"].append({
+                    **coordinate, "elapsed_ns": drain["finish_ns"] - drain["at_ns"],
+                })
         _observe_http(route, coordinate, samples, self.coverage)
 
     def report(self, *, coordination=False, grouped=False):

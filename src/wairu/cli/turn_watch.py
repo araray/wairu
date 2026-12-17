@@ -24,6 +24,7 @@ from wairu.sessions.required_check import REQUIRED_CHECK_ANNOTATION_STATUSES, re
 from wairu.sessions.test_output import RUNNER_LABELS, format_test_output_rows
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
+    format_client_timing,
     format_dispatch_timing,
     format_native_input,
     format_prepared_change,
@@ -429,6 +430,7 @@ def format_watch_record(record):
         elif record.get("card_native_reply"):
             parts.append("verified reply retained for settlement")
         parts.extend(format_dispatch_timing(record.get("dispatch_timing")))
+        parts.extend(format_client_timing(record))
         parts.extend(format_stream_activity(record.get("stream_activity")))
         if "status_code" in record:
             parts.append(f"HTTP {record['status_code']}")

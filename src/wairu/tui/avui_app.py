@@ -68,6 +68,7 @@ from wairu.sessions.journal import JournalConflict, default_journal
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
+    format_client_timing,
     format_dispatch_timing,
     format_native_input,
     format_prepared_change,
@@ -209,6 +210,7 @@ class _ModelRequest:
         label = {
             "reasoning": "Receiving reasoning", "text": "Receiving text", "tool_call": "Receiving tool fragments",
             "usage": "Receiving usage", "awaiting_payload": "Waiting for model output", "waiting": "Waiting for model",
+            "settling_reply": "Provider stream drained · settling reply",
         }[activity]
         parts = [label]
         if "status_code" in self.fields:
@@ -229,6 +231,8 @@ class _ModelRequest:
         rows = [("Model request", " · ".join(progress))]
         if timing := format_dispatch_timing(fields.get("dispatch_timing")):
             rows.append(("Dispatch timing", " · ".join(timing)))
+        if timing := format_client_timing(fields):
+            rows.append(("Observed client timing", " · ".join(timing)))
         if self.first_visible_ms is not None:
             rows.append(("First visible text", f"{self.first_visible_ms:,} ms"))
         if prepared := format_prepared_context(fields.get("prepared_context", {})):

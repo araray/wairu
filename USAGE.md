@@ -10651,6 +10651,12 @@ Use `--step` to focus on a step and its admitted children. JSON Lines include
 the workflow step and the child's original request coordinates. Start the
 workflow with the capture flags for the child evidence you want to inspect.
 
+Use `wairu swarm watch BATCH_ID --member N` to see the provider drain while
+a worker is still recording its reply. The verified drain and the end of
+the provider route observation remain available in `wairu swarm timeline`.
+`wairu swarm usage BATCH_ID --text` includes measured drain intervals and
+their coverage by route.
+
 Use the actual step ID in `workflow timeline`. The local timeline discovers
 its registered worker captures and verifies the approval and step start. In
 AVUI, select the review step and press **l** for the timeline and **F4** to open
