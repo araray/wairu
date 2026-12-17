@@ -1684,7 +1684,7 @@ def test_budgeted_headless_resume_keeps_its_route_after_defaults_change(tmp_path
                                   'default_provider="unavailable"\ndefault_model="different-model"', 1)
         profile += '\n[wairu.darwin]\nengine="darwin"\n'
         harness.config.write_text(profile)
-        resume = [*output, "--resume-turn", turn.id]
+        resume = ["--output-format", "json", "--resume-turn", turn.id]
         assert harness.cli(*resume, "--provider", provider, expected=1)["state"] == "contract_changed"
         assert harness.cli(*resume, "--model", "unapproved-model", expected=1)["state"] == "contract_changed"
         harness.config.write_text(profile.replace('/v1"', '/changed/v1"'))
