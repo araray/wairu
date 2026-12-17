@@ -117,6 +117,17 @@ def test_closed_council_requests_survive_unavailable_sources_and_link_scoped_pol
         preview = cli(*weak_args, "--preview")
         assert preview["poll"]["answer_request"]["request"]["id"] == identity
         assert preview["source_grants"]["skeptic"] == [] and not script.followups
+        assert all(seat["destinations"] for seat in preview["poll"]["voters"])
+        # Changing the configured destination cannot admit this frozen poll.
+        profile = tmp_path / "wairu.toml"
+        saved_profile = profile.read_text()
+        profile.write_text(saved_profile.replace(f"{endpoint}/v1", f"{endpoint}/different"))
+        try:
+            problem = cli(*weak_args, "--expect-plan", preview["poll"]["sha256"], fail=True)
+            assert "configured routes changed" in problem
+            assert not script.followups and cli("polls", parent) == []
+        finally:
+            profile.write_text(saved_profile)
         launch = [str(entry), *root, "run", "--engine", "lite", "--tui-backend", "avui", "--session", "request-owner",
                   "--provider", "deepseek", "--model", fixture.MODEL]
         with Peer(launch, env, workspace, 50, tmp_path / "request.log") as peer:

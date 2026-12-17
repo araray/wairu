@@ -999,9 +999,15 @@ def council_roster(
     latest = council_knowledge(knowledge, order) == "latest"
     retained_rows = retained_rows or {}
     settled = {name for role, name in retained_rows if role == "voter"}
-    pin = partial(Seat.pin, llm=llm, output_limit=output_limit if budget_id else None, guarded_stream=guarded_stream,
-                  bind_destinations=bind_destinations, live_efforts=live_efforts,
-                  retain_direct_phases=bool(budget_id and (generation_policy or {}).get("verified_reply_max_bytes")))
+
+    def pin(seat: Seat) -> Seat:
+        return seat.pin(
+            llm, output_limit if budget_id else None, guarded_stream=guarded_stream,
+            bind_destinations=True if seat.destination_bindings() else bind_destinations,
+            live_efforts=live_efforts,
+            retain_direct_phases=bool(budget_id and (generation_policy or {}).get("verified_reply_max_bytes")),
+        )
+
     pinned = [seat if seat.name in carried_seats or seat.name in settled else pin(seat) for seat in seats]
     moderator = facilitator
     if facilitator and ("facilitator", facilitator.name) not in retained_rows:
