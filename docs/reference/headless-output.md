@@ -92,6 +92,7 @@ you have its ID.
 | Family | Types | Join keys |
 |---|---|---|
 | Lifecycle | `start`, `turn.opened`, `turn.paused`, `turn.resumed`, `turn.cancelled`, `result` | `turn_id` |
+| Darwin pause | `darwin.paused`, `darwin.resumed` | `at` is the committed journal sequence. A pause includes `command_id`. A resume includes the original `pause_seq`. |
 | Model | `model.started`, `model.progress`, `model.settled`, `model.retry_scheduled`, `model.preflight_refused`, `model.context_rejected`, `model.context_retry_prepared`, `model.context_retry_stopped`, `response.delta`, `response.repair_requested` | `(turn_id, attempt_at)`; `model.started.at` equals the later `attempt_at` |
 | Tools | `tool.proposed`, `tool.approval_requested`, `tool.approval`, `tool.started`, `tool.progress`, `tool.shell_progress`, `tool.settled`, `tool.activity`, `tool.hook.started`, `tool.hook.settled`, `tools.rejected`, `tools.stalled`, `tools.stall_closed` | `(turn_id, step, call_id)` |
 | Context | `context.pressure`, `context.feedback_compacted`, `context.feedback_offloaded`, `context.memory_recall`, plus headless compaction events | `step` |

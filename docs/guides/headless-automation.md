@@ -207,7 +207,8 @@ One correction step is allowed. Exit **4** means it still failed. Check
 | Survives a crash | No | Yes: `--resume-turn TURN_ID` |
 | Turn ID | None | stderr `Recorded coding turn ID`, and `turn_id` in JSONL |
 | Blocking questions and forms | No | Lite and Darwin with `--allow-questions` |
-| Steering, review, pause, cancel | No | Lite with `--allow-steering` and `--review-tools`; pause/cancel always on recorded Lite |
+| Pause | No | Lite and Darwin via `wairu turn pause TURN_ID --at SEQUENCE` |
+| Steering, review, cancel | No | Lite with `--allow-steering` and `--review-tools`. Cancel is available on recorded Lite turns. |
 | Inspect afterwards | Logs only | `wairu turn show/usage/diff/tools` |
 
 Resume in the **same workspace** with the **same profile and approval

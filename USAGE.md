@@ -13818,22 +13818,31 @@ wairu turn pause TURN_ID --at SEQUENCE
 wairu --resume-turn TURN_ID --output-format jsonl
 ```
 
-Wairu allows admitted work to settle and parks before another model request,
-tool admission, or final publication. `turn watch` shows `pausing` until
-the coordinator records `paused`, and keeps watching through continuation.
-The original process exits with code 10 and a `paused` JSONL result when
-enabled. Resume reuses recorded tool results and keeps unresolved requests
-subject to the usual recovery checks. A correction queued while paused can
-join the next model request when the turn enabled steering.
+New recorded Lite and Darwin turns support pause. The pause blocks new
+model requests, tool admissions, and final publication. `turn watch`
+shows `pausing` until the coordinator records `paused`, and keeps watching
+through continuation. The original process exits with code 10 and a
+`paused` result in JSONL.
 
-A recorded native job wait without tool hooks can park at its next status
-poll. The background jobs keep running. Resume continues the same wait
-with its original deadline. If the deadline elapsed while paused, Wairu
-checks the jobs once and sends that result to the model.
+Lite lets admitted work settle. A correction queued while paused can join
+the next request when the turn enabled steering. A recorded native job
+wait without tool hooks can park at its next poll. The jobs keep running.
+Resume continues the same wait under its original deadline. If the
+deadline passed, Wairu checks the jobs once and sends the result.
+
+Darwin interrupts the current wait and retains committed tool results.
+You can answer its open question or form while it is paused. The original
+question deadline applies. If a model request is still unconfirmed,
+`turn show` reports its cursor and resume requires
+`--retry-provider-at CURSOR` for an eligible direct request. A turn with
+a saved spending receipt follows its guarded recovery path. Set
+`headless_shared_pause = false` in `[wairu.darwin]` to disable pause for
+new recorded headless Darwin turns. `headless_pause_poll_seconds` defaults
+to 0.15.
 
 `--command-id UUID` makes a retry of the same pause and cursor idempotent.
 If the coordinator already exited, the command can park the turn offline
-under its lease. New recorded Lite turns support pause.
+under its lease.
 
 ### Stop a recorded headless turn
 
