@@ -54,6 +54,7 @@ from wairu.repl.provider_attempt import current_attempt_row
 from wairu.repl.skill_actions import RecipeError, parse_skill_request, prepare_recipe, select_skill, skill_text
 from wairu.repl.tower import is_tower_inspection, is_tower_runner, run_tower, tower_report
 from wairu.repl.usage_stats import (
+    Rows,
     TerminalActivity,
     budget_balance,
     status_rows,
@@ -148,9 +149,34 @@ class _ForegroundChat:
 
 @dataclass(frozen=True)
 class _InlineReport:
-    text: str
+    transcript: str
     status: TranscriptStatus
     owner: asyncio.Task | None
+
+
+def _statistics_transcript_rows(rows: Rows, token: str, activity: TerminalActivity) -> Rows:
+    # The transcript follows its bottom edge, even for a report opened during streaming.
+    summary_labels = {
+        "Required shell check", "Local tool calls", "Tool round limit", "Tool stop",
+        "Shell feedback offload", "File feedback offload",
+    }
+    activity_rows = set()
+    if activity.current_turn_meter is None:
+        summary_labels.add("Model requests")
+    else:
+        activity_rows.update((("Activity", activity.label), *activity.request_rows))
+    labels = {name for name, _ in rows}
+    if token == "usage" and {"Saved model steps", "Recorded input / output"} <= labels:
+        summary_labels.update({
+            "Current recorded turn", "Last recorded turn", "Recorded turn", "Recorded headless turn",
+            "Model requests", "Saved model steps", "Recorded input / output", "Model-card estimate",
+            "Provider-reported fees", "Saved reply awaiting recovery", "Turn spending · USD",
+        })
+
+    def priority(row: tuple[str, str]) -> int:
+        return 2 if row in activity_rows else int(row[0] in summary_labels)
+
+    return sorted(rows, key=priority)
 
 
 @dataclass
@@ -379,7 +405,7 @@ class WairuAvui:
         report = self._stream_report
         if report is not None and (not tool_activity or not self._owns_live_report(report.owner)):
             self._close_stream_report()
-            self._append(TranscriptRole.SYSTEM, report.text, report.status)
+            self._append(TranscriptRole.SYSTEM, report.transcript, report.status)
         self._flush_tower_reports()
 
     def assistant_message(self, text: str) -> None:
@@ -4427,6 +4453,7 @@ class WairuAvui:
             return
         title, reader = ("Usage", usage_rows) if token == "usage" else (status_title(args), status_rows)
         lines_visible = 8
+        transcript_report = None
         try:
             parts = args.split()
             if token != "usage" and len(parts) >= 2 and parts[0].casefold() == "attempts" and parts[1] == "--turn":
@@ -4452,6 +4479,7 @@ class WairuAvui:
                 rows.append(("Prompt prediction · this run", observed))
                 rows.append(("Prediction budget · USD", await budget_balance(prediction.budget)))
             live = self._owns_live_report(owner)
+            transcript_rows = _statistics_transcript_rows(rows, token, activity)
             if live and (not scope or (token == "usage" and len(scope) == 1 and scope[0].casefold() in {"run", "last"})):
                 labels = {name for name, _ in rows}
                 run_counts = ("This run · Lite calls", "This run · side questions") if token == "usage" else ()
@@ -4476,31 +4504,13 @@ class WairuAvui:
                     "Turn spending · USD",
                 ))}
                 rows.sort(key=lambda row: priority.get(row[0], len(priority)))
-            elif not live:
-                # Reports appended after streaming also follow the bottom of the transcript.
-                summary_labels = {
-                    "Required shell check", "Local tool calls", "Tool round limit", "Tool stop",
-                    "Shell feedback offload", "File feedback offload",
-                }
-                if activity.current_turn_meter is None:
-                    summary_labels.add("Model requests")
-                labels = {name for name, _ in rows}
-                if token == "usage" and {"Saved model steps", "Recorded input / output"} <= labels:
-                    summary_labels.update({
-                        "Current recorded turn", "Last recorded turn", "Recorded turn", "Recorded headless turn",
-                        "Model requests", "Saved model steps", "Recorded input / output", "Model-card estimate",
-                        "Provider-reported fees", "Saved reply awaiting recovery", "Turn spending · USD",
-                    })
-                summary = [row for row in rows if row[0] in summary_labels]
-                if activity.current_turn_meter is not None:
-                    summary.extend((("Activity", activity.label), *activity.request_rows))
-                for row in summary:
-                    if row in rows:
-                        rows.remove(row)
-                        rows.append(row)
+            if live:
+                transcript_report = "\n".join([title, *(f"{name} · {value}" for name, value in transcript_rows)])
+            else:
+                rows = transcript_rows
             lines = [title, *(f"{name} · {value}" for name, value in rows)]
             report, report_status = "\n".join(lines), TranscriptStatus.COMPLETE
-        self._show_report(report, report_status, lines=lines_visible, owner=owner)
+        self._show_report(report, report_status, lines=lines_visible, owner=owner, transcript=transcript_report)
 
     async def _open_attempt_history(self, terms):
         from wairu.sessions.journal import default_journal
@@ -4917,17 +4927,18 @@ class WairuAvui:
 
     def _show_report(
         self, report: str, status: TranscriptStatus = TranscriptStatus.COMPLETE, *, lines=8,
-        owner: asyncio.Task | None = None,
+        owner: asyncio.Task | None = None, transcript: str | None = None,
     ) -> None:
         if owner is None and self._stream_report is not None:
             owner = self._stream_report.owner
         if not self._owns_live_report(owner):
             owner = None
+        text = report if transcript is None else transcript
         if self.streaming_block is None and owner is None:
-            self._append(TranscriptRole.SYSTEM, report, status)
+            self._append(TranscriptRole.SYSTEM, text, status)
         else:
             # Keep active tool output and answer chunks independent of the inspection.
-            self._stream_report = _InlineReport(report, status, owner)
+            self._stream_report = _InlineReport(text, status, owner)
             self._show_inline(f"Esc hides · Tab to scroll\n{report}", lines=lines)
 
     def _show_inline(self, text: str, *, lines: int) -> None:

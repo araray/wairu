@@ -427,6 +427,7 @@ def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monk
     from replacement_interactive import Peer
 
     release = tmp_path / "release"
+    settle = Event()
     script = tmp_path / "check.py"
     private = "fixture-secret-in-check-output"
     script.write_text(
@@ -448,8 +449,12 @@ def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monk
             assert "Check finished." in content
             if offload:
                 assert len(content) < 1100 and "Use read_tool_output with artifact" in content
-            else:
-                assert len(content) > 17000
+                return self.answer_after_inspection
+            assert len(content) > 17000
+            return "The approved check completed."
+
+        def answer_after_inspection(self):
+            assert settle.wait(20), "The operator did not inspect the shell feedback"
             return "The approved check completed."
 
     model = Model("wairu", tmp_path)
@@ -485,10 +490,18 @@ def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monk
                 peer.terminal(b"peak child RSS")
             peer.terminal(b"Preview ended")
             peer.send(b"\x1b")
+            if offload:
+                try:
+                    peer.visible("Decision closed")
+                    peer.send(b"/usage last\r")
+                    peer.visible("Esc hides", "Usage", "Shell feedback offload")
+                finally:
+                    settle.set()
             peer.terminal(b"The approved check completed")
             if offload:
-                peer.send(b"/usage last\r")
-                peer.visible("Usage", "Shell feedback offload")
+                while "Esc hides" in peer.screen.plain_text():
+                    peer.read("the usage report to move to the transcript")
+                peer.visible("Shell feedback offload")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
