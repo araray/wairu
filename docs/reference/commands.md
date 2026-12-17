@@ -158,6 +158,14 @@ See [terminal commands](repl.md) for the interactive equivalents.
 | `index search QUERY` | Find live text and dependencies or search verified chunks from the published index |
 | `index verify RECEIPT` | Verify and reopen a saved search receipt without loading an index |
 
+For C++ include searches, set the ordered workspace paths in
+`[wairu.plugins.semantiscan]`. `cpp_include_roots` serves both forms.
+`cpp_quote_include_roots` serves quoted directives after the including
+file's directory and before the common roots. For example,
+`wairu index search 'what does src/engine.cpp include?' --strategy dependency`
+shows the verified workspace edges. `--receipt PATH` saves their original
+lookup order for later verification.
+
 [All families ↑](#browse-by-family)
 
 ## jobs
