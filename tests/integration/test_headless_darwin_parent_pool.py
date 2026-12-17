@@ -5,12 +5,13 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
 
 from benchmarks import replacement
-from tests.integration.test_recorded_darwin import cut, invoke, profile_for
+from tests.integration.test_recorded_darwin import CLI, cut, invoke, profile_for
 from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
@@ -31,7 +32,8 @@ def test_guarded_darwin_pool_authorized_retry_after_all_members_reject(tmp_path)
         if not target.exists():
             attempts.append((member, "write"))
             if sum(phase == "write" for _, phase in attempts) <= 2:
-                return replacement.HttpFailure(429, {"message": "fixture rate limit"}, headers={"Retry-After": "30"})
+                delay = "45" if member == "primary" else "90"
+                return replacement.HttpFailure(429, {"message": "fixture rate limit"}, headers={"Retry-After": delay})
             return "approved-write", "write_file", {"path": target.name, "content": "Verified\n"}
         if "You are a reflective AI agent" in messages:
             return "STEP_COMPLETED: yes\nPROGRESS: 0.90"
@@ -39,7 +41,7 @@ def test_guarded_darwin_pool_authorized_retry_after_all_members_reject(tmp_path)
 
     primary.answer = lambda body: answer(body, "primary")
     standby.answer = lambda body: answer(body, "standby")
-    with replacement.serve(primary) as first, replacement.serve(standby) as second:
+    with replacement.serve(primary) as first, replacement.serve(standby) as second, ExitStack() as cleanup:
         env, profile = profile_for(tmp_path, first)
         if source := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = source
@@ -84,6 +86,31 @@ targets=["primary:{replacement.MODEL}", "standby:moonshot-v1-8k"]
         assert status["recovery"]["kind"] == "retry_pool_phase", status
         assert first_result["termination_reason"] == "pool_phase_retry_required"
         cursor = str(status["through_seq"])
+        live_path, error_path = (tmp_path / name for name in ("live-watch.jsonl", "live-watch.err"))
+        args = [*CLI, "--config", str(profile), "turn", "watch", turn, "--after", cursor, "--json"]
+        with live_path.open("w") as output, error_path.open("w") as errors:
+            watcher = subprocess.Popen(args, cwd=workspace, env=env, stdout=output, stderr=errors, text=True)
+
+        def stop_watcher():
+            if watcher.poll() is None:
+                watcher.kill()
+            watcher.wait(timeout=5)
+
+        cleanup.callback(stop_watcher)
+
+        def watch_frames_until(predicate):
+            end = time.monotonic() + 20
+            while time.monotonic() < end:
+                frames = [json.loads(line) for line in live_path.read_text().splitlines(keepends=True) if line.endswith("\n")]
+                if any(predicate(frame) for frame in frames):
+                    return frames
+                if watcher.poll() is not None:
+                    break
+                time.sleep(0.05)
+            pytest.fail(f"The watch did not publish the expected frame. {error_path.read_text()}")
+
+        watch_frames_until(lambda frame: frame.get("pool_phase_retry_attempts") == [2, 3]
+                           and frame["through_seq"] == int(cursor))
         assert invoke(workspace, env, profile, "turn", "retry-provider", turn, "--at", str(int(cursor) - 1)).returncode
         approval = run("turn", "retry-provider", turn, "--at", cursor)
         assert approval["attempts"] == [2, 3]
@@ -98,6 +125,11 @@ targets=["primary:{replacement.MODEL}", "standby:moonshot-v1-8k"]
         assert attempts == expected and ledger.status(budget, attempts=True)["attempts"] == held
         deadline = waiting["pool_retry_at_ms"]
         time.sleep(max(0, (deadline + 60 - time.time_ns() // 1_000_000) / 1_000))
+        expired = watch_frames_until(lambda frame: frame.get("pool_retry_authorization") == approval
+                                     and frame["through_seq"] == approval["sequence"] and "pool_retry_at_ms" not in frame)[-1]
+        [still_cooling] = expired["pool_cooldowns"]
+        assert still_cooling["target"] == "kimi:moonshot-v1-8k#standby"
+        assert attempts == expected and ledger.status(budget, attempts=True)["attempts"] == held
 
         launcher = [sys.executable, "-c", """
 import os
@@ -119,6 +151,8 @@ main()
         saved = run("turn", "recovery", turn, "--json")
         assert saved["recovery"]["kind"] == "recover_provider_reply" and saved["parent_phase"]["number"] == 4
         assert saved["parent_phase"]["reply_saved"]
+        watch_frames_until(lambda frame: (frame.get("parent_phase") or {}).get("number") == 4
+                           and frame["parent_phase"]["reply_saved"] is True)
         assert len(primary.requests) == 3 and len(standby.requests) == 1
         assert primary.requests[1]["body"] == primary.requests[2]["body"]
 
@@ -134,6 +168,26 @@ main()
         assert len(settled) == request_count
         assert run(*resume) == completed and not primary.failures and not standby.failures
         assert len(primary.requests) + len(standby.requests) == request_count
+        assert watcher.wait(timeout=20) == 0, error_path.read_text()
+
+        result = invoke(workspace, env, profile, "turn", "watch", turn, "--json", "--once", timeout=45)
+        assert result.returncode == 0, result.stderr
+        frames = [json.loads(line) for line in result.stdout.splitlines()]
+        events = [(frame["sequence"], event) for frame in frames for event in frame.get("events", ())]
+        cooldowns = [(at, event) for at, event in events if event["type"] == "model.pool_cooldown"]
+        assert [event["model_call"] for _, event in cooldowns] == [2, 3]
+        assert {event["target"] for _, event in cooldowns} == {
+            f"deepseek:{replacement.MODEL}#primary", "kimi:moonshot-v1-8k#standby",
+        }
+        for at, event in cooldowns:
+            assert event["status_code"] == 429 and event["attempt_at"] < at <= int(cursor)
+        [authorized] = [event for _, event in events if event["type"] == "darwin.pool_retry_authorized"]
+        assert authorized["attempts"] == [2, 3] and authorized["reviewed_at"] == int(cursor)
+        assert frames[-1]["state"] == "closed" and "parent_phase" not in frames[-1]
+        live = live_path.read_text()
+        assert all(frame.get("sequence", int(cursor) + 1) > int(cursor) for frame in map(json.loads, live.splitlines()))
+        for capture in (result.stdout, live):
+            assert "artifact.txt" not in capture and replacement.KEY not in capture and "Verified the original artifact." not in capture
 
 
 @pytest.mark.parametrize("fallback_policy", ["recover", "ceiling", "disabled"])

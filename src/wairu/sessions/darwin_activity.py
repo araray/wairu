@@ -1,17 +1,33 @@
 """Project committed Darwin receipts without exposing prompts, arguments or output."""
 
+from datetime import datetime, timezone
+
 from wairu.sessions.darwin_attempts import FLY_ATTEMPTS
 from wairu.sessions.darwin_effects import EDITOR_IDEMPOTENT_TOOL
+from wairu.sessions.darwin_parent_spending import (
+    PARENT_POOL_RETRY,
+    PARENT_REJECTION,
+    parent_pool_attempt_target,
+)
 from wairu.sessions.darwin_read_observation import READ_OBSERVATION, read_observation_metadata
+from wairu.sessions.darwin_recording import (
+    DARWIN_HOOK_SKIPPED,
+    DARWIN_OPERATOR_INTERRUPTED,
+    DARWIN_SHELL_OBSERVED,
+)
 from wairu.sessions.darwin_retry import RETRY_AUTHORIZATION, RETRY_AUTHORIZED_EVENT
-from wairu.sessions.darwin_recording import DARWIN_HOOK_SKIPPED, DARWIN_OPERATOR_INTERRUPTED, DARWIN_SHELL_OBSERVED
 from wairu.sessions.darwin_shared_review import DARWIN_REVIEW_DECIDED, approval_display_state
 from wairu.sessions.darwin_steering import STEERING_BINDING
 from wairu.sessions.darwin_verifier_job import pending_verifier_job, verifier_job_key
 from wairu.sessions.journal import format_elapsed_us
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_darwin_turn import DARWIN_SHELL_EXIT, format_darwin_shell_exit
-from wairu.sessions.turn_pausing import DARWIN_PAUSED, DARWIN_PAUSED_EVENT, DARWIN_RESUMED, DARWIN_RESUMED_EVENT
+from wairu.sessions.turn_pausing import (
+    DARWIN_PAUSED,
+    DARWIN_PAUSED_EVENT,
+    DARWIN_RESUMED,
+    DARWIN_RESUMED_EVENT,
+)
 
 _CHECK_STATES = {"missing", "passed", "failed", "timed_out", "denied", "blocked", "unconfirmed", "inconsistent", "superseded"}
 _EFFECT_STATES = {"started", "succeeded", "failed", "unknown", "skipped", "detached"}
@@ -78,6 +94,8 @@ class DarwinWatch:
         if event["kind"] == DARWIN_SHELL_OBSERVED:
             receipt, _ = recording.shell_owner_observations[body["effect"]]
             return [{"type": DARWIN_SHELL_OBSERVED, "tool": "run_command", **receipt}]
+        if event["kind"] == PARENT_POOL_RETRY:
+            return [{"type": PARENT_POOL_RETRY, "attempts": body["attempts"], "reviewed_at": body["reviewed_at"]}]
         if event["kind"] in ("question.requested", "question.form.requested", "question.resolved", "question.form.resolved",
                              "question.background.requested", "question.background.resolved"):
             return [{"type": "darwin.question", "tool": body["call_id"], "model_call": body["step"],
@@ -108,6 +126,15 @@ class DarwinWatch:
             }
 
     def _boundaries(self, body, previous):
+        if rejection := body.get(PARENT_REJECTION):
+            number = rejection["number"]
+            deadline = rejection.get("until_ms")
+            yield {
+                "type": "model.pool_cooldown" if deadline is not None else "darwin.model_rate_limited",
+                "model_call": number, "attempt_at": self.recording.attempt_sequences[number],
+                "target": parent_pool_attempt_target(self.recording, number), "status_code": rejection["status"],
+                **({"until_ms": deadline} if deadline is not None else {}),
+            }
         if DARWIN_PAUSED in body:
             yield {"type": DARWIN_PAUSED_EVENT}
         elif DARWIN_RESUMED in body:
@@ -192,6 +219,15 @@ def format_darwin_receipt(record):
         if event["type"] == DARWIN_SHELL_EXIT:
             lines.extend(format_darwin_shell_exit(event["shell_exit"]))
             continue
+        if event["type"] in ("model.pool_cooldown", "darwin.model_rate_limited"):
+            deadline = event.get("until_ms")
+            until = f" · until {format_cooldown_deadline(deadline)}" if deadline is not None else ""
+            lines.append(f"#{record['sequence']} {event['target']} · call {event['model_call']} · HTTP 429{until}")
+            continue
+        if event["type"] == PARENT_POOL_RETRY:
+            calls = ", ".join(map(str, event["attempts"]))
+            lines.append(f"#{record['sequence']} Pool retry authorized · calls {calls} · reviewed #{event['reviewed_at']}")
+            continue
         parts = [f"#{record['sequence']} {event['type'].removeprefix('darwin.').replace('_', ' ')}"]
         if "model_call" in event:
             parts.append(f"call {event['model_call']}")
@@ -213,3 +249,22 @@ def format_darwin_receipt(record):
             parts.append("recovered")
         lines.append(" · ".join(parts))
     return "\n".join(lines)
+
+
+def format_cooldown_deadline(milliseconds):
+    return datetime.fromtimestamp(milliseconds / 1000, timezone.utc).isoformat(timespec="milliseconds")
+
+
+def format_darwin_watch_state(record):
+    if phase := record.get("parent_phase"):
+        charge = phase["charge_state"] or "unreserved"
+        reply = " · reply saved" if phase["reply_saved"] else ""
+        yield f"Call {phase['number']} · {phase['phase']} · {phase['instance']}:{phase['model']} · charge {charge}{reply}"
+    if offer := record.get("pool_phase_retry_attempts"):
+        yield f"Pool retry needs approval · calls {', '.join(map(str, offer))}"
+    if retry := record.get("pool_retry_authorization"):
+        yield f"Pool retry pending · authorized at #{retry['sequence']}"
+    for cooldown in record.get("pool_cooldowns", ()):
+        yield f"{cooldown['target']} · HTTP 429 · until {format_cooldown_deadline(cooldown['until_ms'])}"
+    if deadline := record.get("pool_retry_at_ms"):
+        yield f"Earliest member cooldown expires at {format_cooldown_deadline(deadline)}"

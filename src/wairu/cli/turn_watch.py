@@ -403,6 +403,10 @@ def format_watch_record(record):
         from wairu.spec_verification import spec_completion_notices
 
         lines = [f"Turn {record['turn_id']} · {record['state']} · through #{record['through_seq']}"]
+        if record.get("engine") == "darwin":
+            from wairu.sessions.darwin_activity import format_darwin_watch_state
+
+            lines.extend(format_darwin_watch_state(record))
         completion = record.get("completion", {})
         if check := completion.get("required_check"):
             lines.append(f"Required shell check {required_check_summary(check)}.")

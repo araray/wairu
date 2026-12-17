@@ -127,15 +127,18 @@ def validate_parent_rejection(recording, rejection, recent):
 
 
 def _parent_cooldown_deadlines(recording):
-    scope = recording.opening.get(PARENT_SPEND, {})
     deadlines = {}
     for number, rejection in recording.parent_rejections.items():
         if (deadline := rejection.get("until_ms")) is not None:
-            route = _route_scope(scope, recording.parent_attempts[number])
-            quote = route["quote"]
-            target = f"{route['adapter']}:{quote['model']}#{quote['configured_instance']}"
+            target = parent_pool_attempt_target(recording, number)
             deadlines[target] = max(deadline, deadlines.get(target, 0))
     return deadlines
+
+
+def parent_pool_attempt_target(recording, number):
+    route = _route_scope(recording.opening[PARENT_SPEND], recording.parent_attempts[number])
+    quote = route["quote"]
+    return f"{route['adapter']}:{quote['model']}#{quote['configured_instance']}"
 
 
 def parent_pool_cooldown_status(recording):
@@ -143,6 +146,15 @@ def parent_pool_cooldown_status(recording):
         return {}
     pool = recording.opening.get(PARENT_SPEND, {}).get("pool")
     return cooldown_status(_parent_cooldown_deadlines(recording), len(pool["offers"])) if pool else {}
+
+
+def parent_pool_operator_status(recording):
+    status = parent_pool_cooldown_status(recording)
+    if offer := recording.pool_retry_offer():
+        status["pool_phase_retry_attempts"] = offer
+    if retry := recording.pending_pool_retry:
+        status["pool_retry_authorization"] = retry
+    return status
 
 
 def pool_retry_candidates(recording):
@@ -201,7 +213,7 @@ def parent_usage_in(db, recording, numbers):
     return balance, attempts
 
 
-def parent_recovery_status(recording):
+def parent_recovery_status(recording, *, pin_cursor=False):
     """Project recovery from the last pending phase without reading response data."""
     if PARENT_SPEND not in recording.opening or len(recording.parent_attempts) <= recording.parent_phase_anchor:
         return None
@@ -209,6 +221,12 @@ def parent_recovery_status(recording):
     binding = recording.parent_attempts[len(recording.parent_attempts)]
     with ledger.journal.transaction() as db:
         db.execute("BEGIN")
+        if pin_cursor:
+            writer = recording.writer
+            row = db.execute("SELECT tail FROM streams WHERE id=? AND workspace=? AND category=?",
+                             (writer.id, writer.workspace, writer.category)).fetchone()
+            if row is None or row["tail"] != writer.tail:
+                return None
         state = ledger.attempt_state_in(db, recording.opening[PARENT_SPEND]["budget"], _owner(recording), binding["key"])
         saved = _has_table(db, _PROOFS) and db.execute(
             "SELECT 1 FROM darwin_guarded_replies WHERE turn=? AND number=?", (recording.writer.id, binding["number"]),

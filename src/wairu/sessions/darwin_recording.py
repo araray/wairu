@@ -24,7 +24,7 @@ from wairu.sessions.darwin_edit_gate import terminal_verifier_edit_images, termi
 from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
 from wairu.sessions.darwin_parent_spending import (
     PARENT_ATTEMPT, PARENT_POOL_RETRY, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED,
-    check_pool_rejection, parent_pool_cooldown_status, pool_retry_candidates, validate_parent_rejection,
+    check_pool_rejection, parent_pool_operator_status, pool_retry_candidates, validate_parent_rejection,
 )
 from wairu.sessions.darwin_read_observation import (
     READ_OBSERVATION,
@@ -1436,8 +1436,7 @@ class DarwinRecording:
             "pending_provider_at": self.unconfirmed_provider_attempt,
             **({"parent_budget_id": scope["budget"], **({"parent_pool": scope["pool"]["name"]} if "pool" in scope else {})}
                if (scope := self.opening.get(PARENT_SPEND)) else {}),
-            **parent_pool_cooldown_status(self),
-            **({"pool_retry_authorization": retry} if (retry := self.pending_pool_retry) else {}),
+            **parent_pool_operator_status(self),
             **({"native_decision_stream_bytes": stream_bytes} if stream_bytes else {}),
             **({"swarm_reviewer": {"route": worker["grant"], "budget_id": worker_scope["budget_id"],
                                    "guarded": worker_scope["guarded_streams"]}}

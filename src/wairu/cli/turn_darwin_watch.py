@@ -7,6 +7,10 @@ from time import sleep
 from wairu.cli.turn_trace_watch import TurnTraceWatch
 from wairu.cli.turn_watch import watch_completion_fields
 from wairu.sessions.darwin_activity import DarwinWatch
+from wairu.sessions.darwin_parent_spending import (
+    parent_pool_operator_status,
+    parent_recovery_status,
+)
 from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
 from wairu.sessions.darwin_verifier_receipts import DarwinVerifierReceipts
 
@@ -40,10 +44,14 @@ def watch_darwin_turn(recording, emit, *, schema, after, once, captures, recorde
             state = "abandoned"
         else:
             state = "active" if coordinator.claimed() else "idle"
-        if published != (writer.tail, state):
+        details = parent_pool_operator_status(recording)
+        if recording.pending and (phase := parent_recovery_status(recording, pin_cursor=True)):
+            details["parent_phase"] = phase
+        position = writer.tail, state, details
+        if published != position:
             completion = watch_completion_fields(recording.completed) if recording.completed is not None else {}
-            emit({**base, "type": "watch.state", "through_seq": writer.tail, "state": state, **completion})
-            published = writer.tail, state
+            emit({**base, "type": "watch.state", "through_seq": writer.tail, "state": state, **details, **completion})
+            published = position
         terminal = not recording.pending
         trace_active = trace_watch and trace_watch.poll(writer.tail, projection, snapshot=once, terminal=terminal)
         if once or (terminal and not trace_active):

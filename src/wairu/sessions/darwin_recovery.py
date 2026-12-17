@@ -84,11 +84,10 @@ def _next_boundary(recording, snapshot):
         attempt = parent_recovery_status(recording)
         if attempt:
             snapshot["parent_phase"] = attempt
-        if candidates := recording.pool_retry_offer():
-            snapshot["pool_phase_retry_attempts"] = candidates
+        if snapshot.get("pool_phase_retry_attempts"):
             command = ["wairu", "turn", "retry-provider", ident, "--at", cursor]
             return "retry_pool_phase", "Every member returned HTTP 429. Review and authorize another pool walk.", command
-        if recording.pending_pool_retry:
+        if snapshot.get("pool_retry_authorization"):
             if "pool_retry_at_ms" in snapshot:
                 return "wait_for_pool", "The approved retry is waiting for a pool member's cooldown to expire.", resume
             return "resume", "The approved retry can resume once a recorded route is eligible.", resume
