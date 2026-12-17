@@ -574,6 +574,8 @@ class WorkflowInspector(AgentTaskActionService):
         tree = self.surface.tree
         if tree is not None:
             tree.mount(self.surface, view)
+            if isinstance(view, TraceBrowser):
+                view.bind_keys()
             self.timeline = view
             self.panel.set_visibility(Visibility.HIDDEN)
             self.surface.set_tracks([Length.cells(0), Length.fill()])

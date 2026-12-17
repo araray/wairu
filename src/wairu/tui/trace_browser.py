@@ -271,8 +271,13 @@ class TraceBrowser(Stack):
 
     def on_mount(self):
         super().on_mount()
-        self.router = self.tree.router
-        self.key_handler = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
+        self.bind_keys()
+
+    def bind_keys(self):
+        """Register input before focus moves, even while AVUI has queued on_mount."""
+        if self.key_handler is None:
+            self.router = self.tree.router
+            self.key_handler = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
 
     def on_unmount(self):
         if self.follow_task is not None:
@@ -337,12 +342,13 @@ class TraceBrowser(Stack):
         payload = context.event.payload
         if self.notes is not None or not isinstance(payload, dict):
             return
-        if payload.get("key") == "Esc":
+        if payload.get("key") in ("Esc", "Escape"):
             if self.prompt_selection:
                 self.activate(self.prompt_selection[0])
             else:
                 self.close()
             context.mark_handled()
+            context.prevent_default()
         elif (payload.get("key") == "F9" and self._has_prompt()
               and (key := self.selection.cursor_key) in self.attempt_indices):
             self._select_prompt(key)
@@ -764,6 +770,7 @@ class TraceSearchView(Stack):
                                     attempt=row["attempt"], close_label="Return to search results",
                                     path=path, checkpoint=checkpoint, matching_exchanges=row.get("matching_exchanges", ()))
         self.tree.mount(self, self.browser)
+        self.browser.bind_keys()
         self.results.set_visibility(Visibility.HIDDEN)
         self.set_tracks([Length.cells(0), Length.fill()])
         self.tree.focus_manager.request_focus(self.browser.selection, "trace-search")

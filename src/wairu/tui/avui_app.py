@@ -3752,6 +3752,7 @@ class WairuAvui:
                                follow_state=update.state if update else None, path=follower.path if follower else path,
                                checkpoint=update.checkpoint if update else checkpoint)
         self._mount_view(browser, browser.selection)
+        browser.bind_keys()
         self.trace_browser = browser
         if follower is not None and not update.terminal:
             browser.follow(follower)

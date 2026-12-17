@@ -358,6 +358,7 @@ class TraceTimelineView(Stack):
                 browser = TraceBrowser(report, workspace, self._close_capture, attempt=attempt,
                                        path=path, checkpoint=checkpoint, close_label="Return to timeline")
                 self.tree.mount(self, browser)
+                browser.bind_keys()
                 self.capture_browser = browser
                 self.timeline.set_visibility(Visibility.HIDDEN)
                 self.set_tracks([Length.cells(0), Length.fill()])
