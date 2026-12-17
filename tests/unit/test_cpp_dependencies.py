@@ -280,7 +280,8 @@ async def test_cpp_compilation_database_pins_translation_unit_flags_and_receipt(
     database = build / "compile_commands.json"
     entries = [
         {"directory": str(build), "file": "../src/main.cpp",
-         "arguments": ["c++", "-I../alternate", "-iquote", "../quote path", "-I", "../include", "-c", "../src/main.cpp"]},
+         "arguments": ["c++", "-I../include", "-I../alternate", "-iquote", "../quote path",
+                       "-isystem", "../include", "-c", "../src/main.cpp"]},
         {"directory": str(build), "file": "../src/backup.cpp",
          "arguments": ["c++", "-I", "../include", "-c", "../src/backup.cpp"]},
     ]
