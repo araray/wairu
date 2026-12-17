@@ -10,13 +10,13 @@ from wairu.credentials import (
     CredentialError,
     ProviderStartupError,
     format_missing_provider_credential,
-    provider_adapter_class,
     provider_adapter_names,
     provider_credential_env,
     provider_dependency_failure,
     provider_dependency_issue,
     provider_instance_name,
     provider_inventory,
+    provider_model_card_namespace,
 )
 from wairu.repl.model_catalog import MODEL_ID, catalog_status, format_catalog_status
 
@@ -146,13 +146,12 @@ def _default_route(config):
     return _route(values.get("default_provider"), values.get("default_model"))
 
 
-def _model_card(name, adapter, model, adapter_class):
-    if not model or adapter_class is None:
+def _model_card(name, model, namespace):
+    if not model or namespace is None:
         return None
     from llmcore.model_cards import get_model_card_registry
 
     registry = get_model_card_registry()
-    namespace = getattr(adapter_class, "model_card_provider", None) or adapter
     for candidate in dict.fromkeys((name, namespace)):
         card = registry.get(candidate, model)
         if card is not None:
@@ -214,7 +213,7 @@ def provider_status(config_path=None, *, session=None, instance: str | None = No
     for name in sorted(names):
         settings = configured.get(name, {})
         adapter = settings.get("adapter", name if name in adapter_names else None)
-        adapter_class = provider_adapter_class(adapter)
+        card_namespace = provider_model_card_namespace(adapter)
         default_model = _model_id(settings.get("default_model"))
         model = default_model
         for route in (configured_default, selected):
@@ -226,13 +225,13 @@ def provider_status(config_path=None, *, session=None, instance: str | None = No
             "instance": name,
             "configured": None if config_error else name in configured,
             "adapter": adapter,
-            "adapter_registered": adapter_class is not None,
+            "adapter_registered": card_namespace is not None,
             "responses_api": settings.get("responses_api"),
             "credential": settings.get("credential"),
             "loaded": None if loaded is None else name in loaded,
             "default_model": default_model,
             "model": model,
-            "model_card": _model_card(name, adapter, model, adapter_class),
+            "model_card": _model_card(name, model, card_namespace),
             "catalog": catalog_status(session, name) if session is not None else None,
             **({"dependency_required": dependency.dependency, "dependency_detail": str(dependency)}
                if dependency else {}),

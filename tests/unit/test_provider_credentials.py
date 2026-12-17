@@ -999,6 +999,46 @@ async def test_status_distinguishes_keys_clients_and_cards_without_fetching_secr
     assert "openai" not in report and not vault.reads
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_status_uses_instance_card_before_the_registered_namespace(tmp_path, monkeypatch, vault, legacy):
+    from llmcore import model_cards
+    from llmcore.providers import manager
+    from wairu.provider_status import provider_status
+
+    class CustomAdapter:
+        model_card_provider = "custom-cards"
+
+    monkeypatch.setitem(vars(manager), "PROVIDER_MAP", {"extension": CustomAdapter})
+    if legacy:
+        monkeypatch.delattr(manager, "provider_model_card_namespace", raising=False)
+        monkeypatch.delattr(manager, "get_provider_type", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    profile = tmp_path / "profile.toml"
+    profile.write_text(
+        '[providers.office]\ntype = "extension"\ndefault_model = "office-model"\n'
+        '[providers.lab]\ntype = "extension"\ndefault_model = "shared-model"\n'
+        '[providers.unknown]\ntype = "absent"\ndefault_model = "office-model"\n'
+    )
+    card = SimpleNamespace(
+        capabilities=SimpleNamespace(function_calling=True, reasoning=False),
+        context=SimpleNamespace(max_input_tokens=4096),
+    )
+    cards = {
+        ("office", "office-model"): card,
+        ("custom-cards", "office-model"): card,
+        ("custom-cards", "shared-model"): card,
+        ("unknown", "office-model"): card,
+    }
+    registry = SimpleNamespace(get=lambda namespace, model: cards.get((namespace, model)))
+    monkeypatch.setattr(model_cards, "get_model_card_registry", lambda: registry)
+
+    rows = {row["instance"]: row for row in provider_status(profile)["providers"]}
+    assert rows["office"]["adapter_registered"] and rows["office"]["model_card"]["namespace"] == "office"
+    assert rows["lab"]["adapter_registered"] and rows["lab"]["model_card"]["namespace"] == "custom-cards"
+    assert rows["unknown"]["adapter_registered"] is False
+    assert rows["unknown"]["model_card"] is None
+
+
 @pytest.mark.parametrize("destination", ["session", "vault"])
 async def test_recovery_set_key_from_file_aborts_on_a_stale_review(tmp_path, monkeypatch, vault, session, destination):
     from wairu.repl.recovery import RecoveryReview, TurnRecovery

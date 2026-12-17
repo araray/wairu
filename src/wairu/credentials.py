@@ -191,12 +191,16 @@ def provider_adapter_names() -> tuple[str, ...]:
     return names() if names is not None else tuple(manager.PROVIDER_MAP)
 
 
-def provider_adapter_class(name: str | None) -> type | None:
-    """Load the requested adapter when its class supplies model metadata."""
+def provider_model_card_namespace(name: str | None) -> str | None:
+    """Use registered card metadata, with support for older llmcore releases."""
     from llmcore.providers import manager
 
+    namespace = getattr(manager, "provider_model_card_namespace", None)
+    if namespace is not None:
+        return namespace(name)
     resolve = getattr(manager, "get_provider_type", None)
-    return resolve(name) if resolve is not None else manager.PROVIDER_MAP.get(name)
+    adapter = resolve(name) if resolve is not None else manager.PROVIDER_MAP.get(name)
+    return (getattr(adapter, "model_card_provider", None) or name) if adapter is not None else None
 
 
 def _binding(instance: str, provider_type: str, settings: Mapping[str, Any]) -> _Binding:
