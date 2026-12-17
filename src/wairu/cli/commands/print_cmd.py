@@ -807,7 +807,7 @@ def print_command(
         return EXIT_FATAL
     if recorded_darwin:
         from wairu.cli.commands.print_darwin_recorded import run_recorded_darwin
-        from wairu.sessions.darwin_questions import DEFAULT_QUESTION_POLL_SECONDS, validate_question_policy
+        from wairu.sessions.darwin_questions import DEFAULT_QUESTION_POLL_SECONDS, question_context_bytes, validate_question_policy
 
         if council_preset is not None and council_budget is None:
             print("Error: Headless Darwin private Council requires its own --council-budget.", file=sys.stderr)
@@ -830,6 +830,7 @@ def print_command(
             question_policy = validate_question_policy({
                 "version": 1, "shared": darwin_section.get("headless_share_questions", True),
                 "poll_seconds": darwin_section.get("headless_question_poll_seconds", DEFAULT_QUESTION_POLL_SECONDS),
+                "context_bytes": question_context_bytes(darwin_section),
             }) if allow_questions else None
             verifier_supervision = (
                 {**verifier_supervision_fields(protocol_section or {}),

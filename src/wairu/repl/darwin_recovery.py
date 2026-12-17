@@ -21,7 +21,7 @@ from wairu.sessions.darwin_dialogue import (
 from wairu.sessions.darwin_edit_gate import DarwinEditGate
 from wairu.sessions.darwin_pause import DEFAULT_DARWIN_PAUSE_POLL_SECONDS, DarwinPauseMonitor, move_darwin_pause
 from wairu.sessions.darwin_questions import (
-    DARWIN_QUESTION_POLICY, DEFAULT_QUESTION_POLL_SECONDS, DarwinQuestions, validate_question_policy,
+    DARWIN_QUESTION_POLICY, DEFAULT_QUESTION_POLL_SECONDS, DarwinQuestions, question_context_bytes, validate_question_policy,
 )
 from wairu.sessions.darwin_headless import (
     DarwinHeadlessLimits,
@@ -285,7 +285,7 @@ async def start_recorded_darwin(
             "poll_seconds": cfg.get("repl_question_poll_seconds", DEFAULT_QUESTION_POLL_SECONDS),
             **({"background": True} if background_questions else {}),
             **({"blocking": False} if not questions else {}),
-            **({"exact_feedback": True} if exact_feedback else {}),
+            **({"exact_feedback": True, "context_bytes": question_context_bytes(cfg)} if exact_feedback else {}),
         })
     if read_bytes := read_observation_limit(cfg):
         if getattr(cycle, "supports_observe_resume", False) is not True:

@@ -14,7 +14,7 @@ import pytest
 
 from benchmarks import replacement
 from tests.integration.test_companion_socket import local_host, ready_socket
-from tests.integration.test_recorded_darwin import CLI, invoke, profile_for
+from tests.integration.test_recorded_darwin import CLI, cut, invoke, profile_for
 from tests.integration.test_repl_route_picker import Script
 from wairu.host.client import connect_host
 from wairu.host.protocol import HostError
@@ -22,6 +22,107 @@ from wairu.sessions.darwin_recording import DARWIN_RECORDING
 from wairu.sessions.journal import SessionJournal, UninitializedJournal
 
 LONG_OPERATOR_ANSWER = "PRIVATE-FULL-ANSWER " + "A" * 3880 + " FULL-ANSWER-TAIL"
+
+
+@pytest.mark.parametrize("guarded", [False, True], ids=["direct", "budgeted"])
+def test_headless_darwin_keeps_an_operator_decision_through_later_tool_turns(tmp_path, guarded):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    for index in range(3):
+        (workspace / f"source-{index}.txt").write_text(f"source proof {index}\n")
+    request = {"questions": [
+        {"id": "view", "question": "Which layout should the report use?",
+         "choices": [{"id": "compact", "label": "Compact terminology"}, {"id": "wide", "label": "Wide terminology"}]},
+        {"id": "note", "question": "What note belongs in the report?", "allow_text": True},
+    ]}
+    answer = {"answers": [{"id": "view", "answer": {"choice_id": "compact"}},
+                          {"id": "note", "answer": {"text": LONG_OPERATOR_ANSWER}}]}
+    provider, phases = Script(), []
+
+    def reply(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            phases.append("plan")
+            return "1. Ask the operator.\n2. Inspect the source.\n3. Write the report."
+        if "ask" not in phases:
+            phases.append("ask")
+            return "report-decision", "ask_user_questions", request
+        assert messages.count(LONG_OPERATOR_ANSWER) == 1, "The previous operator note left Darwin's context"
+        reads = sum(phase.startswith("read") for phase in phases)
+        if reads < 3:
+            phases.append(f"read-{reads}")
+            return f"read-{reads}", "read_file", {"path": f"source-{reads}.txt"}
+        assert "Compact terminology" in messages, "The selected label left Darwin's context"
+        if "write" not in phases:
+            phases.append("write")
+            return "write-report", "write_file", {"path": "report.txt", "content": f"Compact terminology\n{LONG_OPERATOR_ANSWER}\n"}
+        phases.append("finish")
+        return "Final Answer: The report uses the recorded operator decision."
+
+    provider.answer = reply
+    marker = tmp_path / "first-read-committed"
+    launcher = [sys.executable, "-c", f"""
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.darwin_recording import DarwinRecording
+
+checkpoint = DarwinRecording.checkpoint
+async def hold(self, *, extra, **kwargs):
+    await checkpoint(self, extra=extra, **kwargs)
+    if extra.get("iteration") == 2 and any(call["name"] == "read_file" for call in extra.get("tool_calls", ())):
+        Path({str(marker)!r}).touch()
+        await asyncio.Event().wait()
+
+DarwinRecording.checkpoint = hold
+main()
+"""]
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        budget_options = ()
+        if guarded:
+            from wairu.sessions.spending import BudgetLedger
+
+            ledger = BudgetLedger(journal, str(workspace))
+            budget = ledger.create(1_000_000_000, 256)
+            budget_options = ("--budget", budget)
+        submitted = False
+
+        def stopped():
+            nonlocal submitted
+            if not submitted:
+                with suppress(FileNotFoundError, UninitializedJournal):
+                    for stream in journal.streams(str(workspace), DARWIN_RECORDING):
+                        for event in journal.replay(str(workspace), DARWIN_RECORDING, stream["id"]):
+                            if event["kind"] == "question.form.requested":
+                                body = event["body"]
+                                result = subprocess.run([*CLI, "--config", str(profile), "turn", "answer",
+                                                         stream["id"], body["question_id"], "--at", str(event["seq"]),
+                                                         "--answer-file", "-"], cwd=workspace, env=env, text=True,
+                                                        input=json.dumps(answer), capture_output=True, timeout=15)
+                                assert result.returncode == 0, result.stderr
+                                submitted = True
+            return marker.exists()
+
+        args = ("--engine", "darwin", "--output-format", "jsonl")
+        turn = cut(workspace, env, profile, (*args, *budget_options, "-p", "Write a report using my answers.", "--allow-questions",
+                                             "--allowed-tools", "write_file"), stopped, cli=launcher)
+        assert phases == ["plan", "ask", "read-0"]
+        profile.write_text(profile.read_text() + "question_context_bytes = 0\n")
+        resumed = invoke(workspace, env, profile, *args, "--resume-turn", turn, timeout=45)
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        assert "The report uses the recorded operator decision." in resumed.stdout
+        assert "PRIVATE-FULL-ANSWER" not in resumed.stdout + resumed.stderr
+        assert phases == ["plan", "ask", "read-0", "read-1", "read-2", "write", "finish"]
+        assert (workspace / "report.txt").read_text() == f"Compact terminology\n{LONG_OPERATOR_ANSWER}\n"
+        if guarded:
+            attempts = ledger.status(budget, attempts=True)["attempts"]
+            assert len(attempts) == len(phases) and all(attempt["state"] == "settled" for attempt in attempts)
+        assert not provider.failures
+
 
 @pytest.mark.parametrize("mode", ["live-choice", "offline-form", "offline-expiry"])
 def test_headless_darwin_answers_its_original_question(tmp_path, mode):
@@ -469,9 +570,12 @@ async def test_acp_darwin_answers_one_private_question(tmp_path, surface):
     question = "Which private delivery road should be used?"
     native_form = surface.startswith("elicitation")
     long_answer = surface.endswith("long-answer")
+    inspect_source = long_answer and not native_form
+    if inspect_source:
+        (workspace / "route-policy.txt").write_text("ROUTE-POLICY-EVIDENCE\n")
     spec = ({"allow_text": True} if long_answer else
             {"choices": [{"id": "north", "label": "Northern route"}, {"id": "south", "label": "Southern route"}]})
-    proposals = []
+    proposals, reads = [], []
 
     def reply(body):
         messages = json.dumps(body["messages"])
@@ -486,6 +590,11 @@ async def test_acp_darwin_answers_one_private_question(tmp_path, surface):
             assert "choice_id" in messages and "north" in messages
         if "You are a reflective AI agent" in messages:
             return "STEP_COMPLETED: yes\nPROGRESS: 0.5"
+        if inspect_source:
+            if not reads:
+                reads.append(True)
+                return "read-route-policy", "read_file", {"path": "route-policy.txt"}
+            assert "ROUTE-POLICY-EVIDENCE" in messages
         return "Final Answer: The private answer was used."
 
     provider.answer = reply

@@ -13779,6 +13779,11 @@ Set `headless_question_poll_seconds` in the same section to change how
 often the run checks for a committed answer. It defaults to 0.1 seconds.
 The recorded policy applies on resume.
 
+Darwin also carries earlier answers through later tool steps in the same
+turn. `[wairu.darwin].question_context_bytes` limits the added context and
+defaults to 8,192 bytes. Set it to zero to disable carrying earlier answers.
+The immediate reply to the question still uses the recorded answer.
+
 ### Steer a running headless turn
 
 Start a Lite run with `--allow-steering`. This enables recording. In another
@@ -15562,6 +15567,11 @@ engine's context excerpt clips an answer, Wairu supplies the full saved
 answer to the immediate reflection or decision that uses it. Set this to
 false for new turns that should use ordinary context excerpting. An existing
 turn keeps the feedback policy recorded at launch.
+
+With exact feedback enabled, `question_context_bytes` also bounds the
+earlier answers carried through subsequent tool steps. Wairu includes
+their selected labels even after the original question leaves recent
+history. The same setting works in headless Darwin.
 
 #### Let Darwin work while an answer is pending
 

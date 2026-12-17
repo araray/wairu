@@ -1,7 +1,9 @@
 """Qualify question admission, answers, expiry and competing cancellation."""
 
 import asyncio
+import json
 import sqlite3
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -10,7 +12,47 @@ from wairu.host.protocol import HostError
 from wairu.host.service import HostService
 from wairu.sessions import user_questions as questions
 from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.darwin_questions import DARWIN_QUESTION_POLICY, DarwinQuestions
 from wairu.sessions.journal import SessionJournal
+
+
+def test_darwin_carries_complete_committed_answers_within_the_saved_phase_limit():
+    from llmcore.models import Message, Role
+
+    limit = 450
+    policy = {"context_bytes": limit}
+    recording = SimpleNamespace(
+        opening={DARWIN_QUESTION_POLICY: policy}, extra={"iteration": 2}, questions={}, question_resolutions={},
+    )
+
+    def add(identifier, iteration, state, label):
+        request = {"question_id": identifier, "iteration": iteration, "question": f"Use {label}?",
+                   "choices": [{"id": "selected", "label": label}, {"id": "omit", "label": "Unselected"}]}
+        recording.questions[identifier] = request
+        recording.question_resolutions[identifier] = {"question_id": identifier, "state": state,
+                                                       **({"answer": {"choice_id": "selected"}} if state == "answered" else {})}
+
+    add("prior", 1, "answered", "Earlier layout")
+    add("expired", 2, "expired", "Expired layout")
+    add("newest", 2, "answered", "Revised café layout")
+    add("future", 3, "answered", "Future layout")
+    messages = [Message(role=Role.USER, content="Current phase")]
+    host = DarwinQuestions(recording)
+    state = SimpleNamespace(iterations=[])
+    projected = host.phase_context(messages, state, "think")
+    suffix = projected[0].content.removeprefix(messages[0].content)
+    assert len(suffix.encode()) <= limit
+    payload = json.loads(suffix.splitlines()[-1])
+    assert payload["question_id"] == "newest"
+    assert payload["questions"] == [{
+        "question": "Use Revised café layout?", "answer": {"choice_id": "selected"},
+        "selected_choices": [{"id": "selected", "label": "Revised café layout"}],
+    }]
+    assert not any(label in suffix for label in ("Earlier layout", "Expired layout", "Future layout", "Unselected"))
+    policy["context_bytes"] = len(suffix.encode()) - 1
+    assert host.phase_context(messages, state, "think") is messages
+    policy["context_bytes"] = 0
+    assert host.phase_context(messages, state, "think") is messages
 
 
 async def _opened_question(path):
