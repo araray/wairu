@@ -23,7 +23,9 @@ routes = sdk_routes
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
-@pytest.mark.parametrize(("reader", "interrupt"), [("numbered", False), ("search", False), ("numbered", True)])
+@pytest.mark.parametrize(("reader", "interrupt"), [
+    ("numbered", False), ("search", False), ("plain", False), ("ranges", False), ("numbered", True),
+])
 def test_attached_summary_retires_verified_citations_across_recorded_turns(routes, monkeypatch, reader, interrupt):
     from benchmarks import replacement as fixture
     from wairu.cli.main import app
@@ -48,6 +50,8 @@ def test_attached_summary_retires_verified_citations_across_recorded_turns(route
     with config.open("a") as stream:
         stream.write('\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="lexical"\n'
                      '\n[wairu.compaction]\nsummary_route="deepseek:deepseek-fixture"\n')
+        if reader == "ranges":
+            stream.write("\n[wairu.plugins.files]\nbatch_reads=true\n")
     traces = root / "traces"
     traces.mkdir()
     scope = ["--config", str(config)]
@@ -60,6 +64,12 @@ def test_attached_summary_retires_verified_citations_across_recorded_turns(route
     restore = "Restore the original rule exactly."
     reread = "Continue after the restoration."
     answer = "The workspace turn settled."
+    observations = {
+        "numbered": ("read_file_lines", {"path": "board.py", "limit": 1}),
+        "search": ("search_code", {"query": "ORIGINAL_RULE", "top_k": 1}),
+        "plain": ("read_file", {"path": "board.py"}),
+        "ranges": ("read_file_ranges", {"ranges": [{"path": "board.py", "limit": 1}]}),
+    }
     phase, prompts, original_handoff, observed_summaries = "read", iter(()), None, []
 
     class Prompts:
@@ -77,13 +87,15 @@ def test_attached_summary_retires_verified_citations_across_recorded_turns(route
         query = messages[-1]["content"]
         if fixture.TITLE in query:
             return {**message, "content": "Rule review"}
+        neighbors = [proposal("read_file_lines", "unchanged", {"path": "sibling.py", "limit": 1}),
+                     proposal("read_file_lines", "bulk", {"path": "bulk.py", "limit": 80})]
         if phase == "read" and prepare in query:
-            observed = (proposal("search_code", "observed", {"query": "ORIGINAL_RULE", "top_k": 1}) if reader == "search"
-                        else proposal("read_file_lines", "observed", {"path": "board.py", "limit": 1}))
-            return {**message, "content": None, "tool_calls": [
-                observed, proposal("read_file_lines", "unchanged", {"path": "sibling.py", "limit": 1}),
-                proposal("read_file_lines", "bulk", {"path": "bulk.py", "limit": 80}),
-            ]}
+            name, arguments = observations[reader]
+            tools = [proposal(name, "observed", arguments)]
+            return {**message, "content": None, "tool_calls": tools if reader == "ranges" else [*tools, *neighbors]}
+        if (phase == "read" and reader == "ranges" and fixture.native_feedback(messages, "observed")
+                and not fixture.native_feedback(messages, "unchanged")):
+            return {**message, "content": None, "tool_calls": neighbors}
         if phase == "summarize":
             assert QUERY in query
             excerpt_rows = [json.loads(line) for line in query.splitlines() if line.startswith('{"source":')]
