@@ -101,7 +101,13 @@ def test_legacy_migration_recovers_publication_and_resumes_in_avui(tmp_path, mon
             assert result.returncode == 0, result.stderr
             return json.loads(result.stdout)
 
-        migration = cli("migrate", "old")
+        profile = config.read_text()
+        if getattr(LLMCore, "supports_optional_default_provider", False):
+            config.write_text(profile.replace(f'api_key="{fixture.KEY}"\n', "", 1))
+        try:
+            migration = cli("migrate", "old")
+        finally:
+            config.write_text(profile)
         ident = migration["session_id"]
         assert migration == {
             "session_id": ident, "reused": True, "source_session": "native-old", "messages": 4,

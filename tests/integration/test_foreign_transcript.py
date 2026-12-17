@@ -83,9 +83,10 @@ def deepseek_source(root):
 @pytest.mark.parametrize(("source_type", "make_source", "label"), [
     ("deepseek", deepseek_source, "DeepSeek Harness"), ("kimi", kimi_source, "Kimi Code"),
 ])
-def test_imported_history_is_searchable_and_continues_in_avui(tmp_path, source_type, make_source, label):
+def test_imported_history_is_searchable_and_continues_in_avui(tmp_path, monkeypatch, source_type, make_source, label):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
     from llmcore.api import LLMCore
     from replacement_interactive import Peer
@@ -124,7 +125,8 @@ def test_imported_history_is_searchable_and_continues_in_avui(tmp_path, source_t
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
-        command = [str(Path(sys.executable).with_name("wairu")), "--config", str(tmp_path / "wairu.toml")]
+        config = tmp_path / "wairu.toml"
+        command = [str(Path(sys.executable).with_name("wairu")), "--config", str(config)]
 
         def cli(*args):
             result = subprocess.run([*command, "session", *args], env=env, cwd=workspace,
@@ -135,10 +137,16 @@ def test_imported_history_is_searchable_and_continues_in_avui(tmp_path, source_t
         preview = cli("inspect", "--from", source_type, str(source))
         assert preview["source_harness"] == label and preview["messages"] == 2
         assert preview["unsettled_messages_omitted"] == 1
-        imported = cli("import", "--from", source_type, str(source))
-        ident = imported["session_id"]
-        assert imported == {"session_id": ident, "reused": False, **preview}
-        assert cli("import", "--from", source_type, str(source)) == {**imported, "reused": True}
+        profile = config.read_text()
+        if getattr(LLMCore, "supports_optional_default_provider", False):
+            config.write_text(profile.replace(f'api_key="{fixture.KEY}"\n', "", 1))
+        try:
+            imported = cli("import", "--from", source_type, str(source))
+            ident = imported["session_id"]
+            assert imported == {"session_id": ident, "reused": False, **preview}
+            assert cli("import", "--from", source_type, str(source)) == {**imported, "reused": True}
+        finally:
+            config.write_text(profile)
         [hit] = cli("search", "migratory birds", "--role", "user")["sessions"]
         assert hit["session_id"] == ident and hit["title"] == "Original migration title"
         before = cli("show", ident)
