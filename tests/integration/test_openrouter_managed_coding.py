@@ -212,9 +212,10 @@ def test_openrouter_final_reply_recovers_offline_against_the_exact_generation(co
 
     monkeypatch.delenv("WAIRU_FIXTURE_TOOL_KEY")
     monkeypatch.setattr(ProviderManager, "_initialize_configured_provider", unexpected_provider)
-    resume = ("--engine", "lite", "--resume-turn", turn.id, "--allowed-tools", "edit_file", "--output-format", "json")
+    resume = ("--engine", "lite", "--model", f"router-fixture:{MODEL}", "--resume-turn", turn.id,
+              "--allowed-tools", "edit_file", "--output-format", "json")
     refused = invoke(*resume)
-    assert refused.exit_code == 1 and json.loads(refused.stdout)["state"] == "budget_unconfirmed"
+    assert refused.exit_code == 1 and json.loads(refused.stdout)["state"] == "budget_unconfirmed", refused.output
     with journal.transaction(write=True) as db:
         db.execute("UPDATE spend_attempts SET receipt=? WHERE attempt=?", (charge, attempt))
 
