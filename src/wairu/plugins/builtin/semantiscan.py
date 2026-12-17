@@ -188,6 +188,7 @@ class SemantiscanPlugin(WairuPlugin):
         max_context_tokens = 8000
         cpp_include_roots = []
         cpp_quote_include_roots = []
+        cpp_compilation_database = ""
     """
 
     name = "semantiscan"
@@ -533,6 +534,7 @@ class SemantiscanPlugin(WairuPlugin):
                         query, target, top_k=limit, target_path=self.target_path, files_config=files,
                         cpp_include_roots=self.config.get("cpp_include_roots"),
                         cpp_quote_include_roots=self.config.get("cpp_quote_include_roots"),
+                        cpp_compilation_database=self.config.get("cpp_compilation_database", ""),
                     )
                     if automatic and graph["status"] == "unavailable":
                         strategy = "sparse" if budgeted or requested == "local" else "hybrid"

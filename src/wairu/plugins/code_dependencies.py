@@ -10,7 +10,11 @@ from functools import lru_cache
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 
+from wairu.plugins.cpp_compile_database import (
+    CompilationDatabaseError, compilation_reference_is_current, read_cpp_compilation,
+)
 from wairu.plugins.cpp_includes import (
+    CPP_COMPILE_RESOLUTION,
     CPP_HEADER_RESOLUTION,
     CPP_FILE_SUFFIXES,
     CPP_INCLUDE_RESOLUTION,
@@ -95,6 +99,18 @@ def dependency_resolution_is_current(checkout: Path, edge: dict, roots: list[Pat
     return relative_resolution_is_current(checkout, edge, roots)
 
 
+def _cpp_unit(checkout, source, target, modules):
+    for root in (checkout, source):
+        candidate = root / target
+        if candidate in modules:
+            return candidate
+    if "/" not in target:
+        candidates = [path for path in modules if path.name == target]
+        if len(candidates) == 1:
+            return candidates[0]
+    return None
+
+
 def find_dependencies(
     checkout: Path,
     source: Path,
@@ -107,6 +123,7 @@ def find_dependencies(
     python_only: bool = False,
     cpp_include_roots: list | None = None,
     cpp_quote_include_roots: list | None = None,
+    cpp_compilation_database: str = "",
 ) -> dict:
     """Build the graph from bounded working-tree reads and verify the traversed edges."""
     from semantiscan.analysis import (
@@ -128,6 +145,7 @@ def find_dependencies(
     skipped: Counter[str] = Counter()
     total_bytes = 0
     import_sites = 0
+    compilation = None
     seen_target_file = False
     if cpp:
         try:
@@ -136,20 +154,6 @@ def find_dependencies(
             from semantiscan.analysis import extract_cpp_local_includes as extract_cpp_includes
 
             degraded.append("cpp_angle_include_reader_unavailable")
-
-        include_roots, excluded = prepare_include_roots(
-            [] if cpp_include_roots is None else cpp_include_roots, checkout, roots,
-        )
-        quote_roots, quote_excluded = prepare_include_roots(
-            [] if cpp_quote_include_roots is None else cpp_quote_include_roots, checkout, roots,
-            name="cpp_quote_include_roots",
-        )
-        excluded += quote_excluded
-        if excluded:
-            degraded.append("cpp_include_root_outside_scope")
-            skipped["cpp_include_root_outside_scope"] = excluded
-        relative_include_roots = [path.relative_to(checkout).as_posix() for path in include_roots]
-        relative_quote_roots = [path.relative_to(checkout).as_posix() for path in quote_roots]
 
     def candidates():
         for root in roots:
@@ -247,6 +251,28 @@ def find_dependencies(
             skipped["ambiguous_relative_import"] = ambiguous
             degraded.append("ambiguous_relative_import")
     elif cpp:
+        if cpp_compilation_database and request.direction == "imports":
+            if (unit := _cpp_unit(checkout, source, request.target, cpp_modules)) is not None:
+                try:
+                    compilation = read_cpp_compilation(checkout, cpp_compilation_database, unit, roots, budget)
+                except CompilationDatabaseError as exc:
+                    return {"status": "unavailable", "degradation": [str(exc)], "results": []}
+        if compilation is not None:
+            include_roots = compilation.include_roots
+            quote_roots = compilation.quote_roots
+        else:
+            include_roots, excluded = prepare_include_roots(
+                [] if cpp_include_roots is None else cpp_include_roots, checkout, roots,
+            )
+            quote_roots, quote_excluded = prepare_include_roots(
+                [] if cpp_quote_include_roots is None else cpp_quote_include_roots, checkout, roots,
+                name="cpp_quote_include_roots",
+            )
+            if outside := excluded + quote_excluded:
+                degraded.append("cpp_include_root_outside_scope")
+                skipped["cpp_include_root_outside_scope"] = outside
+        relative_include_roots = [path.relative_to(checkout).as_posix() for path in include_roots]
+        relative_quote_roots = [path.relative_to(checkout).as_posix() for path in quote_roots]
         graph, edge_sites, unresolved = build_cpp_include_graph(checkout, cpp_modules, include_roots, budget, quote_roots=quote_roots)
         component = "cpp_include_graph"
         language = "cpp"
@@ -276,6 +302,8 @@ def find_dependencies(
         ) else CPP_INCLUDE_RESOLUTION
         detail["include_roots"] = relative_include_roots
         detail["quote_include_roots"] = relative_quote_roots
+        if compilation is not None:
+            detail.update(resolution=CPP_COMPILE_RESOLUTION, compilation=compilation.reference())
     report = {
         "status": "success",
         "dependency": detail,
@@ -285,7 +313,7 @@ def find_dependencies(
         "withheld": [],
         "results": [],
     }
-    targets = graph.resolve_modules(request.target, match_basename=True)
+    targets = {compilation.unit.as_posix()} if compilation else graph.resolve_modules(request.target, match_basename=True)
     if not targets and (file_graph or request.target.endswith(".py")) and source != checkout:
         relative = source.relative_to(checkout) / request.target
         targets = graph.resolve_modules(relative.as_posix())
@@ -405,7 +433,12 @@ def find_dependencies(
                         relationship["resolution"].update(
                             policy=CPP_HEADER_RESOLUTION, form=form, quote_include_roots=quote_only,
                         )
-                    if cpp_resolution_is_current(checkout, relationship, roots):
+                    if compilation is not None:
+                        relationship["resolution"].update(
+                            policy=CPP_COMPILE_RESOLUTION, form=form, quote_include_roots=quote_only,
+                            compilation=compilation.reference(),
+                        )
+                    if cpp_resolution_is_current(checkout, relationship, roots, check_compilation=False):
                         break
                 else:
                     report["withheld"].append({"file_path": origin_path, "status": "unverifiable",
@@ -445,5 +478,10 @@ def find_dependencies(
         degraded.append("dependency_sources_changed")
     if any(row.get("reason") == "dependency_resolution_changed" for row in report["withheld"]):
         degraded.append("dependency_resolution_unverified")
+    if compilation is not None and not compilation_reference_is_current(
+        checkout, compilation.reference(), roots, stop=budget.stop,
+    ):
+        degraded.append("cpp_compilation_database_changed")
+        return {**report, "status": "unavailable"}
     report["results"] = list(results.values())
     return report

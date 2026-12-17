@@ -7,6 +7,7 @@ from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
+from wairu.plugins.cpp_compile_database import compilation_reference_is_current, parse_compilation_reference
 from wairu.plugins.workspace import open_canonical_directory
 
 if TYPE_CHECKING:
@@ -20,6 +21,7 @@ CPP_FILE_SUFFIXES = frozenset({
 })
 CPP_INCLUDE_RESOLUTION = "cpp-quoted-workspace-v1"
 CPP_HEADER_RESOLUTION = "cpp-header-workspace-v2"
+CPP_COMPILE_RESOLUTION = "cpp-compile-command-v1"
 _EXCLUDED_PARTS = frozenset({".git", ".hg", ".svn"})
 _MAX_INCLUDE_ROOTS = 16
 
@@ -90,7 +92,14 @@ def recorded_include_candidates(importer: Path, imported: Path, resolution: dict
     policy = resolution.get("policy")
     if policy == CPP_INCLUDE_RESOLUTION and resolution.keys() == common:
         form, quote_values = "quote", []
-    elif policy == CPP_HEADER_RESOLUTION and resolution.keys() == common | {"form", "quote_include_roots"}:
+    elif policy in (CPP_HEADER_RESOLUTION, CPP_COMPILE_RESOLUTION):
+        fields = common | {"form", "quote_include_roots"}
+        if policy == CPP_COMPILE_RESOLUTION:
+            fields.add("compilation")
+            if parse_compilation_reference(resolution.get("compilation")) is None:
+                return ()
+        if resolution.keys() != fields:
+            return ()
         form, quote_values = resolution["form"], resolution["quote_include_roots"]
         if form not in ("quote", "angle") or (form == "angle" and quote_values != []):
             return ()
@@ -108,11 +117,18 @@ def recorded_include_candidates(importer: Path, imported: Path, resolution: dict
     return candidates[:candidates.index(imported) + 1] if imported in candidates else ()
 
 
-def cpp_resolution_is_current(checkout: Path, edge: dict, roots: list[Path]) -> bool:
+def cpp_resolution_is_current(checkout: Path, edge: dict, roots: list[Path], *, check_compilation=True) -> bool:
     importer, imported = (Path(edge[key]) for key in ("importer", "imported"))
     candidates = recorded_include_candidates(importer, imported, edge["resolution"])
     if not candidates or any(not _within_scope(checkout / path, checkout, roots) for path in candidates):
         return False
+    resolution = edge["resolution"]
+    if check_compilation and resolution["policy"] == CPP_COMPILE_RESOLUTION:
+        quote_roots = resolution["quote_include_roots"] if resolution["form"] == "quote" else None
+        if not compilation_reference_is_current(
+            checkout, resolution["compilation"], roots, include_roots=resolution["include_roots"], quote_roots=quote_roots,
+        ):
+            return False
     # The caller reads the selected regular file and verifies its revision.
     # An earlier entry, including a symlink, prevents this resolution.
     for candidate in candidates[:-1]:

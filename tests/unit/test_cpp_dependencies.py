@@ -34,12 +34,13 @@ def project(tmp_path, monkeypatch):
     return root
 
 
-async def _plugin(root, *, include_roots=None, quote_roots=None, allowed=None):
+async def _plugin(root, *, include_roots=None, quote_roots=None, allowed=None, database=""):
     plugin = SemantiscanPlugin(workspace_semantiscan_config({
         "files": {"allowed_dirs": [str(path) for path in (allowed or (root,))]},
         "semantiscan": {
             "cpp_include_roots": ["preferred", "include"] if include_roots is None else include_roots,
             "cpp_quote_include_roots": [] if quote_roots is None else quote_roots,
+            "cpp_compilation_database": database,
         },
     }))
     await plugin.initialize()
@@ -257,3 +258,71 @@ async def test_cpp_quote_and_angle_include_searches_pin_distinct_root_order(proj
     [quoted_hit] = without_common_roots["results"]
     assert quoted_hit["relationships"][0]["imported"] == "quoted/rules.hpp"
     assert without_common_roots["skipped"]["unresolved_angle_include"] == 2
+
+
+async def test_cpp_compilation_database_pins_translation_unit_flags_and_receipt(project, tmp_path):
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.journal import contract_bytes
+    from wairu.sessions.search_source_retirement import _edge_edit
+
+    files = {
+        "src/main.cpp": '#include <board.hpp>\n#include "flavor.hpp"\nint main() {}\n',
+        "src/backup.cpp": '#include <board.hpp>\n',
+        "alternate/board.hpp": "#include <rules.hpp>\n",
+        "quote path/flavor.hpp": "// quote-only dependency\n",
+    }
+    for name, content in files.items():
+        path = project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    build = project / "build"
+    build.mkdir()
+    database = build / "compile_commands.json"
+    entries = [
+        {"directory": str(build), "file": "../src/main.cpp",
+         "arguments": ["c++", "-I../alternate", "-iquote", "../quote path", "-I", "../include", "-c", "../src/main.cpp"]},
+        {"directory": str(build), "file": "../src/backup.cpp",
+         "arguments": ["c++", "-I", "../include", "-c", "../src/backup.cpp"]},
+    ]
+    database.write_text(json.dumps(entries))
+    plugin = await _plugin(project, database="build/compile_commands.json")
+    query = "what does src/main.cpp transitively include?"
+    report = await plugin.search_code(query)
+    relationships = [edge for hit in report["results"] for edge in hit["relationships"]]
+    assert [(edge["imported"], edge["depth"]) for edge in relationships] == [
+        ("alternate/board.hpp", 1), ("quote path/flavor.hpp", 1), ("include/rules.hpp", 2),
+    ]
+    compilation = report["dependency"]["compilation"]
+    assert compilation == {"path": "build/compile_commands.json", "revision": byte_revision(database.read_bytes()),
+                           "unit": "src/main.cpp"}
+    assert all(edge["resolution"]["compilation"] == compilation for edge in relationships)
+    backup = await plugin.search_code("what does backup.cpp include?")
+    assert backup["results"][0]["relationships"][0]["imported"] == "include/board.hpp"
+    assert backup["dependency"]["compilation"]["unit"] == "src/backup.cpp"
+
+    receipt = tmp_path / "compilation.json"
+    saved = save_code_search_receipt(receipt, project, report, elapsed_ms=1)
+    assert saved["schema"] == "wairu.code-search-receipt.v6"
+    assert verify_code_search_receipt(receipt, source_root=project)["source_verified"]
+
+    forged = json.loads(receipt.read_text())
+    forged["hits"][0]["relationships"][0]["resolution"]["include_roots"].append("preferred")
+    forged["sha256"] = byte_revision(contract_bytes({key: value for key, value in forged.items() if key != "sha256"}))
+    tampered = tmp_path / "mismatched-roots.json"
+    tampered.write_text(json.dumps(forged))
+    assert not verify_code_search_receipt(tampered, source_root=project)["source_verified"]
+
+    conflicting = {**entries[0], "arguments": [*entries[1]["arguments"][:-1], "../src/main.cpp"]}
+    database.write_text(json.dumps([*entries, conflicting]))
+    changed = verify_code_search_receipt(receipt, source_root=project)
+    assert not changed["source_verified"]
+    assert all(edge["status"] == "resolution_changed" for row in changed["source_checks"] for edge in row["imported_sources"])
+    later_edits = {database: (byte_revision(database.read_bytes()), 12)}
+    assert all(_edge_edit(edge, edge["importer"], project, later_edits) == 12 for edge in relationships)
+    ambiguous = await plugin.search_code(query, strategy="dependency")
+    assert ambiguous["status"] == "unavailable" and "cpp_compile_command_ambiguous" in ambiguous["degradation"]
+
+    entries[0]["arguments"].insert(1, "@hidden-response-file")
+    database.write_text(json.dumps(entries))
+    unsupported = await plugin.search_code(query, strategy="dependency")
+    assert unsupported["status"] == "unavailable" and "cpp_compile_include_option_unsupported" in unsupported["degradation"]

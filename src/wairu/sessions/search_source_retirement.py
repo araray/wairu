@@ -4,6 +4,7 @@ import json
 import re
 from pathlib import Path
 
+from wairu.plugins.cpp_compile_database import parse_compilation_reference
 from wairu.plugins.cpp_includes import recorded_include_candidates
 from wairu.plugins.ecmascript_imports import recorded_relative_candidates
 from wairu.sessions.handoff_summary import json_line
@@ -43,6 +44,11 @@ def _edge_edit(edge, importer, root, edits):
         return edit[1]
     if "resolution" not in edge:
         return None
+    if edge.get("kind") == "includes" and isinstance(edge["resolution"], dict):
+        if parsed := parse_compilation_reference(edge["resolution"].get("compilation")):
+            database, revision, _ = parsed
+            if (edit := edits.get(root / database)) and edit[0] != revision:
+                return edit[1]
     candidates = recorded_edge_candidates(edge, Path(importer), target)
     changed = [edit[1] for candidate in candidates if candidate != target and not candidate.is_absolute()
                and ".." not in candidate.parts and (edit := edits.get(root / candidate)) and _REVISION.fullmatch(edit[0])]
