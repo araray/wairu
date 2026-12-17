@@ -750,6 +750,7 @@ class CodingReceipts(JournalWriter):
         self.retry_transport_reviews: dict[int, int] = {}
         self.pending_provider_retry: dict[str, Any] | None = None
         self.lite_pool_input_refusals: dict[tuple[str, str], dict] = {}
+        self.pool_cooldowns: dict[str, int] = {}
         self.reconciled_attempts: dict[int, dict[str, Any]] = {}
         self.initial_input: dict[str, Any] | None = None
         self.input_refusals: dict[int, int] = {}
@@ -804,6 +805,23 @@ class CodingReceipts(JournalWriter):
         if member in self.lite_pool_input_refusals:
             raise ValueError("A Lite pool member already refused this request")
         return member
+
+    def _pool_cooldown(self, body):
+        current = self.provider_attempt or {}
+        target = body.get("target")
+        deadline = body.get("until_ms")
+        if (
+            body.keys() != {"attempt_sequence", "target", "destination", "until_ms"}
+            or not self.headless_pool_scope or self.pool is None or self.inflight is None
+            or current.get("step") != self.inflight or current.get("sequence") != body["attempt_sequence"]
+            or not (current.get("completion") or {}).get("spend")
+            or not isinstance(target, str)
+            or not isinstance(body["destination"], str)
+            or self.pool.destination_bindings().get(target) != body["destination"]
+            or type(deadline) is not int or not 0 < deadline <= 253402300799999
+        ):
+            raise ValueError("A guarded pool cooldown requires its original request and destination")
+        return target, deadline
 
     def _validate_lite_pool_stop(self, body):
         refusal = next(reversed(self.lite_pool_input_refusals.values()), None)
@@ -1665,6 +1683,9 @@ class CodingReceipts(JournalWriter):
         elif kind == "attempt.pool_input_refused":
             member = self._lite_pool_refusal(body)
             self.lite_pool_input_refusals[member] = {**body, "sequence": sequence}
+        elif kind == "attempt.pool_cooldown":
+            target, deadline = self._pool_cooldown(body)
+            self.pool_cooldowns[target] = max(deadline, self.pool_cooldowns.get(target, 0))
         elif kind == "turn.managed_route_admitted":
             if (not self.budget_id or self.pool_name or self.interactive or self.headless_context or self.closed
                     or self.managed_budget_route or self.provider_attempt or self.steps or body.keys() != {"budget_route"}):
@@ -3853,6 +3874,8 @@ class CodingReceipts(JournalWriter):
                 body["version"] = DIRECT_INPUT_WINDOW_TURN_VERSION
             elif kind == "attempt.pool_input_refused":
                 self._lite_pool_refusal(body)
+            elif kind == "attempt.pool_cooldown":
+                self._pool_cooldown(body)
         if (kind == "attempt.context_rejected" and "input_limit" in body.get("rejection", {})
                 and (self.category == "coding" or (self.category == "swarm-turn" and self.worker.engine is None))):
             self._validate_reactive_input_refusal(body)

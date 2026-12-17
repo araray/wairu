@@ -6533,6 +6533,15 @@ class ToolDispatcher:
                                         pool_input_limit, client=self._llmcore,
                                     ),
                                 }}
+                            if receipts.headless_pool_scope and completion:
+                                from wairu.sessions.coding_pool import pool_cooldown_recovery
+
+                                cooldown = pool_cooldown_recovery(self._llmcore, receipts)
+                                if cooldown is not None:
+                                    dispatch_options = {**dispatch_options, "route_options": {
+                                        **(dispatch_options.get("route_options") or {}),
+                                        "guarded_pool_cooldown_recovery": cooldown,
+                                    }}
                             answer = await self._chat(
                                 attempt_text, system_prompt,
                                 **dispatch_options,

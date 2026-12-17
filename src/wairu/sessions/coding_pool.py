@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from dataclasses import asdict, dataclass, replace
 
@@ -184,3 +185,41 @@ async def bind_coding_pool(client, receipts):
     if receipts.pool is None:
         await receipts.add("turn.pool_admitted", "", pool=asdict(pool))
     return guard, pool
+
+
+def pool_cooldown_recovery(client, turn):
+    from wairu.sessions.coding_receipts import UnsettledTurn
+
+    if not getattr(client, "supports_guarded_pool_cooldown_recovery", False):
+        if turn.pool_cooldowns:
+            raise UnsettledTurn("contract_changed", "This llmcore build cannot restore the saved pool cooldowns")
+        return None
+
+    from llmcore.routing.models import Target
+    from llmcore.routing.reservations import GuardedPoolCooldownRecovery
+    from llmcore.sessions.completion import pooled_spend_attempt
+
+    pool = turn.pool
+    destinations = pool.destination_bindings()
+    attempt = turn.provider_attempt
+    ledger = BudgetLedger(turn.journal, turn.workspace)
+
+    async def record(spec, until_ms):
+        if spec not in destinations:
+            raise ValueError("The cooldown route is outside the recorded pool")
+        target = Target.parse(spec)
+        charge = pooled_spend_attempt(attempt["completion"]["key"], pool.name, target.instance, target.model)
+        quote = pool.quote({"provider": target.provider, "instance": target.instance, "model": target.model})
+
+        def verify_charge(db):
+            row = ledger._dispatched_attempt(db, turn.budget_id, turn.budget_owner, charge)
+            if (row["state"] != "unknown" or row["amount"] is not None or json.loads(row["quote"]) != quote
+                    or json.loads(row["receipt"] or "null") != {"usage": None, "model": None}):
+                raise ValueError("The pool cooldown has no matching unresolved dispatch")
+
+        await turn.add(
+            "attempt.pool_cooldown", charge, attempt_sequence=attempt["sequence"],
+            target=spec, destination=destinations[spec], until_ms=until_ms, before_insert=verify_charge,
+        )
+
+    return GuardedPoolCooldownRecovery(record, dict(turn.pool_cooldowns))

@@ -1750,8 +1750,10 @@ def test_headless_pool_resume_uses_its_saved_members_after_defaults_change(tmp_p
         }
         assert turn.steps[0]["spend"]["attempt"] == saved[-1]["id"]
         assert sum(row["model"] == "moonshot-v1-8k" for row in harness.calls) == (2 if fallback else 0)
+        assert sum(row["model"] == "deepseek-chat" for row in harness.calls) == (1 if fallback else 2)
+        assert set(turn.pool_cooldowns) == ({"deepseek:deepseek-chat#deepseek-primary"} if fallback else set())
         final = cli("budget", "show", budget, "--attempts")
-        assert final["attempts"][:len(saved)] == saved and final["held"] >= balance["held"]
+        assert final["attempts"][:len(saved)] == saved and final["held"] == balance["held"]
         assert len(final["attempts"]) == len(harness.calls)
         assert sum(row["state"] == "settled" for row in final["attempts"]) == 2
 
