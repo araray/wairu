@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from copy import copy
 from dataclasses import replace
 
 from wairu.sessions.coding_pool import CodingPool, checked_destination
@@ -87,8 +86,7 @@ async def recover_darwin_swarm(source, recording, batch, options):
     open_batch, result = await asyncio.to_thread(darwin_swarm_result, recording, receipt)
     if result is not None:
         return result
-    recovery = copy(source)
-    await asyncio.to_thread(recovery.restore_recorded_scope, recording.opening["swarm_scope"])
+    recovery = await asyncio.to_thread(source.copy_for_recorded_scope, recording.opening["swarm_scope"])
     effect = receipt["swarm"]
     if open_batch:
         if "generation" not in options:

@@ -4,7 +4,6 @@ import asyncio
 import math
 import sqlite3
 from contextlib import AsyncExitStack
-from copy import copy
 from functools import partial
 from pathlib import Path
 
@@ -730,8 +729,7 @@ async def _drive(session, manager, recording, route, check) -> str:
                 and (swarm_replay := _pending_coordination(recording, "agent_swarm")) is not None):
             if opening["swarm_session_id"] != swarm.dispatcher.session_id:
                 raise ValueError("The saved Swarm proposal belongs to a different conversation.")
-            swarm = copy(swarm)
-            await asyncio.to_thread(swarm.restore_recorded_scope, swarm_scope)
+            swarm = await asyncio.to_thread(swarm.copy_for_recorded_scope, swarm_scope)
         council_name = _register_coordination(
             session, manager, council, council_scope, private_council=council, coordination_replay=council_replay,
         )

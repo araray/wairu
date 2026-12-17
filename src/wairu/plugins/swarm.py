@@ -12,7 +12,7 @@ import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
@@ -1108,6 +1108,14 @@ class LocalSwarm:
             self._history = ParentHistory(**{**history, "message_ids": tuple(history["message_ids"])})
         if self.recorded_scope() != scope:
             raise ValueError("The recorded swarm grant changed")
+
+    def copy_for_recorded_scope(self, scope: dict) -> LocalSwarm:
+        recovery = copy(self)
+        recovery._tool = replace(self._tool, parameters=deepcopy(self._tool.parameters), handler=recovery._model_run)
+        recovery._active_peers = False
+        recovery._active_batch = None
+        recovery.restore_recorded_scope(scope)
+        return recovery
 
     def _board_launch(self, selection, *, description, template, items, continuations, fork, worktrees):
         from wairu.sessions.swarm_task_proposals import SPEC_BOARD_TASKS

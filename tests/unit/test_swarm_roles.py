@@ -1,6 +1,7 @@
 """Coverage for the durable role format and the actual parent-to-worker schema boundary."""
 
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
@@ -110,6 +111,24 @@ def test_worker_catalog_isolated_and_receipt_rejects_damaged_instructions():
         manifest_roles(damaged)
     with pytest.raises(ValueError, match="Member 2"):
         check_readers(role, [], 2)
+
+
+def test_reopening_a_saved_swarm_does_not_retarget_the_live_tool(tmp_path):
+    from wairu.plugins.swarm import LocalSwarm
+    from wairu.sessions.journal import SessionJournal
+
+    source = LocalSwarm(SimpleNamespace(session_id="session"), object(), journal=SessionJournal(tmp_path))
+    source.set_enabled(True, roles=["wairu/subagents/roles/recovery"], archive_roles=True)
+    earlier = source.admit_recorded_scope()
+    source.set_enabled(True, roles=["wairu/subagents/roles/explore"], archive_roles=True)
+    current = source.admit_recorded_scope()
+    recovery = source.copy_for_recorded_scope(earlier)
+    assert recovery.recorded_scope() == earlier
+    assert source.recorded_scope() == current
+    for instance, scope in ((source, current), (recovery, earlier)):
+        [tool] = instance.get_tool_definitions()
+        assert tool.handler.__self__ is instance
+        assert tool.parameters["properties"]["role"]["enum"] == scope["roles"]
 
 
 def test_runtime_deferral_preserves_ordinary_pack_validation(tmp_path):
