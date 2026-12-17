@@ -307,7 +307,7 @@ def test_recorded_avui_adopts_the_supervised_darwin_verifier_after_exit(tmp_path
     assert len(provider.requests) == attempts and not provider.failures
 
 
-@pytest.mark.parametrize("boundary", ["approval", "admitted", "settled", "settled-conflict"])
+@pytest.mark.parametrize("boundary", ["approval", "admitted", "settled", "settled-conflict", "settled-structured"])
 def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -325,8 +325,12 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
     ledger = tmp_path / "checks"
     barrier = tmp_path / "native-exit"
     conflict = boundary == "settled-conflict"
-    if conflict:
+    structured = boundary == "settled-structured"
+    if conflict or structured:
         boundary = "settled"
+    schema = tmp_path / "answer.schema.json"
+    if structured:
+        schema.write_text('{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}')
     (tmp_path / "verify.py").write_text(
         "from pathlib import Path\n"
         "candidate = Path('candidate.txt').read_text().strip()\n"
@@ -345,19 +349,25 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
             return "1. Repair the candidate.\n2. Report the result."
         if target.read_text() == "BEFORE\n":
             return "edit", "patch_file", {"path": target.name, "old_string": "BEFORE", "new_string": "AFTER"}
-        return f"Final Answer: {answer_text}"
+        return "Final Answer: " + (json.dumps({"answer": answer_text}) if structured else answer_text)
 
     provider.answer = answer
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
         profile.write_text(profile.read_text() + "repl_record_verifier = true\nrepl_max_iterations = 3\n")
+        if structured:
+            with profile.open("a") as output:
+                output.write("repl_record_turns = true\n")
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         options = ["--config", str(profile), "run", "--engine", "darwin", "--session", "recover-verifier",
                    "--tui-backend", "avui"]
         launch = hold_after_shell_exit(barrier) if boundary == "settled" else [str(entry)]
-        with Peer([*launch, *options, "--require-check", command, "--check-tail-lines", "1"], env, workspace, 55,
+        schema_flags = ["--response-schema", str(schema)] if structured else []
+        with Peer([*launch, *options, "--require-check", command, "--check-tail-lines", "1", *schema_flags], env, workspace, 55,
                   tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Repair the candidate and verify it.\r")
@@ -377,11 +387,13 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
         if boundary == "settled":
             # Disable the original provider. Reading an exit receipt is offline.
             profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+        if structured:
+            schema.unlink()
         with Peer([str(entry), *options], env, workspace, 45, tmp_path / "recovered.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/recovery\r")
             marker = {"approval": b"Ready for shell approval", "admitted": b"Outcome unknown",
-                      "settled": b"view the saved answer"}[boundary]
+                      "settled": b"continue with the saved route" if structured else b"view the saved answer"}[boundary]
             peer.terminal(marker)
             if boundary == "admitted":
                 cursor_marker = re.compile(rb"/recovery abandon ([a-f0-9]{8}/[0-9]+)")
@@ -405,6 +417,16 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
     assert target.read_text() == "AFTER\n"
     assert ledger.read_text().splitlines() == ["AFTER"]
     assert len(provider.requests) == attempts and not provider.failures
+    if structured:
+        from wairu.sessions.darwin_recording import find_darwin_recording
+        from wairu.sessions.journal import SessionJournal
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [turn] = journal.streams(str(workspace), "darwin-interactive")
+        recording = find_darwin_recording(turn["id"], journal=journal, workspace=str(workspace), include_interactive=True)
+        recording.load()
+        assert recording.completed["structured_response"] == {"answer": answer_text}
+        assert recording.completed["response_validation"]["repair_attempts"] == 0
 
 
 @pytest.mark.parametrize("boundary", [

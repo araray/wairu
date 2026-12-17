@@ -1,4 +1,4 @@
-"""Admit, validate and recover a structured headless Darwin answer."""
+"""Admit, validate and recover a structured Darwin answer."""
 
 import json
 from dataclasses import dataclass
@@ -13,6 +13,17 @@ INTERACTIVE_DARWIN_RESPONSE_VERSION = 5
 def reply_choice(reply: dict) -> dict:
     choices = reply.get("choices") or []
     return choices[0] if choices and isinstance(choices[0], dict) else {}
+
+
+def repair_wire(request):
+    from llmcore.models import Message
+
+    return {
+        **request["provider_options"],
+        "context": [Message(**row) for row in request["messages"]],
+        "stream": False,
+        **({"response_format": request["response_format"]} if "response_format" in request else {}),
+    }
 
 
 @dataclass(frozen=True)
@@ -108,6 +119,16 @@ class DarwinResponse:
                 or contract_digest({key: val for key, val in request.items() if key != "sha256"}) != request["sha256"]):
             raise ValueError("Invalid saved Darwin response correction.")
 
+    async def check_repair_reply(self, reply, *, moderation, extract_content=None):
+        choice = reply_choice(reply)
+        message = choice.get("message") or {}
+        if message.get("tool_calls") or choice.get("finish_reason") == "tool_calls":
+            check = AnswerCheck("unexpected_tool_call")
+        else:
+            text = extract_content(reply) if extract_content is not None else message.get("content")
+            check = await self.check(text or "", truncated=choice.get("finish_reason") == "length", moderation=moderation)
+        return {"structured_outcome": self._result(check, repaired=True)}
+
     async def settle(
         self, state, *, provider, model, llmcore, recording, usage, moderation,
         snapshot_limits, effort, listed_effort, on_repair, verifier,
@@ -141,17 +162,38 @@ class DarwinResponse:
 
         async def check_reply(reply):
             nonlocal outcome
-            choice = reply_choice(reply)
-            if (choice.get("message") or {}).get("tool_calls") or choice.get("finish_reason") == "tool_calls":
-                checked = AnswerCheck("unexpected_tool_call")
-            else:
-                checked = await self.check(adapter.extract_response_content(reply) or "",
-                                           truncated=choice.get("finish_reason") == "length", moderation=moderation)
-            outcome = self._result(checked, repaired=True)
-            return {"structured_outcome": outcome}
+            checkpoint = await self.check_repair_reply(reply, moderation=moderation,
+                                                       extract_content=adapter.extract_response_content)
+            outcome = checkpoint["structured_outcome"]
+            return checkpoint
 
         # The metered adapter writes the result with the provider settlement.
         reply = await repair_darwin_answer(adapter, provider, model, usage, request, check_reply)
         if recording is None:
             await check_reply(reply)
         return outcome
+
+
+async def recover_unpublished_darwin_response(recording, *, moderation):
+    """Apply the original schema to the completed local answer or retained correction."""
+    from wairu.sessions.darwin_parent_spending import PARENT_SPEND, recover_retained_parent_repair
+
+    contract = recording.response_contract
+    snapshot = recording.final_response_snapshot()
+    saved = recording.extra
+    if (contract is None or snapshot is None or moderation is not None or saved.get("structured_outcome")
+            or recording.pending_question or recording.paused):
+        return None
+    if request := saved.get("response_repair"):
+        if PARENT_SPEND in recording.opening:
+            async def check(reply):
+                return await contract.check_repair_reply(reply, moderation=None)
+
+            await recover_retained_parent_repair(recording, repair_wire(request), check)
+    elif len(recording.parent_attempts) == recording.parent_phase_anchor:
+        check = await contract.check(snapshot["final_answer"], truncated=saved.get("answer_truncated", False), moderation=None)
+        if check.reason is None:
+            await recording.checkpoint(session_id=recording.session_id, extra={
+                "structured_outcome": contract._result(check, repaired=False),
+            })
+    return recording.recover_completion()

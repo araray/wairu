@@ -1336,14 +1336,18 @@ class DarwinRecording:
             return DarwinVerifierReceipts(writer.parent, journal=writer.journal, workspace=writer.workspace).writer
         return writer
 
+    def final_response_snapshot(self) -> dict | None:
+        if not self.extra.get("final_ready") or (self.opening.get("verifier_arguments")
+                                                  and not self.extra.get("terminal_verified")):
+            return None
+        return self.extra["state"]
+
     def recover_completion(self) -> dict | None:
         from wairu.repl.session import clean_assistant_text
         from wairu.sessions.darwin_stream import terminal_mode_from_termination_reason
 
-        if not self.extra.get("final_ready") or (self.opening.get("verifier_arguments")
-                                                  and not self.extra.get("terminal_verified")):
+        if (snapshot := self.final_response_snapshot()) is None:
             return None
-        snapshot = self.extra["state"]
         outcome = self.extra.get("structured_outcome") if self.response_contract is not None else {
             "response": clean_assistant_text(snapshot.get("final_answer") or ""),
         }

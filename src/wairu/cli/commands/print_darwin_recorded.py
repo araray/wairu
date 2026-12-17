@@ -6,6 +6,7 @@ import sys
 from wairu.sessions.darwin_headless import DarwinHeadlessLimits
 from wairu.sessions.darwin_parent_spending import recover_retained_parent_usage
 from wairu.sessions.darwin_recording import DarwinRecording, snapshot_limits
+from wairu.sessions.darwin_response import recover_unpublished_darwin_response
 from wairu.sessions.darwin_verifier_job import restore_verifier_job
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
 from wairu.sessions.journal import CoordinatorBusy
@@ -28,6 +29,13 @@ def run_recorded_darwin(
     exit_code = 1
     if stream is not None and resume:
         stream.turn_id = recording.writer.id
+
+    def publish(saved):
+        payload = asyncio.run(recording.complete(saved))
+        if stream is not None:
+            stream.replayed = True
+        return _emit_headless(payload, output_format, stream)
+
     try:
         with recording.writer.claim(), recording.writer.journal.retain_wal_sync(enabled=keep_journal_open):
             if resume:
@@ -48,10 +56,7 @@ def run_recorded_darwin(
                 if retry_provider_at is None:
                     asyncio.run(restore_verifier_job(recording))
                 if (ready := recording.recover_completion()) is not None:
-                    ready = asyncio.run(recording.complete(ready))
-                    if stream is not None:
-                        stream.replayed = True
-                    return _emit_headless(ready, output_format, stream)
+                    return publish(ready)
                 opening = recording.opening
                 recording.assert_can_resume(retry_provider_at)
                 if opening["authority"] != authority:
@@ -68,6 +73,10 @@ def run_recorded_darwin(
                 effort = opening.get("effort")
                 if options.get("effort") is not None and options["effort"] != effort:
                     raise ValueError("Resume with the recorded Darwin reasoning effort.")
+                if retry_provider_at is None and (ready := asyncio.run(recover_unpublished_darwin_response(
+                    recording, moderation=options.get("moderation"),
+                ))) is not None:
+                    return publish(ready)
                 if (options.get("key_from_dotenv") is not None) != opening["isolated_key"]:
                     raise ValueError("Resume with the recorded Darwin credential loading mode.")
                 asyncio.run(recover_retained_parent_usage(recording))

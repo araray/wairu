@@ -23,6 +23,7 @@ PARENT_POOL_RETRY = "darwin.pool_retry_authorized"
 POOL_INPUT_EXHAUSTED = "darwin_pool_input_exhausted"
 _PROOFS = "darwin_guarded_replies"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_REPAIR_PHASE = "response_repair"
 
 
 def guarded_reply_limit(config):
@@ -247,6 +248,84 @@ async def _confirm_reply(guard, binding, quote, reply, *, settle):
     await guard.require_settled(attempt=binding["key"], model=model, quote=quote, **usage)
 
 
+async def _settle_retained_reply(recording, ledger, binding, quote):
+    state, reply, native_input = await asyncio.to_thread(_read_reply, recording, ledger, binding)
+    guard = await asyncio.to_thread(ledger.bind, recording.opening[PARENT_SPEND]["budget"], _owner(recording))
+    await _confirm_reply(guard, binding, quote, reply, settle=state in {"started", "unknown"})
+    return reply, native_input
+
+
+def _settlement_check(recording, ledger, binding, reply):
+    from llmcore.routing.reservations import reported_token_counts
+
+    scope = recording.opening[PARENT_SPEND]
+    quote = _route_scope(scope, binding)["quote"]
+    return partial(ledger.check_settled, budget=scope["budget"], owner=_owner(recording),
+                   attempt=binding["key"], model=quote["model"], usage=reported_token_counts(reply), quote=quote)
+
+
+def _repair_bindings(recording, ledger, wire):
+    """Verify the tool-free repair and any earlier refused offers in the same phase."""
+    scope = recording.opening[PARENT_SPEND]
+    attempts = [b for n, b in recording.parent_attempts.items() if n > recording.parent_phase_anchor]
+    if not attempts or attempts[-1]["phase"] != _REPAIR_PHASE:
+        return None
+
+    def digest(route, options):
+        quote = route["quote"]
+        return provider_request_digest(route["adapter"], quote["configured_instance"], quote["model"],
+                                       _REPAIR_PHASE, options)
+
+    origin = digest(scope, wire)
+    with ledger.journal.transaction() as db:
+        db.execute("BEGIN")
+        for binding in attempts:
+            route = _route_scope(scope, binding)
+            if (binding["phase"] != _REPAIR_PHASE or binding["iteration"] != 0
+                    or origin != binding.get("phase_input", binding["input"])
+                    or digest(route, {**binding.get("options", {}), **wire}) != binding["input"]):
+                raise ValueError("The saved reply differs from its original Darwin response correction.")
+            if binding is attempts[-1]:
+                return binding
+            number = binding["number"]
+            if number in recording.parent_rejections:
+                check_pool_rejection(db, recording, binding)
+            elif scope.get("input_limit_failover") and number in recording.input_preflights:
+                if (ledger.attempt_state_in(db, scope["budget"], _owner(recording), binding["key"]) is not None
+                        or db.execute("SELECT 1 FROM darwin_guarded_replies WHERE turn=? AND number=?",
+                                      (recording.writer.id, number)).fetchone()):
+                    raise ValueError("A local Darwin correction refusal has an unexpected provider admission.")
+            else:
+                return None
+
+
+async def recover_retained_parent_repair(recording, wire, check_reply):
+    """Commit the checked tool-free correction with its original attempt and charge."""
+    from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage
+
+    attempt = await asyncio.to_thread(parent_recovery_status, recording)
+    if not attempt or not attempt["reply_saved"] or attempt["phase"] != _REPAIR_PHASE:
+        return
+    ledger = _ledger(recording)
+    binding = await asyncio.to_thread(_repair_bindings, recording, ledger, wire)
+    if binding is None:
+        return
+    scope = recording.opening[PARENT_SPEND]
+    route = _route_scope(scope, binding)
+    quote = route["quote"]
+    reply, native_input = await _settle_retained_reply(recording, ledger, binding, quote)
+    extra = await check_reply(reply)
+    observed = DarwinUsage().observe(route["adapter"], quote["model"], reply,
+                                     instance=quote["configured_instance"], phase=_REPAIR_PHASE)
+    if native_input is not None and recording.attempts[binding["number"]]["outcome"] == "started":
+        observed["native_input"] = native_input
+    try:
+        await recording.model_attempts().finish(binding["number"], observed, extra=extra, recovering=True,
+                                                before_insert=_settlement_check(recording, ledger, binding, reply))
+    except DarwinStop as exc:
+        raise ValueError(exc.detail or exc.reason) from None
+
+
 async def recover_retained_parent_usage(recording):
     """Settle a saved phase under the caller's turn claim before provider startup."""
     attempt = await asyncio.to_thread(parent_recovery_status, recording)
@@ -255,10 +334,7 @@ async def recover_retained_parent_usage(recording):
     binding = recording.parent_attempts[attempt["number"]]
     scope = recording.opening[PARENT_SPEND]
     quote = _route_scope(scope, binding)["quote"]
-    ledger = _ledger(recording)
-    state, reply, _ = await asyncio.to_thread(_read_reply, recording, ledger, binding)
-    guard = await asyncio.to_thread(ledger.bind, scope["budget"], _owner(recording))
-    await _confirm_reply(guard, binding, quote, reply, settle=state in {"started", "unknown"})
+    await _settle_retained_reply(recording, _ledger(recording), binding, quote)
 
 
 def parent_usage_in(db, recording, numbers):
@@ -589,11 +665,7 @@ class DarwinParentSpending:
         return _read_reply(self._recording, self._ledger, binding)
 
     def settlement_check(self, binding, response):
-        from llmcore.routing.reservations import reported_token_counts
-
-        quote = _route_scope(self._scope, binding)["quote"]
-        return partial(self._ledger.check_settled, budget=self._scope["budget"], owner=self._guard.owner,
-                       attempt=binding["key"], model=quote["model"], usage=reported_token_counts(response), quote=quote)
+        return _settlement_check(self._recording, self._ledger, binding, response)
 
     def check_rejection(self, binding, db):
         check_pool_rejection(db, self._recording, binding)

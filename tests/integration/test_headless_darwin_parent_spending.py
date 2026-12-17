@@ -354,7 +354,12 @@ def test_guarded_parent_does_not_resend_without_a_retained_reply(tmp_path):
         assert len(provider.requests) == 1 and ledger.status(budget, attempts=True)["attempts"] == [charge]
 
 
-def test_guarded_parent_recovers_schema_repair_at_model_attempt_limit(tmp_path):
+@pytest.mark.parametrize(("pooled", "valid"), [
+    pytest.param(False, True, id="direct"),
+    pytest.param(True, True, id="pool-fallback"),
+    pytest.param(False, False, id="invalid-repair"),
+])
+def test_guarded_parent_recovers_schema_repair_at_model_attempt_limit(tmp_path, pooled, valid):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     schema = workspace / "contract.json"
@@ -368,8 +373,13 @@ def test_guarded_parent_recovers_schema_repair_at_model_attempt_limit(tmp_path):
             phases.append("plan")
             return "1. Return the result."
         if "The previous final answer did not satisfy the JSON Schema" in wire:
+            if pooled and body["model"] == replacement.MODEL:
+                phases.append("rejected")
+                return replacement.HttpFailure(429, {"message": "Fixture cooldown"})
+            if pooled:
+                assert body["model"] == "moonshot-v1-8k" and body["top_p"] == 0.92
             phases.append("repair")
-            return '{"status":"recovered"}'
+            return '{"status":"recovered"}' if valid else '{"status":7}'
         phases.append("answer")
         return 'Final Answer: {"status":7}'
 
@@ -396,15 +406,52 @@ main()
         env, profile = profile_for(tmp_path, endpoint)
         if source := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = source
-        profile.write_text(profile.read_text().replace("headless_max_model_attempts = 12", "headless_max_model_attempts = 2"))
+        key_variable = "WAIRU_TEST_REPAIR_KEY"
+        env[key_variable] = replacement.KEY
+        limit = 3 if pooled else 2
+        profile.write_text(profile.read_text().replace("headless_max_model_attempts = 12", f"headless_max_model_attempts = {limit}")
+                           .replace(f'api_key="{replacement.KEY}"', f'api_key_env_var="{key_variable}"'))
+        if pooled:
+            with profile.open("a") as output:
+                output.write(f"""
+[providers.standby]
+type="kimi"
+base_url="{endpoint}/v1"
+default_model="moonshot-v1-8k"
+responses_api="never"
+api_key_env_var="{key_variable}"
+[routing.pools.schema]
+strategy="priority"
+max_attempts=2
+targets=["deepseek:{replacement.MODEL}", "standby:moonshot-v1-8k?top_p=0.92"]
+""")
         ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
         budget = ledger.create(500_000_000, 256)
         turn = cut(workspace, env, profile, ["--engine", "darwin", "--record-turn", "--budget", budget,
+                   *(["--pool", "schema"] if pooled else []),
                    "--response-schema", str(schema), "--output-format", "jsonl", "-p", "Report a status."],
                    marker.is_file, cli=launcher, timeout=85)
-        assert phases == ["answer", "repair"]
+        expected_phases = ["answer", "rejected", "repair"] if pooled else ["answer", "repair"]
+        assert phases == expected_phases
+        before = ledger.status(budget, attempts=True)["attempts"]
+        prior = ["settled", "unknown"] if pooled else ["settled"]
+        assert [row["state"] for row in before] == [*prior, "started"]
+        env.pop(key_variable)
+        schema.unlink()
         resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=85)
-        assert resumed.returncode == 0 and not provider.failures, (resumed.stdout, resumed.stderr, provider.failures)
-        assert json.loads(resumed.stdout)["structured_response"] == {"status": "recovered"}
-        assert phases == ["answer", "repair"]
-        assert [row["state"] for row in ledger.status(budget, attempts=True)["attempts"]] == ["settled"] * 2
+        expected_exit = 0 if valid else 4
+        assert resumed.returncode == expected_exit and not provider.failures, (resumed.stdout, resumed.stderr, provider.failures)
+        payload = json.loads(resumed.stdout)
+        if valid:
+            assert payload["structured_response"] == {"status": "recovered"}
+        else:
+            assert "structured_response" not in payload and payload["response_validation"]["reason"] == "schema_mismatch"
+        assert payload["response_validation"]["repair_attempts"] == 1
+        assert payload["usage"]["model_attempts"] == limit and payload["usage"]["unmetered_attempts"] == int(pooled)
+        assert phases == expected_phases
+        after = ledger.status(budget, attempts=True)["attempts"]
+        assert [row["state"] for row in after] == [*prior, "settled"]
+        assert [row["id"] for row in before] == [row["id"] for row in after]
+        replay = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=85)
+        assert replay.returncode == expected_exit and json.loads(replay.stdout) == payload
+        assert phases == expected_phases and ledger.status(budget, attempts=True)["attempts"] == after

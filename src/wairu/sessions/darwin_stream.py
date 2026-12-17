@@ -638,11 +638,8 @@ class _MeteredDarwinProvider:
 
 
 async def repair_darwin_answer(adapter, instance, model, usage, request, checkpoint):
-    from llmcore.models import Message
+    from wairu.sessions.darwin_response import repair_wire
 
-    options = dict(request["provider_options"])
-    if "response_format" in request:
-        options["response_format"] = request["response_format"]
     trace = usage.trace
     with trace.attempt(0, 0, 0, darwin_phase="response_repair") if trace else nullcontext():
         observed = None
@@ -653,8 +650,7 @@ async def repair_darwin_answer(adapter, instance, model, usage, request, checkpo
             if (observer := fields.get("attempt_observer")) is not None:
                 observed = ObservationRequest(observer, usage.parent_pool_name, fields.get("attempt_context"))
         transport = _MeteredDarwinProvider(adapter, usage, instance, observed, "response_repair", checkpoint_result=checkpoint)
-        return await transport.chat_completion(model=model, context=[Message(**row) for row in request["messages"]],
-                                               stream=False, **options)
+        return await transport.chat_completion(model=model, **repair_wire(request))
 
 
 class _MeteredDarwinProviderManager:

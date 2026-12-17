@@ -531,6 +531,7 @@ def _steering_admission(cfg, ui, *, editor):
 async def resume_recorded_darwin(
     session, recording, *, retry_provider_at: int | None = None, reviewed_at: int | None = None,
 ) -> str:
+    from wairu.sessions.darwin_response import recover_unpublished_darwin_response
     from wairu.sessions.darwin_verifier_job import pending_verifier_job, restore_verifier_job
 
     keep_wal = keep_coding_journal_open_from_config(session._wairu_config_section("protocol"))
@@ -566,13 +567,18 @@ async def resume_recorded_darwin(
                 raise ValueError("The verified edit images changed. Inspect the workspace before abandoning the recorded turn.")
         if (payload := latest.recover_completion()) is not None:
             return await _finish_recovered_darwin(session, latest, payload)
+        authority_matches = latest.opening["authority"] == _authority(session)
+        if retry_provider_at is None and authority_matches and (payload := await recover_unpublished_darwin_response(
+            latest, moderation=session._moderation_guard,
+        )) is not None:
+            return await _finish_recovered_darwin(session, latest, payload)
         await recover_retained_parent_usage(latest)
         if session._llmcore is None:
             raise ValueError("The recorded Darwin turn needs its configured provider to resume.")
         saved = FlyDarwinRoute.from_extra(latest.opening)
         if FlyDarwinRoute.from_client(session._llmcore, saved.provider, saved.model) != saved:
             raise ValueError("The recorded Darwin provider configuration changed. Restore the original profile.")
-        if latest.opening["authority"] != _authority(session):
+        if not authority_matches:
             raise ValueError("The recorded Darwin persona or tool policy changed. Restore the original profile.")
         if (manager := await session._ensure_repl_darwin_manager()) is None:
             raise ValueError("Could not start the terminal Darwin tool bridge.")

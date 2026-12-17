@@ -1090,7 +1090,8 @@ main()
         assert guard_log.read_text() == "guarded\n"
 
 
-def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_path):
+@pytest.mark.parametrize("structured", [False, True], ids=["settled", "before-schema-validation"])
+def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_path, structured):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     ledger = tmp_path / "verification"
@@ -1100,48 +1101,66 @@ def test_recorded_darwin_publishes_settled_answer_offline_after_process_cut(tmp_
         "from pathlib import Path\n"
         f"with Path({str(ledger)!r}).open('a') as f: print('verified', file=f)\n"
     )
-    # Delay only the final journal write. The actual CLI has already committed
-    # the terminal engine snapshot and verifier result by this boundary.
+    # Both cuts preserve the engine's final snapshot and the verifier result.
     launcher = [
         sys.executable, "-c",
         "import asyncio\nfrom pathlib import Path\n"
         "from wairu.cli.main import main\n"
         "from wairu.sessions.darwin_recording import DarwinRecording\n"
+        "checkpoint = DarwinRecording.checkpoint\n"
+        "async def pause_after_verifier(self, *, extra, **kwargs):\n"
+        "    await checkpoint(self, extra=extra, **kwargs)\n"
+        "    if extra.get('terminal_verified'):\n"
+        f"        Path({str(publishing)!r}).touch()\n"
+        "        await asyncio.Event().wait()\n"
         "async def delay(self, result):\n"
         f"    Path({str(publishing)!r}).touch()\n"
         "    await asyncio.sleep(30)\n"
-        "DarwinRecording.complete = delay\n"
-        "main()\n",
+        + ("DarwinRecording.checkpoint = pause_after_verifier\n" if structured else "DarwinRecording.complete = delay\n")
+        + "main()\n",
     ]
+    schema = tmp_path / "answer.schema.json"
+    if structured:
+        schema.write_text('{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}')
+    answer = json.dumps({"answer": "A settled answer."}) if structured else "A settled answer."
     provider = Script()
     provider.answer = lambda body: ("1. Answer the fixture." if "strategic planning agent" in json.dumps(body)
-                                    else "Final Answer: A settled answer.")
+                                    else f"Final Answer: {answer}")
     with replacement.serve(provider) as endpoint:
         env, profile = profile_for(tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
         profile.write_text(profile.read_text() + "headless_resume_snapshot = { max_string_chars = 8 }\n")
         turn = cut(workspace, env, profile, [
             "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
             "--require-check", f"{sys.executable} -B ../verify.py", "-p", "Answer the fixture.",
+            *(["--response-schema", str(schema)] if structured else []),
         ], publishing.is_file, cli=launcher)
         assert ledger.read_text() == "verified\n"
         assert not provider.failures
 
     profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+    if structured:
+        schema.unlink()
     recovery = invoke(workspace, env, profile, "turn", "recovery", turn, "--json")
     assert recovery.returncode == 0, recovery.stderr
     offer = json.loads(recovery.stdout)
     assert offer["state"] == "open" and offer["required_check"]["status"] == "passed"
-    assert offer["recovery"]["kind"] == "replay" and "A settled answer" not in recovery.stdout
+    assert offer["recovery"]["kind"] == ("resume" if structured else "replay") and "A settled answer" not in recovery.stdout
     recovered = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
     assert recovered.returncode == 0, recovered.stdout + recovered.stderr
     payload = json.loads(recovered.stdout)
-    assert payload["response"] == "A settled answer."
+    if structured:
+        assert payload["structured_response"] == {"answer": "A settled answer."}
+        assert payload["response_validation"]["repair_attempts"] == 0
+    else:
+        assert payload["response"] == answer
     assert payload["required_check"]["status"] == "passed"
     assert payload["usage"]["model_attempts"] == len(provider.requests)
     assert payload["native_effects"] == []
     status = invoke(workspace, env, profile, "turn", "show", turn)
     finished = json.loads(status.stdout)
-    assert finished["state"] == "completed" and finished["through_seq"] == offer["through_seq"] + 1
+    assert finished["state"] == "completed" and finished["through_seq"] == offer["through_seq"] + (2 if structured else 1)
     assert ledger.read_text() == "verified\n"
 
 

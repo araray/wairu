@@ -14674,6 +14674,12 @@ original provider and credentials to continue the pending phase. Darwin
 checks the rebuilt input against the saved request and applies its usual
 approval policy before acting on a tool proposal.
 
+With a recorded JSON Schema, resume can validate a saved terminal answer
+locally once its required verifier has settled. A saved, budgeted schema
+correction can also finish offline. Wairu verifies the correction's exact
+request, original charge and saved schema. A pending model call or an
+enabled moderation check still follows the configured provider path.
+
 To review related file edits in one native call, grant `patch_files` in
 the recorded headless Darwin turn's `--allowed-tools`. Include
 `run_command` when you set `--require-check`. Each existing source
