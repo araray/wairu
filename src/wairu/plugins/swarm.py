@@ -74,6 +74,7 @@ from wairu.sessions.swarm_peer_wakes import BUFFERED_WAKE_TOOLS, GUARDED_WAKE_TO
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
 from wairu.sessions.coordination_roles import pinned_role_selector
 from wairu.sessions.swarm_presets import preset_grants, preset_route_bindings, worker_profiles
+from wairu.sessions.swarm_completed_members import RetainedSwarmResults
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm, swarm_parent_report
 from wairu.sessions.swarm_retry import (
     MIXED_CHECKPOINT_RESUME,
@@ -3785,11 +3786,15 @@ class LocalSwarm:
             try:
                 if parent_result is not None and memory_manifest:
                     parent_result = owner_swarm_feedback(parent_result)
-                await receipt.record("close", "batch.closed", {
-                    "state": state,
-                    **({"coding_result": parent_result} if parent_result is not None else {}),
-                    **({"pending_results": sorted(pending_results)} if pending_results else {}),
-                })
+                try:
+                    await receipt.record("close", "batch.closed", {
+                        "state": state,
+                        **({"coding_result": parent_result} if parent_result is not None else {}),
+                        **({"pending_results": sorted(pending_results)} if pending_results else {}),
+                    })
+                except RetainedSwarmResults:
+                    # Leave this generation available for offline result settlement.
+                    pass
                 if scheduler is not None:
                     try:
                         await self.journal.run_write(scheduler.reconcile_releases)

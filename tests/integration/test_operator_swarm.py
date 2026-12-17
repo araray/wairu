@@ -824,7 +824,7 @@ def test_recorded_swarm_follows_a_stalled_worker_from_its_verified_reads(tmp_pat
         assert len(script.requests) == 7
 
 
-@pytest.mark.parametrize("when", ["before", "after", "deadline"])
+@pytest.mark.parametrize("when", ["before", "after", "contention", "deadline"])
 def test_member_result_settlement_failure_preserves_running_sibling(tmp_path, when):
     import wairu
     from benchmarks import replacement as fixture
@@ -841,9 +841,12 @@ def test_member_result_settlement_failure_preserves_running_sibling(tmp_path, wh
     }))
     host = r"""
 import asyncio
+import json
 import os
+import sqlite3
 from pathlib import Path
 
+from llmcore.api import LLMCore
 from wairu.cli.main import main
 from wairu.sessions.swarm_receipts import SwarmReceipts
 from wairu.subagents import SubagentRunner
@@ -860,12 +863,24 @@ async def delay_after_closed_turn(self, *args, **kwargs):
 
 async def record(self, command, kind, body, **kwargs):
     timing = os.getenv("FIXTURE_RESULT_FAILURE")
-    if timing in {"before", "after"} and kind == "member.result" and body["ordinal"] == 1:
+    marker = Path(os.environ.get("FIXTURE_RESULT_MARKER", ""))
+    if timing in {"before", "after", "contention"} and kind == "member.result" and body["ordinal"] == 1:
+        if timing == "contention" and marker.is_file():
+            return await original(self, command, kind, body, **kwargs)
         if timing == "after":
             await original(self, command, kind, body, **kwargs)
-        Path(os.environ["FIXTURE_RESULT_MARKER"]).touch()
+        marker.write_text(json.dumps(body["result"]))
+        if timing == "contention":
+            error = sqlite3.OperationalError("fixture database is busy")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
         raise ValueError("injected member-result acknowledgement failure")
     return await original(self, command, kind, body, **kwargs)
+
+if os.getenv("FIXTURE_OFFLINE_SETTLEMENT"):
+    async def unavailable(*args, **kwargs):
+        raise AssertionError("Offline settlement unexpectedly opened a model client")
+    LLMCore.create = unavailable
 
 SwarmReceipts.record = record
 SubagentRunner._run_recorded_worker_turn = delay_after_closed_turn
@@ -917,20 +932,37 @@ main()
         first, sibling = report["members"]
         assert sibling["state"] == "completed" and sibling["result"]["summary"] == "Sibling answer."
         batch = report["batch_id"]
-        if when == "after":
+        if when in {"after", "contention"}:
             assert report["state"] == "completed"
             assert first["state"] == "completed" and first["result"]["summary"] == "First answer."
+            assert first["result"] == json.loads(marker.read_text())
             return
-        assert report["state"] == "partial"
-        if when == "deadline":
-            assert first["state"] == "failed" and first["result"]["timed_out"] is True
-        else:
+        if when == "before":
+            assert report["state"] == "open" and report["generation"] == 1
             assert first["state"] == "started"
-            assert first["result_settlement_pending"] and "result" not in first
+            assert first["retained_completion"] and "result" not in first
             from wairu.sessions.swarm_view import project_swarm_view
 
             [node] = [row for row in project_swarm_view(batch, report)["nodes"] if row["id"] == first["id"]]
             assert node["state"] == "result settlement pending"
+            profile = Path(flags[1])
+            profile.write_text(profile.read_text().replace(f'api_key="{fixture.KEY}"', 'api_key=""'))
+            env["FIXTURE_OFFLINE_SETTLEMENT"] = "1"
+            recovered = run("recovery", batch)
+            assert recovered["workers"][0]["action"] == "settle"
+            assert recovered["workers"][1]["action"] is None
+            cursor = recovered["through_seq"]
+            command = ("resume", batch, "--generation", "1", "--settle", "--at", str(cursor))
+            settled = run(*command)
+            assert settled["state"] == "completed" and settled["generation"] == 1
+            assert settled["through_seq"] == cursor + 2
+            assert settled["members"][0]["result"] == json.loads(marker.read_text())
+            assert settled["members"][1] == sibling
+            assert run(*command) == settled
+            assert len(script.requests) == 2
+            return
+        assert report["state"] == "partial"
+        assert first["state"] == "failed" and first["result"]["timed_out"] is True
         assert first["dispatch_state"] == "saved_worker_turn"
         recovered = run("recovery", batch)
         recovery = recovered["workers"][0]
@@ -943,11 +975,7 @@ main()
         [first, sibling] = settled["members"]
         assert first["state"] == "completed" and first["result"]["summary"] == "First answer."
         assert "result_settlement_pending" not in first
-        prior = first["history"][-1]
-        if when == "deadline":
-            assert prior["result"]["timed_out"] is True
-        else:
-            assert prior["result_settlement_pending"]
+        assert first["history"][-1]["result"]["timed_out"] is True
         assert sibling == prior_sibling
         assert len(script.requests) == 2
 

@@ -2653,9 +2653,13 @@ main()
         assert len(script.requests) == 3 and not script.failures
 
 
-@pytest.mark.parametrize("backend", ["classic", "avui", "native-tool", "native-cut-before-commit", "native-cut"])
+@pytest.mark.parametrize(
+    "backend", ["classic", "avui", "avui-publication", "native-tool", "native-cut-before-commit", "native-cut"],
+)
 def test_background_swarm_closes_saved_results_from_owning_chat(tmp_path, monkeypatch, backend):
-    if backend == "avui":
+    publication_failure = backend == "avui-publication"
+    use_avui = backend in {"avui", "avui-publication"}
+    if use_avui:
         pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
@@ -2694,7 +2698,9 @@ else:
     original_record = SwarmReceipts.record
 
     async def cut_before_online_close(self, command, kind, body, **kwargs):
-        if kind == "batch.closed":
+        if boundary == "publication-failed" and kind == "member.result" and body["ordinal"] == 1:
+            raise ValueError("fixture result sink unavailable")
+        if boundary != "publication-failed" and kind == "batch.closed":
             stop()
         return await original_record(self, command, kind, body, **kwargs)
 
@@ -2724,22 +2730,30 @@ main()
                 env[key] = value
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         jobs = ProcessJobs(journal, workspace, "owner")
+        job_env = {**env, "FIXTURE_SWARM_CLOSE": "publication-failed"} if publication_failure else env
         job_id = jobs.start([
             sys.executable, "-P", "-c", host, *flags[:2], "swarm", "run", "--manifest", str(manifest),
             "--request-id", request, "--expected-submission", submission.sha256,
-        ], label="Swarm review", swarm_review={"batch": batch, "sha256": submission.sha256}, env=env)["job_id"]
+        ], label="Swarm review", swarm_review={"batch": batch, "sha256": submission.sha256}, env=job_env)["job_id"]
         result = asyncio.run(_wait_for_fixture_job(jobs, job_id))
         assert not result["timed_out"] and len(script.requests) == 2 and not script.failures
     job = jobs.inspect(job_id)
-    assert job["returncode"] == -9
+    assert job["returncode"] == (1 if publication_failure else -9)
     profile = Path(flags[1])
     profile.write_text(profile.read_text().replace(f'api_key="{replacement.KEY}"', 'api_key=""'))
     before = read_swarm(journal, str(workspace), batch)
     assert before["state"] == "open"
     report = asyncio.run(wait_for_swarm(journal, jobs, job_id, [1, 2], 0, mode="all"))
     assert report["batch_state"] == "ready_to_settle" and report["job_state"] == job["state"]
-    assert report["settlement"] == {"generation": 1, "through_seq": before["through_seq"], "state": "completed"}
-    assert all(member["state"] == "completed" and member["receipt"] for member in report["members"])
+    expected_offer = {"generation": 1, "through_seq": before["through_seq"], "state": "completed"}
+    if publication_failure:
+        expected_offer["recover_members"] = [1]
+        assert report["members"][0]["state"] == "started" and "receipt" not in report["members"][0]
+        assert before["members"][0]["retained_completion"]
+        assert report["members"][1]["state"] == "completed" and report["members"][1]["receipt"]
+    else:
+        assert all(member["state"] == "completed" and member["receipt"] for member in report["members"])
+    assert report["settlement"] == expected_offer
     outsider = ConversationTasks(journal, workspace, "other", "other")
     with pytest.raises(ValueError, match="this conversation"):
         asyncio.run(outsider.settle_background_swarm(batch, 1, before["through_seq"]))
@@ -2818,8 +2832,8 @@ main()
                 assert peer.process.wait(timeout=10) == 0
             assert len(parent.requests) == 3 and not parent.failures
     else:
-        command.extend(["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"])
-        ready = b"Enter sends" if backend == "avui" else b"wairu ["
+        command.extend(["--tui-backend", "avui"] if use_avui else ["--no-tui"])
+        ready = b"Enter sends" if use_avui else b"wairu ["
         with Peer(command, env, workspace, 75, tmp_path / "settlement-terminal.log") as peer:
             peer.terminal(ready)
             settle = f"/swarm settle {batch} --generation 1 --at {before['through_seq']}"
@@ -2831,7 +2845,7 @@ main()
                 peer.terminal(ready)
             peer.send(b"/tasks\r")
             peer.terminal(b"ready to settle")
-            if backend == "avui":
+            if use_avui:
                 peer.send(b"\r")
                 peer.terminal(b"S settle")
                 peer.send(b"S")
@@ -2846,7 +2860,12 @@ main()
 
     after = read_swarm(journal, str(workspace), batch)
     assert after["state"] == "completed" and after["generation"] == 1
-    assert after["through_seq"] == before["through_seq"] + 1 and after["members"] == before["members"]
+    if publication_failure:
+        assert after["through_seq"] == before["through_seq"] + 2
+        assert after["members"][0]["result"]["summary"] == "Review complete."
+        assert after["members"][1] == before["members"][1]
+    else:
+        assert after["through_seq"] == before["through_seq"] + 1 and after["members"] == before["members"]
     assert jobs.inspect(job_id) == job and len(jobs.list()) == 1
     settled = asyncio.run(wait_for_swarm(journal, jobs, job_id, [1, 2], 0, mode="all"))
     assert settled["batch_state"] == "completed" and "settlement" not in settled

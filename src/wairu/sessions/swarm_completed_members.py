@@ -17,6 +17,10 @@ from wairu.sessions.tool_outcomes import TOOL_REJECTED
 _TABLE = "swarm_completed_members"
 
 
+class RetainedSwarmResults(JournalConflict):
+    """A standalone generation has results that can still be published."""
+
+
 def _has_completions(db):
     return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (_TABLE,)).fetchone() is not None
 
@@ -107,14 +111,25 @@ def discard_member_completions_in(db, batch, generation, ordinal=None):
             )
 
 
-def require_published_completions_in(db, receipt):
-    generation = receipt.generation - 1
+def _unpublished_completions_in(db, receipt, generation):
     positions = retained_member_positions_in(db, receipt.id, generation, receipt.tail)
-    if positions:
-        stops = member_stops_in(db, receipt.workspace, receipt.id)
-        if any((generation, ordinal) not in stops for ordinal in positions):
-            raise ValueError("Use swarm recovery to settle the retained worker results before starting a new generation")
-        discard_member_completions_in(db, receipt.id, generation)
+    if not positions:
+        return set()
+    stops = member_stops_in(db, receipt.workspace, receipt.id)
+    return {ordinal for ordinal in positions if (generation, ordinal) not in stops}
+
+
+def require_published_completions_in(db, receipt):
+    previous = receipt.generation - 1
+    if _unpublished_completions_in(db, receipt, previous):
+        raise ValueError("Use swarm recovery to settle the retained worker results before starting a new generation")
+    discard_member_completions_in(db, receipt.id, previous)
+
+
+def close_member_completions_in(db, receipt, state):
+    if state != "cancelled" and _unpublished_completions_in(db, receipt, receipt.generation):
+        raise RetainedSwarmResults("Use swarm recovery to settle the retained worker results")
+    discard_member_completions_in(db, receipt.id, receipt.generation)
 
 
 def validate_member_result_in(db, receipt, manifest, body):

@@ -2282,12 +2282,13 @@ route when both fields are omitted. Use `--budget ID` for guarded streaming or
 for a `pool:NAME` route. The unbudgeted path uses persistent llmcore storage for
 native recovery.
 
-If the coordinator stopped after a worker finished, run
+If a finished worker's result is still pending, run
 `wairu swarm recovery BATCH_ID --text` and use its `resume --settle`
-command. It can publish the exact result a recorded worker saved before
-the coordinator stopped. It closes the original generation when every
+command. Wairu uses the exact saved result after an interruption or a
+failed publication. It closes the original generation when every
 outcome is known. If siblings still need work, the generation stays open.
-Settlement works with the provider offline or its key removed. If dispatch is paused,
+Settlement works with the provider offline or its key removed. If dispatch
+is paused,
 run `wairu swarm continue BATCH_ID --generation N` and inspect recovery
 again before settling. To continue work that still needs a worker, use
 the separate selective resume command.

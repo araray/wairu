@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from collections import deque
 from functools import partial
@@ -13,10 +14,19 @@ from typing import TYPE_CHECKING, Any
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import WORKER_REPEATABLE_READS
 from wairu.sessions.context_retry_evidence import saved_context_stop
-from wairu.sessions.journal import CoordinatorBusy, JournalConflict, JournalWriter, SessionJournal, contract_digest, drain_write
+from wairu.sessions.journal import (
+    CoordinatorBusy,
+    JournalConflict,
+    JournalWriter,
+    SessionJournal,
+    _is_contention,
+    contract_digest,
+    drain_write,
+)
 from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, worker_saved_text_enabled
 from wairu.sessions.spending import BUDGET_ADMISSION_BUSY, BudgetLedger, valid_budget_denial
 from wairu.sessions.swarm_completed_members import (
+    close_member_completions_in,
     discard_member_completions_in,
     require_published_completions_in,
     retain_completed_member_in,
@@ -185,7 +195,7 @@ class SwarmReceipts(JournalWriter):
                 validate_member_result_in(db, self, json.loads(opening["body"]), body)
                 discard_member_completions_in(db, self.id, self.generation, body["ordinal"])
             if kind == "batch.closed":
-                discard_member_completions_in(db, self.id, self.generation)
+                close_member_completions_in(db, self, body["state"])
             if kind == "batch.opened" and (
                 verifications or body.get("fresh_draft_checks") or body.get("continued_draft_checks")
             ):
@@ -485,13 +495,21 @@ class SwarmReceipts(JournalWriter):
                 await self.record(f"start-{ordinal}", "member.started", body)
         else:
             body = {"ordinal": ordinal, "result": result.to_dict()}
-            if retain_completion and result.ok and not (result.cancelled or result.timed_out or result.recovery_state):
+            retained = retain_completion and result.ok and not (result.cancelled or result.timed_out or result.recovery_state)
+            if retained:
                 _, cancelled = await drain_write(self.journal.commit_receipt(
                     partial(retain_completed_member_in, receipt=self, body={**body, "generation": self.generation}),
                 ))
                 if cancelled:
                     raise cancelled
-            await self.record(f"result-{ordinal}", "member.result", body)
+            command = f"result-{ordinal}"
+            try:
+                await self.record(command, "member.result", body)
+            except sqlite3.OperationalError as exc:
+                if not retained or not _is_contention(exc):
+                    raise
+                # The identical command can acknowledge a commit or publish the saved result.
+                await self.record(command, "member.result", body)
 
     def has_member_result(self, ordinal: int, result: SubagentResult) -> bool:
         """Confirm an exact result whose receipt acknowledgement failed."""
