@@ -7,6 +7,7 @@ import json
 from bisect import bisect_right
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
@@ -355,9 +356,12 @@ def _review_recovery_members(journal, workspace, batch, review, retry_member):
 
 
 @asynccontextmanager
-async def _review_client(client_factory, routes):
+async def _review_client(client_factory, routes, *, recovering, scoped_client):
+    if scoped_client is not None:
+        providers = tuple(dict.fromkeys(instance for instance, _ in routes))
+        client_factory = partial(scoped_client, startup_providers=providers)
     async with AsyncExitStack() as stack:
-        for instance, model in dict.fromkeys(routes):
+        for instance, model in dict.fromkeys(routes if recovering else routes[:1]):
             try:
                 client = await stack.enter_async_context(client_factory(instance, model))
             except ProviderStartupError:
@@ -369,6 +373,7 @@ async def _review_client(client_factory, routes):
 
 async def run_review(
     client_factory, journal, workspace, host, run_id, step, call_id, request, *, worker_capture=None, retry_member=None,
+    scoped_client=None,
 ):
     from llmcore.exceptions import LLMCoreError
 
@@ -404,10 +409,10 @@ async def run_review(
             recovery_routes = {
                 ordinal: split_worker_route(route_records[ordinal - 1]["grant"])[:2] for ordinal in members
             }
-            startup_routes = recovery_routes.values()
+            startup_routes = list(recovery_routes.values())
         else:
-            startup_routes = [split_worker_route(review["route"]["grant"])[:2]]
-        async with _review_client(client_factory, startup_routes) as client:
+            startup_routes = [split_worker_route(route["grant"])[:2] for route in route_records]
+        async with _review_client(client_factory, startup_routes, recovering=admitted, scoped_client=scoped_client) as client:
             if storage_binding(client) != review["store"]:
                 return await asyncio.to_thread(
                     _review_pending, journal, workspace, call_id, review, admitted, "swarm_store_changed",

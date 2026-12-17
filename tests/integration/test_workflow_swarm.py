@@ -60,6 +60,16 @@ from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 from wairu.sessions.tool_outcomes import tool_error_summary
 
+if startup := os.getenv("WORKFLOW_REVIEW_STARTUP_LOG"):
+    from llmcore.providers.manager import ProviderManager
+
+    initialize = ProviderManager._initialize_configured_provider
+    def record_provider(self, name, *args, **kwargs):
+        with open(startup, "a", encoding="utf-8") as log:
+            log.write(name + "\\n")
+        return initialize(self, name, *args, **kwargs)
+    ProviderManager._initialize_configured_provider = record_provider
+
 if os.getenv("SWARM_CUT") == "review_resend_arrival":
     from pathlib import Path
     Path(os.environ["SWARM_RESEND_PID"]).write_text(str(os.getpid()))
@@ -1331,6 +1341,7 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
 @pytest.mark.parametrize("cut", ["review_before_workers", "review_after_members"], ids=["subset", "offline-seal"])
 def test_workflow_swarm_recovers_with_reviewers_offline(tmp_path, cut):
     from benchmarks import replacement as fixture
+    from llmcore.api import LLMCore
 
     root = tmp_path / "workspace"
     root.mkdir()
@@ -1371,7 +1382,7 @@ def test_workflow_swarm_recovers_with_reviewers_offline(tmp_path, cut):
         config = Path(flags[1])
         profile = config.read_text().replace(f'api_key="{fixture.KEY}"\n', "", 1)
         profile += f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n"
-        for name in route_names[1:]:
+        for name in (*route_names[1:], "unrelated"):
             profile += (
                 f'\n[providers.{name}]\ntype="deepseek"\nbase_url="{endpoint}/{name}/v1"\n'
                 f'default_model="{fixture.MODEL}"\nthinking="disabled"\n'
@@ -1379,37 +1390,48 @@ def test_workflow_swarm_recovers_with_reviewers_offline(tmp_path, cut):
 
         def credentials(*enabled):
             text = profile
-            for name in enabled:
+            for name in (*enabled, "unrelated"):
                 header = f"[providers.{name}]\n"
                 assert header in text
                 text = text.replace(header, f'{header}api_key="{fixture.KEY}"\n', 1)
             config.write_text(text)
 
-        def cli(*args, expected=0, interrupt=False):
-            command = ["-B", "-c", CLI] if interrupt else ["-B", "-m", "wairu.cli.main"]
+        startup_log = tmp_path / "review-startup.out"
+
+        def cli(*args, expected=0, interrupt=False, startup=None):
+            child = {**env, **({"SWARM_CUT": cut} if interrupt else {})}
+            if startup is not None:
+                startup_log.unlink(missing_ok=True)
+                child["WORKFLOW_REVIEW_STARTUP_LOG"] = str(startup_log)
+            command = ["-B", "-c", CLI] if interrupt or startup is not None else ["-B", "-m", "wairu.cli.main"]
             code, expired, output, error = fixture.invoke(
-                Path(sys.executable), [*command, *flags[:2], *args],
-                {**env, **({"SWARM_CUT": cut} if interrupt else {})}, root, 75,
+                Path(sys.executable), [*command, *flags[:2], *args], child, root, 75,
             )
             assert not expired and code == (-signal.SIGKILL if interrupt else expected), (output[-3000:], error)
             assert not script.failures, script.failures
+            if startup is not None:
+                initialized = set(startup_log.read_text(encoding="utf-8").splitlines()) if startup_log.exists() else set()
+                if not startup or getattr(LLMCore, "supports_scoped_provider_startup", False):
+                    assert initialized == set(startup)
+                else:
+                    assert set(startup) <= initialized
             return json.loads(output) if output and not interrupt else None
 
         credentials(*route_names)
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
         run = cli("workflow", "open", "team/review", "--model-route", routes[0], "--model-tokens", "100",
-                  "--budget", budget, "--review-route", routes[1], "--review-route", routes[2])["id"]
+                  "--budget", budget, "--review-route", routes[1], "--review-route", routes[2], startup=route_names)["id"]
         offer = cli("workflow", "run", run)["steps"]["review"]
         batch = offer["call_id"]
         cli("workflow", "decide", run, offer["approval"], "approve")
-        cli("workflow", "run", run, interrupt=True)
+        cli("workflow", "run", run, interrupt=True, startup=route_names)
         before = cli("swarm", "status", batch)
         assert before["generation"] == 1
         if cut == "review_before_workers":
             assert [member["state"] for member in before["members"]] == ["queued"] * 3
             assert not script.requests
             credentials("review-right")
-            partial = cli("workflow", "run", run, expected=1)["steps"]["review"]
+            partial = cli("workflow", "run", run, expected=1, startup=route_names)["steps"]["review"]
             assert partial["recovery_pending"] and partial["reason"] == "swarm_client_unavailable"
             assert partial["approval"] == offer["approval"]
             assert [member["ordinal"] for member in partial["service"]["pending_reviewers"]] == [1, 3]
@@ -1417,7 +1439,7 @@ def test_workflow_swarm_recovers_with_reviewers_offline(tmp_path, cut):
             assert [member["state"] for member in middle["members"]] == ["queued", "completed", "queued"]
             assert len(script.requests) == 2 and all(row["path"].startswith("/review-right/") for row in script.requests)
             credentials("deepseek", "review-third")
-            recovered = cli("workflow", "run", run)
+            recovered = cli("workflow", "run", run, startup=("deepseek", "review-third"))
             finished = cli("swarm", "status", batch)
             assert finished["generation"] == 3
             assert finished["members"][1] == middle["members"][1]
@@ -1426,7 +1448,7 @@ def test_workflow_swarm_recovers_with_reviewers_offline(tmp_path, cut):
             assert len(script.requests) == 6
             old_attempts = cli("budget", "show", budget, "--attempts")["attempts"]
             credentials()
-            recovered = cli("workflow", "run", run)
+            recovered = cli("workflow", "run", run, startup=())
             finished = cli("swarm", "status", batch)
             assert finished["generation"] == 1 and finished["members"] == before["members"]
             assert cli("budget", "show", budget, "--attempts")["attempts"] == old_attempts

@@ -234,7 +234,11 @@ async def _prepare(
     async with AsyncExitStack() as clients:
         if model_route:
             instance, model_name, _ = route_parts(model_route)
-            client = await clients.enter_async_context(_model_client(config_path, instance, model_name))
+            review_instances = [route_parts(route)[0] for route in review_route or ()]
+            startup = tuple(dict.fromkeys([instance, *review_instances]))
+            client = await clients.enter_async_context(
+                _model_client(config_path, instance, model_name, startup_providers=startup)
+            )
             default_grant = canonical_worker_route(model_route)
             default_review_route = None
             output_tokens = model_tokens or DEFAULT_OUTPUT_TOKENS
@@ -379,11 +383,13 @@ async def drive_workflow(workflows, workflow, config, config_path, *, cursor=Non
     from wairu.sessions.workflows import WorkflowTools
 
     host = await WorkflowTools.load(Path(workflows.workspace), config)
+    client = partial(_model_client, config_path)
     return await workflows.run(
         workflow,
         host,
-        model_client=lambda instance, model: _model_client(config_path, instance, model),
-        council_client=partial(_model_client, config_path),
+        model_client=client,
+        council_client=client,
+        review_client=client,
         grimoire_runtime=lambda: build_grimoire_runtime(
             config.get("wairu", {}).get("grimoire", {}), validate=False
         ),

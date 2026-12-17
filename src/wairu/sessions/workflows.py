@@ -794,6 +794,7 @@ class Workflows:
         *,
         model_client=None,
         council_client=None,
+        review_client=None,
         grimoire_runtime=None,
         worker_cursor: int | None = None,
         worker_capture=None,
@@ -961,6 +962,7 @@ class Workflows:
                         record["call_id"],
                         request,
                         worker_capture=worker_capture,
+                        scoped_client=review_client,
                         **({"retry_member": review_retry[1]} if review_retry and step["id"] == review_retry[0] else {}),
                     )
                 ordinal = None
