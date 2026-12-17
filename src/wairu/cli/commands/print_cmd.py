@@ -587,7 +587,7 @@ def print_command(
             print("Error: --route requires the Lite engine.", file=sys.stderr)
             return EXIT_FATAL
         engine = "lite"
-    effective_engine = engine or configured_engine
+    effective_engine = engine or ("lite" if resume_turn is not None else configured_engine)
     if reserve_check_round and resume_turn is None and (effective_engine != "lite" or max_tool_rounds < 2):
         print("Error: --reserve-check-round requires Lite and at least two tool rounds.", file=sys.stderr)
         return EXIT_FATAL
@@ -633,6 +633,7 @@ def print_command(
     explicit_instance = provider is not None and (provider_default_model or record_turn or effective_engine != "darwin")
     direct_route = resume_turn is None and (
         effort is not None
+        or (budget is not None and pool is None and effective_engine == "lite")
         or (budget is None and (qualified or explicit_instance or key_from_dotenv is not None or reasoning_tokens > 0))
     )
 
@@ -963,6 +964,7 @@ def print_command(
                 if tool_schema_budget_override is not None and tool_schema_budget_override != tool_schema_budget:
                     print("Error: Resume with the recorded tool schema budget.", file=sys.stderr)
                     return EXIT_FATAL
+                legacy_budget_route = None
                 if "headless_route" in receipts.opened:
                     saved_route = read_route_record(receipts.opened["headless_route"])
                     selected = saved_route.choice
@@ -970,6 +972,9 @@ def print_command(
                         raise UnsettledTurn("contract_changed", "Resume with the recorded provider and model")
                     direct_route = True
                     effective_provider, effective_model = selected.provider, selected.model
+                elif legacy_budget_route := receipts.headless_budget_route:
+                    if provider not in (None, legacy_budget_route.instance) or model not in (None, legacy_budget_route.model):
+                        raise UnsettledTurn("contract_changed", "Resume with the recorded provider and model")
                 if asserts_effort and (
                     saved_route is None or saved_route.choice.effort != asserted_effort
                 ):
@@ -1073,6 +1078,8 @@ def print_command(
                     **tool_limits,
                     **({"mcp_sources": [source.server.binding_record() for source in mcp_sources]} if mcp_sources else {}),
                     **({"headless_route": asdict(saved_route)} if saved_route else {}),
+                    **({"llmcore_bootstrap": receipts.opened["llmcore_bootstrap"]}
+                       if "llmcore_bootstrap" in receipts.opened else {}),
                     **({"swarm_scope": swarm_scope} if swarm_scope is not None else {}),
                     **({"pin_task": True} if pin_task else {}),
                     **({"headless_steering": True} if allow_steering else {}),
@@ -1087,6 +1094,14 @@ def print_command(
                 }
                 binding = contract_digest(binding_fields)
                 if resume_turn is not None:
+                    if binding != receipts.opened["binding"] and legacy_budget_route is not None:
+                        # Earlier managed and reactive turns recorded the serving
+                        # route separately. Adopt it only if the opening digest agrees.
+                        original = {**binding_fields, "provider": legacy_budget_route.instance,
+                                    "model": legacy_budget_route.model}
+                        if (legacy_binding := contract_digest(original)) == receipts.opened["binding"]:
+                            binding = legacy_binding
+                            effective_provider, effective_model = original["provider"], original["model"]
                     if binding != receipts.opened["binding"] and provider_default_model and saved_route is None:
                         # Older turns may have admitted the profile model with --provider alone.
                         legacy_binding = contract_digest({**binding_fields, "model": configured_model})
@@ -1563,8 +1578,10 @@ async def _run_headless(
         return EXIT_FATAL
 
     try:
+        bootstrap = receipts.opened.get("llmcore_bootstrap") if receipts is not None else None
         llmcore = await _create_llmcore(
-            config, provider, model, **runtime.llmcore_options(),
+            config, provider, bootstrap["model"] if bootstrap is not None else model, **runtime.llmcore_options(),
+            **({"pin_default_model": True} if bootstrap is not None else {}),
             **({"require_default_provider": False} if pooled_lite else {}),
             **({"key_from_dotenv": key_from_dotenv, "saved_scope": saved_route.scope if saved_route else None}
                if key_from_dotenv is not None else {}),
@@ -1639,8 +1656,11 @@ async def _run_headless(
                 raise ValueError("Select a provider with --provider or --model INSTANCE:MODEL")
             recovering_route = saved_route is not None and (receipts is not None or darwin_recording is not None) and direct_opening is None
             try:
+                budgeted = bool((receipts and receipts.budget_id)
+                                or (direct_opening and direct_opening[0].get("budget_id"))
+                                or (opening_preview and opening_preview.get("budget_id")))
                 local_model = model
-                if not local_model and (darwin_recording is not None or answer_contract is not None):
+                if not local_model and (budgeted or darwin_recording is not None or answer_contract is not None):
                     local_model = llmcore.get_provider(provider).default_model
                 selected_effort = saved_route.choice.effort if saved_route else effort
                 if opening_preview:
@@ -1650,9 +1670,6 @@ async def _run_headless(
                         local_model = preferred.choice.model if preferred else llmcore.get_provider(provider).default_model
                         if preferred and preview_effort is None:
                             preview_effort = preferred.choice.effort
-                budgeted = bool((receipts and receipts.budget_id)
-                                or (direct_opening and direct_opening[0].get("budget_id"))
-                                or (opening_preview and opening_preview.get("budget_id")))
                 managed_effort = False
                 if budgeted and selected_effort is not None:
                     active = llmcore.get_provider(provider)
@@ -1683,7 +1700,7 @@ async def _run_headless(
             provider, model = choice.provider, choice.model
             if managed_effort:
                 choice = replace(choice, effort=budgeted_effort)
-            if budgeted_effort is None:
+            if not budgeted:
                 route_options = {"provider": provider, "model": model, "manual_route": True,
                                  "effort": choice.effort, "listed_effort": listed_effort}
             if direct_opening is not None:
@@ -1695,10 +1712,15 @@ async def _run_headless(
                 if (scope := provider_config_scope(llmcore, provider)) is None:
                     raise ValueError("Select a configured provider instance for a recorded direct route")
                 route = asdict(StartupRoute(choice, scope, listed_effort))
-                binding = contract_digest({**binding_fields, "provider": provider, "model": model, "headless_route": route})
+                route_fields = {"headless_route": route}
+                if budgeted:
+                    route_fields["llmcore_bootstrap"] = {
+                        "provider": provider, "model": llmcore.config.get("llmcore.default_model"),
+                    }
+                binding = contract_digest({**binding_fields, "provider": provider, "model": model, **route_fields})
                 opening_to_record = {
                     **opening, "headless_route_profile_version": opening["version"], "version": HEADLESS_ROUTE_TURN_VERSION,
-                    "headless_route": route, "binding": binding,
+                    "binding": binding, **route_fields,
                 }
         if retry_timeout is not None:
             cursor, read_timeout = retry_timeout
@@ -2871,6 +2893,7 @@ async def _create_llmcore(
     disable_warm_up: bool = False,
     startup_providers: tuple[str, ...] | None = None,
     require_default_provider: bool = True,
+    pin_default_model: bool = False,
 ) -> Any:
     """Create the LLMCore instance (module-level indirection for tests).
 
@@ -2897,7 +2920,7 @@ async def _create_llmcore(
     config_overrides: dict[str, Any] = {}
     if provider:
         config_overrides["llmcore.default_provider"] = provider
-    if model:
+    if model or pin_default_model:
         config_overrides["llmcore.default_model"] = model
     if disable_warm_up:
         config_overrides.update({"llmcore.provider_warm_up_enabled": False, "llmcore.embedding_warm_up_enabled": False})

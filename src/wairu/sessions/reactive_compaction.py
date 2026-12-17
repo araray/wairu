@@ -86,15 +86,15 @@ def pin_retry_target(client, target):
 
 
 async def bind_headless_context(client, receipts, budget_route):
+    from wairu.sessions.provider_replay import coding_request_config
+
     require_reactive_context(client, guarded=bool(receipts.budget_id), pooled=bool(receipts.pool_name),
                              input_window=receipts.direct_input_window)
     if not supports_handoff(client):
         raise UnsettledTurn("context_recovery_unavailable", "Headless recovery requires llmcore verified handoffs")
     binding = {
         "store": storage_binding(client),
-        "config": contract_digest({
-            key: client.config.get(key, {}) for key in ("providers", "routing", "context_management", "llmcore")
-        }),
+        "config": contract_digest(coding_request_config(client.config, receipts)),
         **({"budget_route": budget_route.record()} if budget_route else {}),
     }
     if receipts.headless_context_binding is None:

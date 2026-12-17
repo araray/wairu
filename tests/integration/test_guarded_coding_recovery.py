@@ -1654,6 +1654,55 @@ main()
         assert len(harness.calls) == len(attempts) and harness.cli("budget", "show", budget, "--attempts") == before
 
 
+@pytest.mark.parametrize("explicit_model", [True, False], ids=["explicit-model", "provider-default-model"])
+def test_budgeted_headless_resume_keeps_its_route_after_defaults_change(tmp_path, explicit_model):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    provider, model, instance = "deepseek", "deepseek-chat", "named-route"
+    with guarded_coding(tmp_path, provider, model) as harness:
+        profile = harness.config.read_text().replace('[providers.deepseek]', f'[providers.{instance}]').replace(
+            f'default_model="{model}"', 'default_model="profile-default"', 1,
+        )
+        harness.config.write_text(profile)
+        budget = harness.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        route = ["--model", f"{instance}:{model}"] if explicit_model else ["--provider", instance]
+        output = ["--allowed-tools", "edit_file", "--output-format", "json"]
+        kill_at_spend_cut(harness, "before-next-admission", [*route, *output, "--record-turn", "--budget", budget,
+                                                           "-p", "Set the fixture answer to one."], edited=True)
+        workspace = str(tmp_path)
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        [stream] = journal.streams(workspace, "coding")
+        turn = CodingReceipts(journal, workspace, stream["id"])
+        turn.load()
+        assert turn.opened.get("headless_route", {}).get("choice") == {"provider": instance, "model": model, "effort": None}
+        assert turn.opened["llmcore_bootstrap"]["model"] == (model if explicit_model else "profile-default")
+        assert turn.inflight == 1 and len(turn.results) == 1
+        assert len(harness.cli("budget", "show", budget, "--attempts")["attempts"]) == 1
+
+        profile = profile.replace(f'default_provider="{provider}"\ndefault_model="profile-default"',
+                                  'default_provider="unavailable"\ndefault_model="different-model"', 1)
+        profile += '\n[wairu.darwin]\nengine="darwin"\n'
+        harness.config.write_text(profile)
+        resume = [*output, "--resume-turn", turn.id]
+        assert harness.cli(*resume, "--provider", provider, expected=1)["state"] == "contract_changed"
+        assert harness.cli(*resume, "--model", "unapproved-model", expected=1)["state"] == "contract_changed"
+        harness.config.write_text(profile.replace('/v1"', '/changed/v1"'))
+        assert harness.cli(*resume, expected=1)["state"] == "contract_changed"
+        assert len(harness.calls) == 1
+        harness.config.write_text(profile)
+
+        result = harness.cli(*resume)
+        assert result["response"] == "Updated the fixture." and result["engine"] == "lite"
+        assert harness.cli(*resume) == result and len(harness.calls) == 2
+        assert all(call["model"] == model for call in harness.calls)
+        turn.load()
+        assert turn.closed == result and len(turn.effects) == 1 and harness.source.read_text() == harness.updated
+        charges = harness.cli("budget", "show", budget, "--attempts")["attempts"]
+        assert len(charges) == 2
+        assert all(row["state"] == "settled" and row["quote"]["configured_instance"] == instance for row in charges)
+
+
 @pytest.mark.parametrize(("surface", "input_limit"), [
     ("headless", 8000), ("avui", 8000), ("headless-verifier", 8000),
     ("headless-verifier", "model-window"), ("avui", "model-window"),

@@ -177,21 +177,31 @@ def test_openrouter_budget_verifies_the_charge_before_the_native_edit(coding, re
     assert json.loads(reopened.output)["response"] == "Updated the file." and len(wire) == len(accounting) == 2
 
 
-def test_openrouter_final_reply_recovers_offline_against_the_exact_generation(coding, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True], ids=["saved-launch", "legacy-managed-route"])
+def test_openrouter_final_reply_recovers_offline_against_the_exact_generation(coding, monkeypatch, legacy):
     from llmcore.providers.manager import ProviderManager
 
+    from wairu.cli.commands import print_cmd
     from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
 
     invoke, start, budget, source, wire, accounting, _ = coding
     add = CodingReceipts.add
+    execute = print_cmd._run_headless
 
     async def interrupt(self, kind, key, **body):
         if kind == "attempt.settled" and body.get("step") == 1:
             raise UnsettledTurn("fixture_cut", "Interrupted after saving the final answer")
         return await add(self, kind, key, **body)
 
+    async def old_opening(*args, **options):
+        opening, _ = options.pop("direct_opening")
+        options.update(direct_route=False, deferred_opening=opening)
+        return await execute(*args, **options)
+
     with monkeypatch.context() as patch:
         patch.setattr(CodingReceipts, "add", interrupt)
+        if legacy:
+            patch.setattr(print_cmd, "_run_headless", old_opening)
         stopped = invoke(*start)
     assert stopped.exit_code == 1 and json.loads(stopped.stdout)["state"] == "fixture_cut"
     assert source.read_text() == "answer = 1\n" and len(wire) == len(accounting) == 2
@@ -200,6 +210,7 @@ def test_openrouter_final_reply_recovers_offline_against_the_exact_generation(co
     [stream] = journal.streams(workspace, "coding")
     turn = CodingReceipts(journal, workspace, stream["id"])
     turn.load()
+    assert ("headless_route" in turn.opened) is not legacy
     attempt = turn.recoverable_provider_attempt["completion"]["key"]
     original = json.loads(invoke("budget", "show", budget, "--attempts").stdout)
     with journal.transaction(write=True) as db:
@@ -212,8 +223,7 @@ def test_openrouter_final_reply_recovers_offline_against_the_exact_generation(co
 
     monkeypatch.delenv("WAIRU_FIXTURE_TOOL_KEY")
     monkeypatch.setattr(ProviderManager, "_initialize_configured_provider", unexpected_provider)
-    resume = ("--engine", "lite", "--model", f"router-fixture:{MODEL}", "--resume-turn", turn.id,
-              "--allowed-tools", "edit_file", "--output-format", "json")
+    resume = ("--resume-turn", turn.id, "--allowed-tools", "edit_file", "--output-format", "json")
     refused = invoke(*resume)
     assert refused.exit_code == 1 and json.loads(refused.stdout)["state"] == "budget_unconfirmed", refused.output
     with journal.transaction(write=True) as db:

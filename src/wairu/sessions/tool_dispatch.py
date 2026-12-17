@@ -7098,8 +7098,9 @@ class ToolDispatcher:
                                  or not (continuation or options.get("required_tool_result_ids")))
         ):
             return None
-        config = {key: self._llmcore.config.get(key, {}) for key in
-                  ("providers", "routing", "context_management", "llmcore")}
+        from wairu.sessions.provider_replay import coding_request_config
+
+        config = coding_request_config(self._llmcore.config, receipts)
         pinned_context = set()
         if "response_token_reserve" in receipts.opened:
             pinned_context.add("reserved_response_tokens")

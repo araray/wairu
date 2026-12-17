@@ -49,11 +49,7 @@ def headless_answer_attempt(turn):
 
 def _headless_charge(turn, reply, key, provider, model):
     """Bind the saved charge to a recorded route or the original direct instance."""
-    from wairu.sessions.swarm_routes import MemberRoute
-
-    route = turn.managed_budget_route
-    if route is None and (record := (turn.headless_context_binding or {}).get("budget_route")):
-        route = MemberRoute(**record)
+    route = turn.headless_budget_route
     if turn.pool is not None or route is not None:
         if turn.pool is None and reply.pool is not None:
             raise UnsettledTurn("budget_unconfirmed", "The saved reply belongs to an unexpected pool")

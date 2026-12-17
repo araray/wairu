@@ -18,6 +18,15 @@ _LABELS = {
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
+def coding_request_config(config, receipts):
+    """Use one request fingerprint for an unset headless bootstrap model."""
+    sections = {key: config.get(key, {}) for key in ("providers", "routing", "context_management", "llmcore")}
+    if (not receipts.interactive and "llmcore_bootstrap" in receipts.opened
+            and sections["llmcore"].get("default_model") is None):
+        sections["llmcore"] = {key: value for key, value in sections["llmcore"].items() if key != "default_model"}
+    return sections
+
+
 def replay_parts(basis: dict) -> dict[str, str]:
     config = basis["config"]
     fields = {

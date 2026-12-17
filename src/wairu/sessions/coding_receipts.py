@@ -1065,9 +1065,7 @@ class CodingReceipts(JournalWriter):
                                        HEADLESS_PROGRAM_TURN_VERSION, *_HEADLESS_CONTEXT_VERSIONS)
                 ):
                     raise ValueError("Invalid headless direct route profile")
-                selected = read_route_record(body.get("headless_route"))
-                if "budget_id" in body and selected.choice.effort is None:
-                    raise ValueError("A budgeted direct route must pin its selected effort")
+                read_route_record(body.get("headless_route"))
             elif {"headless_route", "headless_route_profile_version"} & body.keys():
                 raise ValueError("Unsupported headless direct route profile")
             if version == HEADLESS_BOUNDED_CONTEXT_TURN_VERSION:
@@ -1414,8 +1412,11 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded background review profile")
             if "llmcore_bootstrap" in body and (
-                self.stream_category != "coding" or not body.get("parent_session")
+                self.stream_category != "coding"
+                or (not body.get("parent_session") and not (body.get("headless_route") and body.get("budget_id")))
                 or not valid_llmcore_bootstrap(body["llmcore_bootstrap"])
+                or (not body.get("parent_session") and
+                    body["llmcore_bootstrap"]["provider"] != body["headless_route"]["choice"]["provider"])
             ):
                 raise ValueError("Invalid recorded provider bootstrap defaults")
             if "interactive_key_route" in body:
@@ -4600,6 +4601,16 @@ class CodingReceipts(JournalWriter):
     @property
     def pool_name(self) -> str | None:
         return self.opened.get("pool_name")
+
+    @property
+    def headless_budget_route(self) -> MemberRoute | None:
+        if self.interactive:
+            return None
+        if self.managed_budget_route is not None:
+            return self.managed_budget_route
+        if record := (self.headless_context_binding or {}).get("budget_route"):
+            return MemberRoute(**record)
+        return None
 
     @property
     def budget_owner(self) -> str:

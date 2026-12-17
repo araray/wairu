@@ -62,8 +62,6 @@ def recorded_turn_route(turn: CodingReceipts) -> dict[str, str]:
     """Read the admitted request route independently of the conversation default."""
     if turn.pool_name:
         return {"pool": turn.pool_name}
-    if route := turn.managed_budget_route:
-        return {"provider": route.instance, "model": route.model}
     if budget_route := turn.opened.get("budget_route"):
         from wairu.sessions.swarm_routes import split_worker_route
 
@@ -71,6 +69,11 @@ def recorded_turn_route(turn: CodingReceipts) -> dict[str, str]:
         choice = {"provider": provider, "model": model, "effort": effort}
     elif saved := turn.opened.get("headless_route"):
         choice = saved["choice"]
+    elif route := turn.headless_budget_route:
+        from wairu.sessions.swarm_routes import split_worker_route
+
+        provider, model, effort = split_worker_route(route.grant)
+        choice = {"provider": provider, "model": model, "effort": effort}
     elif turn.interactive:
         options = turn.opened.get("options") or {}
         choice = {
