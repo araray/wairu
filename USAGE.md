@@ -1396,6 +1396,17 @@ If the resend also loses its response, inspect the new cursor before deciding ag
 An older reply or a session change without matching completion evidence stops
 with `history_changed` and leaves the session intact.
 
+On a local SQLite session store, choose write-ahead logging in the Wairu
+profile when using an SQLite build with the WAL-reset fix. llmcore opens
+this mode with FULL synchronization. The store keeps its existing session
+history and can reopen an unfinished turn at the same path.
+[SQLite WAL requirements](https://sqlite.org/wal.html)
+
+```toml
+[storage.sqlite]
+journal_mode = "wal"
+```
+
 On a recorded headless Lite turn using vLLM's direct HTTPX transport, you can
 set a different read timeout for the authorized request while reusing the
 saved route, input and tool results. Use the `through_seq` from `turn recovery`.

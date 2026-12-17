@@ -6667,6 +6667,39 @@ def test_recover_a_saved_model_reply_without_resending_or_repeating_tools(worksp
         assert "observed_in" not in successor
 
 
+def test_recover_saved_reply_after_enabling_sqlite_wal(workspace):
+    import sqlite3
+    from contextlib import closing
+
+    from llmcore.api import LLMCore
+
+    if LLMCore.load_config(load_dotenv_file=False).get("storage.sqlite.journal_mode") is None:
+        pytest.skip("requires llmcore SQLite journal configuration")
+    profile = workspace / "fixture.toml"
+    session_file = workspace / "sessions.db"
+    profile.write_text(profile.read_text().replace(
+        f'type="json"\npath={json.dumps(str(workspace / "sessions"))}',
+        f'type="sqlite"\npath={json.dumps(str(session_file))}',
+    ))
+    turn = interrupted(workspace, "response-saved/3")
+    assert turn.inflight == 3 and not turn.closed
+    with closing(sqlite3.connect(session_file)) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+
+    with profile.open("a") as stream:
+        stream.write('\n[storage.sqlite]\njournal_mode="wal"\n')
+    code, settled, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and settled["response"] == "Verified the edit.", (settled, stderr)
+    with closing(sqlite3.connect(session_file)) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "checks").read_text() == "file checked\n"
+    turn.load()
+    [reconciled] = turn.status()["reconciled_model_steps"]
+    assert reconciled["step"] == 3 and turn.closed == settled
+
+
 @pytest.mark.parametrize("change", ["unmarked", "edited", "advanced"])
 def test_different_saved_history_never_releases_model_tools(workspace, change):
     from llmcore.api import LLMCore
