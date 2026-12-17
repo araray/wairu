@@ -123,6 +123,20 @@ def preset_grants(profiles):
             list(dict.fromkeys(p["role"] for p in profiles.values() if p["role"] is not None)))
 
 
+def select_preset_workers(preset, profiles, count, arguments):
+    """Resolve the same named positions for launch and receipt verification."""
+    if {"model", "member_models", "role", "member_roles", "member_worktrees"} & arguments.keys():
+        raise ValueError("Select named workers with the active swarm preset")
+    chosen = {"worker", "member_workers"} & arguments.keys()
+    if chosen and (not count or len(chosen) > 1):
+        raise ValueError("Choose either worker or member_workers for fresh items only")
+    names = arguments.get("member_workers", [arguments.get("worker", preset["default"])] * count)
+    if (not isinstance(names, list) or len(names) != count
+            or any(not isinstance(name, str) or name not in profiles for name in names)):
+        raise ValueError("Choose one admitted worker profile per fresh item")
+    return names
+
+
 def preset_route_bindings(profiles, records):
     grants, _ = preset_grants(profiles)
     if not isinstance(records, list) or len(records) != len(grants):

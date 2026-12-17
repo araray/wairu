@@ -2378,7 +2378,9 @@ class REPLSession:
             if swarm_task and not planning:
                 capture.enter_context(self._one_turn_swarm(spending))
             restricted = spec_workflow_scope is not None or participant_guidance is not None
-            swarm_scope = self._swarm.recorded_scope() if self._swarm is not None and not planning and not restricted else None
+            swarm_scope = None
+            if self._swarm is not None and not planning and not restricted:
+                swarm_scope = await asyncio.to_thread(self._swarm.admit_recorded_scope)
             council = getattr(self, "_agent_council", None)
             if getattr(self, "_agent_council_engine", "lite") != "lite":
                 council = None

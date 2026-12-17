@@ -232,6 +232,7 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
         [event] = journal.events(str(workspace), "coding", turn["id"], limit=1)
         scope = event["body"]["swarm_scope"]
         assert scope["worker_preset"] == preset
+        assert set(scope["worker_role_bindings"]) == {worker["role"] for worker in preset["workers"]}
         assert scope["worker_preset_routes"][0]["instance"] == "review-fast"
         updated = path.read_text().replace('default="regression"', 'default="recovery"')
         if guarded:
@@ -241,6 +242,11 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
                 peer.terminal(b"configured routes changed after admission")
             assert len(script.requests) == 1 and cli("swarm", "list") == []
         path.write_text(updated)
+        if private:
+            retired = catalog.publish_persona(
+                None, operation_id="retire", persona_id=persona.persona_id, expected_sha256=persona.sha256, retire=True,
+            )
+            assert retired.retired
         with tty("recovered", *terminal, "--resume-turn", turn["id"]) as peer:
             peer.terminal(b"/allow 1")
             assert len(script.requests) == 1
@@ -251,7 +257,7 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
             peer.send(b"/swarm status\r")
             peer.terminal(b"Local swarm off.")
             peer.send(f"/swarm on --preset {selector}{options}\r".encode())
-            peer.terminal(b"Swarm preset changed since inspection")
+            peer.terminal(b"Cannot bind worker role" if private else b"Swarm preset changed since inspection")
         assert len(script.requests) == 8 and not script.failures
         [batch] = cli("swarm", "list")
         roster = cli("swarm", "status", batch["id"])

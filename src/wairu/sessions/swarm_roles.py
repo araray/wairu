@@ -84,7 +84,10 @@ def archive_worker_roles(runtime, selectors, *, worktrees):
         bound = bind_worker(runtime, selector)
         if bound.descriptor.output == WORKTREE_ROLE and not worktrees:
             raise ValueError("Grant a managed worktree before enabling a coding role")
-        archived[pinned_role_selector(bound)] = asdict(bound)
+        record = asdict(bound)
+        for field in ("effects", "required_runes", "suggested_runes"):
+            record["descriptor"][field] = list(record["descriptor"][field])
+        archived[pinned_role_selector(bound)] = record
     return archived
 
 
@@ -264,11 +267,20 @@ def require_parent_worker_roles(scope, opened, arguments):
 
     continued = len(opened.get("continuations", ()))
     count = len(opened["items"]) - continued
-    if "member_roles" in arguments and "role" in arguments:
-        raise ValueError("Choose either role or member_roles for fresh items only")
-    choices = arguments.get("member_roles", [arguments.get("role")] * count)
-    if not isinstance(choices, list) or len(choices) != count:
-        raise ValueError("Swarm roles differ from the recorded parent proposal")
+    if preset := scope.get("worker_preset"):
+        from wairu.sessions.swarm_presets import select_preset_workers, worker_profiles
+
+        profiles = worker_profiles(preset)
+        names = select_preset_workers(preset, profiles, count, arguments)
+        if opened.get("member_profiles") != [None] * continued + names:
+            raise ValueError("Swarm worker profiles differ from the recorded parent proposal")
+        choices = [profiles[name]["role"] for name in names]
+    else:
+        if "member_roles" in arguments and "role" in arguments:
+            raise ValueError("Choose either role or member_roles for fresh items only")
+        choices = arguments.get("member_roles", [arguments.get("role")] * count)
+        if not isinstance(choices, list) or len(choices) != count:
+            raise ValueError("Swarm roles differ from the recorded parent proposal")
     roles = read_worker_roles(scope["roles"], archived, worktrees=scope.get("worktree_grants"))
     packets = manifest_roles(opened) or [None] * len(opened["items"])
     checkouts = member_worktrees(opened) or [None] * len(packets)

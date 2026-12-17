@@ -3142,7 +3142,7 @@ to your manual routes, roles, and worktree choices. If the chosen preset
 changes before launch, F5 reviews its current definition. Saved reviewers in
 the draft keep their original assignments.
 
-Recorded turns keep the preset, bound routes and role digests. `wairu swarm
+Recorded turns keep the preset, bound routes and exact role instructions. `wairu swarm
 status` and the attached AVUI graph show the selected profile for each fresh
 worker. A continued worker carries its admitted role and route.
 
@@ -3222,10 +3222,11 @@ catalog and use their rune lists for requirements and suggestions.
 A scoped role can declare `wairu/swarm/search_review_index` alongside
 `wairu/plugins/files/read_file_lines`. It receives the search tool when the
 swarm has a pinned index and the role also receives the line reader.
-If the role changes after its grant, inspect it and grant the current revision
-again. A failed admission identifies the affected member. No worker has started
-and no call has reserved funds. An already admitted worker retains its original
-instructions across continuation and retry, including after the pack disappears.
+If a role changes or a persona is retired, inspect the catalog and use
+`/swarm on` to grant the current revisions before starting a new recorded
+turn. A pending recorded approval can finish with its saved instructions
+even if the original pack disappears. Workers keep their admitted
+instructions across continuation and retry.
 `wairu swarm status BATCH` and `wairu swarm attach BATCH` show its role and model.
 Selecting the worker’s report for a council includes its role identity and hashes.
 

@@ -155,7 +155,7 @@ def create_workspace(tmp_path):
     return workspace, checkout
 
 
-def create_headless_roles(pack):
+def create_specialist_roles(pack):
     from grimoire import Grimoire
     from grimoire.models import MessageBlock, MessageRole, Spell
     from grimoire.personas import PersonaDraft
@@ -209,13 +209,15 @@ def test_foreground_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, monk
     darwin_parent = boundary == "darwin-parent"
 
     model = MixedSwarm(prompt, darwin_parent=darwin_parent, check_missing_checkout=not darwin_parent)
+    pack = tmp_path / "role-pack"
+    model.expected_roles = create_specialist_roles(pack)
     with fixture.serve(model) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         edit_saved = tmp_path / "edit-receipt-saved"
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]),
                    WAIRU_MIXED_SWARM_CUT=boundary, WAIRU_MIXED_SWARM_EDIT_SAVED=str(edit_saved))
         profile = Path(flags[1])
-        base = profile.read_text()
+        base = profile.read_text() + f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n'
         settings = ('\n[wairu.swarm_darwin]\nplanning_mode="first"\nreflection_mode="on_failure"\n'
                     'observe_source_reads=true\nmax_tool_attempts=6\n')
         if darwin_parent:
@@ -230,27 +232,37 @@ def test_foreground_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, monk
         assert status == 0 and not expired, stderr
         model.assignment = json.loads(stdout)["assignment"]
         engine = "darwin" if darwin_parent else "lite"
-        terminal = [*flags[:2], "run", "--engine", engine, "--tui-backend", "avui",
-                    "--provider", "deepseek", "--model", fixture.MODEL]
+        terminal = [*flags[:2], "run", "--engine", engine, "--tui-backend", "avui"]
 
         def tty(label, command, *options):
-            return Peer([*command, *terminal, *options], env, workspace, 95, tmp_path / f"{label}.log")
+            route = [] if darwin_parent and "--resume-turn" in options else ["--provider", "deepseek", "--model", fixture.MODEL]
+            return Peer([*command, *terminal, *route, *options], env, workspace, 95, tmp_path / f"{label}.log")
 
         command = [str(entry)] if darwin_parent else [sys.executable, "-c", CUT_HOST]
         options = [] if darwin_parent else ["--record-turns"]
         with tty("original", command, "--session", "owner", *options) as peer:
             peer.terminal(b"Enter sends")
-            peer.send(f"/swarm on --worker-engine darwin --worktree {model.assignment}\r".encode())
+            grants = " ".join(f"--role {selector}" for selector in model.expected_roles)
+            peer.send(f"/swarm on --worker-engine darwin --worktree {model.assignment} {grants}\r".encode())
             peer.terminal(b"Local swarm on.")
+            if boundary == "launch":
+                missing = pack.rename(tmp_path / "unavailable-before-admission")
+                peer.send((prompt + "\r").encode())
+                peer.terminal(b"Cannot bind worker role")
+                assert not model.requests and not journal.streams(str(workspace), "coding")
+                if pack.exists():
+                    pack.rename(tmp_path / "recreated-role-pack")
+                missing.rename(pack)
             peer.send((prompt + "\r").encode())
             peer.terminal(b"/allow 1")
             if not darwin_parent:
                 assert len(model.requests) == 2, model.failures
             assert not journal.streams(str(workspace), "swarm")
-            peer.send(b"/allow 1\r")
             if darwin_parent:
-                peer.terminal(b"MIXED_WORKERS_VERIFIED")
-            elif boundary == "edit":
+                peer.kill()
+            else:
+                peer.send(b"/allow 1\r")
+            if boundary == "edit":
                 def edit_and_sibling_settled():
                     if not edit_saved.is_file():
                         return False
@@ -262,7 +274,7 @@ def test_foreground_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, monk
                     if select.select([peer.output], [], [], 0.05)[0]:
                         peer.read("the writer edit and Lite sibling result")
                 peer.kill()
-            else:
+            elif boundary == "launch":
                 while peer.process.poll() is None:
                     try:
                         peer.read("the recorded process cut")
@@ -270,7 +282,20 @@ def test_foreground_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, monk
                         break
                 assert peer.process.wait(timeout=5) == -signal.SIGKILL, model.failures
 
+        pack.rename(tmp_path / "previous-role-pack")
+        profile.write_text(base + settings.replace("max_tool_attempts=6", "max_tool_attempts=1"))
         if darwin_parent:
+            from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING
+
+            [parent] = journal.streams(str(workspace), INTERACTIVE_DARWIN_RECORDING)
+            [opening] = journal.events(str(workspace), INTERACTIVE_DARWIN_RECORDING, parent["id"], limit=1)
+            scope = opening["body"]["swarm_scope"]
+            assert not journal.streams(str(workspace), "swarm") and model.darwin_phases == model.lite_calls == 0
+            with tty("reopened", [str(entry)], "--resume-turn", parent["id"]) as peer:
+                assert peer.terminal(b"/allow 1", b"Cannot bind worker role") == b"/allow 1"
+                peer.send(b"/allow 1\r")
+                assert peer.terminal(b"MIXED_WORKERS_VERIFIED", b"Cannot bind worker role") == b"MIXED_WORKERS_VERIFIED"
+                peer.terminal(b"tokens: in")
             [batch] = journal.streams(str(workspace), "swarm")
             batch_id = batch["id"]
         else:
@@ -286,14 +311,20 @@ def test_foreground_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, monk
                 assert model.lite_calls == 2 and model.darwin_phases == 3 and (checkout / "answer.txt").read_text() == "state=done\n"
                 roster = read_swarm(journal, str(workspace), batch_id)
                 assert [row["state"] for row in roster["members"]] == ["completed", "started"]
-            profile.write_text(base + settings.replace("max_tool_attempts=6", "max_tool_attempts=1"))
             with tty("reopened", [str(entry)], "--resume-turn", parent["id"]) as peer:
                 if boundary == "edit":
                     peer.terminal(b"swarm_pending")
                     peer.send(f"/swarm recover {batch_id} --generation 1 --member 2\r".encode())
-                assert peer.terminal(b"MIXED_WORKERS_VERIFIED", b"contract_changed", b"Swarm engines differ") == b"MIXED_WORKERS_VERIFIED"
+                assert peer.terminal(b"MIXED_WORKERS_VERIFIED", b"contract_changed",
+                                     b"Cannot bind worker role") == b"MIXED_WORKERS_VERIFIED"
+                peer.terminal(b"tokens: in")
 
         check_completed(model, journal, workspace, checkout, batch_id)
+        assert scope["roles"] == list(model.selectors)
+        assert set(scope["worker_role_bindings"]) == set(model.selectors)
+        roles = [member["role"] for member in read_swarm(journal, str(workspace), batch_id)["members"]]
+        assert roles[0]["persona"]["id"] == model.expected_roles[0].partition(":")[2]
+        assert roles[1]["id"] == model.expected_roles[1] and roles[1]["worktree_assignment"] == model.assignment
 
 
 @pytest.mark.parametrize(("engine", "boundary", "route"), [
@@ -307,7 +338,7 @@ def test_headless_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, engine
     prompt = "Delegate the independent edit and review."
     model = MixedSwarm(prompt, darwin_parent=engine == "darwin")
     pack = tmp_path / "role-pack"
-    model.expected_roles = create_headless_roles(pack)
+    model.expected_roles = create_specialist_roles(pack)
     model.check_wrong_role = engine == "lite" and boundary == "launch"
     marker = tmp_path / "cut-ready"
     launcher = [sys.executable, "-c", f"""

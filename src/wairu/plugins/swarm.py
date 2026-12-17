@@ -75,7 +75,7 @@ from wairu.sessions.swarm_peer_groups import PEER_BROADCAST_VERSION, read_peer_g
 from wairu.sessions.swarm_peer_wakes import BUFFERED_WAKE_TOOLS, GUARDED_WAKE_TOOLS, next_peer_wake, revoke_peer_wake
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
 from wairu.sessions.coordination_roles import pinned_role_selector
-from wairu.sessions.swarm_presets import preset_grants, preset_route_bindings, worker_profiles
+from wairu.sessions.swarm_presets import preset_grants, preset_route_bindings, select_preset_workers, worker_profiles
 from wairu.sessions.swarm_completed_members import RetainedSwarmResults
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm, swarm_parent_report
 from wairu.sessions.swarm_retry import (
@@ -93,6 +93,7 @@ from wairu.sessions.swarm_retry import (
 from wairu.sessions.swarm_roles import (
     WORKTREE_ROLE,
     admit_member_role,
+    archive_worker_roles,
     bind_worker,
     check_role_assignment,
     freeze_readers,
@@ -398,6 +399,7 @@ class LocalSwarm:
         budget_id: str | None = None,
         routes: list[str] | None = None,
         roles: list[str] | None = None,
+        archive_roles: bool = False,
         worker_role_bindings: dict | None = None,
         guarded_streams: bool = False,
         worktree_grants: list[str] | None = None,
@@ -434,14 +436,15 @@ class LocalSwarm:
             if not self.dispatcher.coding_loop or nested_reviewers:
                 raise ValueError("Swarm code search requires independent recorded workers in the Lite coding loop")
         profiles = worker_profiles(worker_preset) if worker_preset is not None else {}
+        memory_profiles = any("memory" in profile for profile in profiles.values())
         if profiles:
             preset_routes, preset_roles = preset_grants(profiles)
             if (not enabled or allow_fork or worktree_grants
                     or (routes is not None and routes != preset_routes) or (roles is not None and roles != preset_roles)):
                 raise ValueError("A swarm preset supplies its own routes and roles for independent read-only workers")
             routes, roles = preset_routes, preset_roles
-            if any("memory" in profile for profile in profiles.values()):
-                from wairu.sessions.swarm_memory import check_worker_memory_profiles, require_separate_worker_storage
+            if memory_profiles:
+                from wairu.sessions.swarm_memory import require_separate_worker_storage
                 from wairu.sessions.tool_dispatch import supports_request_guidance
 
                 if (not guarded_streams or not budget_id or not self.dispatcher.coding_loop
@@ -450,7 +453,6 @@ class LocalSwarm:
                     raise ValueError("Persona memory needs independent guarded Lite workers with a workspace budget.")
                 workspace = str(Path.cwd().resolve())
                 require_separate_worker_storage(self.journal, workspace, self.dispatcher._llmcore)
-                check_worker_memory_profiles(self.journal, workspace, profiles, self.runtime)
         elif worker_preset_routes is not None:
             raise ValueError("Saved worker routes require a swarm preset")
         default_route = None
@@ -537,6 +539,9 @@ class LocalSwarm:
                 raise ValueError("Foreground draft checks require the recorded Lite coding loop outside a task board")
         pins = {}
         archived_roles = {}
+        if enabled and archive_roles and roles and worker_role_bindings is None:
+            worker_role_bindings = archive_worker_roles(self.runtime, roles, worktrees=worktree_grants)
+            roles = list(worker_role_bindings)
         if enabled and worker_role_bindings is not None:
             archived_roles = read_worker_roles(roles, worker_role_bindings, worktrees=worktree_grants)
         for selector in roles or []:
@@ -545,6 +550,10 @@ class LocalSwarm:
                 raise ValueError("Grant a managed worktree before enabling a coding role")
             pinned = pinned_role_selector(bound)
             pins[pinned.partition("@")[0]] = pinned
+        if memory_profiles:
+            from wairu.sessions.swarm_memory import check_worker_memory_profiles
+
+            check_worker_memory_profiles(self.journal, workspace, profiles, self.runtime, archived_roles=archived_roles)
         preset_pins = {}
         if profiles:
             saved_pins = preset_route_bindings(profiles, worker_preset_routes) if worker_preset_routes is not None else {}
@@ -1045,6 +1054,13 @@ class LocalSwarm:
             except Exception as exc:
                 self._history_error = f"Cannot fork this parent turn: {exc}"
 
+    def admit_recorded_scope(self) -> dict | None:
+        if self._worker_role_bindings:
+            current = archive_worker_roles(self.runtime, self.role_grants, worktrees=self.worktree_grants)
+            if current != self._worker_role_bindings:
+                raise ValueError("Swarm roles changed. Grant the current revisions with /swarm on.")
+        return self.recorded_scope()
+
     def recorded_scope(self) -> dict | None:
         if not self.enabled:
             return None
@@ -1170,7 +1186,9 @@ class LocalSwarm:
             selected = [key for key in worktrees if key is not None]
             if len(set(selected)) != len(selected) or (selected and arguments.get("fork")):
                 raise ValueError("Use distinct managed worktrees without a parent history fork")
-        if self._archived_roles:
+        if self._archived_roles and self.worker_preset:
+            select_preset_workers(self.worker_preset, worker_profiles(self.worker_preset), fresh_count, arguments)
+        elif self._archived_roles:
             roles = self._fresh_roles(arguments.get("role", _OMITTED), arguments.get("member_roles", _OMITTED),
                                       fresh_count, 0)
             for ordinal, (bound, checkout) in enumerate(zip(roles, worktrees or [None] * fresh_count, strict=True), 1):
@@ -1813,16 +1831,18 @@ class LocalSwarm:
         memory_requested = False
         selected_workers = worker is not _OMITTED or member_workers is not _OMITTED
         if self.worker_preset:
-            if any(value is not _OMITTED for value in (model, member_models, role, member_roles, member_worktrees)):
-                return {"ok": False, "error": "Select named workers with the active swarm preset"}
-            if selected_workers and (not items or (worker is not _OMITTED and member_workers is not _OMITTED)):
-                return {"ok": False, "error": "Choose either worker or member_workers for fresh items only"}
             profiles = worker_profiles(self.worker_preset)
-            name = self.worker_preset["default"] if worker is _OMITTED else worker
-            worker_names = [name] * len(items) if member_workers is _OMITTED else member_workers
-            if (not isinstance(worker_names, list) or len(worker_names) != len(items)
-                    or any(not isinstance(name, str) or name not in profiles for name in worker_names)):
-                return {"ok": False, "error": "Choose one admitted worker profile per fresh item"}
+            selection = {
+                key: value for key, value in (
+                    ("worker", worker), ("member_workers", member_workers), ("model", model),
+                    ("member_models", member_models), ("role", role), ("member_roles", member_roles),
+                    ("member_worktrees", member_worktrees),
+                ) if value is not _OMITTED
+            }
+            try:
+                worker_names = select_preset_workers(self.worker_preset, profiles, len(items), selection)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
             if worker_names:
                 member_models = [profiles[name]["route"] for name in worker_names]
                 role_choices = [profiles[name]["role"] for name in worker_names]

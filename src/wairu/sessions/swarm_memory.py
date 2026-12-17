@@ -30,14 +30,15 @@ def worker_memory_policy(policy, role):
     return {"space": space, "top_k": top_k, "max_bytes": max_bytes}
 
 
-def check_worker_memory_profiles(journal, workspace, profiles, runtime):
+def check_worker_memory_profiles(journal, workspace, profiles, runtime, *, archived_roles=None):
     from wairu.sessions.swarm_roles import bind_worker
 
     with journal.transaction() as db:
         db.execute("BEGIN")
         for profile in profiles.values():
             if policy := profile.get("memory"):
-                persona = bind_worker(runtime, profile["role"]).persona
+                role = archived_roles[profile["role"]] if archived_roles else bind_worker(runtime, profile["role"])
+                persona = role.persona
                 bound_participant_memory(db, workspace, {"id": persona.id, "origin": persona.origin}, policy["space"])
 
 

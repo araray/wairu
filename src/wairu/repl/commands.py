@@ -2994,9 +2994,10 @@ class REPLCommandHandler:
                         else:
                             raise ValueError("Unknown or incomplete /swarm on option. See /help swarm.")
                     darwin = self.session.active_engine == "darwin" and self.session._recorded_darwin_swarm()
+                    recorded = getattr(self.session, "_record_coding_turns", False) or darwin
                     if darwin and (allow_fork or board):
                         raise ValueError("Swarm history forks and specification boards use the recorded Lite parent.")
-                    if (required_edits or draft_checks) and not (self.session._record_coding_turns or darwin):
+                    if (required_edits or draft_checks) and not recorded:
                         raise ValueError("Record the parent turn to bind required edits or draft checks.")
                     preset = None
                     if preset_selector is not None:
@@ -3031,6 +3032,7 @@ class REPLCommandHandler:
                         **({"worker_default": secondary} if secondary else {}),
                         **({"routes": routes} if routes else {}),
                         **({"roles": roles} if roles else {}),
+                        **({"archive_roles": True} if recorded and (roles or preset) else {}),
                         **({"worktree_grants": worktrees} if worktrees else {}),
                         **({"allow_darwin_workers": True} if worker_engine == "darwin" else {}),
                         **({"required_edit_worktrees": required_edits} if required_edits else {}),
