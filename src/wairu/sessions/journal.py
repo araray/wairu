@@ -19,6 +19,7 @@ from contextlib import AbstractContextManager, asynccontextmanager, closing, con
 from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary, WeakValueDictionary
@@ -282,7 +283,7 @@ class SessionJournal:
 
     @contextmanager
     def batch_appends(self, limit: int):
-        """Coalesce journal event appends within one async producer scope."""
+        """Coalesce event appends and enrolled receipt writes in one producer scope."""
         token = _append_batch.set(_AppendBatch(self, limit) if limit > 1 else None)
         try:
             yield
@@ -292,8 +293,20 @@ class SessionJournal:
     async def append_event(self, **event) -> int:
         batch = _append_batch.get()
         if batch is not None and batch.journal is self and batch.loop is asyncio.get_running_loop():
-            return await batch.submit(event)
+            return await batch.submit(partial(self.append_in_transaction, **event))
         return await self.run_write(self.append, **event)
+
+    async def commit_receipt(self, write: Callable[[sqlite3.Connection], Any]):
+        """Acknowledge an internal receipt only after its transaction commits."""
+        batch = _append_batch.get()
+        if batch is not None and batch.journal is self and batch.loop is asyncio.get_running_loop():
+            return await batch.submit(write)
+
+        def commit():
+            with self.write_receipts() as db:
+                return write(db)
+
+        return await self.run_write(commit)
 
     def _idle_wal_connection(self):
         """Attach to an initialized WAL without holding a reader snapshot."""
@@ -732,10 +745,10 @@ def default_journal() -> SessionJournal:
 
 
 @dataclass(frozen=True)
-class _PendingAppend:
-    event: dict[str, Any]
+class _PendingJournalWrite:
+    write: Callable[[sqlite3.Connection], Any]
     context: Context
-    ready: asyncio.Future[int]
+    ready: asyncio.Future[Any]
 
 
 class _AppendBatch:
@@ -743,14 +756,14 @@ class _AppendBatch:
         self.journal = journal
         self.limit = limit
         self.loop = asyncio.get_running_loop()
-        self.pending: list[_PendingAppend] = []
+        self.pending: list[_PendingJournalWrite] = []
         self.lock = threading.Lock()
         self.writer: asyncio.Task[None] | None = None
 
-    async def submit(self, event: dict[str, Any]) -> int:
+    async def submit(self, write: Callable[[sqlite3.Connection], Any]):
         ready = self.loop.create_future()
         with self.lock:
-            self.pending.append(_PendingAppend(event, copy_context(), ready))
+            self.pending.append(_PendingJournalWrite(write, copy_context(), ready))
         if self.writer is None:
             self.writer = asyncio.create_task(self._flush())
         result, cancelled = await drain_write(ready)
@@ -759,7 +772,7 @@ class _AppendBatch:
         return result
 
     async def _flush(self) -> None:
-        selected: list[_PendingAppend] = []
+        selected: list[_PendingJournalWrite] = []
 
         def write_group():
             with self.lock:
@@ -789,19 +802,19 @@ class _AppendBatch:
                 self.pending.clear()
             self.writer = None
 
-    def _commit(self, selected: list[_PendingAppend]) -> list[int | Exception]:
-        results: list[int | Exception] = []
+    def _commit(self, selected: list[_PendingJournalWrite]) -> list[Any]:
+        results = []
         with self.journal.write_receipts() as db:
             for request in selected:
-                db.execute("SAVEPOINT append_event")
+                db.execute("SAVEPOINT journal_write")
                 try:
-                    result = request.context.run(self.journal.append_in_transaction, db, **request.event)
+                    result = request.context.run(request.write, db)
                 except sqlite3.Error:
                     raise
                 except Exception as exc:
-                    db.execute("ROLLBACK TO append_event")
+                    db.execute("ROLLBACK TO journal_write")
                     result = exc
-                db.execute("RELEASE append_event")
+                db.execute("RELEASE journal_write")
                 results.append(result)
         return results
 

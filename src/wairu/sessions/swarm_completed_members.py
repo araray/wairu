@@ -21,52 +21,51 @@ def _has_completions(db):
     return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (_TABLE,)).fetchone() is not None
 
 
-def retain_completed_member(receipt, body):
+def retain_completed_member_in(db, receipt, body):
     """Write the original coordinator payload at the finished worker's start coordinate."""
     generation, ordinal = body["generation"], body["ordinal"]
-    with receipt.journal.write_receipts() as db:
-        row = db.execute(
-            """SELECT e.seq, e.body, o.body AS opening,
-                      (SELECT kind FROM events WHERE stream=s.id AND seq=s.tail) AS last_kind,
-                      (SELECT body FROM events WHERE stream=s.id AND kind IN ('batch.resumed','batch.opened')
-                       ORDER BY seq DESC LIMIT 1) AS admission,
-                      (SELECT body FROM events WHERE stream=s.id AND command=?) AS publication
-               FROM streams s
-               JOIN events o ON o.stream=s.id AND o.seq=1 AND o.kind='batch.opened'
-               JOIN events e ON e.stream=s.id AND e.command=? AND e.kind='member.started'
-               WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm'""",
-            (f"{generation}:result-{ordinal}", f"{generation}:start-{ordinal}", receipt.id, receipt.workspace, receipt.parent),
-        ).fetchone()
-        if row is None:
-            raise JournalConflict("The completed worker has no matching start receipt")
-        if row["publication"] is not None:
-            if json.loads(row["publication"]) != body:
-                raise JournalConflict("The worker already published a different result")
-            return
-        manifest, start = json.loads(row["opening"]), json.loads(row["body"])
-        operator = manifest.get("operator_submission")
-        if (not operator or operator.get("tower") or manifest.get("parent_effect")
-                or row["last_kind"] == "batch.closed" or json.loads(row["admission"])["generation"] != generation
-                or start["ordinal"] != ordinal or start["generation"] != generation
-                or type(start.get("stream_origin")) is not int):
-            raise JournalConflict("The completed worker is outside the active standalone Swarm generation")
-        db.execute("""CREATE TABLE IF NOT EXISTS swarm_completed_members (
-            batch TEXT NOT NULL REFERENCES streams(id), generation INTEGER NOT NULL, ordinal INTEGER NOT NULL,
-            start_seq INTEGER NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL,
-            PRIMARY KEY(batch, generation, ordinal))""")
-        pin = {"batch": receipt.id, "start_seq": row["seq"], "body": body}
-        digest = contract_digest(pin)
-        db.execute(
-            """INSERT INTO swarm_completed_members VALUES (?, ?, ?, ?, ?, ?)
-               ON CONFLICT(batch, generation, ordinal) DO NOTHING""",
-            (receipt.id, generation, ordinal, row["seq"], contract_bytes(body).decode(), digest),
-        )
-        saved = db.execute(
-            "SELECT digest FROM swarm_completed_members WHERE batch=? AND generation=? AND ordinal=?",
-            (receipt.id, generation, ordinal),
-        ).fetchone()
-        if saved["digest"] != digest:
-            raise JournalConflict("The worker already retained a different completion")
+    row = db.execute(
+        """SELECT e.seq, e.body, o.body AS opening,
+                  (SELECT kind FROM events WHERE stream=s.id AND seq=s.tail) AS last_kind,
+                  (SELECT body FROM events WHERE stream=s.id AND kind IN ('batch.resumed','batch.opened')
+                   ORDER BY seq DESC LIMIT 1) AS admission,
+                  (SELECT body FROM events WHERE stream=s.id AND command=?) AS publication
+           FROM streams s
+           JOIN events o ON o.stream=s.id AND o.seq=1 AND o.kind='batch.opened'
+           JOIN events e ON e.stream=s.id AND e.command=? AND e.kind='member.started'
+           WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm'""",
+        (f"{generation}:result-{ordinal}", f"{generation}:start-{ordinal}", receipt.id, receipt.workspace, receipt.parent),
+    ).fetchone()
+    if row is None:
+        raise JournalConflict("The completed worker has no matching start receipt")
+    if row["publication"] is not None:
+        if json.loads(row["publication"]) != body:
+            raise JournalConflict("The worker already published a different result")
+        return
+    manifest, start = json.loads(row["opening"]), json.loads(row["body"])
+    operator = manifest.get("operator_submission")
+    if (not operator or operator.get("tower") or manifest.get("parent_effect")
+            or row["last_kind"] == "batch.closed" or json.loads(row["admission"])["generation"] != generation
+            or start["ordinal"] != ordinal or start["generation"] != generation
+            or type(start.get("stream_origin")) is not int):
+        raise JournalConflict("The completed worker is outside the active standalone Swarm generation")
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_completed_members (
+        batch TEXT NOT NULL REFERENCES streams(id), generation INTEGER NOT NULL, ordinal INTEGER NOT NULL,
+        start_seq INTEGER NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL,
+        PRIMARY KEY(batch, generation, ordinal))""")
+    pin = {"batch": receipt.id, "start_seq": row["seq"], "body": body}
+    digest = contract_digest(pin)
+    db.execute(
+        """INSERT INTO swarm_completed_members VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(batch, generation, ordinal) DO NOTHING""",
+        (receipt.id, generation, ordinal, row["seq"], contract_bytes(body).decode(), digest),
+    )
+    saved = db.execute(
+        "SELECT digest FROM swarm_completed_members WHERE batch=? AND generation=? AND ordinal=?",
+        (receipt.id, generation, ordinal),
+    ).fetchone()
+    if saved["digest"] != digest:
+        raise JournalConflict("The worker already retained a different completion")
 
 
 def retained_member_positions_in(db, batch, generation, cursor):

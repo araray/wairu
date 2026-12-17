@@ -3307,11 +3307,11 @@ local waiters on the affected route or shared capacity group. Waiters
 also check the journal on their timer for changes from other processes.
 
 Set `journal_append_batch_size` under `[wairu.subagents]` to commit
-several ready Swarm journal events together. The default is `1`.
-Each event still checks its stream revision and any dispatch or effect
-authorization before the transaction commits. A value above `1` also
-groups worker starts from the same roster. A worker gets its original
-ordinal and deadline and can send only after its start commits.
+ready Swarm events and completion records together. The default is `1`.
+Each write still checks its own roster or stream and applicable
+authorization. A value above `1` also groups starts from the same roster.
+A worker can send only after its start commits. Its retained completion
+can be published only after the completion's transaction commits.
 
 Set `provider_checkpoint_batch_size` under the same table to share
 transactions for in-progress provider diagnostics. The default is

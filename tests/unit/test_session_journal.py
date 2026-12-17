@@ -149,12 +149,12 @@ async def test_grouped_appends_preserve_fences_and_durable_tails(tmp_path, monke
     real_submit = journal_module._AppendBatch.submit
     real_commit = journal_module._AppendBatch._commit
 
-    async def track_submit(batch, event):
+    async def track_submit(batch, write):
         nonlocal submitted_count
         submitted_count += 1
-        if submitted_count == len(writers):
+        if submitted_count == len(writers) + 1:
             submitted.set()
-        return await real_submit(batch, event)
+        return await real_submit(batch, write)
 
     def track_commit(batch, events):
         batches.append(len(events))
@@ -177,12 +177,16 @@ async def test_grouped_appends_preserve_fences_and_durable_tails(tmp_path, monke
 
         return await writers[member].record("checkpoint", "attempt.started", {"member": member}, before_insert=fence)
 
+    def save_completion(db):
+        db.execute("INSERT INTO fence_checks VALUES (?)", (len(writers),))
+
     monkeypatch.setattr(journal_module._AppendBatch, "submit", track_submit)
     monkeypatch.setattr(journal_module._AppendBatch, "_commit", track_commit)
     blocker = asyncio.create_task(journal.run_write(hold_writer))
     await asyncio.wait_for(entered.wait(), 5)
     with journal.batch_appends(4):
         tasks = [asyncio.create_task(record(i)) for i in range(len(writers))]
+        tasks.append(asyncio.create_task(journal.commit_receipt(save_completion)))
         try:
             await asyncio.wait_for(submitted.wait(), 5)
             assert not journal.streams("repo", "coding")
@@ -192,7 +196,7 @@ async def test_grouped_appends_preserve_fences_and_durable_tails(tmp_path, monke
             release.set()
         result = await asyncio.gather(*tasks, return_exceptions=True)
     await blocker
-    assert batches == [3]
+    assert batches == [4]
     with journal.transaction() as db:
         checked = [row[0] for row in db.execute("SELECT member FROM fence_checks ORDER BY rowid")]
     if database_error:
@@ -202,7 +206,8 @@ async def test_grouped_appends_preserve_fences_and_durable_tails(tmp_path, monke
     else:
         assert result[0] == 1 and isinstance(result[1], JournalConflict)
         assert isinstance(result[2], asyncio.CancelledError)
-        assert checked == [0, 2]
+        assert result[3] is None
+        assert sorted(checked) == [0, 2, 3]
         assert [writer.tail for writer in writers] == [1, 0, 1]
         assert await writers[2].record("checkpoint", "attempt.started", {"member": 2}) == 1
 
@@ -388,10 +393,16 @@ async def main():
     async with journal.retain_wal():
         await stream.record("open", "batch.opened", {})
         assert journal.path.with_name(journal.path.name + "-wal").stat().st_size > 0
+
+        def save_completion(db):
+            db.execute("CREATE TABLE completed_workers (batch TEXT, ordinal INTEGER)")
+            db.execute("INSERT INTO completed_workers VALUES (?, 1)", (stream.id,))
+
         with journal.batch_appends(int(sys.argv[4])):
             await asyncio.gather(
                 stream.record("sent", "request.started", {"dispatch": 1}),
                 peer.record("open", "turn.opened", {"dispatch": 1}),
+                journal.commit_receipt(save_completion),
             )
             os._exit(71)
 
@@ -408,6 +419,8 @@ asyncio.run(main())
     assert [(row["seq"], row["kind"]) for row in events] == [(1, "batch.opened"), (2, "request.started")]
     [peer_event] = journal.events("repo", "coding", peer)
     assert (peer_event["seq"], peer_event["kind"]) == (1, "turn.opened")
+    with journal.transaction() as db:
+        assert [tuple(row) for row in db.execute("SELECT * FROM completed_workers")] == [(batch, 1)]
     settled = append(journal, stream=batch, expected_tail=2, command="settled", kind="request.settled", body={"dispatch": 1})
     assert settled == 3
     with journal.transaction() as db:

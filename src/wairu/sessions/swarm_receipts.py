@@ -19,7 +19,7 @@ from wairu.sessions.spending import BUDGET_ADMISSION_BUSY, BudgetLedger, valid_b
 from wairu.sessions.swarm_completed_members import (
     discard_member_completions_in,
     require_published_completions_in,
-    retain_completed_member,
+    retain_completed_member_in,
     retained_member_positions_in,
     validate_member_result_in,
 )
@@ -486,8 +486,8 @@ class SwarmReceipts(JournalWriter):
         else:
             body = {"ordinal": ordinal, "result": result.to_dict()}
             if retain_completion and result.ok and not (result.cancelled or result.timed_out or result.recovery_state):
-                _, cancelled = await drain_write(self.journal.run_write(
-                    retain_completed_member, self, {**body, "generation": self.generation},
+                _, cancelled = await drain_write(self.journal.commit_receipt(
+                    partial(retain_completed_member_in, receipt=self, body={**body, "generation": self.generation}),
                 ))
                 if cancelled:
                     raise cancelled
