@@ -1964,6 +1964,8 @@ class REPLSession:
         return await self.preview_draft_context(draft, routes=routes, show_text=show_text, track=track)
 
     async def preview_draft_context(self, draft, *, routes=(), show_text=False, compact=False, track=False) -> str:
+        from llmcore.exceptions import RequiredContextOverflow
+
         from wairu.repl.context_view import (
             MANAGED_PREVIEW_NOTE, format_alternate_context, format_context, format_guarded_limits,
             format_pool_context, memory_preview_excerpt, memory_preview_row,
@@ -2105,17 +2107,23 @@ class REPLSession:
                     preview_context_pressure, self._llmcore, default_journal(), str(workspace), self.session_id,
                     self.llmcore_session_id, compaction, exact=exact,
                 )
-        details, tools, pressure = await self._tool_dispatcher.preview_context(
-            message, self._build_repl_system_prompt(memory_block=memory_block), workspace=workspace,
-            recorded=self._record_coding_turns, planning=planning, questions=questions,
-            swarm_scope=swarm_scope, attachments=tuple(self._pending_attachments), handoff=handoff,
-            guidance=guidance, omissions=omissions, automatic_handoff=bool(compaction),
-            provider=instance, model=model, pool=pool, routes=routes, pressure_preview=pressure_preview,
-            draft_context=tracked,
-            guarded_input_limit=quote.input_limit if quote is not None else None,
-            offload_file_feedback=offload_file_feedback_from_config(self._wairu_config_section("protocol")),
-            **({"dialogue_tool": dialogue_tool} if dialogue_tool is not None else {}),
-        )
+        try:
+            details, tools, pressure = await self._tool_dispatcher.preview_context(
+                message, self._build_repl_system_prompt(memory_block=memory_block), workspace=workspace,
+                recorded=self._record_coding_turns, planning=planning, questions=questions,
+                swarm_scope=swarm_scope, attachments=tuple(self._pending_attachments), handoff=handoff,
+                guidance=guidance, omissions=omissions, automatic_handoff=bool(compaction),
+                provider=instance, model=model, pool=pool, routes=routes, pressure_preview=pressure_preview,
+                draft_context=tracked,
+                guarded_input_limit=quote.input_limit if quote is not None else None,
+                offload_file_feedback=offload_file_feedback_from_config(self._wairu_config_section("protocol")),
+                **({"dialogue_tool": dialogue_tool} if dialogue_tool is not None else {}),
+            )
+        except RequiredContextOverflow as exc:
+            if quote is None:
+                raise
+            return (f"{format_guarded_limits(quote, balance)}\n"
+                    f"Required input needs {exc.required_input:,} tokens with {exc.available_input:,} available locally.")
         if tracked is not None:
             current = await saved_history(self._llmcore, self.llmcore_session_id, allow_empty=True, for_archive=True)
             if not tracked.matches((str(Path.cwd().resolve()), self.session_id, self.llmcore_session_id),

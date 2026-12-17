@@ -46,6 +46,7 @@ def test_direct_guarded_preview_uses_the_configured_tariff_window(tmp_path, monk
             config.write(f"\n[providers.{instance}]\ntype=\"kimi\"\nbase_url=\"{endpoint}/v1\"\n"
                          f"api_key=\"{fixture.KEY}\"\ndefault_model=\"{model}\"\nresponses_api=\"never\"\n"
                          f"[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n")
+        profile.write_text(profile.read_text().replace("[wairu.protocol]\n", "[wairu.protocol]\ntool_schema_budget=3072\n"))
 
         def run(*args, expected=0):
             code, expired, stdout, stderr = fixture.invoke(entry, [*flags[:2], *args], env, workspace, 65)
@@ -81,7 +82,12 @@ def test_direct_guarded_preview_uses_the_configured_tariff_window(tmp_path, monk
             with Peer(command, {**env, "TERM": "xterm-256color"}, workspace, 65, tmp_path / "terminal.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(f"/context {draft}\r".encode())
-                peer.terminal(b"Guarded window 4,096 tokens", b"output cap 40 tokens", b"Window 4,096 tokens")
+                peer.terminal(b"Guarded window 4,096 tokens")
+                peer.terminal(b"output cap 40 tokens")
+                peer.terminal(b"Window 4,096 tokens")
+                peer.send(("\x1b[200~/context" + " record" * 2600 + "\x1b[201~\r").encode())
+                peer.terminal(b"Guarded window 4,096 tokens")
+                peer.terminal(b"Required input needs")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=15) == 0
             assert script.requests == [] and not script.failures
