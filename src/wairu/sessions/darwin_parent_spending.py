@@ -460,10 +460,15 @@ class DarwinParentSpending:
                 raise SpendError("The resolved pool parameters cannot be retained privately.")
             return await runner(self.pool.offers.index(offer), options)
 
-        result = await self._client.routing.execute_prepared_guarded_pool(
+        routing = self._client.routing
+        schedule = ({"request_schedule": self.schedule}
+                    if self.schedule is not None and getattr(routing, "supports_prepared_pool_schedule", False)
+                    else {})
+        result = await routing.execute_prepared_guarded_pool(
             self.pool.name, request, select, rejected_members=tuple(rejected), served_member=self._last_served,
             **({"input_limit_failover": True, "input_rejections": tuple(input_rejections)} if self.input_limit_failover else {}),
             **self._cooldown_options(),
+            **schedule,
         )
         return result.value
 

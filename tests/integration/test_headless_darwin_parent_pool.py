@@ -305,7 +305,7 @@ targets=["primary:moonshot-v1-8k", "alternate:{replacement.MODEL}"]
         assert all(row["quote"]["configured_instance"] == "alternate" for row in charges[1:])
 
 
-@pytest.mark.parametrize("boundary", ["rejection", "retained", "cooldown", "ambiguous", "limit"])
+@pytest.mark.parametrize("boundary", ["rejection", "retained", "cooldown", "account-cooldown", "ambiguous", "limit"])
 def test_guarded_parent_pool_spends_and_recovers_the_original_offer(tmp_path, boundary):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -313,6 +313,9 @@ def test_guarded_parent_pool_spends_and_recovers_the_original_offer(tmp_path, bo
     primary, fallback, unused = Script(), Script(), Script()
     calls = []
     answer = "The pooled reply wrote the original artifact once."
+    shared_account = boundary == "account-cooldown"
+    saved_fallback = boundary in {"retained", "cooldown", "account-cooldown"}
+    standby_offer = 2 if shared_account else 1
 
     def respond(body, offer):
         rendered = json.dumps(body["messages"])
@@ -363,7 +366,7 @@ async def checkpoint(self, command, kind, body, **kwargs):
 
 def retain(self, binding, key, proof):
     save(self, binding, key, proof)
-    if {boundary!r} in ('retained', 'cooldown') and binding['phase'] == 'think' and binding['offer'] == 1:
+    if {saved_fallback!r} and binding['phase'] == 'think' and binding['offer'] == {standby_offer}:
         Path({str(marker)!r}).touch()
         threading.Event().wait()
 
@@ -377,6 +380,11 @@ main()
         env, profile = profile_for(tmp_path, first)
         if source := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = source
+        unused_adapter = "deepseek" if shared_account else "kimi"
+        unused_model = replacement.MODEL if shared_account else "moonshot-v1-8k"
+        fallback_routes = ["standby:moonshot-v1-8k?top_p=0.92", f"unused:{unused_model}"]
+        if shared_account:
+            fallback_routes.reverse()
         with profile.open("a") as config:
             if boundary != "rejection":
                 config.write("headless_stream_decision_bytes=4096\n")
@@ -394,16 +402,17 @@ default_model="moonshot-v1-8k"
 responses_api="never"
 api_key="{replacement.KEY}"
 [providers.unused]
-type="kimi"
+type="{unused_adapter}"
 base_url="{third}/v1"
-default_model="moonshot-v1-8k"
+default_model="{unused_model}"
 responses_api="never"
+thinking="disabled"
 api_key="{replacement.KEY}"
 [routing.pools.parent]
 strategy="priority"
 affinity="{'session' if boundary == 'retained' else 'none'}"
 max_attempts={1 if boundary == "limit" else 2}
-targets=["primary:{replacement.MODEL}", "standby:moonshot-v1-8k?top_p=0.92", "unused:moonshot-v1-8k"]
+targets={json.dumps([f"primary:{replacement.MODEL}", *fallback_routes])}
 """)
         ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
         budget = ledger.create(1_000_000_000, 256)
@@ -412,6 +421,20 @@ targets=["primary:{replacement.MODEL}", "standby:moonshot-v1-8k?top_p=0.92", "un
 
         def run(*args):
             return invoke(workspace, env, profile, *args, timeout=85)
+
+        if shared_account:
+            grouped = run("swarm", "capacity", "set", "primary-account", "--account", "--limit", "1", "primary", "unused")
+            assert grouped.returncode == 0, grouped.stderr
+
+        def reply_retained():
+            if shared_account:
+                with ledger.journal.transaction() as db:
+                    waiting = db.execute(
+                        "SELECT 1 FROM swarm_slots WHERE workspace=? AND provider='unused' AND state='queued'",
+                        (str(workspace),),
+                    ).fetchone()
+                assert waiting is None, "Darwin queued on a cooling alias while a different account was ready"
+            return marker.is_file()
 
         if boundary in {"ambiguous", "limit"}:
             failed = run(*common, "--output-format", "json")
@@ -428,9 +451,9 @@ targets=["primary:{replacement.MODEL}", "standby:moonshot-v1-8k?top_p=0.92", "un
             assert [row["state"] for row in ledger.status(budget, attempts=True)["attempts"]] == ["settled", "unknown"]
             return
 
-        turn = cut(workspace, env, profile, [*common, "--output-format", "jsonl"], marker.is_file, cli=launcher, timeout=85)
+        turn = cut(workspace, env, profile, [*common, "--output-format", "jsonl"], reply_retained,
+                   cli=launcher, timeout=40 if shared_account else 85)
         expected = [("primary", "plan"), ("primary", "tool")]
-        saved_fallback = boundary in {"retained", "cooldown"}
         assert calls == expected + ([("fallback", "tool")] if saved_fallback else [])
         assert not target.exists()
         report = json.loads(run("turn", "recovery", turn, "--json").stdout)
@@ -463,3 +486,7 @@ targets=["primary:{replacement.MODEL}", "standby:moonshot-v1-8k?top_p=0.92", "un
         assert [row["state"] for row in after[:3]] == ["settled", "unknown", "settled"]
         assert balance["held"] == after[1]["ceiling"]
         assert len(after) == len(calls) and not unused.requests
+        if shared_account:
+            [account] = json.loads(run("swarm", "capacity", "list", "--account").stdout)
+            assert account["instances"] == ["primary", "unused"] and account["blocked_until"] > time.time()
+            assert len(after) == 4 and after[-1]["quote"]["configured_instance"] == "standby"
