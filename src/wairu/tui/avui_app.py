@@ -4493,8 +4493,10 @@ class WairuAvui:
                     tool_summary = ()
                     spending = ("Workspace spending · USD",)
                     hold_prefix = "Workspace · "
+                check_summary = ("Required shell check", *tool_summary)
+                lines_visible += sum(name in labels for name in check_summary)
                 priority = {name: order for order, name in enumerate((
-                    "Activity", "Required shell check", *tool_summary,
+                    "Activity", *check_summary,
                     "Recorded route" if "Recorded route" in labels else "Model route",
                     "Provider-reported fees", "This run · provider-reported fees", "Current turn · provider-reported fees",
                     "Recorded input / output", "This run · token sources", "This run · cache read", "This run · reasoning output",
