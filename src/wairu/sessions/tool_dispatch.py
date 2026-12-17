@@ -6084,7 +6084,7 @@ class ToolDispatcher:
             original_handoff = prepared_options.get("history_handoff")
             original_active_handoff = prepared_options.get("active_history_handoff")
             source_retirement = None
-            source_session = source_revisions = whole_files = None
+            source_session = source_revisions = whole_files = searches = None
             retirement_key = None
             feedback_reuse = None
             if (worker_turn and step and worker_turn.worker.checkout
@@ -6096,25 +6096,39 @@ class ToolDispatcher:
                 elif receipts.opened.get("headless_compaction") and (receipts.rolling_cut or receipts.context_retry_handoff):
                     retirement_key = "history_handoff"
             if (step and (retirement_key or receipts.opened.get("retire_recent_sources") is True)
-                    and receipts.opened.get("whole_file_source_history") is True
-                    and any(row["step"] < step and row["result"].get("local_text_observation") for row in receipts.results.values())):
+                    and (receipts.opened.get("whole_file_source_history") or receipts.opened.get("search_source_history"))):
                 from wairu.sessions.swarm_source_retirement import (
                     coding_source_revisions,
                     whole_file_retirements,
                 )
 
-                source_revisions = await asyncio.to_thread(coding_source_revisions, receipts, step)
-                if source_revisions:
-                    source_session = await self._saved_source_session()
-                    whole_files = await asyncio.to_thread(
-                        whole_file_retirements, receipts, source_session.messages, source_revisions,
-                    )
+                earlier = [row["result"] for row in receipts.results.values() if row["step"] < step]
+                scan_plain = receipts.opened.get("whole_file_source_history") is True and any(
+                    result.get("local_text_observation") for result in earlier
+                )
+                scan_search = receipts.opened.get("search_source_history") is True and any(
+                    result.get("workspace_search") is True for result in earlier
+                )
+                if scan_plain or scan_search:
+                    source_revisions = await asyncio.to_thread(coding_source_revisions, receipts, step)
+                    if source_revisions:
+                        source_session = await self._saved_source_session()
+                        if scan_plain:
+                            whole_files = await asyncio.to_thread(
+                                whole_file_retirements, receipts, source_session.messages, source_revisions,
+                            )
+                        if scan_search:
+                            from wairu.sessions.search_source_retirement import search_retirements
+
+                            searches = await asyncio.to_thread(
+                                search_retirements, receipts, source_session.messages, source_revisions,
+                            )
             if retirement_key and (handoff := prepared_options.get(retirement_key)):
                 from wairu.sessions.swarm_source_retirement import retire_recorded_handoff_sources
 
                 projected, source_retirement = await asyncio.to_thread(
                     retire_recorded_handoff_sources, handoff, receipts, step,
-                    current=source_revisions, whole_files=whole_files,
+                    current=source_revisions, whole_files=whole_files, searches=searches,
                 )
                 if source_retirement:
                     prepared_options = {**prepared_options, retirement_key: projected}
@@ -6183,7 +6197,7 @@ class ToolDispatcher:
                         source_session = await self._saved_source_session()
                     projections, recent_source_retirement = await asyncio.to_thread(
                         recent_source_projections, receipts, source_session.messages, prepared_options, source_revisions,
-                        whole_files=whole_files,
+                        whole_files=whole_files, searches=searches,
                     )
                     if projections:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}

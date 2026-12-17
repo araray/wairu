@@ -1075,7 +1075,7 @@ main()
 
 @pytest.mark.parametrize("surface", ["headless", "interactive"])
 @pytest.mark.parametrize("storage", ["handoff", "native"])
-@pytest.mark.parametrize("reader", ["numbered", "plain"])
+@pytest.mark.parametrize("reader", ["numbered", "plain", "search"])
 def test_foreground_retires_a_source_read_after_a_confirmed_edit(tmp_path, monkeypatch, surface, storage, reader):
     from benchmarks import replacement as fixture
     from wairu.sessions.coding_receipts import CodingReceipts
@@ -1087,6 +1087,9 @@ def test_foreground_retires_a_source_read_after_a_confirmed_edit(tmp_path, monke
     interactive = surface == "interactive"
     rolling = storage == "handoff"
     plain = reader == "plain"
+    search = reader == "search"
+    if search:
+        pytest.importorskip("semantiscan")
     if interactive:
         pytest.importorskip("avui")
         monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -1096,11 +1099,14 @@ def test_foreground_retires_a_source_read_after_a_confirmed_edit(tmp_path, monke
     workspace.mkdir()
     old, new = "ORIGINAL-SOURCE-ROW", "CURRENT-SOURCE-ROW"
     sibling = "UNCHANGED-NEIGHBOR-ROW"
-    target = workspace / "edited.txt"
+    if search:
+        old, new, sibling = (f"# fixtureMarker {marker}" for marker in (old, new, sibling))
+    suffix = ".py" if search else ".txt"
+    target, neighbor = workspace / f"edited{suffix}", workspace / f"untouched{suffix}"
     ending = "\r\n" if plain else "\n"
     target.write_bytes((old + ending + "z! " * 420 + ending).encode())
     original_bytes = target.read_bytes()
-    (workspace / "untouched.txt").write_text(sibling + "\n" + "y! " * 420 + "\n")
+    neighbor.write_text(sibling + "\n" + "y! " * 420 + "\n")
     (workspace / "notes.txt").write_text("x! " * 1300 + "\n")
     task = "Read the numbered source, repair its first row, and inspect the live revision."
     final = "Verified the current row."
@@ -1118,6 +1124,9 @@ def test_foreground_retires_a_source_read_after_a_confirmed_edit(tmp_path, monke
             self.position += 1
             position = self.position
             if position == 1:
+                if search:
+                    return [("old", "search_code", {"query": "fixtureMarker", "top_k": 2}),
+                            ("neighbor", "read_file_lines", {"path": neighbor.name, "limit": 2})]
                 if plain:
                     return [("old", "read_file", {"path": "edited.txt"}),
                             ("neighbor", "read_file", {"path": "untouched.txt"})]
@@ -1137,14 +1146,28 @@ def test_foreground_retires_a_source_read_after_a_confirmed_edit(tmp_path, monke
                     quotes[key] = {"text": content} if plain and content.startswith("File size:") else json.loads(content)
             assert sibling in json.dumps(quotes["neighbor"]), "The request lost the unchanged source row"
             if position == 3:
-                assert old in json.dumps(quotes["old"]), "The request did not retain the original source row"
-                return "edit", "patch_file", {"path": "edited.txt", "old_string": old, "new_string": new}
-            assert quotes["old"].get("source_revision_superseded") is True, "Stale numbered quote survived the edit"
-            assert old not in json.dumps(quotes["old"])
+                if not (search and rolling and quotes["old"].get("omitted_chars")):
+                    assert old in json.dumps(quotes["old"]), "The request did not retain the original source row"
+                return "edit", "patch_file", {"path": target.name, "old_string": old, "new_string": new}
+            observation = quotes["old"]
+            assert old not in json.dumps(observation)
+            if search and not observation.get("search_evidence_superseded"):
+                projection = json.loads(observation["text"]) if "text" in observation else observation
+                by_path = {hit["file_path"]: hit for hit in projection["results"]}
+                assert by_path[neighbor.name]["content"] == sibling
+                observation = by_path[target.name]
+            assert observation.get("source_revision_superseded") or (
+                search and rolling and observation.get("search_evidence_superseded") and observation.get("repeat_search")
+            )
             if position == 4:
-                assert json.loads(fixture.native_feedback(messages, "edit")[-1][1])["replaced"] == 1
-                current = quotes["old"]["read_current"]
-                assert current["path"] == str(target) and current["expected_revision"].startswith("sha256:")
+                edit = json.loads(fixture.native_feedback(messages, "edit")[-1][1])
+                assert edit["replaced"] == 1
+                current = observation.get("read_current")
+                expected = {"path": str(target), "expected_revision": edit["revision"]}
+                if not observation.get("search_evidence_superseded"):
+                    assert current == expected
+                else:
+                    current = expected
                 return "current", "read_file_lines", {**current, "limit": 1}
             assert position == 5 and new in fixture.native_feedback(messages, "current")[-1][1]
             return final
@@ -1171,6 +1194,8 @@ CodingReceipts.add = stop_after_edit
             env["PYTHONPATH"] = pythonpath
         profile = Path(flags[1])
         with profile.open("a") as config:
+            if search:
+                config.write('\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="lexical"\n')
             config.write("\n[wairu.compaction]\n")
             if rolling:
                 config.write(f"{surface}_threshold_bytes=8200\nkeep_recent=1\n")
@@ -1186,7 +1211,7 @@ CodingReceipts.add = stop_after_edit
                 peer.send(b"/allow 1\r")
                 assert peer.process.wait(timeout=20) == 74, script.failures
         else:
-            tools = "read_file_lines,patch_file,read_file" if plain else "read_file_lines,patch_file"
+            tools = "read_file_lines,patch_file" + (",read_file" if plain else ",search_code" if search else "")
             common += ["--engine", "lite", "--allowed-tools", tools, "--output-format", "jsonl"]
             code, expired, output, error = fixture.invoke(
                 sys.executable, ["-B", "-c", cut, *common, "--record-turn", "-p", task], env, workspace, 45,
@@ -1206,6 +1231,8 @@ CodingReceipts.add = stop_after_edit
             config.write(f"{option}=false\n")
             if plain:
                 config.write("retire_whole_file_sources=false\n")
+            if search:
+                config.write("retire_search_sources=false\n")
         resume = [*common, "--resume-turn", turn.id, "--trace-context"]
         if interactive:
             traces = tmp_path / "traces"
@@ -1236,10 +1263,16 @@ CodingReceipts.add = stop_after_edit
         assert saved["local_text_observation"] == {"path": target.name, "revision": byte_revision(original_bytes)}
         assert "\r" not in saved["result"]["content"]
         assert target.read_bytes().startswith((new + "\r\n").encode())
+    if search:
+        assert turn.opened["search_source_history"] is True
+        result = turn.results[turn.call_key(0, "old")]["result"]
+        assert result["workspace_search"] is True and old in json.dumps(result["result"])
     capture = inspect_trace(trace, include_context=True)
     if rolling:
         cut_row = next(row for row in rows if row["seq"] == original_cut["sequence"])
-        assert old in cut_row["body"]["text"] == original_cut["text"]
+        assert cut_row["body"]["text"] == original_cut["text"]
+        if not search:
+            assert old in cut_row["body"]["text"]
         assert first["handoff_source_retirement"] == {"pages": 1, "edit_results": [edit]}
         ancestry = inspect_ancestry(capture, "1")
         if interactive:

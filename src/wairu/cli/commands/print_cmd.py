@@ -190,6 +190,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_STALL_CONTINUATIONS,
     TOOL_SYNTHESIS_EMPTY,
     TRUNCATED_TOOL_NOTICE,
+    WORKSPACE_SEARCH_HISTORY_POLICY,
     max_output_tokens_from_config,
     max_tool_rounds_from_config,
     offload_shell_feedback_from_config,
@@ -763,14 +764,14 @@ def print_command(
         headless_context = None
         headless_compaction = None
         recent_source_retirement = False
-        whole_file_source_history = False
+        source_history = {}
         direct_input_window = False
         settings = wairu_config.get("compaction")
         if record_turn:
             from wairu.sessions.headless_compaction import headless_compaction_policy
             from wairu.sessions.swarm_source_retirement import (
                 recent_source_retirement_enabled,
-                whole_file_source_history_enabled,
+                source_history_options,
             )
 
             headless_compaction = headless_compaction_policy(settings)
@@ -778,9 +779,7 @@ def print_command(
                 resume_turn is None and effective_engine == "lite" and recent_source_retirement_enabled(settings)
             )
             if resume_turn is None and effective_engine == "lite":
-                whole_file_source_history = whole_file_source_history_enabled(
-                    settings, recent_source_retirement, headless_compaction,
-                )
+                source_history = source_history_options(settings, recent_source_retirement, headless_compaction)
             if ((headless_compaction or {}).get("native_tokenizer") and resume_turn is None
                     and effective_engine == "lite" and budget is None and pool is None):
                 direct_route = True
@@ -929,7 +928,8 @@ def print_command(
                 offload_shell_feedback = receipts.opened.get("offload_shell_feedback")
                 offload_file_feedback = receipts.opened.get("offload_file_feedback")
                 recent_source_retirement = receipts.opened.get("retire_recent_sources") is True
-                whole_file_source_history = receipts.opened.get("whole_file_source_history") is True
+                source_history = {field: True for field in ("whole_file_source_history", "search_source_history")
+                                  if receipts.opened.get(field) is True}
                 if capture_workers and not swarm_scope:
                     raise ValueError("Headless worker tracing requires a recorded swarm")
                 if (swarm_scope and swarm_scope["budget_id"] and not receipts.pool_name
@@ -1064,7 +1064,7 @@ def print_command(
                     **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                     **({"headless_compaction": headless_compaction} if headless_compaction else {}),
                     **({"retire_recent_sources": True} if recent_source_retirement else {}),
-                    **({"whole_file_source_history": True} if whole_file_source_history else {}),
+                    **source_history,
                     **({"compact_tool_annotations": True} if compact_tool_annotations else {}),
                     **({"headless_local_stall": local_stall} if local_stall is not None else {}),
                     **({"required_check": require_check} if require_check is not None else {}),
@@ -1151,7 +1151,8 @@ def print_command(
                         **({"llmcore_session_id": f"headless-{receipts.id}"}
                            if headless_compaction or headless_context or swarm_scope is not None or council_preset is not None else {}),
                         repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
-                        host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
+                        host_tool_validation=(WORKSPACE_SEARCH_HISTORY_POLICY if source_history.get("search_source_history")
+                                              else HOST_TOOL_VALIDATION_POLICY),
                         **({"output_limit_redraft": OUTPUT_LIMIT_REDRAFT_POLICY}
                            if stream and isinstance(protocol_section, dict) and protocol_section.get("stream_tools") is True
                            and not moderation_guard and not response_schema and budget is None else {}),
@@ -1184,7 +1185,7 @@ def print_command(
                         **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
                         **({"offload_file_feedback": offload_file_feedback} if offload_file_feedback else {}),
                         **({"retire_recent_sources": True} if recent_source_retirement else {}),
-                        **({"whole_file_source_history": True} if whole_file_source_history else {}),
+                        **source_history,
                         **({"headless_retry_idle_once": True} if headless_retry_idle_once else {}),
                         **({"output_reader": FLAT_SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,

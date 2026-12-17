@@ -1,6 +1,8 @@
 """Revision-bound C++ include searches through the ordinary code tool."""
 
+import json
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -69,6 +71,94 @@ async def test_cpp_dependency_search_and_portable_receipt_preserve_conditional_i
     assert checked["source_checks"][1]["imported_sources"] == [{"path": "include/board.hpp", "status": "resolution_changed"}]
     fresh = await plugin.search_code("what does main.cpp include?")
     assert fresh["results"][0]["relationships"][0]["imported"] == "preferred/board.hpp"
+
+
+@pytest.mark.parametrize("case", ["importer", "target", "shadow", "deleted", "restored", "forged"])
+async def test_recorded_cpp_search_retires_only_superseded_evidence(project, case):
+    from llmcore.context import HistoryHandoff
+    from llmcore.models import Message
+
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.handoff_summary import json_line
+    from wairu.sessions.saved_text_reads import _saved_feedback
+    from wairu.sessions.search_source_retirement import search_retirements
+    from wairu.sessions.swarm_source_retirement import recent_source_projections, retire_handoff_sources
+    from wairu.sessions.tool_outcomes import compact_search_feedback
+
+    args = {"query": "what transitively includes rules.hpp?"}
+    report = await (await _plugin(project)).search_code(**args)
+    first, second = report["results"]
+    execution = {"workspace_search": True, "success": True, "tool_name": "search_code", "result": report}
+    request = Message(role="assistant", content="", tool_calls=[{
+        "id": "graph", "type": "function", "function": {"name": "search_code", "arguments": json.dumps(args)},
+    }])
+    key = (0, "graph")
+    turn = SimpleNamespace(
+        workspace=str(project), steps={0: {"request_id": request.id, "calls": [
+            {"id": "graph", "name": "search_code", "arguments": args},
+        ]}, 1: {"calls": []}},
+        results={key: {"executed": True, "result": execution}}, result_sequences={key: 4},
+        call_key=lambda step, call: (step, call), compact_sequences={1: 6}, settled_retry_feedback={},
+    )
+    compact = compact_search_feedback(execution, archived_refs={1: "historical-rule", 2: "historical-main"})
+    turn.compact_feedback = {1: {"graph": compact}}
+    content = _saved_feedback(execution) if case in {"importer", "deleted"} else compact
+    result = Message(role="tool", content=content, tool_call_id="graph")
+    revision = byte_revision(b"the approved edit")
+    relative = {"importer": "src/main.cpp", "deleted": "src/main.cpp", "shadow": "preferred/board.hpp"}.get(
+        case, "include/board.hpp",
+    )
+    current = {project / relative: ((second["relationships"][0]["imported_revision"] if case == "restored"
+                                     else "absent" if case == "deleted" else revision), 12)}
+    if case == "forged":
+        result = result.model_copy(update={"content": content.replace("historical-main", "unissued-selector")})
+    retired = search_retirements(turn, [request, result], current)
+    if case == "forged":
+        assert retired == {}
+        return
+    if case == "restored":
+        # This file is itself a hit for its outgoing edge, with the identical restored revision.
+        assert first["file_revision"] == current[project / relative][0]
+        assert retired == {}
+        return
+
+    [projection], proof = recent_source_projections(turn, [request, result], {}, current, searches=retired)
+    assert projection.message_id == result.id
+    assert json.loads(projection.text)["repeat_search"] is True
+    kept, updated = json.loads(projection.text)["results"]
+    original_first, original_second = json.loads(content)["results"]
+    if case == "target":
+        assert kept["status"] == "superseded" and "saved_text" not in kept
+        assert kept["read_current"] == {"path": str(project / relative), "expected_revision": revision}
+    else:
+        assert kept == original_first
+    if case in {"target", "shadow"}:
+        assert updated == {**original_second, "relationships": [], "dependency_evidence_superseded": True,
+                           "repeat_search": True}
+    else:
+        assert updated == {"file_path": second["file_path"], "status": "superseded",
+                           "source_revision_superseded": True, "repeat_search": True,
+                           **({"read_current": {"path": str(project / relative), "expected_revision": revision}}
+                              if case != "deleted" else {})}
+    assert proof == {"pages": 2 if case == "target" else 1, "read_results": [4], "edit_results": [12]}
+    assert recent_source_projections(turn, [request, result], {"required_tool_result_ids": (result.id,)}, current,
+                                     searches=retired) == ((), None)
+    assert search_retirements(turn, [request, result], {path: (rev, 3) for path, (rev, _) in current.items()}) == {}
+
+    archive = [{"source": request.id, "role": "assistant", "calls": [{"id": "graph", "name": "search_code"}]},
+               {"source": result.id, "result_for": "graph", "head": second["content"], "tail": content[-100:],
+                "omitted_chars": len(content) - 100 - len(second["content"]), "saved_text": "old-search-index"}]
+    handoff = HistoryHandoff((request.id, result.id), "sha256:" + "a" * 64, "\n".join(map(json_line, archive)))
+    projected, receipt = retire_handoff_sources(handoff, current, live_cursor=True, searches=retired)
+    assert json.loads(projected.text.splitlines()[-1]) == {
+        "source": result.id, "result_for": "graph", "search_evidence_superseded": True, "repeat_search": True,
+    }
+    assert receipt["edit_results"] == [12] and len(projected.text.encode()) <= len(handoff.text.encode())
+    if case == "importer":
+        full = [archive[0], {"source": result.id, "result_for": "graph", "text": content}]
+        handoff = HistoryHandoff((request.id, result.id), handoff.source_digest, "\n".join(map(json_line, full)))
+        projected, _ = retire_handoff_sources(handoff, current, live_cursor=True, searches=retired)
+        assert json.loads(projected.text.splitlines()[-1])["text"] == projection.text
 
 
 async def test_cpp_quote_rechecks_resolution_before_adding_evidence_to_the_draft(project):

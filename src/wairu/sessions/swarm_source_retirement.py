@@ -25,10 +25,11 @@ def coding_source_revisions(turn, step):
     return latest_native_revisions(native_edit_images(turn, through_step=step - 1))
 
 
-def retire_recorded_handoff_sources(handoff, turn, step, *, current=None, whole_files=None):
+def retire_recorded_handoff_sources(handoff, turn, step, *, current=None, whole_files=None, searches=None):
     if current is None:
         current = coding_source_revisions(turn, step)
-    return retire_handoff_sources(handoff, current, live_cursor=turn.category == "coding", whole_files=whole_files)
+    return retire_handoff_sources(handoff, current, live_cursor=turn.category == "coding",
+                                  whole_files=whole_files, searches=searches)
 
 
 def recent_source_retirement_enabled(settings, client=None):
@@ -45,11 +46,17 @@ def recent_source_retirement_enabled(settings, client=None):
         return False
 
 
-def whole_file_source_history_enabled(settings, recent, rolling):
-    value = (settings or {}).get("retire_whole_file_sources", True)
-    if type(value) is not bool:
-        raise ValueError("wairu.compaction.retire_whole_file_sources must be a boolean")
-    return value and (recent or (rolling or {}).get("retire_stale_sources") is True)
+def source_history_options(settings, recent, rolling):
+    enabled = recent or (rolling or {}).get("retire_stale_sources") is True
+    options = {}
+    for setting, field in (("retire_whole_file_sources", "whole_file_source_history"),
+                           ("retire_search_sources", "search_source_history")):
+        value = (settings or {}).get(setting, True)
+        if type(value) is not bool:
+            raise ValueError(f"wairu.compaction.{setting} must be a boolean")
+        if enabled and value:
+            options[field] = True
+    return options
 
 
 def whole_file_retirements(turn, messages, current):
@@ -80,7 +87,7 @@ def retire_whole_file_source(path, revision, read_at, current):
     return None
 
 
-def recent_source_projections(turn, messages, options, current, *, whole_files=None):
+def recent_source_projections(turn, messages, options, current, *, whole_files=None, searches=None):
     """Replace only native reads matched to an executed result from this turn."""
     from llmcore.context import ToolResultProjection, history_handoff_digest
 
@@ -133,6 +140,15 @@ def recent_source_projections(turn, messages, options, current, *, whole_files=N
             reads.add(read_at)
             edits.add(edit_at)
             pages += 1
+    if searches:
+        for message in messages:
+            if message.id in excluded or not (search := searches.get(message.id)):
+                continue
+            _, payload, read_at, superseded = search
+            projections.append(ToolResultProjection(message.id, history_handoff_digest((message,)), json_line(payload)))
+            reads.add(read_at)
+            edits.update(superseded)
+            pages += len(superseded)
     proof = {"read_results": sorted(reads), "edit_results": sorted(edits), "pages": pages} if projections else None
     return tuple(projections), proof
 
@@ -198,7 +214,7 @@ def retire_native_read_payload(tool, payload, current, *, live_cursor=False):
     return payload, []
 
 
-def _retire_source_text(text, current, sources=None, *, live_cursor=False, whole_files=None):
+def _retire_source_text(text, current, sources=None, *, live_cursor=False, whole_files=None, searches=None):
     lines = text.split("\n")
     calls, edits, pages = {}, set(), 0
     for position, line in enumerate(lines):
@@ -227,6 +243,15 @@ def _retire_source_text(text, current, sources=None, *, live_cursor=False, whole
             content_fields = {"text", "head", "tail", "omitted_chars", "same_text_as"}
             edited = {key: value for key, value in quote.items() if key not in content_fields} | replacement
             retired = [edit_at]
+        elif name == "search_code" and searches and (search := searches.get(source)):
+            original, payload, _, retired = search
+            content_fields = {"text", "head", "tail", "omitted_chars", "same_text_as", "saved_text"}
+            envelope = {key: value for key, value in quote.items() if key not in content_fields}
+            edited = {**envelope, "search_evidence_superseded": True, "repeat_search": True}
+            if quote.get("text") == original:
+                full = {**envelope, "text": json_line(payload)}
+                if len(json_line(full).encode()) <= len(line.encode()):
+                    edited = full
         else:
             continue
         if retired:
@@ -241,12 +266,13 @@ def retire_archived_source_text(text, current):
     return _retire_source_text(text, current)[0] if current else text
 
 
-def retire_handoff_sources(handoff, current, *, live_cursor=False, whole_files=None):
+def retire_handoff_sources(handoff, current, *, live_cursor=False, whole_files=None, searches=None):
     """Replace stale per-file quotes while preserving the original occurrence and call IDs."""
     if handoff is None or not current:
         return handoff, None
     text, edits, pages = _retire_source_text(
         handoff.text, current, set(handoff.source_message_ids), live_cursor=live_cursor, whole_files=whole_files,
+        searches=searches,
     )
     if not edits:
         return handoff, None

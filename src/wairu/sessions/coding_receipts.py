@@ -200,6 +200,7 @@ from wairu.sessions.tool_outcomes import (
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES, FOREGROUND_OUTPUT_LIMIT_POLICIES, STRUCTURED_OUTPUT_LIMIT_POLICIES,
     GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY, TOOL_DIAGNOSIS_POLICIES,
+    WORKSPACE_SEARCH_HISTORY_POLICY,
     TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES,
     OUTPUT_LIMIT_REDRAFT_POLICIES, OUTPUT_LIMIT_REDRAFT_POLICY,
     CONTEXTUAL_READ_CYCLE_POLICIES, FAILURE_CYCLE_POLICIES, MIXED_TOOL_FAILURE_POLICIES, ORDERED_READ_CYCLE_POLICY,
@@ -1187,6 +1188,14 @@ class CodingReceipts(JournalWriter):
                 ).get("retire_stale_sources"))
             ):
                 raise ValueError("Invalid whole-file source history policy")
+            if "search_source_history" in body and (
+                body["search_source_history"] is not True or self.stream_category != "coding" or version == 1
+                or body.get("host_tool_validation") != WORKSPACE_SEARCH_HISTORY_POLICY
+                or (body.get("retire_recent_sources") is not True and not (
+                    body.get("interactive_compaction") or body.get("headless_compaction") or {}
+                ).get("retire_stale_sources"))
+            ):
+                raise ValueError("Invalid workspace search history policy")
             if structured_interactive or version in STRUCTURED_CODING_VERSIONS.values():
                 self.response_schema = ResponseSchema.from_record(body.get("response_schema"))
             elif "response_schema" in body:
@@ -1903,6 +1912,7 @@ class CodingReceipts(JournalWriter):
                         })):
                     raise ValueError("Invalid recorded handoff source retirement")
             if "recent_source_retirement" in body:
+                from wairu.sessions.search_source_retirement import native_workspace_search
                 from wairu.sessions.swarm_source_retirement import (
                     coding_source_revisions,
                     valid_recent_source_retirement,
@@ -1910,7 +1920,9 @@ class CodingReceipts(JournalWriter):
 
                 reads = {self.result_sequences[key] for key, row in self.results.items()
                          if row["step"] < step and (row["result"]["tool_name"] in ("read_file_lines", "read_file_ranges")
-                                                   or row["result"].get("local_text_observation"))
+                                                   or row["result"].get("local_text_observation")
+                                                   or (self.opened.get("search_source_history") is True
+                                                       and native_workspace_search(row)))
                          and row.get("executed") is True and row["result"].get("success") is True}
                 edits = {sequence for _, sequence in coding_source_revisions(self, step).values()}
                 if (self.opened.get("retire_recent_sources") is not True or not body.get("replay_pin")
@@ -4069,7 +4081,8 @@ class CodingReceipts(JournalWriter):
         await self.add(
             "turn.opened", "", version=version,
             repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
-            host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
+            host_tool_validation=(WORKSPACE_SEARCH_HISTORY_POLICY if body.get("search_source_history")
+                                  else HOST_TOOL_VALIDATION_POLICY),
             **({"output_limit_redraft": OUTPUT_LIMIT_REDRAFT_POLICY}
                if "plan_policy" not in body and "response_schema" not in body else {}),
             parent_session=self.parent, before_insert=require_idle,

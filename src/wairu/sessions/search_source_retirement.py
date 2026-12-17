@@ -1,0 +1,102 @@
+"""Project superseded workspace search evidence without rewriting the saved result."""
+
+import json
+import re
+from pathlib import Path
+
+from wairu.plugins.cpp_includes import recorded_include_candidates
+from wairu.plugins.ecmascript_imports import recorded_relative_candidates
+from wairu.sessions.saved_search_reads import settled_search_projection, verified_search_excerpts
+from wairu.sessions.saved_text_reads import (
+    _saved_feedback,
+    covered_tool_results,
+    saved_text_root,
+    valid_saved_text_source,
+)
+
+_REVISION = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def native_workspace_search(saved):
+    result = saved.get("result", {})
+    report = result.get("result")
+    return (saved.get("executed") is True and result.get("success") is True
+            and result.get("tool_name") == "search_code" and result.get("workspace_search") is True
+            and isinstance(report, dict) and report.get("status") == "success")
+
+
+def _edge_edit(edge, importer, root, edits):
+    if not isinstance(edge, dict) or edge.get("importer") != importer:
+        return None
+    imported, revision = edge.get("imported"), edge.get("imported_revision")
+    if (not valid_saved_text_source(imported) or "\\" in imported or ":" in imported
+            or not isinstance(revision, str) or not _REVISION.fullmatch(revision)):
+        return None
+    target = Path(imported)
+    if (edit := edits.get(root / target)) and edit[0] != revision:
+        return edit[1]
+    if "resolution" not in edge:
+        return None
+    resolve = {"includes": recorded_include_candidates, "imports": recorded_relative_candidates}.get(edge.get("kind"))
+    if resolve is None:
+        return None
+    # A new competing entry invalidates the recorded resolution even when the original
+    # target's bytes still match. The language's resolver defines the candidate set.
+    candidates = resolve(Path(importer), target, edge["resolution"])
+    changed = [edit[1] for candidate in candidates if candidate != target and not candidate.is_absolute()
+               and ".." not in candidate.parts and (edit := edits.get(root / candidate)) and _REVISION.fullmatch(edit[0])]
+    return max(changed, default=None)
+
+
+def _retire_hit(hit, released, root, edits):
+    path = root / hit["file_path"]
+    if (edit := edits.get(path)) and edit[0] != hit["file_revision"]:
+        marker = {"file_path": hit["file_path"], "status": "superseded", "source_revision_superseded": True}
+        if _REVISION.fullmatch(edit[0]):
+            marker["read_current"] = {"path": str(path), "expected_revision": edit[0]}
+        if hit.get("relationships"):
+            marker["repeat_search"] = True
+        return marker, [edit[1]]
+    if not isinstance(edges := released.get("relationships"), list):
+        return released, []
+    remaining, superseded = [], []
+    for edge in edges:
+        if sequence := _edge_edit(edge, hit["file_path"], root, edits):
+            superseded.append(sequence)
+        else:
+            remaining.append(edge)
+    if not superseded:
+        return released, []
+    return {**released, "relationships": remaining, "dependency_evidence_superseded": True,
+            "repeat_search": True}, superseded
+
+
+def search_retirements(turn, messages, current):
+    """Bind released rows to verified native excerpts and later approved edits."""
+    root, retired = Path(saved_text_root(turn)), {}
+    for message, _, step, call in covered_tool_results(turn, messages, "search_code"):
+        key = turn.call_key(step, call["id"])
+        saved = turn.results.get(key, {})
+        if not native_workspace_search(saved) or not isinstance(message.content, str):
+            continue
+        execution = saved["result"]
+        projection, _ = settled_search_projection(turn, step + 1, call["id"])
+        if message.content != projection and message.content != _saved_feedback(execution):
+            continue
+        read_at = turn.result_sequences[key]
+        later = {path: edit for path, edit in current.items() if edit[1] > read_at}
+        if not later:
+            continue
+        report = execution["result"]
+        original_rows = report.get("results")
+        released = json.loads(message.content)
+        rows = released.get("results") if isinstance(released, dict) else None
+        if not isinstance(original_rows, list) or not isinstance(rows, list) or len(rows) != len(original_rows):
+            continue
+        rows, superseded = list(rows), []
+        for rank, hit in verified_search_excerpts(report, root):
+            rows[rank - 1], changed = _retire_hit(hit, rows[rank - 1], root, later)
+            superseded.extend(changed)
+        if superseded:
+            retired[message.id] = (message.content, {**released, "results": rows, "repeat_search": True}, read_at, superseded)
+    return retired
