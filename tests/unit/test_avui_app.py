@@ -2177,11 +2177,13 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
     async def get_balance():
         return {"is_available": True, "balance_infos": [{"currency": "USD", "total_balance": "14.00"}]}
 
+    provider_config = {"providers": {"fixture": {"type": "deepseek", "api_key": "probe-fixture"}}}
     session._llmcore = SimpleNamespace(
-        config={"providers": {"fixture": {"type": "deepseek", "api_key": "probe-fixture"}}},
+        config=provider_config,
         get_available_providers=lambda: ["fixture"],
         get_provider=lambda name: SimpleNamespace(get_balance=get_balance),
     )
+    monkeypatch.setattr("wairu.credentials._load_provider_config", lambda *_args, **_options: provider_config)
 
     async def list_models(name, settings, *, session_keys):
         assert name == "fixture"
