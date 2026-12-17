@@ -3070,32 +3070,40 @@ def test_recorded_terminal_recovers_a_cancelled_summary_without_repeating_verifi
     superseded = drift and observe
     with terminal("summary-cancel.log", "--session", "owner", "--record-turns", "--max-tool-rounds", "8",
                   backend=backend) as peer:
+        def operate(command):
+            peer.deadline = time.monotonic() + 40
+            peer.send(command)
+
         peer.terminal(b"Enter sends" if backend == "avui" else b"wairu [owner]")
-        peer.send(f"/verify {command}\r".encode())
+        operate(f"/verify {command}\r".encode())
         peer.terminal(b"Required shell check for new turns")
-        peer.send(b"/verify reserve\r")
+        operate(b"/verify reserve\r")
         peer.terminal(b"Final tool round reserved")
-        peer.send(PROMPT.encode() + b"\r")
+        operate(PROMPT.encode() + b"\r")
         for index, tool in enumerate(("patch_file", "run_command"), start=1):
             if backend == "avui":
                 peer.terminal(f"/allow {index}".encode())
-                peer.send(f"/allow {index}\r".encode())
+                operate(f"/allow {index}\r".encode())
             else:
                 peer.terminal(f"Approve {tool}?".encode())
-                peer.send(b"y\r")
+                operate(b"y\r")
         peer.terminal(b"The required check passed.")
-        peer.terminal(b"closing model request was interrupted")
+        peer.terminal(b"closing model request")
+        peer.terminal(b"was interrupted")
         turn = _turn(workspace)
         assert turn.blocked["state"] == "provider_outcome_unknown"
+        assert turn.blocked["detail"] == (
+            "The required check passed. The closing model request was interrupted before Wairu recorded a reply."
+        )
         assert turn.inflight == turn.check_finish["step"] == 3 and turn.provider_retry_eligible
         verification = turn.check_finish["result_sequence"]
         assert turn.status()["required_check"]["result_sequence"] == verification
         assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
         if drift:
             (workspace / "answer.py").write_text("value = 3\n")
-        peer.send(b"/recovery\r")
+        operate(b"/recovery\r")
         peer.terminal(f"/retry-provider {turn.tail} authorizes one resend".encode())
-        peer.send(f"/retry-provider {turn.tail} --resume\r".encode())
+        operate(f"/retry-provider {turn.tail} --resume\r".encode())
         expected_notice = b"Required shell check superseded" if superseded else b"Required shell check passed"
         assert peer.terminal(expected_notice, b"Required shell check passed") == expected_notice
         peer.send(b"/quit\r")
