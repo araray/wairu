@@ -2840,10 +2840,15 @@ class REPLSession:
             else:
                 if answer is not None:
                     return answer
-        if requirement := await asyncio.to_thread(
+        requirement = await asyncio.to_thread(
             missing_recorded_provider_credential, self, recorded_turn_route(receipts).get("provider"),
             recorded_startup_provider(receipts),
-        ):
+        )
+        if requirement is None and self._llmcore is None and receipts.pool:
+            from wairu.repl.recovery import missing_terminal_answer_credential
+
+            requirement = await missing_terminal_answer_credential(self, turn=receipts)
+        if requirement:
             raise UnsettledTurn(
                 "provider_credentials_required",
                 f"API key required for {requirement['provider']}. Use /auth or /recovery pick.",

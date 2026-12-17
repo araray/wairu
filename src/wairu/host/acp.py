@@ -150,6 +150,17 @@ def _provider_recovery_hint(snapshot, *, blocked=False):
         return format_turn_recovery(snapshot, surface="acp")
     recovery = snapshot["recovery"]
     step, attempt = recovery["step"] + 1, recovery["attempt_sequence"]
+    if snapshot.get("blocked") == "provider_credentials_required":
+        return ("This turn needs credentials for its recorded route. Update the credential in the editor's launch "
+                "environment or run `wairu auth add INSTANCE` using the same profile. Reopen the session and enter `resume`.")
+    card, openrouter = snapshot.get("card_native_reply"), snapshot.get("openrouter_native_reply")
+    if (snapshot.get("blocked") == "budget_unconfirmed" or card in {"conflicting", "overrun"}
+            or openrouter == "overrun"):
+        return ("The recorded charge needs review before the turn can continue. "
+                f"Inspect it with `wairu turn recovery {snapshot['turn_id']}`.")
+    if card or openrouter:
+        return (f"Model step {step}, request #{attempt}, has a saved reply tied to the original charge. "
+                "Enter `resume` to use the original reply.")
     if recovery["state"] == "capacity_queued" or recovery.get("source") == "capacity_queue":
         return f"Model step {step}, request #{attempt}, waited for capacity before sending. Enter `resume` to continue."
     if recovery["state"] == "unadmitted" or recovery.get("source") == "spend_ledger":
@@ -1733,11 +1744,12 @@ class WairuAcp:
             snapshot = receipts.provider_recovery_status()
             if snapshot["recovery"] and blocked.get("state") in {
                 "provider_outcome_unknown", "provider_rate_limited", "history_changed", "history_unavailable", "provider_retry_changed",
-                "contract_changed", "provider_retry_refused",
+                "contract_changed", "provider_retry_refused", "provider_credentials_required", "budget_unconfirmed",
             }:
                 self.replayed_tools[bridge.session_id] = bridge.tools
                 snapshot = await self._provider_recovery(receipts.id)
-                if blocked["state"] in {"provider_outcome_unknown", "provider_rate_limited"}:
+                if blocked["state"] in {"provider_outcome_unknown", "provider_rate_limited",
+                                       "provider_credentials_required", "budget_unconfirmed"}:
                     hint = (_provider_recovery_hint(snapshot, blocked=True) if snapshot["recovery"]
                             else "The recorded turn advanced. Enter `recovery` to review its current state.")
                 else:

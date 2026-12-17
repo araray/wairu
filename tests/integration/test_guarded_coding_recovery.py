@@ -21,7 +21,8 @@ import pytest
 
 @contextmanager
 def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=None, structured=False,
-                   structured_cutoff=False, respond=None, settings="", primary_serves=False, verifier=None):
+                   structured_cutoff=False, respond=None, settings="", primary_serves=False, verifier=None,
+                   grouped_edit=False):
     from llmcore.api import LLMCore
 
     if not getattr(LLMCore, "supports_saved_guarded_streams", False):
@@ -93,17 +94,29 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
                 ]
             elif feedback:
                 assert feedback[-1]["tool_call_id"] == ("verify" if verifier else "edit")
-                assert source.read_text() == updated
-                result = first_answer if structured else "Updated the fixture."
+                if grouped_edit and "Editor buffer differs" in feedback[-1]["content"]:
+                    assert source.read_text() == original
+                    result = "The editor buffer has unsaved changes."
+                else:
+                    assert source.read_text() == updated
+                    result = first_answer if structured else "Updated the fixture."
                 frames = [chunk({"content": result}, "length" if structured_cutoff else "stop")]
             else:
-                args = json.dumps({"path": "fixture.py", "edits": [{"old": original, "new": updated}]})
+                edit = {"path": "fixture.py", "edits": [{"old": original, "new": updated}]}
+                if grouped_edit:
+                    from wairu.plugins.text_edits import byte_revision
+                    from wairu.sessions.batch_patch import PATCH_FILES
+
+                    tool = PATCH_FILES
+                    args = json.dumps({"files": [{**edit, "expected_revision": byte_revision(original.encode())}]})
+                else:
+                    tool, args = "edit_file", json.dumps(edit)
                 middle = len(args) // 2
                 frames = [
                     chunk({"content": "Preparing the edit."}),
                     chunk({"tool_calls": [{"index": 0, "function": {"arguments": args[:middle]}}]}),
                     chunk({"tool_calls": [{"index": 0, "id": "edit", "type": "function",
-                                           "function": {"name": "edit_file", "arguments": args[middle:]}}]}),
+                                           "function": {"name": tool, "arguments": args[middle:]}}]}),
                     chunk({}, "tool_calls"),
                 ]
             frames.append({**header, "choices": [], "usage": {
@@ -1714,9 +1727,8 @@ main()
         assert turn.closed == result and len(turn.effects) == 1 and turn.steps[1]["spend"]["attempt"] == before["id"]
 
 
-@pytest.mark.parametrize(("pool", "final_reply"), [(False, True), (True, True), (False, False)],
-                         ids=["direct-conversation", "pool-explicit-resume", "pending-edit"])
-def test_avui_recovers_a_retained_reply_with_the_provider_key_removed(tmp_path, monkeypatch, pool, final_reply):
+@contextmanager
+def retained_terminal_reply(tmp_path, monkeypatch, *, pool, final_reply, grouped_edit=False):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
@@ -1725,7 +1737,7 @@ def test_avui_recovers_a_retained_reply_with_the_provider_key_removed(tmp_path, 
     from wairu.sessions.journal import SessionJournal, UninitializedJournal
 
     provider, model = ("kimi", "moonshot-v1-8k") if pool else ("deepseek", "deepseek-chat")
-    with guarded_coding(tmp_path, provider, model, pool=pool) as harness:
+    with guarded_coding(tmp_path, provider, model, pool=pool, grouped_edit=grouped_edit) as harness:
         budget = harness.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
         route = ["--pool", "review"] if pool else ["--provider", provider, "--model", model]
         command = ["run", "--engine", "lite", "--record-turns", "--tui-backend", "avui"]
@@ -1774,17 +1786,28 @@ def test_avui_recovers_a_retained_reply_with_the_provider_key_removed(tmp_path, 
         winner = harness.cli("budget", "show", budget, "--attempts")["attempts"][-1]
         assert winner["state"] == "started" and winner["completion_saved"]
         model_requests = list(harness.requests)
+        yield SimpleNamespace(harness=harness, turn=turn, winner=winner, model_requests=model_requests,
+                              route=route, command=command, budget=budget, expected_edits=expected_edits)
+
+
+@pytest.mark.parametrize(("pool", "final_reply"), [(False, True), (True, True), (False, False)],
+                         ids=["direct-conversation", "pool-explicit-resume", "pending-edit"])
+def test_avui_recovers_a_retained_reply_with_the_provider_key_removed(tmp_path, monkeypatch, pool, final_reply):
+    with retained_terminal_reply(tmp_path, monkeypatch, pool=pool, final_reply=final_reply) as recorded:
+        harness, turn, winner = recorded.harness, recorded.turn, recorded.winner
+        from replacement_interactive import Peer
+
         harness.env.pop("WAIRU_TEST_LOCAL_KEY")
-        resume = ["--resume-turn", turn.id] if pool else ["--session", "owner", *route]
-        with Peer([*harness.exe, *command, *resume], harness.env, tmp_path, 35,
+        resume = ["--resume-turn", turn.id] if pool else ["--session", "owner", *recorded.route]
+        with Peer([*harness.exe, *recorded.command, *resume], harness.env, tmp_path, 35,
                   tmp_path / "recovered.terminal", screen=True) as peer:
             peer.visible("Updated the fixture." if final_reply else "Turn is pending.")
             peer.send(b"/quit --after-turn\r")
             assert peer.process.wait(timeout=10) == 0
 
         turn.load()
-        assert harness.requests == model_requests and len(turn.effects) == expected_edits
-        after = harness.cli("budget", "show", budget, "--attempts")["attempts"][-1]
+        assert harness.requests == recorded.model_requests and len(turn.effects) == recorded.expected_edits
+        after = harness.cli("budget", "show", recorded.budget, "--attempts")["attempts"][-1]
         if not final_reply:
             assert after == winner and turn.closed is None and turn.inflight == 0
             assert harness.source.read_text() == harness.original and not turn.requests
@@ -1793,6 +1816,105 @@ def test_avui_recovers_a_retained_reply_with_the_provider_key_removed(tmp_path, 
         assert turn.steps[1]["spend"]["attempt"] == winner["id"] and harness.source.read_text() == harness.updated
         assert turn.steps[1]["fork_boundary"]["assistant_id"] == turn.steps[1]["assistant_id"]
         assert after["id"] == winner["id"] and after["state"] == "settled" and not after.get("completion_saved")
+
+
+@pytest.mark.parametrize(("pool", "final_reply", "patch", "dirty"), [
+    (False, True, False, False), (True, True, False, False),
+    (False, False, False, False), (True, False, False, False),
+    (False, False, True, False), (False, False, True, True),
+], ids=["direct-final", "pool-final", "direct-proposal", "pool-proposal", "patch-proposal", "dirty-patch-proposal"])
+async def test_acp_reopens_a_retained_reply_with_the_provider_key_removed(
+    tmp_path, monkeypatch, pool, final_reply, patch, dirty,
+):
+    acp = pytest.importorskip("acp")
+    from tests.integration.test_acp_recorded import EditorClient, _initialize, _messages, _prompt
+    from wairu.sessions.batch_patch import PATCH_FILES
+
+    class Client(EditorClient):
+        async def request_permission(self, session_id, tool_call, options, **kwargs):
+            if not patch:
+                return await super().request_permission(session_id, tool_call, options, **kwargs)
+            self.permissions.append(tool_call)
+            assert [option.option_id for option in options] == ["allow-once", "reject-once"]
+            assert [Path(location.path) for location in tool_call.locations] == [tmp_path / "fixture.py"]
+            assert "+answer = 1" in tool_call.content[0].content.text
+            return {"outcome": {"outcome": "selected", "optionId": "allow-once"}}
+
+        async def read_text_file(self, session_id, path, **kwargs):
+            self.buffer_reads.append(path)
+            assert Path(path) == tmp_path / "fixture.py"
+            if self.dirty:
+                return {"content": "answer = 'unsaved'\n"}
+            return {"content": Path(path).read_text()}
+
+    with retained_terminal_reply(tmp_path, monkeypatch, pool=pool, final_reply=final_reply, grouped_edit=patch) as recorded:
+        harness, turn, winner = recorded.harness, recorded.turn, recorded.winner
+        key = harness.env.pop("WAIRU_TEST_LOCAL_KEY")
+        client = Client(tmp_path)
+
+        def connection(editor):
+            return acp.spawn_agent_process(editor, *harness.exe, "acp", cwd=tmp_path,
+                                           env=harness.env, use_unstable_protocol=True)
+
+        async with connection(client) as (peer, _):
+            await _initialize(peer)
+            loaded = await peer.load_session(session_id="owner", cwd=str(tmp_path), mcp_servers=[])
+            recovery = loaded.field_meta["wairu.dev/providerRecovery"]
+            load_hint = _messages(client, "agent_message_chunk")
+            assert recovery["card_native_reply"] == winner["state"] and not recovery["recovery"]["retry_eligible"]
+            assert recovery["through_seq"] == turn.tail
+            assert harness.cli("budget", "show", recorded.budget, "--attempts")["attempts"][-1] == winner
+            assert not client.permissions and harness.requests == recorded.model_requests
+            result = await _prompt(peer, "owner", "/resume")
+        assert result.stop_reason == "end_turn" and result.field_meta["wairu.dev/turnId"] == turn.id
+        assert "Enter `resume` to use the original reply." in load_hint
+        assert not client.permissions and harness.requests == recorded.model_requests
+        turn.load()
+
+        if final_reply:
+            assert turn.closed["response"] == "Updated the fixture." and len(turn.effects) == 1
+            assert turn.steps[1]["spend"]["attempt"] == winner["id"]
+            messages = [row for _, row in client.updates if row.session_update == "agent_message_chunk"
+                        and row.message_id == f"{turn.id}/turn.closed"]
+            assert [row.content.text for row in messages] == ["Updated the fixture."]
+            after = harness.cli("budget", "show", recorded.budget, "--attempts")["attempts"][-1]
+            assert after["id"] == winner["id"] and after["state"] == "settled" and not after.get("completion_saved")
+            return
+
+        pending = result.field_meta["wairu.dev/providerRecovery"]
+        assert pending["card_native_reply"] == "started" and pending["blocked"] == "provider_credentials_required"
+        assert "`wairu auth add INSTANCE`" in _messages(client, "agent_message_chunk")
+        assert turn.inflight == 0 and not turn.requests and not turn.effects
+        assert harness.source.read_text() == harness.original
+        assert harness.cli("budget", "show", recorded.budget, "--attempts")["attempts"][-1] == winner
+
+        calls = len(harness.calls)
+        harness.env["WAIRU_TEST_LOCAL_KEY"] = key
+        owner = Client(tmp_path, dirty=dirty)
+        async with connection(owner) as (peer, _):
+            await _initialize(peer)
+            await peer.load_session(session_id="owner", cwd=str(tmp_path), mcp_servers=[])
+            assert not owner.permissions
+            complete = await _prompt(peer, "owner", "/resume")
+        turn.load()
+        assert complete.stop_reason == "end_turn" and complete.field_meta["wairu.dev/turnId"] == turn.id
+        assert turn.blocked is None, (turn.blocked, complete.field_meta)
+        assert [permission.title for permission in owner.permissions] == [PATCH_FILES if patch else "edit_file"]
+        assert owner.buffer_reads and set(owner.buffer_reads) == {str(harness.source)}
+        assert turn.steps[0]["spend"]["attempt"] == winner["id"]
+        if dirty:
+            assert turn.closed["response"] == "The editor buffer has unsaved changes."
+            assert not turn.effects and harness.source.read_text() == harness.original
+        else:
+            assert turn.closed["response"] == "Updated the fixture." and len(turn.effects) == 1
+            assert harness.source.read_text() == harness.updated
+        continuation = harness.calls[calls:]
+        models = [request["model"] for request in continuation]
+        if pool:
+            assert models in (["moonshot-v1-8k"], ["deepseek-chat", "moonshot-v1-8k"])
+        else:
+            assert models == ["deepseek-chat"]
+        assert all(any(row.get("tool_call_id") == "edit" for row in request["messages"]) for request in continuation)
 
 
 @pytest.mark.parametrize(("pool", "cut"), [(False, "saved-final"), (False, "settled-final"), (True, "saved-final")])

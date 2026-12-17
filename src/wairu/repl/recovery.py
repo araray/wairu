@@ -144,12 +144,13 @@ async def pending_terminal_answer(session):
     return turn
 
 
-async def missing_terminal_answer_credential(session):
-    """Choose local startup if all serving routes for the pending answer need keys."""
+async def missing_terminal_answer_credential(session, *, turn=None):
+    """Identify a missing key when every serving route for the retained reply needs one."""
     from wairu.credentials import missing_provider_credential
     from wairu.sessions.recorded_answer import recorded_answer_attempt
 
-    turn = session._resume_coding_turn
+    if turn is None:
+        turn = session._resume_coding_turn
     if turn is None and session._requested_session and session._record_coding_turns:
         turn = await asyncio.to_thread(_pending, str(Path.cwd().resolve()), session.session_id)
     if not turn or not turn.budget_id or turn.managed_budget_route is not None or not recorded_answer_attempt(turn):

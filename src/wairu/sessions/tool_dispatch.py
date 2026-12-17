@@ -3365,6 +3365,15 @@ class ToolDispatcher:
             return self.program_editor.program_editor_mode
         return None
 
+    def _recorded_patch_editor_mode(self, receipts):
+        mode = receipts.opened.get("editor_patch")
+        if (mode is None and receipts.interactive and not receipts.opened.get("editor_buffer_guard")
+                and self._editor_patch_mode() == "buffer"):
+            # Keep a terminal turn's patch schema when an editor takes over.
+            # Its writes must now also pass the editor's buffer checks.
+            return "buffer"
+        return mode
+
     def editor_patch_admission(self, workspace):
         mode = self._editor_patch_mode()
         if mode in ("buffer", "handoff") and self._patch_tool(self.list_tool_entries(), workspace, editor_mode=mode):
@@ -4091,8 +4100,8 @@ class ToolDispatcher:
             if host is None or await enroll_program_profile(host) != profile:
                 raise UnsettledTurn("contract_changed", "The recorded program sandbox or native binding policy changed")
             tool_entries.append((program_definition(profile["bindings"]), CodingProgram(host, self.program_editor)))
-        editor_mode = receipts.opened.get("editor_patch") if receipts else None
         if receipts and receipts.step_scoped and receipts.stream_category == "coding" and not planning:
+            editor_mode = self._recorded_patch_editor_mode(receipts)
             patch = None
             if editor_mode:
                 patch = self._patch_tool(tool_entries, receipts.workspace, editor_mode=editor_mode)
@@ -8896,7 +8905,7 @@ class ToolDispatcher:
                 review_binding = {"swarm_message": swarm_message}
             batch = bound_patch(tool_def)
             plan = token = None
-            editor_mode = receipts.opened.get("editor_patch") if receipts else None
+            editor_mode = self._recorded_patch_editor_mode(receipts) if batch is not None and receipts else None
             if batch is not None and editor_mode and editor_mode != self._editor_patch_mode():
                 state = "editor_handoff_pending" if editor_mode == "handoff" else "editor_buffer_unavailable"
                 raise UnsettledTurn(state, "Resume the recorded patch with an ACP editor that supports file reads")
