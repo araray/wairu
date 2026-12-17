@@ -2051,26 +2051,36 @@ async def _run_headless(
 
             tools = [*tools, *LocalCouncilConsult.recovery_catalog(scope).get_tool_definitions()]
 
+        if darwin_recording is not None:
+            opening = darwin_recording.opening
+        else:
+            opening = receipts.opened if receipts else opening_preview
+        swarm_scope = (opening or {}).get("swarm_scope")
         darwin_swarm = None
-        if darwin_recording is not None and (scope := darwin_recording.opening.get("swarm_scope")) is not None:
+        if darwin_recording is not None and swarm_scope is not None:
             from wairu.sessions.darwin_swarm import DarwinSwarm
 
             dispatcher = ToolDispatcher(llmcore, session_id, provider=provider, model=model, tools=tools,
                                         tool_allow=persona_tool_allow, coding_loop=True)
             source = await _bind_headless_swarm(
-                registry, dispatcher, provider, model, scope, darwin_recording.writer.journal,
+                registry, dispatcher, provider, model, swarm_scope, darwin_recording.writer.journal,
                 runtime, worker_capture, stream,
             )
             if worker_capture is not None and source.plugin.buffered_worker_store() is None:
                 raise ValueError("Worker tracing requires a persistent session store with native feedback recording.")
             darwin_swarm = DarwinSwarm(source, FlyDarwinRoute.from_extra(darwin_recording.opening),
-                                      show_default_route="worker_default" in scope)
+                                      show_default_route="worker_default" in swarm_scope)
             [definition] = source.get_tool_definitions()
             tools = [*tools, definition]
 
         # W3: catalog the loaded tools ([wairu.grimoire.tool_policy] applied
         # before rune creation) so both engines enforce the same policy.
-        rune_catalog = _build_rune_catalog(runtime, grimoire_config or {}, tools)
+        # Archived roles refer to canonical plugin runes. Keep the earlier
+        # catalog for recorded turns that were opened without role grants.
+        rune_catalog = _build_rune_catalog(
+            runtime, grimoire_config or {}, tools,
+            plugin_names=bool(swarm_scope and swarm_scope.get("worker_role_bindings")),
+        )
 
         # A Darwin setup failure can fall through to Lite. Once the cycle
         # runs, its outcome ends the turn because tools may have executed.
@@ -2199,7 +2209,6 @@ async def _run_headless(
         try:
             if council_source is not None:
                 dispatcher.add_source(council_source)
-            swarm_scope = receipts.opened.get("swarm_scope") if receipts else (opening_preview or {}).get("swarm_scope")
             if swarm_scope:
                 swarm_source = await _bind_headless_swarm(
                     registry, dispatcher, provider, model, swarm_scope,
@@ -2666,7 +2675,7 @@ def _resolve_persona_tool_allow(early_config: Optional[dict[str, Any]]) -> Optio
 
 
 def _build_rune_catalog(
-    runtime: Any, grimoire_config: dict[str, Any], tools: list[Any]
+    runtime: Any, grimoire_config: dict[str, Any], tools: list[Any], *, plugin_names: bool = False,
 ) -> Optional[Any]:
     """Catalog the headless toolset through the RuneCatalog (W3).
 
@@ -2685,7 +2694,18 @@ def _build_rune_catalog(
             overwrite=bool(grimoire_config.get("overwrite_plugin_runes", True)),
             register_runes=grimoire_config.get("register_plugin_tools", True) is not False,
         )
-        if tools:
+        if plugin_names:
+            from itertools import groupby
+
+            from wairu.plugins.base import WairuPlugin
+
+            def origin(definition):
+                plugin = getattr(definition.handler, "__self__", None)
+                return (plugin.name, plugin.version) if isinstance(plugin, WairuPlugin) else ("wairu", "1.0.0")
+
+            for (name, version), entries in groupby(tools, key=origin):
+                catalog.register_plugin(name, entries, version=version)
+        elif tools:
             catalog.register_plugin("wairu", tools)
         return catalog
     except Exception as e:

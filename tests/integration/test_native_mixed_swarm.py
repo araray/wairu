@@ -117,6 +117,7 @@ class MixedSwarm(Script):
             assert "patch_file" not in tools
             if self.expected_roles:
                 assert REVIEW_INSTRUCTION in raw and WRITER_INSTRUCTION not in raw
+                assert tools == {"read_file_lines"}
             if feedback := fixture.native_feedback(messages, "origin-read"):
                 assert "state=pending" in feedback[-1][1]
                 return "Verified unchanged origin. GOAL_COMPLETE"
@@ -160,22 +161,23 @@ def create_headless_roles(pack):
     from grimoire.personas import PersonaDraft
     from grimoire.store.repo import GrimoireRepo
 
-    from wairu.sessions.swarm_roles import REVIEW, WORKTREE_ROLE
+    from wairu.sessions.swarm_roles import SCOPED_REVIEW, WORKTREE_ROLE
 
     pack.mkdir()
     repo = GrimoireRepo.load(pack)
     for role_id, output, effects, text in (
-        ("roles/native-reviewer", REVIEW, ["read_fs"], REVIEW_INSTRUCTION),
+        ("roles/native-reviewer", SCOPED_REVIEW, ["read_fs"], REVIEW_INSTRUCTION),
         ("roles/native-writer", WORKTREE_ROLE, ["read_fs", "write_fs"], WRITER_INSTRUCTION),
     ):
         repo.write_spell(Spell(
             id=role_id, name=role_id, version="1.0.0",
+            requires_runes=["wairu/plugins/files/read_file_lines"] if output == SCOPED_REVIEW else [],
             attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": output, "effects": effects}},
             raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content=text)],
         ))
     persona = Grimoire(pack).persona_catalog().publish_persona(PersonaDraft.model_validate({
         "display_name": "Independent evidence reviewer",
-        "modes": [{"purpose": "swarm_worker", "role_id": "roles/native-reviewer", "output": REVIEW}],
+        "modes": [{"purpose": "swarm_worker", "role_id": "roles/native-reviewer", "output": SCOPED_REVIEW}],
     }), operation_id="native-test-reviewer")
     return [f"persona:{persona.persona_id}", "roles/native-writer"]
 
