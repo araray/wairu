@@ -952,7 +952,7 @@ class BudgetLedger:
 
         generation = generation_fingerprint(generation_id)
         staged = False
-        with self.journal.transaction(write=True) as db:
+        with self.journal.write_receipts() as db:
             row = self._dispatched_attempt(db, budget, owner, attempt)
             quote = json.loads(row["quote"])
             if quote.get("charge_basis") != OPENROUTER_MANAGED_BILLING:
@@ -1192,7 +1192,7 @@ class BudgetLedger:
             return report, None
 
     def finish(self, budget, owner, attempt, usage, model, *, charge=None, write_timeout=None, allow_cancelled=False):
-        with self.journal.transaction(write=True, timeout=write_timeout) as db:
+        with self.journal.write_receipts(timeout=write_timeout, reuse_with_timeout=True) as db:
             row = self._dispatched_attempt(db, budget, owner, attempt)
             q = json.loads(row["quote"])
             record, amount = {"usage": usage, "model": model}, None

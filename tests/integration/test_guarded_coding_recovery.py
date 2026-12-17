@@ -1922,6 +1922,49 @@ def test_pool_preview_distinguishes_the_native_input_cap_from_the_quote(tmp_path
         assert harness.requests == inspected_requests and cli("budget", "show", budget, "--attempts") == before
 
 
+def test_guarded_coding_settles_with_the_retained_writer_before_applying_an_edit(tmp_path):
+    with guarded_coding(tmp_path, "kimi", "moonshot-v1-8k") as harness:
+        budget = harness.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        script = '''
+import sqlite3
+from unittest.mock import patch
+
+from wairu.cli.main import main
+from wairu.sessions.spending import BudgetLedger
+
+finish = BudgetLedger.finish
+
+def require_existing_writer(self, *args, **kwargs):
+    acquire = self.journal._acquire_write_transaction
+
+    def busy_on_open(*options, connection=None, **settings):
+        if connection is None:
+            raise sqlite3.OperationalError("Fixture prevents a fresh journal writer after dispatch")
+        return acquire(*options, connection=connection, **settings)
+
+    with patch.object(self.journal, "_acquire_write_transaction", busy_on_open):
+        return finish(self, *args, **kwargs)
+
+BudgetLedger.finish = require_existing_writer
+main()
+'''
+        command = [*harness.exe[:2], script, *harness.exe[3:], "--engine", "lite", "--record-turn", "--budget", budget,
+                   "--model", "kimi:moonshot-v1-8k", "--allowed-tools", "edit_file", "--output-format", "json",
+                   "-p", "Change the fixture answer to one."]
+        completed = subprocess.run(command, cwd=tmp_path, env=harness.env, capture_output=True, text=True, timeout=90)
+        assert completed.returncode == 0, (completed.stdout, completed.stderr)
+        result = json.loads(completed.stdout)
+        assert result["response"] == "Updated the fixture." and harness.source.read_text() == harness.updated
+        assert len(harness.calls) == 2
+        settled = harness.cli("budget", "show", budget, "--attempts")["attempts"]
+        assert len(settled) == 2 and all(row["state"] == "settled" for row in settled)
+        events = harness.cli("turn", "show", result["turn_id"], "--events")
+        kinds = [row["kind"] for row in events]
+        assert kinds.count("effect.started") == 1 and kinds.index("attempt.settled") < kinds.index("effect.started")
+        assert harness.cli("--resume-turn", result["turn_id"], "--output-format", "json") == result
+        assert len(harness.calls) == 2
+
+
 def test_capped_pool_compacts_a_settled_opening_before_dispatch(tmp_path, monkeypatch):
     from tests.integration import test_interactive_handoff as history_fixture
     from wairu.sessions.coding_handoff import CATEGORY

@@ -368,12 +368,13 @@ class SessionJournal:
                     if cancelled:
                         raise cancelled
 
-    def write_receipts(self, *, timeout: float | None = None) -> AbstractContextManager[sqlite3.Connection]:
-        """Commit internal receipts that leave the connection settings intact."""
+    def write_receipts(
+        self, *, timeout: float | None = None, reuse_with_timeout: bool = False,
+    ) -> AbstractContextManager[sqlite3.Connection]:
+        """Commit internal receipts, with opt-in writer reuse for fixed acquisition waits."""
         scopes = _retained_wals.get()
-        if timeout is None and scopes is not None and self.path.absolute() in scopes:
-            return self.transaction(write=True, _reuse_writer=True)
-        return self.transaction(write=True, timeout=timeout)
+        reuse = (timeout is None or reuse_with_timeout) and scopes is not None and self.path.absolute() in scopes
+        return self.transaction(write=True, timeout=timeout, _reuse_writer=reuse)
 
     @contextmanager
     def transaction(
@@ -393,7 +394,7 @@ class SessionJournal:
                 initially_empty = metadata.st_size == 0
                 scopes = _retained_wals.get()
                 retention = scopes.get(self.path.absolute()) if scopes is not None else None
-                writer_scope = retention if _reuse_writer and default_caller else None
+                writer_scope = retention if _reuse_writer else None
                 identity = (metadata.st_dev, metadata.st_ino)
                 db = self._acquire_write_transaction(
                     timeout, default_caller=default_caller, max_wait=max_wait, initially_empty=initially_empty,

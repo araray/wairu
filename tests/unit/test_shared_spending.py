@@ -303,6 +303,77 @@ async def test_confirmed_settlement_wait_survives_a_journal_reopen(tmp_path, mon
     assert store.attempt_state(legacy, "seat", "attempt") == "started"
 
 
+@pytest.mark.parametrize("managed", [False, True], ids=["native", "managed-openrouter"])
+@pytest.mark.parametrize("settlement_wait", [None, 15], ids=["journal-timeout", "budget-timeout"])
+async def test_accounting_can_settle_when_only_the_retained_writer_is_available(
+    tmp_path, monkeypatch, managed, settlement_wait,
+):
+    from decimal import Decimal
+
+    from llmcore.providers.openrouter_generation import OpenRouterGenerationUsage
+    from llmcore.providers.openrouter_spending import OpenRouterTextQuote
+
+    from wairu.sessions.journal import JournalWriter
+
+    store = ledger(tmp_path)
+    budget = store.create(100, 5, settlement_wait_seconds=settlement_wait)
+    guard = store.bind(budget, "seat")
+    quote = Quote()
+    generation = "gen-settlement-test"
+    if managed:
+        quote = OpenRouterTextQuote(provider="openrouter", configured_instance="router", model="fixture/model",
+                                   price_revision="a" * 64, input_limit=10, output_limit=5, input_nusd=2,
+                                   output_nusd=3, endpoint="fixture/fp4", serving_provider="Fixture FP4")
+    await guard.admit("attempt", quote)
+
+    writer = JournalWriter(store.journal, "workspace", "owner", "coding")
+    acquire = store.journal._acquire_write_transaction
+    used = []
+
+    def require_warm_writer(timeout, *, connection=None, **kwargs):
+        if connection is None:
+            raise sqlite3.OperationalError("Fixture prevents a fresh journal writer after dispatch")
+        db = acquire(timeout, connection=connection, **kwargs)
+        assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
+        used.append((db, timeout, kwargs["default_caller"]))
+        return db
+
+    usage = {"prompt_tokens": 2, "completion_tokens": 1}
+    options = {"usage": usage, "model": quote.model}
+    with writer.claim():
+        async with store.journal.retain_wal():
+            await writer.record("request", "attempt.started", {})
+            with monkeypatch.context() as fault:
+                fault.setattr(store.journal, "_acquire_write_transaction", require_warm_writer)
+                if managed:
+                    await guard.bind_openrouter_generation("attempt", generation)
+                    charge = OpenRouterGenerationUsage(
+                        generation_id=generation, model=quote.model, provider_name=quote.serving_provider,
+                        total_cost_usd=Decimal("0.000000007"), native_prompt_tokens=2, native_completion_tokens=1,
+                        is_byok=False, cancelled=False,
+                    )
+                    options = {"usage": None, "model": None, "charge": charge}
+                await guard.finish("attempt", **options)
+                await guard.finish("attempt", **options)
+                await writer.record("reply", "attempt.settled", {})
+    assert len(used) == (4 if managed else 3)
+    retained = used[0][0]
+    assert all(db is retained for db, _, _ in used)
+    for _, timeout, default_caller in used[-3:-1]:
+        assert default_caller is (settlement_wait is None)
+        if settlement_wait is not None:
+            assert timeout == settlement_wait
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        retained.execute("SELECT 1")
+    recovered = ledger(tmp_path)
+    status = recovered.status(budget, attempts=True)
+    [settlement] = status["attempts"]
+    assert status["settled"] == 7 and status["held"] == 0
+    assert settlement["state"] == "settled" and settlement["receipt"]["usage"] == usage
+    if managed:
+        assert recovered.openrouter_attempt(budget, "attempt")[1] is None
+
+
 def test_receipt_idempotence_scope_and_overrun(tmp_path):
     s = ledger(tmp_path)
     b = s.create(100, 5)
