@@ -1369,7 +1369,11 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
             with ThreadPoolExecutor(max_workers=1) as executor:
                 coordinator = executor.submit(cli, *command, *tracing, cut="before_seal", status=-signal.SIGKILL)
                 try:
-                    assert script.entered.wait(15)
+                    # The subprocess deadline already covers cold startup.
+                    while not script.entered.wait(0.1):
+                        if coordinator.done():
+                            coordinator.result()
+                            pytest.fail("The workflow exited before its first verified Council request.")
                     [live, *live_trace] = cli("workflow", "watch", run, "--step", "vote", "--recorded-captures",
                                               "--once", "--json", json_lines=True)
                     [voting] = live["steps"]
