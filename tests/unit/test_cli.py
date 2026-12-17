@@ -28,6 +28,22 @@ class TestCLIBasic:
         assert result.exit_code == 0
         assert __version__ in result.stdout
 
+    def test_turn_list_keeps_json_when_the_diagnostic_log_is_unavailable(self, tmp_path, monkeypatch):
+        data = tmp_path / "data"
+        logs = data / "wairu" / "logs"
+        logs.parent.mkdir(parents=True)
+        logs.write_text("existing file", encoding="utf-8")
+        monkeypatch.setenv("XDG_DATA_HOME", str(data))
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.delenv("WAIRU_CONFIG", raising=False)
+
+        result = runner.invoke(app, ["turn", "list"])
+
+        assert result.exit_code == 0, result.output
+        assert result.stdout.strip() == "[]"
+        assert "could not open the Wairu diagnostic log" in result.stderr
+        assert logs.read_text(encoding="utf-8") == "existing file"
+
     def test_help_flag(self):
         """Test --help flag displays help."""
         result = runner.invoke(app, ["--help"])

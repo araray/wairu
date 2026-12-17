@@ -145,10 +145,10 @@ def configure_logging(
     """
     Configure logging based on CLI flags and config file.
 
-    All log messages are written to ``wairu/logs/wairu.log`` under the
-    effective XDG data home. Console output is
-    suppressed by default; ``--verbose`` adds INFO-level console
-    output and ``--debug`` adds DEBUG-level.
+    Diagnostic logs go to ``wairu/logs/wairu.log`` under the effective
+    XDG data home. If that file cannot be opened, stderr reports the
+    failure and the command continues. ``--verbose`` adds INFO-level
+    console logging and ``--debug`` adds DEBUG-level console logging.
 
     Priority (highest to lowest):
     1. --debug flag (DEBUG level)
@@ -180,15 +180,19 @@ def configure_logging(
         if isinstance(level_str, str):
             level = level_names.get(level_str.upper(), level)
 
-    # ── File handler (always active) ─────────────────────────────
-    log_dir = get_user_data_dir() / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_file = log_dir / "wairu.log"
-
-    file_fmt = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-    file_handler = logging.FileHandler(log_file, encoding="utf-8")
-    file_handler.setLevel(logging.DEBUG)  # capture everything to file
-    file_handler.setFormatter(logging.Formatter(file_fmt))
+    log_file = get_user_data_dir() / "logs" / "wairu.log"
+    file_handler: logging.Handler
+    try:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    except OSError as exc:
+        file_handler = logging.NullHandler()
+        detail = exc.strerror or str(exc)
+        typer.echo(f"Warning: could not open the Wairu diagnostic log at {log_file}. {detail}", err=True)
+    else:
+        file_fmt = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+        file_handler.setLevel(logging.DEBUG)
+        file_handler.setFormatter(logging.Formatter(file_fmt))
 
     # ── Root logger: file only by default ────────────────────────
     root = logging.getLogger()
