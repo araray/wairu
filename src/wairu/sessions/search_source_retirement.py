@@ -72,7 +72,7 @@ def _retire_hit(hit, released, root, edits):
             "repeat_search": True}, superseded
 
 
-def search_retirements(turn, messages, current):
+def search_retirements(turn, messages, current, *, positions=None):
     """Bind released rows to verified native excerpts and later approved edits."""
     root, retired = Path(saved_text_root(turn)), {}
     for message, _, step, call in covered_tool_results(turn, messages, "search_code"):
@@ -85,6 +85,8 @@ def search_retirements(turn, messages, current):
         if message.content != projection and message.content != _saved_feedback(execution):
             continue
         read_at = turn.result_sequences[key]
+        if positions is not None and (read_at := positions.get(read_at)) is None:
+            continue
         later = {path: edit for path, edit in current.items() if edit[1] > read_at}
         if not later:
             continue

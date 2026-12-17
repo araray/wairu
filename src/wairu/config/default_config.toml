@@ -562,6 +562,7 @@ warn_usd = 0.0
 # retire_recent_sources = true  # replace superseded numbered results still in native Lite history
 # retire_whole_file_sources = true  # extend enabled source retirement to native read_file results
 # retire_search_sources = true  # extend enabled source retirement to verified native search_code results
+# retire_summary_sources = true  # refresh superseded native citations in attached model summaries
 # interactive_tokenizer = "provider"  # count active-turn continuations on a pinned serving route
 # interactive_tokenizer_timeout_ms = 5000  # total time for one active-turn comparison
 # interactive_tokenizer_offload_feedback = true  # use saved tool output at the serving limit

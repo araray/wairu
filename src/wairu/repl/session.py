@@ -1763,7 +1763,8 @@ class REPLSession:
                         "interactive_tokenizer_offload_feedback", "interactive_retire_stale_sources",
                         "keep_recent"} if frozen_interactive_compaction else set()
             if frozen_recent_source_policy:
-                admitted.update({"retire_recent_sources", "retire_whole_file_sources", "retire_search_sources"})
+                admitted.update({"retire_recent_sources", "retire_whole_file_sources", "retire_search_sources",
+                                 "retire_summary_sources"})
             if frozen_context_retry_limit:
                 admitted.add("max_context_retries")
             other = {key: value for key, value in compaction.items() if key not in admitted}
@@ -2340,6 +2341,11 @@ class REPLSession:
                 recent = recent_source_retirement_enabled(settings, self._llmcore)
                 context_options["retire_recent_sources"] = recent
                 context_options.update(source_history_options(settings, recent, rolling, self._llmcore))
+                summary_retirement = (settings or {}).get("retire_summary_sources", True)
+                if type(summary_retirement) is not bool:
+                    raise ValueError("wairu.compaction.retire_summary_sources must be a boolean")
+                if summary_retirement:
+                    context_options["summary_source_history"] = True
             from wairu.sessions.context_retry_evidence import direct_input_window_from_config
 
             direct_input_window = not self.recorded_pool_name and direct_input_window_from_config(

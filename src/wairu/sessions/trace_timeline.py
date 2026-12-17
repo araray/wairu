@@ -392,6 +392,11 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                            if seq < tail and previous["kind"] == "tool.result" and first <= previous.get("step", -1) < step}
                 if valid_recent_source_retirement(retired, allowed, allowed):
                     entry[field] = retired
+        if kind == "attempt.started" and (summary := body.get("summary_source_retirement")):
+            from wairu.sessions.summary_source_retirement import valid_summary_retirement
+
+            if valid_summary_retirement(summary):
+                entry["summary_source_retirement"] = {key: summary[key] for key in ("entries", "read_positions", "edit_positions")}
         if kind == "check.finish" and type(source := body.get("result_sequence")) is int and (
             source < tail and entries.get(source, {}).get("kind") == "tool.result"
         ):
@@ -1390,6 +1395,8 @@ def format_timeline_entry(entry):
         lines.append(f"  Superseded recent source · {retired['pages']} pages")
     if retired := entry.get("staged_source_retirement"):
         lines.append(f"  Superseded source in current tool feedback · {retired['pages']} pages")
+    if retired := entry.get("summary_source_retirement"):
+        lines.append(f"  Superseded summary evidence · {retired['entries']} advisory entries")
     lines.extend(f"  {line}" for line in provider_diagnostic_lines(entry.get("provider_diagnostics")))
     if message := COMPLETION_ISSUES.get(entry.get("completion_issue")):
         lines.append(f"  {message}")

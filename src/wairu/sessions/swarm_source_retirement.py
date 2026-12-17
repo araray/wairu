@@ -70,7 +70,7 @@ def source_history_options(settings, recent, rolling, client=None):
     return options
 
 
-def whole_file_retirements(turn, messages, current):
+def whole_file_retirements(turn, messages, current, *, positions=None):
     """Bind superseded plain text to its canonical native read and later edit."""
     from wairu.sessions.saved_text_reads import covered_tool_results, matches_saved_file_feedback
 
@@ -82,6 +82,8 @@ def whole_file_retirements(turn, messages, current):
         if execution.get("local_text_read") is not True or not (source := execution.get("local_text_observation")):
             continue
         read_at = turn.result_sequences[key]
+        if positions is not None and (read_at := positions.get(read_at)) is None:
+            continue
         path = root / source["path"]
         if (replacement := retire_whole_file_source(path, source["revision"], read_at, current)) and (
             matches_saved_file_feedback(turn, step, call["id"], execution, message.content)
@@ -102,12 +104,6 @@ def recent_source_projections(turn, messages, options, current, *, whole_files=N
     """Replace only native reads matched to an executed result from this turn."""
     from llmcore.context import ToolResultProjection, history_handoff_digest
 
-    from wairu.sessions.saved_text_reads import (
-        _matches_compacted_page,
-        _saved_feedback,
-        covered_tool_results,
-    )
-
     excluded = {message.id for message in options.get("extra_messages") or ()}
     for key in ("history_handoff", "active_history_handoff"):
         if handoff := options.get(key):
@@ -115,22 +111,9 @@ def recent_source_projections(turn, messages, options, current, *, whole_files=N
     excluded.update(options.get("required_tool_result_ids") or ())
     projections, reads, edits = [], set(), set()
     pages = 0
-    for message, _, step, call in covered_tool_results(turn, messages, "read_file_lines", "read_file_ranges"):
+    for message, tool, read_at in native_numbered_feedback(turn, messages):
         if message.id in excluded:
             continue
-        key = turn.call_key(step, call["id"])
-        saved = turn.results.get(key, {})
-        execution = saved.get("result", {})
-        tool = call["name"]
-        native_marker = "file_page" if tool == "read_file_lines" else "compact_range_feedback"
-        if (saved.get("executed") is not True or execution.get("success") is not True
-                or execution.get("tool_name") != tool or execution.get(native_marker) is not True):
-            continue
-        if message.content != _saved_feedback(execution) and not _matches_compacted_page(
-            turn, step + 1, call["id"], execution, message.content,
-        ):
-            continue
-        read_at = turn.result_sequences[key]
         later_edits = {path: edit for path, edit in current.items() if edit[1] > read_at}
         payload, retired = retire_native_read_payload(tool, _object(message.content), later_edits, live_cursor=True)
         if retired:
@@ -162,6 +145,23 @@ def recent_source_projections(turn, messages, options, current, *, whole_files=N
             pages += len(superseded)
     proof = {"read_results": sorted(reads), "edit_results": sorted(edits), "pages": pages} if projections else None
     return tuple(projections), proof
+
+
+def native_numbered_feedback(turn, messages):
+    from wairu.sessions.saved_text_reads import _matches_compacted_page, _saved_feedback, covered_tool_results
+
+    for message, _, step, call in covered_tool_results(turn, messages, "read_file_lines", "read_file_ranges"):
+        key = turn.call_key(step, call["id"])
+        saved = turn.results.get(key, {})
+        execution = saved.get("result", {})
+        tool = call["name"]
+        marker = "file_page" if tool == "read_file_lines" else "compact_range_feedback"
+        if (saved.get("executed") is True and execution.get("success") is True
+                and execution.get("tool_name") == tool and execution.get(marker) is True
+                and (message.content == _saved_feedback(execution) or _matches_compacted_page(
+                    turn, step + 1, call["id"], execution, message.content,
+                ))):
+            yield message, tool, turn.result_sequences[key]
 
 
 def _object(text):

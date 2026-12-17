@@ -4,6 +4,8 @@ import asyncio
 import inspect
 import json
 import multiprocessing
+import sys
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -14,10 +16,188 @@ from tests.integration.test_shared_spending import create
 from tests.integration.test_shared_spending import routes as sdk_routes
 from wairu.sessions.coding_handoff import CATEGORY, REVIEW_CATEGORY, REVIEW_READY
 from wairu.sessions.handoff_summary import QUERY
-from wairu.sessions.journal import JournalWriter, contract_digest
+from wairu.sessions.journal import JournalWriter, contract_digest, default_journal
 from wairu.sessions.swarm_scheduling import RouteScheduler
 
 routes = sdk_routes
+
+
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+@pytest.mark.parametrize(("reader", "interrupt"), [("numbered", False), ("search", False), ("numbered", True)])
+def test_attached_summary_retires_verified_citations_across_recorded_turns(routes, monkeypatch, reader, interrupt):
+    from benchmarks import replacement as fixture
+    from wairu.cli.main import app
+    from wairu.repl import session as repl
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_ancestry import inspect_ancestry
+    from wairu.sessions.trace_timeline import inspect_timeline
+
+    if reader == "search":
+        pytest.importorskip("semantiscan")
+    if interrupt and "fork" not in multiprocessing.get_all_start_methods():
+        pytest.skip("requires POSIX process exit")
+    config, calls = routes
+    root = config.parent
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(Path(sys.prefix) / "share/tiktoken"))
+    old, new, sibling = "ORIGINAL_RULE = 41", "UPDATED_RULE = 42", "UNCHANGED_RULE = 7"
+    board = root / "board.py"
+    board.write_text(old + "\n")
+    (root / "sibling.py").write_text(sibling + "\n")
+    (root / "bulk.py").write_text("retained_padding = 1000\n" * 80)
+    with config.open("a") as stream:
+        stream.write('\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="lexical"\n'
+                     '\n[wairu.compaction]\nsummary_route="deepseek:deepseek-fixture"\n')
+    traces = root / "traces"
+    traces.mkdir()
+    scope = ["--config", str(config)]
+    run = [*scope, "run", "--engine", "lite", "--no-tui", "--record-turns", "--session", "owner",
+           "--provider", "deepseek", "--model", "deepseek-fixture", "--trace-dir", str(traces), "--trace-context"]
+    prepare = "Inspect the two rule files and keep this instruction verbatim."
+    recent = "Keep this separate recent request."
+    change = "Apply the approved rule change."
+    followup = "Continue in a fresh turn from the reviewed evidence."
+    restore = "Restore the original rule exactly."
+    reread = "Continue after the restoration."
+    answer = "The workspace turn settled."
+    phase, prompts, original_handoff, observed_summaries = "read", iter(()), None, []
+
+    class Prompts:
+        def __init__(self, **kwargs):
+            pass
+
+        async def prompt_async(self, label):
+            return next(prompts)
+
+    def proposal(name, call_id, arguments):
+        return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+    async def respond(payload, message):
+        messages = payload["messages"]
+        query = messages[-1]["content"]
+        if fixture.TITLE in query:
+            return {**message, "content": "Rule review"}
+        if phase == "read" and prepare in query:
+            observed = (proposal("search_code", "observed", {"query": "ORIGINAL_RULE", "top_k": 1}) if reader == "search"
+                        else proposal("read_file_lines", "observed", {"path": "board.py", "limit": 1}))
+            return {**message, "content": None, "tool_calls": [
+                observed, proposal("read_file_lines", "unchanged", {"path": "sibling.py", "limit": 1}),
+                proposal("read_file_lines", "bulk", {"path": "bulk.py", "limit": 80}),
+            ]}
+        if phase == "summarize":
+            assert QUERY in query
+            excerpt_rows = [json.loads(line) for line in query.splitlines() if line.startswith('{"source":')]
+            old_quote = old.split()[0] if reader == "search" else old
+            [observed] = [row for row in excerpt_rows if row["role"] == "tool" and old_quote in json.dumps(row)]
+            [unchanged] = [row for row in excerpt_rows if row["role"] == "tool" and sibling in json.dumps(row)]
+            return {**message, "content": json.dumps({"entries": [
+                {"kind": "decision", "text": f"Use {old} as the governing rule.",
+                 "citations": [{"source": observed["source"], "quote": old_quote}]},
+                {"kind": "decision", "text": f"Keep the independent {sibling}.",
+                 "citations": [{"source": unchanged["source"], "quote": sibling}]},
+            ]})}
+        if phase in {"change", "followup", "restore", "reread"}:
+            [handoff] = [m["content"] for m in messages if isinstance(m.get("content"), str)
+                         and m["content"].startswith("Owner-reviewed handoff")]
+            observed_summaries.append(handoff)
+            if change in query or restore in query:
+                assert (old in handoff) is (phase == "change")
+                before, after = (old, new) if phase == "change" else (new, old)
+                return {**message, "content": None, "tool_calls": [
+                    proposal("patch_file", "patch", {"path": "board.py", "old_string": before, "new_string": after}),
+                ]}
+            if phase in {"change", "followup"}:
+                assert old not in handoff and '"superseded_source":true' in handoff
+            else:
+                assert handoff == original_handoff
+            assert sibling in handoff and prepare in handoff
+        return {**message, "content": answer}
+
+    calls.scripted_reply = respond
+    monkeypatch.setattr(repl, "PromptSession", Prompts)
+
+    def run_turn(*inputs, arguments=run):
+        nonlocal prompts
+        prompts = iter((*inputs, "/quit"))
+        result = CliRunner().invoke(app, arguments)
+        assert result.exit_code == 0 and answer in result.output, (result.output, result.exception, observed_summaries[-2:])
+
+    run_turn(prepare, recent)
+    source = _command([*scope, "turn", "list"])[0]["id"]
+    command = [*scope, "turn", "handoff", source, "--session", "owner", "--keep-recent", "2"]
+    phase = "summarize"
+    published = _command([*command, "--summarize"])
+    assert published["summary"]["projection"] == "model", published["summary"]
+    original_handoff = published["text"]
+    _command([*command, "--commit", published["proposal"]])
+
+    phase = "change"
+    if interrupt:
+        from os import _exit
+
+        initial_traces = root / "initial-traces"
+        initial_traces.mkdir()
+        initial_run = [*run]
+        initial_run[initial_run.index("--trace-dir") + 1] = str(initial_traces)
+
+        def cut_after_edit():
+            add = CodingReceipts.add
+
+            async def stop(self, kind, *args, **body):
+                await add(self, kind, *args, **body)
+                if kind == "tool.result" and body.get("result", {}).get("tool_name") == "patch_file":
+                    _exit(74)
+
+            CodingReceipts.add = stop
+            run_turn(change, "y", arguments=initial_run)
+
+        child = multiprocessing.get_context("fork").Process(target=cut_after_edit)
+        child.start()
+        child.join(45)
+        if child.is_alive():
+            child.terminate()
+            child.join(10)
+            pytest.fail("The host never reached the recorded edit")
+        assert child.exitcode == 74 and board.read_text() == new + "\n"
+        changed_id = _command([*scope, "turn", "list"])[0]["id"]
+        run_turn(arguments=[*run, "--resume-turn", changed_id])
+    else:
+        run_turn(change, "y")
+    changed_id = _command([*scope, "turn", "list"])[0]["id"]
+    phase = "followup"
+    run_turn(followup)
+    replay_id = _command([*scope, "turn", "list"])[0]["id"]
+    assert board.read_text() == new + "\n"
+    assert observed_summaries[-1] == observed_summaries[-2] != original_handoff
+    if not interrupt:
+        assert observed_summaries[0] == original_handoff
+    phase = "restore"
+    run_turn(restore, "y")
+    phase = "reread"
+    run_turn(reread)
+    assert board.read_text() == old + "\n"
+
+    evidence = []
+    journal = default_journal()
+    for turn_id, step in ((changed_id, 1), (replay_id, 0)):
+        [path] = traces.glob(f"{turn_id}-*.jsonl")
+        timeline = inspect_timeline([path], journal=journal, workspace=str(root))
+        [event] = [row for row in timeline["events"] if row["kind"] == "attempt.started" and row["step"] == step]
+        proof = event["summary_source_retirement"]
+        assert proof["entries"] == 1 and proof["edit_positions"][0] > proof["read_positions"][0]
+        evidence.append(proof)
+        trace = inspect_trace(path, include_context=True)
+        assert inspect_ancestry(trace, str(1 if interrupt else step + 1))["state"] == "matched_at_adapter_input"
+    assert evidence[0] == evidence[1]
+    from wairu.sessions.summary_source_retirement import verify_summary_receipts
+
+    record = CodingReceipts(journal, str(root), replay_id, parent="owner")
+    record.load()
+    [attempt] = [event["body"] for event in journal.replay(str(root), "coding", replay_id)
+                 if event["kind"] == "attempt.started"]
+    with journal.transaction() as db, pytest.raises(ValueError, match="missing its conversation receipts"):
+        verify_summary_receipts(db, record, {**attempt["summary_source_retirement"], "read_positions": [1]})
+    assert _command([*command, "--commit", published["proposal"]])["text"] == original_handoff
 
 
 @pytest.mark.parametrize(

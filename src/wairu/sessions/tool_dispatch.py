@@ -6099,11 +6099,20 @@ class ToolDispatcher:
                 prepared_options = self._project_feedback(prepared_options, feedback)
             original_handoff = prepared_options.get("history_handoff")
             original_active_handoff = prepared_options.get("active_history_handoff")
-            source_retirement = None
+            source_retirement = summary_retirement = None
             source_session = whole_files = searches = None
             source_revisions = staged_revisions
             retirement_key = None
             feedback_reuse = None
+            if original_handoff and receipts.opened.get("summary_source_history") is True and receipts.active_handoff:
+                from wairu.sessions.summary_source_retirement import refresh_attached_summary
+
+                source_session = await self._saved_source_session()
+                projected, summary_retirement = await asyncio.to_thread(
+                    refresh_attached_summary, receipts, source_session, original_handoff,
+                )
+                if summary_retirement:
+                    prepared_options = {**prepared_options, "history_handoff": projected}
             if (worker_turn and step and worker_turn.worker.checkout
                     and (receipts.opened.get("compaction") or {}).get("worktree_retire_stale_sources")):
                 retirement_key = "history_handoff"
@@ -6130,7 +6139,8 @@ class ToolDispatcher:
                     if source_revisions is None:
                         source_revisions = await asyncio.to_thread(coding_source_revisions, receipts, step)
                     if source_revisions:
-                        source_session = await self._saved_source_session()
+                        if source_session is None:
+                            source_session = await self._saved_source_session()
                         if scan_plain:
                             whole_files = await asyncio.to_thread(
                                 whole_file_retirements, receipts, source_session.messages, source_revisions,
@@ -6231,7 +6241,9 @@ class ToolDispatcher:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "feedback_reuse": feedback_reuse})
             if replay_basis is not None and source_retirement:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "source_retirement": source_retirement})
-            if (recent_source_retirement or staged_source_retirement) and replay_basis is None:
+            if replay_basis is not None and summary_retirement:
+                replay_basis["input"] = contract_digest({"input": replay_basis["input"], "summary_retirement": summary_retirement})
+            if (recent_source_retirement or staged_source_retirement or summary_retirement) and replay_basis is None:
                 raise UnsettledTurn("contract_changed", "Source retirement requires a replayable request")
             if pool_input_limit:
                 if replay_basis is None:
@@ -6305,7 +6317,7 @@ class ToolDispatcher:
                     )
                 else:
                     ancestry = await asyncio.to_thread(self._recorder.capture_ancestry, receipts)
-                retired_history = source_retirement if retirement_key == "history_handoff" else None
+                retired_history = summary_retirement or (source_retirement if retirement_key == "history_handoff" else None)
                 if feedback_reuse or retired_history:
                     binding = self._recorder.bind_handoff_projection(
                         local_ancestry or ancestry, prepared_options["history_handoff"],
@@ -6367,6 +6379,7 @@ class ToolDispatcher:
                        if (inherited_cut := receipts.retained_context_handoff_sequence) else {}),
                     **({"handoff_feedback_reuse": feedback_reuse} if feedback_reuse else {}),
                     **({"handoff_source_retirement": source_retirement} if source_retirement else {}),
+                    **({"summary_source_retirement": summary_retirement} if summary_retirement else {}),
                     **({"recent_source_retirement": recent_source_retirement} if recent_source_retirement else {}),
                     **({"staged_source_retirement": staged_source_retirement} if staged_source_retirement else {}),
                     **({"replay_pin": replay_pin, "replay_parts": parts} if replay_pin else {}),
