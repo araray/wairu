@@ -2047,7 +2047,8 @@ def test_worktree_worker_continues_when_it_reports_the_host_tool_limit(tmp_path,
     assert (origin / "source.txt").read_text() == "original\n"
 
 
-def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
+@pytest.mark.parametrize("recover_before_publication", [False, True])
+def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path, recover_before_publication):
     from benchmarks import replacement as fixture
 
     origin, writer = tmp_path / "origin", tmp_path / "writer"
@@ -2069,6 +2070,9 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
         pytest.skip("Requires the installed Wairu NEXT entry point")
     profile = tmp_path / "checks.toml"
     checker = "from pathlib import Path; assert Path('source.txt').read_text().splitlines()[0] == 'verified'"
+    check_runs = tmp_path / "verifier-runs"
+    if recover_before_publication:
+        checker += f"; Path({str(check_runs)!r}).open('a').write('verified\\n')"
     profile.write_text('version=1\n[[checks]]\nname="candidate"\ntimeout_seconds=10\n'
                        f'argv={json.dumps([sys.executable, "-B", "-c", checker])}\n')
 
@@ -2140,9 +2144,49 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
         board_show = ("swarm", "board", "show", board, "--parent", "operator")
         assignment = run("worktree", "create", str(writer), "--target", "main", "--owns", "source.txt",
                          "--verifier-profile", str(profile))["assignment"]
-        roster = run("spec", "swarm", "speckit", "--task", "T001", "--model", f"deepseek:{fixture.MODEL}",
-                     "--board", board, "--parent", "operator", "--worktree", f"T001={assignment}",
-                     "--draft-check", "T001=candidate")
+        command = ("spec", "swarm", "speckit", "--task", "T001", "--model", f"deepseek:{fixture.MODEL}",
+                   "--board", board, "--parent", "operator", "--worktree", f"T001={assignment}",
+                   "--draft-check", "T001=candidate")
+        if recover_before_publication:
+            host = """
+import json
+import os
+from pathlib import Path
+from wairu.cli.main import next_main
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+record = SwarmReceipts.record
+async def cut(self, command, kind, body, **kwargs):
+    if kind == 'member.result' and body['result'].get('verified_draft'):
+        Path('../retained-draft.json').write_text(json.dumps(body['result']))
+        os._exit(74)
+    return await record(self, command, kind, body, **kwargs)
+SwarmReceipts.record = cut
+next_main()
+"""
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-B", "-c", host, *flags[:2], *command], env, origin, 70,
+            )
+            assert not expired and code == 74 and not script.failures, (output, error, script.failures)
+            assert check_runs.read_text().splitlines() == ["verified"]
+            from wairu.sessions.journal import SessionJournal
+
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            [saved] = journal.streams(str(origin), "swarm")
+            batch = saved["id"]
+            configuration = config.read_text()
+            config.write_text(configuration.replace(f'api_key="{fixture.KEY}"', 'api_key=""'))
+            try:
+                recovery = run("swarm", "recovery", batch)
+                assert recovery["choices"][0]["action"] == "settle"
+                roster = run("swarm", "resume", batch, "--generation", "1", "--settle", "--at", str(recovery["through_seq"]))
+            finally:
+                config.write_text(configuration)
+            assert roster["state"] == "completed"
+            assert roster["members"][0]["result"] == json.loads((tmp_path / "retained-draft.json").read_text())
+            assert check_runs.read_text().splitlines() == ["verified"]
+        else:
+            roster = run(*command)
         assert roster["spec_board"]["tasks"][0]["revision"] == 1
         assert len(script.requests) == 3
         args = ("council", "run", "--spec-draft", f"{roster['batch_id']}/1@1",
@@ -2153,6 +2197,8 @@ def test_worktree_writer_keeps_batched_read_pages_in_a_verified_draft(tmp_path):
         assert info["task_id"] == "T001" and "diff" not in info and "assignment" not in info
         assert info["board"] == {"id": board, **roster["spec_board"]["tasks"][0]}
         assert len(script.requests) == 3
+        if recover_before_publication:
+            return
 
         original_spec = (spec / "spec.md").read_bytes()
         writer_bytes = (writer / "source.txt").read_bytes()
