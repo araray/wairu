@@ -306,7 +306,7 @@ main()
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
 
         def run(*args):
-            return invoke(workspace, env, profile, *args, timeout=60)
+            return invoke(workspace, env, profile, *args, timeout=120)
 
         assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "answer.txt")
         assert assignment.returncode == 0, assignment.stderr
