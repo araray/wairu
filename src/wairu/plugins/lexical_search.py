@@ -10,7 +10,7 @@ import os
 import re
 import stat
 from collections import Counter, deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from itertools import chain, groupby, islice
 from pathlib import Path
 from threading import Event
@@ -238,13 +238,16 @@ class SearchSkip(ValueError):
     """A file could not safely supply text matches."""
 
 
-def snapshot_text(path: Path, limit: int, stop: Event) -> bytes:
+def snapshot_text(path: Path, limit: int, stop: Event, *, reserve: Callable[[int], None] | None = None) -> bytes:
     with open_canonical_file(path) as stream:
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise SearchSkip("not_regular")
         if before.st_size > limit:
             raise SearchSkip("too_large")
+        if reserve is not None:
+            # Reserve the extra byte used to detect a file growing during this read.
+            reserve(before.st_size + 1)
         payload = stream.read(before.st_size + 1)
         if stop.is_set():
             raise asyncio.CancelledError

@@ -3116,6 +3116,31 @@ class ToolDispatcher:
                 and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
                 and all(tool.name != SAVED_TEXT_READ_TOOL for tool, _ in entries))
 
+    def _allows_summary_live_read(self, entries, root, name, path):
+        from wairu.plugins.workspace import resolve_workspace_path
+
+        tool, source = self._resolve_tool(name, entries)
+        if (tool is None or source is not None or tool.execution_target == "remote" or tool.requires_approval
+                or not self._tool_is_advertisable(tool)
+                or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
+            return False
+        if name == "search_code":
+            return (_is_builtin_code_tool(tool, name)
+                    and self._allows_summary_live_read(entries, root, "read_file_lines", path)
+                    and tool.handler.__self__.allows_saved_workspace_excerpt(root, path))
+        native = {
+            "read_file": _is_builtin_whole_file_reader,
+            "read_file_lines": _is_builtin_file_reader,
+            "read_file_ranges": _is_builtin_range_reader,
+        }
+        if not native[name](tool) or getattr(tool.handler.__self__, "worker_checkout", None) is not None:
+            return False
+        target = root / path
+        try:
+            return Path.cwd().resolve() == root and resolve_workspace_path(str(target), tool.handler.__self__.allowed_dirs) == target
+        except (OSError, RuntimeError, ValueError):
+            return False
+
     def _saved_text_reader(self, receipts, entries, *, archive=None):
         policy = receipts.coding_rolling_policy if receipts else None
         worker = isinstance(receipts, RecordedWorkerTurn) and (archive or worker_saved_text_enabled(receipts))
@@ -4820,6 +4845,9 @@ class ToolDispatcher:
                             ),
                             **({"text_reader": saved_reader} if saved_reader else {}),
                             mcp_reader=mcp_reader if any(tool.name == READ_MCP_OUTPUT for tool in llmcore_tools or ()) else None,
+                            summary_live_allowed=partial(
+                                self._allows_summary_live_read, tool_entries, Path(receipts.workspace),
+                            ) if receipts.opened.get("summary_live_limits") else None,
                         )
                         if measure_context:
                             details = await read_live_context(self._llmcore, self._session_id)
@@ -5731,6 +5759,7 @@ class ToolDispatcher:
         mcp_catalog_names: list[str] | None = None,
         mcp_catalog_blocked_names: list[str] | None = None,
         review_jobs=None, mcp_reader=None, text_reader=None, output_redraft=False, verifier_cache=None,
+        summary_live_allowed=None,
     ) -> Any:
         """Admit an exact request with its durable feedback projections."""
         if receipts.saved_answer_only:
@@ -6099,7 +6128,7 @@ class ToolDispatcher:
                 prepared_options = self._project_feedback(prepared_options, feedback)
             original_handoff = prepared_options.get("history_handoff")
             original_active_handoff = prepared_options.get("active_history_handoff")
-            source_retirement = summary_retirement = None
+            source_retirement = summary_retirement = summary_snapshot = None
             source_session = whole_files = searches = None
             source_revisions = staged_revisions
             retirement_key = None
@@ -6108,8 +6137,11 @@ class ToolDispatcher:
                 from wairu.sessions.summary_source_retirement import refresh_attached_summary
 
                 source_session = await self._saved_source_session()
-                projected, summary_retirement = await asyncio.to_thread(
+                previous_summary = receipts.provider_attempt
+                projected, summary_retirement, summary_snapshot = await asyncio.to_thread(
                     refresh_attached_summary, receipts, source_session, original_handoff,
+                    allowed=summary_live_allowed,
+                    previous=previous_summary if previous_summary and previous_summary["step"] == step else None,
                 )
                 if summary_retirement:
                     prepared_options = {**prepared_options, "history_handoff": projected}
@@ -6243,7 +6275,9 @@ class ToolDispatcher:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "source_retirement": source_retirement})
             if replay_basis is not None and summary_retirement:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "summary_retirement": summary_retirement})
-            if (recent_source_retirement or staged_source_retirement or summary_retirement) and replay_basis is None:
+            if replay_basis is not None and summary_snapshot:
+                replay_basis["input"] = contract_digest({"input": replay_basis["input"], "summary_snapshot": summary_snapshot})
+            if (recent_source_retirement or staged_source_retirement or summary_retirement or summary_snapshot) and replay_basis is None:
                 raise UnsettledTurn("contract_changed", "Source retirement requires a replayable request")
             if pool_input_limit:
                 if replay_basis is None:
@@ -6380,6 +6414,7 @@ class ToolDispatcher:
                     **({"handoff_feedback_reuse": feedback_reuse} if feedback_reuse else {}),
                     **({"handoff_source_retirement": source_retirement} if source_retirement else {}),
                     **({"summary_source_retirement": summary_retirement} if summary_retirement else {}),
+                    **({"summary_source_snapshot": summary_snapshot} if summary_snapshot else {}),
                     **({"recent_source_retirement": recent_source_retirement} if recent_source_retirement else {}),
                     **({"staged_source_retirement": staged_source_retirement} if staged_source_retirement else {}),
                     **({"replay_pin": replay_pin, "replay_parts": parts} if replay_pin else {}),

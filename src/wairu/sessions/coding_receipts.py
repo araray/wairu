@@ -200,7 +200,8 @@ from wairu.sessions.tool_outcomes import (
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES, FOREGROUND_OUTPUT_LIMIT_POLICIES, STRUCTURED_OUTPUT_LIMIT_POLICIES,
     GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, TOOL_DIAGNOSIS_POLICIES,
-    STAGED_SEARCH_HISTORY_POLICY, SUMMARY_SOURCE_HISTORY_POLICY, WORKSPACE_SEARCH_HISTORY_POLICY, foreground_source_validation,
+    LIVE_SUMMARY_SOURCE_HISTORY_POLICY, STAGED_SEARCH_HISTORY_POLICY, SUMMARY_SOURCE_HISTORY_POLICIES,
+    WORKSPACE_SEARCH_HISTORY_POLICY, foreground_source_validation,
     TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES,
     OUTPUT_LIMIT_REDRAFT_POLICIES, OUTPUT_LIMIT_REDRAFT_POLICY,
     CONTEXTUAL_READ_CYCLE_POLICIES, FAILURE_CYCLE_POLICIES, MIXED_TOOL_FAILURE_POLICIES, ORDERED_READ_CYCLE_POLICY,
@@ -1195,7 +1196,7 @@ class CodingReceipts(JournalWriter):
             if "search_source_history" in body and (
                 body["search_source_history"] is not True or self.stream_category != "coding" or version == 1
                 or body.get("host_tool_validation") not in (
-                    WORKSPACE_SEARCH_HISTORY_POLICY, STAGED_SEARCH_HISTORY_POLICY, SUMMARY_SOURCE_HISTORY_POLICY,
+                    WORKSPACE_SEARCH_HISTORY_POLICY, STAGED_SEARCH_HISTORY_POLICY, *SUMMARY_SOURCE_HISTORY_POLICIES,
                 )
                 or (body.get("retire_recent_sources") is not True and not (
                     body.get("interactive_compaction") or body.get("headless_compaction") or {}
@@ -1204,15 +1205,21 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid workspace search history policy")
             if ("staged_search_source_history" in body or body.get("host_tool_validation") == STAGED_SEARCH_HISTORY_POLICY) and (
                 body.get("staged_search_source_history") is not True or body.get("search_source_history") is not True
-                or body.get("host_tool_validation") not in (STAGED_SEARCH_HISTORY_POLICY, SUMMARY_SOURCE_HISTORY_POLICY)
+                or body.get("host_tool_validation") not in (STAGED_SEARCH_HISTORY_POLICY, *SUMMARY_SOURCE_HISTORY_POLICIES)
             ):
                 raise ValueError("Invalid staged workspace search policy")
-            if ("summary_source_history" in body or body.get("host_tool_validation") == SUMMARY_SOURCE_HISTORY_POLICY) and (
-                body.get("summary_source_history") is not True or body.get("host_tool_validation") != SUMMARY_SOURCE_HISTORY_POLICY
+            if ("summary_source_history" in body or body.get("host_tool_validation") in SUMMARY_SOURCE_HISTORY_POLICIES) and (
+                body.get("summary_source_history") is not True or body.get("host_tool_validation") not in SUMMARY_SOURCE_HISTORY_POLICIES
                 or self.stream_category != "coding" or not body.get("parent_session") or version not in _INTERACTIVE_VERSIONS
                 or (not body.get("history_handoff") and (body.get("compaction") or {}).get("auto") != "model")
             ):
                 raise ValueError("Invalid model summary source policy")
+            if "summary_live_limits" in body or body.get("host_tool_validation") == LIVE_SUMMARY_SOURCE_HISTORY_POLICY:
+                from wairu.sessions.summary_live_sources import valid_live_limits
+
+                if (body.get("host_tool_validation") != LIVE_SUMMARY_SOURCE_HISTORY_POLICY
+                        or not valid_live_limits(body.get("summary_live_limits"))):
+                    raise ValueError("Invalid live model summary source policy")
             if structured_interactive or version in STRUCTURED_CODING_VERSIONS.values():
                 self.response_schema = ResponseSchema.from_record(body.get("response_schema"))
             elif "response_schema" in body:
@@ -1963,6 +1970,15 @@ class CodingReceipts(JournalWriter):
                 if (self.opened.get("summary_source_history") is not True or not self.active_handoff
                         or not body.get("replay_pin") or not valid_summary_retirement(body["summary_source_retirement"])):
                     raise ValueError("Invalid model summary source retirement")
+            if "summary_source_snapshot" in body:
+                from wairu.sessions.summary_source_retirement import valid_summary_snapshot
+
+                previous = self.provider_attempt or {}
+                snapshot = body["summary_source_snapshot"]
+                if (not self.opened.get("summary_live_limits") or not self.active_handoff
+                        or not body.get("replay_pin") or not valid_summary_snapshot(snapshot)
+                        or (previous.get("step") == step and previous.get("summary_source_snapshot") != snapshot)):
+                    raise ValueError("Invalid live model summary source snapshot")
             if "handoff_feedback_reuse" in body:
                 from wairu.sessions.swarm_feedback_reuse import feedback_reuse_version, valid_feedback_reuse
                 from wairu.sessions.worktree_read_context import native_numbered_pages
@@ -3677,10 +3693,10 @@ class CodingReceipts(JournalWriter):
                 # Rebuild the derived roster while keeping the journal event intact.
                 restored = len(roster) - len(body["saved_text_reads"])
                 body = {**body, "saved_text_reads": roster}
-            if kind == "attempt.started" and "summary_source_retirement" in body:
+            if kind == "attempt.started" and {"summary_source_retirement", "summary_source_snapshot"} & body.keys():
                 from wairu.sessions.summary_source_retirement import verify_summary_receipts
 
-                verify_summary_receipts(db, self, body["summary_source_retirement"])
+                verify_summary_receipts(db, self, body.get("summary_source_retirement"), body.get("summary_source_snapshot"))
             self._apply(kind, body, sequence)
             if restored:
                 self.restored_saved_text_reads[sequence] = restored
@@ -3806,7 +3822,7 @@ class CodingReceipts(JournalWriter):
     async def add(self, kind: str, key: str, *, before_insert=None, **body: Any) -> None:
         from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, require_no_cancel
 
-        if kind == "attempt.started" and "summary_source_retirement" in body:
+        if kind == "attempt.started" and {"summary_source_retirement", "summary_source_snapshot"} & body.keys():
             from wairu.sessions.summary_source_retirement import verify_summary_receipts
 
             check_admission = before_insert
@@ -3814,7 +3830,7 @@ class CodingReceipts(JournalWriter):
             def before_insert(db):
                 if check_admission is not None:
                     check_admission(db)
-                verify_summary_receipts(db, self, body["summary_source_retirement"])
+                verify_summary_receipts(db, self, body.get("summary_source_retirement"), body.get("summary_source_snapshot"))
 
         if self.category == "coding":
             if (kind == "turn.opened" and "pool_input_limit" in body
@@ -3992,6 +4008,7 @@ class CodingReceipts(JournalWriter):
         pin, model_handoff = await asyncio.to_thread(read_pin)
         if not model_handoff and (body.get("compaction") or {}).get("auto") != "model":
             body.pop("summary_source_history", None)
+            body.pop("summary_live_limits", None)
         if "context_retry_target" in body:
             version = ROUTED_CONTEXT_RECEIPT_VERSION
         elif body.get("compaction", {}).get("reactive"):

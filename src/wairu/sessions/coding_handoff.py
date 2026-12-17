@@ -655,10 +655,11 @@ def admitted_handoff_body(db, turn, session_id):
     pin = turn.active_handoff
     if pin is None or session_id != turn.opened["llmcore_session_id"]:
         raise ValueError("No admitted handoff for this conversation")
-    archive = _archive_binding(db, turn.workspace, turn.parent, session_id)
+    parent = turn.parent or turn.opened["parent_session"]
+    archive = _archive_binding(db, turn.workspace, parent, session_id)
     if archive and archive["destination_session"] != session_id:
         raise ValueError("The source conversation was archived")
-    _, body = _event(db, turn.workspace, turn.parent, session_id, sequence=pin["sequence"])
+    _, body = _event(db, turn.workspace, parent, session_id, sequence=pin["sequence"])
     if (body is None or body.get("source_session") != session_id or body.get("policy") != POLICY
         or contract_digest(body) != pin["proposal"]):
         raise ValueError("The saved handoff changed")

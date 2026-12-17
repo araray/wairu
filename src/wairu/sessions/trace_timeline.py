@@ -6,7 +6,7 @@ import argparse
 import re
 import sqlite3
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -396,7 +396,15 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
             from wairu.sessions.summary_source_retirement import valid_summary_retirement
 
             if valid_summary_retirement(summary):
-                entry["summary_source_retirement"] = {key: summary[key] for key in ("entries", "read_positions", "edit_positions")}
+                entry["summary_source_retirement"] = {
+                    key: summary[key] for key in ("entries", "read_positions", "edit_positions", "live_read_positions")
+                    if key in summary
+                }
+        if kind == "attempt.started" and (snapshot := body.get("summary_source_snapshot")):
+            from wairu.sessions.summary_source_retirement import valid_summary_snapshot
+
+            if valid_summary_snapshot(snapshot):
+                entry["summary_source_snapshot"] = dict(Counter(row["state"] for row in snapshot["checks"].values()))
         if kind == "check.finish" and type(source := body.get("result_sequence")) is int and (
             source < tail and entries.get(source, {}).get("kind") == "tool.result"
         ):
@@ -1397,6 +1405,8 @@ def format_timeline_entry(entry):
         lines.append(f"  Superseded source in current tool feedback · {retired['pages']} pages")
     if retired := entry.get("summary_source_retirement"):
         lines.append(f"  Superseded summary evidence · {retired['entries']} advisory entries")
+    if checks := entry.get("summary_source_snapshot"):
+        lines.append("  Live summary evidence · " + " · ".join(f"{count} {state}" for state, count in sorted(checks.items())))
     lines.extend(f"  {line}" for line in provider_diagnostic_lines(entry.get("provider_diagnostics")))
     if message := COMPLETION_ISSUES.get(entry.get("completion_issue")):
         lines.append(f"  {message}")

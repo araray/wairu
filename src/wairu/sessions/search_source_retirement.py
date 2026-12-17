@@ -26,6 +26,11 @@ def native_workspace_search(saved):
             and isinstance(report, dict) and report.get("status") == "success")
 
 
+def recorded_edge_candidates(edge, importer, imported):
+    resolve = {"includes": recorded_include_candidates, "imports": recorded_relative_candidates}.get(edge.get("kind"))
+    return resolve(importer, imported, edge["resolution"]) if resolve else ()
+
+
 def _edge_edit(edge, importer, root, edits):
     if not isinstance(edge, dict) or edge.get("importer") != importer:
         return None
@@ -38,12 +43,7 @@ def _edge_edit(edge, importer, root, edits):
         return edit[1]
     if "resolution" not in edge:
         return None
-    resolve = {"includes": recorded_include_candidates, "imports": recorded_relative_candidates}.get(edge.get("kind"))
-    if resolve is None:
-        return None
-    # A new competing entry invalidates the recorded resolution even when the original
-    # target's bytes still match. The language's resolver defines the candidate set.
-    candidates = resolve(Path(importer), target, edge["resolution"])
+    candidates = recorded_edge_candidates(edge, Path(importer), target)
     changed = [edit[1] for candidate in candidates if candidate != target and not candidate.is_absolute()
                and ".." not in candidate.parts and (edit := edits.get(root / candidate)) and _REVISION.fullmatch(edit[0])]
     return max(changed, default=None)
@@ -75,6 +75,22 @@ def _retire_hit(hit, released, root, edits):
 def search_retirements(turn, messages, current, *, positions=None):
     """Bind released rows to verified native excerpts and later approved edits."""
     root, retired = Path(saved_text_root(turn)), {}
+    for message, report, released, read_at in native_search_feedback(turn, messages):
+        if positions is not None and (read_at := positions.get(read_at)) is None:
+            continue
+        later = {path: edit for path, edit in current.items() if edit[1] > read_at}
+        if not later:
+            continue
+        rows, superseded = list(released["results"]), []
+        for rank, hit in verified_search_excerpts(report, root):
+            rows[rank - 1], changed = _retire_hit(hit, rows[rank - 1], root, later)
+            superseded.extend(changed)
+        if superseded:
+            retired[message.id] = (message.content, {**released, "results": rows, "repeat_search": True}, read_at, superseded)
+    return retired
+
+
+def native_search_feedback(turn, messages):
     for message, _, step, call in covered_tool_results(turn, messages, "search_code"):
         key = turn.call_key(step, call["id"])
         saved = turn.results.get(key, {})
@@ -84,25 +100,12 @@ def search_retirements(turn, messages, current, *, positions=None):
         projection, _ = settled_search_projection(turn, step + 1, call["id"])
         if message.content != projection and message.content != _saved_feedback(execution):
             continue
-        read_at = turn.result_sequences[key]
-        if positions is not None and (read_at := positions.get(read_at)) is None:
-            continue
-        later = {path: edit for path, edit in current.items() if edit[1] > read_at}
-        if not later:
-            continue
         report = execution["result"]
         original_rows = report.get("results")
         released = json.loads(message.content)
         rows = released.get("results") if isinstance(released, dict) else None
-        if not isinstance(original_rows, list) or not isinstance(rows, list) or len(rows) != len(original_rows):
-            continue
-        rows, superseded = list(rows), []
-        for rank, hit in verified_search_excerpts(report, root):
-            rows[rank - 1], changed = _retire_hit(hit, rows[rank - 1], root, later)
-            superseded.extend(changed)
-        if superseded:
-            retired[message.id] = (message.content, {**released, "results": rows, "repeat_search": True}, read_at, superseded)
-    return retired
+        if isinstance(original_rows, list) and isinstance(rows, list) and len(rows) == len(original_rows):
+            yield message, report, released, turn.result_sequences[key]
 
 
 def staged_search_projections(turn, step, options, current, session_id):

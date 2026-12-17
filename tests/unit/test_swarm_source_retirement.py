@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +17,37 @@ from wairu.sessions.swarm_source_retirement import (
     whole_file_retirements,
 )
 from wairu.sessions.trace_worker_handoff import handoff_source_ranges
+
+
+def test_summary_live_limits_charge_failed_reads_and_enforce_current_path_grants(tmp_path):
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.summary_live_sources import LiveSummarySources, live_limits
+
+    root = tmp_path.resolve() / "repo"
+    root.mkdir()
+    (root / "text").write_bytes(b"abc")
+    (root / "binary").write_bytes(b"\0aa")
+    (tmp_path / "secret").write_bytes(b"abc")
+    revision = byte_revision(b"abc")
+    limits = live_limits({"summary_live_max_bytes": 8, "summary_live_max_paths": 5})
+    source = LiveSummarySources(root, limits, lambda tool, path: path != "denied", {})
+    assert source._compare("read_file_lines", "../secret", revision) == "unavailable"
+    assert source._compare("read_file_lines", "denied", revision) == "unavailable"
+    if os.name != "nt":
+        (root / "link").symlink_to(tmp_path / "secret")
+        assert source._compare("read_file_lines", "link", revision) == "unavailable"
+    assert source.remaining_bytes == 8
+    assert source._compare("read_file_lines", "binary", revision) == "unavailable"
+    assert source.remaining_bytes == 4
+    assert source._compare("read_file_lines", "text", revision) == "current"
+    assert source._compare("read_file_lines", "text", byte_revision(b"old")) == "changed"
+    assert source.remaining_bytes == 0
+    assert source._compare("read_file_lines", "empty", revision) == "unavailable"
+
+    budget = LiveSummarySources(root, {"bytes": 100, "paths": 1}, lambda *_: True, {})
+    assert budget._compare("read_file_lines", "missing", revision) == "missing"
+    assert budget._compare("read_file_lines", "text", revision) == "unavailable"
+    assert live_limits({"summary_live_max_paths": 0}) is None
 
 
 def test_retirement_keeps_current_siblings_and_historical_archive(tmp_path):

@@ -72,25 +72,26 @@ def source_history_options(settings, recent, rolling, client=None):
 
 def whole_file_retirements(turn, messages, current, *, positions=None):
     """Bind superseded plain text to its canonical native read and later edit."""
+    root, retired = Path(turn.workspace), {}
+    for message, source, read_at in native_whole_file_feedback(turn, messages):
+        if positions is not None and (read_at := positions.get(read_at)) is None:
+            continue
+        if replacement := retire_whole_file_source(root / source["path"], source["revision"], read_at, current):
+            marker, edit_at = replacement
+            retired[message.id] = (marker, read_at, edit_at)
+    return retired
+
+
+def native_whole_file_feedback(turn, messages):
     from wairu.sessions.saved_text_reads import covered_tool_results, matches_saved_file_feedback
 
-    root = Path(turn.workspace)
-    retired = {}
     for message, _, step, call in covered_tool_results(turn, messages, "read_file"):
         key = turn.call_key(step, call["id"])
         execution = turn.results.get(key, {}).get("result", {})
         if execution.get("local_text_read") is not True or not (source := execution.get("local_text_observation")):
             continue
-        read_at = turn.result_sequences[key]
-        if positions is not None and (read_at := positions.get(read_at)) is None:
-            continue
-        path = root / source["path"]
-        if (replacement := retire_whole_file_source(path, source["revision"], read_at, current)) and (
-            matches_saved_file_feedback(turn, step, call["id"], execution, message.content)
-        ):
-            marker, edit_at = replacement
-            retired[message.id] = (marker, read_at, edit_at)
-    return retired
+        if matches_saved_file_feedback(turn, step, call["id"], execution, message.content):
+            yield message, source, turn.result_sequences[key]
 
 
 def retire_whole_file_source(path, revision, read_at, current):

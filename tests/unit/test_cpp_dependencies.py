@@ -44,6 +44,8 @@ async def _plugin(root, *, include_roots=None, allowed=None):
 
 
 async def test_cpp_dependency_search_and_portable_receipt_preserve_conditional_includes(project, tmp_path):
+    from wairu.sessions.summary_live_sources import LiveSummarySources
+
     plugin = await _plugin(project)
     report = await plugin.search_code("what transitively includes rules.hpp?")
     assert report["retrieval_components"] == ["cpp_include_graph"]
@@ -62,6 +64,11 @@ async def test_cpp_dependency_search_and_portable_receipt_preserve_conditional_i
     saved = save_code_search_receipt(receipt, project, report, elapsed_ms=2)
     assert saved["schema"] == "wairu.code-search-receipt.v4"
     assert verify_code_search_receipt(receipt, expect=saved["sha256"], source_root=project)["source_verified"]
+    limits = {"bytes": 4096, "paths": 16}
+    observed = LiveSummarySources(project, limits, lambda *_: True, {})
+    assert set(observed._search_checks(report, report)) == {
+        ("include/board.hpp", "current"), ("src/main.cpp", "current"), (None, "current"),
+    }
 
     # A previously absent higher-priority header changes which file is included.
     (project / "preferred/board.hpp").write_text("constexpr int replacement = 42;\n")
@@ -69,6 +76,8 @@ async def test_cpp_dependency_search_and_portable_receipt_preserve_conditional_i
     assert checked["status"] == "source_mismatch"
     assert checked["source_checks"][0]["imported_sources"] == [{"path": "include/rules.hpp", "status": "current"}]
     assert checked["source_checks"][1]["imported_sources"] == [{"path": "include/board.hpp", "status": "resolution_changed"}]
+    observed = LiveSummarySources(project, limits, lambda *_: True, {})
+    assert (None, "changed") in observed._search_checks(report, report)
     fresh = await plugin.search_code("what does main.cpp include?")
     assert fresh["results"][0]["relationships"][0]["imported"] == "preferred/board.hpp"
 

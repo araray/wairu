@@ -63,6 +63,8 @@ def test_attached_summary_retires_verified_citations_across_recorded_turns(route
     followup = "Continue in a fresh turn from the reviewed evidence."
     restore = "Restore the original rule exactly."
     reread = "Continue after the restoration."
+    external = "Review the rule after the editor changed the file."
+    external_restored = "Review the rule after the editor restored the file."
     answer = "The workspace turn settled."
     observations = {
         "numbered": ("read_file_lines", {"path": "board.py", "limit": 1}),
@@ -108,7 +110,7 @@ def test_attached_summary_retires_verified_citations_across_recorded_turns(route
                 {"kind": "decision", "text": f"Keep the independent {sibling}.",
                  "citations": [{"source": unchanged["source"], "quote": sibling}]},
             ]})}
-        if phase in {"change", "followup", "restore", "reread"}:
+        if phase in {"change", "followup", "restore", "reread", "external", "external_restored"}:
             [handoff] = [m["content"] for m in messages if isinstance(m.get("content"), str)
                          and m["content"].startswith("Owner-reviewed handoff")]
             observed_summaries.append(handoff)
@@ -118,7 +120,7 @@ def test_attached_summary_retires_verified_citations_across_recorded_turns(route
                 return {**message, "content": None, "tool_calls": [
                     proposal("patch_file", "patch", {"path": "board.py", "old_string": before, "new_string": after}),
                 ]}
-            if phase in {"change", "followup"}:
+            if phase in {"change", "followup", "external"}:
                 assert old not in handoff and '"superseded_source":true' in handoff
             else:
                 assert handoff == original_handoff
@@ -135,7 +137,7 @@ def test_attached_summary_retires_verified_citations_across_recorded_turns(route
         nonlocal prompts
         prompts = iter((*inputs, "/quit"))
         result = CliRunner().invoke(app, arguments)
-        assert result.exit_code == 0 and answer in result.output, (result.output, result.exception, observed_summaries[-2:])
+        assert result.exit_code == 0 and answer in result.output, result.output
 
     run_turn(prepare, recent)
     source = _command([*scope, "turn", "list"])[0]["id"]
@@ -210,9 +212,88 @@ def test_attached_summary_retires_verified_citations_across_recorded_turns(route
     record.load()
     [attempt] = [event["body"] for event in journal.replay(str(root), "coding", replay_id)
                  if event["kind"] == "attempt.started"]
+    snapshot = attempt["summary_source_snapshot"]
+    forged = {**snapshot, "checks": {source: {**observation, "position": 1}
+                                    for source, observation in snapshot["checks"].items()}}
     with journal.transaction() as db, pytest.raises(ValueError, match="missing its conversation receipts"):
-        verify_summary_receipts(db, record, {**attempt["summary_source_retirement"], "read_positions": [1]})
+        verify_summary_receipts(db, record, None, forged)
     assert _command([*command, "--commit", published["proposal"]])["text"] == original_handoff
+
+    # No Wairu effect recorded either of these writes.
+    phase = "external"
+    board.write_text(new + "\n")
+    if interrupt:
+        from os import _exit
+
+        retry_traces = root / "retry-traces"
+        retry_traces.mkdir()
+        retry_run = list(run)
+        retry_run[retry_run.index("--trace-dir") + 1] = str(retry_traces)
+
+        def interrupt_and_resend(request, intervening_bytes, state):
+            def cut_before_dispatch():
+                add = CodingReceipts.add
+
+                async def stop(self, kind, *args, **body):
+                    await add(self, kind, *args, **body)
+                    if kind == "attempt.started":
+                        _exit(75)
+
+                CodingReceipts.add = stop
+                run_turn(request, arguments=retry_run)
+
+            child = multiprocessing.get_context("fork").Process(target=cut_before_dispatch)
+            child.start()
+            child.join(45)
+            if child.is_alive():
+                child.terminate()
+                child.join(10)
+                pytest.fail("The host never recorded the prepared request")
+            assert child.exitcode == 75
+            turn_id = _command([*scope, "turn", "list"])[0]["id"]
+            saved = CodingReceipts(journal, str(root), turn_id, parent="owner")
+            saved.load()
+            snapshot = saved.provider_attempt["summary_source_snapshot"]
+            assert sorted(row["state"] for row in snapshot["checks"].values()) == sorted([state, "current"])
+            board.write_text(intervening_bytes)
+            _command([*scope, "turn", "retry-provider", turn_id, "--at", str(saved.tail)])
+            run_turn(arguments=[*run, "--resume-turn", turn_id])
+            saved.load()
+            assert saved.provider_attempt["summary_source_snapshot"] == snapshot
+            return turn_id
+
+        external_id = interrupt_and_resend(external, old + "\n", "changed")
+    else:
+        run_turn(external)
+        external_id = _command([*scope, "turn", "list"])[0]["id"]
+        board.write_text(old + "\n")
+    [path] = traces.glob(f"{external_id}-*.jsonl")
+    timeline = inspect_timeline([path], journal=journal, workspace=str(root))
+    attempts = [row for row in timeline["events"] if row["kind"] == "attempt.started"]
+    assert len(attempts) == (2 if interrupt else 1)
+    for event in attempts:
+        assert event["summary_source_retirement"]["edit_positions"] == []
+        assert event["summary_source_snapshot"] == {"current": 1, "changed": 1}
+
+    if reader == "numbered" and not interrupt:
+        phase = "external"
+        board.unlink()
+        run_turn("The editor deleted the board file.")
+        missing_id = _command([*scope, "turn", "list"])[0]["id"]
+        [trace_path] = traces.glob(f"{missing_id}-*.jsonl")
+        [started] = [row for row in inspect_timeline([trace_path], journal=journal, workspace=str(root))["events"]
+                     if row["kind"] == "attempt.started"]
+        assert started["summary_source_snapshot"] == {"current": 1, "missing": 1}
+        board.write_text(old + "\n")
+
+    phase = "external_restored"
+    run_turn(external_restored)
+    assert observed_summaries[-1] == original_handoff
+    if interrupt:
+        interrupt_and_resend("Continue from the current rule.", new + "\n", "current")
+        assert observed_summaries[-1] == original_handoff
+        phase = "external"
+        run_turn("Review the edit again in a new turn.")
 
 
 @pytest.mark.parametrize(
