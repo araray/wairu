@@ -676,7 +676,7 @@ def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatc
             peer.terminal(b"turn 1")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
-        with Peer(command, env, tmp_path, 45, tmp_path / "latency.log") as peer:
+        with Peer(command, env, tmp_path, 45, tmp_path / "latency.log", screen=True) as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/status latency deepseek\r")
             peer.terminal(b"Provider Latency")
@@ -696,12 +696,8 @@ def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatc
             peer.terminal(b"Wairu route verified.")
             peer.terminal(b"turn 2")
             peer.send(b"/usage compare\r")
-            peer.terminal(b"Left turn")
-            peer.terminal(b"Right serving routes")
-            peer.terminal(b"deepseek:deepseek-v4-pro")
-            peer.terminal(b"First streamed text p50")
-            peer.terminal(b"Peak input per request")
-            peer.terminal(b"20 (1/1)")
+            peer.visible("Left turn", "Right serving routes · deepseek:deepseek-v4-pro", "First streamed text p50",
+                         "Peak input per request · 20 (1/1) → 20 (1/1)")
             peer.send(b"/usage history --limit 1\r")
             peer.terminal(b"Turn history")
             peer.terminal(b"input 20 (1/1)")
