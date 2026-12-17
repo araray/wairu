@@ -307,8 +307,10 @@ def test_recorded_avui_adopts_the_supervised_darwin_verifier_after_exit(tmp_path
     assert len(provider.requests) == attempts and not provider.failures
 
 
-@pytest.mark.parametrize("boundary", ["approval", "approval-offline", "approval-offline-denied", "admitted", "settled",
-                                      "settled-conflict", "settled-structured"])
+@pytest.mark.parametrize("boundary", [
+    "approval", "approval-offline", "approval-offline-denied", "approval-legacy-offline",
+    "approval-legacy-offline-denied", "admitted", "settled", "settled-conflict", "settled-structured",
+])
 def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -327,8 +329,9 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
     barrier = tmp_path / "native-exit"
     conflict = boundary == "settled-conflict"
     structured = boundary == "settled-structured"
-    offline = boundary.startswith("approval-offline")
-    denied = boundary == "approval-offline-denied"
+    legacy = boundary.startswith("approval-legacy-offline")
+    offline = legacy or boundary.startswith("approval-offline")
+    denied = offline and boundary.endswith("-denied")
     if conflict or structured:
         boundary = "settled"
     elif offline:
@@ -337,7 +340,8 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
     if structured:
         schema.write_text('{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}')
     (tmp_path / "verify.py").write_text(
-        "from pathlib import Path\n"
+        "import os\nfrom pathlib import Path\n"
+        "assert 'WAIRU_TEST_SAVED_VERIFIER_DORMANT_TOKEN' not in os.environ\n"
         "candidate = Path('candidate.txt').read_text().strip()\n"
         f"with Path({str(ledger)!r}).open('a') as log: print(candidate, file=log)\n"
         "assert candidate == 'AFTER'\n"
@@ -365,9 +369,14 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
         if offline:
             profile.write_text(profile.read_text().replace(f'api_key="{replacement.KEY}"', f'api_key_env_var="{key_variable}"'))
             env[key_variable] = replacement.KEY
-        if structured or offline:
+        if structured or (offline and not legacy):
             with profile.open("a") as output:
                 output.write("repl_record_turns = true\n")
+        if legacy:
+            env["WAIRU_TEST_SAVED_VERIFIER_DORMANT_TOKEN"] = replacement.KEY
+            with profile.open("a") as output:
+                output.write('\n[providers.dormant]\ntype="deepseek"\napi_key_env_var="WAIRU_TEST_SAVED_VERIFIER_DORMANT_TOKEN"\n'
+                             '\n[wairu.grimoire]\nrune_id_prefix="wairu/fixture-verifier"\n')
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         options = ["--config", str(profile), "run", "--engine", "darwin", "--session", "recover-verifier",
@@ -398,12 +407,24 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
             schema.unlink()
         if offline:
             env.pop(key_variable)
+        if legacy and not denied:
+            original = profile.read_text()
+            profile.write_text(original.replace("wairu/fixture-verifier", "wairu/changed-verifier"))
+            with Peer([str(entry), *options], env, workspace, 35, tmp_path / "changed-authority.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/resume-turn\r")
+                expected = b"persona or tool policy changed"
+                assert peer.terminal(expected, b"/allow 1", b"needs an available Darwin tool bridge") == expected
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            profile.write_text(original)
+            assert not ledger.exists()
         traces = tmp_path / "verifier-traces"
         trace_flags = ["--trace-dir", str(traces)] if offline else []
         with Peer([str(entry), *options, *trace_flags], env, workspace, 45, tmp_path / "recovered.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/recovery\r")
-            marker = {"approval": b"to run its required shell check" if offline else b"Ready for shell approval", "admitted": b"Outcome unknown",
+            marker = {"approval": b"to run its required shell check" if offline and not legacy else b"Ready for shell approval", "admitted": b"Outcome unknown",
                       "settled": b"continue with the saved route" if structured else b"view the saved answer"}[boundary]
             peer.terminal(marker)
             if boundary == "admitted":
@@ -417,12 +438,17 @@ def test_avui_recovers_the_saved_darwin_verifier(tmp_path, monkeypatch, boundary
             else:
                 peer.send(b"/resume-turn\r")
                 if boundary == "approval":
-                    peer.terminal(b"/allow 1")
+                    assert peer.terminal(b"/allow 1", b"needs an available Darwin tool bridge",
+                                         b"persona or tool policy changed") == b"/allow 1"
                     assert not ledger.exists()
                     peer.send(b"/deny 1\r" if denied else b"/allow 1\r")
                 verdict = b"denied" if denied else b"inconsistent" if conflict else b"passed"
                 peer.terminal(b"Required shell check " + verdict)
                 peer.terminal(answer_text.encode())
+                if legacy:
+                    peer.send(b"/resume-turn\r")
+                    peer.terminal(b"Required shell check " + verdict)
+                    peer.terminal(answer_text.encode())
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 

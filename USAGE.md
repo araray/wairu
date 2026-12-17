@@ -14307,7 +14307,9 @@ session journal. After a restart, open the same workspace with
 `wairu run --engine darwin --session SESSION_ID`. Use `/recovery` to inspect
 the saved verifier and `/resume-turn` to continue. A check that never
 reached an effect boundary asks for new approval against the current
-workspace. A saved verdict and answer reopen offline. If Wairu had
+workspace, even when the model credential is unavailable. Wairu checks
+the original persona, shell policy and Grimoire tool identity before
+asking. A saved verdict and answer reopen offline. If Wairu had
 already admitted an effect and has no saved exit, inspect the shell and
 workspace before using the abandon cursor from `/recovery`. Abandoning
 records the unknown outcome and releases the conversation for new prompts.

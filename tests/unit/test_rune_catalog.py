@@ -94,6 +94,25 @@ class TestParseToolPolicy:
 
 
 class TestPolicyRoundTrip:
+    @pytest.mark.parametrize("register_runes", [True, False])
+    def test_project_plugin_policy_without_registering_a_rune(self, runtime, register_runes):
+        from wairu.sessions.darwin_stream import darwin_tool_metadata
+
+        settings = {
+            "rune_id_prefix": "wairu/fixture",
+            "tool_policy": {"shell_run": {"requires_approval": True, "risk_level": "high"}},
+            "register_runes": register_runes,
+        }
+        tool = _tool("shell_run", requires_approval=False, risk_level="low")
+        projection = RuneCatalog(None, **settings)
+        observed = projection.inspect_plugin_tool("shell", tool, version="1.0.0")
+        assert not projection.entries and projection.registered_rune_count == 0
+        assert tool.rune_id is None and tool.risk_level == "low"
+        assert observed.handler is tool.handler
+        catalog = RuneCatalog(runtime, **settings)
+        catalog.register_plugin("shell", [tool])
+        assert darwin_tool_metadata(tool) == darwin_tool_metadata(observed)
+
     def test_override_applied_before_rune_creation(self, runtime):
         """The rune itself carries the FINAL policy (plan §3.3)."""
         catalog = RuneCatalog(

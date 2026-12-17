@@ -535,7 +535,6 @@ async def resume_recorded_darwin(
     from wairu.sessions.darwin_response import recover_unpublished_darwin_response
     from wairu.sessions.darwin_terminal_verifier import terminal_verifier_pending
     from wairu.sessions.darwin_verifier_job import pending_verifier_job, restore_verifier_job
-    from wairu.sessions.moderation import build_moderation_guard
 
     keep_wal = keep_coding_journal_open_from_config(session._wairu_config_section("protocol"))
     async with AsyncExitStack() as turn_scope:
@@ -574,12 +573,7 @@ async def resume_recorded_darwin(
         if retry_provider_at is None and authority_matches:
             terminal_check = terminal_verifier_pending(latest)
             if terminal_check or latest.response_contract is not None and latest.final_response_snapshot() is not None:
-                moderation = session._moderation_guard
-                if moderation is None:
-                    try:
-                        moderation = build_moderation_guard(session._wairu_config_section("moderation"))
-                    except Exception:
-                        raise ValueError("The configured moderation service is unavailable. Restore it to resume Darwin.") from None
+                moderation = session._darwin_recovery_moderation()
                 if terminal_check:
                     if (interrupted := await _resume_interactive_terminal_check(session, latest, moderation)) is not None:
                         return interrupted

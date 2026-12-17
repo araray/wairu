@@ -283,6 +283,20 @@ class RuneCatalog:
                 self._apply_policy_override(observed)
         return observed
 
+    def inspect_plugin_tool(self, plugin_name: str, definition: ToolDefinition, *, version: str) -> ToolDefinition:
+        """Project a native plugin's tool policy and rune identity without publishing a rune."""
+        with self._lock:
+            observed = self.inspect_policy(definition)
+            if self._register_runes and observed.name not in self._entries:
+                from grimoire.bind.wairu import wairu_tools_to_runes
+
+                [rune] = wairu_tools_to_runes(
+                    [observed], plugin_name=plugin_name, rune_id_prefix=self._plugin_prefix,
+                    version=version, tags=list(self._tool_tags),
+                )
+                observed.rune_id = str(rune.id)
+        return observed
+
     # ------------------------------------------------------------------
     # Registration
     # ------------------------------------------------------------------

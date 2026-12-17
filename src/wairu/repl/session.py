@@ -3737,6 +3737,19 @@ class REPLSession:
             ) from None
         self._llmcore = client
 
+    def _new_rune_catalog(self, runtime):
+        from wairu.plugins.rune_catalog import RuneCatalog
+
+        section = self._wairu_config_section("grimoire")
+        return RuneCatalog(
+            runtime,
+            tool_policy=section.get("tool_policy"),
+            rune_id_prefix=str(section.get("rune_id_prefix") or "wairu/plugins"),
+            tool_tags=[str(item) for item in section.get("tool_tags", []) or []],
+            overwrite=bool(section.get("overwrite_plugin_runes", True)),
+            register_runes=section.get("register_plugin_tools", True) is not False,
+        )
+
     def _build_rune_catalog(self, registry: Any) -> Optional[Any]:
         """Build the session RuneCatalog and register plugin tools (W3).
 
@@ -3744,17 +3757,7 @@ class REPLSession:
         decorator defaults) with a warning — tool execution still works.
         """
         try:
-            from wairu.plugins.rune_catalog import RuneCatalog
-
-            section = self._wairu_config_section("grimoire")
-            catalog = RuneCatalog(
-                self._require_grimoire_runtime(),
-                tool_policy=section.get("tool_policy"),
-                rune_id_prefix=str(section.get("rune_id_prefix") or "wairu/plugins"),
-                tool_tags=[str(item) for item in section.get("tool_tags", []) or []],
-                overwrite=bool(section.get("overwrite_plugin_runes", True)),
-                register_runes=section.get("register_plugin_tools", True) is not False,
-            )
+            catalog = self._new_rune_catalog(self._require_grimoire_runtime())
             get_enabled = getattr(registry, "get_enabled", None)
             if callable(get_enabled):
                 for plugin in list(get_enabled()):
@@ -4350,7 +4353,7 @@ class REPLSession:
         await asyncio.to_thread(receipts.load)
         return receipts
 
-    def _bind_darwin_verifier(self, check, manager):
+    def _darwin_verifier_authority(self, tool):
         from wairu.sessions.darwin_stream import darwin_tool_metadata
         from wairu.sessions.tool_dispatch import tool_argument_schema
 
@@ -4358,22 +4361,35 @@ class REPLSession:
         allowed = getattr(persona, "tool_allow", None)
         if allowed is not None and "run_command" not in allowed:
             raise ValueError("The required shell check needs run_command in the active persona's tool grants.")
-        tools = self._plugin_registry.get_all_tools() if self._plugin_registry is not None else ()
-        tool = check.bind_native_shell(tools)
-        manager_tools = getattr(manager, "_tool_manager", None)
-        implementation = getattr(manager_tools, "get_implementation_key", None)
-        if not callable(implementation) or implementation("run_command") is None:
-            raise ValueError("Interactive Darwin could not register the required local verifier.")
-        authority = contract_digest({
+        return contract_digest({
             "tool": darwin_tool_metadata(tool), "schema": tool_argument_schema(tool),
             "persona": getattr(persona, "name", None), "grants": allowed,
             **{name: self._wairu_config_section(name) for name in ("plugins", "hooks", "moderation", "grimoire")},
         })
+
+    def _bind_darwin_verifier(self, check, manager):
+        tools = self._plugin_registry.get_all_tools() if self._plugin_registry is not None else ()
+        authority = self._darwin_verifier_authority(check.bind_native_shell(tools))
+        manager_tools = getattr(manager, "_tool_manager", None)
+        implementation = getattr(manager_tools, "get_implementation_key", None)
+        if not callable(implementation) or implementation("run_command") is None:
+            raise ValueError("Interactive Darwin could not register the required local verifier.")
         return manager_tools, authority
 
+    def _darwin_recovery_moderation(self):
+        from wairu.sessions.moderation import build_moderation_guard
+
+        if self._moderation_guard is not None:
+            return self._moderation_guard
+        try:
+            return build_moderation_guard(self._wairu_config_section("moderation"))
+        except Exception:
+            raise ValueError("The configured moderation service is unavailable. Restore it to resume Darwin.") from None
+
     async def _resume_darwin_verifier(self, receipts) -> str:
+        from wairu.plugins.registry import workspace_plugin_config
         from wairu.sessions.darwin_check import DarwinCompletionCheck
-        from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage
+        from wairu.sessions.darwin_terminal_verifier import local_verifier_tool, run_local_verifier
 
         opening_seq = receipts.opening_seq
         with receipts.writer.claim():
@@ -4385,22 +4401,32 @@ class REPLSession:
             if receipts.abandoned:
                 raise ValueError("This verifier was abandoned.")
             if receipts.report is None:
-                manager = await self._ensure_repl_darwin_manager()
-                if manager is None:
-                    raise ValueError("The saved verifier needs an available Darwin tool bridge for shell approval.")
                 check = DarwinCompletionCheck(receipts.opening["arguments"], test_policy=receipts.verifier_test_policy)
-                tools, authority = self._bind_darwin_verifier(check, manager)
-                if authority != receipts.opening["authority"]:
-                    raise ValueError("The verifier's persona or tool policy changed. Restore its original settings.")
-                usage = DarwinUsage(required_check=check)
-                self._recorded_notice("Resuming the saved verifier against the current workspace.")
-                try:
-                    with usage.track():
-                        await check.run_recorded(
-                            tools, f"repl-darwin-{self.session_id}", checkpoint=receipts.checkpoint, tool_calls=[],
+                async with AsyncExitStack() as scope:
+                    if self._plugin_registry is not None:
+                        tool = check.bind_native_shell(self._plugin_registry.get_all_tools())
+                    else:
+                        plugins = workspace_plugin_config(self._wairu_config_section("plugins"))
+                        tool = await scope.enter_async_context(local_verifier_tool(
+                            check, shell_config=plugins.get("shell"), provider_config=self._config,
+                            catalog=self._new_rune_catalog(None),
+                        ))
+                    if self._darwin_verifier_authority(tool) != receipts.opening["authority"]:
+                        raise ValueError("The verifier's persona or tool policy changed. Restore its original settings.")
+                    moderation = self._darwin_recovery_moderation()
+                    self._recorded_notice("Resuming the saved verifier against the current workspace.")
+                    trace = await self._open_darwin_trace()
+                    exit_code = 1
+                    try:
+                        await run_local_verifier(
+                            check, tool, session_id=f"repl-darwin-{self.session_id}", checkpoint=receipts.checkpoint,
+                            tool_calls=[], trace=trace,
+                            make_handler=partial(self._make_repl_darwin_tool_handler, moderation=lambda: moderation),
                         )
-                except DarwinStop as exc:
-                    raise ValueError(exc.detail) from None
+                        exit_code = EXIT_REQUIRED_CHECK_FAILED if required_check_failed(receipts.report) else 0
+                    finally:
+                        if trace is not None:
+                            await trace.aclose(exit_code)
             verdict = required_check_summary(receipts.report)
             return f"Required shell check {verdict}.\n\n{receipts.opening['answer']}"
 
