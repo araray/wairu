@@ -164,6 +164,9 @@ tariffs, and routing settings. A verified SDK rate-limit rejection can
 advance to another member under the configured attempt limit. Recovery
 reopens the selected offer or continues from the verified rejection.
 Session affinity follows the last confirmed serving member across restarts.
+Cooldowns also carry across a restart, including when the pool uses
+no session affinity. `wairu turn recovery TURN_ID` shows active deadlines
+for the pool members.
 
 ## Pattern 5: structured answers
 
