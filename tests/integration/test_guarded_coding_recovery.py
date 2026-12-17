@@ -1902,6 +1902,21 @@ async def test_acp_reopens_a_retained_reply_with_the_provider_key_removed(
 
         calls = len(harness.calls)
         harness.env["WAIRU_TEST_LOCAL_KEY"] = key
+        if pool:
+            original_profile = harness.config.read_text()
+            harness.config.write_text(original_profile.replace('/v1"', '/changed/v1"', 1))
+            changed = Client(tmp_path)
+            try:
+                async with connection(changed) as (peer, _):
+                    await _initialize(peer)
+                    await peer.load_session(session_id="owner", cwd=str(tmp_path), mcp_servers=[])
+                    reply = await _prompt(peer, "owner", "/resume")
+                assert reply.field_meta["wairu.dev/providerRecovery"]["blocked"] == "contract_changed"
+                assert not changed.permissions and harness.requests == recorded.model_requests
+                assert harness.cli("budget", "show", recorded.budget, "--attempts")["attempts"][-1] == winner
+            finally:
+                harness.config.write_text(original_profile)
+
         owner = Client(tmp_path, dirty=dirty)
         async with connection(owner) as (peer, _):
             await _initialize(peer)
@@ -1923,6 +1938,10 @@ async def test_acp_reopens_a_retained_reply_with_the_provider_key_removed(
         continuation = harness.calls[calls:]
         assert [request["model"] for request in continuation] == ["moonshot-v1-8k" if pool else "deepseek-chat"]
         assert all(any(row.get("tool_call_id") == "edit" for row in request["messages"]) for request in continuation)
+        if pool:
+            charges = harness.cli("budget", "show", recorded.budget, "--attempts")["attempts"]
+            assert [entry["state"] for entry in charges] == ["unknown", "settled", "settled"]
+            assert charges[1]["id"] == winner["id"]
 
 
 @pytest.mark.parametrize(("pool", "cut"), [(False, "saved-final"), (False, "settled-final"), (True, "saved-final")])
