@@ -331,9 +331,11 @@ async def authorize_retry_read_timeout(turn, at, seconds, config_path=None, *, c
         from wairu.credentials import llmcore_credential_options
 
         bootstrap = turn.opened.get("llmcore_bootstrap") or retry_route
-        overrides = {"llmcore.provider_warm_up_enabled": False, **{
-            f"llmcore.default_{key}": bootstrap[key] for key in ("provider", "model") if bootstrap.get(key)
-        }}
+        overrides = {
+            "llmcore.provider_warm_up_enabled": False,
+            "llmcore.embedding_warm_up_enabled": False,
+            **{f"llmcore.default_{key}": bootstrap[key] for key in ("provider", "model") if bootstrap.get(key)},
+        }
         try:
             client = await LLMCore.create(
                 config_file_path=llmcore_config_path(config_path), config_overrides=overrides,

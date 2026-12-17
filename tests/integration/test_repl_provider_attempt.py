@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import sys
 from base64 import b64decode
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
@@ -179,6 +179,24 @@ def test_installed_avui_replaces_a_rejected_session_key_and_resends_the_recorded
     assert turn.closed and turn.closed["response"] == "The saved request succeeded."
 
 
+@contextmanager
+def _strict_embedding_profile(profile):
+    original = profile.read_bytes()
+    strict = original.replace(
+        b"[llmcore]\n",
+        b"[llmcore]\nembedding_warm_up_enabled=true\nembedding_warm_up_strict=true\n"
+        b'embedding_warm_up_models=["fixture-unavailable:embed"]\n',
+        1,
+    )
+    assert strict != original
+    profile.write_bytes(strict)
+    try:
+        yield
+        assert profile.read_bytes() == strict
+    finally:
+        profile.write_bytes(original)
+
+
 async def _browser_authorizes_timeout(tmp_path, entry, env, profile, turn):
     endpoint = tmp_path / "h.sock"
     path = f"api/turns/{turn.id}/provider-retry"
@@ -282,7 +300,8 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
             assert turn.provider_retry_eligible and len(turn.results) == 1 and len(script.requests) == 2
             at = turn.tail
             if surface == "browser":
-                asyncio.run(_browser_authorizes_timeout(tmp_path, entry, env, profile, turn))
+                with _strict_embedding_profile(profile):
+                    asyncio.run(_browser_authorizes_timeout(tmp_path, entry, env, profile, turn))
                 peer.send(b"/recovery\r")
             elif surface == "attached":
                 socket_dir = tmp_path / "companion"
@@ -290,7 +309,7 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
                 endpoint = socket_dir / "host.sock"
                 host = [str(entry), "--config", str(profile), "host"]
                 attach = [str(entry), "turn", "attach", turn.id, "--socket", str(endpoint), "--conversation"]
-                with local_host(tmp_path, env["HOME"], endpoint, command=host, env=env):
+                with _strict_embedding_profile(profile), local_host(tmp_path, env["HOME"], endpoint, command=host, env=env):
                     with Peer(attach, env, tmp_path, 30, tmp_path / "attached-retry.log", screen=True) as companion:
                         companion.terminal(b"watching conversation")
                         companion.send(b"/recovery\r")
