@@ -619,12 +619,13 @@ class HostService:
                         turn = active(db, self.workspace, parent)
                     else:
                         turn = selected
-                    darwin = darwin_question_scope(db, self.workspace, turn) if turn else None
+                    darwin = darwin_question_scope(db, self.workspace, turn, include_headless=field == "turn_id") if turn else None
                     if field == "turn_id" and darwin is None:
                         self._scope_in(db, "coding", turn)
                     question = None
                     if darwin is None or darwin["shared"]:
                         question = question_status(db, self.workspace, turn, darwin=darwin is not None,
+                                                   headless=darwin is not None and not darwin["parent"],
                                                    form=method == "question.form.pending")
                     return {"question": question if question and question["state"] in ("pending", "expiring") else None}
             case "turn.cancel.target":
@@ -835,7 +836,7 @@ class HostService:
                 question_id = _digest(params["question_id"], "question_id")
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    darwin = darwin_question_scope(db, self.workspace, turn)
+                    darwin = darwin_question_scope(db, self.workspace, turn, include_headless=True)
                     if darwin is not None and not darwin["shared"]:
                         raise HostError("not_found", "No such shared question")
                 if write:
@@ -848,8 +849,9 @@ class HostService:
                     )
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    self._scope_in(db, "darwin-interactive" if darwin is not None else "coding", turn)
-                    question = question_status(db, self.workspace, turn, question_id, form=form, darwin=darwin is not None)
+                    self._scope_in(db, darwin["category"] if darwin is not None else "coding", turn)
+                    question = question_status(db, self.workspace, turn, question_id, form=form, darwin=darwin is not None,
+                                               headless=darwin is not None and not darwin["parent"])
                 if question is None:
                     raise HostError("not_found", "No such recorded question")
                 return question

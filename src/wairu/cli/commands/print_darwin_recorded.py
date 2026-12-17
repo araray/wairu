@@ -17,7 +17,7 @@ from wairu.sessions.trace import TraceRecorder
 def run_recorded_darwin(
     recording, *, output_format, stream, trace_file, trace_context, trace_http, trace_http_bodies,
     policy, authority, route_hint, retry_provider_at, keep_journal_open, options, verifier_supervision, provider_config=None,
-    worker_trace=None, council_trace=None,
+    worker_trace=None, council_trace=None, question_policy=None,
 ):
     from wairu.cli.commands.print_cmd import _emit_headless, _run_headless, headless_council_capture, headless_worker_capture
     from wairu.repl.route_picker import RouteChoice
@@ -126,7 +126,10 @@ def run_recorded_darwin(
             exit_code = asyncio.run(_run_headless(
                 **options, output_format=output_format, stream=stream, engine="darwin", recorder=recorder,
                 darwin_recording=recording,
-                darwin_opening={"policy": list(policy), "authority": authority, **verifier_supervision},
+                darwin_opening={
+                    "policy": list(policy), "authority": authority, **verifier_supervision,
+                    **({"darwin_questions": question_policy} if question_policy is not None else {}),
+                },
             ))
             return exit_code
     except (ValueError, CoordinatorBusy) as exc:

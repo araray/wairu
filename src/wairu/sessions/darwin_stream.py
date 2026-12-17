@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from wairu.sessions.darwin_attempts import FlyDarwinAttempts
     from wairu.sessions.darwin_check import DarwinCompletionCheck
     from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+    from wairu.sessions.darwin_questions import DarwinQuestions
     from wairu.sessions.darwin_read_observation import DarwinReadObservation
     from wairu.sessions.darwin_recording import DarwinRecording
     from wairu.sessions.darwin_source_history import DarwinSourceHistory
@@ -669,6 +670,8 @@ class _MeteredDarwinProviderManager:
             usage.require_model_capacity()
         trace = usage.trace
         phase = kwargs.get("operation", "").removeprefix("cognitive.")
+        if usage.headless_questions is not None:
+            kwargs["context"] = usage.headless_questions.phase_context(kwargs["context"], _workspace_state.get(), phase)
         if usage.inline_images and phase in {"plan", "think", "think.activity", "finalize"}:
             messages = list(kwargs["context"])
             for index in range(len(messages) - 1, -1, -1):
@@ -937,6 +940,7 @@ class DarwinUsage:
         parent_spend: Any = None,
         interactive_recording: DarwinRecording | None = None, capture_native_input: bool = False,
         max_phase_input_tokens: int = 0,
+        headless_questions: DarwinQuestions | None = None,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -962,6 +966,7 @@ class DarwinUsage:
         self.interactive_recording = interactive_recording
         self.capture_native_input = capture_native_input
         self.max_phase_input_tokens = max_phase_input_tokens
+        self.headless_questions = headless_questions
         self.checkpointed = 0
         self._max_model_attempts = max_model_attempts
         self._started_model_attempts = 0

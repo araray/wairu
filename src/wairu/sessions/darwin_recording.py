@@ -523,9 +523,9 @@ class DarwinRecording:
             if "darwin_questions" in body:
                 from wairu.sessions.darwin_questions import validate_question_policy
 
-                if not interactive:
-                    raise ValueError("Blocking questions require recorded interactive Darwin.")
-                validate_question_policy(body["darwin_questions"])
+                question_policy = validate_question_policy(body["darwin_questions"])
+                if not interactive and (self.writer.parent or question_policy.get("background")):
+                    raise ValueError("Headless Darwin questions require a standalone turn and a blocking policy.")
             terminal_steering = {key for key in ("darwin_owner_steering", "darwin_attached_steering") if key in body}
             steering = body.get("darwin_steering")
             if "darwin_steering" in body and (

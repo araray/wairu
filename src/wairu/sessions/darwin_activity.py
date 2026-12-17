@@ -99,6 +99,8 @@ class DarwinWatch:
         if event["kind"] in ("question.requested", "question.form.requested", "question.resolved", "question.form.resolved",
                              "question.background.requested", "question.background.resolved"):
             return [{"type": "darwin.question", "tool": body["call_id"], "model_call": body["step"],
+                     "question_id": body["question_id"], "at": body.get("at", event["seq"]),
+                     **({"deadline_ms": body["deadline_ms"]} if "deadline_ms" in body else {}),
                      "state": "background" if body.get("state") == "pending" else body.get("state", "pending")}]
         if event["kind"] != "darwin.checkpoint":
             return [{"type": event["kind"]}]
@@ -234,6 +236,8 @@ def format_darwin_receipt(record):
         if "resend_of" in event:
             parts.append(f"resends call {event['resend_of']}")
         parts.extend(str(event[key]) for key in ("phase", "tool", "state", "outcome") if key in event)
+        if event["type"] == "darwin.question":
+            parts.extend((event["question_id"], f"question revision #{event['at']}"))
         if event["type"] in ("darwin.read_observation_ready", "darwin.read_observation_committed"):
             parts.extend((f"iteration {event['iteration']}", f"{event['bytes']} bytes"))
         if (instance := event.get("configured_instance") or event.get("provider")) and "model" in event:

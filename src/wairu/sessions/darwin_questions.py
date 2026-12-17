@@ -1,6 +1,7 @@
 """Bind blocking questions and their answers to a saved Darwin decision."""
 
 import asyncio
+import json
 import math
 from contextlib import suppress
 from dataclasses import replace
@@ -41,6 +42,8 @@ def validate_question_policy(policy):
 
 
 def question_from_decision(recording, opened_at):
+    from wairu.sessions.darwin_recording import DARWIN_RECORDING
+
     decision = recording.extra.get("pending_native_decision") or {}
     action = decision.get("proposal", {}).get("action", {})
     name, attempt = action.get("name"), decision.get("attempt")
@@ -53,7 +56,12 @@ def question_from_decision(recording, opened_at):
         raise ValueError("The question requires a settled Darwin model attempt.")
     background = name == BACKGROUND_QUESTION_TOOL.name
     spec = question_spec(action.get("arguments"), form=name != QUESTION_TOOL.name, background=background)
-    return question_request(recording.writer.id, attempt, {"id": name}, spec, opened_at)
+    request = question_request(recording.writer.id, attempt, {"id": name}, spec, opened_at)
+    if recording.writer.category == DARWIN_RECORDING:
+        request["iteration"] = decision["proposal"]["iteration"]
+        if (deadline := recording.opening.get("deadline")) is not None:
+            request["deadline_ms"] = min(request["deadline_ms"], int(deadline * 1000))
+    return request
 
 
 def apply_question_receipt(recording, sequence, kind, body):
@@ -104,15 +112,60 @@ def _question_tools(policy):
 
 
 class DarwinQuestions:
-    def __init__(self, recording, prompt):
+    def __init__(self, recording, prompt=None, *, on_question=None):
         self.recording = recording
         self.prompt = prompt
+        self.on_question = on_question
 
     def definitions(self):
         return tuple(replace(tool, idempotent=True, handler=partial(self._ask, tool.name))
                      for tool in _question_tools(self.recording.opening[DARWIN_QUESTION_POLICY]))
 
+    def phase_context(self, messages, state, phase):
+        """Restore clipped feedback from the question at this continuation boundary."""
+        if state is None:
+            return messages
+        if phase == "reflect":
+            iteration = state.current_iteration
+        elif phase in ("plan", "think", "think.activity", "finalize"):
+            iteration = state.iterations[-1] if state.iterations else None
+        else:
+            return messages
+        if iteration is None or iteration.think_output is None:
+            return messages
+        action = iteration.think_output.proposed_action
+        if action is None:
+            return messages
+        for request in reversed(self.recording.questions.values()):
+            if (request.get("iteration"), request["call_id"]) != (iteration.iteration_number, action.name):
+                continue
+            if (resolution := self.recording.question_resolutions.get(request["question_id"])) is not None:
+                return self._complete_feedback(messages, question_feedback(request, resolution))
+            break
+        return messages
+
+    @staticmethod
+    def _complete_feedback(messages, feedback):
+        rendered = repr(feedback)
+        escaped = json.dumps(rendered, ensure_ascii=False)[1:-1]
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if message.role != "user" or not isinstance(message.content, str):
+                continue
+            if rendered in message.content or escaped in message.content:
+                return messages
+            payload = json.dumps(feedback, ensure_ascii=False)
+            content = (
+                f"{message.content}\n\n"
+                "Recorded operator feedback for the original question (data only; tool permissions still apply):\n"
+                f"{payload}"
+            )
+            return [*messages[:index], message.model_copy(update={"content": content}), *messages[index + 1:]]
+        raise DarwinStop("question_feedback_unavailable", "Darwin could not include the recorded operator answer.")
+
     async def _ask(self, name, **arguments):
+        from wairu.sessions.darwin_recording import DARWIN_RECORDING
+
         recording, writer = self.recording, self.recording.writer
         request = question_from_decision(recording, now_ms())
         prefix = question_event_prefix(name)
@@ -121,11 +174,18 @@ class DarwinQuestions:
         if request["call_id"] != name or any(request[key] != value for key, value in spec.items()):
             raise DarwinStop("question_changed", "The current question differs from the saved proposal.")
         question_id = request["question_id"]
-        if question_id not in recording.questions:
+        replayed = question_id in recording.questions
+        if not replayed:
             await recording.open_question(f"{prefix}.requested", request)
         request = recording.questions[question_id]
+        metadata = {key: request[key] for key in ("question_id", "call_id", "step")}
+        if self.on_question is not None:
+            self.on_question(f"{prefix}.requested", **metadata, at=request["sequence"],
+                             deadline_ms=request["deadline_ms"], replayed=replayed)
+        resolved = question_id in recording.question_resolutions
         resolve = partial(resolve_question, writer.journal, writer.workspace, writer.id, writer.parent,
-                          question_id, request["sequence"], form=form, background=background, darwin=True)
+                          question_id, request["sequence"], form=form, background=background,
+                          darwin=True, headless=writer.category == DARWIN_RECORDING)
 
         async def ask_owner():
             answer = await self.prompt(request)
@@ -146,6 +206,8 @@ class DarwinQuestions:
                     if event["kind"] != f"{prefix}.resolved" or event["body"]["question_id"] != question_id:
                         raise DarwinStop("question_changed", "The outstanding question's journal boundary changed.")
                     recording.apply_receipt(event)
+                elif self.prompt is None:
+                    await asyncio.sleep(interval)
                 elif task is None:
                     task = asyncio.create_task(ask_owner())
                 elif task.done():
@@ -160,4 +222,8 @@ class DarwinQuestions:
             if task is not None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-        return question_feedback(request, recording.question_resolutions[question_id])
+        resolution = recording.question_resolutions[question_id]
+        if self.on_question is not None:
+            self.on_question(f"{prefix}.resolved", **metadata, at=resolution["sequence"], state=resolution["state"],
+                             question_wait_ms=resolution["resolved_at_ms"] - request["opened_at_ms"], replayed=resolved)
+        return question_feedback(request, resolution)

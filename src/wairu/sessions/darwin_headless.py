@@ -154,6 +154,7 @@ async def run_headless_darwin_turn(
     rune_catalog: Optional[Any] = None,
     persona_tool_allow: Optional[list[str]] = None,
     on_tool_outcome: Callable[[dict[str, Any]], None] | None = None,
+    on_question: Callable[..., None] | None = None,
     effort: str | None = None,
     listed_effort: bool = False,
     pin_route: bool = False,
@@ -304,6 +305,8 @@ async def run_headless_darwin_turn(
     ) if source is not None)
     effects = attempts = approvals = act_resume = decision_resume = observe_resume = edit_gate = steering = None
     read_observation = None
+    headless_questions = None
+    headless_question_tools = ()
     source_history = None
     correct_read_prefixes = False
     correct_edit_prefixes = False
@@ -338,6 +341,7 @@ async def run_headless_darwin_turn(
             headless_stream_decision_limit,
             snapshot_limits,
         )
+        from wairu.sessions.darwin_questions import DARWIN_QUESTION_POLICY, DarwinQuestions
         from wairu.sessions.darwin_stream import darwin_tool_metadata
         from wairu.sessions.darwin_source_guidance import workspace_read_resolver
         from wairu.sessions.journal import contract_digest
@@ -345,6 +349,13 @@ async def run_headless_darwin_turn(
         from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_CONTEXT_LINES
 
         darwin_config = recording.opening["darwin_config"]
+        if interactive is None and recording.opening.get(DARWIN_QUESTION_POLICY):
+            headless_questions = DarwinQuestions(recording, on_question=on_question)
+            definitions = headless_questions.definitions()
+            headless_question_tools = tuple(tool.name for tool in definitions)
+            if any(tool.name in headless_question_tools for tool in tools):
+                raise ValueError("A plugin conflicts with an admitted Darwin question tool.")
+            tools = (*tools, *definitions)
         if interactive is None and (limit := headless_stream_decision_limit(darwin_config)):
             if not supports_native_decision_stream(llmcore, llmcore.get_provider(provider), model):
                 raise DarwinUnavailable("The saved headless Darwin route needs verifiable native streams.")
@@ -504,7 +515,7 @@ async def run_headless_darwin_turn(
                     ))
                 shell = next((tool for tool in tools if recorded_local_shell(tool)), None) if supports_decision_resume else None
                 approvals = DarwinApprovalRecorder(
-                    recording, checkpoint_limits, native_tools=(*native_tools, *interactive.question_tools),
+                    recording, checkpoint_limits, native_tools=native_tools, question_tools=interactive.question_tools,
                     shell=shell, safe_shell_command=safe_shell_command, shared_review_bytes=shared_review_bytes,
                     coordination_tools=interactive.coordination_tools,
                     recovered_coordination=interactive.recovered_coordination,
@@ -513,12 +524,13 @@ async def run_headless_darwin_turn(
                 )
                 act_resume = approvals.saved_action()
                 decision_resume = approvals.saved_decision()
-        elif policy_effect_review or retains_read_decisions:
+        elif policy_effect_review or retains_read_decisions or headless_question_tools:
             from wairu.sessions.coding_receipts import local_edit
             from wairu.sessions.darwin_approval import DarwinApprovalRecorder, recorded_local_shell
             from wairu.sessions.saved_commands import approval_evidence_allowed
 
-            if (not supports_observe_resume or getattr(cycle, "supports_act_resume", False) is not True
+            if (((policy_effect_review or retains_read_decisions) and not supports_observe_resume)
+                    or getattr(cycle, "supports_act_resume", False) is not True
                     or getattr(cycle, "supports_native_decision_resume", False) is not True):
                 raise DarwinUnavailable("The saved headless tool recovery policy requires a supporting Darwin runtime.")
             if policy_effect_review and not record_due_local_hooks and (
@@ -533,6 +545,7 @@ async def run_headless_darwin_turn(
                 recording, checkpoint_limits, shell=shell, safe_shell_command=safe_shell_command,
                 native_tools=native_edits if policy_file_review else (),
                 native_tool_evidence=safe_hook_evidence if policy_file_review else None,
+                question_tools=headless_question_tools,
                 coordination_tools=coordination_tools,
                 safe_approval_evidence=safe_hook_evidence or partial(approval_evidence_allowed, llmcore),
                 read_tools=read_tools,
@@ -667,7 +680,7 @@ async def run_headless_darwin_turn(
             persona_allow=(
                 (lambda: persona_tool_allow) if persona_tool_allow is not None else None
             ),
-            hooks=lambda: hooks,
+            hooks=None if tool_def.name in headless_question_tools else lambda: hooks,
             moderation=lambda: moderation,
             approval=_policy_approval_strategy,
             policy_shell_review=policy_shell_review,
@@ -751,6 +764,7 @@ async def run_headless_darwin_turn(
         correct_read_prefixes=correct_read_prefixes,
         correct_edit_prefixes=correct_edit_prefixes,
         native_decision_stream_bytes=native_decision_stream_bytes,
+        headless_questions=headless_questions,
         steering=steering,
         parent_spend=parent_spend,
         capture_native_input=recording is not None and native_context_receipts(recording.opening["darwin_config"]),

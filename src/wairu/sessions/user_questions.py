@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from contextlib import suppress
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from jsonschema import Draft202012Validator
 
@@ -239,7 +239,7 @@ def _find_event(db, turn_id, kind, question_id=None):
     ).fetchone()
 
 
-def question_status(db, workspace, turn_id, question_id=None, *, form=False, background=False, darwin=False):
+def question_status(db, workspace, turn_id, question_id=None, *, form=False, background=False, darwin=False, headless=False):
     event_prefix = "question.background" if background else "question.form" if form else "question"
     if not turn_id or (request := _find_event(db, turn_id, f"{event_prefix}.requested", question_id)) is None:
         return None
@@ -247,7 +247,7 @@ def question_status(db, workspace, turn_id, question_id=None, *, form=False, bac
     revision, question_id = request["seq"], body["question_id"]
     if resolved := _find_event(db, turn_id, f"{event_prefix}.resolved", question_id):
         return _receipt(turn_id, question_id, revision, json.loads(resolved["body"]), resolved["seq"])
-    ready = _question_turn_ready(db, workspace, turn_id, darwin=darwin)
+    ready = _question_turn_ready(db, workspace, turn_id, darwin=darwin, headless=headless)
     state = "interrupted" if not ready else "expiring" if now_ms() >= body["deadline_ms"] else "pending"
     return {**body, "at": revision, "state": state}
 
@@ -259,13 +259,15 @@ def resolve_question(
     """An answer and expiry compete under the same lock as cancellation."""
     event_prefix = "question.background" if background else "question.form" if form else "question"
     with journal.transaction(write=True) as db:
-        category = "darwin-interactive" if darwin else "coding"
+        category = ("darwin-headless" if headless else "darwin-interactive") if darwin else "coding"
         target = db.execute(
             "SELECT tail FROM streams WHERE id=? AND workspace=? AND parent=? AND category=?",
             (turn_id, workspace, parent, category),
         ).fetchone()
-        if headless and (background or parent or not _headless_scope(db, workspace, turn_id)):
-            raise ValueError("This headless turn has no blocking question support")
+        if headless:
+            scope = _headless_scope(db, workspace, turn_id)
+            if background or parent or scope is None or scope["category"] != category:
+                raise ValueError("This headless turn has no blocking question support")
         request = _find_event(db, turn_id, f"{event_prefix}.requested", question_id) if target else None
         if request is None or request["seq"] != at:
             raise JournalConflict("Question revision changed. Read the pending question again")
@@ -273,6 +275,8 @@ def resolve_question(
         identity = {field: spec[field] for field in ("question_id", "step", "call_id")}
         payload = {**identity, "at": at, "state": "answered" if command_id else "expired"}
         if command_id:
+            if darwin and UUID(command_id).hex != command_id:
+                raise ValueError("Supply a canonical answer command ID")
             validate_answer(spec, answer)
             payload.update(command_id=command_id, answer=answer)
         if saved := _find_event(db, turn_id, f"{event_prefix}.resolved", question_id):
@@ -280,7 +284,7 @@ def resolve_question(
             if not command_id or payload == {k: v for k, v in body.items() if k != "resolved_at_ms"}:
                 return _receipt(turn_id, question_id, at, body, saved["seq"])
             raise JournalConflict("The question already has a resolution")
-        if not _question_turn_ready(db, workspace, turn_id, darwin=darwin):
+        if not _question_turn_ready(db, workspace, turn_id, darwin=darwin, headless=headless):
             raise JournalConflict("The turn is stopping or has ended")
         stamp = max(now_ms(), spec["opened_at_ms"])
         if command_id and stamp >= spec["deadline_ms"]:
@@ -303,38 +307,44 @@ def resolve_question(
         return _receipt(turn_id, question_id, at, payload, committed)
 
 
-def _question_turn_ready(db, workspace, turn_id, *, darwin):
+def _question_turn_ready(db, workspace, turn_id, *, darwin, headless=False):
     if not darwin:
         return cancel_target(db, workspace, turn_id)["state"] == "ready"
     return db.execute("""
         SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
-        WHERE s.workspace=? AND s.id=? AND s.category='darwin-interactive'
+        WHERE s.workspace=? AND s.id=? AND s.category=?
         AND e.kind='darwin.opened' AND json_extract(e.body,'$.darwin_questions.version')=1
         AND NOT EXISTS (SELECT 1 FROM events t WHERE t.stream=s.id
                         AND t.kind IN ('darwin.completed','darwin.abandoned'))
-    """, (workspace, turn_id)).fetchone() is not None
+    """, (workspace, turn_id, "darwin-headless" if headless else "darwin-interactive")).fetchone() is not None
 
 
-def darwin_question_scope(db, workspace, turn_id):
+def darwin_question_scope(db, workspace, turn_id, *, include_headless=False):
     return db.execute("""
-        SELECT s.parent, coalesce(json_type(e.body,'$.darwin_questions.shared')='true',0) AS shared
+        SELECT s.parent, s.category, coalesce(json_type(e.body,'$.darwin_questions.shared')='true',0) AS shared
         FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
-        WHERE s.workspace=? AND s.category='darwin-interactive' AND s.id=? AND e.kind='darwin.opened'
-    """, (workspace, turn_id)).fetchone()
+        WHERE s.workspace=? AND s.id=? AND e.kind='darwin.opened'
+        AND (s.category='darwin-interactive' OR (? AND s.category='darwin-headless' AND s.parent=''
+             AND json_extract(e.body,'$.darwin_questions.version')=1
+             AND json_type(e.body,'$.darwin_questions.background') IS NULL))
+    """, (workspace, turn_id, include_headless)).fetchone()
 
 
 def _headless_scope(db, workspace, turn_id):
     return db.execute("""
-        SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
-        WHERE s.workspace=? AND s.id=? AND s.category='coding' AND s.parent=''
-        AND e.kind='turn.opened' AND json_type(e.body,'$.headless_questions')='true'
+        SELECT s.category FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+        WHERE s.workspace=? AND s.id=? AND s.parent=''
+        AND ((s.category='coding' AND e.kind='turn.opened' AND json_type(e.body,'$.headless_questions')='true')
+          OR (s.category='darwin-headless' AND e.kind='darwin.opened'
+              AND json_extract(e.body,'$.darwin_questions.version')=1
+              AND json_type(e.body,'$.darwin_questions.background') IS NULL))
     """, (workspace, turn_id)).fetchone()
 
 
 def read_headless_question(journal, workspace, turn_id, question_id=None):
     with journal.transaction() as db:
         db.execute("BEGIN")
-        if not _headless_scope(db, workspace, turn_id):
+        if (scope := _headless_scope(db, workspace, turn_id)) is None:
             raise ValueError("This headless turn has no blocking question support in this workspace")
         candidates = [
             (row["seq"], form, json.loads(row["body"])) for form, kind in (
@@ -344,7 +354,8 @@ def read_headless_question(journal, workspace, turn_id, question_id=None):
         if not candidates:
             raise ValueError("No question matches this recorded headless turn")
         _, form, request = max(candidates, key=lambda item: item[0])
-        return question_status(db, workspace, turn_id, request["question_id"], form=form)
+        return question_status(db, workspace, turn_id, request["question_id"], form=form,
+                               darwin=scope["category"] == "darwin-headless", headless=True)
 
 
 def read_answer_json(source):
@@ -362,11 +373,11 @@ def answer_headless_question(journal, workspace, turn_id, question_id, at, comma
         raise ValueError("Supply the question revision and an answer command ID")
     with journal.transaction() as db:
         db.execute("BEGIN")
-        if not _headless_scope(db, workspace, turn_id):
+        if (scope := _headless_scope(db, workspace, turn_id)) is None:
             raise ValueError("This headless turn has no blocking question support in this workspace")
         form = _find_event(db, turn_id, "question.form.requested", question_id) is not None
     return resolve_question(journal, workspace, turn_id, "", question_id, at, command_id=command_id,
-                            answer=answer, form=form, headless=True)
+                            answer=answer, form=form, headless=True, darwin=scope["category"] == "darwin-headless")
 
 
 def protect_question_profile(db, *, version=None):

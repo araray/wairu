@@ -13746,8 +13746,8 @@ an outstanding request while the turn is paused, then continue with
 
 ### Answer questions during a headless turn
 
-Start a Lite run with `--allow-questions` to offer native blocking questions
-and forms. The flag enables recording. Use the turn ID shown by the run and
+Start a Lite or Darwin run with `--allow-questions` to offer native blocking
+questions and forms. The flag enables recording. Use the turn ID shown by the run and
 the question ID and `at` returned by `turn question` in another terminal.
 
 ```sh
@@ -13769,6 +13769,15 @@ elapsed wait. Read the question content with `turn question`. An answer can
 be submitted before the original deadline even while the run is paused or
 its owner has exited. `--resume-turn TURN_ID` restores the same question.
 Reusing `--command-id UUID` makes an identical answer submission idempotent.
+
+Add `--engine darwin` for a Darwin run. Darwin keeps the original question
+deadline within the recorded turn's configured cycle deadline. A local
+companion can discover the question by its exact turn ID and answer it
+when the companion allows writes. For local CLI-only answers, set
+`[wairu.darwin].headless_share_questions = false` before starting the turn.
+Set `headless_question_poll_seconds` in the same section to change how
+often the run checks for a committed answer. It defaults to 0.1 seconds.
+The recorded policy applies on resume.
 
 ### Steer a running headless turn
 

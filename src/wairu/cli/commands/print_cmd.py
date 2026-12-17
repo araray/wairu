@@ -807,12 +807,13 @@ def print_command(
         return EXIT_FATAL
     if recorded_darwin:
         from wairu.cli.commands.print_darwin_recorded import run_recorded_darwin
+        from wairu.sessions.darwin_questions import DEFAULT_QUESTION_POLL_SECONDS, validate_question_policy
 
         if council_preset is not None and council_budget is None:
             print("Error: Headless Darwin private Council requires its own --council-budget.", file=sys.stderr)
             return EXIT_FATAL
         if any((route, preview_context, spec_workflow_scope,
-                pin_task, allow_steering, allow_questions, review_tools, require_edit,
+                pin_task, allow_steering, review_tools, require_edit,
                 retry_read_timeout, reserve_check_round)):
             print("Error: These Lite turn options are unavailable for recorded Darwin turns.", file=sys.stderr)
             return EXIT_FATAL
@@ -826,6 +827,10 @@ def print_command(
         })
         policy_tools = sorted(parse_allowed_tools(allowed_tools)) if allowed_tools is not None else None
         try:
+            question_policy = validate_question_policy({
+                "version": 1, "shared": darwin_section.get("headless_share_questions", True),
+                "poll_seconds": darwin_section.get("headless_question_poll_seconds", DEFAULT_QUESTION_POLL_SECONDS),
+            }) if allow_questions else None
             verifier_supervision = (
                 {**verifier_supervision_fields(protocol_section or {}),
                  **verifier_edit_observation_fields(protocol_section or {})}
@@ -839,6 +844,7 @@ def print_command(
             trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
             policy=(permission_mode, policy_tools), authority=authority, route_hint=(provider, model),
             verifier_supervision=verifier_supervision,
+            question_policy=question_policy,
             retry_provider_at=retry_provider_at, keep_journal_open=keep_coding_journal_open,
             provider_config=early_config,
             options={
@@ -1923,7 +1929,8 @@ async def _run_headless(
                 print(f"Recorded Darwin turn {darwin_recording.writer.id}", file=sys.stderr, flush=True)
                 if stream:
                     stream.turn_id = darwin_recording.writer.id
-                    stream.emit("turn.opened", engine="darwin")
+                    stream.emit("turn.opened", engine="darwin",
+                                **({"headless_questions": True} if darwin_recording.opening.get("darwin_questions") else {}))
             if PARENT_SPEND in darwin_recording.opening:
                 parent_spend = await asyncio.to_thread(
                     DarwinParentSpending, llmcore, darwin_recording, provider=provider, model=model,
@@ -2707,6 +2714,13 @@ async def _run_headless_darwin(
     from wairu.repl.session import clean_assistant_text
     from wairu.sessions.darwin_check import DarwinCompletionCheck
     from wairu.sessions.darwin_verifier_job import pending_verifier_job, restore_verifier_job
+
+    def announce_question(kind: str, **fields) -> None:
+        if stream is not None:
+            stream.emit(kind, **fields)
+        elif kind.endswith(".requested"):
+            print(f"Operator question. Run wairu turn question {recording.writer.id}",
+                  file=sys.stderr, flush=True)
     from wairu.sessions.darwin_headless import (
         DarwinHeadlessResult,
         DarwinUnavailable,
@@ -2787,6 +2801,8 @@ async def _run_headless_darwin(
                 **({"required_check": check} if check is not None else {}),
                 **({"effort": effort, "listed_effort": listed_effort} if effort is not None else {}),
                 **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
+                **({"on_question": announce_question}
+                   if recording is not None and recording.opening.get("darwin_questions") else {}),
                 **({"trace": recorder} if recorder is not None else {}),
                 **({"recording": recording} if recording is not None else {}),
                 **({"parent_spend": parent_spend} if parent_spend is not None else {}),

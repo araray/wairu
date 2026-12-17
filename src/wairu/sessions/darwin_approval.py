@@ -59,10 +59,11 @@ def recorded_local_shell(tool) -> bool:
 class DarwinApprovalRecorder:
     def __init__(self, recording, snapshot_limits: dict, *, native_tools=(), shell=None, safe_shell_command=None,
                  coordination_tools=(), recovered_coordination=(), safe_approval_evidence=None, shared_review_bytes=None,
-                 native_tool_evidence=None, read_tools=()):
+                 native_tool_evidence=None, read_tools=(), question_tools=()):
         self._recording = recording
         self._limits = snapshot_limits
         self._native_tools = frozenset(native_tools)
+        self._question_tools = frozenset(question_tools)
         self._read_tools = frozenset(read_tools)
         self._shell = shell
         self._safe_shell_command = safe_shell_command
@@ -80,7 +81,9 @@ class DarwinApprovalRecorder:
         """Join the parsed decision and previous phase state to the provider receipt."""
         from llmcore.agents.cognitive.models import NativeDecisionCheckpoint
 
-        if state is None or not (self._native_tools or self._shell or self._coordination_tools or self._read_tools):
+        if state is None or not (
+            self._native_tools or self._question_tools or self._shell or self._coordination_tools or self._read_tools
+        ):
             return {}
         saved = NativeDecisionCheckpoint.from_response(state, response)
         if saved is None or saved.action.name in self._recovered_coordination or not self._recoverable(saved.action):
@@ -107,6 +110,8 @@ class DarwinApprovalRecorder:
             return self._shell is not None and self._shell_text_allowed(action.arguments)
         if action.name in self._coordination_tools or action.name in self._read_tools:
             return self._safe_approval_evidence(action.arguments)
+        if action.name in self._question_tools:
+            return True
         return action.name in self._native_tools and (
             self._native_tool_evidence is None or self._native_tool_evidence(action.arguments)
         )

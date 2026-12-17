@@ -3,9 +3,10 @@
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,9 +14,192 @@ import pytest
 
 from benchmarks import replacement
 from tests.integration.test_companion_socket import local_host, ready_socket
-from tests.integration.test_recorded_darwin import invoke, profile_for
+from tests.integration.test_recorded_darwin import CLI, invoke, profile_for
 from tests.integration.test_repl_route_picker import Script
+from wairu.host.client import connect_host
 from wairu.host.protocol import HostError
+from wairu.sessions.darwin_recording import DARWIN_RECORDING
+from wairu.sessions.journal import SessionJournal, UninitializedJournal
+
+
+@pytest.mark.parametrize("mode", ["live-choice", "offline-form", "offline-expiry"])
+def test_headless_darwin_answers_its_original_question(tmp_path, mode):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    question = "PRIVATE-FIXTURE Which UI should be used?"
+    item = {"question": question, "choices": [{"id": "three", "label": "3D"}, {"id": "flat", "label": "2D"}]}
+    choice = {"choice_id": "three"}
+    note = "PRIVATE-ANSWER " + "A" * 3900 + " ANSWER-TAIL-FIXTURE"
+    form, expiry = mode == "offline-form", mode == "offline-expiry"
+    tool = "ask_user_questions" if form else "ask_user_question"
+    prefix = "question.form" if form else "question"
+    spec = {"questions": [{"id": "ui", **item},
+                          {"id": "note", "question": "What should the interface show?", "allow_text": True}]} if form else item
+    answer = {"answers": [{"id": "ui", "answer": choice}, {"id": "note", "answer": {"text": note}}]} if form else choice
+    provider, phases = Script(), []
+
+    def reply(body):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            phases.append("plan")
+            return "1. Ask the operator.\n2. Confirm the selection."
+        if "propose" not in phases:
+            names = {entry["function"]["name"] for entry in body["tools"]}
+            assert {"ask_user_question", "ask_user_questions"} <= names
+            assert "ask_user_in_background" not in names
+            phases.append("propose")
+            return "headless-choice", tool, {**spec, "timeout_seconds": 5 if expiry else 90}
+        if expiry:
+            assert "expired" in messages
+        else:
+            assert "answered" in messages and "choice_id" in messages and "three" in messages
+        if form:
+            assert note in messages
+            assert messages.count(note) == 1
+            assert "Recorded operator feedback for the original question" in messages
+        if "You are a reflective AI agent" in messages:
+            phases.append("reflect")
+            return "STEP_COMPLETED: yes\nPROGRESS: 0.5"
+        phases.append("finish")
+        return "Final Answer: The recorded question was handled."
+
+    provider.answer = reply
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if form:
+            profile.write_text(profile.read_text() + "\nheadless_share_questions = false\nheadless_question_poll_seconds = 0.05\n")
+        if os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        args = ("--engine", "darwin", "--output-format", "jsonl")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        with subprocess.Popen(
+            [*CLI, "--config", str(profile), *args, "-p", "Ask about the checkout.", "--allow-questions"],
+            cwd=workspace, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as owner:
+            try:
+                deadline = time.monotonic() + 20
+                while owner.poll() is None and time.monotonic() < deadline:
+                    with suppress(FileNotFoundError, UninitializedJournal):
+                        if streams := journal.streams(str(workspace), DARWIN_RECORDING):
+                            turn = streams[0]["id"]
+                            events = list(journal.replay(str(workspace), DARWIN_RECORDING, turn))
+                            if events and events[-1]["kind"] == f"{prefix}.requested":
+                                break
+                    time.sleep(0.04)
+                else:
+                    owner.kill()
+                    stdout, stderr = owner.communicate(timeout=5)
+                    pytest.fail(stdout + stderr)
+                if mode != "live-choice":
+                    owner.kill()
+                    initial, _ = owner.communicate(timeout=5)
+                before = len(provider.requests)
+
+                def cli(*command, **kwargs):
+                    return invoke(workspace, env, profile, *command, **kwargs)
+
+                pending = cli("turn", "question", turn)
+                assert pending.returncode == 0, pending.stderr
+                request = json.loads(pending.stdout)
+                assert request["state"] in (("pending", "expiring") if expiry else ("pending",))
+                assert request["call_id"] == tool
+                outside = invoke(tmp_path, env, profile, "turn", "question", turn)
+                assert outside.returncode != 0 and question not in outside.stdout + outside.stderr
+
+                command_id = uuid4().hex
+                question_id, revision = request["question_id"], request["at"]
+                if expiry:
+                    time.sleep(max(0, request["deadline_ms"] / 1000 - time.time()) + 0.02)
+                    rejected = cli("turn", "answer", turn, question_id, "--at", str(revision), "--choice", "three")
+                    assert rejected.returncode != 0 and "deadline passed" in rejected.stderr
+                elif form:
+                    address = (*CLI, "--config", str(profile), "turn", "answer", turn, question_id, "--answer-file", "-")
+
+                    async def check_local_only():
+                        async with connect_host(workspace, command=(*CLI, "host"), env=env) as client:
+                            assert await client.pending_question(turn, form=True) is None
+                            with pytest.raises(HostError, match="No such shared question"):
+                                await client.read_question(turn, question_id, form=True)
+
+                    asyncio.run(check_local_only())
+
+                    def submit(at, data=answer):
+                        return subprocess.run([*address, "--command-id", command_id, "--at", str(at)], cwd=workspace,
+                                              env=env, input=json.dumps(data), capture_output=True, text=True, timeout=20)
+
+                    assert submit(revision - 1).returncode != 0
+                    assert submit(revision, {"answers": []}).returncode != 0
+                    accepted = submit(revision)
+                    assert accepted.returncode == 0, accepted.stderr
+                    assert json.loads(accepted.stdout)["state"] == "answered"
+                    assert submit(revision).stdout == accepted.stdout
+                    profile.write_text(profile.read_text().replace("0.05", "99"))
+                if mode != "live-choice":
+                    assert len(provider.requests) == before
+                    resumed = cli(*args, "--resume-turn", turn)
+                    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+                    output = initial + resumed.stdout
+                else:
+                    async def answer_from_companion():
+                        host = {"command": (*CLI, "--config", str(profile), "host"), "env": env}
+                        async with connect_host(workspace, read_only=True, **host) as client:
+                            assert await client.pending_question(turn) == request
+                            with pytest.raises(HostError, match="read-only"):
+                                await client.answer_question(turn, question_id, command_id, at=revision, answer=answer)
+                        async with connect_host(workspace, **host) as client:
+                            accepted = await client.answer_question(turn, question_id, command_id, at=revision, answer=answer)
+                            assert accepted["state"] == "answered"
+
+                    asyncio.run(answer_from_companion())
+                    output, stderr = owner.communicate(timeout=30)
+                    assert owner.returncode == 0, output + stderr
+            finally:
+                if owner.poll() is None:
+                    owner.kill()
+                    owner.communicate(timeout=5)
+        assert "The recorded question was handled." in output
+        assert question not in output and "PRIVATE-ANSWER" not in output and "ANSWER-TAIL-FIXTURE" not in output
+        frames = [json.loads(line) for line in output.splitlines()]
+        starts = [frame for frame in frames if frame["type"] == f"{prefix}.requested"]
+        assert len(starts) in ((1,) if mode == "live-choice" else (1, 2))
+        assert all(frame["question_id"] == question_id and frame["at"] == revision for frame in starts)
+        assert starts[-1]["replayed"] is (mode != "live-choice")
+        assert all(frame["deadline_ms"] == request["deadline_ms"] for frame in starts)
+        resolutions = [frame for frame in frames if frame["type"] == f"{prefix}.resolved"]
+        assert len(resolutions) == 1
+        assert resolutions[0]["state"] == ("expired" if expiry else "answered")
+        assert resolutions[0]["replayed"] is form
+        observed = cli("turn", "watch", turn, "--once", "--json")
+        assert observed.returncode == 0, observed.stdout + observed.stderr
+        assert question not in observed.stdout and "PRIVATE-ANSWER" not in observed.stdout
+        assert question_id in observed.stdout
+        events = list(journal.replay(str(workspace), DARWIN_RECORDING, turn))
+        assert sum(event["kind"] == f"{prefix}.requested" for event in events) == 1
+        assert sum(event["kind"] == f"{prefix}.resolved" for event in events) == 1
+        assert phases.count("plan") == phases.count("propose") == phases.count("finish") == 1
+        assert not provider.failures
+
+
+def test_headless_darwin_requires_opt_in_for_questions(tmp_path):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    provider = Script()
+
+    def reply(body):
+        assert not any(entry["function"]["name"].startswith("ask_user_") for entry in body.get("tools", ()))
+        if "strategic planning agent" in json.dumps(body["messages"]):
+            return "1. Answer directly."
+        return "Final Answer: No question needed."
+
+    provider.answer = reply
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        result = invoke(workspace, env, profile, "--engine", "darwin", "--record-turn", "-p", "Answer directly.")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "No question needed." in result.stdout
+        assert not provider.failures
 
 
 @pytest.mark.parametrize("mode", ["choice", "form", "expiry", "mixed-choice", "mixed-form"])
