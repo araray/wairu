@@ -221,6 +221,10 @@ main()
                 assert "native_input" not in retained
 
         if boundary == "settled-tool":
+            paused = invoke(workspace, env, profile, "turn", "pause", turn, "--at", str(recovery["through_seq"]))
+            assert paused.returncode == 0, paused.stdout + paused.stderr
+            pause = json.loads(paused.stdout)
+            assert pause["state"] == "paused" and pause["pause_seq"] == recovery["through_seq"] + 1
             original = profile.read_text()
             drift = Script()
             saved_rows = list(ledger.journal.replay(str(workspace), DARWIN_RECORDING, turn))
@@ -269,6 +273,8 @@ main()
         inspection = invoke(workspace, env, profile, "turn", "show", turn)
         assert inspection.returncode == 0, inspection.stderr
         status = json.loads(inspection.stdout)
+        if boundary == "settled-tool":
+            assert "paused" not in status
         if capture:
             samples = [measure_native_input(request["body"]) for request in provider.requests]
             summary = status["native_input_summary"]
