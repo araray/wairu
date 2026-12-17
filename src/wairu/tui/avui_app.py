@@ -2852,6 +2852,7 @@ class WairuAvui:
         await asyncio.to_thread(terminal_job, jobs, job_id)
         await asyncio.to_thread(jobs.read, job_id, "stdout", offset, 1)
         await suspend(lambda: attach_terminal(jobs, job_id, offset))
+        self.notices.announce("Returned to chat · Enter sends")
 
     def _close_job_output(self):
         if self.job_output is not None and self.surface.tree is not None:

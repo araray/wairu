@@ -271,8 +271,8 @@ async def _prompt(connection, session_id, text, *, timeout=30):
     )
 
 
-async def _wait_for_cut(work, path):
-    async with asyncio.timeout(20):
+async def _wait_for_cut(work, path, *, timeout=20):
+    async with asyncio.timeout(timeout):
         while not path.exists():
             assert not work.done(), work.exception()
             await asyncio.sleep(0.05)

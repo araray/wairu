@@ -177,13 +177,13 @@ def test_local_chat_runs_and_reattaches_shells_without_a_model(tmp_path, monkeyp
             peer.send(b"cd child; export WAIRU_PTY_STATE=saved; printf 'state=%s\\n' \"$WAIRU_PTY_STATE\"\r")
             peer.terminal(b"state=saved")
             peer.send(b"\x1d")
-            peer.terminal(prompt)
+            peer.terminal(prompt if classic else b"Returned to chat")
             assert jobs.inspect(terminal_id)["state"] == "running"
             peer.send(f"/jobs attach {terminal_id}\r".encode())
             peer.terminal(b"disconnects from this job")
             peer.send(b"printf 'continued=%s:%s\\n' \"$WAIRU_PTY_STATE\" \"${PWD##*/}\"; exit 9\r")
             peer.terminal(b"continued=saved:child")
-            peer.terminal(prompt)
+            peer.terminal(prompt if classic else b"Returned to chat")
             assert settled(jobs, terminal_id)["returncode"] == 9
         finally:
             if terminal_id and jobs.inspect(terminal_id)["state"] in ACTIVE:

@@ -440,9 +440,9 @@ async def test_native_terminal_approval_input_and_restart(plan_host, cut):
         if cut is None:
             assert (await _prompt(connection, session, "Use the interactive terminal.")).stop_reason == "end_turn"
         else:
-            work = asyncio.create_task(_prompt(connection, session, "Use the interactive terminal."))
+            work = asyncio.create_task(_prompt(connection, session, "Use the interactive terminal.", timeout=45))
             try:
-                await asyncio.to_thread(until, (workspace / "terminal-cut").exists)
+                await _wait_for_cut(work, workspace / "terminal-cut", timeout=40)
                 process.kill()
                 await process.wait()
             finally:
