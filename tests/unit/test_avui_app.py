@@ -3332,7 +3332,7 @@ def _terminal_fixture_environment(env):
 
 
 def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), line_input=True, visible=False):
-    """Typing on first focus must reach the composer and quitting must restore the PTY."""
+    """Drive a PTY using byte markers on the wire and string markers on screen."""
     import os
     import select
     import struct
@@ -3361,7 +3361,9 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
         )
         data = bytearray()
         screen = None
-        if visible:
+        markers = [marker for condition, _ in actions
+                   for marker in (condition if isinstance(condition, tuple) else (condition,))]
+        if visible or any(isinstance(marker, str) for marker in markers):
             from avui.testing import VtScreen
 
             screen = VtScreen(Size(*reversed(dimensions)))
@@ -3373,7 +3375,11 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
                 screen.feed(chunk)
 
         def contains(marker):
-            return marker in data if screen is None else marker.decode() in screen.plain_text()
+            if isinstance(marker, str):
+                return marker in screen.plain_text()
+            if visible:
+                return marker.decode() in screen.plain_text()
+            return marker in data
 
         def expect(marker):
             deadline = time.monotonic() + 20
@@ -3383,10 +3389,12 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
                     return marker()
                 if isinstance(marker, tuple):
                     return all(map(contains, marker))
-                return contains(marker) if isinstance(marker, bytes) else marker.exists()
+                return contains(marker) if isinstance(marker, (bytes, str)) else marker.exists()
 
             while not reached():
-                assert process.poll() is None and time.monotonic() < deadline, (marker, bytes(data[-3000:]))
+                assert process.poll() is None and time.monotonic() < deadline, (
+                    marker, bytes(data[-3000:]), screen.plain_text() if screen is not None else None,
+                )
                 if select.select([master], [], [], 0.1)[0]:
                     read_frame()
 

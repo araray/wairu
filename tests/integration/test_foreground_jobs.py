@@ -904,13 +904,13 @@ def test_owner_avui_takes_over_a_model_terminal_and_returns_to_chat(plan_host):
             [
                 (b"Enter sends", b"Open the terminal.\r"),
                 (b"/allow 1", b"/allow 1\r"),
-                (b"The interactive job is ready.", attach),
+                ("The interactive job is ready.", attach),
                 (b"PTY shell ready", b"first\r"),
                 (b"First input delivered", b"\x1d"),
-                (b"Terminal detached", reattach),
+                ("Terminal detached · Returned to chat", reattach),
                 (b"disconnects from this job", b"second\r"),
-                (b"Terminal ended", b"Chat after terminal.\r"),
-                (b"The same conversation is still open.", b"/quit\r"),
+                ("Terminal ended · Returned to chat", b"Chat after terminal.\r"),
+                ("The same conversation is still open.", b"/quit\r"),
             ],
             cwd=workspace, dimensions=(27, 110), line_input=False,
         )
