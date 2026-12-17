@@ -829,6 +829,8 @@ def test_installed_terminal_adds_an_endpoint_and_switches_without_losing_history
     from replacement_interactive import Peer
 
     use_responses = protocol == "openai-responses"
+    followup = "Use the earlier fixture context."
+    chat_answer = "Gateway retained the earlier fixture context."
 
     class GatewayScript(Script):
         def answer(self, body):
@@ -843,6 +845,8 @@ def test_installed_terminal_adds_an_endpoint_and_switches_without_losing_history
                 ):
                     raise ValueError("Expected verified local tool feedback on the same Responses route")
                 return "Wairu Responses tool round verified."
+            if body["messages"][-1]["content"] == followup:
+                return chat_answer
             return super().answer(body)
 
     script = GatewayScript()
@@ -927,11 +931,11 @@ def test_installed_terminal_adds_an_endpoint_and_switches_without_losing_history
             assert len(authorization) == request_count
             if backend != "avui":
                 peer.terminal(ready)
-            peer.send(b"Use the earlier fixture context.\r")
+            peer.send(f"{followup}\r".encode())
             if use_responses:
                 peer.terminal(b"Wairu Responses tool round verified.")
             else:
-                peer.terminal(b"Wairu route verified.")
+                peer.terminal(chat_answer.encode())
             if backend != "avui":
                 peer.terminal(ready)
             peer.send(b"/quit\r")
