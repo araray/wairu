@@ -2271,9 +2271,16 @@ async def _publish_headless_result(
         if receipts:
             from wairu.sessions.turn_usage import settled_model_tokens
 
-            with receipts.journal.transaction() as db:
-                db.execute("BEGIN")
-                tokens_used = settled_model_tokens(db, receipts)
+            try:
+                with receipts.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    tokens_used = settled_model_tokens(db, receipts)
+            except UnsettledTurn:
+                raise
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                if receipts.budget_id:
+                    raise UnsettledTurn("budget_unconfirmed", "A model step has no matching within-budget settlement") from exc
+                raise
         source = "settled_requests" if tokens_used is not None else "saved_session"
         payload.update({
             "session_id": session_id,
