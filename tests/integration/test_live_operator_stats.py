@@ -378,7 +378,7 @@ def test_next_reports_failed_verification_through_the_repair_and_reports_the_pas
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         command = [str(entry), *flags[:2], "run", "--session", "owner", "--require-check", verify[1]["command"]]
-        with Peer(command, env, workspace, 60, tmp_path / "repair.log") as peer:
+        with Peer(command, env, workspace, 60, tmp_path / "repair.log", screen=True) as peer:
             peer.terminal(b"Enter sends")
             peer.send(fixture.PROMPT.encode() + b"\r")
             peer.terminal(b"/allow 1")
@@ -389,18 +389,17 @@ def test_next_reports_failed_verification_through_the_repair_and_reports_the_pas
             peer.send(b"/allow 1\r")
             peer.terminal(b"/allow 2")
             peer.send(b"/status\r")
-            peer.terminal("Required shell check · failed (exit 1)".encode())
+            peer.visible("Session Status", "Required shell check · failed (exit 1)")
             peer.send(b"/allow 2\r")
             peer.terminal(b"/allow 3")
             peer.send(b"/usage last\r")
-            peer.terminal(b"failed (exit 1)")
-            peer.terminal("4 recorded · 1 awaiting approval · 1 failed".encode())
+            peer.visible("Usage", "Required shell check · failed (exit 1)", "4 recorded · 1 awaiting approval · 1 failed")
             peer.send(b"/allow 3\r")
             try:
                 peer.terminal(b"exit 0")
                 assert finish.wait(10), (len(model.requests), model.failures)
                 peer.send(b"/usage last\r")
-                peer.terminal(b"passed (exit 0)")
+                peer.visible("Usage", "Required shell check · passed (exit 0)")
                 turn.load()
                 live = turn.status()["required_check"]
                 assert turn.closed is None and live["step"] == 3 and live["exit_code"] == 0
@@ -462,7 +461,7 @@ def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monk
                 profile.write("offload_shell_feedback=true\n")
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
         launch = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--session", "owner"]
-        with Peer(launch, env, tmp_path, 55, log) as peer:
+        with Peer(launch, env, tmp_path, 55, log, screen=True) as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Run this approved check.\r")
             peer.terminal(b"/allow 1")
@@ -489,7 +488,7 @@ def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monk
             peer.terminal(b"The approved check completed")
             if offload:
                 peer.send(b"/usage last\r")
-                peer.terminal(b"Shell feedback offload")
+                peer.visible("Usage", "Shell feedback offload")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 

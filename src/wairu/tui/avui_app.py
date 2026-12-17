@@ -4456,15 +4456,18 @@ class WairuAvui:
                 labels = {name for name, _ in rows}
                 run_counts = ("This run · Lite calls", "This run · side questions") if token == "usage" else ()
                 if token == "usage" and args.strip().casefold() == "last":
+                    tool_summary = ("Local tool calls", "Shell feedback offload", "File feedback offload")
                     spending = ("Current recorded turn", "Saved model steps")
                     hold_prefix = "Turn · "
                     if "Turn spending · USD" in labels:
                         lines_visible = 9
                 else:
+                    tool_summary = ()
                     spending = ("Workspace spending · USD",)
                     hold_prefix = "Workspace · "
                 priority = {name: order for order, name in enumerate((
-                    "Activity", "Recorded route" if "Recorded route" in labels else "Model route",
+                    "Activity", "Required shell check", *tool_summary,
+                    "Recorded route" if "Recorded route" in labels else "Model route",
                     "Provider-reported fees", "This run · provider-reported fees", "Current turn · provider-reported fees",
                     "Recorded input / output", "This run · token sources", "This run · cache read", "This run · reasoning output",
                     "This run · input / output", *run_counts, "This run · Darwin input / output", "Model requests",
@@ -4473,10 +4476,11 @@ class WairuAvui:
                     "Turn spending · USD",
                 ))}
                 rows.sort(key=lambda row: priority.get(row[0], len(priority)))
-            elif self.streaming_block is None and not live:
-                # Transcript blocks follow the bottom of the report.
+            elif not live:
+                # Reports appended after streaming also follow the bottom of the transcript.
                 summary_labels = {
-                    "Local tool calls", "Tool round limit", "Tool stop", "Shell feedback offload", "File feedback offload",
+                    "Required shell check", "Local tool calls", "Tool round limit", "Tool stop",
+                    "Shell feedback offload", "File feedback offload",
                 }
                 if activity.current_turn_meter is None:
                     summary_labels.add("Model requests")
