@@ -15371,8 +15371,9 @@ Python clients can obtain the current sequence and `steering_enabled` from
 Use `/recovery` in an attached terminal to inspect the pending turn and its
 current journal cursor. On a writable host, enter the displayed
 `/retry-provider CURSOR` to authorize a resend. Resume from the original owner
-client afterward. The Python companion exposes `provider_recovery` and
-`authorize_provider_retry` for the same actions.
+client afterward. If the host reply is lost, the terminal checks for the
+receipt at the same cursor before asking you to retry. The Python companion
+exposes `provider_recovery` and `authorize_provider_retry` for the same actions.
 
 For a recorded Darwin turn, set `[wairu.darwin].repl_shared_provider_retry = true`
 before opening it to grant the same control to a writable companion. While the
@@ -15739,8 +15740,9 @@ route and unanswered request. With `--control` and a writable host, select
 **Authorize one resend** for an eligible attempt. For interactive Darwin,
 enable `repl_shared_provider_retry = true` in `[wairu.darwin]` before
 starting the turn. Eligible direct Lite routes also offer a read timeout in
-whole seconds for that one resend. Reopen the same review if the saved
-cursor changed, or use **Retry the same authorization** after a lost reply.
+whole seconds for that one resend. After a lost host reply, the browser
+checks for the receipt on the same review. Use **Retry the same authorization**
+if the outcome remains unconfirmed. Reopen the review if its cursor changed.
 The owning client performs the resend when you resume it.
 
 #### Share one turn or workflow through an HTTPS tunnel
