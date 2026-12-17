@@ -269,6 +269,35 @@ def member_engine(opened, ordinal):
     return read_darwin_binding(value) if value is not None else None
 
 
+def fresh_worker_engines(engines, count, worktrees):
+    if not isinstance(engines, list) or len(engines) != count or any(
+        name not in (None, "lite", "darwin") for name in engines
+    ):
+        raise ValueError("Choose lite or darwin for each fresh assignment in member_engines")
+    if "darwin" in engines and (
+        not isinstance(worktrees, list) or len(worktrees) != count
+        or any(engine == "darwin" and not checkout for engine, checkout in zip(engines, worktrees, strict=True))
+    ):
+        raise ValueError("Select a managed worktree for each Darwin worker")
+    return ["darwin" if name == "darwin" else None for name in engines]
+
+
+def darwin_writer_binding(policy, *, pooled, checked, required_edit, iterations):
+    """Project the admitted worker policy into one approved writer assignment."""
+    engine = dict(policy)
+    if not pooled:
+        engine.pop("pool_input_fallback", None)
+    engine.pop("apply_edit_tool_reserve", None)
+    repair_turns = min(engine.pop("max_draft_repair_turns", 0), iterations - 1)
+    if checked:
+        engine["draft_check_feedback"] = DRAFT_CHECK_FEEDBACK
+        if repair_turns:
+            engine["max_draft_repair_turns"] = repair_turns
+    if "edit_tool_reserve" in engine and required_edit:
+        engine["apply_edit_tool_reserve"] = True
+    return engine
+
+
 def _supports_darwin_workers(client):
     return (
         callable(getattr(client, "describe_hosted_tool_engine", None))

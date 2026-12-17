@@ -12045,6 +12045,27 @@ grant. Reviewers can still complete without changes. Wairu records the
 starting checkout and the edit requirement in the approved batch and
 reuses them after a restart.
 
+#### Mix Lite and Darwin workers in a recorded conversation
+
+Grant Darwin alongside a managed worktree in recorded Lite or Darwin.
+
+```text
+/swarm on --worker-engine darwin --worktree ASSIGNMENT_ID --require-edit ASSIGNMENT_ID
+```
+
+Then ask Wairu to use Darwin for the worktree edit and Lite for an
+independent review. The approval shows each selected engine alongside
+the worktree and route. The `agent_swarm` tool uses one `member_engines`
+entry per fresh item, with `lite` or `null` for a standard Lite worker.
+Each Darwin entry needs a matching granted worktree. Guarded Swarms can
+use the same option with their existing route and budget grants.
+
+Wairu saves the Darwin policy from `[wairu.swarm_darwin]` with the grant.
+Model or editor activity in the checkout follows the approved worker
+scope. After a process loss, reopen the turn. If a batch is pending,
+use `/swarm recover BATCH --generation G --member N` for the interrupted
+writer. A completed sibling's finding remains available to the parent.
+
 To check the draft after edits, add a named check from the worktree's
 pinned verifier profile to the chat grant.
 

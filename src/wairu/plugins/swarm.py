@@ -312,6 +312,7 @@ class LocalSwarm:
         self.worktree_grants: tuple[str, ...] = ()
         self.required_edit_worktrees: tuple[str, ...] = ()
         self._worker_tool_schema: dict = {}
+        self.darwin_worker_policy: dict | None = None
         self.board_draft_checks: dict = {}
         self.foreground_draft_checks: dict = {}
         self.code_index: str | None = None
@@ -407,6 +408,8 @@ class LocalSwarm:
         code_index: str | None = None,
         member_timeout_seconds: int | None = None,
         worker_tool_schema: dict | None = None,
+        allow_darwin_workers: bool = False,
+        darwin_worker_policy: dict | None = None,
     ) -> None:
         from wairu.sessions.swarm_compaction import worker_compaction_policy
         from wairu.sessions.swarm_task_proposals import SPEC_BOARD_TASKS
@@ -475,6 +478,20 @@ class LocalSwarm:
         if enabled and guarded_streams:
             if not budget_id or not self._can_guard_workers() or not self._can_stop_members():
                 raise ValueError("Guarded workers require a workspace budget and saved scheduled native streaming support")
+        if enabled and (allow_darwin_workers or darwin_worker_policy is not None):
+            if not worktree_grants:
+                raise ValueError("Grant a managed worktree to enable Darwin workers")
+            if allow_darwin_workers:
+                from wairu.sessions.swarm_darwin import admit_darwin_binding
+
+                if not self._recorded_parent or not self._recorded_parent():
+                    raise ValueError("Enable turn recording before granting Darwin workers")
+                if not guarded_streams and (budget_id or allow_peers or peer_group or not self.plugin.buffered_worker_store()):
+                    raise ValueError("Darwin workers require recorded phases. Enable guarded streaming for budgeted or peer batches.")
+                darwin_worker_policy = admit_darwin_binding(
+                    self.dispatcher._llmcore, self._worker_darwin_config, self.runtime, guarded=guarded_streams,
+                    pooled=isinstance(default_route, CodingPool) or any(pool_grant(route) for route in routes or ()),
+                )
         output_limit = None
         if enabled and budget_id is not None:
             balance = BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)
@@ -569,9 +586,19 @@ class LocalSwarm:
         self.code_index = code_index if enabled else None
         self._enabled_for = self.dispatcher.session_id if enabled else None
         self._worker_tool_schema = deepcopy(schema_policy)
+        self.darwin_worker_policy = deepcopy(darwin_worker_policy) if enabled else None
         self.allow_fork = enabled and allow_fork
         self._history = None
         properties = self._tool.parameters["properties"]
+        if self.darwin_worker_policy:
+            properties["member_engines"] = {
+                "type": "array", "minItems": 1, "maxItems": MAX_MEMBERS,
+                "items": {"enum": [None, "lite", "darwin"]},
+                "description": "One engine per fresh item or board task. Use darwin for an item with a granted managed "
+                               "worktree. Use lite or null for the normal Lite worker.",
+            }
+        else:
+            properties.pop("member_engines", None)
         if self._worker_tool_schema:
             properties["member_tool_schema_eager"] = {
                 "type": "array", "minItems": 1, "maxItems": MAX_MEMBERS,
@@ -789,6 +816,8 @@ class LocalSwarm:
             lines.append(f"Default worker route · {self.worker_default.instance}:{self.worker_default.model}")
         if self.role_grants:
             lines.append("Granted roles: " + ", ".join(self.role_grants))
+        if self.darwin_worker_policy:
+            lines.append("Darwin engine available for assignments with a granted worktree.")
         if self.required_edit_worktrees:
             lines.append("Required edits for worktrees " + ", ".join(self.required_edit_worktrees))
         if self.foreground_draft_checks:
@@ -1011,6 +1040,7 @@ class LocalSwarm:
             "guarded_streams": self.guarded_streams, "history": history,
             **({"member_timeout_seconds": self.member_timeout_seconds} if self.member_timeout_seconds is not None else {}),
             **({"worker_tool_schema": deepcopy(self._worker_tool_schema)} if self._worker_tool_schema else {}),
+            **({"darwin_worker_policy": deepcopy(self.darwin_worker_policy)} if self.darwin_worker_policy else {}),
             **({"code_index": self.code_index} if self.code_index else {}),
             **({"worker_preset": deepcopy(self.worker_preset),
                 "worker_preset_routes": [route.record() for route in self._preset_routes.values()]} if self.worker_preset else {}),
@@ -1084,7 +1114,7 @@ class LocalSwarm:
                 items=arguments.get("items", _OMITTED), continuations=arguments.get("resume_agent_ids", _OMITTED),
                 fork=arguments.get("fork", False), worktrees=arguments.get("member_worktrees", _OMITTED),
             )
-            self._review_member_eager(arguments, len(prompts))
+            self._review_member_options(arguments, len(prompts))
             checks = {key: self.board_draft_checks[key] for key in arguments.get("member_worktrees", ())
                       if key in self.board_draft_checks}
             return {**arguments, "board": binding["id"], "assignments": prompts,
@@ -1093,7 +1123,7 @@ class LocalSwarm:
         items, _, _ = _review_inputs(arguments.get("description"), arguments.get("prompt_template"),
                                      arguments.get("items", _OMITTED), arguments.get("resume_agent_ids", _OMITTED),
                                      minimum=1)
-        self._review_member_eager(arguments, len(items))
+        self._review_member_options(arguments, len(items))
         if self.required_edit_worktrees or self.foreground_draft_checks:
             return {
                 **arguments,
@@ -1106,11 +1136,28 @@ class LocalSwarm:
         config = getattr(self.dispatcher._llmcore, "config", {}) or {}
         return worker_tool_schema_from_config(config.get("wairu", {}).get("subagents", {}))
 
-    def _review_member_eager(self, arguments: dict, fresh_count: int) -> None:
+    def _review_member_options(self, arguments: dict, fresh_count: int) -> None:
+        engines = ()
+        if "member_engines" in arguments:
+            from wairu.sessions.swarm_darwin import fresh_worker_engines
+
+            if not self.darwin_worker_policy:
+                raise ValueError("Grant the Darwin worker engine before requesting member_engines")
+            worktrees = arguments.get("member_worktrees")
+            engines = fresh_worker_engines(arguments["member_engines"], fresh_count, worktrees)
+            if worktrees is not None:
+                if (not isinstance(worktrees, list) or len(worktrees) != fresh_count
+                        or any(key is not None and key not in self.worktree_grants for key in worktrees)):
+                    raise ValueError("Grant each requested managed worktree before assigning its writer")
+                selected = [key for key in worktrees if key is not None]
+                if len(set(selected)) != len(selected) or (selected and arguments.get("fork")):
+                    raise ValueError("Use distinct managed worktrees without a parent history fork")
         if "member_tool_schema_eager" in arguments:
             if not self._worker_tool_schema:
                 raise ValueError("Enable wairu.subagents.tool_schema_budget for per-worker initial tool choices")
-            normalize_member_eager_tools(arguments["member_tool_schema_eager"], fresh_count)
+            eager = normalize_member_eager_tools(arguments["member_tool_schema_eager"], fresh_count)
+            if any(engine == "darwin" and tools is not None for engine, tools in zip(engines, eager)):
+                raise ValueError("Per-worker initial tool choices require Lite workers")
 
     def review_worker_routes(self, arguments: dict[str, Any], step: dict | None) -> tuple[list[dict], str] | None:
         """Resolve the destinations shown in a direct, unguarded Swarm approval."""
@@ -1461,6 +1508,8 @@ class LocalSwarm:
             if ordinal > len(roster["members"]):
                 raise ValueError("Unknown source member ordinal")
             member = roster["members"][ordinal - 1]
+            if not operator and member.get("engine") == "darwin":
+                raise ValueError("Use /swarm follow WORKER with --engine darwin to continue a saved Darwin writer")
             if member["agent_id"] in seen or member.get("continued_as"):
                 raise ValueError("Repeated agent or stale continuation handle")
             seen.add(member["agent_id"])
@@ -1617,6 +1666,7 @@ class LocalSwarm:
         member_required_findings: list | None = None,
         board_tasks: object = _OMITTED,
         member_tool_schema_eager: object = _OMITTED,
+        member_engines: object = _OMITTED,
         *,
         _wake_request: str | None = None,
         _parent_effect: dict | None = None,
@@ -1667,6 +1717,7 @@ class LocalSwarm:
             return {"ok": False, "error": "Nested reviewers require a recorded coding parent and approved swarm request"}
         spec_board = None
         member_eager = []
+        native_engines = None
         try:
             if board_tasks is not _OMITTED:
                 if not task_board or not _parent_effect or _parent_effect.get("board_tasks") != board_tasks:
@@ -1691,6 +1742,13 @@ class LocalSwarm:
                         or _operator_submission or workflow_review or goal_round or nested_parent):
                     raise ValueError("Per-worker initial tool choices require an approved recorded Swarm call")
                 member_eager = normalize_member_eager_tools(member_tool_schema_eager, len(items))
+            if member_engines is not _OMITTED:
+                from wairu.sessions.swarm_darwin import fresh_worker_engines
+
+                if (not _parent_effect or not self.darwin_worker_policy or _operator_submission
+                        or workflow_review or goal_round or nested_parent):
+                    raise ValueError("The recorded parent must grant Darwin workers before choosing member engines")
+                native_engines = fresh_worker_engines(member_engines, len(items), member_worktrees)
             if member_required_reads is not None or (_operator_submission and _operator_submission.requires_reads):
                 from wairu.sessions.swarm_evidence import validate_required_reads
 
@@ -1990,7 +2048,7 @@ class LocalSwarm:
                 if native_stream:
                     await asyncio.to_thread(self._require_streaming_workers, routes)
                 resumed_engines = (_operator_submission.resume_engines or {}) if _operator_submission else {}
-                fresh_engines = _operator_submission.member_engines if _operator_submission else None
+                fresh_engines = _operator_submission.member_engines if _operator_submission else native_engines
                 workflow_engines = workflow_review.get("member_engines") if workflow_review else None
                 if workflow_engines is not None:
                     fresh_engines = ["darwin" if binding else None for binding in workflow_engines]
@@ -2288,9 +2346,10 @@ class LocalSwarm:
                         require_darwin_descriptor(self.dispatcher._llmcore, binding)
                 elif "darwin" in engine_names:
                     from wairu.sessions.swarm_darwin import (
-                        DRAFT_CHECK_FEEDBACK,
                         admit_darwin_binding,
+                        darwin_writer_binding,
                         member_engine,
+                        require_darwin_descriptor,
                     )
                     from wairu.sessions.swarm_darwin_archive import darwin_follow_history
 
@@ -2299,11 +2358,15 @@ class LocalSwarm:
                     client = self.dispatcher._llmcore
                     fresh_pooled_darwin = any(isinstance(route, CodingPool) and engine_names[index] == "darwin"
                                               for index, route in enumerate(routes) if index >= len(sources))
-                    fresh_binding = (
-                        admit_darwin_binding(client, self._worker_darwin_config, self.runtime,
-                                             guarded=guarded, pooled=fresh_pooled_darwin)
-                        if "darwin" in engine_names[len(sources):] else None
-                    )
+                    fresh_binding = None
+                    if "darwin" in engine_names[len(sources):]:
+                        if native_engines is not None:
+                            fresh_binding = self.darwin_worker_policy
+                            require_darwin_descriptor(client, fresh_binding)
+                        else:
+                            fresh_binding = admit_darwin_binding(
+                                client, self._worker_darwin_config, self.runtime, guarded=guarded, pooled=fresh_pooled_darwin,
+                            )
                     engines = [None] * len(items)
                     for ordinal, name in enumerate(engine_names, 1):
                         if name != "darwin":
@@ -2323,22 +2386,16 @@ class LocalSwarm:
                                     self.runtime, recall_source_reads=prior_engine.get("recall_source_reads") is True,
                                 ),
                             }
-                        engine = dict(engine)
-                        if "pool_input_fallback" in engine and not isinstance(routes[ordinal - 1], CodingPool):
-                            engine.pop("pool_input_fallback")
-                        engine.pop("apply_edit_tool_reserve", None)
-                        repair_turns = min(engine.pop("max_draft_repair_turns", 0), policy["iterations"] - 1)
                         position = str(ordinal)
-                        if (position in fresh_draft_checks or position in continued_draft_checks
-                                or (verifications.get(position) or {}).get("recheck")):
+                        checked = (position in fresh_draft_checks or position in continued_draft_checks
+                                   or (verifications.get(position) or {}).get("recheck"))
+                        if checked:
                             if not getattr(self.dispatcher._llmcore, "supports_portable_session_imports", False):
                                 raise ValueError("Checked Darwin writers require llmcore portable session imports")
-                            engine["draft_check_feedback"] = DRAFT_CHECK_FEEDBACK
-                            if repair_turns:
-                                engine["max_draft_repair_turns"] = repair_turns
-                        if "edit_tool_reserve" in engine and ordinal in required_edits:
-                            engine["apply_edit_tool_reserve"] = True
-                        engines[ordinal - 1] = engine
+                        engines[ordinal - 1] = darwin_writer_binding(
+                            engine, pooled=isinstance(routes[ordinal - 1], CodingPool), checked=checked,
+                            required_edit=ordinal in required_edits, iterations=policy["iterations"],
+                        )
                 pooled = any(isinstance(route, CodingPool) for route in routes)
                 history = None
                 if fork:

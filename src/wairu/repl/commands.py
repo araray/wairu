@@ -2657,7 +2657,7 @@ class REPLCommandHandler:
             "/swarm lineage WORKER [--capture FILE ...] | tree BATCH [--before SEQUENCE]\n"
             "/swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] "
             "[--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--member-timeout SECONDS] "
-            "[--route INSTANCE:MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT] [--require-edit ASSIGNMENT] "
+            "[--route INSTANCE:MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT] [--worker-engine darwin] [--require-edit ASSIGNMENT] "
             "[--draft-check ASSIGNMENT=CHECK] [--code-index COLLECTION[@GENERATION]] | off\n"
             "/swarm pick [ON_OPTIONS]    Choose a foreground worker preset or review role\n"
             "/swarm presets [NAME] | roles [ID]\n"
@@ -2942,6 +2942,7 @@ class REPLCommandHandler:
                 preset_selector = code_index = None
                 nested_reviewers = nested_depth = None
                 member_timeout = None
+                worker_engine = None
                 routes, roles, worktrees, required_edits = [], [], [], []
                 draft_checks = {}
                 try:
@@ -2973,6 +2974,10 @@ class REPLCommandHandler:
                             nested_depth = int(tokens.pop(0))
                         elif option == "--member-timeout" and member_timeout is None and tokens:
                             member_timeout = parse_member_timeout(tokens.pop(0))
+                        elif option == "--worker-engine" and worker_engine is None and tokens:
+                            worker_engine = tokens.pop(0)
+                            if worker_engine not in {"lite", "darwin"}:
+                                raise ValueError("Choose lite or darwin for --worker-engine.")
                         elif option == "--route" and tokens and not tokens[0].startswith("-"):
                             routes.append(canonical_worker_route(tokens.pop(0)))
                         elif option == "--role" and tokens and not tokens[0].startswith("-"):
@@ -3027,6 +3032,7 @@ class REPLCommandHandler:
                         **({"routes": routes} if routes else {}),
                         **({"roles": roles} if roles else {}),
                         **({"worktree_grants": worktrees} if worktrees else {}),
+                        **({"allow_darwin_workers": True} if worker_engine == "darwin" else {}),
                         **({"required_edit_worktrees": required_edits} if required_edits else {}),
                         **({("board_draft_checks" if board else "foreground_draft_checks"): check_pins} if check_pins else {}),
                         **({"allow_peers": True} if allow_peers else {}),
@@ -3058,6 +3064,8 @@ class REPLCommandHandler:
                 console.print(f"Worker spending is charged to budget {swarm.budget_id}.", markup=False)
             if swarm.enabled and getattr(swarm, "guarded_streams", False) is True:
                 console.print("Guarded native streaming is enabled for new worker batches.", markup=False)
+            if swarm.enabled and getattr(swarm, "darwin_worker_policy", None):
+                console.print("Darwin is available for workers with a granted worktree.")
             if swarm.enabled and getattr(swarm, "allow_peers", False) is True:
                 console.print("Running reviewers may exchange peer observations within each new batch.")
             group = getattr(swarm, "peer_group", None)

@@ -25,7 +25,7 @@ from wairu.sessions.swarm_routes import (
     MemberRoute, manifest_routes, pinned_route, read_member_route, swarm_route_digest, worker_grant,
 )
 from wairu.sessions.swarm_worktrees import (
-    ASSIGNMENT_ID, member_worktrees, required_worktree_positions, validate_required_edit_worktrees,
+    ASSIGNMENT_ID, member_worktrees, required_edit_members, required_worktree_positions, validate_required_edit_worktrees,
 )
 from wairu.sessions.workflow_parent import (
     require_workflow_effect,
@@ -75,13 +75,19 @@ def validate_swarm_scope(scope, session):
     optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "nested_compaction",
                 "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
                 "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds",
-                "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees", "worker_tool_schema"}
+                "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees", "worker_tool_schema",
+                "darwin_worker_policy"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "member_timeout_seconds" in scope:
         check_member_timeout(scope["member_timeout_seconds"])
     if "worker_tool_schema" in scope:
         validate_worker_tool_schema(scope["worker_tool_schema"])
+    if "darwin_worker_policy" in scope:
+        from wairu.sessions.swarm_darwin import read_darwin_binding
+
+        if not scope.get("worktree_grants") or read_darwin_binding(scope["darwin_worker_policy"]).get("workflow_reader"):
+            raise ValueError("The foreground Darwin grant requires managed writer worktrees")
     if "worker_compaction" in scope:
         from wairu.sessions.swarm_compaction import validate_worker_compaction_policy
 
@@ -379,8 +385,9 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
                     or swarm_route_digest(manifest_routes(opened), continuation_records(opened)) != reviewed):
                 raise ValueError("Swarm routes differ from the approved routing")
         inherited = opened.get("inherited_worker_route")
-        check_tools = "worker_tool_schema" in scope or "member_tool_schema_eager" in opened.get("worker_tool_schema", {})
-        if inherited or check_tools:
+        check_launch = ("worker_tool_schema" in scope or "member_tool_schema_eager" in opened.get("worker_tool_schema", {})
+                        or "darwin_worker_policy" in scope or "member_engines" in opened)
+        if inherited or check_launch:
             step = effect["step"]
             settled = db.execute(
                 "SELECT body FROM events WHERE stream=? AND seq<? AND command IN (?,?)",
@@ -397,10 +404,11 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
                     or parent_scope.get("budget_id") or (scope["routes"] and route not in scope["routes"])
                     or "worker_default" in scope or "worker_preset" in scope or scope["guarded_streams"]):
                 raise ValueError("Inherited worker route differs from the recorded parent request or grant")
-        if check_tools:
+        if check_launch:
             if call is None:
-                raise ValueError("Swarm worker tools require the recorded parent proposal")
+                raise ValueError("Swarm worker policy requires the recorded parent proposal")
             _require_worker_tool_schema(scope, opened, call["arguments"])
+            _require_worker_engines(scope, opened, call["arguments"])
         _require_scope_manifest(scope, receipt, effect, opened)
     return started["seq"]
 
@@ -446,6 +454,7 @@ def darwin_parent_start(db, receipt, effect, *, opened=None, current=False):
                 swarm_route_digest(manifest_routes(opened), continuation_records(opened)) != reviewed):
             raise ValueError("Swarm routes differ from the approved Darwin routing")
         _require_worker_tool_schema(scope, opened, arguments)
+        _require_worker_engines(scope, opened, arguments)
         if inherited := opened.get("inherited_worker_route"):
             route = FlyDarwinRoute.from_extra(opening)
             if (inherited != {"instance": route.provider, "model": route.model}
@@ -479,6 +488,42 @@ def _require_worker_tool_schema(scope, opened, arguments):
             return
     if "member_tool_schema_eager" in recorded or (recorded and policy is not None and recorded != policy):
         raise ValueError("Swarm worker tool policy differs from the recorded parent grant")
+
+
+def _require_worker_engines(scope, opened, arguments):
+    if "member_engines" not in arguments:
+        if "member_engines" in opened:
+            raise ValueError("Swarm engines differ from the recorded parent proposal")
+        return
+    from wairu.sessions.swarm_darwin import darwin_writer_binding, fresh_worker_engines
+    from wairu.sessions.swarm_submissions import admitted_draft_check
+
+    policy = scope.get("darwin_worker_policy")
+    continued = len(continuation_records(opened))
+    worktrees = arguments.get("member_worktrees")
+    choices = fresh_worker_engines(arguments["member_engines"], len(opened["items"]) - continued, worktrees)
+    if not policy:
+        raise ValueError("The recorded parent did not grant Darwin work")
+    if "darwin" not in choices and "member_engines" not in opened:
+        return
+    bindings = member_worktrees(opened)
+    routes = manifest_routes(opened)
+    if "darwin" in choices and not routes:
+        raise ValueError("A Darwin writer must use an approved route")
+    required = required_edit_members(opened)
+    expected = [None] * len(opened["items"])
+    for position, engine in enumerate(choices, continued + 1):
+        if engine == "darwin":
+            checkout = bindings[position - 1] if bindings else None
+            if not checkout or checkout["assignment"] != worktrees[position - continued - 1]:
+                raise ValueError("A Darwin writer must use its approved checkout")
+            expected[position - 1] = darwin_writer_binding(
+                policy, pooled=isinstance(routes[position - 1], CodingPool),
+                checked=bool(admitted_draft_check(opened, position)),
+                required_edit=position in required, iterations=opened["policy"]["iterations"],
+            )
+    if opened.get("member_engines") != expected:
+        raise ValueError("Swarm engines differ from the recorded parent proposal or grant")
 
 
 def _require_scope_manifest(scope, receipt, effect, opened):

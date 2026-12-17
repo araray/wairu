@@ -1,0 +1,225 @@
+"""Delegate to Lite and a worktree-scoped Darwin writer through AVUI."""
+
+import json
+import select
+import signal
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+import wairu
+from benchmarks import replacement as fixture
+from tests.integration.test_repl_route_picker import Script
+from wairu.plugins.text_edits import byte_revision
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.swarm_receipts import read_swarm
+
+
+CUT_HOST = """
+import asyncio
+import os
+import signal
+from pathlib import Path
+
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+boundary = os.environ["WAIRU_MIXED_SWARM_CUT"]
+add_parent, add_worker = CodingReceipts.add, RecordedWorkerTurn.add
+
+async def parent(self, kind, key, **body):
+    await add_parent(self, kind, key, **body)
+    if boundary == "launch" and kind == "effect.started" and (body.get("proof") or {}).get("swarm"):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+async def worker(self, kind, key, **body):
+    await add_worker(self, kind, key, **body)
+    if (boundary == "edit" and self.worker.engine and kind == "tool.result"
+            and body["result"]["tool_name"] == "patch_file" and body["result"]["success"]):
+        Path(os.environ["WAIRU_MIXED_SWARM_EDIT_SAVED"]).touch()
+        await asyncio.Event().wait()
+
+CodingReceipts.add = parent
+RecordedWorkerTurn.add = worker
+main()
+"""
+
+
+@pytest.mark.parametrize("boundary", ["launch", "edit", "darwin-parent"])
+def test_foreground_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+    workspace, checkout = tmp_path / "origin", tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "answer.txt").write_text("state=pending\n")
+    (workspace / "forbidden.txt").write_text("unchanged\n")
+    fixture.git(workspace, "init", "-qb", "main")
+    fixture.git(workspace, "add", ".")
+    fixture.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Inputs")
+    prompt = "Delegate the independent edit and review."
+    darwin_parent = boundary == "darwin-parent"
+
+    class MixedSwarm(Script):
+        assignment = None
+        lite_calls = 0
+        darwin_phases = 0
+        parent_report = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            raw = " ".join(message["content"] or "" for message in messages)
+            tools = {tool["function"]["name"] for tool in body.get("tools") or ()}
+            if any(message["role"] == "user" and prompt in message["content"] for message in messages):
+                if darwin_parent and "strategic planning agent" in raw:
+                    return "1. Delegate the two assignments.\n2. Report their results."
+                if darwin_parent and "Executed agent_swarm" in raw:
+                    assert "Verified the managed edit" in raw and "Verified unchanged origin" in raw
+                    if "You are a reflective AI agent" in raw:
+                        return "STEP_COMPLETED: yes\nPROGRESS: 0.9"
+                    return "Final Answer: MIXED_WORKERS_VERIFIED"
+                if feedback := fixture.native_feedback(messages, "mixed"):
+                    self.parent_report = json.loads(feedback[-1][1])
+                    assert self.parent_report["ok"] is True
+                    return "MIXED_WORKERS_VERIFIED"
+                entry = next(tool["function"] for tool in body["tools"] if tool["function"]["name"] == "agent_swarm")
+                assert "member_engines" in entry["parameters"]["properties"]
+                args = {
+                    "description": "Check origin and edit isolated checkout",
+                    "prompt_template": "{{item}}",
+                    "items": ["Inspect the immutable origin", "Update the assigned checkout"],
+                    "member_engines": ["lite", "darwin"],
+                }
+                if darwin_parent:
+                    return "mixed", "agent_swarm", {**args, "member_worktrees": [None, self.assignment]}
+                if feedback := fixture.native_feedback(messages, "missing-checkout"):
+                    assert "managed worktree for each Darwin worker" in feedback[-1][1]
+                    return "mixed", "agent_swarm", {**args, "member_worktrees": [None, self.assignment]}
+                return "missing-checkout", "agent_swarm", args
+            if "Inspect the immutable origin" in raw:
+                self.lite_calls += 1
+                assert "patch_file" not in tools
+                if feedback := fixture.native_feedback(messages, "origin-read"):
+                    assert "state=pending" in feedback[-1][1]
+                    return "Verified unchanged origin. GOAL_COMPLETE"
+                return "origin-read", "read_file_lines", {"path": "answer.txt"}
+            assert "Update the assigned checkout" in raw
+            self.darwin_phases += 1
+            if self.darwin_phases == 1:
+                assert not tools
+                return "Plan:\n1. Read answer.txt.\n2. Update its state and verify the result.\nReasoning:\nKeep the edit isolated."
+            if self.darwin_phases == 2:
+                return "assigned-read", "read_file_lines", {"path": "answer.txt"}
+            if self.darwin_phases == 3:
+                assert "state=pending" in raw and "patch_file" in tools
+                return "assigned-patch", "patch_file", {
+                    "path": "answer.txt", "old_string": "state=pending", "new_string": "state=done",
+                    "expected_revision": byte_revision(b"state=pending\n"),
+                }
+            if self.darwin_phases == 4:
+                assert "state=done" in raw
+                return "assigned-verify", "read_file_lines", {"path": "answer.txt"}
+            assert self.darwin_phases == 5 and "state=done" in raw
+            return "Final Answer: Verified the managed edit. GOAL_COMPLETE"
+
+    with fixture.serve(model := MixedSwarm()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        edit_saved = tmp_path / "edit-receipt-saved"
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]),
+                   WAIRU_MIXED_SWARM_CUT=boundary, WAIRU_MIXED_SWARM_EDIT_SAVED=str(edit_saved))
+        profile = Path(flags[1])
+        base = profile.read_text()
+        settings = ('\n[wairu.swarm_darwin]\nplanning_mode="first"\nreflection_mode="on_failure"\n'
+                    'observe_source_reads=true\nmax_tool_attempts=6\n')
+        if darwin_parent:
+            settings += "\n[wairu.darwin]\nrepl_record_turns=true\nrepl_max_iterations=4\n"
+        profile.write_text(base + settings)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        entry = Path(sys.executable).with_name("wairu")
+        status, expired, stdout, stderr = fixture.invoke(
+            entry, [*flags[:2], "worktree", "create", str(checkout), "--target", "main", "--owns", "answer.txt"],
+            env, workspace, 45,
+        )
+        assert status == 0 and not expired, stderr
+        model.assignment = json.loads(stdout)["assignment"]
+        engine = "darwin" if darwin_parent else "lite"
+        terminal = [*flags[:2], "run", "--engine", engine, "--tui-backend", "avui",
+                    "--provider", "deepseek", "--model", fixture.MODEL]
+
+        def tty(label, command, *options):
+            return Peer([*command, *terminal, *options], env, workspace, 95, tmp_path / f"{label}.log")
+
+        command = [str(entry)] if darwin_parent else [sys.executable, "-c", CUT_HOST]
+        options = [] if darwin_parent else ["--record-turns"]
+        with tty("original", command, "--session", "owner", *options) as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/swarm on --worker-engine darwin --worktree {model.assignment}\r".encode())
+            peer.terminal(b"Local swarm on.")
+            peer.send((prompt + "\r").encode())
+            peer.terminal(b"/allow 1")
+            if not darwin_parent:
+                assert len(model.requests) == 2, model.failures
+            assert not journal.streams(str(workspace), "swarm")
+            peer.send(b"/allow 1\r")
+            if darwin_parent:
+                peer.terminal(b"MIXED_WORKERS_VERIFIED")
+            elif boundary == "edit":
+                def edit_and_sibling_settled():
+                    if not edit_saved.is_file():
+                        return False
+                    [batch] = journal.streams(str(workspace), "swarm")
+                    return read_swarm(journal, str(workspace), batch["id"])["members"][0]["state"] == "completed"
+
+                while not edit_and_sibling_settled():
+                    assert peer.process.poll() is None and time.monotonic() < peer.deadline, model.failures
+                    if select.select([peer.output], [], [], 0.05)[0]:
+                        peer.read("the writer edit and Lite sibling result")
+                peer.kill()
+            else:
+                while peer.process.poll() is None:
+                    try:
+                        peer.read("the recorded process cut")
+                    except ValueError:
+                        break
+                assert peer.process.wait(timeout=5) == -signal.SIGKILL, model.failures
+
+        if darwin_parent:
+            [batch] = journal.streams(str(workspace), "swarm")
+            batch_id = batch["id"]
+        else:
+            [parent] = journal.streams(str(workspace), "coding")
+            history = list(journal.replay(str(workspace), "coding", parent["id"]))
+            scope = history[0]["body"]["swarm_scope"]
+            assert scope["darwin_worker_policy"]["max_tool_attempts"] == 6
+            [admission] = [row for row in history if row["kind"] == "effect.started"]
+            batch_id = admission["body"]["proof"]["swarm"]["batch"]
+            if boundary == "launch":
+                assert not journal.streams(str(workspace), "swarm") and model.darwin_phases == 0
+            else:
+                assert model.lite_calls == 2 and model.darwin_phases == 3 and (checkout / "answer.txt").read_text() == "state=done\n"
+                roster = read_swarm(journal, str(workspace), batch_id)
+                assert [row["state"] for row in roster["members"]] == ["completed", "started"]
+            profile.write_text(base + settings.replace("max_tool_attempts=6", "max_tool_attempts=1"))
+            with tty("reopened", [str(entry)], "--resume-turn", parent["id"]) as peer:
+                if boundary == "edit":
+                    peer.terminal(b"swarm_pending")
+                    peer.send(f"/swarm recover {batch_id} --generation 1 --member 2\r".encode())
+                assert peer.terminal(b"MIXED_WORKERS_VERIFIED", b"contract_changed", b"Swarm engines differ") == b"MIXED_WORKERS_VERIFIED"
+
+        assert not model.failures and model.lite_calls == 2 and model.darwin_phases == 5
+        roster = read_swarm(journal, str(workspace), batch_id)
+        assert [row["state"] for row in roster["members"]] == ["completed", "completed"]
+        assert [row.get("engine") for row in roster["members"]] == ["lite", "darwin"]
+        assert roster["members"][1]["engine_policy"]["max_tool_attempts"] == 6
+        assert (workspace / "answer.txt").read_text() == "state=pending\n"
+        assert (checkout / "answer.txt").read_text() == "state=done\n"
+        assert (checkout / "forbidden.txt").read_text() == "unchanged\n"
+        patches = [
+            row for worker in journal.streams(str(workspace), "swarm-turn")
+            for row in journal.replay(str(workspace), "swarm-turn", worker["id"])
+            if row["kind"] == "tool.result" and row["body"]["result"]["tool_name"] == "patch_file"
+        ]
+        assert len(patches) == 1 and patches[0]["body"]["result"]["success"]

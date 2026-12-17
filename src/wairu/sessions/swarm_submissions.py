@@ -331,18 +331,13 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
     if "member_opening_queries" in args:
         opening_query_specs(args["member_opening_queries"], args.get("member_worktrees"), args.get("code_index"))
     if "member_engines" in args:
-        engines = args["member_engines"]
-        if (
-            not isinstance(engines, list) or len(engines) != len(items)
-            or any(engine not in (None, "lite", "darwin") for engine in engines)
-            or compare or "preset" in args
-        ):
+        from wairu.sessions.swarm_darwin import fresh_worker_engines
+
+        if compare or "preset" in args:
             raise ValueError("Choose lite or darwin for each fresh assignment in member_engines")
-        worktrees = args.get("member_worktrees") or [None] * len(items)
-        if any(engine == "darwin" and assignment is None for engine, assignment in zip(engines, worktrees, strict=True)):
-            raise ValueError("Select a managed worktree for each Darwin worker")
+        engines = fresh_worker_engines(args["member_engines"], len(items), args.get("member_worktrees"))
         if "darwin" in engines:
-            args["member_engines"] = [engine if engine == "darwin" else None for engine in engines]
+            args["member_engines"] = engines
         else:
             args.pop("member_engines")
     if "resume_engines" in args:
