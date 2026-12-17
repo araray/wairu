@@ -354,7 +354,8 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
     kind = "question.form" if form else "question"
 
     async def settle(hosts, turn_id, submit):
-        async with ready_socket(hosts[-1], sock, workspace) as client:
+        # Reopening the stopped owner's journal uses the companion client's normal timeout.
+        async with ready_socket(hosts[-1], sock, workspace, request_timeout=10) as client:
             assert client.hello["darwin_questions"] == 1
             request = await client.pending_question(turn_id, form=form)
             assert request["call_id"] == tool
@@ -391,7 +392,7 @@ def test_recorded_darwin_recovers_the_answer_without_asking_again(tmp_path, monk
         if (form or mixed) and not long_form:
             await asyncio.to_thread(submit, request["question_id"][:12])
 
-        async with ready_socket(hosts[-1], sock, workspace) as client:
+        async with ready_socket(hosts[-1], sock, workspace, request_timeout=10) as client:
             if (form or mixed) and not long_form:
                 receipt = await client.read_question(*address, form=form)
                 command = receipt["command_id"]
