@@ -911,7 +911,7 @@ def test_workflow_parks_an_idle_review_and_resends_only_the_authorized_member(
                 assert schedules.due(int(time.time())) == []
                 ledger.transition_reserved(budget, "other-work", "hold", release=True)
                 assert len(schedules.due(int(time.time()))) == 1
-                finished = cli(*worker, slow_stream_settlement=not darwin)
+                finished = cli(*worker, slow_stream_settlement=True)
             native = journal.events(str(workspace), "swarm-turn", waiter["turn_id"])
             assert sum(row["kind"] == "attempt.owner_retry" for row in native) == 1
         else:
