@@ -5,6 +5,7 @@ Unit tests for Wairu CLI module.
 Tests the CLI entry point, command parsing, and basic functionality.
 """
 
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -33,6 +34,30 @@ class TestCLIBasic:
         assert result.exit_code == 0
         assert "wairu" in result.stdout.lower()
         assert "interactive" in result.stdout.lower() or "run" in result.stdout.lower()
+
+    def test_root_help_does_not_initialize_unrelated_command_modules(self):
+        result = subprocess.run(
+            [sys.executable, "-c", """
+import sys
+
+from typer.testing import CliRunner
+
+from wairu.cli import app, commands
+
+result = CliRunner().invoke(app, ['--help'])
+assert result.exit_code == 0, result.output
+for command in ('artifact', 'fly', 'persona', 'turn', 'workflow'):
+    assert command in result.stdout, command
+for module in ('grimoire', 'wairu.cli.commands.fly', 'wairu.cli.commands.run', 'wairu.host.artifact_access'):
+    assert module not in sys.modules, module
+assert 'fly_command' in dir(commands)
+from wairu.cli.commands import fly_command
+from wairu.cli.commands.fly import fly_command as implementation
+assert fly_command is implementation
+"""],
+            capture_output=True, text=True, timeout=45,
+        )
+        assert result.returncode == 0, result.stderr
 
     def test_run_help(self):
         """Test run command help."""

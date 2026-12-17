@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
-from grimoire.exceptions import GrimoireError
 
 from wairu.cli.commands.artifact_options import (
     ArtifactAfter,
@@ -118,6 +117,8 @@ def local_schedules():
 
 
 def _operate(operation, *args, **kwargs):
+    from grimoire.exceptions import GrimoireError
+
     try:
         result = operation(*args, **kwargs)
         if asyncio.iscoroutine(result):

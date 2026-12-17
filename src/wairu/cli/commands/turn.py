@@ -341,9 +341,7 @@ def turn_usage(
     before: int | None = typer.Option(None, "--before", min=1, help="Page before a Lite receipt or a Darwin attempt number."),
 ) -> None:
     """Show a recorded turn's model, tool, timing, and worker usage."""
-    from wairu.repl.usage_stats import darwin_turn_usage_rows, recorded_turn_usage_rows
     from wairu.sessions.darwin_turn_usage import read_darwin_turn_usage
-    from wairu.sessions.turn_usage import read_turn_usage
 
     workspace = str(Path.cwd().resolve())
     journal = default_journal()
@@ -353,8 +351,12 @@ def turn_usage(
         turn_id = UUID(turn_id).hex
         darwin = read_darwin_turn_usage(journal, workspace, turn_id, attempts=attempts, limit=limit or 12, before=before)
         if darwin is not None:
-            typer.echo(json.dumps(darwin, ensure_ascii=False) if json_output else
-                       "\n".join(f"{label}: {value}" for label, value in darwin_turn_usage_rows(darwin)))
+            if json_output:
+                typer.echo(json.dumps(darwin, ensure_ascii=False))
+            else:
+                from wairu.repl.usage_stats import darwin_turn_usage_rows
+
+                typer.echo("\n".join(f"{label}: {value}" for label, value in darwin_turn_usage_rows(darwin)))
             return
         if attempts:
             from wairu.sessions.recorded_provider import read_turn_attempts, turn_attempt_rows
@@ -363,6 +365,9 @@ def turn_usage(
             typer.echo(json.dumps(report, ensure_ascii=False) if json_output else
                        "\n".join(f"{label}: {value}" for label, value in turn_attempt_rows(report)))
             return
+        from wairu.repl.usage_stats import recorded_turn_usage_rows
+        from wairu.sessions.turn_usage import read_turn_usage
+
         report = read_turn_usage(journal, workspace, turn_id)
         if report is None:
             raise ValueError("Unknown recorded turn in this workspace")

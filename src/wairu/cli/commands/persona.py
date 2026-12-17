@@ -10,10 +10,7 @@ from typing import Annotated
 from uuid import uuid4
 
 import typer
-from grimoire.exceptions import GrimoireError
 
-from wairu.config.resolver import resolve_config
-from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.coordination_roles import persona_catalog
 
 app = typer.Typer(help="Browse built-in roles and manage versioned user personas.")
@@ -22,6 +19,9 @@ Operation = Annotated[str | None, typer.Option("--operation", help="Reuse this I
 
 
 def _runtime(ctx, *, writable=False):
+    from wairu.config.resolver import resolve_config
+    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+
     settings = resolve_config((ctx.obj or {}).get("config_path"), scope="runtime").values
     return build_grimoire_runtime(settings.get("wairu", {}).get("grimoire"), validate=False,
                                    overlay_writable=writable)
@@ -33,6 +33,8 @@ def _record(row):
 
 
 def _run(action, *args, **kwargs):
+    from grimoire.exceptions import GrimoireError
+
     try:
         result = action(*args, **kwargs)
     except (GrimoireError, OSError, ValueError, sqlite3.Error) as exc:

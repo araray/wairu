@@ -9,7 +9,6 @@ from typing import Annotated
 
 import typer
 
-from wairu.host.artifact_access import ArtifactAccess
 from wairu.sessions.tool_artifacts import RANGE_LIMIT
 
 artifact_app = typer.Typer(help="Find, inspect, and export verified workspace artifacts.", no_args_is_help=True)
@@ -30,6 +29,8 @@ ArtifactExpected = Annotated[str | None, typer.Option(help="SHA-256 from the rev
 
 
 def show_artifact_catalog(kind, stream, socket_path, tui, after, through):
+    from wairu.host.artifact_access import ArtifactAccess
+
     try:
         access = ArtifactAccess(str(Path.cwd().resolve()), kind, stream, socket_path=socket_path)
         if tui:
@@ -76,6 +77,8 @@ def open_artifact(
     find: Annotated[str | None, typer.Option("--find", help="Find literal UTF-8 text at or after the offset.")] = None,
 ) -> None:
     """Read or search verified bytes as base64 in a JSON response."""
+    from wairu.host.artifact_access import ArtifactAccess
+
     try:
         access = ArtifactAccess(str(Path.cwd().resolve()), kind.value, stream, socket_path=socket_path)
         operation = (access.open(artifact, offset=offset, limit=limit, expected=expected) if find is None else
@@ -93,6 +96,8 @@ def export_artifact(
     socket_path: ArtifactSocket = None, expected: ArtifactExpected = None,
 ) -> None:
     """Recover a complete retained artifact to a new private file."""
+    from wairu.host.artifact_access import ArtifactAccess
+
     try:
         access = ArtifactAccess(str(Path.cwd().resolve()), kind.value, stream, socket_path=socket_path)
         record = asyncio.run(access.export(artifact, output, expected=expected))
@@ -102,6 +107,8 @@ def export_artifact(
 
 
 def socket_artifact_output(kind, stream, artifact_id, socket_path, offset, limit, *, find=None):
+    from wairu.host.artifact_access import ArtifactAccess
+
     access = ArtifactAccess(str(Path.cwd().resolve()), kind, stream, socket_path=socket_path)
     operation = (access.open(artifact_id, offset=offset, limit=limit) if find is None else
                  access.find(artifact_id, find, offset=offset, limit=limit))

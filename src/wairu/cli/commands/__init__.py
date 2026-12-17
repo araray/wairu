@@ -12,16 +12,16 @@ Contains implementations for all CLI commands:
 - plugin: Plugin management
 """
 
+from importlib import import_module
 from typing import TYPE_CHECKING
 
-from wairu.cli.commands.config import config_command
-from wairu.cli.commands.fly import fly_command
-from wairu.cli.commands.goal import goal_command
-from wairu.cli.commands.plugin import plugin_command
-from wairu.cli.commands.status import status_command
-
 if TYPE_CHECKING:
+    from wairu.cli.commands.config import config_command
+    from wairu.cli.commands.fly import fly_command
+    from wairu.cli.commands.goal import goal_command
+    from wairu.cli.commands.plugin import plugin_command
     from wairu.cli.commands.run import run_command
+    from wairu.cli.commands.status import status_command
 
 __all__ = [
     "config_command",
@@ -34,8 +34,11 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    if name == "run_command":
-        from wairu.cli.commands.run import run_command
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = import_module(f".{name.removesuffix('_command')}", __name__)
+    return getattr(module, name)
 
-        return run_command
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()).union(__all__))
