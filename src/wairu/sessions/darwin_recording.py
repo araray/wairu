@@ -23,8 +23,8 @@ from wairu.sessions.darwin_attempts import (
 from wairu.sessions.darwin_edit_gate import terminal_verifier_edit_images, terminal_verifier_edit_plan
 from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
 from wairu.sessions.darwin_parent_spending import (
-    PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED,
-    parent_pool_cooldown_status, validate_parent_rejection,
+    PARENT_ATTEMPT, PARENT_POOL_RETRY, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED,
+    check_pool_rejection, parent_pool_cooldown_status, pool_retry_candidates, validate_parent_rejection,
 )
 from wairu.sessions.darwin_read_observation import (
     READ_OBSERVATION,
@@ -220,6 +220,8 @@ class DarwinRecording:
         self.input_pool_exhausted: int | None = None
         self.parent_attempts: dict[int, dict] = {}
         self.parent_rejections: dict[int, dict] = {}
+        self.pool_retried_attempts: set[int] = set()
+        self.pool_retry_authorization: dict | None = None
         self.parent_steering: dict[int, dict] = {}
         self.parent_phase_anchor = 0
         self.provider_request_pins: dict[int, str] = {}
@@ -735,6 +737,15 @@ class DarwinRecording:
                     self._project_effect(effect, sequence, recovered=True)
                 self.tool_lineage.observe(sequence, body, self)
                 self.extra.update(body)
+            elif kind == PARENT_POOL_RETRY and self.writer.category == DARWIN_RECORDING:
+                candidates = self.pool_retry_offer()
+                if (not candidates or type(body.get("reviewed_at")) is not int
+                        or not isinstance(body.get("attempts"), list)
+                        or any(type(number) is not int for number in body["attempts"])
+                        or body != {"reviewed_at": sequence - 1, "attempts": candidates}):
+                    raise ValueError("The Darwin pool retry does not match the reviewed rate-limited walk.")
+                self.pool_retried_attempts.update(candidates)
+                self.pool_retry_authorization = {**body, "turn_id": self.writer.id, "sequence": sequence}
             elif kind == DARWIN_REVIEW_DECIDED and self.writer.category == INTERACTIVE_DARWIN_RECORDING:
                 pending = self.extra.get("pending_approval") or {}
                 review_id = body.get("review_id")
@@ -943,6 +954,33 @@ class DarwinRecording:
         self._apply(sequence, kind, body)
         if self.commit_event is not None:
             self.commit_event.set()
+
+    async def authorize_pool_retry(self, at: int):
+        with self.writer.claim():
+            self.load()
+            if self.writer.tail != at:
+                raise JournalConflict("Turn changed. Inspect its current recovery cursor.")
+            self.check_resume_boundary()
+            if not (candidates := self.pool_retry_offer()):
+                raise ValueError("Only a fully rate-limited recorded headless Darwin pool walk can be retried here.")
+
+            def verify_charges(db):
+                for number in candidates:
+                    check_pool_rejection(db, self, self.parent_attempts[number])
+
+            await self._append(PARENT_POOL_RETRY, {"reviewed_at": at, "attempts": candidates}, before_insert=verify_charges)
+            return self.pool_retry_authorization
+
+    def pool_retry_offer(self):
+        return pool_retry_candidates(self) if self.writer.category == DARWIN_RECORDING else []
+
+    @property
+    def pending_pool_retry(self):
+        authorization = self.pool_retry_authorization
+        if (self.pending and authorization is not None
+                and authorization["attempts"][-1] == len(self.parent_attempts) > self.parent_phase_anchor):
+            return authorization
+        return None
 
     async def open(self, body: dict, route: FlyDarwinRoute, cycle_seconds: float | None, *, version=1,
                    dialogue_scope: tuple[str, str] | None = None, inline_images=(), background_reply=None,
@@ -1399,6 +1437,7 @@ class DarwinRecording:
             **({"parent_budget_id": scope["budget"], **({"parent_pool": scope["pool"]["name"]} if "pool" in scope else {})}
                if (scope := self.opening.get(PARENT_SPEND)) else {}),
             **parent_pool_cooldown_status(self),
+            **({"pool_retry_authorization": retry} if (retry := self.pending_pool_retry) else {}),
             **({"native_decision_stream_bytes": stream_bytes} if stream_bytes else {}),
             **({"swarm_reviewer": {"route": worker["grant"], "budget_id": worker_scope["budget_id"],
                                    "guarded": worker_scope["guarded_streams"]}}

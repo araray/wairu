@@ -28,6 +28,8 @@ HOST_STOP_MESSAGES = {
     "deadline": "Darwin reached its cycle deadline.",
     "guarded_parent_changed": "The guarded Darwin phase differs from the recorded route or input.",
     "guarded_reply_unconfirmed": "The guarded Darwin phase has no confirmed reply. Inspect turn recovery and the spending receipt.",
+    "pool_cooling_down": "The recorded Darwin pool is cooling down. Resume after a member becomes eligible.",
+    "pool_phase_retry_required": "Every Darwin pool member returned HTTP 429. Use turn recovery to review and authorize another walk.",
     "image_unavailable": "Darwin could not deliver the required image. Select a direct model with known vision support.",
     "model_attempt_limit": "Darwin reached its model attempt limit.",
     "native_stream_unconfirmed": "The Darwin stream did not finish with a verified decision.",

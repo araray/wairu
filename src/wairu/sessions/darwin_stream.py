@@ -500,9 +500,14 @@ class _MeteredDarwinProvider:
         if spend.pool is None:
             response = await dispatch()
         else:
+            spend.check_pool_retry()
             try:
                 response = await spend.dispatch_pool(wire, dispatch, rejected=rejected, input_rejections=input_rejections)
             except Exception as exc:
+                from llmcore.routing.reservations import pooled_fallback_error
+
+                if pooled_fallback_error(exc) is not None:
+                    spend.check_pool_retry()
                 if spend.input_limit_failover and (refusal := self._usage.input_refusal(exc)):
                     await spend.stop_input_fallback(refusal)
                     self._stop_on_input_refusal(exc)

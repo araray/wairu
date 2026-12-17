@@ -19,6 +19,7 @@ from wairu.sessions.trace_provider import valid_native_input
 PARENT_SPEND = "darwin_parent_spend"
 PARENT_ATTEMPT = "darwin_parent_attempt"
 PARENT_REJECTION = "darwin_parent_rejection"
+PARENT_POOL_RETRY = "darwin.pool_retry_authorized"
 POOL_INPUT_EXHAUSTED = "darwin_pool_input_exhausted"
 _PROOFS = "darwin_guarded_replies"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -142,6 +143,38 @@ def parent_pool_cooldown_status(recording):
         return {}
     pool = recording.opening.get(PARENT_SPEND, {}).get("pool")
     return cooldown_status(_parent_cooldown_deadlines(recording), len(pool["offers"])) if pool else {}
+
+
+def pool_retry_candidates(recording):
+    """Identify a complete walk that received only confirmed rate limits."""
+    pool = recording.opening.get(PARENT_SPEND, {}).get("pool")
+    if not pool or not recording.pending:
+        return []
+    latest = len(recording.parent_attempts)
+    first = latest - len(pool["offers"]) + 1
+    if first <= recording.parent_phase_anchor:
+        return []
+    numbers = list(range(first, latest + 1))
+    if any(number in recording.pool_retried_attempts
+           or "until_ms" not in recording.parent_rejections.get(number, {}) for number in numbers):
+        return []
+    bindings = [recording.parent_attempts[number] for number in numbers]
+    if (len({item["offer"] for item in bindings}) != len(numbers)
+            or len({(item["phase"], item["iteration"], item["phase_input"]) for item in bindings}) != 1):
+        return []
+    return numbers
+
+
+def check_pool_rejection(db, recording, binding):
+    scope = recording.opening[PARENT_SPEND]
+    charge = _ledger(recording)._dispatched_attempt(db, scope["budget"], _owner(recording), binding["key"])
+    if ("pool" not in scope or charge["state"] != "unknown" or charge["amount"] is not None
+            or json.loads(charge["quote"]) != _route_scope(scope, binding)["quote"]
+            or json.loads(charge["receipt"] or "null") != {"usage": None, "model": None}
+            or (_has_table(db, _PROOFS) and db.execute(
+                "SELECT 1 FROM darwin_guarded_replies WHERE turn=? AND number=?", (recording.writer.id, binding["number"]),
+            ).fetchone())):
+        raise ValueError("The recorded Darwin pool rejection has no matching unresolved charge.")
 
 
 def discard_parent_replies(db, turn, through=None):
@@ -375,6 +408,14 @@ class DarwinParentSpending:
             wire = {**receipt(), **wire}
         return {**options, **wire}
 
+    def check_pool_retry(self):
+        from wairu.sessions.darwin_stream import DarwinStop
+
+        if self._recording.pool_retry_offer():
+            raise DarwinStop("pool_phase_retry_required")
+        if "pool_retry_at_ms" in parent_pool_cooldown_status(self._recording):
+            raise DarwinStop("pool_cooling_down")
+
     async def dispatch_pool(self, wire, runner, *, rejected, input_rejections):
         from llmcore.providers.base import adapter_name
         from llmcore.routing.models import RoutingRequest
@@ -496,14 +537,7 @@ class DarwinParentSpending:
                        attempt=binding["key"], model=quote["model"], usage=reported_token_counts(response), quote=quote)
 
     def check_rejection(self, binding, db):
-        charge = self._ledger._dispatched_attempt(db, self._scope["budget"], self._guard.owner, binding["key"])
-        if (self.pool is None or charge["state"] != "unknown" or charge["amount"] is not None
-                or json.loads(charge["quote"]) != _route_scope(self._scope, binding)["quote"]
-                or json.loads(charge["receipt"] or "null") != {"usage": None, "model": None}
-                or (_has_table(db, _PROOFS) and db.execute(
-                    "SELECT 1 FROM darwin_guarded_replies WHERE turn=? AND number=?", (self._writer.id, binding["number"]),
-                ).fetchone())):
-            raise ValueError("The recorded Darwin pool rejection has no matching unresolved charge.")
+        check_pool_rejection(db, self._recording, binding)
 
     def _verify_rejection(self, binding):
         with self._writer.journal.transaction() as db:
@@ -565,7 +599,8 @@ class DarwinParentSpending:
                     native_input = None
                 return binding, response, native_input, rejected, input_rejections
             await asyncio.to_thread(self._verify_rejection, binding)
-            _, selected_instance, selected_model = self.route(binding)
-            rejected.append((selected_instance, selected_model))
+            if number not in self._recording.pool_retried_attempts:
+                _, selected_instance, selected_model = self.route(binding)
+                rejected.append((selected_instance, selected_model))
             self._replay.popleft()
         return None, None, None, rejected, input_rejections

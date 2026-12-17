@@ -662,8 +662,11 @@ def retry_provider(
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         darwin = find_darwin_recording(turn_id, include_interactive=True, journal=journal, workspace=workspace)
-        if darwin and darwin.writer.category == INTERACTIVE_DARWIN_RECORDING:
-            result = authorize_darwin_provider_retry(journal, workspace, darwin.writer.id, at)
+        if darwin:
+            if darwin.writer.category == INTERACTIVE_DARWIN_RECORDING:
+                result = authorize_darwin_provider_retry(journal, workspace, darwin.writer.id, at)
+            else:
+                result = asyncio.run(darwin.authorize_pool_retry(at))
         else:
             result = CodingReceipts(journal, workspace, turn_id).authorize_provider_retry(at)
     except (OSError, ValueError, sqlite3.Error) as exc:

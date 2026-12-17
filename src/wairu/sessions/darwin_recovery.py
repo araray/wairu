@@ -7,8 +7,12 @@ import subprocess
 import time
 from datetime import datetime, timezone
 
+from wairu.sessions.darwin_verifier_job import (
+    VERIFIER_POST_HOOK,
+    DarwinVerifierJob,
+    pending_verifier_job,
+)
 from wairu.sessions.required_check import required_check_summary
-from wairu.sessions.darwin_verifier_job import VERIFIER_POST_HOOK, DarwinVerifierJob, pending_verifier_job
 
 
 def inspect_headless_darwin_recovery(recording, *, config_path=None):
@@ -77,8 +81,18 @@ def _next_boundary(recording, snapshot):
     if "parent_budget_id" in snapshot:
         from wairu.sessions.darwin_parent_spending import parent_recovery_status
 
-        if attempt := parent_recovery_status(recording):
+        attempt = parent_recovery_status(recording)
+        if attempt:
             snapshot["parent_phase"] = attempt
+        if candidates := recording.pool_retry_offer():
+            snapshot["pool_phase_retry_attempts"] = candidates
+            command = ["wairu", "turn", "retry-provider", ident, "--at", cursor]
+            return "retry_pool_phase", "Every member returned HTTP 429. Review and authorize another pool walk.", command
+        if recording.pending_pool_retry:
+            if "pool_retry_at_ms" in snapshot:
+                return "wait_for_pool", "The approved retry is waiting for a pool member's cooldown to expire.", resume
+            return "resume", "The approved retry can resume once a recorded route is eligible.", resume
+        if attempt:
             if attempt["reply_saved"]:
                 return "recover_provider_reply", f"Check the saved guarded reply for phase {attempt['number']} and its charge.", resume
             if attempt.get("rejected_before_reply"):

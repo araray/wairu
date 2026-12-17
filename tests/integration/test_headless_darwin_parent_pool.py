@@ -15,6 +15,96 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 
 
+def test_guarded_darwin_pool_authorized_retry_after_all_members_reject(tmp_path):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "artifact.txt"
+    primary, standby = Script(), Script()
+    attempts = []
+
+    def answer(body, member):
+        messages = json.dumps(body["messages"])
+        if "strategic planning agent" in messages:
+            attempts.append((member, "plan"))
+            return "1. Write the requested file.\n2. Report the result."
+        if not target.exists():
+            attempts.append((member, "write"))
+            if sum(phase == "write" for _, phase in attempts) <= 2:
+                return replacement.HttpFailure(429, {"message": "fixture rate limit"}, headers={"Retry-After": "30"})
+            return "approved-write", "write_file", {"path": target.name, "content": "Verified\n"}
+        if "You are a reflective AI agent" in messages:
+            return "STEP_COMPLETED: yes\nPROGRESS: 0.90"
+        return "Final Answer: Verified the original artifact."
+
+    primary.answer = lambda body: answer(body, "primary")
+    standby.answer = lambda body: answer(body, "standby")
+    with replacement.serve(primary) as first, replacement.serve(standby) as second:
+        env, profile = profile_for(tmp_path, first)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        with profile.open("a") as config:
+            config.write(f"""
+[agents.planning]
+mode="first"
+[providers.primary]
+type="deepseek"
+base_url="{first}/v1"
+default_model="{replacement.MODEL}"
+thinking="disabled"
+api_key="{replacement.KEY}"
+[providers.standby]
+type="kimi"
+base_url="{second}/v1"
+default_model="moonshot-v1-8k"
+responses_api="never"
+api_key="{replacement.KEY}"
+[routing.pools.parent]
+strategy="priority"
+affinity="none"
+max_attempts=2
+targets=["primary:{replacement.MODEL}", "standby:moonshot-v1-8k"]
+""")
+        ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
+        budget = ledger.create(1_000_000_000, 256)
+
+        def run(*args, code=0):
+            result = invoke(workspace, env, profile, *args, timeout=85)
+            assert result.returncode == code, (result.stdout, result.stderr)
+            return json.loads(result.stdout)
+
+        first_result = run("--engine", "darwin", "--record-turn", "--budget", budget, "--pool", "parent",
+                           "--allowed-tools", "write_file", "--output-format", "json", "-p", "Write artifact.txt once.", code=1)
+        turn = first_result["turn_id"]
+        expected = [("primary", "plan"), ("primary", "write"), ("standby", "write")]
+        assert attempts == expected and not target.exists()
+        held = ledger.status(budget, attempts=True)["attempts"]
+        assert [charge["state"] for charge in held] == ["settled", "unknown", "unknown"]
+        status = run("turn", "recovery", turn, "--json")
+        assert status["recovery"]["kind"] == "retry_pool_phase", status
+        assert first_result["termination_reason"] == "pool_phase_retry_required"
+        cursor = str(status["through_seq"])
+        assert invoke(workspace, env, profile, "turn", "retry-provider", turn, "--at", str(int(cursor) - 1)).returncode
+        approval = run("turn", "retry-provider", turn, "--at", cursor)
+        assert approval["attempts"] == [2, 3]
+
+        resume = ["--resume-turn", turn, "--output-format", "json"]
+        waiting = run(*resume, code=1)
+        assert waiting["termination_reason"] == "pool_cooling_down"
+        assert waiting["pool_retry_at_ms"] == status["pool_retry_at_ms"]
+        assert attempts == expected and ledger.status(budget, attempts=True)["attempts"] == held
+        deadline = waiting["pool_retry_at_ms"]
+        time.sleep(max(0, (deadline + 60 - time.time_ns() // 1_000_000) / 1_000))
+        completed = run(*resume)
+        assert completed["response"] == "Verified the original artifact."
+        assert target.read_text() == "Verified\n"
+        assert [effect["tool"] for effect in completed["native_effects"]] == ["write_file"]
+        assert attempts == [*expected, ("primary", "write")]
+        settled = ledger.status(budget, attempts=True)["attempts"]
+        assert settled[:len(held)] == held
+        assert all(charge["state"] == "settled" for charge in settled[len(held):])
+        assert run(*resume) == completed and not primary.failures and not standby.failures
+
+
 @pytest.mark.parametrize("fallback_policy", ["recover", "ceiling", "disabled"])
 def test_guarded_darwin_pool_preserves_an_unsent_input_refusal(tmp_path, fallback_policy):
     workspace = tmp_path / "checkout"

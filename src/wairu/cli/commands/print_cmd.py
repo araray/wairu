@@ -2826,6 +2826,14 @@ async def _run_headless_darwin(
         if recording is not None:
             payload = await recording.complete(payload)
         return True, _emit_headless(payload, output_format, stream)
+    if recording is not None and reason in {"pool_cooling_down", "pool_phase_retry_required"}:
+        from wairu.sessions.darwin_parent_spending import parent_pool_cooldown_status
+
+        cooldown = parent_pool_cooldown_status(recording)
+        payload.update(cooldown)
+        if (deadline := cooldown.get("pool_retry_at_ms")) is not None:
+            until = datetime.fromtimestamp(deadline / 1000, timezone.utc)
+            interrupted += f" Earliest member cooldown expires at {until.isoformat(timespec='milliseconds')}."
     if output_format in ("json", "jsonl"):
         payload["error"] = interrupted
         if failure:
