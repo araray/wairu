@@ -4,6 +4,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from threading import Lock
 
@@ -70,9 +71,19 @@ def test_fork_replays_earlier_native_history_and_recovers_publication(tmp_path, 
         config = ["--config", str(tmp_path / "wairu.toml")]
         launch = ["run", "--engine", "lite", "--record-turns", "--tui-backend", "avui",
                   "--provider", "deepseek", "--model", fixture.MODEL, "--session"]
+        terminal = None
+
+        def run_cli(command, cwd):
+            started = time.monotonic()
+            try:
+                return subprocess.run(command, env=env, cwd=cwd, capture_output=True, text=True, timeout=25)
+            finally:
+                # The independent CLI has its own deadline. The terminal is idle while it runs.
+                if terminal is not None:
+                    terminal.deadline += time.monotonic() - started
 
         def cli(*args, cwd=workspace, succeeds=True):
-            proc = subprocess.run([entry, *config, *args], env=env, cwd=cwd, capture_output=True, text=True, timeout=25)
+            proc = run_cli([entry, *config, *args], cwd)
             if succeeds:
                 assert proc.returncode == 0, proc.stderr
                 return json.loads(proc.stdout)
@@ -80,6 +91,7 @@ def test_fork_replays_earlier_native_history_and_recovers_publication(tmp_path, 
             return proc.stdout + proc.stderr
 
         with Peer([entry, *config, *launch, "source"], env, workspace, 110, tmp_path / "source.log") as peer:
+            terminal = peer
             peer.terminal(b"Enter sends")
             peer.send(initial.encode() + b"\r")
             peer.terminal(initial_reply.encode())
@@ -114,9 +126,8 @@ async def cut(self, command, kind, body, **kwargs):
 JournalWriter.record = cut
 app()
 """
-            crash = subprocess.run([sys.executable, "-c", cutoff, *config, "session", "fork", first,
-                                    "--name", "Interrupted branch"], cwd=workspace, env=env,
-                                   capture_output=True, timeout=25)
+            crash = run_cli([sys.executable, "-c", cutoff, *config, "session", "fork", first,
+                             "--name", "Interrupted branch"], workspace)
             assert crash.returncode == 71
             assert cli("session", "search", "Interrupted branch")["sessions"] == []
             store = tmp_path / "sessions"
@@ -155,9 +166,10 @@ app()
             assert len(script.requests) == count
             peer.send(branch.encode() + b"\r")
             assert peer.terminal(branch_reply.encode(), b"Agent error:") == branch_reply.encode(), script.failures
-            peer.terminal(b"COMPLETE]")
+            peer.terminal(b"turn 1")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
+        terminal = None
 
         assert file.read_text() == "New working copy text.\n"
         assert cli("session", "show", "source")["settled_turns"] == 2
