@@ -1765,6 +1765,89 @@ def test_headless_pool_resume_uses_its_saved_members_after_defaults_change(tmp_p
         assert sum(row["state"] == "settled" for row in final["attempts"]) == 2
 
 
+def test_headless_exhausted_pool_waits_without_spending_again(tmp_path):
+    retry_after = 60
+    rejected = set()
+
+    def respond(handler, wire):
+        model = wire["model"]
+        if model not in rejected:
+            rejected.add(model)
+            body = b'{"error":{"message":"Fixture rate limit","type":"rate_limit_error"}}'
+            handler.send_response(429)
+            handler.send_header("Retry-After", str(retry_after))
+            handler.send_header("Content-Type", "application/json")
+        else:
+            header = {"id": "native", "object": "chat.completion.chunk", "created": 1, "model": model}
+            frames = [
+                {**header, "choices": [{"index": 0, "delta": {"content": "The pool recovered."}, "finish_reason": "stop"}]},
+                {**header, "choices": [], "usage": {"prompt_tokens": 16, "completion_tokens": 5, "total_tokens": 21}},
+            ]
+            body = ("".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n").encode()
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    with guarded_coding(tmp_path, "kimi", "moonshot-v1-8k", pool=True, respond=respond) as harness:
+        def lines(*args, expected=0):
+            result = subprocess.run(
+                [*harness.exe, *args], cwd=tmp_path, env=harness.env, capture_output=True, text=True, timeout=35,
+            )
+            assert result.returncode == expected, (result.stdout, result.stderr)
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        cli = harness.cli
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        frames = lines("--output-format", "jsonl", "--record-turn", "--budget", budget, "--pool", "review",
+                       "-p", "Confirm the original pool can complete a request.", expected=1)
+        result = frames[-1]
+        assert result["state"] == "budget_unconfirmed"
+        turn = result["turn_id"]
+        observed = [frame for frame in frames if frame["type"] == "model.pool_cooldown"]
+        assert len(observed) == 2 and all(frame["status_code"] == 429 and frame["attempt_at"] > 0 for frame in observed)
+        cooldowns = [{"target": frame["target"], "until_ms": frame["until_ms"]} for frame in observed]
+        cooldowns.sort(key=lambda row: (row["until_ms"], row["target"]))
+        assert result["pool_cooldowns"] == cooldowns
+        assert {row["target"] for row in cooldowns} == {
+            "deepseek:deepseek-chat#deepseek-primary", "kimi:moonshot-v1-8k#kimi",
+        }
+        deadline = cooldowns[0]["until_ms"]
+        assert result["pool_retry_at_ms"] == deadline
+        status = cli("turn", "show", turn)
+        assert status["pool_retry_at_ms"] == deadline and status["pool_cooldowns"] == cooldowns
+        watch = lines("turn", "watch", turn, "--json", "--once")
+        watched = [frame for record in watch for frame in record.get("events", ()) if frame["type"] == "model.pool_cooldown"]
+        assert [frame["target"] for frame in watched] == [frame["target"] for frame in observed]
+
+        balance = cli("budget", "show", budget, "--attempts")
+        assert [row["state"] for row in balance["attempts"]] == ["unknown", "unknown"]
+        resume = ["--resume-turn", turn, "--output-format", "json"]
+        rejected_without_approval = cli(*resume, expected=1)
+        assert rejected_without_approval["state"] == "provider_outcome_unknown"
+        assert rejected_without_approval["recovery"]["through_seq"] == status["through_seq"]
+        cli("turn", "retry-provider", turn, "--at", str(status["through_seq"]))
+        pending = cli("turn", "show", turn)
+        blocked = cli(*resume, expected=1)
+        assert blocked["state"] == "pool_cooling_down" and blocked["pool_retry_at_ms"] == deadline
+        limited = lines("--resume-turn", turn, "--output-format", "jsonl", expected=1)[-1]
+        assert limited["state"] == "pool_cooling_down" and limited["pool_retry_at_ms"] == deadline
+        still_pending = cli("turn", "show", turn)
+        assert still_pending["provider_retry"]["pending"] and still_pending["through_seq"] == pending["through_seq"]
+        assert len(harness.calls) == 2 and cli("budget", "show", budget, "--attempts") == balance
+
+        time.sleep(max(0, (deadline + 30 - time.time_ns() // 1_000_000) / 1_000))
+        completed = cli(*resume)
+        assert completed["response"] == "The pool recovered." and cli(*resume) == completed
+        final = cli("budget", "show", budget, "--attempts")
+        assert len(harness.calls) == 3 and final["attempts"][:2] == balance["attempts"]
+        assert len(final["attempts"]) == 3 and final["attempts"][2]["state"] == "settled"
+        assert final["held"] == balance["held"]
+        closed = cli("turn", "show", turn)
+        assert closed["closed"] and "pool_cooldowns" not in closed
+
+
 @pytest.mark.parametrize(("surface", "input_limit"), [
     ("headless", 8000), ("avui", 8000), ("headless-verifier", 8000),
     ("headless-verifier", "model-window"), ("avui", "model-window"),

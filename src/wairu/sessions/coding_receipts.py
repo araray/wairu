@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import re
+import time
 from copy import deepcopy
 import sqlite3
 from base64 import b64encode
@@ -5493,6 +5494,18 @@ class CodingReceipts(JournalWriter):
         return {digest: packet for number, packets in self.participant_source_steps.items()
                 if step is None or number < step for digest, packet in packets.items()}
 
+    def pool_cooldown_status(self) -> dict[str, Any]:
+        if not self.pool_cooldowns or not self.pool or self.closed or self.cancelled or self.archive_request:
+            return {}
+        now_ms = time.time_ns() // 1_000_000
+        cooling = sorted((deadline, target) for target, deadline in self.pool_cooldowns.items() if deadline > now_ms)
+        if not cooling:
+            return {}
+        status = {"pool_cooldowns": [{"target": target, "until_ms": deadline} for deadline, target in cooling]}
+        if len(cooling) == len(self.pool.offers):
+            status["pool_retry_at_ms"] = cooling[0][0]
+        return status
+
     def status(self) -> dict[str, Any]:
         from wairu.sessions.darwin_dialogue import dialogue_metadata
 
@@ -5629,6 +5642,7 @@ class CodingReceipts(JournalWriter):
                     ),
                 }),
             } if self.budget_id else {}),
+            **self.pool_cooldown_status(),
             **({"reconciled_model_steps": list(self.reconciled_attempts.values())} if self.reconciled_attempts else {}),
             **({"provider_retry_eligible": self.provider_retry_eligible and no_send is None}
                if self.inflight is not None else {}),

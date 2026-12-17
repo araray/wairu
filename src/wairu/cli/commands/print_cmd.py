@@ -47,6 +47,7 @@ import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -1318,20 +1319,28 @@ def print_command(
         if recorder and receipts and receipts.tail:
             recorder.receipt("turn.suspended", receipts.tail)
         offer = _provider_retry_offer(receipts) if exc.state == "provider_outcome_unknown" else None
+        cooldown = (
+            receipts.pool_cooldown_status()
+            if receipts and exc.state in ("budget_unconfirmed", "pool_cooling_down", "provider_outcome_unknown") else {}
+        )
         if stream:
             stream.state = exc.state
-            if exc.state == "provider_outcome_unknown":
+            if exc.state in ("pool_cooling_down", "provider_outcome_unknown"):
                 stream.detail = str(exc)
+            stream.pool_cooldown = cooldown
             if offer:
                 stream.recovery = offer
         if output_format == "json" and receipts is not None:
             payload = {"turn_id": receipts.id, "state": exc.state, "detail": str(exc),
-                       **({"replay_changes": list(exc.replay_changes)} if exc.replay_changes else {})}
+                       **({"replay_changes": list(exc.replay_changes)} if exc.replay_changes else {}), **cooldown}
             if offer:
                 payload["recovery"] = offer
             print(json.dumps(payload))
         else:
             print(f"{exc.state}: {exc}", file=sys.stderr)
+            if "pool_retry_at_ms" in cooldown:
+                deadline = datetime.fromtimestamp(cooldown["pool_retry_at_ms"] / 1000, timezone.utc)
+                print(f"Earliest pool cooldown expires at {deadline.isoformat(timespec='milliseconds')}.", file=sys.stderr)
             if offer:
                 print(_provider_retry_hint(receipts.id, offer["through_seq"]), file=sys.stderr)
         return EXIT_FATAL

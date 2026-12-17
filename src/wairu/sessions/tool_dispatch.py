@@ -5764,6 +5764,8 @@ class ToolDispatcher:
         """Admit an exact request with its durable feedback projections."""
         if receipts.saved_answer_only:
             raise SavedAnswerNeedsReview
+        if "pool_retry_at_ms" in receipts.pool_cooldown_status():
+            raise UnsettledTurn("pool_cooling_down", "All recorded pool members are in a verified rate-limit cooldown")
         disabled_tool_catalog_sha256 = verifier_cache[1] if verifier_cache else None
         admitted_attempt = receipts.provider_attempt or {}
         if (admitted_attempt.get("step") == step

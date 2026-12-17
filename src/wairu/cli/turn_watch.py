@@ -503,6 +503,9 @@ def format_watch_record(record):
         if event["type"] == "model.retry_scheduled" and event.get("reason") == "stream_idle":
             label += (f" · stream idle · original request #{event['previous_attempt']}"
                       " · additional charge possible")
+        if event["type"] == "model.pool_cooldown":
+            deadline = datetime.fromtimestamp(event["until_ms"] / 1000, timezone.utc)
+            label += f" · {event['target']} · HTTP 429 · until {deadline.isoformat(timespec='milliseconds')}"
         if event["type"] == "context.feedback_offloaded":
             label += f" · {format_feedback_offload(event)}"
         if page := event.get("saved_text_page"):

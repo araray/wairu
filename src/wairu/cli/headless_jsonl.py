@@ -184,6 +184,7 @@ class HeadlessJsonl:
         self.state = None
         self.detail = None
         self.recovery = None
+        self.pool_cooldown = {}
         self.provider_failure = None
         self.startup_failure = None
         self.program_approval = None
@@ -225,7 +226,7 @@ class HeadlessJsonl:
         if exit_code == 1 and self.state is not None:
             fields.update(status="unsettled", state=self.state,
                           **({"detail": self.detail} if self.detail else {}),
-                          **({"recovery": self.recovery} if self.recovery else {}))
+                          **({"recovery": self.recovery} if self.recovery else {}), **self.pool_cooldown)
         if exit_code == 1 and self.startup_failure is not None:
             fields.update(status="configuration_error", **self.startup_failure)
         if exit_code == 3 and self.provider_failure is not None:
@@ -534,6 +535,9 @@ class CodingFrames:
             fields = ("provider", "instance", "model", "input_tokens", "input_limit", "counted_input_tokens", "preparation_source")
             self.emit("model.pool_input_refused", step=body["step"], **origin, **self._request_link(body),
                       request_not_sent=True, **{key: proof[key] for key in fields if key in proof})
+        elif kind == "attempt.pool_cooldown":
+            self.emit("model.pool_cooldown", **origin, attempt_at=body["attempt_sequence"], status_code=429,
+                      target=body["target"], until_ms=body["until_ms"])
         elif kind == "attempt.context_rejected":
             proof = body["rejection"]
             measures = ("input_tokens", "input_bytes", "context_window", "reserved_tokens", "input_limit", "api",
