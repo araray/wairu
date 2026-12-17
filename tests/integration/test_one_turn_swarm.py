@@ -576,9 +576,13 @@ def test_one_turn_swarm_releases_its_grant_and_recovers_pending_approval(tmp_pat
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
         env["XDG_DATA_HOME"] = str(tmp_path / "xdg-data")
         profile_file = tmp_path / "wairu.toml"
+        base_profile = profile_file.read_text()
+        if per_member_tools:
+            base_profile = base_profile.replace('[wairu.protocol]\ntool_loop="coding"\n', "")
         if per_member_tools or profile == "unrecorded":
-            with profile_file.open("a") as settings:
-                settings.write('\n[wairu.subagents]\ntool_schema_budget=1200\ntool_schema_eager=["read_file_lines"]\n')
+            profile_file.write_text(
+                base_profile + '\n[wairu.subagents]\ntool_schema_budget=1200\ntool_schema_eager=["read_file_lines"]\n',
+            )
         config = ["--config", str(profile_file)]
         ready = tmp_path / "turn-ready"
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
@@ -647,7 +651,7 @@ def test_one_turn_swarm_releases_its_grant_and_recovers_pending_approval(tmp_pat
             assert scope["budget_id"] == budget and scope["guarded_streams"] == bool(budget)
             if per_member_tools:
                 assert scope["worker_tool_schema"]["tool_schema_budget"] == 1200
-                profile_file.write_text(profile_file.read_text().replace("tool_schema_budget=1200", "tool_schema_budget=0"))
+                profile_file.write_text(base_profile)
             with tty("reopened", "--resume-turn", turn["id"]) as peer:
                 peer.terminal(b"/allow 1")
                 assert len(script.requests) == 1

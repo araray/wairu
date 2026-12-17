@@ -1740,7 +1740,12 @@ class REPLSession:
         if frozen_worker_tools and isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             from wairu.sessions.deferred_tools import without_worker_tool_schema_settings
 
-            config = {**config, "wairu": without_worker_tool_schema_settings(settings)}
+            config = dict(config)
+            wairu = without_worker_tool_schema_settings(settings)
+            if wairu:
+                config["wairu"] = wairu
+            else:
+                config.pop("wairu", None)
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
             frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback", "stream_text",
