@@ -87,6 +87,11 @@ def test_direct_guarded_preview_uses_the_configured_tariff_window(tmp_path, monk
             assert script.requests == [] and not script.failures
             assert run("turn", "list") == []
 
+        refused = run(*common, "-p", oversized, expected=1)
+        assert refused["state"] == "context_request_overflow"
+        assert script.requests == [] and not script.failures
+        assert run("budget", "show", budget, "--attempts") == original
+
         trace = tmp_path / "direct.jsonl"
         script.send = True
         result = run(*common, "--trace-draft", "--trace-file", str(trace), "-p", draft)

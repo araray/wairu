@@ -30,6 +30,13 @@ wairu --record-turn --model INSTANCE:MODEL --preview-context --output-format jso
 Both show the resolved route, context budget, message sources, tool schema
 size, and active tools, using local estimates and no provider call.
 
+For an exact Lite route with a workspace budget, both previews use the
+configured model card's quoted input window. They show the output cap,
+worst-case charge, and whether the current balance covers it. The headless
+JSON response puts these in `guarded_limits` and reports an oversized
+draft as `context_overflow`. Managed OpenRouter uses the adapter's local
+window for an unsent preview and obtains the endpoint quote on send.
+
 ### Read the estimate
 
 ![The context window and the breakdown of the allocated portion](../diagrams/context-budget.svg)
