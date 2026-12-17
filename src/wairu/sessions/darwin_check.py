@@ -40,7 +40,7 @@ class DarwinCompletionCheck:
     def __init__(
         self, arguments: dict, *, config: dict | None = None, max_iterations: int = 10,
         on_checkpoint: Callable[..., None] | None = None,
-        test_policy: ShellTestPolicy = ShellTestPolicy.VITEST,
+        test_policy: ShellTestPolicy = ShellTestPolicy.UNITTEST,
     ):
         config = config or {}
         after = config.get("headless_check_after_iterations", 0)

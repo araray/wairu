@@ -765,12 +765,26 @@ def test_unqualified_verifier_outcomes_remain_inspectable(workspace, tmp_path, s
 
 
 @pytest.mark.parametrize("test_summaries", [True, False])
-def test_verifier_profile_handles_masked_pytest_failure(workspace, tmp_path, test_summaries):
+@pytest.mark.parametrize("runner", ["pytest", "unittest"])
+def test_verifier_profile_handles_masked_test_failure(workspace, tmp_path, test_summaries, runner):
     origin, _ = workspace
-    write_commit(origin, "test_candidate.py", "def test_candidate():\n    assert False\n")
-    # This wrapper reproduces a lost exit status while preserving pytest's real output.
-    argv = [sys.executable, "-B", "-c", "import subprocess, sys; subprocess.run("
-            "[sys.executable, '-B', '-m', 'pytest', '-q', '-p', 'no:cacheprovider', 'test_candidate.py'])"]
+    if runner == "pytest":
+        source = "def test_candidate():\n    assert False\n"
+        run_args = ["-q", "-p", "no:cacheprovider", "test_candidate.py"]
+        channel = "stdout"
+    else:
+        source = (
+            "import unittest\n"
+            "class CandidateTests(unittest.TestCase):\n"
+            "    def test_candidate(self):\n"
+            "        self.assertEqual(1, 2)\n"
+        )
+        run_args = ["test_candidate"]
+        channel = "stderr"
+    write_commit(origin, "test_candidate.py", source)
+    # The wrapper exits zero while preserving the test runner's real output.
+    native = [sys.executable, "-B", "-m", runner, *run_args]
+    argv = [sys.executable, "-B", "-c", f"import subprocess; assert subprocess.run({native!r}).returncode == 1"]
     profile = tmp_path / "checks.toml"
     profile.write_text(f'version=1\n[[checks]]\nname="tests"\nargv={json.dumps(argv)}\ntimeout_seconds=30\n'
                        + ("" if test_summaries else "test_summaries=false\n"))
@@ -784,11 +798,11 @@ def test_verifier_profile_handles_masked_pytest_failure(workspace, tmp_path, tes
     round_ = json.loads(result.output)
     [check] = round_["checks"]
     receipt = command("verification", aid, check["run"])
-    assert receipt["returncode"] == 0 and "test_candidate.py::test_candidate" in receipt["stdout"]
+    assert receipt["returncode"] == 0 and "test_candidate" in receipt[channel]
     assert check["state"] == receipt["state"] == ("inconsistent" if test_summaries else "passed")
     if test_summaries:
-        assert round_["state"] == "failed" and check["test_summary_conflicts"] == ["pytest"]
-        assert verifier_output(receipt)["test_summary_conflicts"] == ["pytest"]
+        assert round_["state"] == "failed" and check["test_summary_conflicts"] == [runner]
+        assert verifier_output(receipt)["test_summary_conflicts"] == [runner]
     else:
         assert round_["state"] == "passed" and "test_summary_conflicts" not in receipt
     assert json.loads(call(*args).output) == round_

@@ -5549,12 +5549,14 @@ An exit of 0 with failed or errored tests is flagged in the text and in
 `--output` option to inspect the saved output.
 
 New recorded Lite turns also recognize CTest, Node TAP, Cargo libtest,
-plain-text Go package summaries and Vitest default and minimal summaries
-in the final 32 KiB of each native shell pipe. A short `output_tail_lines`
+plain-text Go package summaries, Vitest and Python unittest in the
+final 32 KiB of each native shell pipe. A short `output_tail_lines`
 preview can omit the summary while Wairu keeps its counts and flags an
 exit of 0 with failed tests. Vitest reports separate test and file
-counts and records unhandled errors. The original verification verdict
-survives a restart or removal of the output artifact.
+counts and records unhandled errors. Python unittest reports failures,
+errors, skips, expected failures and unexpected successes separately.
+The original verification verdict survives a restart or removal of
+the output artifact.
 
 To see provider preparation and HTTP activity beside those receipts, attach
 the trace from the original run. Use `--recorded-captures` to follow private
@@ -14113,9 +14115,10 @@ wairu -p "Fix the failing tests" --allowed-tools run_command \
 The check passes when the latest exact invocation has a recorded local shell
 exit of zero and any later effects are verified local reads. If retained
 output shows failures in a terminal pytest, CTest, Node TAP, Cargo libtest,
-plain-text Go package or Vitest summary alongside exit zero, new turns
-record an `inconsistent` check. A Node TAP cancellation or Vitest unhandled
-error also leaves verification incomplete. The shell receipt keeps
+plain-text Go package, Vitest or Python unittest summary alongside exit
+zero, new turns record an `inconsistent` check. Node TAP cancellations,
+Vitest unhandled errors and unittest unexpected successes also leave
+verification incomplete. The shell receipt keeps
 its actual exit code. JSONL and tool inspection show the observed runner
 counts. Run the configured verifier again after further edits.
 
@@ -14204,7 +14207,8 @@ result. In AVUI, `/recovery` shows the current cursor and the
 hook had started.
 
 Darwin recognizes terminal pytest, CTest, Node TAP, Cargo libtest,
-plain-text Go and Vitest summaries in the native verifier's output. A failing summary
+plain-text Go, Vitest and Python unittest summaries in the native verifier's
+output. A failing summary
 with shell exit zero is inconsistent. A short `--check-tail-lines` preview
 can hide the summary while the saved verdict and counts remain available.
 When resuming a recorded turn, Wairu uses the verifier policy admitted by

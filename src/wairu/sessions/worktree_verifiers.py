@@ -124,14 +124,14 @@ async def run_verifier_command(
     finally:
         shell_output_sink.reset(token)
     if captured is not None:
-        return retain_test_observations(result, captured.text(), test_policy=ShellTestPolicy.VITEST)
+        return retain_test_observations(result, captured.text(), test_policy=ShellTestPolicy.UNITTEST)
     return result
 
 
 def verifier_exit_outcome(result, *, test_summaries=True):
     verdict = settled_shell_verdict(
         {"success": True, "result": result}, summaries="all" if test_summaries else "none",
-        test_policy=ShellTestPolicy.VITEST,
+        test_policy=ShellTestPolicy.UNITTEST,
     )
     return {"state": verdict["status"], **verifier_conflict_evidence(verdict)}
 

@@ -22,6 +22,7 @@ class ShellTestPolicy(IntEnum):
     STANDARD = 0
     GO_CARGO = 1
     VITEST = 2
+    UNITTEST = 3
 
 
 REQUIRED_CHECK_EVIDENCE_VERSION = 1
@@ -84,10 +85,14 @@ _VITEST_RUNNER_OFFSET = 512
 _VITEST_RUNNER_POLICIES = frozenset(
     policy + _VITEST_RUNNER_OFFSET - _EXTENDED_RUNNERS_OFFSET for policy in _EXTENDED_RUNNER_POLICIES
 )
+_UNITTEST_RUNNER_OFFSET = 2048
+_UNITTEST_RUNNER_POLICIES = frozenset(policy + _UNITTEST_RUNNER_OFFSET for policy in _VITEST_RUNNER_POLICIES)
 # A timeout can qualify for the existing reserved recheck after a later effect.
 # Pin the scheduling rule so a resumed turn reconstructs the same requests.
 _TIMEOUT_RECHECK_OFFSET = 1024
-_TIMEOUT_RECHECK_POLICIES = frozenset(policy + _TIMEOUT_RECHECK_OFFSET for policy in _VITEST_RUNNER_POLICIES)
+_TIMEOUT_RECHECK_POLICIES = frozenset(
+    policy + _TIMEOUT_RECHECK_OFFSET for policy in _VITEST_RUNNER_POLICIES | _UNITTEST_RUNNER_POLICIES
+)
 REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
 RESERVED_HEADLESS_CHECK_TURN_VERSION = 34
@@ -234,7 +239,7 @@ def required_check_evidence_version(turn_version: int, checkpoints=(), *, timeou
         policy += BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
     if turn_version in _TIMEOUT_RECHECK_TURN_VERSIONS:
         policy += _TIMEOUT_RECHECK_OFFSET
-    return policy + _VITEST_RUNNER_OFFSET
+    return policy + _VITEST_RUNNER_OFFSET + _UNITTEST_RUNNER_OFFSET
 
 
 def _runner_policy(policy):
@@ -243,6 +248,8 @@ def _runner_policy(policy):
 
 def _previous_runner_policy(policy):
     policy = _runner_policy(policy)
+    if policy in _UNITTEST_RUNNER_POLICIES:
+        return policy - _UNITTEST_RUNNER_OFFSET - _VITEST_RUNNER_OFFSET
     if policy in _VITEST_RUNNER_POLICIES:
         return policy - _VITEST_RUNNER_OFFSET
     return policy - _EXTENDED_RUNNERS_OFFSET if policy in _EXTENDED_RUNNER_POLICIES else policy
@@ -765,7 +772,9 @@ def _shell_check_result(turn, step, key, *, detect_stale):
     else:
         summaries = "pytest" if policy in REQUIRED_CHECK_EVIDENCE_VERSIONS else "none"
     test_policy = ShellTestPolicy.STANDARD
-    if raw_policy in _VITEST_RUNNER_POLICIES:
+    if raw_policy in _UNITTEST_RUNNER_POLICIES:
+        test_policy = ShellTestPolicy.UNITTEST
+    elif raw_policy in _VITEST_RUNNER_POLICIES:
         test_policy = ShellTestPolicy.VITEST
     elif raw_policy in _EXTENDED_RUNNER_POLICIES:
         test_policy = ShellTestPolicy.GO_CARGO

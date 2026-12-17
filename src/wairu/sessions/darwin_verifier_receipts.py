@@ -13,7 +13,8 @@ _SETTLED = "verifier.settled"
 _ABANDONED = "verifier.abandoned"
 _PENDING = (_READY, _ADMITTED)
 _GO_CARGO_OUTPUT_VERSION = 2
-_TEST_OUTPUT_VERSION = 3
+_VITEST_OUTPUT_VERSION = 3
+_TEST_OUTPUT_VERSION = 4
 
 
 class DarwinVerifierReceipts:
@@ -36,6 +37,8 @@ class DarwinVerifierReceipts:
     def verifier_test_policy(self) -> ShellTestPolicy:
         version = self.opening.get("version") if self.opening else None
         if version == _TEST_OUTPUT_VERSION:
+            return ShellTestPolicy.UNITTEST
+        if version == _VITEST_OUTPUT_VERSION:
             return ShellTestPolicy.VITEST
         if version == _GO_CARGO_OUTPUT_VERSION:
             return ShellTestPolicy.GO_CARGO
@@ -65,7 +68,9 @@ class DarwinVerifierReceipts:
         except (FileNotFoundError, UninitializedJournal):
             return
         if (opening["kind"] != _READY
-                or opening["body"].get("version") not in (1, _GO_CARGO_OUTPUT_VERSION, _TEST_OUTPUT_VERSION)):
+                or opening["body"].get("version") not in (
+                    1, _GO_CARGO_OUTPUT_VERSION, _VITEST_OUTPUT_VERSION, _TEST_OUTPUT_VERSION,
+                )):
             raise ValueError("Unsupported Darwin verifier receipt.")
         self.event, self.opening, self.opening_seq = event, opening["body"], opening_seq
         self.opened_at = opening["at"]

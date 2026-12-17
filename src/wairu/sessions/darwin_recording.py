@@ -82,6 +82,7 @@ _DARWIN_VITEST_OUTPUT_OFFSET = 32
 _DARWIN_INPUT_LIMIT_OFFSET = 128
 _DARWIN_READ_DECISION_OFFSET = 256
 _DARWIN_READ_POST_HOOK_OFFSET = 512
+_DARWIN_UNITTEST_OUTPUT_OFFSET = 1024
 _DARWIN_READ_OFFSETS = _DARWIN_READ_DECISION_OFFSET | _DARWIN_READ_POST_HOOK_OFFSET
 _EDITOR_VERSIONS = (DARWIN_EDITOR_VERSION, DARWIN_EDITOR_READER_VERSION, DARWIN_EDITOR_PATCH_VERSION,
                     DARWIN_EDITOR_HANDOFF_VERSION, DARWIN_EDITOR_IMAGES_VERSION)
@@ -106,7 +107,7 @@ _SKIPPED_UNSTARTED_HOOK_GUIDANCE = (
 def _base_recording_version(version: int | None) -> int | None:
     if type(version) is not int:
         return version
-    version &= ~_DARWIN_READ_OFFSETS
+    version &= ~(_DARWIN_READ_OFFSETS | _DARWIN_UNITTEST_OUTPUT_OFFSET)
     if version >= _DARWIN_INPUT_LIMIT_OFFSET:
         version -= _DARWIN_INPUT_LIMIT_OFFSET
     for guarded in _EXTENDED_GUARDED_VERSIONS:
@@ -293,6 +294,8 @@ class DarwinRecording:
         from wairu.sessions.required_check import ShellTestPolicy
 
         version = self.opening.get("version", 0) & ~_DARWIN_READ_OFFSETS
+        if version & _DARWIN_UNITTEST_OUTPUT_OFFSET:
+            return ShellTestPolicy.UNITTEST
         if version >= _DARWIN_INPUT_LIMIT_OFFSET:
             version -= _DARWIN_INPUT_LIMIT_OFFSET
         if version in _EXTENDED_GUARDED_VERSIONS:
@@ -438,7 +441,7 @@ class DarwinRecording:
                 from wairu.sessions.darwin_source_history import grep_source_history_enabled
 
                 grep_source_history_enabled(config, config.get("retire_stale_tool_sources") is True)
-            limited_input = recorded_version >= _DARWIN_INPUT_LIMIT_OFFSET
+            limited_input = (recorded_version & ~_DARWIN_UNITTEST_OUTPUT_OFFSET) >= _DARWIN_INPUT_LIMIT_OFFSET
             if bool(phase_input_limit(config)) != limited_input:
                 raise ValueError("The Darwin recording version and native input limit disagree.")
             if "reviewed_edit_preview_bytes" in config:
@@ -458,7 +461,11 @@ class DarwinRecording:
                 or config.get("repl_observe_file_edits") is not True
             ):
                 raise ValueError("Invalid recorded terminal Darwin grouped patch policy.")
-            if version != recorded_version - (_DARWIN_INPUT_LIMIT_OFFSET if limited_input else 0):
+            verifier_version = recorded_version - (_DARWIN_INPUT_LIMIT_OFFSET if limited_input else 0)
+            if (verifier_version & _DARWIN_UNITTEST_OUTPUT_OFFSET
+                    and verifier_version != version + _DARWIN_UNITTEST_OUTPUT_OFFSET):
+                raise ValueError("The recorded Darwin verifier has an invalid test-output policy.")
+            if version != verifier_version:
                 from wairu.sessions.required_check import valid_check_command
 
                 if (not isinstance(arguments := body.get("verifier_arguments"), dict)
@@ -989,7 +996,7 @@ class DarwinRecording:
                                          body["display_prompt"], background_reply, engine="darwin")
 
         if body.get("verifier_arguments") is not None:
-            version += _DARWIN_VITEST_OUTPUT_OFFSET
+            version += _DARWIN_UNITTEST_OUTPUT_OFFSET
         if phase_input_limit(body.get("darwin_config", {})):
             # Older readers must fail closed instead of resuming without the pinned limit.
             version += _DARWIN_INPUT_LIMIT_OFFSET

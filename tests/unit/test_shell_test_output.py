@@ -39,6 +39,7 @@ VITEST = """\
    Start at  14:12:46
    Duration  128ms (import 38%, tests 30%, transform 16%, worker 15%, environment 1%)
 """
+UNITTEST = "-" * 70 + "\nRan 1 test in 0.001s\n\nFAILED (failures=1)\n"
 
 
 def shell(stdout, *, stderr="", exit_code=0, timed_out=False):
@@ -90,6 +91,54 @@ def test_passing_native_summary_supplies_counts_without_a_conflict():
     verdict = observed_test_output("run_command", shell(output))["test_output"]["node_tap"]
     assert verdict["streams"]["stdout"]["passed"] == 2
     assert verdict["shell_exit_conflict"] is False
+
+
+@pytest.mark.parametrize(("summary", "total", "field", "count", "conflict"), [
+    ("Ran 1 test in 0.001s\n\nFAILED (failures=1)", 1, "failed", 1, True),
+    ("Ran 1 test in 0.001s\n\nFAILED (failures=2)", 1, "failed", 2, True),
+    ("Ran 0 tests in 0.001s\n\nFAILED (errors=1)", 0, "error", 1, True),
+    ("Ran 1 test in 0.001s\n\nFAILED (unexpected successes=1)", 1, "unexpected_success", 1, True),
+    ("Ran 2 tests in 0.001s\n\nOK (skipped=1, expected failures=1)", 2, "expected_failure", 1, False),
+    ("Ran 0 tests in 0.001s\n\nOK", 0, "failed", 0, False),
+])
+def test_unittest_retains_outcomes_without_inferring_passed_counts(summary, total, field, count, conflict):
+    output = "-" * 70 + "\n" + summary
+    result = shell("", stderr=output.replace("\n", "\r\n"))
+    evidence = observed_test_output("run_command", result)
+    verdict = evidence["test_output"]["unittest"]
+    counts = verdict["streams"]["stderr"]
+    assert counts["total"] == total and counts[field] == count
+    assert "passed" not in counts
+    assert verdict["shell_exit_conflict"] is conflict
+    assert not observed_test_output("run_command", result, test_policy=ShellTestPolicy.VITEST)
+
+
+@pytest.mark.parametrize("output", [
+    "Ran 1 test in 0.001s\n\nFAILED (failures=1)",
+    UNITTEST.replace("FAILED", "OK"),
+    UNITTEST.replace("failures=1", "failures=1, failures=1"),
+    UNITTEST.replace("failures=1", "failures=0"),
+    UNITTEST.replace("failures=1", "missing=1"),
+    UNITTEST + "another process is still running\n",
+])
+def test_unittest_requires_a_complete_consistent_terminal_summary(output):
+    assert not observed_test_output("run_command", shell(output))
+
+
+def test_unittest_tail_retains_counts_and_suggests_an_exact_direct_retry():
+    payload = shell("FAILED (failures=1)")["result"]
+    captured = retain_test_observations(payload, {"stdout": UNITTEST}, test_policy=ShellTestPolicy.UNITTEST)
+    counts = captured["captured_test_counts"]
+    assert valid_captured_test_counts(counts)
+    assert not valid_captured_test_counts(counts, test_policy=ShellTestPolicy.VITEST)
+    assert not valid_captured_test_counts({"unittest": {"stdout": {"failed": 1}}})
+    result = annotate_shell_test_result(
+        captured, arguments={"command": "python3 -B -m unittest fixture_unittest 2>&1 | tail -4"},
+    )
+    assert result["test_summary_conflicts"] == ["unittest"]
+    assert result["test_retry_arguments"] == {
+        "command": "python3 -B -m unittest fixture_unittest", "output_tail_lines": 4,
+    }
 
 
 @pytest.mark.parametrize(("files", "tests", "errors", "conflict"), [

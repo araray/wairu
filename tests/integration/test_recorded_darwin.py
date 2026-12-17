@@ -1195,7 +1195,9 @@ main()
         assert not provider.failures
 
 
-@pytest.mark.parametrize(("exit_code", "runner"), [(0, None), (7, None), (0, "go_test"), (0, "cargo"), (0, "vitest")])
+@pytest.mark.parametrize(("exit_code", "runner"), [
+    (0, None), (7, None), (0, "go_test"), (0, "cargo"), (0, "vitest"), (0, "unittest"),
+])
 def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_path, exit_code, runner):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -1212,10 +1214,20 @@ def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_pat
             "   Start at  14:00:02\n   Duration  128ms"
         ),
     }
+    verifier_output = f"print({summaries[runner]!r})\n" if runner in summaries else ""
+    if runner == "unittest":
+        (workspace / "unittest_fixture.py").write_text(
+            "import unittest\n"
+            "class QuoteTests(unittest.TestCase):\n"
+            "    def test_calculate_quote(self):\n"
+            "        self.assertEqual(3 * 7, 22)\n"
+        )
+        argv = [sys.executable, "-B", "-m", "unittest", "unittest_fixture"]
+        verifier_output = f"import subprocess\nassert subprocess.run({argv!r}).returncode == 1\n"
     (tmp_path / "verify.py").write_text(
         "from pathlib import Path\n"
         f"with Path({str(ledger)!r}).open('a') as log: print('verified', file=log)\n"
-        + (f"print({summaries[runner]!r})\n" if runner else "")
+        + verifier_output
         + f"raise SystemExit({exit_code})\n"
     )
     provider = Script()
@@ -1252,7 +1264,8 @@ def test_recorded_darwin_reopens_native_terminal_exit_before_tool_return(tmp_pat
     if runner:
         evidence = payload["required_check"]["test_output"][runner]
         outcome = "error" if runner == "vitest" else "failed"
-        assert evidence["shell_exit_conflict"] and evidence["streams"]["stdout"][outcome] == 1
+        channel = "stderr" if runner == "unittest" else "stdout"
+        assert evidence["shell_exit_conflict"] and evidence["streams"][channel][outcome] == 1
     replay = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
     assert replay.returncode == recovered.returncode and json.loads(replay.stdout) == payload
     assert ledger.read_text() == "verified\n"

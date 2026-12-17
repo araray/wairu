@@ -58,12 +58,22 @@ _VITEST_SUMMARY = re.compile(
 _VITEST_COUNTS = re.compile(r"(?P<counts>.+) \((?P<total>[0-9]{1,7})\)")
 _VITEST_COUNT = re.compile(r"(?P<count>[0-9]{1,7}) (?P<outcome>passed|failed|skipped|todo)")
 _VITEST_OUTCOMES = ("passed", "failed", "skipped", "todo", "total")
+_UNITTEST_SUMMARY = re.compile(
+    r"(?m)^-{70}\nRan (?P<total>[0-9]{1,7}) tests? in [0-9]+(?:\.[0-9]+)?s\n\n"
+    r"(?P<verdict>OK|FAILED)(?: \((?P<details>[^\n()]{1,160})\))?\Z"
+)
+_UNITTEST_DETAIL = re.compile(r"([a-z ]+)=([1-9][0-9]{0,6})")
+_UNITTEST_OUTCOMES = {
+    "failures": "failed", "errors": "error", "skipped": "skipped",
+    "expected failures": "expected_failure", "unexpected successes": "unexpected_success",
+}
 RUNNER_LABELS = {
     "pytest": "Pytest", "ctest": "CTest", "node_tap": "Node TAP",
-    "cargo": "Cargo", "go_test": "Go test", "vitest": "Vitest",
+    "cargo": "Cargo", "go_test": "Go test", "vitest": "Vitest", "unittest": "Python unittest",
 }
 _RUNNER_POLICIES = {
     "cargo": ShellTestPolicy.GO_CARGO, "go_test": ShellTestPolicy.GO_CARGO, "vitest": ShellTestPolicy.VITEST,
+    "unittest": ShellTestPolicy.UNITTEST,
 }
 _AGGREGATE_OUTCOMES = ("total", "passed", "failed", "cancelled", "skipped", "todo", "measured")
 _TAIL_PIPE = re.compile(r"(.+?)(?: +2>&1)? *\| *tail(?: +(?:-([0-9]{1,4})|-n +([0-9]{1,4})))? *\Z")
@@ -162,6 +172,24 @@ def vitest_summary_counts(tail: str) -> dict[str, int]:
     return {**tests, **{f"file_{name}": count for name, count in files.items()}, "error": int(summary["errors"] or 0)}
 
 
+def unittest_summary_counts(tail: str) -> dict[str, int]:
+    if not (summary := _UNITTEST_SUMMARY.search(tail)):
+        return {}
+    # Subtests may record several outcomes per test, and suite setup can fail
+    # before a test starts. Keep the runner's counts without inferring passes.
+    counts = {"total": int(summary["total"]), **dict.fromkeys(_UNITTEST_OUTCOMES.values(), 0)}
+    if details := summary["details"]:
+        for item in details.split(", "):
+            if not (detail := _UNITTEST_DETAIL.fullmatch(item)):
+                return {}
+            key = _UNITTEST_OUTCOMES.get(detail[1])
+            if key is None or counts[key]:
+                return {}
+            counts[key] = int(detail[2])
+    unsuccessful = any(counts[name] for name in ("failed", "error", "unexpected_success"))
+    return counts if (summary["verdict"] == "FAILED") == unsuccessful else {}
+
+
 def test_tail_text(data: bytes | bytearray, offset: int) -> str:
     # A retained suffix may start inside a line, including inside a number.
     if offset:
@@ -226,6 +254,8 @@ def _summary_counts(payload: dict, *, test_policy: ShellTestPolicy) -> dict:
         summarizers.extend((("cargo", cargo_summary_counts), ("go_test", go_test_summary_counts)))
     if test_policy >= ShellTestPolicy.VITEST:
         summarizers.append(("vitest", vitest_summary_counts))
+    if test_policy >= ShellTestPolicy.UNITTEST:
+        summarizers.append(("unittest", unittest_summary_counts))
     for runner, summarize in summarizers:
         if streams := {stream: counts for stream, tail in tails.items() if (counts := summarize(tail))}:
             summaries[runner] = streams
@@ -251,7 +281,7 @@ def retain_test_observations(
     return {**payload, **evidence} if evidence else payload
 
 
-def valid_captured_test_counts(summaries, *, test_policy: ShellTestPolicy = ShellTestPolicy.VITEST) -> bool:
+def valid_captured_test_counts(summaries, *, test_policy: ShellTestPolicy = ShellTestPolicy.UNITTEST) -> bool:
     outcomes = {
         "pytest": PYTEST_SUMMARY_OUTCOMES,
         "ctest": {"total", "passed", "failed"},
@@ -262,6 +292,8 @@ def valid_captured_test_counts(summaries, *, test_policy: ShellTestPolicy = Shel
                         go_test={"total", "passed", "failed", "skipped"})
     if test_policy >= ShellTestPolicy.VITEST:
         outcomes["vitest"] = {*_VITEST_OUTCOMES, *(f"file_{name}" for name in _VITEST_OUTCOMES), "error"}
+    if test_policy >= ShellTestPolicy.UNITTEST:
+        outcomes["unittest"] = {"total", *_UNITTEST_OUTCOMES.values()}
     if not isinstance(summaries, dict) or not summaries.keys() <= outcomes.keys():
         return False
     for runner, streams in summaries.items():
@@ -277,6 +309,9 @@ def valid_captured_test_counts(summaries, *, test_policy: ShellTestPolicy = Shel
                         or counts["total"] != sum(counts[name] for name in _VITEST_OUTCOMES if name != "total")
                         or counts["file_total"] != sum(counts[f"file_{name}"] for name in _VITEST_OUTCOMES if name != "total")):
                     return False
+            elif runner == "unittest":
+                if counts.keys() != outcomes[runner]:
+                    return False
             elif runner != "pytest" and (
                 counts.keys() != outcomes[runner]
                 or counts["total"] != sum(count for name, count in counts.items() if name != "total")
@@ -286,7 +321,7 @@ def valid_captured_test_counts(summaries, *, test_policy: ShellTestPolicy = Shel
 
 
 def observed_test_output(
-    tool: str, execution: dict, *, test_policy: ShellTestPolicy = ShellTestPolicy.VITEST,
+    tool: str, execution: dict, *, test_policy: ShellTestPolicy = ShellTestPolicy.UNITTEST,
 ) -> dict:
     if not (shell := shell_exit_details(tool, execution)) or shell["timed_out"]:
         return {}
@@ -299,7 +334,8 @@ def observed_test_output(
         if test_policy < _RUNNER_POLICIES.get(runner, ShellTestPolicy.STANDARD):
             continue
         conflict = shell["exit_code"] == 0 and any(
-            counts.get("failed") or counts.get("error") or counts.get("cancelled") or counts.get("file_failed")
+            counts.get("failed") or counts.get("error") or counts.get("cancelled")
+            or counts.get("file_failed") or counts.get("unexpected_success")
             for counts in streams.values()
         )
         evidence = {"streams": streams, "shell_exit_conflict": conflict}
@@ -330,8 +366,11 @@ def _test_runner(words: list[str]) -> str | None:
         return program
     if _PYTHON.fullmatch(program):
         for index, flag in enumerate(words[1:], start=1):
-            if flag not in _PYTHON_TEST_FLAGS:
-                return "pytest" if words[index:index + 2] == ["-m", "pytest"] else None
+            if flag in _PYTHON_TEST_FLAGS:
+                continue
+            if words[index:index + 2] in (["-m", "pytest"], ["-m", "unittest"]):
+                return words[index + 1]
+            return None
     if program in ("node", "nodejs") and "--test" in words[1:]:
         return "node_tap"
     if words[1:2] == ["test"]:
@@ -364,7 +403,7 @@ def _direct_test_retry(arguments: dict, conflicts: list[str]) -> dict | None:
 
 
 def annotate_shell_test_result(
-    payload: dict, *, arguments: dict | None = None, test_policy: ShellTestPolicy = ShellTestPolicy.VITEST,
+    payload: dict, *, arguments: dict | None = None, test_policy: ShellTestPolicy = ShellTestPolicy.UNITTEST,
 ) -> dict:
     """Retain the tool's exit and record any conflicting visible test summary."""
     if type(payload.get("returncode")) is not int or payload["returncode"] != 0 or payload.get("timed_out"):
@@ -410,6 +449,13 @@ def format_test_output_rows(report: dict, *, include_conflicts: bool = True) -> 
                 )
                 if counts["error"]:
                     fields.append(f"{counts['error']:,} unhandled errors")
+            elif runner == "unittest":
+                fields.extend(
+                    f"{counts[name]:,} {label}"
+                    for name, label in (("error", "errors"), ("expected_failure", "expected failures"),
+                                        ("unexpected_success", "unexpected successes"))
+                    if counts[name]
+                )
             lines.append(f"{label} {scope} in {stream} · " + " · ".join(fields))
         if include_conflicts and evidence["shell_exit_conflict"]:
             lines.append(f"{label} reported unsuccessful tests with shell exit 0.")
