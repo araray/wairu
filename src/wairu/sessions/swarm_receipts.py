@@ -16,6 +16,13 @@ from wairu.sessions.context_retry_evidence import saved_context_stop
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, JournalWriter, SessionJournal, contract_digest, drain_write
 from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, worker_saved_text_enabled
 from wairu.sessions.spending import BUDGET_ADMISSION_BUSY, BudgetLedger, valid_budget_denial
+from wairu.sessions.swarm_completed_members import (
+    discard_member_completions_in,
+    require_published_completions_in,
+    retain_completed_member,
+    retained_member_positions_in,
+    validate_member_result_in,
+)
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, member_ref, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops, read_dispatch_control
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
@@ -26,7 +33,7 @@ from wairu.sessions.swarm_nested import (
     require_nested_message_target,
 )
 from wairu.sessions.swarm_member_limits import check_member_timeout
-from wairu.sessions.swarm_evidence import valid_read_evidence, verify_member_read_result
+from wairu.sessions.swarm_evidence import valid_read_evidence
 from wairu.sessions.swarm_findings import findings_pass, member_finding_policy, valid_finding_report
 from wairu.sessions.swarm_history import public_fork_history
 from wairu.sessions.swarm_memory import owner_swarm_feedback, validate_member_memory
@@ -174,50 +181,11 @@ class SwarmReceipts(JournalWriter):
 
         def admit(db):
             if kind == "member.result":
-                verify_member_read_result(db, self, body)
-                result = body["result"]
                 opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
-                manifest = json.loads(opening["body"])
-                ordinal = body["ordinal"]
-                bindings = member_worktrees(manifest)
-                binding = bindings[ordinal - 1] if bindings else None
-                validate_required_edit_result(manifest, ordinal, binding, result)
-                if "required_edits" in result:
-                    from wairu.sessions.swarm_required_paths import verify_worker_path_receipts
-
-                    verify_worker_path_receipts(db, self, ordinal, binding, result)
-                if result.get("error") == TOOL_REJECTED and result.get("transcript"):
-                    from wairu.sessions.swarm_rejected_proposal import verify_rejected_member
-
-                    verify_rejected_member(db, self, body)
-                checked = "verified_draft" in result or "incomplete_draft" in result
-                if checked or result.get("failed_draft"):
-                    from wairu.sessions.swarm_draft_checks import (
-                        inherited_incomplete_draft_in, passing_draft_in, read_failed_draft_in,
-                    )
-
-                    if not (pin := admitted_draft_check(manifest, ordinal)):
-                        raise ValueError("A draft verdict requires an admitted writer check")
-                    if checked:
-                        incomplete = "incomplete_draft" in result
-                        checkpoint = worker_settlement(binding, result, allow_incomplete=incomplete)
-                        verdict = result["incomplete_draft"]["verification"] if incomplete else result["verified_draft"]
-                        start = db.execute("SELECT body FROM events WHERE stream=? AND command=? AND kind='member.started'",
-                                           (self.id, f"{self.generation}:start-{ordinal}")).fetchone()
-                        origin = json.loads(start["body"]).get("stream_origin") if start else None
-                        if incomplete and not result["worktree_writes"]:
-                            inherited = (continuation_records(manifest) or [])
-                            matches = (ordinal <= len(inherited)
-                                       and inherited_incomplete_draft_in(db, self.workspace, inherited[ordinal - 1])
-                                       == result["incomplete_draft"])
-                        else:
-                            matches = (type(origin) is int
-                                       and passing_draft_in(db, self, ordinal, origin, pin) == (checkpoint, verdict))
-                        if result.get("failed_draft") or not matches:
-                            raise ValueError("The writer's verification differs from its settled draft")
-                    elif seal := result.get("failed_draft"):
-                        worker_settlement(binding, result, draft_failure=seal)
-                        read_failed_draft_in(db, self.workspace, seal, pin, publisher=(self.id, ordinal))
+                validate_member_result_in(db, self, json.loads(opening["body"]), body)
+                discard_member_completions_in(db, self.id, self.generation, body["ordinal"])
+            if kind == "batch.closed":
+                discard_member_completions_in(db, self.id, self.generation)
             if kind == "batch.opened" and (
                 verifications or body.get("fresh_draft_checks") or body.get("continued_draft_checks")
             ):
@@ -428,6 +396,7 @@ class SwarmReceipts(JournalWriter):
             if claim:
                 claim(db)
             if kind == "batch.resumed":
+                require_published_completions_in(db, self)
                 if retry_request is not None:
                     current = read_swarm(self.journal, self.workspace, self.id)
                     select_retry_members(current, body["ordinals"], body["retry_unknown"])
@@ -442,9 +411,7 @@ class SwarmReceipts(JournalWriter):
             f"{self.generation}:{command}",
             kind,
             event,
-            before_insert=admit if kind in {"batch.opened", "batch.resumed", "member.result"} or (
-                kind == "batch.closed" and body.get("coding_result") is not None
-            ) else None,
+            before_insert=admit if kind in {"batch.opened", "batch.resumed", "member.result", "batch.closed"} else None,
         )
         if self._on_receipt is not None:
             self._on_receipt(self.id, kind, event, sequence)
@@ -505,7 +472,7 @@ class SwarmReceipts(JournalWriter):
             raise
 
     async def member_event(self, ordinal: int, result: SubagentResult | None, *, stream_origin=None, deadline=None,
-                           start_batch_size: int = 1) -> None:
+                           start_batch_size: int = 1, retain_completion: bool = False) -> None:
         if result is None:
             body = {"ordinal": ordinal}
             if stream_origin is not None:
@@ -517,11 +484,14 @@ class SwarmReceipts(JournalWriter):
             else:
                 await self.record(f"start-{ordinal}", "member.started", body)
         else:
-            await self.record(
-                f"result-{ordinal}",
-                "member.result",
-                {"ordinal": ordinal, "result": result.to_dict()},
-            )
+            body = {"ordinal": ordinal, "result": result.to_dict()}
+            if retain_completion and result.ok and not (result.cancelled or result.timed_out or result.recovery_state):
+                _, cancelled = await drain_write(self.journal.run_write(
+                    retain_completed_member, self, {**body, "generation": self.generation},
+                ))
+                if cancelled:
+                    raise cancelled
+            await self.record(f"result-{ordinal}", "member.result", body)
 
     def has_member_result(self, ordinal: int, result: SubagentResult) -> bool:
         """Confirm an exact result whose receipt acknowledgement failed."""
@@ -651,7 +621,7 @@ def _can_settle_saved_stop(member, generation):
 
 
 def operator_settlement_state(roster: dict) -> str | None:
-    """Determine the terminal state from member results and proved no-send stops."""
+    """Determine the terminal state from published results and recoverable completions."""
     if roster.get("submission") != "operator" or "dispatch_paused_at" in roster:
         return None
     members = roster["members"]
@@ -661,17 +631,23 @@ def operator_settlement_state(roster: dict) -> str | None:
             recovery != "context_recovery_stopped" or not (member.get("context_stop") or {}).get("request_not_sent")
         ))
         or result.get("timed_out")
-        for member in members if not _can_settle_saved_stop(member, roster["generation"])
+        for member in members
+        if not member.get("retained_completion") and not _can_settle_saved_stop(member, roster["generation"])
     ):
         return None
-    return "completed" if all(member["state"] == "completed" for member in members) else "partial"
+    return "completed" if all(member["state"] == "completed" or member.get("retained_completion")
+                              for member in members) else "partial"
 
 
 def operator_settlement_offer(roster: dict) -> dict | None:
     """Describe the exact roster that a successor can close under the lease."""
-    if roster["state"] == "open" and (state := operator_settlement_state(roster)) is not None:
-        recovered = [member["ordinal"] for member in roster["members"] if _can_settle_saved_stop(member, roster["generation"])]
-        return {"generation": roster["generation"], "through_seq": roster["through_seq"], "state": state,
+    if roster["state"] != "open" or roster.get("submission") != "operator" or "dispatch_paused_at" in roster:
+        return None
+    state = operator_settlement_state(roster)
+    recovered = [member["ordinal"] for member in roster["members"] if member.get("retained_completion")
+                 or (state is not None and _can_settle_saved_stop(member, roster["generation"]))]
+    if state is not None or recovered:
+        return {"generation": roster["generation"], "through_seq": roster["through_seq"], "state": state or "open",
                 **({"recover_members": recovered} if recovered else {})}
     return None
 
@@ -683,7 +659,7 @@ def operator_settlement_command(batch, generation, cursor, *, repl=False):
 
 
 async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_at):
-    """Close an interrupted standalone batch without constructing worker clients."""
+    """Publish retained results and close a finished batch without worker clients."""
     from wairu.sessions.swarm_offline_settlement import commit_offline_swarm_settlement
     from wairu.sessions.swarm_submissions import operator_manifest
 
@@ -704,12 +680,22 @@ async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_
             if last["kind"] == "batch.closed" and last["body"].get("settled_from") == reviewed_at:
                 return roster
         if reviewed_at is not None and reviewed_at != cursor:
+            if roster["state"] == "open":
+                later = await asyncio.to_thread(
+                    journal.events, workspace, "swarm", batch, after=reviewed_at, limit=len(roster["members"]),
+                )
+                if (later and later[-1]["seq"] == cursor and all(
+                    row["kind"] == "member.result" and row["body"].get("retained_completion", {}).get("settled_from") == reviewed_at
+                    for row in later
+                )):
+                    return roster
             raise JournalConflict("The reviewed roster has changed")
-        if state is None or roster["state"] != "open":
+        if (offer := operator_settlement_offer(roster)) is None:
             raise ValueError("Swarm has unfinished results or cannot settle in its current state. Inspect swarm recovery.")
         receipt.generation, receipt.tail = generation, cursor
-        saved_stops = [member for member in roster["members"] if _can_settle_saved_stop(member, generation)]
-        await journal.run_write(commit_offline_swarm_settlement, receipt, state, saved_stops)
+        recover = set(offer.get("recover_members", []))
+        members = [member for member in roster["members"] if member["ordinal"] in recover]
+        await journal.run_write(commit_offline_swarm_settlement, receipt, offer["state"], members)
         return await asyncio.to_thread(read_swarm, journal, workspace, batch)
 
 
@@ -1737,6 +1723,13 @@ def read_swarm(
     if dispatch is not None and dispatch["generation"] != generation:
         dispatch = None
     dispatch_paused_at = dispatch["paused_at"] if dispatch is not None else None
+    if state == "open" and operator and not (operator.get("tower") or effect):
+        with journal.transaction() as db:
+            saved = retained_member_positions_in(db, batch, generation, events[-1]["seq"])
+        for member in members:
+            if (member["ordinal"] in saved and member["state"] == "started" and member.get("generation", 1) == generation
+                    and "stop_requested_at" not in member and "continued_as" not in member):
+                member["retained_completion"] = True
     return {
         **({"dispatch_control": True} if dispatch is not None else {}),
         **({"dispatch_paused_at": dispatch_paused_at} if dispatch_paused_at is not None else {}),

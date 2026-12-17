@@ -959,6 +959,7 @@ def test_operator_swarm_seals_saved_results_without_provider_credentials(tmp_pat
     workspace = tmp_path / "work"
     workspace.mkdir()
     host = """
+import asyncio
 import os
 import signal
 
@@ -966,14 +967,25 @@ from wairu.cli.main import main
 from wairu.sessions.swarm_receipts import SwarmReceipts
 
 original = SwarmReceipts.record
+published = asyncio.Event()
 
 async def cut(self, command, kind, body, **kwargs):
-    if kind == "batch.closed" or (os.environ["FIXTURE_RESULT_CUT"] == "unfinished"
-                                  and kind == "member.result" and body["ordinal"] == 2):
+    if kind == "batch.closed":
         os.kill(os.getpid(), signal.SIGKILL)
-    return await original(self, command, kind, body, **kwargs)
+    await original(self, command, kind, body, **kwargs)
+    if kind == "member.result" and body["ordinal"] == 1:
+        published.set()
+
+member_event = SwarmReceipts.member_event
+
+async def cut_unfinished(self, ordinal, result, **kwargs):
+    if os.environ["FIXTURE_RESULT_CUT"] == "unfinished" and ordinal == 2 and result is not None:
+        await published.wait()
+        os.kill(os.getpid(), signal.SIGKILL)
+    return await member_event(self, ordinal, result, **kwargs)
 
 SwarmReceipts.record = cut
+SwarmReceipts.member_event = cut_unfinished
 main()
 """
 

@@ -2486,6 +2486,7 @@ class LocalSwarm:
                     workflow_review=workflow_review,
                     guarded_wake=bool(guarded and _wake_request),
                     recorded_parent=_parent_effect is not None,
+                    retain_completions=bool(_operator_submission and not tower_launch and _parent_effect is None),
                     checkouts=checkout_mounts,
                     worktree_scope=worktree_scope,
                     worktree_system=worktree_manifest.get("worktree_system"),
@@ -2962,6 +2963,8 @@ class LocalSwarm:
                     task_board=task_board,
                     guarded_wake=guarded_wake,
                     recorded_parent=parent_effect is not None,
+                    retain_completions=bool(manifest.get("operator_submission") and parent_effect is None
+                                            and not manifest["operator_submission"].get("tower")),
                     workflow_review=workflow_review,
                     tower_plan=manifest.get("operator_submission", {}).get("tower"),
                     tower_completed=_tower_completed,
@@ -3288,6 +3291,7 @@ class LocalSwarm:
         task_board: dict | None = None,
         guarded_wake: bool = False,
         recorded_parent: bool = False,
+        retain_completions: bool = False,
         checkouts: dict[int, WorkerCheckout] | None = None,
         worktree_scope: tuple[list, list[dict]] | None = None,
         worktree_system: str | None = None,
@@ -3522,7 +3526,9 @@ class LocalSwarm:
                 except (OSError, ValueError) as exc:
                     logging.getLogger(__name__).debug("No unchanged rejected writer checkout: %s", exc)
             try:
-                await receipt.member_event(ordinal, result)
+                await receipt.member_event(
+                    ordinal, result, retain_completion=retain_completions and worker is not None,
+                )
             except Exception:
                 logger = logging.getLogger(__name__)
                 logger.exception("Swarm %s member %s result acknowledgement failed", receipt.id, ordinal)

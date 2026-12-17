@@ -2282,10 +2282,12 @@ route when both fields are omitted. Use `--budget ID` for guarded streaming or
 for a `pool:NAME` route. The unbudgeted path uses persistent llmcore storage for
 native recovery.
 
-If the coordinator stopped after saving every member result, run
+If the coordinator stopped after a worker finished, run
 `wairu swarm recovery BATCH_ID --text` and use its `resume --settle`
-command. It closes the original generation from the journal and works
-with the provider offline or its key removed. If dispatch is paused,
+command. It can publish the exact result a recorded worker saved before
+the coordinator stopped. It closes the original generation when every
+outcome is known. If siblings still need work, the generation stays open.
+Settlement works with the provider offline or its key removed. If dispatch is paused,
 run `wairu swarm continue BATCH_ID --generation N` and inspect recovery
 again before settling. To continue work that still needs a worker, use
 the separate selective resume command.
@@ -2864,10 +2866,11 @@ In AVUI, open `/tasks`, enter the background swarm, select a settled reviewer,
 and press `f` to write a follow-up. Enter queues it from the result you selected.
 The task list opens admitted background swarms as rosters. Use `o` or `s` on
 the task to read its job's stdout or stderr.
-When a background swarm shows **ready to settle**, the journal has each
-worker's result or a stop that proves its request was never sent. Run the
+When a background swarm shows **ready to settle**, the journal has
+finished results or enough saved outcomes to close the generation. Run the
 `/swarm settle` command from `/swarm status BATCH` or open the AVUI task roster
-and press `S`. Wairu closes that generation without contacting a provider.
+and press `S`. Wairu publishes the saved results without contacting a
+provider and closes the generation once all members have a terminal outcome.
 Use `resume_agent_ids` in a fresh manifest to follow up with several reviewers
 or mix them with new assignments.
 

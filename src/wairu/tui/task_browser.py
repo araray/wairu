@@ -613,7 +613,8 @@ class TaskBrowser(Stack):
     async def _settle_swarm(self, batch, offer):
         roster = await self.store.settle_background_swarm(batch, offer["generation"], offer["through_seq"])
         await self._refresh_swarm(batch)
-        self.hint.set_text(f"Swarm settled · generation {roster['generation']} · {roster['state']}")
+        status = "Saved results published" if roster["state"] == "open" else "Swarm settled"
+        self.hint.set_text(f"{status} · generation {roster['generation']} · {roster['state']}")
 
     def _show_swarm_title(self):
         title = f"Swarm {self.batch}"

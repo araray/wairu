@@ -744,6 +744,155 @@ next_main()
         assert len(script.requests) == expected_stops and not script.failures
 
 
+@pytest.mark.parametrize("cut", ["before_completion", "before_publication", "with_pending_sibling"])
+def test_recover_a_completed_swarm_worker_without_a_provider(tmp_path, cut):
+    from benchmarks import replacement as fixture
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.spending import BudgetLedger
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "report.txt").write_text("Verified source line.\n")
+    (workspace / "cut").write_text(cut)
+    expected_result = workspace / "finished.json"
+
+    class Review(Script):
+        def answer(self, wire):
+            if cut == "with_pending_sibling" and len(self.requests) == 3:
+                assert "Wait before the first provider request." in json.dumps(wire["messages"])
+                return "read-sibling", "read_file_lines", {"path": "report.txt", "offset": 1, "limit": 1}
+            if cut == "with_pending_sibling" and len(self.requests) == 4:
+                call, result = fixture.native_feedback(wire["messages"], "read-sibling")
+                assert call == ("call", "read_file_lines") and "Verified source line." in result[1]
+                return "Finished the sibling review. GOAL_COMPLETE"
+            if len(self.requests) == 1:
+                assert "Read report.txt" in json.dumps(wire["messages"])
+                return "read", "read_file_lines", {"path": "report.txt", "offset": 1, "limit": 1}
+            assert len(self.requests) == 2
+            call, result = fixture.native_feedback(wire["messages"], "read")
+            assert call == ("call", "read_file_lines") and "Verified source line." in result[1]
+            return "Read the verified source line. GOAL_COMPLETE"
+
+    host = """
+import asyncio
+import json
+import os
+from pathlib import Path
+from llmcore.api import LLMCore
+from wairu.cli.main import next_main
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+cut = Path('cut').read_text()
+sibling = asyncio.Event()
+record = SwarmReceipts.record
+member_event = SwarmReceipts.member_event
+
+async def before_result(self, ordinal, result, **kwargs):
+    if Path('finished.json').exists():
+        return await member_event(self, ordinal, result, **kwargs)
+    if cut == 'with_pending_sibling' and ordinal == 2 and result is None:
+        await member_event(self, ordinal, result, **kwargs)
+        sibling.set()
+        await asyncio.Future()
+    if cut == 'before_completion' and result is not None and result.ok:
+        os._exit(74)
+    return await member_event(self, ordinal, result, **kwargs)
+
+async def before_publication(self, command, kind, body, **kwargs):
+    if kind == 'member.result' and body['ordinal'] == 1 and body['result']['ok']:
+        if cut == 'with_pending_sibling':
+            await sibling.wait()
+        Path('finished.json').write_text(json.dumps(body['result']))
+        os._exit(74)
+    return await record(self, command, kind, body, **kwargs)
+
+if os.environ.get('TEST_NO_PROVIDER'):
+    async def refuse(*args, **kwargs):
+        raise AssertionError('Offline settlement opened a model client')
+    LLMCore.create = refuse
+else:
+    SwarmReceipts.record = before_publication
+    SwarmReceipts.member_event = before_result
+next_main()
+"""
+    with fixture.serve(script := Review()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        config = Path(flags[1])
+        config.write_text(config.read_text().replace(
+            f'api_key="{fixture.KEY}"', 'api_key_env_var="WAIRU_SWARM_TEST_KEY"',
+        ))
+        env["WAIRU_SWARM_TEST_KEY"] = fixture.KEY
+
+        def invoke(*args, expected=0):
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-B", "-c", host, *flags[:2], *args], env, workspace, 40,
+            )
+            assert not expired and (code == expected if expected is not None else code != 0), (output, error)
+            return output, error
+
+        budget = json.loads(invoke("budget", "create", "--usd", "1", "--max-output-tokens", "256")[0])["budget_id"]
+        extra = ("--task", "Wait before the first provider request.") if cut == "with_pending_sibling" else ()
+        invoke("swarm", "run", "--task", "Read report.txt and report the evidence.", *extra,
+               "--require-workspace-read", "report.txt:1-1",
+               "--model", f"deepseek:{fixture.MODEL}", "--budget", budget, expected=74)
+        del env["WAIRU_SWARM_TEST_KEY"]
+        env["TEST_NO_PROVIDER"] = "1"
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        key = batch["id"]
+        ledger = BudgetLedger(journal, str(workspace))
+        paid = ledger.status(budget, attempts=True)["attempts"]
+        assert [row["state"] for row in paid] == ["settled", "settled"]
+        recovery = json.loads(invoke("swarm", "recovery", key)[0])
+        cursor = recovery["through_seq"]
+        assert not any(row["kind"] == "member.result" for row in journal.replay(str(workspace), "swarm", key))
+        settle = ("swarm", "resume", key, "--generation", "1", "--settle", "--at", str(cursor))
+        if cut == "before_completion":
+            assert not expected_result.exists()
+            assert not any(choice["action"] == "settle" for choice in recovery["choices"])
+            assert b"unfinished results" in invoke(*settle, expected=None)[1]
+        else:
+            assert recovery["choices"][0]["action"] == "settle" and recovery["choices"][0]["members"] == [1]
+            if cut == "with_pending_sibling":
+                assert b"settle" in invoke("swarm", "resume", key, "--generation", "1", "--member", "2",
+                                           expected=None)[1]
+                done = json.loads(invoke(*settle)[0])
+                assert done["state"] == "open" and done["members"][1]["state"] == "started"
+                assert done["through_seq"] == cursor + 1
+            else:
+                with journal.write_receipts() as db:
+                    saved = db.execute("SELECT digest FROM swarm_completed_members WHERE batch=?", (key,)).fetchone()["digest"]
+                    db.execute("UPDATE swarm_completed_members SET digest='changed' WHERE batch=?", (key,))
+                assert b"failed verification" in invoke(*settle, expected=None)[1]
+                assert read_swarm(journal, str(workspace), key)["through_seq"] == cursor
+                with journal.write_receipts() as db:
+                    db.execute("UPDATE swarm_completed_members SET digest=? WHERE batch=?", (saved, key))
+                (workspace / "report.txt").write_text("A newer revision the finished worker never saw.\n")
+                done = json.loads(invoke("swarm", "resume", key, "--generation", "1")[0])
+                assert done["state"] == "completed" and done["through_seq"] == cursor + 2
+            assert done["members"][0]["result"] == json.loads(expected_result.read_text())
+            assert done["members"][0]["result"]["read_evidence"]["verified"]
+            assert json.loads(invoke(*settle)[0]) == done
+            timeline = json.loads(invoke("swarm", "timeline", key)[0])["batch_events"]
+            [started] = [row for row in timeline if row["kind"] == "member.started" and row["member"] == 1]
+            [published] = [row for row in timeline if row["kind"] == "member.result"]
+            assert published["retained_completion"] == {"start_sequence": started["sequence"], "settled_from": cursor}
+            with journal.transaction() as db:
+                assert not db.execute("SELECT 1 FROM swarm_completed_members WHERE batch=?", (key,)).fetchone()
+        assert ledger.status(budget, attempts=True)["attempts"] == paid
+        assert len(script.requests) == 2 and not script.failures
+        if cut == "with_pending_sibling":
+            del env["TEST_NO_PROVIDER"]
+            env["WAIRU_SWARM_TEST_KEY"] = fixture.KEY
+            resumed = json.loads(invoke("swarm", "resume", key, "--generation", "1", "--member", "2")[0])
+            assert resumed["generation"] == 2 and resumed["state"] == "completed"
+            assert resumed["members"][0] == done["members"][0]
+            assert resumed["members"][1]["result"]["summary"] == "Finished the sibling review."
+            assert len(script.requests) == 4 and not script.failures
+
+
 @pytest.mark.parametrize("transport", ["buffered", "stream", "guarded", "preparation", "vllm"])
 def test_direct_lite_worker_recovers_from_a_local_input_refusal(tmp_path, transport):
     from benchmarks import replacement as fixture

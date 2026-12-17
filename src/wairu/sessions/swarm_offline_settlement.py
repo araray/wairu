@@ -3,8 +3,12 @@
 from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.context_retry_evidence import format_context_retry_stop, saved_context_stop
 from wairu.sessions.journal import JournalConflict
+from wairu.sessions.swarm_completed_members import (
+    discard_member_completions_in,
+    retained_member_body_in,
+    validate_member_result_in,
+)
 from wairu.sessions.swarm_control import dispatch_hold_in, ensure_dispatch_control, member_stops_in
-from wairu.sessions.swarm_evidence import verify_member_read_result
 from wairu.sessions.swarm_retry import supersede_queued_retries
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_timeline import (
@@ -13,7 +17,7 @@ from wairu.sessions.swarm_timeline import (
     swarm_batch_events,
     swarm_worker_turns,
 )
-from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, member_worktrees, validate_required_edit_result
+from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
 from wairu.sessions.turn_usage import model_step_receipts_in
 from wairu.sessions.usage import UsageTally
 
@@ -75,7 +79,7 @@ def _stopped_member_result(db, receipt, manifest, starts, member):
 
 
 def commit_offline_swarm_settlement(receipt, state, members):
-    """Check the dispatch hold, publish recovered results and close atomically."""
+    """Publish proved results and optionally close the original generation in one transaction."""
     journal, batch, generation = receipt.journal, receipt.id, receipt.generation
     with journal.write_receipts() as db:
         _, manifest, roster, starts = swarm_batch_events(db, receipt, None)
@@ -88,21 +92,26 @@ def commit_offline_swarm_settlement(receipt, state, members):
         stops = member_stops_in(db, receipt.workspace, batch)
         if any((generation, member["ordinal"]) in stops for member in members):
             raise JournalConflict("A stopped worker has a newer owner decision")
-        results = [_stopped_member_result(db, receipt, manifest, starts, member) for member in members]
         scope = {"stream": batch, "workspace": receipt.workspace, "parent": receipt.parent, "category": receipt.category}
-        bindings = member_worktrees(manifest)
         cursor = receipt.tail
-        for body in results:
-            ordinal = body["ordinal"]
-            verify_member_read_result(db, receipt, body)
-            validate_required_edit_result(manifest, ordinal, bindings[ordinal - 1] if bindings else None, body["result"])
+        for member in members:
+            ordinal = member["ordinal"]
+            if member.get("retained_completion"):
+                body, start = retained_member_body_in(db, receipt, starts, ordinal)
+                body["retained_completion"] = {"start_sequence": start, "settled_from": receipt.tail}
+            else:
+                body = _stopped_member_result(db, receipt, manifest, starts, member)
+            validate_member_result_in(db, receipt, manifest, body)
             cursor = journal.append_in_transaction(db, **scope, expected_tail=cursor, command=f"{generation}:result-{ordinal}",
                                                    kind="member.result", body=body)
+            discard_member_completions_in(db, batch, generation, ordinal)
+        if state == "open":
+            return
         if manifest.get("route_schedule") == 1:
             RouteScheduler(journal, receipt.workspace).start_generation_in(db, batch, generation, recover_existing=True)
         supersede_queued_retries(db, batch)
         body = {"generation": generation, "state": state}
-        if results:
+        if members:
             body["settled_from"] = receipt.tail
         journal.append_in_transaction(db, **scope, expected_tail=cursor, command=f"{generation}:close", kind="batch.closed",
                                       body=body)

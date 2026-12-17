@@ -619,7 +619,7 @@ def resume_swarm(
     generation: int = typer.Option(..., "--generation", min=1, help="Generation inspected in swarm status."),
     member: list[int] | None = typer.Option(None, "--member", help="Repeat to select unfinished members."),
     failed: bool = typer.Option(False, "--failed", help="Select only failed members."),
-    settle: bool = typer.Option(False, "--settle", help="Close a batch from saved results and stops without starting workers."),
+    settle: bool = typer.Option(False, "--settle", help="Publish saved results and close a finished batch without starting workers."),
     retry_unknown: bool = typer.Option(False, "--retry-unknown", help="Authorize retry when an earlier request might have run."),
     retry_read_timeout: int | None = typer.Option(
         None, "--retry-read-timeout", min=1, max=2**31 - 1, metavar="SECONDS",
@@ -639,7 +639,11 @@ def resume_swarm(
         first_missing_provider_credential,
         format_missing_provider_credential,
     )
-    from wairu.sessions.swarm_receipts import operator_settlement_state, settle_operator_swarm
+    from wairu.sessions.swarm_receipts import (
+        operator_settlement_offer,
+        operator_settlement_state,
+        settle_operator_swarm,
+    )
     from wairu.sessions.swarm_retry import fresh_worker_selection, retry_candidate, select_retry_members
     from wairu.sessions.swarm_index import reviewed_index
     from wairu.sessions.swarm_routes import OPERATOR_REPLAY_SCOPE, MemberRoute, operator_recovery_routes
@@ -694,11 +698,16 @@ def resume_swarm(
         exact_selection = bool(
             member or failed or retry_unknown or restart or restart_member or reviewed_at is not None
         )
+        retained = any(row.get("retained_completion") for row in roster["members"])
         if not exact_selection and not (key_from_dotenv or trace_dir or trace_http_bodies):
-            if roster["state"] in {"open", "completed"} and operator_settlement_state(roster) == "completed":
+            if (roster["state"] in {"open", "completed"} and operator_settlement_state(roster) == "completed") or (
+                retained and operator_settlement_offer(roster)
+            ):
                 report = asyncio.run(settle_operator_swarm(journal, workspace, batch, generation, roster["through_seq"]))
                 typer.echo(json.dumps(report))
                 return
+        if retained and "dispatch_paused_at" not in roster:
+            raise ValueError("Use swarm recovery to settle the retained worker results before retrying")
         if restart and not member:
             raise ValueError("A fresh worker restart requires individual --member selections")
         fresh_members = fresh_worker_selection(member, restart, restart_member)

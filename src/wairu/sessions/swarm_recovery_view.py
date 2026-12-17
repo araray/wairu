@@ -70,6 +70,9 @@ def _worker_action(roster, member, *, findings_required=False):
     from wairu.sessions.swarm_required_paths import MISSING_REQUIRED_PATH_EDITS
 
     row = {"ordinal": member["ordinal"], "generation": member.get("generation", 1), "state": member["state"]}
+    if member.get("retained_completion"):
+        return {**row, "action": None, "retry_unknown": False,
+                "reason": "The finished worker's exact result is saved. It can be published offline."}
     result = member.get("result") or {}
     tools = result.get("tools_used")
     if row["state"] in {"failed", "cancelled", "stop_unconfirmed"} and tools and isinstance(tools, list):
@@ -437,9 +440,11 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
             recover_members = offline.get("recover_members", [])
             for worker in workers:
                 if worker["ordinal"] in recover_members:
-                    worker.update(action="settle", reason=(
-                        f"{format_context_retry_stop(worker['context_stop'])}. Settle offline from the saved stop."
-                    ))
+                    member = roster["members"][worker["ordinal"] - 1]
+                    reason = ("The finished worker's exact result is saved. Publish it offline."
+                              if member.get("retained_completion") else
+                              f"{format_context_retry_stop(worker['context_stop'])}. Settle offline from the saved stop.")
+                    worker.update(action="settle", reason=reason)
             choices.insert(0, {
                 "action": "settle", "members": recover_members, "retry_unknown": False,
                 "command": operator_settlement_command(batch, generation, cursor, repl=operator_conversation is not None),
@@ -495,6 +500,8 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
             if admitted:
                 choices.insert(0, {"action": "resume_admission", "members": admitted,
                                    "command": f"{'wairu-next' if headless_parent else 'wairu run'} --resume-turn {parent_turn}"})
+    if any(member.get("retained_completion") for member in roster["members"]):
+        choices = [choice for choice in choices if choice["action"] not in {"resume", "restart", "mixed"}]
     return {
         "schema": "wairu.swarm.recovery.v1", "batch_id": batch, "session_id": owner, "generation": generation,
         "through_seq": cursor, "blockers": blockers, "workers": workers,

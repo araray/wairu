@@ -161,14 +161,27 @@ def _batch_timeline(rows, opening, batch):
                             or entry["outcome"] != "failed" or result.get("recovery_state") != "context_recovery_stopped"):
                         raise ValueError("Invalid recovered Swarm context stop")
                     entry["recovered_context_stop"] = recovered
+                if "retained_completion" in body:
+                    pin = body["retained_completion"]
+                    if (not isinstance(pin, dict) or pin.keys() != {"start_sequence", "settled_from"}
+                            or entry.get("start_sequence") != pin["start_sequence"] or not start or "origin" not in start
+                            or type(pin["settled_from"]) is not int or not start["sequence"] <= pin["settled_from"] < sequence
+                            or entry["outcome"] != "completed" or result.get("recovery_state")):
+                        raise ValueError("Invalid recovered Swarm completion")
+                    entry["retained_completion"] = pin
                 results[ordinal] = entry
         elif kind == "batch.closed":
             if body.get("state") in _BATCH_OUTCOMES:
                 entry["outcome"] = body["state"]
             if "settled_from" in body:
                 cursor = body["settled_from"]
-                if type(cursor) is not int or not 0 < cursor < sequence or entry.get("outcome") != "partial":
+                if type(cursor) is not int or not 0 < cursor < sequence or entry.get("outcome") not in {"completed", "partial"}:
                     raise ValueError("Invalid offline Swarm settlement cursor")
+                if entry["outcome"] == "completed" and not any(
+                    result["generation"] == generation and result.get("retained_completion", {}).get("settled_from") == cursor
+                    for result in results.values()
+                ):
+                    raise ValueError("Completed offline settlement lacks its retained worker result")
                 entry["settled_from"] = cursor
             if body.get("coding_result") is not None:
                 result = body["coding_result"]

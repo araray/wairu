@@ -836,7 +836,8 @@ def swarm_batch_report(action: str, arguments: str, *, conversation: str | None 
         for member in roster["members"]:
             route = member.get("requested_route", {}).get("grant")
             detail = f" · {route}" if route else ""
-            state = "result settlement pending" if member.get("result_settlement_pending") else member["state"]
+            pending = member.get("result_settlement_pending") or member.get("retained_completion")
+            state = "result settlement pending" if pending else member["state"]
             rows.append(f"Member {member['ordinal']} · {state}{detail}")
         rows.append(f"Use /swarm result {batch} MEMBER to read a saved result.")
         if any(retry_candidate(member) or settled_missing_edit(member) or settled_tool_rejection(member)
@@ -1029,7 +1030,7 @@ def project_swarm_view(batch, roster):
         display = state
         phase, route_detail, worker_detail = None, "", ""
         saved_accounting = state in {"started", "failed"} and member.get("dispatch_state") == SAVED_ACCOUNTING_REPLY
-        if member.get("result_settlement_pending"):
+        if member.get("result_settlement_pending") or member.get("retained_completion"):
             display = "result settlement pending"
         elif saved_accounting:
             display = "saved provider reply"

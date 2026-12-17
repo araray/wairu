@@ -191,6 +191,7 @@ def retry_candidate(member: dict, *, fresh_reader=False) -> bool:
     return (
         member["state"] in {"queued", "failed", "started"}
         and not member.get("continued_as")
+        and not member.get("retained_completion")
         and "stop_requested_at" not in member
         and recovery != WORKER_OPENING_OVER_BUDGET
         and result.get("error") not in {RANKED_SEARCH_REVOKED, WORKFLOW_REVIEW_REVISION_CHANGED}
