@@ -4660,6 +4660,9 @@ class CodingReceipts(JournalWriter):
     def budget_owner(self) -> str:
         return f"coding/{self.id}"
 
+    def spend_owner_for_completion(self, key: str) -> str:
+        return self.budget_owner
+
     def _check_headless_managed_choice(self, route: MemberRoute) -> None:
         if opening := self.opened.get("headless_route"):
             from wairu.sessions.swarm_routes import worker_grant
@@ -5185,6 +5188,17 @@ class CodingReceipts(JournalWriter):
             )
         return None
 
+    def pending_card_reply_in(self, db) -> str | None:
+        if self.budget_id and self.managed_budget_route is None and (attempt := self.recoverable_provider_attempt):
+            from wairu.sessions.spending import BudgetLedger
+
+            binding = attempt["completion"]
+            if binding.get("spend") and binding.get("stream"):
+                key = binding["key"]
+                ledger = BudgetLedger(self.journal, self.workspace)
+                return ledger.card_native_completion_state_in(db, self.budget_id, self.spend_owner_for_completion(key), key)
+        return None
+
     @property
     def allows_owner_retry_timeout(self) -> bool:
         return self.category == "coding" and not self.budget_id and not self.pool_name
@@ -5243,6 +5257,8 @@ class CodingReceipts(JournalWriter):
             def check_pending_reply(db):
                 if self.pending_openrouter_reply_in(db):
                     raise ValueError("The OpenRouter reply is saved. Resume to verify its original charge.")
+                if self.pending_card_reply_in(db):
+                    raise ValueError("The native reply is saved. Resume to verify its original charge.")
 
             await self.add(
                 "attempt.owner_retry", str(observed_sequence), step=self.inflight,

@@ -6883,8 +6883,11 @@ class ToolDispatcher:
         receipts.check_pending(allow_saved_completion=True)
         binding = attempt["completion"]
         saved = await read_bound_saved_completion(self._llmcore, binding, session_id or self._session_id)
-        if saved is None and binding.get("spend") and receipts.managed_budget_route is not None:
-            saved = await self._recover_openrouter_native_reply(receipts, attempt, initial_pending=initial_pending)
+        if saved is None and binding.get("spend"):
+            if receipts.managed_budget_route is not None:
+                saved = await self._recover_openrouter_native_reply(receipts, attempt, initial_pending=initial_pending)
+            elif binding.get("stream"):
+                saved = await self._recover_card_native_reply(receipts, binding)
         if saved is not None:
             if binding.get("spend"):
                 self._recorded_spending(saved, binding["key"], receipts)
@@ -6918,6 +6921,31 @@ class ToolDispatcher:
         observer = (partial(self._recorder.accounting_lookup, step=step, journal_seq=at, source=source)
                     if self._recorder is not None else None)
         return openrouter_accounting_scope(binding["key"], observer, defer=defer)
+
+    async def _recover_card_native_reply(self, receipts, binding):
+        from llmcore.exceptions import LLMCoreError, SessionInputChanged
+        from llmcore.sessions import SessionInputPin
+
+        recover = getattr(self._llmcore, "recover_card_native_completion", None)
+        guard = self._spend_guard
+        if not callable(recover) or guard is None:
+            return None
+        key = binding["key"]
+        attempts = self._coding_pool.attempt_ids(key) if self._coding_pool else [key]
+        try:
+            owner = receipts.spend_owner_for_completion(key)
+            if owner != guard.owner:
+                guard = guard.ledger.bind(guard.budget, owner)
+            return await recover(
+                SessionInputPin(**binding["session"]), key, spend_guard=guard, attempts=attempts,
+                verify_reply=lambda saved: self._recorded_spending(saved, key, receipts),
+            )
+        except SessionInputChanged as exc:
+            raise UnsettledTurn("history_changed", "The pending reply no longer matches the saved session") from exc
+        except UnsettledTurn:
+            raise
+        except (OSError, ValueError, sqlite3.Error, LLMCoreError) as exc:
+            raise UnsettledTurn("budget_unconfirmed", "The original native reply is awaiting a verified settlement") from exc
 
     async def _recover_openrouter_native_reply(self, receipts, attempt, *, initial_pending=None):
         from llmcore.exceptions import LLMCoreError, SessionInputChanged

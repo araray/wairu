@@ -114,6 +114,8 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
 
     if not getattr(LLMCore, "supports_saved_stream_tool_results", False):
         pytest.skip("requires llmcore saved native delivery evidence")
+    if cut == "before-save" and not hasattr(LLMCore, "recover_card_native_completion"):
+        pytest.skip("requires llmcore staged native card replies")
     if pool:
         if not getattr(LLMCore, "supports_guarded_chat_pools", False):
             pytest.skip("requires llmcore saved guarded pools")
@@ -503,7 +505,7 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
             finally:
                 set_fixture_instruction(first_instruction)
         elif cut == "before-save":
-            reopen(b"provider_outcome_unknown")
+            assert initial["members"][1]["dispatch_state"] == "saved_accounting_reply"
         assert len(calls) == prior_sends and read_receipts(journal, workspace, ident) == [pending]
         if cut != "before-dispatch":
             blocked = cli("swarm", "status", ident)["members"][1]["messages"]
@@ -524,10 +526,10 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
             before_reopen = cli("swarm", "status", ident)["members"][1]["messages"]
             assert [message["state"] for message in before_reopen] == ["delivered", "unconfirmed"]
             assert len(calls) == prior_sends + 1
-        reopen(authorize=cut == "before-save")
+        reopen()
 
         final = cli("swarm", "status", ident)
-        final_generation = {"before-dispatch": 2, "before-save": 3, "after-save": 5}[cut]
+        final_generation = 5 if cut == "after-save" else 2
         assert final["state"] == "completed" and final["generation"] == final_generation
         assert final["members"][0] == initial["members"][0]
         timeline = cli("swarm", "timeline", ident, "--member", "2")
@@ -539,8 +541,7 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                 assert entry["selected_members"] == [2]
                 assert [(item["member"], item["generation"]) for item in entry["retained_results"]] == [(1, 1)]
         assert {entry["origin"] for entry in timeline["worker_events"]} == {1}
-        linked_kind = {"before-dispatch": "attempt.undispatched_retry", "before-save": "attempt.owner_retry",
-                       "after-save": "attempt.reconciled"}[cut]
+        linked_kind = "attempt.undispatched_retry" if cut == "before-dispatch" else "attempt.reconciled"
         worker_events = {(entry["iteration"], entry["sequence"]): entry for entry in timeline["worker_events"]}
         causes = [entry for entry in worker_events.values() if entry["kind"] == linked_kind]
         assert len(causes) == (2 if cut == "after-save" else 1)
@@ -573,7 +574,7 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
         assert resumed["result"]["tools_used"] == ["read_file_lines"]
         first_receipt, late_receipt = resumed["messages"]
         assert first_receipt["attempts"][-1] == {
-            "generation": 1 if cut == "after-save" else final["generation"], "state": "delivered",
+            "generation": final["generation"] if cut == "before-dispatch" else 1, "state": "delivered",
         }
         assert late_receipt["attempts"] == [{
             "generation": final_generation - 1 if cut == "after-save" else final_generation, "state": "delivered",
@@ -591,8 +592,14 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
         holds = [item for item in ledger_after["attempts"] if item["state"] == "unknown"]
         assert len(holds) == len(candidate_failures)
         assert ledger_after["held"] == sum(item["ceiling"] for item in holds)
-        assert ledger_after["attempts"][:len(ledger["attempts"])] == ledger["attempts"]
-        assert (confirmed["confirmation"]["spend_attempt"] == spending) == (cut == "after-save")
+        original_attempts = ledger["attempts"]
+        if cut == "before-save":
+            original_attempts = [
+                {k: v for k, v in item.items() if k != "completion_saved" or item["id"] != spending}
+                for item in original_attempts
+            ]
+        assert ledger_after["attempts"][:len(original_attempts)] == original_attempts
+        assert (confirmed["confirmation"]["spend_attempt"] == spending) == (cut != "before-dispatch")
         usage = cli("swarm", "usage", ident, "--attempts")
         assert (usage["settled"], usage["held"]) == (ledger_after["settled"], ledger_after["held"])
         observed_after = {row["id"] for row in usage["attempts"] if "provider_usage" in row}
@@ -601,14 +608,7 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
         assert usage["reported_fees_usd"] == pytest.approx(0.00075 * len(observed_after))
         assert observed_after.isdisjoint({row["id"] for row in holds})
         assert "verified café" in json.dumps(freeze_sources([], ["reader"], commit, [grant]), ensure_ascii=False)
-        assert len(calls) == (6 if cut == "before-save" else 5) + len(candidate_failures)
-        if cut == "before-save":
-            original, retried = [
-                request for request in calls if "Operator instruction" in request["messages"][-1]["content"]
-                and late_instruction not in request["messages"][-1]["content"]
-                and request not in candidate_failures
-            ]
-            assert original == retried
+        assert len(calls) == 5 + len(candidate_failures)
 
         def parent_answer_saved():
             parents = journal.streams(workspace, "coding", limit=1)

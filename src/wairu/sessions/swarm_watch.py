@@ -222,17 +222,17 @@ def worker_activity_in(db, worker, check_source=None, *, only_terminal_diagnosti
         provider = provider_activity_in(db, turn_id, attempt_sequence=sequence, step=step)
         visible = read_first_stream_text_in(db, turn_id, [sequence]).get(sequence)
         previous = _preceding_tool_activity(db, turn_id, sequence, step, boundary["darwin_repair_of"])
-        accounting = None
+        staged = {}
         if worker.budget:
             ledger = BudgetLedger(worker.journal, worker.workspace)
-            accounting = ledger.openrouter_native_request_state_in(
+            staged = ledger.native_request_reply_state_in(
                 db, worker.budget, worker.owner(owner[0]), turn_id, sequence,
             )
         return {**common, "phase": "model_request",
                 **({"context_retry_sequence": retry} if type(retry := boundary["context_retry_sequence"]) is int and retry > 0 else {}),
                 **({"streaming": boundary["streaming"] == 1} if boundary["streaming"] in (0, 1) else {}),
                 **provider,
-                **({"openrouter_native_reply": accounting} if accounting is not None else {}),
+                **staged,
                 **previous,
                 **({"first_visible_ms": visible // 1_000_000} if visible is not None else {})}
     if kind in ("attempt.settled", "attempt.reconciled") and "step" in common:
@@ -524,6 +524,8 @@ def format_worker_activity(row):
             details.append(format_provider_phase(observed))
         if accounting := row.get("openrouter_native_reply"):
             details.append(format_openrouter_reply_state(accounting))
+        elif row.get("card_native_reply"):
+            details.append("verified reply retained for settlement")
         if (outcome := row.get("provider_outcome")) and outcome != "unconfirmed":
             details.append(f"route {outcome.replace('_', ' ')}")
         details.extend(format_dispatch_timing(row.get("dispatch_timing")))

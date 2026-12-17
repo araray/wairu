@@ -167,7 +167,7 @@ def _worker_action(roster, member, *, findings_required=False):
         reason = restart_reason
     elif member.get("dispatch_state") == SAVED_ACCOUNTING_REPLY or result.get("recovery_state") == WORKER_ACCOUNTING_PENDING:
         action = "resume"
-        reason = "The OpenRouter reply is saved. Resume to verify the original charge and recover the reply."
+        reason = "The model reply is saved. Resume to verify the original charge and recover it."
     elif member.get("dispatch_state") == SAVED_CAPACITY_REQUEST:
         action = "resume"
         reason = ("The worker's deadline expired before provider dispatch. Resume can queue the same input."

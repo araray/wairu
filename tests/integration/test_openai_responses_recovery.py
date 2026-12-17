@@ -341,6 +341,19 @@ if os.getenv('CUT_AFTER_PROVIDER_SAVE'):
             os._exit(73)
         return await add(self, kind, key, **body)
     CodingReceipts.add = cut
+if os.getenv('CUT_BEFORE_PROVIDER_SETTLEMENT'):
+    from wairu.sessions.spending import BudgetGuard
+
+    finish = BudgetGuard.finish
+    verified = 0
+    async def cut_before_settlement(self, attempt, *, usage, model, **kwargs):
+        global verified
+        if usage is not None:
+            verified += 1
+            if verified == 2:
+                os._exit(73)
+        return await finish(self, attempt, usage=usage, model=model, **kwargs)
+    BudgetGuard.finish = cut_before_settlement
 if window_file := os.getenv('FIXTURE_INPUT_WINDOW'):
     from pathlib import Path
     from llmcore.context.recovery import ContextRecoveryDispatch
@@ -378,9 +391,16 @@ runpy.run_path(sys.argv.pop(1), run_name='__main__')
 """
 
 
-@pytest.mark.parametrize("count_input", [False, True])
-def test_budgeted_responses_resumes_a_saved_tool_call_at_the_original_effort(tmp_path, monkeypatch, count_input):
+@pytest.mark.parametrize(("count_input", "before_settlement"), [(False, False), (True, False), (True, True)])
+def test_budgeted_responses_resumes_a_saved_tool_call_at_the_original_effort(
+    tmp_path, monkeypatch, count_input, before_settlement,
+):
     pytest.importorskip("openai")
+    if before_settlement:
+        from llmcore.api import LLMCore
+
+        if not hasattr(LLMCore, "recover_card_native_completion"):
+            pytest.skip("requires llmcore staged native card replies")
     monkeypatch.setattr(replacement, "MODEL", MODEL)
     workspace = tmp_path / "checkout"
     replacement.seed(workspace)
@@ -402,7 +422,8 @@ def test_budgeted_responses_resumes_a_saved_tool_call_at_the_original_effort(tmp
         base = [sys.executable, "-B", "-c", GUARDED_RESPONSES_ENTRY, str(entry), "--config", str(profile)]
 
         def cli(args, expected=0, *, cut=False, timeout=55):
-            child_env = {**env, **({"CUT_AFTER_PROVIDER_SAVE": "1"} if cut else {})}
+            stage = "CUT_BEFORE_PROVIDER_SETTLEMENT" if before_settlement else "CUT_AFTER_PROVIDER_SAVE"
+            child_env = {**env, **({stage: "1"} if cut else {})}
             code, expired, output, error = replacement.invoke(base[0], [*base[1:], *args], child_env, workspace, timeout)
             assert not expired and code == expected and not script.failures, (output, error, script.failures)
             return json.loads(output) if output.strip() else None
@@ -415,7 +436,9 @@ def test_budgeted_responses_resumes_a_saved_tool_call_at_the_original_effort(tmp
         [turn] = journal.streams(str(workspace), "coding")
         assert len(script.requests) == 2 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
         charges = cli(["budget", "show", budget, "--attempts"])["attempts"]
-        assert len(charges) == 2 and {attempt["state"] for attempt in charges} == {"settled"}
+        assert [attempt["state"] for attempt in charges] == ["settled", "started" if before_settlement else "settled"]
+        if before_settlement:
+            assert charges[-1]["completion_saved"] is True
         # Resume completes the remaining tools and their durable writes under one deadline.
         result = cli(["--resume-turn", turn["id"], "--output-format", "json"], timeout=90)
         assert result["response"] == replacement.FINAL
@@ -424,7 +447,12 @@ def test_budgeted_responses_resumes_a_saved_tool_call_at_the_original_effort(tmp
         final = cli(["budget", "show", budget, "--attempts"])["attempts"]
         assert len(final) == 4 and {attempt["state"] for attempt in final} == {"settled"}
         by_id = {attempt["id"]: attempt for attempt in final}
-        assert all(by_id[attempt["id"]] == attempt for attempt in charges)
+        assert by_id[charges[0]["id"]] == charges[0]
+        if before_settlement:
+            assert by_id[charges[-1]["id"]]["quote"] == charges[-1]["quote"]
+            assert not by_id[charges[-1]["id"]].get("completion_saved")
+        else:
+            assert by_id[charges[-1]["id"]] == charges[-1]
         if count_input:
             assert len(counts) == len(script.requests)
             for counted, request in zip(counts, script.requests):

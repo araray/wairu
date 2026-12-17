@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from wairu.sessions.swarm_scheduling import MemberSchedule
 
 _MAX = 2**63 - 1
+MAX_PENDING_NATIVE_REPLY_BYTES = 2 * 1024 * 1024
 MAX_SETTLEMENT_WAIT_SECONDS = 900
 _HOLD_STATES = ("reserved", "started", "unknown")
 BUDGET_CHANGES = "budget-changes"
@@ -637,7 +638,8 @@ class BudgetLedger:
                 params += (len(owner_prefix), owner_prefix)
             records = [_attempt_record(row) for row in db.execute(query + " ORDER BY rowid", params)]
             saved = set()
-            for table in ("openrouter_council_completions", "openrouter_native_completions", "council_verified_text_replies"):
+            for table in ("openrouter_council_completions", "openrouter_native_completions",
+                          "card_native_completions", "council_verified_text_replies"):
                 if _has_table(db, table):
                     saved.update(row["attempt"] for row in db.execute(f"SELECT attempt FROM {table} WHERE budget=?", (budget,)))
             for record in records:
@@ -919,6 +921,74 @@ class BudgetLedger:
             raise ValueError("No dispatched attempt for this owner")
         return row
 
+    def stage_card_native_completion(self, budget, owner, attempt, pending, *, write_timeout=None):
+        """Keep one bounded private session delta for the actual dispatched card charge."""
+        encoded = json.dumps(pending, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        if len(encoded) > MAX_PENDING_NATIVE_REPLY_BYTES:
+            return False
+        with self.journal.write_receipts(timeout=write_timeout, reuse_with_timeout=True) as db:
+            row = self._dispatched_attempt(db, budget, owner, attempt)
+            quote = json.loads(row["quote"])
+            if (row["state"] not in {"started", "unknown"} or "charge_basis" in quote
+                    or pending.get("version") != 1 or pending.get("attempt") != attempt
+                    or pending.get("quote") != quote):
+                raise ValueError("The pending native reply differs from its card-priced attempt")
+            fingerprint = contract_digest([budget, owner, attempt, pending])
+            db.execute("""CREATE TABLE IF NOT EXISTS card_native_completions (
+                budget TEXT NOT NULL, attempt TEXT NOT NULL, request TEXT NOT NULL, draft TEXT NOT NULL, digest TEXT NOT NULL,
+                PRIMARY KEY(budget, attempt),
+                FOREIGN KEY(budget, attempt) REFERENCES spend_attempts(budget, attempt) ON DELETE CASCADE)""")
+            db.execute("""CREATE INDEX IF NOT EXISTS card_native_completion_request
+                ON card_native_completions(budget,request)""")
+            db.execute("INSERT INTO card_native_completions VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",
+                       (budget, attempt, pending["key"], encoded, fingerprint))
+            row = db.execute("SELECT digest FROM card_native_completions WHERE budget=? AND attempt=?",
+                             (budget, attempt)).fetchone()
+            if row["digest"] != fingerprint:
+                raise ValueError("The attempt already has a different pending native reply")
+        return True
+
+    def read_card_native_completion(self, budget, owner, attempts):
+        """Read the unique retained reply of the admitted route or pool in one snapshot."""
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            self._budget(db, budget)
+            if not _has_table(db, "card_native_completions"):
+                return None
+            rows = db.execute("""SELECT p.draft,p.digest,p.request,a.quote,a.state,a.attempt
+                FROM card_native_completions p JOIN spend_attempts a USING (budget,attempt)
+                WHERE p.budget=? AND a.owner=? AND a.attempt IN (SELECT value FROM json_each(?))
+                LIMIT 2""", (budget, owner, json.dumps(attempts))).fetchall()
+            if not rows:
+                return None
+            if len(rows) != 1:
+                raise ValueError("More than one spending attempt retained a reply for this request")
+            row = rows[0]
+            pending = json.loads(row["draft"])
+            if (contract_digest([budget, owner, row["attempt"], pending]) != row["digest"]
+                    or pending.get("attempt") != row["attempt"] or pending.get("quote") != json.loads(row["quote"])
+                    or pending.get("key") != row["request"]
+                    or row["state"] not in {"started", "unknown", "settled"}):
+                raise ValueError("The pending native reply no longer matches its admitted card charge")
+            return pending, row["state"] == "settled"
+
+    def discard_card_native_completion(self, budget, owner, attempt):
+        with self.journal.write_receipts() as db:
+            if _has_table(db, "card_native_completions"):
+                db.execute("""DELETE FROM card_native_completions WHERE budget=? AND attempt=?
+                    AND EXISTS (SELECT 1 FROM spend_attempts WHERE budget=? AND attempt=? AND owner=? AND state='settled')""",
+                           (budget, attempt, budget, attempt, owner))
+
+    def card_native_completion_state_in(self, db, budget, owner, key):
+        """Inspect recovery metadata without reading the private reply."""
+        if _has_table(db, "card_native_completions"):
+            states = db.execute("""SELECT a.state FROM card_native_completions p
+                JOIN spend_attempts a USING (budget,attempt)
+                WHERE p.budget=? AND p.request=? AND a.owner=? LIMIT 2""", (budget, key, owner)).fetchall()
+            if states:
+                return states[0]["state"] if len(states) == 1 else "conflicting"
+        return None
+
     def bind_openrouter_generation(self, budget, owner, attempt, generation_id):
         """Persist the exact completion generation before reading its account charge."""
         generation, _ = self._bind_openrouter_generation(budget, owner, attempt, generation_id)
@@ -1000,7 +1070,7 @@ class BudgetLedger:
                 or pending.get("quote") != quote or quote.get("local_tools") is not True):
             raise ValueError("The pending native reply differs from its managed spending attempt")
         encoded = json.dumps(pending, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        if len(encoded) > 2 * 1024 * 1024:
+        if len(encoded) > MAX_PENDING_NATIVE_REPLY_BYTES:
             return False
         budget, owner = attempt_row["budget"], attempt_row["owner"]
         fingerprint = contract_digest([budget, owner, key, pending])
@@ -1064,14 +1134,17 @@ class BudgetLedger:
                 return row["state"]
         return None
 
-    def openrouter_native_request_state_in(self, db, budget, owner, turn, attempt_at):
-        """Locate the charge for an admitted native request without reading its reply."""
+    def native_request_reply_state_in(self, db, budget, owner, turn, attempt_at):
+        """Locate a staged reply for the given journal cursor without opening its payload."""
         attempt = db.execute("""SELECT json_extract(body,'$.completion.key') AS completion_key
             FROM events WHERE stream=? AND seq=? AND kind='attempt.started'
             AND json_extract(body,'$.completion.spend')=1""", (turn, attempt_at)).fetchone()
         if attempt is not None and isinstance(key := attempt["completion_key"], str):
-            return self.openrouter_native_completion_state_in(db, budget, owner, key)
-        return None
+            if state := self.openrouter_native_completion_state_in(db, budget, owner, key):
+                return {"openrouter_native_reply": state}
+            if state := self.card_native_completion_state_in(db, budget, owner, key):
+                return {"card_native_reply": state}
+        return {}
 
     def _stage_managed_text_completion(self, db, budget, owner, attempt, generation, completion) -> bool:
         parts = owner.split("/", 2)
@@ -1491,6 +1564,21 @@ class BudgetGuard:
 
     async def discard_openrouter_native_completion(self, key):
         await asyncio.to_thread(self.ledger.discard_openrouter_native_completion, self.budget, self.owner, key)
+
+    async def stage_card_native_completion(self, attempt, pending):
+        retained, cancelled = await drain_write(self.ledger.journal.run_write(
+            self.ledger.stage_card_native_completion, self.budget, self.owner, attempt, pending,
+            write_timeout=self._settlement_wait_seconds,
+        ))
+        if cancelled:
+            raise cancelled
+        return retained
+
+    async def read_card_native_completion(self, attempts):
+        return await asyncio.to_thread(self.ledger.read_card_native_completion, self.budget, self.owner, attempts)
+
+    async def discard_card_native_completion(self, attempt):
+        await self.ledger.journal.run_write(self.ledger.discard_card_native_completion, self.budget, self.owner, attempt)
 
     async def finish(self, attempt, *, usage, model, charge=None):
         options = {"charge": charge} if charge is not None else {}

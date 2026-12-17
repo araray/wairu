@@ -919,9 +919,9 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             if latest["kind"] != "attempt.not_sent" and not latest["pool_refused"]:
                 # A staged reply can survive a process cut before any accounting event reaches this turn.
                 generation = latest["generation"]
-                if not (turn.managed_budget_route and last["kind"] in {"attempt.started", "recovery.blocked"}
+                if not (worker.budget and last["kind"] in {"attempt.started", "recovery.blocked"}
                         and type(generation) is int and worker.origin <= generation <= worker.generation
-                        and BudgetLedger(worker.journal, worker.workspace).openrouter_native_request_state_in(
+                        and BudgetLedger(worker.journal, worker.workspace).native_request_reply_state_in(
                             db, worker.budget, worker.owner(generation), turn.id, latest["seq"],
                         )):
                     return None
@@ -945,7 +945,7 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             return {"dispatch_state": SAVED_CONTEXT_PREFLIGHT, "context_preflight": {
                 "at": turn.last_preflight_sequence, **preflight,
             }}
-        if turn.pending_openrouter_reply_in(db):
+        if turn.pending_openrouter_reply_in(db) or turn.pending_card_reply_in(db):
             return {"dispatch_state": SAVED_ACCOUNTING_REPLY}
         no_send = (turn.provider_no_send_source(db)
                    if turn.provider_retry_eligible or (worker.engine and turn.inflight is not None) else None)
@@ -1293,9 +1293,9 @@ def _mark_pending_guarded_replies(
             if not _unconfirmed_worker_charge(db, worker, generation, charge_ids):
                 continue
             # The provider may stage the reply between the two roster reads.
-            if (isinstance(route, MemberRoute) and route.openrouter_quote and ledger.openrouter_native_request_state_in(
+            if ledger.native_request_reply_state_in(
                 db, worker.budget, worker.owner(generation), turn_id, attempt["seq"],
-            )):
+            ):
                 member["dispatch_state"] = SAVED_ACCOUNTING_REPLY
             else:
                 member["pending_guarded_reply"] = {

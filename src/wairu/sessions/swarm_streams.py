@@ -1849,7 +1849,10 @@ class RecordedWorkerTurn(CodingReceipts):
         return None
 
     def spend_owner(self, attempt: str) -> str:
-        return self.worker.owner(self._attempt_generations[self._spend_keys[attempt]])
+        return self.spend_owner_for_completion(self._spend_keys[attempt])
+
+    def spend_owner_for_completion(self, key: str) -> str:
+        return self.worker.owner(self._attempt_generations[key])
 
     def _may_retry_unknown(self, db, attempt):
         worker = self.worker

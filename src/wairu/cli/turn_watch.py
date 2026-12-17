@@ -238,7 +238,7 @@ def _stream(turn):
 
 def _model_checkpoint(turn, pending, cursor, *, active, budget_id=None):
     attempt, step, _ = pending
-    accounting = None
+    staged = {}
     with turn.journal.transaction() as db:
         db.execute("BEGIN")
         if _stream_in(db, turn)["tail"] != cursor:
@@ -247,10 +247,10 @@ def _model_checkpoint(turn, pending, cursor, *, active, budget_id=None):
         visible = read_first_stream_text_in(db, turn.id, [attempt]).get(attempt)
         if budget_id:
             ledger = BudgetLedger(turn.journal, turn.workspace)
-            accounting = ledger.openrouter_native_request_state_in(db, budget_id, turn.budget_owner, turn.id, attempt)
+            staged = ledger.native_request_reply_state_in(db, budget_id, turn.budget_owner, turn.id, attempt)
     return {"attempt_at": attempt, "step": step, "coordinator_active": active,
             **observed,
-            **({"openrouter_native_reply": accounting} if accounting is not None else {}),
+            **staged,
             **({"first_visible_ms": visible // 1_000_000} if visible is not None else {})}
 
 
@@ -426,6 +426,8 @@ def format_watch_record(record):
             parts.append(f"last observed {format_provider_phase(phase)}")
         if accounting := record.get("openrouter_native_reply"):
             parts.append(format_openrouter_reply_state(accounting))
+        elif record.get("card_native_reply"):
+            parts.append("verified reply retained for settlement")
         parts.extend(format_dispatch_timing(record.get("dispatch_timing")))
         parts.extend(format_stream_activity(record.get("stream_activity")))
         if "status_code" in record:
