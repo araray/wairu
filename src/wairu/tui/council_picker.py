@@ -1565,6 +1565,15 @@ class CouncilPicker:
                 lines.append(f"Roster from council {self.recorded_roster.council_id[:8]}")
             if changed:
                 lines.append(f"Destination changed since the saved council · {', '.join(changed)}")
+            budget_label = "Swarm budget" if source_budget else "Shared budget"
+            lines.append(f"{budget_label} {budget} · {format_usd(report['available_nusd'])} available"
+                         if budget else "No shared spending limit")
+            ceiling = report["one_attempt_total_nusd"]
+            lines.append(f"{rounds} round(s) · up to {report['max_model_calls']} model calls")
+            lines.append("Full-context price, one attempt per call · "
+                         + ("unknown" if ceiling is None else format_usd(ceiling)))
+            if (total := report.get("all_candidates_total_nusd")) is not None:
+                lines.append(f"Full-context price with all fallbacks · {format_usd(total)}")
             if self.selected:
                 lines.append(f"Preset {self.selected.name} · revision {self.selected.revision}")
             if method:
@@ -1579,7 +1588,6 @@ class CouncilPicker:
                 lines.append(f"Rationale citations required · each vote needs a verified source {kind}")
             if report.get("required_rationale"):
                 lines.append("Every marked passage requires its own rationale citation.")
-            lines.extend(council_generation_lines(report["generation_policy"]))
             if order == "fixed":
                 lines.append("Voting order · one at a time in roster order")
             elif order == "facilitator":
@@ -1618,22 +1626,8 @@ class CouncilPicker:
                     lines.append(f"  Billed model · {canonical}")
                 if row.get("engine") == "darwin":
                     lines.append(f"  Engine · Darwin · {row['ballots']} ballot(s) · up to {row['calls']} model calls")
-            ceiling = report["one_attempt_total_nusd"]
-            lines.extend(
-                [
-                    "",
-                    f"{rounds} round(s) · up to {report['max_model_calls']} model calls",
-                    "Full-context price, one attempt per call · "
-                    + ("unknown" if ceiling is None else format_usd(ceiling)),
-                ]
-            )
-            if (total := report.get("all_candidates_total_nusd")) is not None:
-                lines.append(f"Full-context price with all fallbacks · {format_usd(total)}")
             for overlap in report.get("overlapping_voters", []):
                 lines.append(f"Shared candidate {overlap['adapter']}/{overlap['model']} · {', '.join(overlap['seats'])}")
-            budget_label = "Swarm budget" if source_budget else "Shared budget"
-            lines.append(f"{budget_label} {budget} · {format_usd(report['available_nusd'])} available"
-                         if budget else "No shared spending limit")
             if guarded_stream:
                 lines.append("Transport · guarded text stream · shared route queue")
             elif any(row.get("openrouter_quote") for row in report["seats"]):
@@ -1699,6 +1693,7 @@ class CouncilPicker:
                                              f" · result #{check['result_sequence']}")
             if self.swarm_draft:
                 lines.extend(("", _escape_terminal_controls(swarm["draft"]["diff"])))
+            lines.extend(("", *council_generation_lines(report["generation_policy"])))
             command = shlex.join(args)
             choices = [
                 ("Edit brief", self.brief),
