@@ -11,6 +11,13 @@ from threading import Lock
 import pytest
 
 
+def _wait_for_turn_usage(peer, totals):
+    peer.visible(f"tokens: {totals}")
+    active = {"Working on a turn", "Receiving a response", "Finishing the turn"}
+    while any(line.strip() in active for line in peer.screen.plain_text().splitlines()):
+        peer.read("the turn to settle")
+
+
 def test_fork_replays_earlier_native_history_and_recovers_publication(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
@@ -90,7 +97,8 @@ def test_fork_replays_earlier_native_history_and_recovers_publication(tmp_path, 
             assert proc.returncode != 0
             return proc.stdout + proc.stderr
 
-        with Peer([entry, *config, *launch, "source"], env, workspace, 110, tmp_path / "source.log") as peer:
+        with Peer([entry, *config, *launch, "source"], env, workspace, 110,
+                  tmp_path / "source.log", screen=True) as peer:
             terminal = peer
             peer.terminal(b"Enter sends")
             peer.send(initial.encode() + b"\r")
@@ -102,7 +110,7 @@ def test_fork_replays_earlier_native_history_and_recovers_publication(tmp_path, 
             assert any(event["body"].get("fork_boundary") for event in events)
             peer.send(later.encode() + b"\r")
             peer.terminal(later_reply.encode())
-            peer.terminal(b"COMPLETE]")
+            _wait_for_turn_usage(peer, "in 60 / out 15")
 
             peer.send(f'/fork {first} --name "Preferred branch"\r'.encode())
             peer.terminal(b"Conversation fork")
@@ -166,7 +174,7 @@ app()
             assert len(script.requests) == count
             peer.send(branch.encode() + b"\r")
             assert peer.terminal(branch_reply.encode(), b"Agent error:") == branch_reply.encode(), script.failures
-            peer.terminal(b"turn 1")
+            _wait_for_turn_usage(peer, "in 20 / out 5")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
         terminal = None
