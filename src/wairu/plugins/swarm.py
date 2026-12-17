@@ -107,6 +107,7 @@ from wairu.sessions.swarm_routes import (
     OPERATOR_REPLAY_SCOPE,
     SWARM_POOL_VERSION,
     SWARM_SCOPED_ROLES_VERSION,
+    SWARM_TOOL_SCHEMA_VERSION,
     SWARM_WRITER_ROLES_VERSION,
     MemberRoute,
     WorkerRoute,
@@ -117,6 +118,7 @@ from wairu.sessions.swarm_routes import (
     pool_grant,
     read_member_route,
     split_worker_route,
+    swarm_manifest_version,
     swarm_route_digest,
     verify_worker_efforts,
     worker_grant,
@@ -2144,6 +2146,12 @@ class LocalSwarm:
                 compaction = None
                 compaction_policy = self.worker_compaction
                 worker_generation_budget = None
+                worker_tool_schema = {}
+                if (guarded or worker_checkpoint) and any(name != "darwin" for name in engine_names):
+                    from wairu.sessions.deferred_tools import worker_tool_schema_from_config
+
+                    config = getattr(self.dispatcher._llmcore, "config", {}) or {}
+                    worker_tool_schema = worker_tool_schema_from_config(config.get("wairu", {}).get("subagents", {}))
                 if _operator_submission and not tower_launch:
                     requested_generation = _operator_submission.worker_generation_budget
                     direct_lite = (worker_checkpoint and not budget_id and not any(engine_names) and routes
@@ -2380,7 +2388,9 @@ class LocalSwarm:
                     "open",
                     "batch.opened",
                     {
-                        "version": version,
+                        "version": SWARM_TOOL_SCHEMA_VERSION if worker_tool_schema else version,
+                        **({"worker_tool_schema_profile": version, "worker_tool_schema": worker_tool_schema}
+                           if worker_tool_schema else {}),
                         **launch_manifest,
                         **({"code_index_grant": index_reader.grant} if index_reader else {}),
                         **({"review_commits": commits, "review_source_receipts": REVIEW_SOURCE_RECEIPTS} if commits else {}),
@@ -2476,6 +2486,7 @@ class LocalSwarm:
                     worker_compaction=compaction,
                     member_engines=engines,
                     worker_generation_budget=worker_generation_budget,
+                    worker_tool_schema=worker_tool_schema,
                     member_required_reads=required_reads,
                     member_required_findings=member_required_findings,
                     nested_reviewers=nested.get("nested_reviewers"),
@@ -2761,7 +2772,7 @@ class LocalSwarm:
                 routes = []
                 sources = continuation_records(manifest)
                 selected_sources = [sources[n - 1] if n <= len(sources) else None for n in ordinals]
-                if manifest["version"] >= 2:
+                if swarm_manifest_version(manifest) >= 2:
                     for member, source in zip(selected, selected_sources, strict=True):
                         requested = member.get("requested_route")
                         authority = source["authority"] if source else _fresh_route_authority(
@@ -2938,6 +2949,7 @@ class LocalSwarm:
                     worker_compaction=manifest.get("worker_compaction"),
                     member_engines=manifest.get("member_engines"),
                     worker_generation_budget=manifest.get("worker_generation_budget"),
+                    worker_tool_schema=manifest.get("worker_tool_schema"),
                     member_required_reads=manifest.get("member_required_reads"),
                     member_required_findings=manifest.get("member_required_findings"),
                     nested_reviewers=manifest.get("nested_reviewers"),
@@ -3279,6 +3291,7 @@ class LocalSwarm:
         worker_compaction=None,
         member_engines: list[dict | None] | None = None,
         worker_generation_budget: dict | None = None,
+        worker_tool_schema: dict | None = None,
         member_required_reads: list | None = None,
         member_required_findings: list | None = None,
         nested_reviewers: int | None = None,
@@ -3614,6 +3627,7 @@ class LocalSwarm:
                     workflow_review_file=workflow_review["files"][ordinal - 1] if workflow_review else None,
                     workflow_stream_idle_seconds=workflow_review.get("stream_idle_seconds") if workflow_review else None,
                     generation_budget=worker_generation_budget,
+                    tool_schema=worker_tool_schema if not (member_engines and member_engines[ordinal - 1]) else None,
                     required_edit_retry_turns=required_edit_retry_turns if ordinal in required_edits else 0,
                     required_edit_read_limit_turns=required_edit_read_limit_turns if ordinal in required_edits else 0,
                     required_edit_count_uncapped_turns=required_edit_count_uncapped_turns and ordinal in required_edits,

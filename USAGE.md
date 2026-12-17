@@ -3961,6 +3961,31 @@ retry fails, `swarm recovery` shows the retained incomplete delivery.
 Set `checked_draft_summary_retry = false` in `[wairu.protocol]` to disable
 this for newly opened worker turns.
 
+### Bound the tool schemas sent to recorded Lite workers
+
+Configure a worker budget separately from the foreground Lite budget.
+
+```toml
+[wairu.subagents]
+tool_schema_budget = 1200
+tool_schema_eager = ["read_file_lines"]
+tool_search_exact_names = true
+```
+
+The budget applies to the estimated tokens for the worker's ordinary
+tool catalog. The example sends the allowed numbered reader immediately.
+`find_tools` loads other permitted schemas as needed. A discovery call
+uses one tool round. Omit the initial list to use the standard eager
+catalog, or set it to `[]` to open with discovery. Workers in a forced
+file-edit phase keep the schemas required by that phase.
+
+The batch retains this profile for queued workers and resumes. A ceiling
+too small for the initial catalog stops the worker before its first model
+request. Increase the ceiling in the profile and start a fresh batch in
+that case. `wairu swarm status BATCH` includes the saved profile in its
+JSON output and the recorded attempts carry the requested schema digests
+for each worker.
+
 ### Keep the Lite worker's assignment with its tool results
 
 Guarded Lite workers pin their full assignment alongside tool results by

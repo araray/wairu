@@ -112,7 +112,7 @@ from wairu.sessions.context_window import (
 )
 from wairu.sessions.deferred_tools import (
     EAGER_CODING_TOOLS, FEEDBACK_TOOL_COMPACTION, FIND_TOOLS, REQUEST_TOOL_COMPACTION,
-    DeferredTools, compact_tool_descriptions, tool_schema_budget_from_config,
+    DeferredTools, compact_tool_descriptions, is_deferred_tool_search, tool_schema_budget_from_config,
 )
 from wairu.sessions.saved_commands import (
     SAVED_COMMAND_TOOL, SavedCommandReader, saved_commands_enabled, shell_evidence_allowed, shell_receipt_allowed,
@@ -4176,13 +4176,15 @@ class ToolDispatcher:
         exact_names = bool(schema_budget) and (
             receipts.opened.get("tool_search_exact_names", False) if receipts else self.tool_search_exact_names
         )
-        if schema_budget and schema_eager is None:
+        if schema_budget and schema_eager is None and worker_turn is None:
             # A pinned schema budget preserves the user's budgeted catalog:
             # only the implicitly added local range reader is dropped here.
             tool_entries = [(td, source) for td, source in tool_entries if not _implicit_builtin_range_reader(td)]
         advertised = [td for td, _src in tool_entries if self._tool_is_advertisable(td) or td is plan_tool]
+        catalog_rounds = min(max_tool_rounds, 1) if schema_budget and focus_reads is not None else max_tool_rounds
         deferred, opening_budget_error = self._plan_deferred_catalog(
-            tool_entries, max_tool_rounds, schema_budget=schema_budget, schema_eager=schema_eager, exact_names=exact_names,
+            tool_entries, catalog_rounds,
+            schema_budget=schema_budget, schema_eager=schema_eager, exact_names=exact_names,
         )
         if opening_budget_error and not expected_runtime:
             raise opening_budget_error
@@ -4448,7 +4450,7 @@ class ToolDispatcher:
                             sources = {td.name: source for td, source in tool_entries}
                             deferred = self._deferred_catalog(
                                 [(td, sources[td.name]) for td in prior if td is not search],
-                                max_tool_rounds, schema_budget=schema_budget, schema_eager=schema_eager,
+                                catalog_rounds, schema_budget=schema_budget, schema_eager=schema_eager,
                                 exact_names=exact_names,
                             )
                             actual_hidden = set(deferred.definitions) if deferred else set()
@@ -4597,7 +4599,7 @@ class ToolDispatcher:
             )
         tool_inventory = (
             self._tool_inventory_rows(tool_entries, deferred.definitions if deferred else ())
-            if receipts and receipts.stream_category == "coding" else None
+            if receipts and (receipts.stream_category == "coding" or (worker_turn and schema_budget)) else None
         )
         if llmcore_tools:
             logger.debug("Passing %d native tools to LLMCore", len(llmcore_tools))
@@ -7323,6 +7325,11 @@ class ToolDispatcher:
         for call, result in zip(calls, results, strict=True):
             key = turn.call_key(step, call["id"])
             name = call["name"]
+            if name == FIND_TOOLS and turn.results.get(key, {}).get("deferred_tool_search") is True:
+                if (not is_deferred_tool_search(*self._resolve_tool(name, entries))
+                        or not self._is_tool_allowed(name)):
+                    raise UnsettledTurn("contract_changed", "The saved tool discovery catalog is no longer available")
+                continue
             if ((name == SAVED_TEXT_READ_TOOL and worker_saved_text_enabled(turn))
                     or (name == READ_WORKER_HISTORY and "worker_read_archive_through" in turn.opened)
                     or (name == READ_WORKER_SEARCH and (turn.opened.get("compaction") or {}).get("recall_search_hits") is True)):
@@ -8307,6 +8314,11 @@ class ToolDispatcher:
                    if provider_usage and receipts.step_scoped else {}),
                 **instruction_target,
             }
+            if (call["name"] == FIND_TOOLS and isinstance(receipts, RecordedWorkerTurn)
+                    and receipts.opened.get("tool_schema_budget") and executed and result.get("success") is True):
+                definition, source = self._resolve_tool(FIND_TOOLS, tool_entries)
+                if is_deferred_tool_search(definition, source):
+                    body["deferred_tool_search"] = True
             required = receipts.opened.get("required_check")
             if required is not None and step in receipts.checkpoints:
                 required = receipts.checkpoint_command(step)

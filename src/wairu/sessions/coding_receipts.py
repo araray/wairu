@@ -32,7 +32,8 @@ from wairu.sessions.context_observation import valid_context_observation
 from wairu.sessions.context_retry_evidence import counted_context_input, measured_native_context_excess, native_context_api
 from wairu.sessions.deferred_tools import (
     EAGER_TOOL_SCHEMA_TURN_VERSION, EXACT_TOOL_SEARCH_TURN_VERSION, REQUEST_TOOL_COMPACTION,
-    TOOL_COMPACTION_EVENTS, TOOL_SCHEMA_TURN_VERSIONS, valid_tool_names,
+    SWARM_TOOL_SCHEMA_TURN_VERSION, TOOL_COMPACTION_EVENTS, TOOL_SCHEMA_FIELDS, TOOL_SCHEMA_TURN_VERSIONS,
+    valid_tool_names, validate_worker_tool_schema,
 )
 from wairu.sessions.trace_context import context_pressure_fields
 from wairu.sessions.conversation_index import conversation_positions, pending_interactive_darwin_in
@@ -274,7 +275,7 @@ GUARDED_WORKER_CONTEXT_VERSIONS = (
 
 
 def guarded_worker_context_version(opening):
-    version = opening.get("version")
+    version = coding_opening_profile_version(opening)
     if version == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION:
         version = opening.get("guarded_worker_context_version")
     if version == GUARDED_WORKER_WAKE_CONTEXT_TURN_VERSION:
@@ -960,7 +961,7 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Unsupported coding pool input cap")
             if self.category == "swarm-turn":
                 version = guarded_worker_context_version(body)
-            if body.get("version") == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION and (
+            if profile_version == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION and (
                 version not in GUARDED_WORKER_CONTEXT_VERSIONS or not valid_pool_input_limit(body.get("pool_input_limit"))
                 or body.get("guarded_worker_profile_version") != POOLED_CODING_RECEIPT_VERSION
                 or not isinstance(pool_policy := body.get("pool_input_policy"), str)
@@ -1435,25 +1436,30 @@ class CodingReceipts(JournalWriter):
                 or self.stream_category != "coding"
             ):
                 raise ValueError("Invalid recorded local skill profile")
-            if "tool_schema_budget" in body and (
+            schema_version = body.get("version")
+            worker_schema = schema_version == SWARM_TOOL_SCHEMA_TURN_VERSION
+            if worker_schema:
+                if self.stream_category != "swarm-turn" or "engine" in body.get("worker", {}):
+                    raise ValueError("Swarm tool schema budgets require a recorded Lite worker")
+                validate_worker_tool_schema({key: body[key] for key in TOOL_SCHEMA_FIELDS & body.keys()})
+            if "tool_schema_budget" in body and not worker_schema and (
                 self.stream_category != "coding" or version == 1 or "plan_policy" in body
                 or type(body["tool_schema_budget"]) is not int or body["tool_schema_budget"] <= 0
             ):
                 raise ValueError("Invalid recorded tool schema budget")
-            schema_version = body.get("version")
-            if schema_version in TOOL_SCHEMA_TURN_VERSIONS:
+            if schema_version in (EAGER_TOOL_SCHEMA_TURN_VERSION, EXACT_TOOL_SEARCH_TURN_VERSION):
                 if self.stream_category != "coding" or not body.get("tool_schema_budget"):
                     raise ValueError("Recorded tool discovery requires a coding turn with a schema budget")
                 if schema_version == EAGER_TOOL_SCHEMA_TURN_VERSION or "tool_schema_eager" in body:
                     eager = body.get("tool_schema_eager")
                     if not valid_tool_names(eager) or eager != sorted(eager):
                         raise ValueError("Invalid recorded initial tool schema selection")
-            elif {"tool_schema_eager", "tool_schema_profile_version"} & body.keys():
+            elif not worker_schema and {"tool_schema_eager", "tool_schema_profile_version"} & body.keys():
                 raise ValueError("Unsupported recorded initial tool schema selection")
             if schema_version == EXACT_TOOL_SEARCH_TURN_VERSION:
                 if body.get("tool_search_exact_names") is not True:
                     raise ValueError("Invalid recorded exact tool discovery")
-            elif "tool_search_exact_names" in body:
+            elif not worker_schema and "tool_search_exact_names" in body:
                 raise ValueError("Unsupported recorded exact tool discovery")
             if "swarm_result_reader" in body and (
                 self.stream_category != "coding" or not body.get("parent_session")

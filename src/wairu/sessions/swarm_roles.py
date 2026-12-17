@@ -219,10 +219,11 @@ def manifest_roles(opened):
         SWARM_ROLE_VERSIONS,
         SWARM_SCOPED_ROLES_VERSION,
         SWARM_WRITER_ROLES_VERSION,
+        swarm_manifest_version,
     )
 
     fields = {"member_roles", "role_bindings", "default_system", "reader_catalog"}
-    version = opened.get("version")
+    version = swarm_manifest_version(opened)
     if version == SWARM_POOL_VERSION and not fields.intersection(opened):
         return []
     if version not in SWARM_ROLE_VERSIONS:

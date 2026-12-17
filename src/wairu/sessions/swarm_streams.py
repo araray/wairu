@@ -35,7 +35,9 @@ from wairu.sessions.coding_receipts import (
     UnsettledTurn,
     guarded_worker_context_version,
 )
+from wairu.sessions.deferred_tools import FIND_TOOLS, SWARM_TOOL_SCHEMA_TURN_VERSION, TOOL_SCHEMA_FIELDS
 from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest
+from wairu.sessions.pool_input import coding_opening_profile_version
 from wairu.sessions.provider_failure import buffered_retry_failure
 from wairu.sessions.signals import worker_escalation
 from wairu.sessions.spending import BudgetDispatchPaused, BudgetLedger, budget_denial, format_budget_denial, valid_budget_denial
@@ -162,6 +164,7 @@ class RecordedWorker:
     required_edit_count_uncapped_turns: bool = False
     required_edit_focus_read_rounds: int | None = None
     generation_budget: dict | None = None
+    tool_schema: dict | None = None
 
     @property
     def review_depth(self) -> int:
@@ -265,6 +268,8 @@ class RecordedWorker:
                 raise ValueError("The worker's file or stream policy differs from workflow approval")
         if self.generation_budget != manifest.get("worker_generation_budget"):
             raise ValueError("The worker's generation settings differ from admission")
+        if self.tool_schema is not None and self.tool_schema != (manifest.get("worker_tool_schema") or {}):
+            raise ValueError("The worker's tool schema budget differs from admission")
         if self.member in required_edit_members(manifest):
             edit_policy = (
                 manifest.get("required_edit_retry_turns", 0), manifest.get("required_edit_read_limit_turns", 0),
@@ -503,19 +508,31 @@ class RecordedWorkerTurn(CodingReceipts):
                 raise ValueError("Darwin skips require a recorded native batch")
         if kind == "tool.result" and {"focused_after_review", "focused_review_checkpoint"} & body["result"].keys():
             self._validate_review_reread(body)
+        if kind == "tool.result" and "deferred_tool_search" in body:
+            result = body["result"]
+            if (self.opened.get("version") != SWARM_TOOL_SCHEMA_TURN_VERSION
+                    or body["deferred_tool_search"] is not True or body.get("executed") is not True
+                    or body.get("pending") is not None or result.get("tool_name") != FIND_TOOLS
+                    or result.get("success") is not True or not isinstance(result.get("result"), dict)
+                    or not isinstance(result["result"].get("active"), list)):
+                raise ValueError("Invalid saved Swarm tool discovery result")
         if kind == "attempt.buffered_retry" and not self.buffered_retry_scope(body.get("failure")):
             raise ValueError("Invalid buffered worker retry authorization")
         if kind == "turn.opened":
             version = guarded_worker_context_version(body)
+            profile_version = coding_opening_profile_version(body)
+            tool_schema = {key: body[key] for key in TOOL_SCHEMA_FIELDS & body.keys()}
+            if self.worker.tool_schema is not None and tool_schema != self.worker.tool_schema:
+                raise ValueError("The recorded turn's tool schema budget differs from its Swarm")
             archive = body.get("worker_read_archive_through")
             recall_reads = self.worker.engine is None and (body.get("compaction") or {}).get("recall_source_reads") is True
             if recall_reads != ("worker_read_archive_through" in body) or (recall_reads and (
                 type(archive) is not int or not 0 <= archive < 2**63
             )):
                 raise ValueError("Invalid saved worker read archive cursor")
-            capped = body.get("version") == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION
+            capped = profile_version == GUARDED_WORKER_CAPPED_POOL_TURN_VERSION
             pinned_wake = (
-                body.get("guarded_worker_context_version" if capped else "version")
+                (body.get("guarded_worker_context_version") if capped else profile_version)
                 == GUARDED_WORKER_WAKE_CONTEXT_TURN_VERSION
             )
             if pinned_wake != ("guarded_wake_context_version" in body) or (pinned_wake and (
@@ -1417,8 +1434,13 @@ class RecordedWorkerTurn(CodingReceipts):
             context.update(guarded_worker_context_version=version, pool_input_limit=pool_input_limit,
                            pool_input_policy=pool_input_policy)
             version = GUARDED_WORKER_CAPPED_POOL_TURN_VERSION
+        if not guarded_context:
+            version = self._receipt_version()
+        if self.worker.tool_schema:
+            context.update(self.worker.tool_schema, tool_schema_profile_version=version)
+            version = SWARM_TOOL_SCHEMA_TURN_VERSION
         await self.add(
-            "turn.opened", "", version=version if guarded_context else self._receipt_version(),
+            "turn.opened", "", version=version,
             **({"guarded_worker_profile_version": self._receipt_version()} if guarded_context else {}),
             **({"guarded_feedback_assignment": feedback_assignment} if guarded_context and require_guarded_feedback_input else {}),
             host_tool_validation=validation_policy,

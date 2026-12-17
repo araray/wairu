@@ -8,7 +8,11 @@ from wairu.plugins.base import ToolDefinition
 FIND_TOOLS = "find_tools"
 EAGER_TOOL_SCHEMA_TURN_VERSION = 57
 EXACT_TOOL_SEARCH_TURN_VERSION = 58
-TOOL_SCHEMA_TURN_VERSIONS = (EAGER_TOOL_SCHEMA_TURN_VERSION, EXACT_TOOL_SEARCH_TURN_VERSION)
+SWARM_TOOL_SCHEMA_TURN_VERSION = 59
+TOOL_SCHEMA_TURN_VERSIONS = (
+    EAGER_TOOL_SCHEMA_TURN_VERSION, EXACT_TOOL_SEARCH_TURN_VERSION, SWARM_TOOL_SCHEMA_TURN_VERSION,
+)
+TOOL_SCHEMA_FIELDS = frozenset({"tool_schema_budget", "tool_schema_eager", "tool_search_exact_names"})
 REQUEST_TOOL_COMPACTION = "request.tool_schemas_compacted"
 FEEDBACK_TOOL_COMPACTION = "feedback.tool_schemas_compacted"
 TOOL_COMPACTION_EVENTS = frozenset({REQUEST_TOOL_COMPACTION, FEEDBACK_TOOL_COMPACTION})
@@ -24,10 +28,10 @@ _WORDS = re.compile(r"[^\W_]+")
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 
-def tool_schema_budget_from_config(section: object, *, override: int | None = None) -> int:
+def tool_schema_budget_from_config(section: object, *, override: int | None = None, path="wairu.protocol") -> int:
     budget = override if override is not None else (section.get("tool_schema_budget", 0) if isinstance(section, dict) else 0)
     if type(budget) is not int or budget < 0:
-        raise ValueError("wairu.protocol.tool_schema_budget must be a non-negative integer")
+        raise ValueError(f"{path}.tool_schema_budget must be a non-negative integer")
     return budget
 
 
@@ -36,20 +40,40 @@ def valid_tool_names(names: object) -> bool:
             and len(set(names)) == len(names))
 
 
-def eager_tools_from_config(section: dict) -> frozenset[str] | None:
+def eager_tools_from_config(section: dict, *, path="wairu.protocol") -> frozenset[str] | None:
     if "tool_schema_eager" not in section:
         return None
     names = section["tool_schema_eager"]
     if not valid_tool_names(names):
-        raise ValueError("wairu.protocol.tool_schema_eager must be a list of distinct tool names")
+        raise ValueError(f"{path}.tool_schema_eager must be a list of distinct tool names")
     return frozenset(names)
 
 
-def exact_tool_search_from_config(section: object) -> bool:
+def exact_tool_search_from_config(section: object, *, path="wairu.protocol") -> bool:
     enabled = section.get("tool_search_exact_names", False) if isinstance(section, dict) else False
     if type(enabled) is not bool:
-        raise ValueError("wairu.protocol.tool_search_exact_names must be a boolean")
+        raise ValueError(f"{path}.tool_search_exact_names must be a boolean")
     return enabled
+
+
+def worker_tool_schema_from_config(section: dict) -> dict:
+    path = "wairu.subagents"
+    budget = tool_schema_budget_from_config(section, path=path)
+    if not budget:
+        return {}
+    eager = eager_tools_from_config(section, path=path)
+    exact = exact_tool_search_from_config(section, path=path)
+    return {
+        "tool_schema_budget": budget,
+        **({"tool_schema_eager": sorted(eager)} if eager is not None else {}),
+        **({"tool_search_exact_names": True} if exact else {}),
+    }
+
+
+def validate_worker_tool_schema(policy: object) -> None:
+    if (not isinstance(policy, dict) or not policy or policy.keys() - TOOL_SCHEMA_FIELDS
+            or worker_tool_schema_from_config(policy) != policy):
+        raise ValueError("Invalid recorded Swarm tool schema budget")
 
 
 def compact_tool_annotations_from_config(section: object) -> bool:
@@ -203,3 +227,8 @@ class DeferredTools:
 
     def active_definitions(self) -> list[ToolDefinition]:
         return [self.definitions[name] for name in self._active if self._allowed(name)]
+
+
+def is_deferred_tool_search(definition: ToolDefinition | None, source: object) -> bool:
+    return (source is None and definition is not None and definition.name == FIND_TOOLS
+            and type(getattr(definition.handler, "__self__", None)) is DeferredTools)

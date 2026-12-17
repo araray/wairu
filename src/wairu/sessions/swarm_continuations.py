@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from wairu.sessions.journal import JournalConflict, SessionJournal, contract_digest
-from wairu.sessions.swarm_routes import SWARM_ROLE_VERSIONS
+from wairu.sessions.swarm_routes import SWARM_ROLE_VERSIONS, swarm_manifest_version
 
 
 def member_ref(value: str) -> tuple[str, int]:
@@ -220,9 +220,10 @@ def claim_sources(db, destination: str, workspace: str, parent: str, sources: li
 
 def continuation_records(opened: dict[str, Any]) -> list[dict]:
     """Validate the durable prefix of continuing members before reading or recovering a v3 batch."""
-    if opened.get("version") in SWARM_ROLE_VERSIONS and "continuations" not in opened:
+    version = swarm_manifest_version(opened)
+    if version in SWARM_ROLE_VERSIONS and "continuations" not in opened:
         return []
-    if opened.get("version") not in (3, *SWARM_ROLE_VERSIONS):
+    if version not in (3, *SWARM_ROLE_VERSIONS):
         return []
     sources, prompts, items = (opened.get(k) for k in ("continuations", "member_prompts", "items"))
     if (

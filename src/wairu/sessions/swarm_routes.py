@@ -10,11 +10,13 @@ from dataclasses import dataclass
 
 from wairu.router import EFFORTS
 from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.deferred_tools import validate_worker_tool_schema
 from wairu.sessions.journal import contract_digest
 
 SWARM_POOL_VERSION = 5
 SWARM_SCOPED_ROLES_VERSION = 6
 SWARM_WRITER_ROLES_VERSION = 7
+SWARM_TOOL_SCHEMA_VERSION = 8
 SWARM_ROLE_VERSIONS = (4, SWARM_POOL_VERSION, SWARM_SCOPED_ROLES_VERSION, SWARM_WRITER_ROLES_VERSION)
 OPERATOR_REPLAY_SCOPE = 1
 SWARM_DESTINATION_CHANGED = "swarm_destination_changed"
@@ -278,8 +280,22 @@ def swarm_route_digest(routes, sources) -> str:
     })
 
 
-def manifest_routes(opened: dict) -> list[WorkerRoute | None]:
+def swarm_manifest_version(opened: dict):
     version = opened.get("version")
+    return opened.get("worker_tool_schema_profile") if version == SWARM_TOOL_SCHEMA_VERSION else version
+
+
+def manifest_routes(opened: dict) -> list[WorkerRoute | None]:
+    raw_version = opened.get("version")
+    if type(raw_version) is not int:
+        raise ValueError("Unsupported swarm receipt version")
+    if raw_version == SWARM_TOOL_SCHEMA_VERSION:
+        if not (opened.get("worker_checkpoint") or opened.get("worker_transport")):
+            raise ValueError("Swarm tool schema budgets require recorded workers")
+        validate_worker_tool_schema(opened.get("worker_tool_schema"))
+    elif {"worker_tool_schema", "worker_tool_schema_profile"} & opened.keys():
+        raise ValueError("Unsupported Swarm tool schema profile")
+    version = swarm_manifest_version(opened)
     if type(version) is not int or version not in (1, 2, 3, *SWARM_ROLE_VERSIONS):
         raise ValueError("Unsupported swarm receipt version")
     if version < SWARM_POOL_VERSION and "pool_binding" in opened:

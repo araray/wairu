@@ -1383,6 +1383,122 @@ next_main()
             assert balance["held"] == 0 and [row["state"] for row in balance["attempts"]] == ["settled", "settled"]
 
 
+@pytest.mark.parametrize("mode", ["resume", "guarded-pool", "too-small"])
+def test_swarm_pins_bounded_tool_discovery_to_the_batch(tmp_path, mode):
+    from benchmarks import replacement as fixture
+    from llmcore.context.budgeting import estimate_tool_schema_tokens
+    from llmcore.tokens import EstimateCounter
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.deferred_tools import SWARM_TOOL_SCHEMA_TURN_VERSION
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_routes import SWARM_TOOL_SCHEMA_VERSION
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "observation.txt").write_text("Independently verified observation.\n")
+    question = "Read observation.txt and report its verified observation."
+    selected = ["read_file_lines", "glob"]
+    budget = 10 if mode == "too-small" else 1200
+
+    class Review(Script):
+        def answer(self, body):
+            tools = body["tools"]
+            catalog = {item["function"]["name"]: item["function"] for item in tools}
+            assert estimate_tool_schema_tokens(tools, counter=EstimateCounter()) <= budget
+            messages = body["messages"]
+            assert question in json.dumps(messages)
+            assert "names" in catalog["find_tools"]["parameters"]["properties"]
+            if feedback := fixture.native_feedback(messages, "file"):
+                assert list(catalog) == ["find_tools", *selected]
+                assert "Independently verified observation." in feedback[-1][1]
+                return "Reviewed the exact observation. GOAL_COMPLETE"
+            if feedback := fixture.native_feedback(messages, "select"):
+                assert list(catalog) == ["find_tools", *selected]
+                found = json.loads(feedback[-1][1])
+                assert found["active"] == selected and found["unavailable"] == ["run_command"]
+                return "file", "read_file_lines", {"path": "observation.txt", "limit": 1}
+            assert list(catalog) == ["find_tools"]
+            return "select", "find_tools", {"names": [*selected, "run_command"]}
+
+    host = """
+import os
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+save = CodingReceipts.add_call
+async def stop_after_search(self, kind, step, wire_id, **body):
+    await save(self, kind, step, wire_id, **body)
+    if kind == 'tool.result' and wire_id == 'select':
+        os._exit(75)
+CodingReceipts.add_call = stop_after_search
+next_main()
+"""
+    with fixture.serve(script := Review()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        profile = Path(flags[1])
+        base = profile.read_text() + "\n[wairu.subagents]\nmax_parallel=1\n"
+        settings = f'tool_schema_budget={budget}\ntool_schema_eager=[]\ntool_search_exact_names=true\n'
+        route = f"deepseek:{fixture.MODEL}"
+        if mode in {"guarded-pool", "too-small"}:
+            settings += f'\n[routing.pools.review]\nstrategy="priority"\ntargets={json.dumps([route])}\n'
+            route = "pool:review"
+        profile.write_text(base + settings)
+
+        def invoke(*args, cut=False):
+            entrypoint = (sys.executable, ["-c", host]) if cut else (Path(sys.executable).with_name("wairu"), [])
+            entry, prefix = entrypoint
+            code, expired, output, error = fixture.invoke(entry, [*prefix, *flags[:2], *args], env, workspace, 50)
+            assert not expired, (output, error)
+            return code, output, error
+
+        spending = []
+        if mode != "resume":
+            code, output, error = invoke("budget", "create", "--usd", "1", "--max-output-tokens", "256")
+            assert code == 0, error
+            budget_id = json.loads(output)["budget_id"]
+            spending = ["--budget", budget_id]
+        task_flags = ["--task", question]
+        if mode == "resume":
+            task_flags += ["--task", question + " Confirm the file evidence independently."]
+        code, output, error = invoke("swarm", "run", *task_flags, "--model", route, *spending, cut=mode == "resume")
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        expected = {"tool_schema_budget": budget, "tool_schema_eager": [], "tool_search_exact_names": True}
+        if mode == "resume":
+            assert code == 75 and len(script.requests) == 1 and not script.failures, (output, error, script.failures)
+            assert len(journal.streams(str(workspace), "swarm-turn")) == 1
+            profile.write_text(base + 'tool_schema_budget=0\n')
+            code, output, error = invoke("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--member", "2")
+            assert code == 0, error.decode()
+        opening = next(iter(journal.replay(str(workspace), "swarm", batch["id"])))
+        assert opening["body"]["version"] == SWARM_TOOL_SCHEMA_VERSION
+        roster = read_swarm(journal, str(workspace), batch["id"])
+        assert roster["worker_tool_schema"] == expected
+        workers = journal.streams(str(workspace), "swarm-turn")
+        assert len(workers) == (2 if mode == "resume" else 1)
+        assert not script.failures, (output, error, script.failures)
+        for worker in workers:
+            events = list(journal.replay(str(workspace), "swarm-turn", worker["id"]))
+            opening = events[0]["body"]
+            assert opening["version"] == SWARM_TOOL_SCHEMA_TURN_VERSION
+            assert {key: opening[key] for key in expected} == expected
+            counts = [row["body"]["tool_inventory"]["counts"]["requested"]
+                      for row in events if row["kind"] == "attempt.started"]
+            assert counts == ([] if mode == "too-small" else [1, 3, 3])
+        if mode == "too-small":
+            assert not script.requests
+            [member] = roster["members"]
+            assert member["result"]["error"].startswith("tool_schema_budget_exceeded:")
+            ledger = BudgetLedger(journal, str(workspace)).status(budget_id, attempts=True)
+            assert ledger["held"] == 0 and ledger["attempts"] == []
+        else:
+            assert code == 0, (output, error)
+            assert all(member["state"] == "completed" for member in roster["members"])
+            assert len(script.requests) == 3 * len(workers)
+
+
 @pytest.mark.parametrize("cut_after_restart", [False, True], ids=["resume", "new-attempt-unconfirmed"])
 def test_swarm_opening_preflight_proves_the_worker_request_was_unsent(tmp_path, cut_after_restart):
     from benchmarks import replacement as fixture

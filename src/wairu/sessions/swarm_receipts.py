@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import WORKER_REPEATABLE_READS
 from wairu.sessions.context_retry_evidence import saved_context_stop
+from wairu.sessions.deferred_tools import FIND_TOOLS
 from wairu.sessions.journal import (
     CoordinatorBusy,
     JournalConflict,
@@ -870,7 +871,7 @@ _SETTLED_READ_TOOLS = WORKER_REPEATABLE_READS | {SAVED_TEXT_READ_TOOL, READ_WORK
 
 
 def _settled_read_feedback(turn):
-    """Prove that a complete native read round precedes an unopened model step."""
+    """Prove that saved native read or discovery feedback precedes an unopened model step."""
     if (turn.worker.engine is not None or not turn.step_scoped or not turn.steps or turn.inflight is not None
             or turn.cancelled or turn.closed or turn.archive_request or turn.pending_provider_retry or turn.context_retry_stop
             or turn.effects.keys() - turn.results.keys()):
@@ -890,7 +891,8 @@ def _settled_read_feedback(turn):
         name = call["name"]
         key = turn.call_key(step, call["id"])
         saved = turn.results.get(key)
-        if (name not in _SETTLED_READ_TOOLS or not saved or saved.get("executed") is not True
+        if (name not in _SETTLED_READ_TOOLS and name != FIND_TOOLS) or (
+                not saved or saved.get("executed") is not True
                 or saved.get("pending") is not None or saved["result"]["tool_name"] != name):
             return False
         proof = turn.effects.get(key, {}).get("proof")
@@ -899,6 +901,7 @@ def _settled_read_feedback(turn):
             or (name in WORKER_REPEATABLE_READS and proof == {"local_read": True})
             or (turn.worker.checkout is not None and name == INDEX_READER and proof == {MOUNTED_SEARCH_PROOF: True})
             or (name == "read_file_lines" and saved["result"].get("file_page") is True)
+            or (name == FIND_TOOLS and saved.get("deferred_tool_search") is True)
         ):
             return False
         tail = max(tail, turn.result_sequences[key])
@@ -959,7 +962,9 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
                         )):
                     pending = SAVED_DARWIN_PHASE
             continue
-        read_feedback = last["kind"] == "tool.result" and last["tool_name"] in _SETTLED_READ_TOOLS
+        read_feedback = last["kind"] == "tool.result" and (
+            last["tool_name"] in _SETTLED_READ_TOOLS or last["tool_name"] == FIND_TOOLS
+        )
         if preflight_only and not read_feedback and (worker.engine is not None or last["kind"] != "context.retry.stopped"):
             # Check the request boundary before replaying a guarded worker's journal.
             latest = db.execute(
@@ -1822,6 +1827,7 @@ def read_swarm(
         **({"worker_checkpoint": checkpoint["version"]} if checkpoint else {}),
         **({"worker_stream": checkpoint["transport"]} if checkpoint and "transport" in checkpoint else {}),
         **({"worker_generation_budget": opened["worker_generation_budget"]} if "worker_generation_budget" in opened else {}),
+        **({"worker_tool_schema": opened["worker_tool_schema"]} if "worker_tool_schema" in opened else {}),
         **({"owner_recovery": True} if owner_recovery and state == "open" else {}),
         **({"worker_compaction": compaction["policy"]["auto"]} if compaction else {}),
         **({"max_context_retries": compaction["policy"]["max_context_retries"]}
