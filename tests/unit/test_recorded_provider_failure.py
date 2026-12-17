@@ -375,6 +375,74 @@ async def test_grouped_open_checkpoints_keep_newest_evidence_and_preserve_final_
         assert provider_outcomes_in(db, second.id, attempt_sequence=two, step=0)["routes"][0]["model"] == "final"
 
 
+async def test_ready_swarm_final_checkpoints_share_durable_transactions(tmp_path, monkeypatch):
+    import threading
+    from contextlib import contextmanager
+
+    from wairu.sessions import recorded_provider as provider
+
+    journal = SessionJournal(tmp_path)
+    writers = [JournalWriter(journal, "repo", "owner", "swarm-turn") for _ in range(6)]
+    starts = [await writer.record("start", "attempt.started", {"step": 0}) for writer in writers]
+    loop = asyncio.get_running_loop()
+    lock_held, queued, before_commit = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release_lock, release_commit = threading.Event(), threading.Event()
+    transactions = []
+    submissions = 0
+    transaction = journal.transaction
+    commit = provider._OpenCheckpointBatch.commit_swarm_final
+
+    @contextmanager
+    def count_transactions(**kwargs):
+        with transaction(**kwargs) as db:
+            yield db
+            if kwargs.get("timeout") == provider._FINAL_CHECKPOINT_TIMEOUT:
+                transactions.append(db.execute("SELECT COUNT(*) FROM coding_provider_outcomes").fetchone()[0])
+                loop.call_soon_threadsafe(before_commit.set)
+                assert release_commit.wait(10)
+
+    def hold_writer():
+        loop.call_soon_threadsafe(lock_held.set)
+        assert release_lock.wait(10)
+
+    async def mark_final(self, *args):
+        nonlocal submissions
+        submissions += 1
+        if submissions == len(writers):
+            queued.set()
+        await commit(self, *args)
+
+    async def observe(writer, start):
+        route = dict(request_id=uuid4().hex, attempt_id=uuid4().hex, ordinal=1,
+                     streaming=False, dropped_before=0, provider="fixture", model=writer.id)
+        async with record_provider_outcomes(writer, 0, start) as observer:
+            observer.observe(SimpleNamespace(**route, sequence=1, elapsed_ns=0, phase="resolved"))
+            observer.observe(SimpleNamespace(**route, sequence=2, elapsed_ns=10, phase="finished", outcome="returned"))
+
+    monkeypatch.setattr(journal, "transaction", count_transactions)
+    monkeypatch.setattr(provider._OpenCheckpointBatch, "commit_swarm_final", mark_final)
+    blocker = asyncio.create_task(journal.run_write(hold_writer))
+    await asyncio.wait_for(lock_held.wait(), 5)
+    async with provider.batch_provider_checkpoints(journal, 4):
+        tasks = [asyncio.create_task(observe(writer, start)) for writer, start in zip(writers, starts, strict=True)]
+        try:
+            await asyncio.wait_for(queued.wait(), 5)
+            release_lock.set()
+            await asyncio.wait_for(before_commit.wait(), 5)
+            assert not any(task.done() for task in tasks)
+        finally:
+            release_lock.set()
+            release_commit.set()
+        await asyncio.gather(*tasks)
+    await blocker
+    assert transactions == [4, 6]
+    with journal.transaction() as db:
+        for writer, start in zip(writers, starts, strict=True):
+            result = provider_outcomes_in(db, writer.id, attempt_sequence=start, step=0)
+            assert "capture_open" not in result
+            assert result["routes"][0]["model"] == writer.id
+
+
 @pytest.mark.parametrize("batch_size", [1, 8])
 async def test_council_cancellation_waits_for_its_final_checkpoint(tmp_path, monkeypatch, batch_size):
     import threading
@@ -428,6 +496,7 @@ async def test_council_cancellation_waits_for_its_final_checkpoint(tmp_path, mon
 
 @pytest.mark.parametrize(("category", "start_kind"), [
     ("coding", "attempt.started"),
+    ("swarm-turn", "attempt.started"),
     ("council", "seat.started"),
     ("council", "seat.phase_started"),
     ("council", "facilitator.started"),

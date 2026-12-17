@@ -308,6 +308,10 @@ class SessionJournal:
 
         return await self.run_write(commit)
 
+    def receipt_batch_writer(self, limit: int, *, timeout: float):
+        """Give a receipt producer a shared queue with its own acquisition deadline."""
+        return _AppendBatch(self, limit, timeout=timeout).submit
+
     def _idle_wal_connection(self):
         """Attach to an initialized WAL without holding a reader snapshot."""
         db = None
@@ -752,9 +756,10 @@ class _PendingJournalWrite:
 
 
 class _AppendBatch:
-    def __init__(self, journal: SessionJournal, limit: int) -> None:
+    def __init__(self, journal: SessionJournal, limit: int, *, timeout: float | None = None) -> None:
         self.journal = journal
         self.limit = limit
+        self.timeout = timeout
         self.loop = asyncio.get_running_loop()
         self.pending: list[_PendingJournalWrite] = []
         self.lock = threading.Lock()
@@ -804,7 +809,7 @@ class _AppendBatch:
 
     def _commit(self, selected: list[_PendingJournalWrite]) -> list[Any]:
         results = []
-        with self.journal.write_receipts() as db:
+        with self.journal.write_receipts(timeout=self.timeout, reuse_with_timeout=self.timeout is not None) as db:
             for request in selected:
                 db.execute("SAVEPOINT journal_write")
                 try:

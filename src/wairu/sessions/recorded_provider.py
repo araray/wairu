@@ -531,7 +531,7 @@ class _CheckpointKey:
 
 
 class _OpenCheckpointBatch:
-    """One best-effort queue of live projections for a recorded coordinator."""
+    """Coalesce live projections and separately commit ready Swarm final observations."""
 
     def __init__(self, journal: SessionJournal, limit: int):
         self.journal = journal
@@ -540,6 +540,7 @@ class _OpenCheckpointBatch:
         self.pending: dict[_CheckpointKey, tuple[dict | None, int | None]] = {}
         self.lock = threading.Lock()
         self.task: asyncio.Task[None] | None = None
+        self._swarm_final = journal.receipt_batch_writer(limit, timeout=_FINAL_CHECKPOINT_TIMEOUT)
 
     def publish(self, key: _CheckpointKey, result: dict | None, first_text_ns: int | None):
         with self.lock:
@@ -554,6 +555,23 @@ class _OpenCheckpointBatch:
     def finish(self, key: _CheckpointKey):
         with self.lock:
             self.pending.pop(key, None)
+
+    async def commit_swarm_final(self, key: _CheckpointKey, result: dict | None, first_text_ns: int | None):
+        serialized = _serialize_outcome(result) if result is not None else None
+
+        def write(db):
+            if result is not None:
+                _write_outcome_in(
+                    db, key.workspace, key.stream, key.sequence, result, category=key.category,
+                    start_kind=key.start_kind, first_text_ns=first_text_ns, serialized=serialized,
+                )
+            elif first_text_ns is not None:
+                _write_first_stream_text(db, key.workspace, key.stream, key.sequence, first_text_ns, key.category)
+
+        try:
+            await self._swarm_final(write)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            logger.debug("Final Swarm provider checkpoint unavailable (%s)", type(exc).__name__)
 
     async def _flush(self):
         try:
@@ -630,8 +648,9 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
         nonlocal pending
         while pending is not None:
             (result, final), pending = pending, None
-            # Final snapshots in a coordinated batch take their own writer turn.
-            # That keeps them from competing with its ready receipt writes.
+            if key is not None and final and writer.category == "swarm-turn":
+                await batch.commit_swarm_final(key, result, first_text_ns)
+                continue
             write = writer.journal.run_write if key is not None and final else asyncio.to_thread
             if result is not None:
                 await write(_record, writer.journal, writer.workspace, writer.id, sequence, result,

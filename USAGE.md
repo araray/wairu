@@ -3315,8 +3315,9 @@ can be published only after the completion's transaction commits.
 
 Set `provider_checkpoint_batch_size` under the same table to share
 transactions for in-progress provider diagnostics. The default is
-`8`, and `1` uses individual writes. With grouping enabled, each final
-checkpoint takes its own journal writer turn. Live progress and trace
+`8`, and `1` uses individual writes. Ready final Swarm diagnostics
+share a separate transaction with the same cap. Each worker waits for
+its final checkpoint write before continuing. Live progress and trace
 capture run independently.
 
 #### Share a concurrency limit across models and provider instances
