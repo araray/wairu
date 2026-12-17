@@ -2677,7 +2677,8 @@ class REPLSession:
         self._recorded_notice(escape(message))
 
     async def _drive_recorded_turn(
-        self, receipts: CodingReceipts, recorder: "TraceRecorder | None" = None, *, spending=None, swarm_retry=None,
+        self, receipts: CodingReceipts, recorder: "TraceRecorder | None" = None, *,
+        spending=None, swarm_retry=None, resume_scope=None,
     ) -> str:
         from wairu.sessions.turn_cancellation import run_cancellable
 
@@ -2685,7 +2686,9 @@ class REPLSession:
             await callback(receipts)
         async with self._classic_recorded_interrupts(receipts):
             request, response = await run_cancellable(
-                receipts, lambda: self._execute_recorded_turn(receipts, recorder, spending=spending, swarm_retry=swarm_retry),
+                receipts, lambda: self._execute_recorded_turn(
+                    receipts, recorder, spending=spending, swarm_retry=swarm_retry, resume_scope=resume_scope,
+                ),
             )
             if request is not None:
                 if receipts.saved_answer_only:
@@ -2818,17 +2821,25 @@ class REPLSession:
         self._recorded_notice("Turn cancelled and archived. The conversation is ready for another prompt.")
 
     async def _execute_recorded_turn(
-        self, receipts: CodingReceipts, recorder: "TraceRecorder | None" = None, *, spending=None, swarm_retry=None,
+        self, receipts: CodingReceipts, recorder: "TraceRecorder | None" = None, *,
+        spending=None, swarm_retry=None, resume_scope=None,
     ) -> str:
         from wairu.credentials import missing_recorded_provider_credential
-        from wairu.sessions.followups import pause_followups
-        from wairu.sessions.participant_inbox import ParticipantInputAdvanced, require_participant_input_drained
+        from wairu.sessions.participant_inbox import ParticipantInputAdvanced
         from wairu.sessions.recorded_provider import observe_request_activity
         from wairu.sessions.turn_recovery import recorded_startup_provider, recorded_turn_route
-        from wairu.sessions.turn_steering import SteeringAdvanced, require_steering_drained
+        from wairu.sessions.turn_steering import SteeringAdvanced
 
         opened = receipts.opened
-        participant_live = bool(opened.get("participant_guidance", {}).get("live"))
+        if spending is None and swarm_retry is None:
+            try:
+                answer = await self._recover_local_recorded_answer(receipts, recorder)
+            except (SteeringAdvanced, ParticipantInputAdvanced):
+                if receipts.saved_answer_only:
+                    raise SavedAnswerNeedsReview from None
+            else:
+                if answer is not None:
+                    return answer
         if requirement := await asyncio.to_thread(
             missing_recorded_provider_credential, self, recorded_turn_route(receipts).get("provider"),
             recorded_startup_provider(receipts),
@@ -2842,61 +2853,15 @@ class REPLSession:
             raise UnsettledTurn("runtime_unavailable", "The recorded Lite runtime is unavailable. Check its profile and provider settings.")
         if dispatcher.session_id != opened["llmcore_session_id"]:
             raise UnsettledTurn("session_changed", "The admitted llmcore session is unavailable")
-        await self._refresh_reference_dirs()
-        frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
-        binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
-                           "frozen_context_retry_limit": receipts.reactive_context,
-                           "frozen_interactive_compaction": bool(opened.get("interactive_compaction")),
-                           "frozen_recent_source_policy": "retire_recent_sources" in opened,
-                           "frozen_dialogue_policy": "prior_dialogue" in opened,
-                           "frozen_dialogue_lookup": "dialogue_lookup" in opened,
-                           "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
-                           "max_output_tokens": opened.get("max_output_tokens"),
-                           "reasoning_tokens": opened.get("reasoning_tokens", 0),
-                           "tool_limit_synthesis": opened.get("tool_limit_synthesis"),
-                           "offload_shell_feedback": opened.get("offload_shell_feedback"),
-                           "offload_file_feedback": opened.get("offload_file_feedback", False)}
-        # Receipt format identifies which project context contributed to the
-        # binding. Launcher defaults can change between admission and resume.
-        if "workspace_instructions" in opened:
-            binding_options["project_context"] = ProjectContextSnapshot()
-        elif self._scoped_recorded_instructions():
-            binding_options["project_context"] = await asyncio.to_thread(
-                capture_project_context, config=self._wairu_config_section("project"),
-            )
-        if not self._matches_recorded_binding(
-            opened["binding"], opened.get("binding_policy"), **binding_options,
-        ):
-            # A reviewed Git snapshot travels with the job. Recent Git history
-            # is advisory once that immutable source has an explicit approval.
-            source_approved = any(
-                decision["approved"] is True and decision.get("managed_job", {}).get("source")
-                for decision in receipts.approvals.values()
-            )
-            if not source_approved or not self._matches_recorded_binding(
-                opened.get("managed_source_binding"), managed_source=True, **binding_options,
-            ):
-                from wairu.sessions.provider_replay import differing_replay_config, replay_change_labels
-
-                detail = "Resume with the original configuration, route and persona"
-                changes = ()
-                if receipts.pending_provider_retry and (attempt := receipts.provider_attempt):
-                    changes = differing_replay_config(attempt.get("replay_parts"), self._llmcore.config)
-                    if labels := replay_change_labels(changes):
-                        detail += f". The authorized resend differs in {labels}."
-                raise UnsettledTurn("contract_changed", detail, replay_changes=changes)
-        if destination := (opened.get("interactive_compaction") or {}).get("tokenizer_destination"):
-            from wairu.sessions.headless_compaction import interactive_tokenizer_destination
-
-            if interactive_tokenizer_destination(self._llmcore, opened["options"]) != destination:
-                raise UnsettledTurn("contract_changed", "The recorded serving tokenizer destination changed")
-        if instructions := opened.get("workspace_instructions"):
-            from wairu.workspace_instructions import instruction_scope
-
-            root, chain = await asyncio.to_thread(instruction_scope, Path.cwd())
-            if (str(root), chain[-1].relative_to(root).as_posix()) != (instructions["root"], instructions["scope"]):
-                raise UnsettledTurn("instruction_scope_changed", "The admitted workspace instruction scope changed")
-        receipts.check_pending(allow_saved_completion=True)
+        if resume_scope is not None and (scope := opened.get("swarm_scope")):
+            if self._swarm is None:
+                raise UnsettledTurn("contract_changed", "The recorded swarm dispatcher is unavailable")
+            if not self._swarm.enabled:
+                resume_scope.callback(self._swarm.set_enabled, False)
+                await asyncio.to_thread(self._swarm.restore_recorded_scope, scope)
+            if self._swarm.recorded_scope() != scope:
+                raise UnsettledTurn("contract_changed", "The recorded swarm grant changed")
+        await self._validate_recorded_turn(receipts, self._llmcore)
         if receipts.pool:
             if spending is None:
                 spending = await bind_coding_pool(self._llmcore, receipts)
@@ -2940,58 +2905,177 @@ class REPLSession:
                     from wairu.sessions.reactive_compaction import publish_recovered_handoff
 
                     await publish_recovered_handoff(self._llmcore, receipts)
-                if receipts.response_schema and turn.structured_output is None:
-                    raise ValueError("The structured turn produced no validated outcome")
-                answer = turn.structured_output or {"response": clean_assistant_text(turn.response_text)}
-                check_completion = await required_check_completion(receipts)
-                check = check_completion.get("required_check")
-                verification = receipts.opened.get("spec_workflow_scope", {}).get("verification_item")
-                spec = await asyncio.to_thread(observe_spec_completion, receipts, check) if check and verification else None
-                edit_completion = (await asyncio.to_thread(required_edit_completion, receipts)
-                                   if "required_edit_paths" in receipts.opened else {})
-                incomplete = (turn.tool_stop or turn.output_truncated or required_check_failed(check)
-                              or edit_completion.get("required_edits", {}).get("status") == "missing"
-                              or spec_completion_failed(spec))
-
-                def close_turn(db):
-                    if receipts.steering_enabled:
-                        require_steering_drained(db, receipts)
-                    if participant_live:
-                        require_participant_input_drained(db, receipts)
-                    if incomplete:
-                        pause_followups(db, receipts.workspace, receipts.parent)
-
-                receipts.sealing_reply = True
                 try:
-                    await receipts.add(
-                        "turn.closed", "", turn_id=receipts.id, session_id=self.llmcore_session_id, **answer,
-                        **({"budget_id": receipts.budget_id} if receipts.budget_id else {}),
-                        **check_completion,
-                        **edit_completion,
-                        **({"spec_verification": spec} if spec is not None else {}),
-                        **receipts.question_markers,
-                        **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
-                        **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
-                        **({"output_truncated": True} if turn.output_truncated else {}),
-                        **({"truncated_tool_stream": True} if receipts.truncated_tool_stream else {}),
-                        before_insert=close_turn if receipts.steering_enabled or participant_live or incomplete else None,
-                    )
+                    return await self._publish_recorded_reply(receipts, turn)
                 except (SteeringAdvanced, ParticipantInputAdvanced) as exc:
                     if receipts.saved_answer_only:
                         raise SavedAnswerNeedsReview from exc
                     if receipts.exit_after_reply:
                         return ""
                     continue
-                finally:
-                    receipts.sealing_reply = False
-                for notice in recorded_reply_notices({**receipts.closed, **receipts.checkpoint_status_fields()}):
-                    self._recorded_notice(notice)
-                if receipts.planning and (await self._session_plan()).get("turn") == receipts.id:
-                    self._recorded_notice("Plan ready for review. Use /plan show to inspect the exact revision.")
-                display_answer = self._recorded_display_answer(receipts.closed)
-                if display_answer and not isinstance(display_answer, _UnavailableReply):
-                    self._start_automatic_title(receipts)
-                return display_answer
+
+    async def _recover_local_recorded_answer(self, receipts: CodingReceipts, recorder):
+        from wairu.sessions.coding_archive import session_store_client
+        from wairu.sessions.recorded_answer import (
+            has_retained_card_reply, recorded_answer_attempt, recover_recorded_answer,
+        )
+
+        if (not receipts.budget_id or receipts.managed_budget_route is not None
+                or self._wairu_config_section("moderation").get("enabled")):
+            return None
+        attempt = recorded_answer_attempt(receipts)
+        if attempt is None:
+            return None
+        retained = await asyncio.to_thread(has_retained_card_reply, receipts)
+        if not (retained or self._llmcore is None or receipts.saved_answer_only):
+            return None
+        if receipts.opened["llmcore_session_id"] != self.llmcore_session_id:
+            raise UnsettledTurn("session_changed", "The admitted llmcore session is unavailable")
+
+        if self._llmcore is not None:
+            store = nullcontext(self._llmcore)
+        else:
+            from llmcore.api import LLMCore
+
+            if not (getattr(LLMCore, "supports_optional_default_provider", False)
+                    and getattr(LLMCore, "supports_scoped_provider_startup", False)):
+                return None
+            store = session_store_client(
+                self.config_path, route=receipts.opened.get("llmcore_bootstrap"), session_keys=self._session_provider_keys,
+            )
+        async with store as client:
+            await self._validate_recorded_turn(receipts, client, check_tokenizer=False)
+            if receipts.pool and contract_digest({"routing": client.config.get("routing", {})}) != receipts.pool.policy:
+                raise UnsettledTurn("contract_changed", "The guarded pool routing policy changed")
+            was_settled = attempt["step"] in receipts.steps
+            recovered = await recover_recorded_answer(
+                client, receipts, attempt, self.llmcore_session_id, retained_card_reply=retained,
+            )
+            if recovered is None:
+                if receipts.saved_answer_only:
+                    raise SavedAnswerNeedsReview
+                return None
+            if recorder and not was_settled:
+                recorder.receipt("attempt.reconciled", receipts.step_sequences[attempt["step"]])
+            if receipts.context_retry:
+                from wairu.sessions.reactive_compaction import publish_recovered_handoff
+
+                await publish_recovered_handoff(client, receipts)
+            turn, check_charge = recovered
+            return await self._publish_recorded_reply(receipts, turn, check_charge=check_charge, automatic_title=False)
+
+    async def _validate_recorded_turn(self, receipts: CodingReceipts, client, *, check_tokenizer=True):
+        opened = receipts.opened
+        await self._refresh_reference_dirs()
+        frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
+        binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
+                           "frozen_context_retry_limit": receipts.reactive_context,
+                           "frozen_interactive_compaction": bool(opened.get("interactive_compaction")),
+                           "frozen_recent_source_policy": "retire_recent_sources" in opened,
+                           "frozen_dialogue_policy": "prior_dialogue" in opened,
+                           "frozen_dialogue_lookup": "dialogue_lookup" in opened,
+                           "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
+                           "max_output_tokens": opened.get("max_output_tokens"),
+                           "reasoning_tokens": opened.get("reasoning_tokens", 0),
+                           "tool_limit_synthesis": opened.get("tool_limit_synthesis"),
+                           "offload_shell_feedback": opened.get("offload_shell_feedback"),
+                           "offload_file_feedback": opened.get("offload_file_feedback", False)}
+        # Receipt format identifies which project context contributed to the
+        # binding. Launcher defaults can change between admission and resume.
+        if "workspace_instructions" in opened:
+            binding_options["project_context"] = ProjectContextSnapshot()
+        elif self._scoped_recorded_instructions():
+            binding_options["project_context"] = await asyncio.to_thread(
+                capture_project_context, config=self._wairu_config_section("project"),
+            )
+        if not self._matches_recorded_binding(
+            opened["binding"], opened.get("binding_policy"), **binding_options,
+        ):
+            # A reviewed Git snapshot travels with the job. Recent Git history
+            # is advisory once that immutable source has an explicit approval.
+            source_approved = any(
+                decision["approved"] is True and decision.get("managed_job", {}).get("source")
+                for decision in receipts.approvals.values()
+            )
+            if not source_approved or not self._matches_recorded_binding(
+                opened.get("managed_source_binding"), managed_source=True, **binding_options,
+            ):
+                from wairu.sessions.provider_replay import differing_replay_config, replay_change_labels
+
+                detail = "Resume with the original configuration, route and persona"
+                changes = ()
+                if receipts.pending_provider_retry and (attempt := receipts.provider_attempt):
+                    changes = differing_replay_config(attempt.get("replay_parts"), client.config)
+                    if labels := replay_change_labels(changes):
+                        detail += f". The authorized resend differs in {labels}."
+                raise UnsettledTurn("contract_changed", detail, replay_changes=changes)
+        if check_tokenizer and (destination := (opened.get("interactive_compaction") or {}).get("tokenizer_destination")):
+            from wairu.sessions.headless_compaction import interactive_tokenizer_destination
+
+            if interactive_tokenizer_destination(client, opened["options"]) != destination:
+                raise UnsettledTurn("contract_changed", "The recorded serving tokenizer destination changed")
+        if instructions := opened.get("workspace_instructions"):
+            from wairu.workspace_instructions import instruction_scope
+
+            root, chain = await asyncio.to_thread(instruction_scope, Path.cwd())
+            if (str(root), chain[-1].relative_to(root).as_posix()) != (instructions["root"], instructions["scope"]):
+                raise UnsettledTurn("instruction_scope_changed", "The admitted workspace instruction scope changed")
+        receipts.check_pending(allow_saved_completion=True)
+
+    async def _publish_recorded_reply(self, receipts: CodingReceipts, turn, *, check_charge=None, automatic_title=True):
+        from wairu.sessions.followups import pause_followups
+        from wairu.sessions.participant_inbox import require_participant_input_drained
+        from wairu.sessions.turn_steering import require_steering_drained
+
+        participant_live = bool(receipts.opened.get("participant_guidance", {}).get("live"))
+        if receipts.response_schema and turn.structured_output is None:
+            raise ValueError("The structured turn produced no validated outcome")
+        answer = turn.structured_output or {"response": clean_assistant_text(turn.response_text)}
+        check_completion = await required_check_completion(receipts)
+        check = check_completion.get("required_check")
+        verification = receipts.opened.get("spec_workflow_scope", {}).get("verification_item")
+        spec = await asyncio.to_thread(observe_spec_completion, receipts, check) if check and verification else None
+        edit_completion = (await asyncio.to_thread(required_edit_completion, receipts)
+                           if "required_edit_paths" in receipts.opened else {})
+        incomplete = (turn.tool_stop or turn.output_truncated or required_check_failed(check)
+                      or edit_completion.get("required_edits", {}).get("status") == "missing"
+                      or spec_completion_failed(spec))
+
+        def close_turn(db):
+            if check_charge is not None:
+                check_charge(db)
+            if receipts.steering_enabled:
+                require_steering_drained(db, receipts)
+            if participant_live:
+                require_participant_input_drained(db, receipts)
+            if incomplete:
+                pause_followups(db, receipts.workspace, receipts.parent)
+
+        receipts.sealing_reply = True
+        try:
+            await receipts.add(
+                "turn.closed", "", turn_id=receipts.id, session_id=self.llmcore_session_id, **answer,
+                **({"budget_id": receipts.budget_id} if receipts.budget_id else {}),
+                **check_completion,
+                **edit_completion,
+                **({"spec_verification": spec} if spec is not None else {}),
+                **receipts.question_markers,
+                **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
+                **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
+                **({"output_truncated": True} if turn.output_truncated else {}),
+                **({"truncated_tool_stream": True} if receipts.truncated_tool_stream else {}),
+                before_insert=close_turn if check_charge or receipts.steering_enabled or participant_live or incomplete else None,
+            )
+        finally:
+            receipts.sealing_reply = False
+        for notice in recorded_reply_notices({**receipts.closed, **receipts.checkpoint_status_fields()}):
+            self._recorded_notice(notice)
+        if receipts.planning and (await self._session_plan()).get("turn") == receipts.id:
+            self._recorded_notice("Plan ready for review. Use /plan show to inspect the exact revision.")
+        display_answer = self._recorded_display_answer(receipts.closed)
+        if automatic_title and display_answer and not isinstance(display_answer, _UnavailableReply):
+            self._start_automatic_title(receipts)
+        return display_answer
 
     def _start_automatic_title(self, receipts: CodingReceipts) -> None:
         if self._title_task is not None:
@@ -3143,15 +3227,9 @@ class REPLSession:
                     if receipts.steering_steps:
                         await self._record_delivered_steering(receipts)
                 else:
-                    if scope := receipts.opened.get("swarm_scope"):
-                        if self._swarm is None:
-                            raise UnsettledTurn("contract_changed", "The recorded swarm dispatcher is unavailable")
-                        if not self._swarm.enabled:
-                            capture.callback(self._swarm.set_enabled, False)
-                            await asyncio.to_thread(self._swarm.restore_recorded_scope, scope)
-                        if self._swarm.recorded_scope() != scope:
-                            raise UnsettledTurn("contract_changed", "The recorded swarm grant changed")
-                    response = await self._drive_recorded_turn(receipts, recorder, swarm_retry=swarm_retry)
+                    response = await self._drive_recorded_turn(
+                        receipts, recorder, swarm_retry=swarm_retry, resume_scope=capture,
+                    )
             if response:
                 self._record_turn("assistant", response)
                 if self._ui is not None:
@@ -5385,6 +5463,13 @@ class REPLSession:
             bootstrap = resume.opened.get("llmcore_bootstrap") if resume is not None else None
             if bootstrap is None:
                 bootstrap = {"provider": self.provider, "model": self.model}
+            if self._record_coding_turns and self._requested_session:
+                from wairu.credentials import format_missing_provider_credential
+                from wairu.repl.recovery import missing_terminal_answer_credential
+
+                if requirement := await missing_terminal_answer_credential(self):
+                    self.startup_route_notice = format_missing_provider_credential(requirement)
+                    return
             self._llmcore = await self._build_route_client(bootstrap["provider"], bootstrap["model"])
             logger.info("LLMCore initialized with configuration")
 

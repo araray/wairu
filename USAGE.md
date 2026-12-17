@@ -1569,6 +1569,12 @@ next `/resume-turn` checks for a saved reply first. Use
 `/retry-provider CURSOR --resume` to authorize and reopen in one command.
 The earlier request may already have incurred charges.
 
+AVUI can also finish a retained final answer for a recorded Lite budget turn
+from its local session store and ledger. Reopen the conversation, or use
+`wairu run --resume-turn TURN_ID`. The final answer and its original charge
+can be recovered with the serving key unavailable. A retained proposal
+that still needs tool review stays pending in `/recovery`.
+
 For recorded Darwin, `/recovery pick` opens actions for the displayed
 turn and journal position. **Resume saved turn** uses the saved route and
 reuses any confirmed reply. **Review provider resend** is available when

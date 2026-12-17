@@ -1714,6 +1714,87 @@ main()
         assert turn.closed == result and len(turn.effects) == 1 and turn.steps[1]["spend"]["attempt"] == before["id"]
 
 
+@pytest.mark.parametrize(("pool", "final_reply"), [(False, True), (True, True), (False, False)],
+                         ids=["direct-conversation", "pool-explicit-resume", "pending-edit"])
+def test_avui_recovers_a_retained_reply_with_the_provider_key_removed(tmp_path, monkeypatch, pool, final_reply):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal, UninitializedJournal
+
+    provider, model = ("kimi", "moonshot-v1-8k") if pool else ("deepseek", "deepseek-chat")
+    with guarded_coding(tmp_path, provider, model, pool=pool) as harness:
+        budget = harness.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        route = ["--pool", "review"] if pool else ["--provider", provider, "--model", model]
+        command = ["run", "--engine", "lite", "--record-turns", "--tui-backend", "avui"]
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        workspace = str(tmp_path)
+        cut = tmp_path / "at-settlement-cut"
+        launch = [*harness.exe[:2], CUT_SCRIPT, *harness.exe[3:], *command, *route,
+                  "--budget", budget, "--session", "owner"]
+        cut_name = "before-final-finish" if final_reply else "before-finish"
+        with Peer(launch, {**harness.env, "WAIRU_TEST_CUT": cut_name},
+                  tmp_path, 45, tmp_path / "opening.terminal") as peer:
+            peer.terminal(b"Enter sends")
+            if pool:
+                peer.send(f"/swarm on --route {provider}/{model}\r".encode())
+                peer.terminal(b"Local swarm on.")
+            peer.send(b"Set the fixture answer to one.\r")
+            if final_reply:
+                with selectors.DefaultSelector() as poll:
+                    poll.register(peer.output, selectors.EVENT_READ)
+                    while True:
+                        assert peer.process.poll() is None and time.monotonic() < peer.deadline
+                        if poll.select(timeout=.05):
+                            peer.read("recorded edit approval")
+                        with suppress(UninitializedJournal, FileNotFoundError):
+                            if identities := journal.streams(workspace, "coding"):
+                                turn = CodingReceipts(journal, workspace, identities[0]["id"], parent="owner")
+                                turn.load()
+                                if list(turn.pending_approval_requests()):
+                                    break
+                [approval] = harness.cli("turn", "show", turn.id)["pending_approvals"]
+                harness.cli("turn", "decide", turn.id, approval["request_id"], "allow",
+                            "--session", "owner", "--at", str(approval["sequence"]))
+            while not cut.exists():
+                assert peer.process.poll() is None and time.monotonic() < peer.deadline
+                time.sleep(.02)
+            assert harness.source.read_text() == (harness.updated if final_reply else harness.original)
+            peer.kill()
+
+        [identity] = journal.streams(workspace, "coding")
+        turn = CodingReceipts(journal, workspace, identity["id"], parent="owner")
+        turn.load()
+        if pool:
+            assert turn.opened["swarm_scope"]
+        expected_edits = 1 if final_reply else 0
+        assert turn.inflight == expected_edits and len(turn.effects) == expected_edits
+        winner = harness.cli("budget", "show", budget, "--attempts")["attempts"][-1]
+        assert winner["state"] == "started" and winner["completion_saved"]
+        model_requests = list(harness.requests)
+        harness.env.pop("WAIRU_TEST_LOCAL_KEY")
+        resume = ["--resume-turn", turn.id] if pool else ["--session", "owner", *route]
+        with Peer([*harness.exe, *command, *resume], harness.env, tmp_path, 35,
+                  tmp_path / "recovered.terminal", screen=True) as peer:
+            peer.visible("Updated the fixture." if final_reply else "Turn is pending.")
+            peer.send(b"/quit --after-turn\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        turn.load()
+        assert harness.requests == model_requests and len(turn.effects) == expected_edits
+        after = harness.cli("budget", "show", budget, "--attempts")["attempts"][-1]
+        if not final_reply:
+            assert after == winner and turn.closed is None and turn.inflight == 0
+            assert harness.source.read_text() == harness.original and not turn.requests
+            return
+        assert turn.closed["response"] == "Updated the fixture."
+        assert turn.steps[1]["spend"]["attempt"] == winner["id"] and harness.source.read_text() == harness.updated
+        assert turn.steps[1]["fork_boundary"]["assistant_id"] == turn.steps[1]["assistant_id"]
+        assert after["id"] == winner["id"] and after["state"] == "settled" and not after.get("completion_saved")
+
+
 @pytest.mark.parametrize(("pool", "cut"), [(False, "saved-final"), (False, "settled-final"), (True, "saved-final")])
 def test_headless_guarded_final_reply_can_recover_without_a_provider(tmp_path, pool, cut):
     from wairu.sessions.coding_receipts import CodingReceipts

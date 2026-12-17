@@ -2239,9 +2239,9 @@ async def _run_headless(
 async def _recover_headless_locally(
     receipts, config, provider, model, saved_route, session_id, *, response_schema, recorder, output_format, stream,
 ):
-    from wairu.sessions.headless_answer import has_retained_card_reply, headless_answer_attempt, recover_headless_answer
+    from wairu.sessions.recorded_answer import has_retained_card_reply, recorded_answer_attempt, recover_recorded_answer
 
-    if (attempt := headless_answer_attempt(receipts)) is None:
+    if (attempt := recorded_answer_attempt(receipts)) is None:
         return None
 
     from llmcore.api import LLMCore
@@ -2273,7 +2273,7 @@ async def _recover_headless_locally(
                 f"{provider} before resuming this turn.",
             )
         was_settled = attempt["step"] in receipts.steps
-        recovered = await recover_headless_answer(store, receipts, attempt, session_id,
+        recovered = await recover_recorded_answer(store, receipts, attempt, session_id,
                                                  provider=provider_instance_name(provider), model=model,
                                                  retained_card_reply=retained_card_reply)
         if recovered is None:

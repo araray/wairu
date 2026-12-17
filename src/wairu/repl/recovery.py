@@ -116,8 +116,6 @@ def _review_archive(turn: CodingReceipts | None, *, prompt_required=False):
 async def pending_terminal_answer(session):
     """Find a saved terminal reply when reopening a conversation on its existing route."""
     client = session._llmcore
-    if client is None:
-        return None
     try:
         turn = await asyncio.to_thread(_pending, str(Path.cwd().resolve()), session.session_id)
         if (turn is None or turn.opened["llmcore_session_id"] != session.llmcore_session_id
@@ -125,15 +123,45 @@ async def pending_terminal_answer(session):
                 or turn.session_hook == "session_hook.started" or await asyncio.to_thread(turn.claimed)):
             return None
         if attempt := turn.recoverable_provider_attempt:
-            reply = await read_bound_saved_completion(client, attempt["completion"], session.llmcore_session_id)
-            if reply is None or reply.assistant.tool_calls:
+            from wairu.sessions.recorded_answer import has_retained_card_reply, recorded_answer_attempt
+
+            reply = (
+                await read_bound_saved_completion(client, attempt["completion"], session.llmcore_session_id)
+                if client is not None else None
+            )
+            if reply is not None:
+                if reply.assistant.tool_calls:
+                    return None
+            elif not (recorded_answer_attempt(turn) and await asyncio.to_thread(has_retained_card_reply, turn)):
                 return None
         elif turn.inflight is not None or not turn.steps or turn.steps[max(turn.steps)]["calls"]:
+            return None
+        elif client is None and not turn.budget_id:
             return None
     except (OSError, ValueError, sqlite3.Error):
         return None
     turn.saved_answer_only = True
     return turn
+
+
+async def missing_terminal_answer_credential(session):
+    """Choose local startup if all serving routes for the pending answer need keys."""
+    from wairu.credentials import missing_provider_credential
+    from wairu.sessions.recorded_answer import recorded_answer_attempt
+
+    turn = session._resume_coding_turn
+    if turn is None and session._requested_session and session._record_coding_turns:
+        turn = await asyncio.to_thread(_pending, str(Path.cwd().resolve()), session.session_id)
+    if not turn or not turn.budget_id or turn.managed_budget_route is not None or not recorded_answer_attempt(turn):
+        return None
+    route = turn.opened.get("budget_route", {}).get("instance")
+    instances = [offer["instance"] for offer in turn.pool.offers] if turn.pool else [route]
+
+    def missing():
+        requirements = [missing_provider_credential(session, name) for name in instances if name]
+        return requirements[0] if requirements and all(requirements) else None
+
+    return await asyncio.to_thread(missing)
 
 
 def _checked_review(review: RecoveryReview | None, args: str, command: str, review_command: str) -> RecoveryReview:

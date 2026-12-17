@@ -1,4 +1,4 @@
-"""Recover a completed headless Lite answer using only local evidence."""
+"""Recover a completed recorded Lite answer using local evidence."""
 
 from __future__ import annotations
 
@@ -20,11 +20,11 @@ from wairu.sessions.turn_steering import queued_steering
 from wairu.sessions.turn_usage import capture_model_usage
 
 
-def headless_answer_attempt(turn):
+def recorded_answer_attempt(turn):
     """Return the pinned candidate only when the journal needs no further work."""
-    if (turn is None or not turn.opened or turn.interactive or not turn.step_scoped or turn.paused
+    if (turn is None or not turn.opened or turn.stream_category != "coding" or not turn.step_scoped or turn.paused
             or turn.archived or turn.archive_request or turn.cancelled or turn.closed or turn.context_retry_stop
-            or turn.tool_stall or turn.session_hook == "session_hook.started"):
+            or turn.tool_stall or turn.planning or turn.session_hook == "session_hook.started"):
         return None
     attempt = turn.recoverable_provider_attempt
     if attempt is None:
@@ -48,9 +48,14 @@ def headless_answer_attempt(turn):
     return attempt
 
 
-def _headless_charge(turn, reply, key, provider, model):
+def _recorded_charge(turn, reply, key, provider, model):
     """Bind the saved charge to a recorded route or the original direct instance."""
-    route = turn.headless_budget_route
+    if turn.interactive and (saved_route := turn.opened.get("budget_route")):
+        from wairu.sessions.swarm_routes import MemberRoute
+
+        route = MemberRoute(**saved_route)
+    else:
+        route = turn.headless_budget_route
     if turn.pool is not None or route is not None:
         if turn.pool is None and reply.pool is not None:
             raise UnsettledTurn("budget_unconfirmed", "The saved reply belongs to an unexpected pool")
@@ -106,11 +111,17 @@ def _final_answer(turn, reply):
     return answer, structured
 
 
-async def recover_headless_answer(client, turn, attempt, session_id, *, provider=None, model=None,
+async def recover_recorded_answer(client, turn, attempt, session_id, *, provider=None, model=None,
                                   retained_card_reply=False):
     """Verify and adopt a complete reply without model calls or tool dispatch."""
     if turn.steering_enabled and await asyncio.to_thread(queued_steering, turn):
         return None
+    participant_live = bool(turn.opened.get("participant_guidance", {}).get("live"))
+    if participant_live:
+        from wairu.sessions.participant_inbox import queued_participant_input
+
+        if await asyncio.to_thread(queued_participant_input, turn):
+            return None
     if check_reminder_needed(turn) or (required_edits_report(turn) or {}).get("missing"):
         return None
     step, completion = attempt["step"], attempt["completion"]
@@ -122,7 +133,7 @@ async def recover_headless_answer(client, turn, attempt, session_id, *, provider
         guard = await asyncio.to_thread(ledger.bind, turn.budget_id, turn.budget_owner)
         reply = await recover_bound_card_completion(
             client, turn, completion, guard, pool=turn.pool,
-            verify_reply=lambda saved: _headless_charge(turn, saved, completion["key"], provider, model),
+            verify_reply=lambda saved: _recorded_charge(turn, saved, completion["key"], provider, model),
             adopt_if=lambda saved: _final_answer(turn, saved) is not None,
         )
     final = _final_answer(turn, reply)
@@ -131,7 +142,7 @@ async def recover_headless_answer(client, turn, attempt, session_id, *, provider
     answer, structured = final
     spend, check_charge = None, None
     if completion.get("spend"):
-        spend = _headless_charge(turn, reply, completion["key"], provider, model)
+        spend = _recorded_charge(turn, reply, completion["key"], provider, model)
         check_charge = _charge_verifier(turn, reply, spend)
     elif reply.spend_attempt_id is not None:
         raise UnsettledTurn("budget_unconfirmed", "The saved reply belongs to an unexpected spending attempt")
@@ -148,11 +159,19 @@ async def recover_headless_answer(client, turn, attempt, session_id, *, provider
             finish["stream_finish_reason"] = reply.stream_finish_reason
         elif turn.records_buffered_finish_reason:
             finish["buffered_finish_reason"] = "stop"
+        if turn.interactive:
+            from wairu.sessions.session_forks import capture_fork_boundary
+
+            boundary = await capture_fork_boundary(client, turn.opened, session_id, reply.assistant.id, answer,
+                                                   session=session)
+            if boundary is not None:
+                finish["fork_boundary"] = boundary
         packet = attempt.get("review_notices")
         await turn.add(
             "attempt.reconciled", str(step), step=step, text=answer, calls=[],
             runtime=completion["runtime"], attempt_sequence=attempt["sequence"], assistant_id=reply.assistant.id,
-            history=history_receipt(session.messages)["digest"] if turn.response_schema or turn.steering_enabled else None,
+            history=history_receipt(session.messages)["digest"]
+            if turn.response_schema or turn.steering_enabled or participant_live else None,
             model_usage=capture_model_usage(reply), before_insert=check_charge, **finish,
             **({"spend": spend} if spend is not None else {}),
             **({"review_notice_cursor": notice_tip(packet)} if packet is not None else {}),
