@@ -7,8 +7,8 @@ import hashlib
 import json
 import re
 from base64 import b64decode
-from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager, nullcontext, suppress
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext, suppress
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -60,6 +60,8 @@ _HANDLE = re.compile(r"[0-9a-f]{32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _TERMINAL_JOBS = frozenset(("exited", "cancelled", "timed_out", "failed"))
 _CONVERSATION_STATES = frozenset(("pending", "settled", "archived", "forked", "migrated"))
+_PROVIDER_RETRY_RECEIPT = "turn.provider_retry.receipt"
+_RECEIPT_POLL_SECONDS = 0.25
 
 
 class HostConnectionError(ConnectionError):
@@ -1247,17 +1249,42 @@ class HostClient:
 
     async def authorize_provider_retry(
         self, turn_id: str, *, at: int, http_read_timeout: int | None = None,
+        reconnect: Callable[[], AbstractAsyncContextManager[HostClient]] | None = None,
     ) -> dict[str, Any]:
-        """Authorize one resend at the reviewed cursor without starting a request."""
+        """Authorize one resend. With reconnect, check the exact receipt after a lost reply."""
         options = {} if http_read_timeout is None else {"http_read_timeout": http_read_timeout}
-        return await self.call("turn.provider_retry.authorize", turn_id=turn_id, at=at, **options)
+        try:
+            return await self.call("turn.provider_retry.authorize", turn_id=turn_id, at=at, **options)
+        except HostConnectionError:
+            if reconnect is not None and _PROVIDER_RETRY_RECEIPT in self.hello.get("capabilities", ()):
+                try:
+                    async with asyncio.timeout(self._timeout):
+                        return await self._wait_for_provider_retry_receipt(reconnect, turn_id, at=at, **options)
+                except TimeoutError:
+                    pass
+            raise
+
+    @staticmethod
+    async def _wait_for_provider_retry_receipt(reconnect, turn_id, *, at, http_read_timeout=None):
+        while True:
+            try:
+                async with reconnect() as host:
+                    while True:
+                        try:
+                            return await host.provider_retry_receipt(turn_id, at=at, http_read_timeout=http_read_timeout)
+                        except HostError as exc:
+                            if exc.error["code"] != "not_found":
+                                raise
+                        await asyncio.sleep(_RECEIPT_POLL_SECONDS)
+            except OSError:
+                await asyncio.sleep(_RECEIPT_POLL_SECONDS)
 
     async def provider_retry_receipt(
         self, turn_id: str, *, at: int, http_read_timeout: int | None = None,
     ) -> dict[str, Any]:
         """Read a saved resend authorization at its original review coordinates."""
         options = {} if http_read_timeout is None else {"http_read_timeout": http_read_timeout}
-        return await self.call("turn.provider_retry.receipt", turn_id=turn_id, at=at, **options)
+        return await self.call(_PROVIDER_RETRY_RECEIPT, turn_id=turn_id, at=at, **options)
 
     async def inspect_archive(self, turn_id: str, *, conversation: bool = False) -> dict[str, Any] | None:
         """Read a bounded archive review at the native turn cursor."""

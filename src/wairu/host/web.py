@@ -722,7 +722,10 @@ class BrowserCompanion:
             if not self.can_decide(request, host, _RETRY_AUTHORIZE):
                 raise HostError("forbidden", "The workspace host is read-only")
             if signed:
-                return web.json_response(await host.authorize_provider_retry(turn, at=at, http_read_timeout=seconds))
+                receipt = await host.authorize_provider_retry(
+                    turn, at=at, http_read_timeout=seconds, reconnect=self.attach,
+                )
+                return web.json_response(receipt)
             if _RETRY_RECEIPT in host.hello["capabilities"]:
                 try:
                     receipt = await host.provider_retry_receipt(turn, at=at, http_read_timeout=seconds)

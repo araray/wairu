@@ -291,12 +291,12 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
                 host = [str(entry), "--config", str(profile), "host"]
                 attach = [str(entry), "turn", "attach", turn.id, "--socket", str(endpoint), "--conversation"]
                 with local_host(tmp_path, env["HOME"], endpoint, command=host, env=env):
-                    with Peer(attach, env, tmp_path, 30, tmp_path / "attached-retry.log") as companion:
+                    with Peer(attach, env, tmp_path, 30, tmp_path / "attached-retry.log", screen=True) as companion:
                         companion.terminal(b"watching conversation")
                         companion.send(b"/recovery\r")
                         companion.terminal(f"/retry-provider {at} authorizes".encode())
                         companion.send(f"/retry-provider {at}\r".encode())
-                        companion.terminal(b"Resend authorized")
+                        companion.visible("Resend authorized")
                         turn.load()
                         authorization = turn.pending_provider_retry["sequence"]
                         at = turn.tail
@@ -307,14 +307,14 @@ def test_installed_owner_resends_pinned_tool_feedback_with_a_longer_read_timeout
                         companion.terminal(b"a positive whole number of seconds")
                         assert len(script.requests) == 2
                         companion.send(b"\x7f8\r")
-                        companion.terminal(b"8s read timeout")
+                        companion.visible("8s read timeout")
                         turn.load()
                         assert turn.pending_provider_retry["sequence"] == authorization
                         updated_at = turn.tail
                         companion.send(f"{attempt} 9\r".encode())
                         companion.terminal(b"already has a different read timeout")
                         companion.send(b"\x7f8\r")
-                        companion.terminal(b"8s read timeout")
+                        companion.visible("8s read timeout")
                         turn.load()
                         assert turn.tail == updated_at and len(script.requests) == 2
                         companion.send(b"\x11")

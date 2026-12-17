@@ -5,6 +5,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from hashlib import sha256
 from time import time_ns
 from uuid import uuid4
@@ -1415,10 +1416,14 @@ class TurnObserver:
         turn_id, plain_at, timeout_at = self.provider_retry_review or (None, None, None)
         if at != (timeout_at if http_read_timeout is not None else plain_at):
             raise ValueError("Use /recovery to inspect the exact resend cursor first")
+        connect = partial(attach_host, self.endpoint, workspace=self.workspace)
+        self.status.set_text("Recording resend authorization")
         try:
             # Loading a cold provider profile can take longer than a transcript poll.
-            async with attach_host(self.endpoint, workspace=self.workspace) as control:
-                receipt = await control.authorize_provider_retry(turn_id, at=at, http_read_timeout=http_read_timeout)
+            async with connect() as control:
+                receipt = await control.authorize_provider_retry(
+                    turn_id, at=at, http_read_timeout=http_read_timeout, reconnect=connect,
+                )
         except OSError as exc:
             self.provider_retry_unconfirmed = True
             raise ValueError(_RESEND_REPLY_UNAVAILABLE) from exc

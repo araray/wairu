@@ -3,12 +3,15 @@
 import json
 import sqlite3
 from base64 import b64decode
+from contextlib import asynccontextmanager
 from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, call
 from uuid import uuid4
 
 import pytest
 
+from wairu.host.client import HostClient, HostConnectionError
 from wairu.host.protocol import MAX_FRAME, HostError, serve_stdio
 from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
@@ -31,6 +34,44 @@ def _responses(service, *frames):
 
 
 HELLO = _request("hello", "hello", min_minor=0, max_minor=0)
+
+
+async def test_provider_retry_reconnects_to_read_the_exact_receipt_without_authorizing_again(monkeypatch):
+    turn = uuid4().hex
+    client, successor = HostClient(None, None, 1), HostClient(None, None, 1)
+    client.hello = {"capabilities": ["turn.provider_retry.receipt"]}
+    receipt = {"turn_id": turn, "sequence": 8, "observed_sequence": 7, "http_read_timeout": 8}
+    send = AsyncMock(side_effect=HostConnectionError("Reply lost"))
+    read = AsyncMock(side_effect=[HostError("not_found", "Authorization has not committed"), receipt])
+    monkeypatch.setattr(client, "call", send)
+    monkeypatch.setattr(successor, "call", read)
+
+    @asynccontextmanager
+    async def reconnect():
+        yield successor
+
+    assert await client.authorize_provider_retry(turn, at=8, http_read_timeout=8, reconnect=reconnect) == receipt
+    send.assert_awaited_once_with("turn.provider_retry.authorize", turn_id=turn, at=8, http_read_timeout=8)
+    assert read.await_args_list == [call("turn.provider_retry.receipt", turn_id=turn, at=8, http_read_timeout=8)] * 2
+
+
+async def test_provider_retry_without_a_saved_receipt_remains_unconfirmed(monkeypatch):
+    turn = uuid4().hex
+    client, successor = HostClient(None, None, 0.05), HostClient(None, None, 0.05)
+    client.hello = {"capabilities": ["turn.provider_retry.receipt"]}
+    send = AsyncMock(side_effect=HostConnectionError("Original reply lost"))
+    read = AsyncMock(side_effect=HostError("not_found", "No matching authorization"))
+    monkeypatch.setattr(client, "call", send)
+    monkeypatch.setattr(successor, "call", read)
+
+    @asynccontextmanager
+    async def reconnect():
+        yield successor
+
+    with pytest.raises(HostConnectionError, match="Original reply lost"):
+        await client.authorize_provider_retry(turn, at=7, reconnect=reconnect)
+    send.assert_awaited_once_with("turn.provider_retry.authorize", turn_id=turn, at=7)
+    read.assert_any_await("turn.provider_retry.receipt", turn_id=turn, at=7)
 
 
 @pytest.mark.parametrize("category,finish", [
