@@ -362,11 +362,12 @@ async def _finish_commits(tower, batch, report=None, *, members=None, retry_bloc
 async def _finish_missions(tower, batch, config_path, notify, report=None, *, members=None, retry_blocked=False):
     from wairu.sessions.tower_auto_review import ACTIVE_REVIEW_STATES, run_automatic_review
 
+    if report is None:
+        report = await asyncio.to_thread(batch_status, tower, batch)
+    report = await _recover_mission_results(tower, *report)
     plan, roster = await _finish_commits(tower, batch, report, members=members, retry_blocked=retry_blocked)
     selected = [row for row in roster["members"] if (row.get("auto_commit") or row.get("auto_review"))
                 and (members is None or row["ordinal"] in members)]
-    if selected and await _seal_settled_batch(tower, plan, roster):
-        plan, roster = await asyncio.to_thread(batch_status, tower, batch)
     active = ACTIVE_REVIEW_STATES | {"blocked"} if retry_blocked else ACTIVE_REVIEW_STATES
     reviews = [row["ordinal"] for row in selected if row.get("auto_review", {}).get("state") in active]
     if reviews:
@@ -377,30 +378,39 @@ async def _finish_missions(tower, batch, config_path, notify, report=None, *, me
     return plan, roster
 
 
-def _unclosed_success(roster):
-    return roster["state"] == "open" and all(
-        row["state"] == "completed" and "stop_requested_at" not in row and not row["result"].get("recovery_state")
+def _can_close_completed(roster):
+    return all(
+        row.get("retained_completion") or (
+            row["state"] == "completed" and "stop_requested_at" not in row and not row["result"].get("recovery_state")
+        )
         for row in roster["members"]
     )
 
 
-async def _seal_settled_batch(tower, plan, roster):
-    """Close a fully settled native generation left open by a coordinator exit."""
+async def _recover_mission_results(tower, plan, roster):
+    """Publish saved workers under the original batch lease before Tower follow-up actions."""
+    from wairu.sessions.swarm_offline_settlement import commit_offline_swarm_settlement
     from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 
-    if not _unclosed_success(roster):
-        return False
+    if roster["state"] != "open" or "dispatch_paused_at" in roster or not (
+        any(row.get("retained_completion") for row in roster["members"]) or _can_close_completed(roster)
+    ):
+        return plan, roster
     receipt = SwarmReceipts(tower.journal, plan["workspace"], roster["session_id"], roster["batch_id"])
     try:
         with receipt.claim():
             current = await asyncio.to_thread(read_swarm, tower.journal, receipt.workspace, receipt.id)
-            if current["generation"] != roster["generation"] or not _unclosed_success(current):
-                return False
-            receipt.generation, receipt.tail = current["generation"], current["through_seq"]
-            await receipt.record("close", "batch.closed", {"state": "completed"})
+            if current["generation"] != roster["generation"]:
+                raise ValueError(f"Stale generation {roster['generation']}. This Tower batch is on generation {current['generation']}")
+            if current["state"] == "open" and "dispatch_paused_at" not in current:
+                saved = [row for row in current["members"] if row.get("retained_completion")]
+                state = "completed" if _can_close_completed(current) else "open"
+                if saved or state == "completed":
+                    receipt.generation, receipt.tail = current["generation"], current["through_seq"]
+                    await tower.journal.run_write(commit_offline_swarm_settlement, receipt, state, saved, tower_plan=plan)
     except CoordinatorBusy:
-        return False
-    return True
+        return plan, roster
+    return await asyncio.to_thread(batch_status, tower, receipt.id)
 
 
 async def launch(tower, path, digest, config_path, notify=None):
@@ -459,19 +469,27 @@ async def resume(tower, batch, generation, members, retry_unknown, config_path, 
         raise ValueError(f"Resume this Tower launch from {plan['workspace']}")
     if roster["generation"] != generation:
         raise ValueError(f"Stale generation {generation}. This Tower batch is on generation {roster['generation']}")
-    settled = {row["ordinal"] for row in roster["members"] if (row.get("auto_commit") or row.get("auto_review"))
+    if members is not None and (len(set(members)) != len(members)
+                                or any(type(member) is not int or not 1 <= member <= len(roster["members"]) for member in members)):
+        raise ValueError("Select each existing Tower member ordinal at most once")
+    plan, roster = await _recover_mission_results(tower, plan, roster)
+    if any(row.get("retained_completion") for row in roster["members"]):
+        if "dispatch_paused_at" in roster:
+            raise ValueError(f"Dispatch is paused. Use /swarm continue {batch} --generation {generation} before recovery.")
+        raise ValueError("Another Tower coordinator is publishing saved results. Inspect the batch before resuming.")
+    settled = {row["ordinal"] for row in roster["members"] if row["state"] == "completed"
                and (members is None or row["ordinal"] in members)}
     if settled:
         remaining = None if members is None else [member for member in members if member not in settled]
-        if members is not None and (len(set(members)) != len(members)
-                                    or any(type(member) is not int or member < 1 for member in members)):
-            raise ValueError("Select each positive member ordinal at most once")
         if remaining:
             select_retry_members(roster, remaining, retry_unknown)
         recovered = await _finish_missions(tower, batch, config_path, notify, (plan, roster), members=settled, retry_blocked=True)
-        if remaining == [] or (remaining is None and not any(retry_candidate(row) for row in roster["members"])):
+        if remaining == [] or (remaining is None and not any(retry_candidate(row) for row in recovered[1]["members"])):
             return recovered
         members = remaining
+        plan, roster = recovered
+    if "dispatch_paused_at" in roster:
+        raise ValueError(f"Dispatch is paused. Use /swarm continue {batch} --generation {generation} before recovery.")
     if notify is not None:
         notify(f"Resuming Tower batch {batch}")
 

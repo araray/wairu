@@ -30,7 +30,7 @@ def keeps_member_completions(manifest):
     operator = manifest.get("operator_submission")
     parent = manifest.get("parent_effect")
     if not parent:
-        return bool(operator and not operator.get("tower"))
+        return bool(operator)
     if operator or not isinstance(parent, dict):
         return False
     return (

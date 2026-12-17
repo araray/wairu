@@ -13,6 +13,7 @@ from wairu.sessions.swarm_control import dispatch_hold_in, ensure_dispatch_contr
 from wairu.sessions.swarm_parent import require_parent_effect
 from wairu.sessions.swarm_retry import supersede_queued_retries
 from wairu.sessions.swarm_scheduling import RouteScheduler
+from wairu.sessions.swarm_submissions import operator_admission
 from wairu.sessions.swarm_timeline import (
     replay_worker_turn,
     require_worker_result_admission,
@@ -80,7 +81,7 @@ def _stopped_member_result(db, receipt, manifest, starts, member):
             "recovered_context_stop": {"turn_id": turn.id, "sequence": stop["sequence"]}}
 
 
-def commit_offline_swarm_settlement(receipt, state, members, *, parent_effect=None):
+def commit_offline_swarm_settlement(receipt, state, members, *, parent_effect=None, tower_plan=None):
     """Publish proved results and optionally close the original generation in one transaction."""
     journal, batch, generation = receipt.journal, receipt.id, receipt.generation
     with journal.write_receipts() as db:
@@ -88,7 +89,13 @@ def commit_offline_swarm_settlement(receipt, state, members, *, parent_effect=No
         tail = roster[-1]
         if tail["sequence"] != receipt.tail or tail["generation"] != generation or tail["kind"] == "batch.closed":
             raise JournalConflict("The reviewed roster has changed")
-        if parent_effect is not None:
+        tower = manifest.get("operator_submission", {}).get("tower")
+        if tower is not None or tower_plan is not None:
+            if (tower_plan is None or tower != tower_plan or manifest.get("parent_effect") or parent_effect is not None
+                    or any(not member.get("retained_completion") for member in members)):
+                raise JournalConflict("Recover these saved workers through their original Tower roster")
+            operator_admission(manifest, receipt.workspace)
+        elif parent_effect is not None:
             if (state != "open" or manifest.get("parent_effect") != parent_effect
                     or not keeps_member_completions(manifest)
                     or any(not member.get("retained_completion") for member in members)):

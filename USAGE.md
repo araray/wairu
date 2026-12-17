@@ -12298,10 +12298,16 @@ revisions inherit the approved setting. The resulting commit goes through the
 same review, verification and acceptance as a manual commit.
 
 `/tower batch` and `/tower graph` show the commit or the reason it is blocked.
+If the coordinator exits after a worker finishes, `/tower batch` identifies
+the result awaiting publication.
 After a restart, repeating the original launch or plan run, or using
 `/tower resume BATCH --generation G --member N`, can finish publication from
-the saved result. Recovering a commit for a finished member uses no new model
-requests. Correct an index or checkout conflict before retrying.
+the saved result. The selected finished member keeps its original result,
+generation and usage. Publishing that result and its approved commit takes
+no new model requests. A queued sibling needs its own continuation, and any
+model-based review uses its separately approved route and budget. If dispatch
+is paused, clear the hold with `/swarm continue BATCH --generation G` before
+recovering the saved result. Correct an index or checkout conflict before retrying.
 
 #### Follow a Tower mission timeline
 

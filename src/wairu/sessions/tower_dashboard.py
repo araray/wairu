@@ -69,6 +69,8 @@ def _batch(tower, record, budgets):
             action = f"wairu swarm status {successor.partition('/')[0]}"
         elif open_batch and running and state in {"queued", "started"}:
             action = f"/tower stop {address} {roster['generation']}"
+        elif worker.get("retained_completion") and "dispatch_paused_at" not in roster:
+            action = f"/tower resume {identifier} --generation {roster['generation']} --member {ordinal}"
         elif ((not running and retry_candidate(worker)) or (commit and commit["state"] != "committed")
               or (review and review["state"] in ACTIVE_REVIEW_STATES | {"blocked"})):
             action = f"/tower resume {identifier} --generation {roster['generation']} --member {ordinal}"
@@ -83,7 +85,8 @@ def _batch(tower, record, budgets):
             action = None
         inbox.update(message["state"] for message in worker.get("messages", ()))
         members.append({"id": mission["id"], "kind": kind, "ordinal": ordinal, "state": state, "route": mission["route"],
-                        "action": action, **({"commit": commit} if commit else {}), **({"review": review} if review else {})})
+                        "action": action, **({"commit": commit} if commit else {}), **({"review": review} if review else {}),
+                        **({"retained_completion": True} if worker.get("retained_completion") else {})})
     key = workspace, budget
     if key not in budgets:
         try:
@@ -112,7 +115,8 @@ def batch_detail(batch):
         lines.append(f"Wave {wave['number']} · /tower graph {wave['plan']}")
     lines.extend((*batch_totals(batch), f"/tower batch {identifier}", f"/tower timeline {identifier}", ""))
     for member in batch["members"]:
-        lines.append(f"{member['ordinal']}. {member['id']} · {member['kind']} · {member['state']} · {member['route']}")
+        state = "result saved, awaiting publication" if member.get("retained_completion") else member["state"]
+        lines.append(f"{member['ordinal']}. {member['id']} · {member['kind']} · {state} · {member['route']}")
         if commit := member.get("commit"):
             lines.append(f"   {describe_commit(commit)}")
         if review := member.get("review"):

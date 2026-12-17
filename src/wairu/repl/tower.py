@@ -258,7 +258,9 @@ def _batch(plan, roster):
         if state == "enabled" and roster["state"] == "open":
             lines.append(f"/tower revoke-peers {roster['batch_id']} {roster['generation']}")
     for mission, worker in zip(plan["missions"], roster["members"], strict=True):
-        lines.append(f"{worker['ordinal']}. {mission['id']} · {worker['state']} · {mission['route']}")
+        retained = worker.get("retained_completion")
+        state = "result saved, awaiting publication" if retained else worker["state"]
+        lines.append(f"{worker['ordinal']}. {mission['id']} · {state} · {mission['route']}")
         result = worker.get("result", {})
         commit = worker.get("auto_commit")
         review = worker.get("auto_review")
@@ -272,7 +274,7 @@ def _batch(plan, roster):
             lines.append(f"  {describe_review(review)}")
             if review.get("recommendation") == "approve":
                 lines.append(f"  /tower land {worker['worktree']['assignment']}")
-        if ((commit and commit["state"] != "committed")
+        if ((retained and "dispatch_paused_at" not in roster) or (commit and commit["state"] != "committed")
                 or (review and review["state"] in ACTIVE_REVIEW_STATES | {"blocked"})):
             lines.append(f"  /tower resume {roster['batch_id']} --generation {roster['generation']} --member {worker['ordinal']}")
         if detail := result.get("error") or result.get("summary"):

@@ -293,6 +293,8 @@ def _view(tower, identifier, events, *, historical_landings=False):
                 worker = revision["members"][current_member - 1]
                 row.update(batch=current_batch, member=current_member, revised_from=batch)
             row["state"] = worker["state"]
+            if worker.get("retained_completion"):
+                row["retained_completion"] = True
             if row.get("auto_rebase") and "stop_requested_at" in worker:
                 row["stopped"] = True
             if commit := worker.get("auto_commit"):
@@ -693,7 +695,7 @@ async def _run_plan(tower, identifier, config_path, notify, watch):
         pending = {}
         for row in view["missions"]:
             review = row.get("review", {})
-            if "proof" not in row and (row.get("commit", {}).get("state") in commit_states
+            if "proof" not in row and (row.get("retained_completion") or row.get("commit", {}).get("state") in commit_states
                                        or (review.get("state") in review_states
                                            and (not row.get("rebase") or review.get("handoff")))):
                 pending.setdefault(row["batch"], set()).add(row["member"])
