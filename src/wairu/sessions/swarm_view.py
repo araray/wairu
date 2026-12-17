@@ -840,7 +840,8 @@ def swarm_batch_report(action: str, arguments: str, *, conversation: str | None 
             state = "result settlement pending" if pending else member["state"]
             rows.append(f"Member {member['ordinal']} · {state}{detail}")
         rows.append(f"Use /swarm result {batch} MEMBER to read a saved result.")
-        if any(retry_candidate(member) or settled_missing_edit(member) or settled_tool_rejection(member)
+        if any(member.get("retained_completion") or retry_candidate(member) or settled_missing_edit(member)
+               or settled_tool_rejection(member)
                for member in roster["members"]):
             rows.append(f"Use /swarm recovery {batch} to inspect recovery options.")
         return clip_swarm_text("\n".join(rows), 16_384)

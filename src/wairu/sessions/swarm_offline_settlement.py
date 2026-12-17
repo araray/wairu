@@ -5,10 +5,12 @@ from wairu.sessions.context_retry_evidence import format_context_retry_stop, sav
 from wairu.sessions.journal import JournalConflict
 from wairu.sessions.swarm_completed_members import (
     discard_member_completions_in,
+    is_foreground_swarm_effect,
     retained_member_body_in,
     validate_member_result_in,
 )
 from wairu.sessions.swarm_control import dispatch_hold_in, ensure_dispatch_control, member_stops_in
+from wairu.sessions.swarm_parent import require_parent_effect
 from wairu.sessions.swarm_retry import supersede_queued_retries
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_timeline import (
@@ -78,7 +80,7 @@ def _stopped_member_result(db, receipt, manifest, starts, member):
             "recovered_context_stop": {"turn_id": turn.id, "sequence": stop["sequence"]}}
 
 
-def commit_offline_swarm_settlement(receipt, state, members):
+def commit_offline_swarm_settlement(receipt, state, members, *, parent_effect=None):
     """Publish proved results and optionally close the original generation in one transaction."""
     journal, batch, generation = receipt.journal, receipt.id, receipt.generation
     with journal.write_receipts() as db:
@@ -86,6 +88,14 @@ def commit_offline_swarm_settlement(receipt, state, members):
         tail = roster[-1]
         if tail["sequence"] != receipt.tail or tail["generation"] != generation or tail["kind"] == "batch.closed":
             raise JournalConflict("The reviewed roster has changed")
+        if parent_effect is not None:
+            if (state != "open" or not is_foreground_swarm_effect(parent_effect)
+                    or manifest.get("parent_effect") != parent_effect or manifest.get("operator_submission")
+                    or any(not member.get("retained_completion") for member in members)):
+                raise JournalConflict("These saved workers do not belong to the recorded parent effect")
+            require_parent_effect(db, receipt, parent_effect)
+        elif manifest.get("parent_effect"):
+            raise JournalConflict("Recover these saved workers through their original parent")
         ensure_dispatch_control(db)
         if dispatch_hold_in(db, batch) is not None:
             raise JournalConflict("The swarm dispatch hold changed. Inspect swarm recovery before settling.")
@@ -94,6 +104,7 @@ def commit_offline_swarm_settlement(receipt, state, members):
             raise JournalConflict("A stopped worker has a newer owner decision")
         scope = {"stream": batch, "workspace": receipt.workspace, "parent": receipt.parent, "category": receipt.category}
         cursor = receipt.tail
+        published = []
         for member in members:
             ordinal = member["ordinal"]
             if member.get("retained_completion"):
@@ -105,8 +116,9 @@ def commit_offline_swarm_settlement(receipt, state, members):
             cursor = journal.append_in_transaction(db, **scope, expected_tail=cursor, command=f"{generation}:result-{ordinal}",
                                                    kind="member.result", body=body)
             discard_member_completions_in(db, batch, generation, ordinal)
+            published.append((cursor, body))
         if state == "open":
-            return
+            return published
         if manifest.get("route_schedule") == 1:
             RouteScheduler(journal, receipt.workspace).start_generation_in(db, batch, generation, recover_existing=True)
         supersede_queued_retries(db, batch)

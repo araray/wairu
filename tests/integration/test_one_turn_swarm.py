@@ -70,7 +70,7 @@ next_main()
 
 
 @pytest.mark.parametrize("profile", [
-    "buffered", "open", "sealed", "unseen-seal", "guarded", "pool", "denied", "deadline", "configured",
+    "buffered", "open", "sealed", "unseen-seal", "guarded", "pool", "denied", "deadline", "retained-parent", "configured",
 ])
 def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, profile):
     from tests.integration.test_recorded_swarm_parent import FAULT_HOST
@@ -117,14 +117,28 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
 
             return slow_worker
 
-    if profile == "deadline":
-        from replacement_swarm_recovery import InterruptedSwarm
+    if profile in {"deadline", "retained-parent"}:
+        from replacement_swarm_recovery import ALPHA, InterruptedSwarm
 
-        script = InterruptedSwarm("wairu", 45)
+        class InterruptedHeadlessSwarm(InterruptedSwarm):
+            def answer_worker(self, path, messages, advertised):
+                answer = super().answer_worker(path, messages, advertised)
+                if profile != "retained-parent" or path != ALPHA or not isinstance(answer, str):
+                    return answer
+
+                def finish_before_publication_cut():
+                    if not self.ready.wait(12):
+                        raise ValueError("The interrupted siblings did not send their pending requests")
+                    return answer
+
+                return finish_before_publication_cut
+
+        script = InterruptedHeadlessSwarm("wairu", 45)
     else:
         script = HeadlessSwarm("wairu", 45, "fresh")
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         if profile == "configured":
             with Path(flags[1]).open("a") as config:
                 config.write(
@@ -162,7 +176,7 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
             assert code == expected and not expired, (stdout, stderr, script.failures)
             return [json.loads(line) for line in stdout.splitlines()]
 
-        cut = profile if profile in ("open", "sealed", "unseen-seal") else None
+        cut = profile if profile in ("open", "sealed", "unseen-seal", "retained-parent") else None
         if cut:
             env["WAIRU_SWARM_TEST_CUT"] = profile
             frames = run(sys.executable, ["-c", FAULT_HOST, *start], -signal.SIGKILL)
@@ -200,18 +214,43 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
             )
 
         original = observations(frames, replayed=False)
-        if profile == "deadline":
+        if profile in {"deadline", "retained-parent"}:
             from wairu.sessions.swarm_view import format_swarm_progress, project_swarm_view, read_swarm_roster
             from wairu.sessions.swarm_watch import format_swarm_watch
 
-            assert frames[-1]["status"] == "unsettled" and frames[-1]["state"] == "swarm_pending"
             assert not any(row["type"] == "tool.settled" and row["name"] == "agent_swarm" for row in frames)
-            [closed] = [row for row in original if row["type"] == "swarm.batch.closed"]
-            assert closed["state"] == "timed_out" and closed["generation"] == 1
             before = read_swarm(journal, str(workspace), batch, include_result_sequences=True)
+            if profile == "retained-parent":
+                assert before["state"] == "open" and before["generation"] == 1
+                assert before["members"][0]["retained_completion"] and "result" not in before["members"][0]
+                [pending] = run(entry, ["swarm", "watch", batch, "--once", "--json", "--member", "1"])
+                assert pending["members"] == [{"member": 1, "generation": 1, "state": "started", "retained_completion": True}]
+                assert "result saved, awaiting publication" in format_swarm_watch(pending)
+                cursor = before["through_seq"]
+                with journal.transaction() as db:
+                    saved, = db.execute("SELECT payload FROM swarm_completed_members WHERE batch=?", (batch,))
+                    exact = json.loads(saved["payload"])["result"]
+                [choice] = read_swarm_recovery(journal, str(workspace), batch)["choices"]
+                assert choice["action"] == "settle_parent" and choice["members"] == [1]
+                _, *settle = shlex.split(choice["command"])
+                stale = [*settle[:-1], str(cursor - 1)]
+                run(entry, stale, expected=2)
+                assert read_swarm(journal, str(workspace), batch)["through_seq"] == cursor
+                [settled] = run(entry, settle)
+                assert settled["state"] == "open" and settled["through_seq"] == cursor + 1
+                assert settled["members"][0]["result"] == exact
+                assert run(entry, settle) == [settled]
+                [receipt] = journal.events(str(workspace), "swarm", batch, after=cursor, limit=1)
+                assert receipt["body"]["retained_completion"]["settled_from"] == cursor
+                before = read_swarm(journal, str(workspace), batch, include_result_sequences=True)
+            else:
+                assert frames[-1]["status"] == "unsettled" and frames[-1]["state"] == "swarm_pending"
+                [closed] = [row for row in original if row["type"] == "swarm.batch.closed"]
+                assert closed["state"] == "timed_out" and closed["generation"] == 1
             assert not before.get("coding_result_sealed")
             assert [row["state"] for row in before["members"]] == ["completed", "started", "started"]
-            assert format_swarm_progress(before) == "Swarm · 1/3 completed · generation deadline reached · 2 unconfirmed"
+            if profile == "deadline":
+                assert format_swarm_progress(before) == "Swarm · 1/3 completed · generation deadline reached · 2 unconfirmed"
             [snapshot] = run(entry, [*flags[:2], "swarm", "watch", batch, "--once", "--json"])
             assert not snapshot["coordinator_active"] and snapshot["observation"] == "historical"
             assert "activity" not in snapshot["members"][0]
@@ -235,7 +274,8 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
                 assert saved["call_id"] not in json.dumps(observed)
             assert all(secret not in json.dumps(snapshot) for secret in (*ITEMS, *ITEMS.values()))
             watch = format_swarm_watch(snapshot)
-            assert "timed_out · coordinator idle" in watch and watch.count("result unconfirmed") == 2
+            expected_state = "open" if profile == "retained-parent" else "timed_out"
+            assert f"{expected_state} · coordinator idle" in watch and watch.count("result unconfirmed") == 2
             assert watch.count("Last observed · Provider request") == 2
             assert watch.count("1/1 preceding tool results recorded") == 2
             graph = project_swarm_view(batch, read_swarm_roster(journal, str(workspace), batch))

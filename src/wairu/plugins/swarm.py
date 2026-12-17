@@ -26,6 +26,7 @@ from wairu.sessions.journal import CoordinatorBusy, SessionJournal, contract_dig
 from wairu.sessions.spending import BudgetLedger, format_usd, prepare_managed_coding_quote
 from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message
 from wairu.sessions.swarm_broadcast import broadcast_message
+from wairu.sessions.swarm_completed_members import keeps_member_completions
 from wairu.sessions.swarm_continuations import (
     continuation_records,
     continued_source_pins,
@@ -2365,6 +2366,10 @@ class LocalSwarm:
                     version = SWARM_SCOPED_ROLES_VERSION
                 else:
                     version = SWARM_POOL_VERSION if pooled else 4 if role_manifest else 3 if sources else 2 if routes else 1
+                submission = {
+                    **({"parent_effect": _parent_effect} if _parent_effect else {}),
+                    **({"operator_submission": _operator_submission.record()} if _operator_submission else {}),
+                }
                 launch_manifest = {
                     **role_manifest, **preset_admission,
                     **({"member_memory": member_memory_pins} if member_memory_pins else {}),
@@ -2406,8 +2411,7 @@ class LocalSwarm:
                         **({"peer_wake_tools": wake_tools} if wake_tools else {}),
                         **({"wake_request": _wake_request} if _wake_request else {}),
                         **({"wake_ancestry": wake_scope} if wake_scope else {}),
-                        **({"parent_effect": _parent_effect} if _parent_effect else {}),
-                        **({"operator_submission": _operator_submission.record()} if _operator_submission else {}),
+                        **submission,
                         **({"model_comparison": True} if compare_models else {}),
                         **({"member_required_reads": required_reads} if required_reads else {}),
                         **({"member_required_findings": member_required_findings}
@@ -2487,7 +2491,7 @@ class LocalSwarm:
                     workflow_review=workflow_review,
                     guarded_wake=bool(guarded and _wake_request),
                     recorded_parent=_parent_effect is not None,
-                    retain_completions=bool(_operator_submission and not tower_launch and _parent_effect is None),
+                    retain_completions=keeps_member_completions(submission),
                     checkouts=checkout_mounts,
                     worktree_scope=worktree_scope,
                     worktree_system=worktree_manifest.get("worktree_system"),
@@ -2964,8 +2968,8 @@ class LocalSwarm:
                     task_board=task_board,
                     guarded_wake=guarded_wake,
                     recorded_parent=parent_effect is not None,
-                    retain_completions=bool(manifest.get("operator_submission") and parent_effect is None
-                                            and not manifest["operator_submission"].get("tower")),
+                    retain_completions=(keeps_member_completions(manifest)
+                                        and (parent_effect is not None or not manifest.get("parent_effect"))),
                     workflow_review=workflow_review,
                     tower_plan=manifest.get("operator_submission", {}).get("tower"),
                     tower_completed=_tower_completed,

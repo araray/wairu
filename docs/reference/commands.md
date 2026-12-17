@@ -323,6 +323,7 @@ to that database revision.
 | `swarm research-findings BATCH_ID` | List archived findings recorded by this swarm and their Council selectors |
 | `swarm result BATCH_ID MEMBER` | Read one page of a worker's saved result and show its journal receipt |
 | `swarm resume BATCH_ID --generation GENERATION` | Recover a manifest-submitted batch from its saved route, role and reader scope |
+| `swarm resume BATCH_ID --generation GENERATION --settle --at SEQUENCE` | Publish finished standalone or recorded-turn workers from saved results without starting a model client |
 | `swarm retry-status REQUEST_ID --parent PARENT` | Read the disposition of a retry request in this parent session |
 | `swarm revoke-peer-group GROUP --parent PARENT` | Revoke future cross-batch sends by members of a local peer group |
 | `swarm revoke-peer-wake GROUP GRANT --parent PARENT` | Revoke a single grant and block its pending native wake requests |

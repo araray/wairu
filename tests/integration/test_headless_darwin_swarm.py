@@ -18,7 +18,7 @@ from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_receipts import read_swarm
 
 
-@pytest.mark.parametrize("boundary", ["parent", "partial", "seal", "stream-seal", "denied"])
+@pytest.mark.parametrize("boundary", ["parent", "partial", "retained", "seal", "stream-seal", "denied"])
 def test_headless_darwin_recovers_its_original_swarm(tmp_path, boundary):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -81,8 +81,16 @@ import asyncio
 from pathlib import Path
 from wairu.cli.main import main
 from wairu.sessions.journal import JournalWriter
+from wairu.sessions.swarm_receipts import SwarmReceipts
 
 write = JournalWriter.record
+record_swarm = SwarmReceipts.record
+
+async def publish(self, command, kind, body, **kwargs):
+    if {boundary!r} == 'retained' and kind == 'member.result' and body['ordinal'] == 1:
+        Path({str(barrier)!r}).touch()
+        await asyncio.Event().wait()
+    return await record_swarm(self, command, kind, body, **kwargs)
 
 async def checkpoint(self, command, kind, body, **kwargs):
     sequence = await write(self, command, kind, body, **kwargs)
@@ -95,6 +103,7 @@ async def checkpoint(self, command, kind, body, **kwargs):
     return sequence
 
 JournalWriter.record = checkpoint
+SwarmReceipts.record = publish
 main()
 """]
     with replacement.serve(provider) as endpoint:
@@ -123,10 +132,10 @@ main()
         if boundary == "stream-seal":
             args.extend(("--trace-file", str(tmp_path / "trace.jsonl"), "--trace-workers"))
         turn = cut(workspace, env, profile, args, barrier.is_file, cli=launcher, timeout=120)
-        assert list(entered.values()) == {"parent": [0, 0], "partial": [2, 0],
+        assert list(entered.values()) == {"parent": [0, 0], "partial": [2, 0], "retained": [2, 0],
                                           "seal": [2, 2], "stream-seal": [2, 2]}[boundary]
         status = json.loads(run("turn", "recovery", turn, "--json").stdout)
-        expected = {"parent": "recover_swarm", "partial": "review_swarm"}
+        expected = {"parent": "recover_swarm", "partial": "review_swarm", "retained": "review_swarm"}
         assert status["recovery"]["kind"] == expected.get(boundary, "resume")
         resume = ["--resume-turn", turn, "--output-format", "json"]
         batch = status["swarm_batch"]
@@ -142,9 +151,19 @@ main()
             finally:
                 profile.write_bytes(original_profile)
             resume.extend(("--swarm-retry", batch))
-        if boundary == "partial":
+        if boundary in {"partial", "retained"}:
             report = json.loads(run("swarm", "recovery", batch).stdout)
             assert report["parent_turn"] == turn and report["parent_surface"] == "headless"
+            if boundary == "retained":
+                [saved_worker] = report["choices"]
+                assert saved_worker["action"] == "settle_parent" and saved_worker["members"] == [1]
+                result = run(*shlex.split(saved_worker["command"])[1:])
+                assert result.returncode == 0, result.stderr
+                roster = json.loads(result.stdout)
+                assert roster["state"] == "open" and roster["generation"] == 1
+                assert roster["members"][0]["result"]["summary"] == f"Verified {files['alpha.txt']}"
+                assert len(provider.requests) == calls
+                report = json.loads(run("swarm", "recovery", batch).stdout)
             [choice] = [row for row in report["choices"] if row["action"] == "resume" and not row["retry_unknown"]]
             assert choice["members"] == [2]
             reviewed = shlex.split(choice["command"])

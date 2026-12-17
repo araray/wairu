@@ -449,6 +449,13 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 "action": "settle", "members": recover_members, "retry_unknown": False,
                 "command": operator_settlement_command(batch, generation, cursor, repl=operator_conversation is not None),
             })
+        if parent_turn and not selected and (saved := [
+            member["ordinal"] for member in roster["members"] if member.get("retained_completion")
+        ]):
+            choices.insert(0, {
+                "action": "settle_parent", "members": saved, "retry_unknown": False,
+                "command": operator_settlement_command(batch, generation, cursor),
+            })
 
         def command_for(ordinals, fresh, unknown):
             if headless_parent:
@@ -501,7 +508,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 choices.insert(0, {"action": "resume_admission", "members": admitted,
                                    "command": f"{'wairu-next' if headless_parent else 'wairu run'} --resume-turn {parent_turn}"})
     if any(member.get("retained_completion") for member in roster["members"]):
-        choices = [choice for choice in choices if choice["action"] not in {"resume", "restart", "mixed"}]
+        choices = [choice for choice in choices if choice["action"] not in {"resume", "restart", "mixed", "resume_admission"}]
     return {
         "schema": "wairu.swarm.recovery.v1", "batch_id": batch, "session_id": owner, "generation": generation,
         "through_seq": cursor, "blockers": blockers, "workers": workers,
@@ -554,6 +561,9 @@ def format_swarm_recovery(report: dict) -> str:
             lines.append("Continue the generation already admitted by the original coding turn.")
         elif choice["action"] == "settle":
             lines.append("Close this generation from its saved results without starting a model client.")
+        elif choice["action"] == "settle_parent":
+            lines.append("Publish the finished workers to their original turn without starting a model client."
+                         " Refresh recovery to continue unfinished work.")
         elif choice["action"] == "follow":
             lines.append("Replace <instruction> with a quoted instruction for the saved worker.")
         elif choice["action"] == "recover_draft":

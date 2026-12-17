@@ -1,4 +1,4 @@
-"""Keep final standalone worker deliveries until the coordinator publishes them."""
+"""Keep final worker deliveries until the coordinator publishes them."""
 
 import json
 
@@ -18,7 +18,20 @@ _TABLE = "swarm_completed_members"
 
 
 class RetainedSwarmResults(JournalConflict):
-    """A standalone generation has results that can still be published."""
+    """A generation has results that can still be published."""
+
+
+def is_foreground_swarm_effect(effect):
+    return (isinstance(effect, dict) and isinstance(effect.get("turn"), str)
+            and not {"goal", "workflow", "root_batch"}.intersection(effect))
+
+
+def keeps_member_completions(manifest):
+    operator = manifest.get("operator_submission")
+    parent = manifest.get("parent_effect")
+    if parent:
+        return not operator and is_foreground_swarm_effect(parent)
+    return bool(operator and not operator.get("tower"))
 
 
 def _has_completions(db):
@@ -47,12 +60,11 @@ def retain_completed_member_in(db, receipt, body):
             raise JournalConflict("The worker already published a different result")
         return
     manifest, start = json.loads(row["opening"]), json.loads(row["body"])
-    operator = manifest.get("operator_submission")
-    if (not operator or operator.get("tower") or manifest.get("parent_effect")
+    if (not keeps_member_completions(manifest)
             or row["last_kind"] == "batch.closed" or json.loads(row["admission"])["generation"] != generation
             or start["ordinal"] != ordinal or start["generation"] != generation
             or type(start.get("stream_origin")) is not int):
-        raise JournalConflict("The completed worker is outside the active standalone Swarm generation")
+        raise JournalConflict("The completed worker is outside the active Swarm generation")
     db.execute("""CREATE TABLE IF NOT EXISTS swarm_completed_members (
         batch TEXT NOT NULL REFERENCES streams(id), generation INTEGER NOT NULL, ordinal INTEGER NOT NULL,
         start_seq INTEGER NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL,

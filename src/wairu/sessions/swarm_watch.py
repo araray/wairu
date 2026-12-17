@@ -334,10 +334,10 @@ def observe_swarm_workers(journal, workspace, roster, *, members=()):
             ordinal = member["ordinal"]
             if members and ordinal not in members:
                 continue
-            historical = not open_batch or member.get("generation", 1) != roster["generation"]
+            historical = not active or member.get("generation", 1) != roster["generation"]
             worker, activity = None, None
             if "stream_origin" in member:
-                visible = member["state"] in {"started", "stop_unconfirmed"} and (
+                visible = not member.get("retained_completion") and member["state"] in {"started", "stop_unconfirmed"} and (
                     historical or (member["state"] == "started" and not _stopped(db, batch, ordinal, roster["generation"]))
                 )
                 needs_proofs = member.get("required_reads") and not (member.get("result") or {}).get("read_evidence")
@@ -372,7 +372,7 @@ def observe_swarm_workers(journal, workspace, roster, *, members=()):
     if not result["coordinator_active"]:
         for coverage in result.get("read_coverage", {}).values():
             coverage["awaiting_confirmation"] = 0
-    if not open_batch and result["workers"]:
+    if not result["coordinator_active"] and result["workers"]:
         result["observation"] = "historical"
     return result
 
@@ -393,6 +393,8 @@ def swarm_watch_snapshot(journal, workspace, batch, members=()):
         if members and ordinal not in members:
             continue
         row = {"member": ordinal, "generation": member.get("generation", 1), "state": member["state"]}
+        if member.get("retained_completion"):
+            row["retained_completion"] = True
         if wait := member.get("budget_wait"):
             row["budget_wait"] = wait
         if (member.get("result") or {}).get("output_truncated") is True:
@@ -603,7 +605,10 @@ def format_swarm_watch(snapshot):
             label += " · " + format_read_coverage(coverage)
         if findings := member.get("finding_progress"):
             label += " · " + format_finding_progress(findings)
-        if member["state"] == "started" and snapshot["state"] != "open" and not (waiting or member.get("deadline_scope")):
+        if member.get("retained_completion"):
+            label += " · result saved, awaiting publication"
+        elif (member["state"] == "started" and not snapshot["coordinator_active"]
+              and not (waiting or member.get("deadline_scope"))):
             label += " · result unconfirmed"
         if "stop_requested_at" in member:
             requested = datetime.fromtimestamp(member["stop_requested_at"], timezone.utc).isoformat(timespec="milliseconds")

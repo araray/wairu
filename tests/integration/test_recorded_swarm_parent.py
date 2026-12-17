@@ -32,6 +32,8 @@ add = CodingReceipts.add
 record = SwarmReceipts.record
 write = JournalWriter.record
 later_reads = {}
+published_members = set()
+sibling_results = asyncio.Event()
 
 async def coding(self, kind, key, **body):
     if (cut == 'partial-multiread' and self.category == 'swarm-turn' and kind == 'tool.result'
@@ -55,7 +57,16 @@ async def coding(self, kind, key, **body):
         os.killpg(os.getpid(), signal.SIGKILL)
 
 async def swarm(self, command, kind, body, **options):
+    if cut == 'retained-parent' and kind == 'member.result' and body['ordinal'] == 1:
+        os.killpg(os.getpid(), signal.SIGKILL)
+    if cut == 'retained-complete-parent' and kind == 'member.result' and body['ordinal'] == 1:
+        await asyncio.wait_for(sibling_results.wait(), timeout=12)
+        os.killpg(os.getpid(), signal.SIGKILL)
     await record(self, command, kind, body, **options)
+    if cut == 'retained-complete-parent' and kind == 'member.result':
+        published_members.add(body['ordinal'])
+        if published_members == {2, 3}:
+            sibling_results.set()
     if (cut == 'open' and kind == 'batch.opened' and 'parent_effect' in body
         or cut == 'mixed-admitted' and kind == 'batch.resumed' and body.get('owner_recovery')
         or cut == 'sealed' and kind == 'batch.closed' and 'coding_result' in body):
@@ -94,7 +105,7 @@ main()
 
 @pytest.mark.parametrize("cut", [
     "pending", "slot", "slot-timeout", "fork-slot", "fork-compact", "fork-compact-published", "open", "partial", "partial-inline", "partial-changed", "partial-authorized",
-    "partial-mixed-admitted", "partial-multiread", "partial-saved", "partial-council", "sealed",
+    "partial-mixed-admitted", "partial-multiread", "partial-saved", "partial-council", "sealed", "retained-complete-parent",
 ])
 def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
@@ -440,12 +451,16 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             if not saved_replies:
                 script.retry("owner", {item["item"]: item["agent_id"] for item in prior})
         else:
-            assert requests_at_death == (7 if cut == "sealed" else 1 + fork_warmup)
+            assert requests_at_death == (7 if cut in {"sealed", "retained-complete-parent"} else 1 + fork_warmup)
         [turn_row] = cli("turn", "list", "--limit", "1") if fork_warmup else cli("turn", "list")
         turn = turn_row["id"]
         [call] = cli("turn", "show", turn)["calls"]
         batch = call.get("swarm_batch")
         assert [row["id"] for row in cli("swarm", "list")] == ([] if fork_warmup or cut in {"slot", "slot-timeout", "pending"} else [batch])
+        if cut == "retained-complete-parent":
+            before_resume = cli("swarm", "status", batch)
+            assert before_resume["state"] == "open" and before_resume["members"][0]["retained_completion"]
+            assert [member["state"] for member in before_resume["members"]] == ["started", "completed", "completed"]
 
         if council:
             reads = {row["source"]: row for row in cli("council", "reads", batch)}
@@ -618,6 +633,11 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         assert timeline["journal_tail"] == roster["through_seq"]
         assert timeline["batch_events"][-1]["parent_result_sealed"]
         assert timeline["batch_events"][-1]["generation"] == expected_generation
+        if cut == "retained-complete-parent":
+            [publication] = [entry for entry in timeline["batch_events"] if "retained_completion" in entry]
+            assert publication["member"] == 1 and publication["generation"] == 1
+            assert publication["retained_completion"]["settled_from"] == before_resume["through_seq"]
+            assert len(script.requests) == requests_at_death + 1
         if cut == "partial":
             for member in (2, 3):
                 requests = [entry for entry in timeline["worker_events"]
