@@ -1831,6 +1831,9 @@ class TurnObserver:
     async def _decide(self, seq, approved, *, reason=None):
         pin = self.review
         if pin is None or pin.position != seq:
+            if seq not in self.pending:
+                coordinate = "position" if self.conversation else "sequence"
+                raise ValueError(f"No pending approval at {coordinate} {seq}.")
             raise ValueError(f"Use /review {seq} before deciding")
         darwin = pin.engine == "darwin"
         method = "darwin.review.decide" if darwin else "interaction.decide"
