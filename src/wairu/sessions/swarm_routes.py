@@ -91,7 +91,7 @@ def configured_guarded_pool_names(config_path) -> tuple[str, ...]:
     return _pool_names(configured_pool_routing(config_path))
 
 
-def configured_pool_routing(config_path):
+def configured_pool_routing(config_path, *, load_dotenv_file=False):
     """Parse the profile used by a detached coordinator, without opening clients."""
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
@@ -100,7 +100,7 @@ def configured_pool_routing(config_path):
     from wairu.config import llmcore_config_path
 
     try:
-        config = LLMCore.load_config(llmcore_config_path(config_path), load_dotenv_file=False)
+        config = LLMCore.load_config(llmcore_config_path(config_path), load_dotenv_file=load_dotenv_file)
         return RoutingManager(None, config=config)
     except (LLMCoreError, OSError, ValueError):
         raise ValueError("Could not read configured provider pools.") from None
@@ -193,6 +193,34 @@ class MemberRoute:
 
 
 WorkerRoute = MemberRoute | CodingPool
+
+
+def worker_startup_providers(config_path, routes: list[str | WorkerRoute]) -> tuple[str, ...]:
+    """Collect the named instances the detached coordinator can use."""
+    providers = []
+    pools = set()
+    for route in routes:
+        if isinstance(route, CodingPool):
+            providers.extend(offer["instance"] for offer in route.offers)
+        elif isinstance(route, MemberRoute) and route.instance:
+            providers.append(route.instance)
+        else:
+            grant = route.grant if isinstance(route, MemberRoute) else route
+            if name := pool_grant(grant):
+                pools.add(name)
+            else:
+                providers.append(split_worker_route(grant)[0])
+    if pools:
+        from llmcore.routing.models import Target
+
+        configured = configured_pool_routing(config_path, load_dotenv_file=True).pools()
+        for name in sorted(pools):
+            if name not in configured:
+                raise ValueError(f"Unknown guarded chat pool {name!r}")
+            for spec in configured[name]:
+                target = Target.parse(spec)
+                providers.append(target.instance or target.provider)
+    return tuple(dict.fromkeys(providers))
 
 
 def read_member_route(record: dict) -> WorkerRoute:

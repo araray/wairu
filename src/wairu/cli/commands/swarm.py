@@ -198,7 +198,7 @@ async def _coordinate_operator(
     from wairu.cli.commands.print_cmd import _create_llmcore
     from wairu.credentials import CredentialError, launch_key_destination
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
-    from wairu.sessions.swarm_routes import pool_grant
+    from wairu.sessions.swarm_routes import pool_grant, worker_startup_providers
     from wairu.sessions.trace_capture import operator_worker_capture
 
     options = ctx.obj or {}
@@ -231,8 +231,10 @@ async def _coordinate_operator(
             raise ValueError("--key-from-dotenv requires every selected worker to use the same direct provider instance.")
     worker_capture = operator_worker_capture(trace_dir, trace_http_bodies)
     try:
+        provider_scope = await asyncio.to_thread(worker_startup_providers, options.get("config_path"), routes)
         client = await _create_llmcore(
             options.get("config_path"), provider, model, grimoire_instance=runtime.grimoire,
+            **({"startup_providers": provider_scope} if provider_scope else {}),
             **({"require_default_provider": False} if pool_startup or scoped_recovery else {}),
             **({"disable_warm_up": True} if disable_warm_up else {}),
             **({"key_from_dotenv": key_from_dotenv, "expected_key_destination": key_destination}

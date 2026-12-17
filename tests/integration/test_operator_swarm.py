@@ -23,6 +23,21 @@ REQUEST_ID = "84a006c9-189a-47c6-84ff-6ca867226790"
 FOLLOW_ID = "941eebe7-fd61-4e74-93b5-c05a7a1a0637"
 ROLE = "wairu/subagents/roles/regression"
 
+_TRACE_PROVIDER_STARTUP = """
+import os
+from llmcore.providers.manager import ProviderManager
+from wairu.cli.main import main
+
+initialize = ProviderManager._initialize_configured_provider
+
+def observe(self, name, *args, **kwargs):
+    with open(os.environ["SWARM_PROVIDER_STARTUP"], "a", encoding="utf-8") as output:
+        output.write(name + "\\n")
+    return initialize(self, name, *args, **kwargs)
+
+ProviderManager._initialize_configured_provider = observe
+"""
+
 
 def test_swarm_cli_can_require_all_workers_to_complete(tmp_path):
     from benchmarks import replacement as fixture
@@ -1032,10 +1047,11 @@ main()
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
 def test_operator_swarm_resumes_available_routes_without_resending_other_workers(tmp_path, guarded):
     from benchmarks import replacement as fixture
+    from llmcore import LLMCore
 
     workspace = tmp_path / "work"
     workspace.mkdir()
-    entry = Path(sys.executable).with_name("wairu")
+    startup_log = tmp_path / "provider-startup.out"
     names = ("deepseek", "review-ready", "review-last")
     assignments = ("Review the first fixture.", "Review the available fixture.", "Review the last fixture.")
     manifest = tmp_path / "roster.json"
@@ -1043,10 +1059,8 @@ def test_operator_swarm_resumes_available_routes_without_resending_other_workers
         "description": "Independent fixture reviews", "prompt_template": "{{item}}", "items": assignments,
         "member_models": [f"{name}:{fixture.MODEL}" for name in names],
     }))
-    cut_after_open = """
-import os
+    cut_after_open = _TRACE_PROVIDER_STARTUP + """
 import signal
-from wairu.cli.main import main
 from wairu.sessions.swarm_receipts import SwarmReceipts
 
 original = SwarmReceipts.record
@@ -1070,11 +1084,14 @@ main()
     with fixture.serve(script := Reviews()) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        env["SWARM_PROVIDER_STARTUP"] = str(startup_log)
         config = Path(flags[1])
         profile = config.read_text().replace(f'api_key="{fixture.KEY}"\n', "", 1)
         for name in names[1:]:
             profile += (f'\n[providers.{name}]\ntype="deepseek"\nbase_url="{endpoint}/{name}/v1"\n'
                         f'default_model="{fixture.MODEL}"\nthinking="disabled"\n')
+        profile += (f'\n[providers.unrelated]\ntype="deepseek"\nbase_url="{endpoint}/unrelated/v1"\n'
+                    f'api_key="{fixture.KEY}"\n')
 
         def credentials(*enabled):
             text = profile
@@ -1084,9 +1101,17 @@ main()
             config.write_text(text)
 
         def cli(*args, expected=0):
-            code, expired, out, err = fixture.invoke(entry, [*flags[:2], *args], env, workspace, 55)
+            command = ["-B", "-c", _TRACE_PROVIDER_STARTUP + "\nmain()\n", *flags[:2], *args]
+            code, expired, out, err = fixture.invoke(sys.executable, command, env, workspace, 55)
             assert not expired and code == expected and not script.failures, (out, err, script.failures)
             return json.loads(out) if out else None, err.decode()
+
+        def check_provider_startup(expected):
+            actual = set(startup_log.read_text(encoding="utf-8").splitlines())
+            assert set(expected) <= actual
+            if getattr(LLMCore, "supports_scoped_provider_startup", False):
+                assert actual == set(expected)
+            startup_log.write_text("", encoding="utf-8")
 
         credentials(*names)
         budget_option = ()
@@ -1097,6 +1122,7 @@ main()
             "-B", "-c", cut_after_open, *flags[:2], "swarm", "run", "--manifest", str(manifest), *budget_option,
         ], env, workspace, 55)
         assert not expired and code == -signal.SIGKILL and not script.requests, (code, out, err)
+        check_provider_startup(names)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         [stream] = journal.streams(str(workspace), "swarm")
         batch = stream["id"]
@@ -1106,8 +1132,10 @@ main()
         credentials("review-ready")
         resume = ("swarm", "resume", batch, "--generation", "1")
         _, refusal = cli(*resume, "--member", "1", "--member", "2", expected=2)
+        check_provider_startup(names[:2])
         assert not script.requests and read_swarm(journal, str(workspace), batch) == before
         partial, notice = cli(*resume, expected=1)
+        check_provider_startup(names)
         assert "worker 1" in refusal and "deepseek" in refusal
         assert partial["generation"] == 2
         assert partial["deferred_members"] == [{"ordinal": 1, "instance": "deepseek"}, {"ordinal": 3, "instance": "review-last"}]
@@ -1117,6 +1145,7 @@ main()
 
         credentials("deepseek", "review-last")
         complete, _ = cli("swarm", "resume", batch, "--generation", "2")
+        check_provider_startup((names[0], names[2]))
         assert complete["state"] == "completed" and complete["generation"] == 3
         assert complete["members"][1] == partial["members"][1]
         assert sorted(row["path"] for row in script.requests) == [
@@ -1125,6 +1154,55 @@ main()
         if guarded:
             usage, _ = cli("swarm", "usage", batch, "--attempts")
             assert len(usage["attempts"]) == 3 and all(row["state"] == "settled" for row in usage["attempts"])
+
+
+def test_operator_swarm_starts_all_members_of_a_selected_pool(tmp_path):
+    from benchmarks import replacement as fixture
+    from llmcore import LLMCore
+
+    class Review:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            if len(self.requests) == 1:
+                return fixture.HttpFailure(429, {"error": {"message": "Fixture rate limit", "type": "rate_limit_error"}},
+                                           headers={"Retry-After": "0"})
+            return "Reviewed the fixture. GOAL_COMPLETE"
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    log = tmp_path / "provider-startup.out"
+    with fixture.serve(script := Review()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["SWARM_PROVIDER_STARTUP"] = str(log)
+        config = Path(flags[1])
+        with config.open("a") as profile:
+            for name in ("fallback", "unrelated"):
+                profile.write(f'\n[providers.{name}]\ntype="deepseek"\nbase_url="{endpoint}/{name}/v1"\n'
+                              f'api_key="{fixture.KEY}"\nthinking="disabled"\n')
+            profile.write('\n[routing.pools.review]\nstrategy="priority"\n'
+                          f'targets=["deepseek:{fixture.MODEL}", "deepseek:{fixture.MODEL}#fallback"]\n')
+
+        def cli(*args):
+            command = ["-B", "-c", _TRACE_PROVIDER_STARTUP + "\nmain()\n", *flags[:2], *args]
+            code, expired, out, err = fixture.invoke(sys.executable, command, env, workspace, 55)
+            assert not expired and code == 0 and not script.failures, (code, out, err, script.failures)
+            return json.loads(out)
+
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "160")["budget_id"]
+        result = cli("swarm", "run", "--budget", budget, "--model", "pool:review", "--task", "Review the fixture.")
+        assert result["state"] == "completed"
+        assert [row["path"] for row in script.requests] == ["/v1/chat/completions", "/fallback/v1/chat/completions"]
+        initialized = set(log.read_text(encoding="utf-8").splitlines())
+        assert {"deepseek", "fallback"} <= initialized
+        if getattr(LLMCore, "supports_scoped_provider_startup", False):
+            assert initialized == {"deepseek", "fallback"}
+        usage = cli("swarm", "usage", result["batch_id"], "--attempts")["attempts"]
+        assert [(row["quote"]["configured_instance"], row["state"]) for row in usage] == [
+            ("deepseek", "unknown"), ("fallback", "settled"),
+        ]
 
 
 @pytest.mark.parametrize("after_read", [False, True], ids=["first-request", "after-read"])
