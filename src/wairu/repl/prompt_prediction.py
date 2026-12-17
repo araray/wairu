@@ -10,8 +10,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from llmcore.exceptions import LLMCoreError
-
 from wairu.sessions.journal import default_journal
 from wairu.sessions.resilience import SingleModelAttempt
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
@@ -74,6 +72,8 @@ class PromptPrediction:
         )
 
     async def ask(self, request):
+        from llmcore.exceptions import LLMCoreError
+
         client = self.session._llmcore
         schedule = None
         usage = None

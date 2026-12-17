@@ -14,7 +14,6 @@ from avui.backend import HeadlessBackend, HeadlessConfig
 from avui.core import Size
 
 from tests.fixtures.interaction import wait_for as wait_for
-from wairu.plugins.swarm import LocalSwarm
 from wairu.tui.avui_app import WairuAvui
 
 
@@ -3127,6 +3126,7 @@ async def test_inspection_reports_durable_workers_and_funds_during_a_running_tur
     SpendQuote = pytest.importorskip("llmcore.routing.reservations").SpendQuote
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.plugins.builtin.subagents import SubagentsPlugin
+    from wairu.plugins.swarm import LocalSwarm
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.spending import BudgetLedger
     from wairu.sessions.tool_dispatch import ToolDispatcher
@@ -3222,6 +3222,7 @@ async def test_owner_stops_one_selected_review_at_80_columns(tmp_path, monkeypat
 
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.plugins.builtin.subagents import SubagentsPlugin
+    from wairu.plugins.swarm import LocalSwarm
     from wairu.sessions.journal import default_journal
     from wairu.sessions.swarm_receipts import read_swarm
     from wairu.sessions.tool_dispatch import ToolDispatcher
