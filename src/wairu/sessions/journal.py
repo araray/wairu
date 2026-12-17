@@ -780,9 +780,7 @@ class _AppendBatch:
         selected: list[_PendingJournalWrite] = []
 
         def write_group():
-            with self.lock:
-                selected.extend(self.pending[:self.limit])
-                del self.pending[:self.limit]
+            self._fill_group(selected)
             return self._commit(selected)
 
         try:
@@ -807,9 +805,18 @@ class _AppendBatch:
                 self.pending.clear()
             self.writer = None
 
+    def _fill_group(self, selected: list[_PendingJournalWrite]) -> None:
+        remaining = self.limit - len(selected)
+        if remaining:
+            with self.lock:
+                selected.extend(self.pending[:remaining])
+                del self.pending[:remaining]
+
     def _commit(self, selected: list[_PendingJournalWrite]) -> list[Any]:
         results = []
         with self.journal.write_receipts(timeout=self.timeout, reuse_with_timeout=self.timeout is not None) as db:
+            # Include ready writes that arrived while acquiring the write lock.
+            self._fill_group(selected)
             for request in selected:
                 db.execute("SAVEPOINT journal_write")
                 try:

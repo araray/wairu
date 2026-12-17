@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
@@ -210,6 +210,63 @@ async def test_grouped_appends_preserve_fences_and_durable_tails(tmp_path, monke
         assert sorted(checked) == [0, 2, 3]
         assert [writer.tail for writer in writers] == [1, 0, 1]
         assert await writers[2].record("checkpoint", "attempt.started", {"member": 2}) == 1
+
+
+@pytest.mark.asyncio
+async def test_grouped_appends_include_receipts_queued_during_writer_acquisition(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path)
+    writers = [JournalWriter(journal, "repo", "parent", "coding") for _ in range(3)]
+    with journal.transaction(write=True) as db:
+        db.execute("CREATE TABLE completed_workers (ordinal INTEGER)")
+
+    loop = asyncio.get_running_loop()
+    acquiring, all_submitted = asyncio.Event(), asyncio.Event()
+    commits = []
+    submitted = 0
+    active_writes = journal.write_receipts
+    submit = journal_module._AppendBatch.submit
+
+    @contextmanager
+    def observe_commit(**kwargs):
+        loop.call_soon_threadsafe(acquiring.set)
+        with active_writes(**kwargs) as db:
+            yield db
+        with journal.transaction() as reader:
+            events = reader.execute("SELECT stream FROM events ORDER BY rowid").fetchall()
+            completions = reader.execute("SELECT ordinal FROM completed_workers").fetchall()
+        commits.append(([row["stream"] for row in events], [row["ordinal"] for row in completions]))
+
+    async def track_submit(batch, write):
+        nonlocal submitted
+        submitted += 1
+        if submitted == len(writers) + 1:
+            all_submitted.set()
+        return await submit(batch, write)
+
+    def save_completion(db):
+        db.execute("INSERT INTO completed_workers VALUES (1)")
+
+    monkeypatch.setattr(journal, "write_receipts", observe_commit)
+    monkeypatch.setattr(journal_module._AppendBatch, "submit", track_submit)
+    with closing(sqlite3.connect(journal.path, timeout=0, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        with journal.batch_appends(2):
+            first = asyncio.create_task(writers[0].record("start", "attempt.started", {}))
+            followers = []
+            try:
+                await asyncio.wait_for(acquiring.wait(), 5)
+                followers = [
+                    asyncio.create_task(journal.commit_receipt(save_completion)),
+                    *(asyncio.create_task(writer.record("start", "attempt.started", {})) for writer in writers[1:]),
+                ]
+                await asyncio.wait_for(all_submitted.wait(), 5)
+                assert not commits and all(not task.done() for task in [first, *followers])
+            finally:
+                other.rollback()
+                await asyncio.gather(first, *followers)
+
+    assert commits == [([writers[0].id], [1]), ([writer.id for writer in writers], [1])]
+    assert [writer.tail for writer in writers] == [1, 1, 1]
 
 
 @pytest.mark.asyncio
