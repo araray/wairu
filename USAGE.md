@@ -15706,6 +15706,8 @@ Use `Alt+R` or `/review POSITION` to inspect a shared approval from either
 engine. On a writable host, decide with `Alt+A` or `Alt+D` in the review,
 or enter `/allow POSITION` or `/deny POSITION` after reviewing it.
 If the reply is lost, repeat the same choice to check the original receipt.
+If the owner or another client already decided, AVUI shows that saved
+outcome and its sequence.
 Read-only hosts can show shared reviews. Darwin reviews that were offered
 locally remain with the owner.
 

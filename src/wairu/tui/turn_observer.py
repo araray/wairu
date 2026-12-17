@@ -1877,7 +1877,7 @@ class TurnObserver:
                 raise ValueError(_DECISION_REPLY_UNAVAILABLE)
         if (any(receipt.get(key) != value for key, value in identity.items()) or type(receipt.get("approved")) is not bool
                 or type(receipt.get("sequence")) is not int or receipt["sequence"] <= pin.at
-                or ((darwin or not recovering) and receipt["approved"] is not approved)):
+                or (not recovering and receipt["approved"] is not approved)):
             self.review = self.unconfirmed = None
             raise ValueError("The recorded decision does not match the reviewed approval")
         label = ("Approval confirmed" if receipt["approved"] else "Denial confirmed") if recovering else "Decision recorded"
@@ -1896,10 +1896,13 @@ class TurnObserver:
                 if report.get("turn_id") != target["turn_id"]:
                     return None
                 if receipt := report.get("decision"):
-                    return receipt
+                    sequence, through = receipt.get("sequence"), report.get("through_seq")
+                    return receipt if type(sequence) is int and type(through) is int and sequence <= through else None
+                review = report.get("review") or {}
                 if ("darwin.review.decide" in client.hello["capabilities"]
-                        and (report.get("review") or {}).get("review_id") == target["review_id"]):
-                    return await client.call("darwin.review.decide", **intent)
+                        and review.get("review_id") == target["review_id"] and review.get("decision") == "waiting"):
+                    receipt = await client.call("darwin.review.decide", **intent)
+                    return receipt if receipt.get("approved") is intent["approved"] else None
         except (OSError, HostError):
             return None
 

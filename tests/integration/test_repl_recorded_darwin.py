@@ -2616,9 +2616,9 @@ def test_avui_undoes_a_single_recorded_darwin_edit_after_reopening(tmp_path, mon
         peer.kill()
 
 
-@pytest.mark.parametrize("cut_listener", [False, True], ids=["live", "lost-decision-reply"])
+@pytest.mark.parametrize("boundary", ["live", "lost-decision-reply", "opposing-decision"])
 @pytest.mark.parametrize("mixed", [False, True], ids=["source", "mixed"])
-def test_avui_attaches_to_a_shared_darwin_review(tmp_path, monkeypatch, cut_listener, mixed):
+def test_avui_attaches_to_a_shared_darwin_review(tmp_path, monkeypatch, boundary, mixed):
     pytest.importorskip("avui")
     from tests.integration.test_companion_socket import local_host, ready_socket
 
@@ -2636,6 +2636,11 @@ def test_avui_attaches_to_a_shared_darwin_review(tmp_path, monkeypatch, cut_list
     secondary.write_text("ORIGINAL\n")
     provider = Script()
     socket_path, readonly = tmp_path / "host.sock", tmp_path / "readonly.sock"
+    cut_listener = boundary == "lost-decision-reply"
+    opposing = boundary == "opposing-decision"
+    approved = not opposing or not mixed
+    decision_traffic = workspace / "decision-traffic.jsonl"
+    release_decision = workspace / "release-decision"
 
     def answer(body):
         messages = json.dumps(body["messages"])
@@ -2657,21 +2662,37 @@ def test_avui_attaches_to_a_shared_darwin_review(tmp_path, monkeypatch, cut_list
 
     provider.answer = answer
     launcher = (str(entry), "host")
-    if cut_listener:
+    if cut_listener or opposing:
         launcher = (sys.executable, "-B", "-c", """
 import json
 import os
+import sys
+import time
+from pathlib import Path
 from wairu.cli.main import main
 from wairu.host.protocol import HostConnection
+
+boundary = sys.argv.pop(1)
 reply = HostConnection.reply
-def cut_after_commit(self, frame):
+def cut_decision_reply(self, frame):
+    request = json.loads(frame)
+    if request.get("method") != "darwin.review.decide":
+        return reply(self, frame)
+    if boundary == "opposing-decision":
+        with Path("decision-traffic.jsonl").open("a") as audit:
+            audit.write(json.dumps(request["params"]) + "\\n")
+        deadline = time.monotonic() + 15
+        while not Path("release-decision").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        raise ConnectionResetError("Fixture closes after the owner decides")
     result = reply(self, frame)
-    if json.loads(frame).get("method") == "darwin.review.decide" and "result" in json.loads(result):
+    if "result" in json.loads(result):
         os._exit(0)
     return result
-HostConnection.reply = cut_after_commit
+HostConnection.reply = cut_decision_reply
 main()
-""", "host")
+""", boundary, "host")
 
     async def page(process, path, turn, **options):
         async with ready_socket(process, path, workspace) as client:
@@ -2744,7 +2765,7 @@ main()
         companion_env = {**env, "XDG_DATA_HOME": str(tmp_path / "companion-data")}
         if cut_listener:
             owner.kill()
-        else:
+        elif not opposing:
             with local_host(workspace, env["HOME"], readonly, "--read-only",
                             command=(str(entry), "host")) as listener:
                 asyncio.run(page(listener, readonly, turn_id))
@@ -2768,7 +2789,23 @@ main()
                 viewer.send(b"\x1b[6~")  # Page Down reveals the rest of the grouped diff.
                 viewer.visible("+UPDATED", "Alt+A allow")
             viewer.terminal(b"Alt+A allow")
-            viewer.send(b"\x1ba")
+            viewer.send(b"\x1bd" if opposing and approved else b"\x1ba")
+            if opposing:
+                deadline = time.monotonic() + 10
+                while not decision_traffic.is_file() or not decision_traffic.stat().st_size:
+                    assert time.monotonic() < deadline and host.poll() is None
+                    time.sleep(0.02)
+                assert source.read_text() == "BEFORE\n" and len(provider.requests) == 2
+                owner.send(b"/allow 1\r" if approved else b"/deny 1\r")
+                owner.terminal(b"The attached review settled.")
+                release_decision.touch()
+                confirmation = b"Approval confirmed" if approved else b"Denial confirmed"
+                rejected = b"The recorded decision does not match the reviewed approval"
+                assert viewer.terminal(confirmation, rejected) == confirmation
+                viewer.terminal(b"a different decision was recorded")
+                [attempted] = [json.loads(line) for line in decision_traffic.read_text().splitlines()]
+                assert attempted == {"turn_id": turn_id, "review_id": following["review"]["request_id"],
+                                     "approved": not approved}
             if cut_listener:
                 assert host.wait(timeout=10) == 0
                 viewer.terminal(b"Decision reply unavailable")
@@ -2783,7 +2820,7 @@ main()
                     viewer.send(b"\x1ba")
                     viewer.terminal(b"Approval confirmed")
                 assert source.read_text() == "BEFORE\n" and len(provider.requests) == 2
-            else:
+            elif not opposing:
                 viewer.terminal(b"Decision recorded")
                 owner.terminal(b"The attached review settled.")
                 viewer.terminal(b"The attached review settled.")
@@ -2802,6 +2839,7 @@ main()
                 viewer.terminal(b"Open text at top")
                 viewer.send(b"\x1b")
                 viewer.terminal(f"/text {coordinate.upper()}".encode())
+            if not cut_listener:
                 owner.send(b"/quit\r")
                 assert owner.process.wait(timeout=10) == 0
             viewer.send(b"/quit\r")
@@ -2816,10 +2854,16 @@ main()
                 successor.send(b"/quit\r")
                 assert successor.process.wait(timeout=10) == 0
         shown = invoke(workspace, env, profile, "turn", "show", turn_id, "--events")
-        [decision] = [event for event in json.loads(shown.stdout) if event["kind"] == "darwin.review.decided"]
-        assert decision["body"]["approved"] is True
-        assert source.read_text() == "AFTER\n" and not provider.failures
-        assert secondary.read_text() == ("UPDATED\n" if mixed else "ORIGINAL\n")
+        events = json.loads(shown.stdout)
+        [decision] = [event for event in events if event["kind"] == "darwin.review.decided"]
+        assert decision["body"] == {"approved": approved, "review_id": following["review"]["request_id"]}
+        [closed] = [event["body"] for event in events if event["kind"] == "darwin.completed"]
+        tool = "patch_files" if mixed else "patch_file"
+        assert [(effect["tool"], effect["state"]) for effect in closed["native_effects"]] == (
+            [(tool, "succeeded")] if approved else []
+        )
+        assert source.read_text() == ("AFTER\n" if approved else "BEFORE\n") and not provider.failures
+        assert secondary.read_text() == ("UPDATED\n" if mixed and approved else "ORIGINAL\n")
         assert not (Path(companion_env["XDG_DATA_HOME"]) / "wairu" / "journal").exists()
 
 
