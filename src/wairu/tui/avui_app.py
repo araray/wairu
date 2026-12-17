@@ -4495,15 +4495,22 @@ class WairuAvui:
                     hold_prefix = "Workspace · "
                 check_summary = ("Required shell check", *tool_summary)
                 request_summary = ("Model request", "Dispatch timing", "First visible text") if token == "status" else ()
+                funds = (*spending, *(name for name, _ in rows if name.startswith(hold_prefix)))
+                if token == "status":
+                    status_spending = ("Current provider attempt", *funds)
+                    provider_details = ("Provider recovery",)
+                else:
+                    status_spending = ()
+                    provider_details = ("Current provider attempt", "Provider recovery", *funds)
                 lines_visible += sum(name in labels for name in check_summary)
                 priority = {name: order for order, name in enumerate((
                     "Activity", *check_summary, *request_summary,
                     "Recorded route" if "Recorded route" in labels else "Model route",
+                    *status_spending,
                     "Provider-reported fees", "This run · provider-reported fees", "Current turn · provider-reported fees",
                     "Recorded input / output", "This run · token sources", "This run · cache read", "This run · reasoning output",
                     "This run · input / output", *run_counts, "This run · Darwin input / output", "Model requests",
-                    "Provider capacity", "Current provider attempt", "Provider recovery",
-                    *spending, *(name for name, _ in rows if name.startswith(hold_prefix)),
+                    "Provider capacity", *provider_details,
                     "Turn spending · USD",
                 ))}
                 rows.sort(key=lambda row: priority.get(row[0], len(priority)))
