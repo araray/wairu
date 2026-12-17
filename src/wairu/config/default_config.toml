@@ -431,6 +431,8 @@ interactive_native_response_repair = false
 # A positive schema token budget enables the Lite coding loop and loads
 # additional tools through find_tools.
 # tool_schema_budget = 2304
+# Optional initial tool names for that budget. Other permitted tools remain discoverable.
+# tool_schema_eager = ["list_dir", "read_file_lines", "recall_conversation"]
 
 # Shorten tool and parameter descriptions after a proved local context refusal.
 # Recorded Lite Swarm workers with an admitted opening context can shorten the

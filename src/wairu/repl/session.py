@@ -68,7 +68,9 @@ from wairu.sessions.coding_receipts import (
     verify_settled_history,
 )
 from wairu.sessions.correlation import correlation_scope
-from wairu.sessions.deferred_tools import compact_tool_annotations_from_config, tool_schema_budget_from_config
+from wairu.sessions.deferred_tools import (
+    compact_tool_annotations_from_config, eager_tools_from_config, tool_schema_budget_from_config,
+)
 from wairu.sessions.saved_text_reads import offload_file_feedback_from_config
 from wairu.sessions.journal import JournalConflict, JournalWriter, _is_contention, contract_digest, default_journal
 from wairu.sessions.reference_dirs import read_reference_dirs
@@ -1737,7 +1739,8 @@ class REPLSession:
             protocol = settings.get("protocol")
             frozen_keys = {"max_tool_rounds", "max_output_tokens", "reasoning_tokens", "offload_file_feedback", "stream_text",
                            "coding_pool_input_limit", "direct_input_window_preflight",
-                           "compact_tool_annotations", "interactive_native_response_repair", *RESERVED_CHECK_FIELDS}
+                           "compact_tool_annotations", "interactive_native_response_repair", "tool_schema_eager",
+                           *RESERVED_CHECK_FIELDS}
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
             if not legacy_check_reservation_config:
@@ -2482,6 +2485,9 @@ class REPLSession:
                 local_skills=GRIMOIRE_SKILLDOC_PROFILE,
                 **({"tool_schema_budget": self._tool_dispatcher.tool_schema_budget}
                    if not planning and self._tool_dispatcher.tool_schema_budget else {}),
+                **({"tool_schema_eager": sorted(self._tool_dispatcher.tool_schema_eager)}
+                   if (not planning and self._tool_dispatcher.tool_schema_budget
+                       and self._tool_dispatcher.tool_schema_eager is not None) else {}),
                 **tool_limits,
                 binding=self._recorded_binding(
                     RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset,
@@ -3677,6 +3683,7 @@ class REPLSession:
                     self._wairu_config_section("protocol"), schema_budget=self.tool_schema_budget,
                 ),
                 tool_schema_budget=self.tool_schema_budget,
+                tool_schema_eager=eager_tools_from_config(self._wairu_config_section("protocol")),
                 max_tool_rounds=self.tool_round_limit,
                 tool_limit_synthesis=True,
                 local_skills=True,

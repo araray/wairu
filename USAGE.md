@@ -237,6 +237,8 @@ wairu run --tool-schema-budget 2800
 ```toml
 [wairu.protocol]
 tool_schema_budget = 3072
+# Optional initial list for this profile
+# tool_schema_eager = ["read_file_lines", "recall_conversation"]
 ```
 
 A positive budget enables dependent tool rounds. File reads, search, edits and
@@ -245,12 +247,19 @@ The model discovers other permitted tools with `find_tools`. Its result reports
 which tools fit and will be callable on the next step. A persona that needs this
 discovery tool must allow `find_tools`.
 
+Set `tool_schema_eager` to choose which permitted tools the model sees
+initially. Omit it for the usual coding catalog, or use `[]` to start
+with discovery alone. The list applies when the budget is positive and
+there are at least two tool rounds. Existing tool permissions and
+MCP deferral settings still apply. `/tools all` shows each tool's exposure.
+
 Use `/tools schema-budget` to see the ceiling and `/tools schema-budget 2800`
 to set it for new Lite turns in the current terminal. `0` restores the regular
 catalog and `default` restores the configured ceiling. Inspect the opening
 schema estimate with `/context PROMPT` or `--preview-context` in a headless
-launch. `wairu turn show TURN_ID` reports the recorded budget. A resumed turn
-uses its original ceiling and resumes its recorded `find_tools` selections.
+launch. `wairu turn show TURN_ID` reports the recorded budget and any custom
+initial list. A resumed turn uses its original list, ceiling and
+`find_tools` selections.
 If Wairu recognizes an older catalog after an upgrade, the saved turn uses
 that catalog under the current tool grants and checks it against the recorded
 ceiling. Newly added tools are available to new turns.

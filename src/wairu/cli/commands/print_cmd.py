@@ -99,7 +99,9 @@ from wairu.sessions.coding_receipts import (
     ProgramApprovalRequired,
     UnsettledTurn,
 )
-from wairu.sessions.deferred_tools import compact_tool_annotations_from_config, tool_schema_budget_from_config
+from wairu.sessions.deferred_tools import (
+    compact_tool_annotations_from_config, eager_tools_from_config, tool_schema_budget_from_config,
+)
 from wairu.sessions.saved_text_reads import offload_file_feedback_from_config
 from wairu.sessions.headless_prompt import (
     BASE_SPELL,
@@ -540,6 +542,7 @@ def print_command(
         tool_schema_budget = tool_schema_budget_from_config(
             protocol_section if resume_turn is None else {}, override=tool_schema_budget_override,
         )
+        tool_schema_eager = eager_tools_from_config(protocol_section) if tool_schema_budget and resume_turn is None else None
         max_tool_rounds = max_tool_rounds_from_config(round_settings, recorded=record_turn and resume_turn is None)
         if required_edit_paths and not max_tool_rounds:
             raise ValueError("--require-edit needs at least one tool round.")
@@ -1227,6 +1230,7 @@ def print_command(
                         **({"headless_mcp": True} if mcp_sources else {}),
                         local_skills=GRIMOIRE_SKILLDOC_PROFILE,
                         **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
+                        **({"tool_schema_eager": sorted(tool_schema_eager)} if tool_schema_eager is not None else {}),
                         **tool_limits,
                         prompt=resolved_prompt,
                         attachments=attachments,
@@ -1262,6 +1266,7 @@ def print_command(
                 tool_role=tool_role,
                 coding_loop=journaled or coding_loop_from_config(protocol_section, schema_budget=tool_schema_budget),
                 **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
+                **({"tool_schema_eager": tool_schema_eager} if tool_schema_eager is not None else {}),
                 stream_idle_seconds=stream_idle_seconds,
                 stream_text=stream_text,
                 keep_coding_journal_open=keep_coding_journal_open,
@@ -1528,6 +1533,7 @@ async def _run_headless(
     persona_tool_allow: Optional[list[str]] = None,
     coding_loop: bool = False,
     tool_schema_budget: int = 0,
+    tool_schema_eager: frozenset[str] | None = None,
     max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
     recorder: Optional[TraceRecorder] = None,
     receipts: CodingReceipts | None = None,
@@ -2098,6 +2104,7 @@ async def _run_headless(
             tool_role=tool_role,
             coding_loop=coding_loop,
             tool_schema_budget=tool_schema_budget,
+            tool_schema_eager=tool_schema_eager,
             max_tool_rounds=max_tool_rounds,
             tool_limit_synthesis=True,
             stream_tools=bool(stream and receipts and receipts.opened.get("output_limit_redraft")),

@@ -450,7 +450,7 @@ def test_pool_context_preview_is_free_and_tracked_send_compares_each_reached_rou
         assert attempt["draft_context"]["estimate_delta"]["max_tokens_for_model"] == 0
 
 
-@pytest.mark.parametrize("schema_budget", [0, 3072], ids=["regular", "bounded"])
+@pytest.mark.parametrize("schema_budget", [0, 3072, 1000], ids=["regular", "bounded", "custom-initial-tools"])
 def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_path, monkeypatch, schema_budget):
     for package in ("avui", "openai", "mcp"):
         pytest.importorskip(package)
@@ -465,6 +465,7 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
     workspace.mkdir()
     (workspace / "WAIRU.md").write_text("Workspace guidance for the preview fixture.")
     evidence = "Unique evidence from the native tool response."
+    custom_eager = schema_budget == 1000
     offload_file = not schema_budget
     reader = "read_file" if offload_file else "read_file_lines"
     (workspace / "evidence.txt").write_text(evidence + "\n" + ("omitted middle\n" * 600 if offload_file else ""))
@@ -485,6 +486,8 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
                 return "Context preview fixture"
             names = {tool["function"]["name"] for tool in request["tools"]}
             assert {"read_file_lines", "find_tools"} <= names and "demo__record_message" not in names
+            if custom_eager:
+                assert names == {"read_file_lines", "find_tools"}
             assert ("web_search" in names) == (schema_budget == 0)
             assert ("read_saved_text" in names) is offload_file
             assert "Use the tools declared on the current request" in messages[0]["content"]
@@ -514,6 +517,8 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
         with profile.open("a") as config:
             if schema_budget:
                 config.write("tool_schema_budget=10\n")
+            if custom_eager:
+                config.write('tool_schema_eager=["read_file_lines"]\n')
             if offload_file:
                 config.write("offload_file_feedback=true\n")
             config.write('\n[wairu.compaction]\nauto="literal"\n')
@@ -599,6 +604,8 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             assert db.execute("SELECT count(*) FROM events WHERE kind='turn.closed'").fetchone() == (2,)
             openings = db.execute("SELECT body FROM events WHERE kind='turn.opened'").fetchall()
             assert [json.loads(body).get("tool_schema_budget", 0) for (body,) in openings] == [schema_budget] * 2
+            if custom_eager:
+                assert [json.loads(body)["tool_schema_eager"] for (body,) in openings] == [["read_file_lines"]] * 2
             expected_policy = COMPACT_FILE_FEEDBACK_POLICY if offload_file else False
             assert [json.loads(body).get("offload_file_feedback", False) for (body,) in openings] == [expected_policy] * 2
             assert db.execute("SELECT count(*) FROM events WHERE kind='feedback.offloaded'").fetchone() == (int(offload_file),)
@@ -606,8 +613,13 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
         assert not calls.exists() and not script.failures
 
 
-@pytest.mark.parametrize("historic_terminal", [False, True], ids=["current-catalog", "before-terminal-tools"])
-def test_tool_schema_budget_defers_native_tools_and_restores_their_selection(tmp_path, monkeypatch, historic_terminal):
+@pytest.mark.parametrize(("historic_terminal", "custom_eager"), [
+    pytest.param(False, False, id="current-catalog"),
+    pytest.param(True, False, id="before-terminal-tools"),
+    pytest.param(False, True, id="custom-initial-tools"),
+])
+def test_tool_schema_budget_defers_native_tools_and_restores_their_selection(tmp_path, monkeypatch, historic_terminal,
+                                                                         custom_eager):
     if historic_terminal and os.name != "posix":
         pytest.skip("The native terminal catalog requires POSIX")
     pytest.importorskip("openai")
@@ -623,7 +635,7 @@ def test_tool_schema_budget_defers_native_tools_and_restores_their_selection(tmp
     workspace.mkdir()
     evidence = "Unique text from a real file read."
     (workspace / "evidence.txt").write_text(evidence + "\n")
-    budget = 3072
+    budget = 1000 if custom_eager else 3072
 
     class Script:
         def __init__(self):
@@ -642,7 +654,10 @@ def test_tool_schema_budget_defers_native_tools_and_restores_their_selection(tmp
             names = {item["function"]["name"] for item in tools}
             size = estimate_tool_schema_tokens(tools, counter=EstimateCounter())
             self.sizes[self.mode].append(size)
-            assert {"read_file_lines", "edit_file", "run_command"} <= names
+            if custom_eager and self.mode == "compact":
+                assert {"read_file_lines", "find_tools"} <= names <= {"read_file_lines", "find_tools", "read_file"}
+            else:
+                assert {"read_file_lines", "edit_file", "run_command"} <= names
             if historic_terminal and self.mode == "full":
                 assert "start_terminal" in names
             if self.mode == "compact":
@@ -702,12 +717,15 @@ ProcessJobsPlugin.get_tools = older_tools
         original = config.read_text()
         if historic_terminal:
             original = '[wairu.plugins.jobs]\nenabled=true\n' + original
+        launch = original + "tool_schema_budget=10\n"
+        if custom_eager:
+            launch += 'tool_schema_eager=["read_file_lines"]\n'
         allowed = "edit_file,run_command,start_terminal" if historic_terminal else "edit_file,run_command"
         args = ["--config", str(config), "--output-format", "json", "--provider", "deepseek", "--model", fixture.MODEL,
                 "--allowed-tools", allowed]
         open_turn = ["--record-turn", "-p", "Read evidence.txt with both file readers."]
         entry = Path(sys.executable).with_name("wairu")
-        config.write_text(original + "tool_schema_budget=10\n")
+        config.write_text(launch)
         code, timed_out, output, error = fixture.invoke(
             entry, [*args, *open_turn, "--tool-schema-budget", "0"], env, workspace, 45,
         )
@@ -722,7 +740,7 @@ ProcessJobsPlugin.get_tools = older_tools
         assert len(script.sizes["compact"]) == 2
         match = re.search(r"Recorded coding turn ([a-f0-9]{32})", error.decode())
         assert match is not None
-        config.write_text(original)
+        config.write_text(original + 'tool_schema_eager=["run_command"]\n' if custom_eager else original)
         resume = [*args, "--resume-turn", match[1]]
         code, timed_out, _, error = fixture.invoke(entry, [*resume, "--tool-schema-budget", "0"], env, workspace, 45)
         assert code == 1 and not timed_out and b"recorded tool schema budget" in error
@@ -732,10 +750,16 @@ ProcessJobsPlugin.get_tools = older_tools
         assert json.loads(output)["response"] == "Verified both file reads."
         assert len(script.sizes["compact"]) == 4 + int(historic_terminal) and len(script.sizes["full"]) == 3
         assert script.sizes["compact"][0] < budget < script.sizes["full"][0] and not script.failures
+        if custom_eager:
+            code, timed_out, output, error = fixture.invoke(
+                entry, ["--config", str(config), "turn", "show", match[1]], env, workspace, 45,
+            )
+            assert code == 0 and not timed_out, error.decode()
+            assert json.loads(output)["tool_schema_eager"] == ["read_file_lines"]
         print(f"Estimated schema tokens by request: {script.sizes}")
 
         previous = len(script.requests)
-        config.write_text(original + "tool_schema_budget=10\n")
+        config.write_text(launch)
         code, timed_out, output, error = fixture.invoke(entry, [*args, *open_turn], env, workspace, 45)
         assert code == 1 and not timed_out, error.decode()
         assert json.loads(output)["state"] == "tool_schema_budget_exceeded"

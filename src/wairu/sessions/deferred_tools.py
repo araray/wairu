@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable
 from wairu.plugins.base import ToolDefinition
 
 FIND_TOOLS = "find_tools"
+EAGER_TOOL_SCHEMA_TURN_VERSION = 57
 REQUEST_TOOL_COMPACTION = "request.tool_schemas_compacted"
 FEEDBACK_TOOL_COMPACTION = "feedback.tool_schemas_compacted"
 TOOL_COMPACTION_EVENTS = frozenset({REQUEST_TOOL_COMPACTION, FEEDBACK_TOOL_COMPACTION})
@@ -18,6 +19,7 @@ _QUERY_LIMIT = 240
 _RESULT_LIMIT = 5
 _ACTIVE_LIMIT = 12
 _WORDS = re.compile(r"[^\W_]+")
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 
 def tool_schema_budget_from_config(section: object, *, override: int | None = None) -> int:
@@ -25,6 +27,20 @@ def tool_schema_budget_from_config(section: object, *, override: int | None = No
     if type(budget) is not int or budget < 0:
         raise ValueError("wairu.protocol.tool_schema_budget must be a non-negative integer")
     return budget
+
+
+def valid_eager_tools(names: object) -> bool:
+    return (isinstance(names, list) and all(isinstance(name, str) and _TOOL_NAME.fullmatch(name) for name in names)
+            and len(set(names)) == len(names))
+
+
+def eager_tools_from_config(section: dict) -> frozenset[str] | None:
+    if "tool_schema_eager" not in section:
+        return None
+    names = section["tool_schema_eager"]
+    if not valid_eager_tools(names):
+        raise ValueError("wairu.protocol.tool_schema_eager must be a list of distinct tool names")
+    return frozenset(names)
 
 
 def compact_tool_annotations_from_config(section: object) -> bool:

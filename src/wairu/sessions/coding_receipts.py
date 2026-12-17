@@ -30,7 +30,9 @@ from wairu.sessions.coding_program_contract import (
 )
 from wairu.sessions.context_observation import valid_context_observation
 from wairu.sessions.context_retry_evidence import counted_context_input, measured_native_context_excess, native_context_api
-from wairu.sessions.deferred_tools import REQUEST_TOOL_COMPACTION, TOOL_COMPACTION_EVENTS
+from wairu.sessions.deferred_tools import (
+    EAGER_TOOL_SCHEMA_TURN_VERSION, REQUEST_TOOL_COMPACTION, TOOL_COMPACTION_EVENTS, valid_eager_tools,
+)
 from wairu.sessions.trace_context import context_pressure_fields
 from wairu.sessions.conversation_index import conversation_positions, pending_interactive_darwin_in
 from wairu.sessions.provider_failure import unconfirmed_buffered_failure
@@ -223,6 +225,7 @@ from wairu.sessions.pool_input import (
     CAPPED_CODING_POOL_TURN_VERSION,
     DIRECT_INPUT_WINDOW_TURN_VERSION,
     MODEL_WINDOW_INPUT_LIMIT,
+    coding_opening_profile_version,
     coding_opening_version,
     local_input_proof,
     valid_pool_input_limit,
@@ -937,14 +940,15 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = coding_opening_version(body)
-            if body.get("version") == DIRECT_INPUT_WINDOW_TURN_VERSION:
+            profile_version = coding_opening_profile_version(body)
+            if profile_version == DIRECT_INPUT_WINDOW_TURN_VERSION:
                 if (self.category != "coding" or body.get("direct_input_window") is not True or "pool_name" in body
                         or ("headless_context_profile_version" not in body
                             and body.get("compaction", {}).get("reactive") is not True)):
                     raise ValueError("Invalid recorded native input window policy")
             elif {"direct_input_window", "direct_input_window_profile_version"} & body.keys():
                 raise ValueError("Unsupported recorded native input window policy")
-            if body.get("version") == CAPPED_CODING_POOL_TURN_VERSION:
+            if profile_version == CAPPED_CODING_POOL_TURN_VERSION:
                 if (self.category != "coding" or not _valid_digest(body.get("pool_input_policy"))
                         or not valid_pool_input_limit(body.get("pool_input_limit"))
                         or not body.get("pool_name") or not body.get("budget_id")):
@@ -1435,6 +1439,13 @@ class CodingReceipts(JournalWriter):
                 or type(body["tool_schema_budget"]) is not int or body["tool_schema_budget"] <= 0
             ):
                 raise ValueError("Invalid recorded tool schema budget")
+            if body.get("version") == EAGER_TOOL_SCHEMA_TURN_VERSION:
+                eager = body.get("tool_schema_eager")
+                if not (self.stream_category == "coding" and body.get("tool_schema_budget")
+                        and valid_eager_tools(eager) and eager == sorted(eager)):
+                    raise ValueError("Invalid recorded initial tool schema selection")
+            elif {"tool_schema_eager", "tool_schema_profile_version"} & body.keys():
+                raise ValueError("Unsupported recorded initial tool schema selection")
             if "swarm_result_reader" in body and (
                 self.stream_category != "coding" or not body.get("parent_session")
                 or "plan_policy" in body or body["swarm_result_reader"] is not True
@@ -3885,6 +3896,9 @@ class CodingReceipts(JournalWriter):
                 self._lite_pool_refusal(body)
             elif kind == "attempt.pool_cooldown":
                 self._pool_cooldown(body)
+            if kind == "turn.opened" and "tool_schema_eager" in body and body["version"] != EAGER_TOOL_SCHEMA_TURN_VERSION:
+                body["tool_schema_profile_version"] = body["version"]
+                body["version"] = EAGER_TOOL_SCHEMA_TURN_VERSION
         native_input_refusal = (
             kind == "attempt.context_rejected" and "input_limit" in body.get("rejection", {})
             and (self.category == "coding" or (self.category == "swarm-turn" and self.worker.engine is None))
@@ -5631,6 +5645,7 @@ class CodingReceipts(JournalWriter):
             **({"max_tool_rounds": self.opened["max_tool_rounds"]} if "max_tool_rounds" in self.opened else {}),
             **({"tool_round_limit_reached": limit_reached} if limit_reached is not None else {}),
             **({"tool_schema_budget": self.opened["tool_schema_budget"]} if "tool_schema_budget" in self.opened else {}),
+            **({"tool_schema_eager": self.opened["tool_schema_eager"]} if "tool_schema_eager" in self.opened else {}),
             **({"participant_guidance": [
                 {key: row[key] for key in ("request_id", "alias", "membership_id", "sha256", "source_evidence_sha256")
                  if key in row}

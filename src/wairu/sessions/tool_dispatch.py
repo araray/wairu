@@ -2604,6 +2604,7 @@ class ToolDispatcher:
         guarded_stream_idle: bool = False,
         keep_coding_journal_open: bool = True,
         tool_schema_budget: int = 0,
+        tool_schema_eager: frozenset[str] | None = None,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
         tool_limit_synthesis: bool = False,
         recorder: Optional["TraceRecorder"] = None,
@@ -2645,6 +2646,7 @@ class ToolDispatcher:
             require_guarded_chat(llmcore)
         self.coding_loop = coding_loop
         self.tool_schema_budget = tool_schema_budget
+        self.tool_schema_eager = tool_schema_eager
         self.max_tool_rounds = max_tool_rounds
         self._tool_limit_synthesis = tool_limit_synthesis
         self._recorder = recorder
@@ -2919,7 +2921,7 @@ class ToolDispatcher:
             entries = [(td if type(source) is LocalCouncilConsult else self._rune_catalog.inspect_policy(td), source)
                        for td, source in entries]
         deferred = {tool.name for tool in self._deferred_candidates(
-            entries, self.max_tool_rounds, schema_budget=self.tool_schema_budget,
+            entries, self.max_tool_rounds, schema_budget=self.tool_schema_budget, schema_eager=self.tool_schema_eager,
         )}
         return self._tool_inventory_rows(entries, deferred, inspect_policy=not projected), omissions
 
@@ -3422,28 +3424,31 @@ class ToolDispatcher:
 
         return resolve
 
-    def _deferred_candidates(self, entries, max_tool_rounds, *, schema_budget):
+    def _deferred_candidates(self, entries, max_tool_rounds, *, schema_budget, schema_eager=None):
         if (self.coding_loop and max_tool_rounds > 1 and self._is_tool_allowed(FIND_TOOLS)
                 and all(td.name != FIND_TOOLS for td, _ in entries)):
+            eager = EAGER_CODING_TOOLS if schema_eager is None else schema_eager
             return [
                 td for td, source in entries if self._tool_is_advertisable(td) and (
                     (isinstance(source, MCPToolSource) and source.deferred)
-                    or (schema_budget and td.name not in EAGER_CODING_TOOLS)
+                    or (schema_budget and td.name not in eager)
                 )
             ]
         return []
 
-    def _deferred_catalog(self, entries, max_tool_rounds, *, schema_budget=0):
-        deferred, budget_error = self._plan_deferred_catalog(entries, max_tool_rounds, schema_budget=schema_budget)
+    def _deferred_catalog(self, entries, max_tool_rounds, *, schema_budget=0, schema_eager=None):
+        deferred, budget_error = self._plan_deferred_catalog(
+            entries, max_tool_rounds, schema_budget=schema_budget, schema_eager=schema_eager,
+        )
         if budget_error:
             raise budget_error
         return deferred
 
-    def _plan_deferred_catalog(self, entries, max_tool_rounds, *, schema_budget):
+    def _plan_deferred_catalog(self, entries, max_tool_rounds, *, schema_budget, schema_eager=None):
         """Build a catalog for contract matching and report an eager schema overflow."""
         if max_tool_rounds == 0:
             return None, None
-        candidates = self._deferred_candidates(entries, max_tool_rounds, schema_budget=schema_budget)
+        candidates = self._deferred_candidates(entries, max_tool_rounds, schema_budget=schema_budget, schema_eager=schema_eager)
         if not schema_budget:
             return (DeferredTools(candidates, self._is_tool_allowed) if candidates else None), None
 
@@ -3539,12 +3544,12 @@ class ToolDispatcher:
         if self.coding_loop:
             entries = [(_coding_builtin_defaults(td, source, host_validation_policy), source) for td, source in entries]
         schema_budget = 0 if planning else self.tool_schema_budget
-        if schema_budget > 0:
+        if schema_budget and self.tool_schema_eager is None:
             # A pinned schema budget preserves the user's budgeted catalog:
             # only the implicitly added local range reader is dropped here.
             entries = [(td, source) for td, source in entries if not _implicit_builtin_range_reader(td)]
         deferred = self._deferred_catalog(entries, max_tool_rounds=self.max_tool_rounds,
-                                          schema_budget=schema_budget)
+                                          schema_budget=schema_budget, schema_eager=self.tool_schema_eager)
         definitions = ([td for td, _ in entries if td is plan_tool or self._tool_is_advertisable(td)]
                        if self.max_tool_rounds else [])
         if deferred:
@@ -4162,13 +4167,15 @@ class ToolDispatcher:
         schema_budget = 0 if planning or advice_turn else (
             receipts.opened.get("tool_schema_budget", 0) if receipts else self.tool_schema_budget
         )
-        if schema_budget > 0:
+        schema_eager = receipts.opened.get("tool_schema_eager") if receipts else self.tool_schema_eager
+        schema_eager = frozenset(schema_eager) if schema_budget and schema_eager is not None else None
+        if schema_budget and schema_eager is None:
             # A pinned schema budget preserves the user's budgeted catalog:
             # only the implicitly added local range reader is dropped here.
             tool_entries = [(td, source) for td, source in tool_entries if not _implicit_builtin_range_reader(td)]
         advertised = [td for td, _src in tool_entries if self._tool_is_advertisable(td) or td is plan_tool]
         deferred, opening_budget_error = self._plan_deferred_catalog(
-            tool_entries, max_tool_rounds, schema_budget=schema_budget,
+            tool_entries, max_tool_rounds, schema_budget=schema_budget, schema_eager=schema_eager,
         )
         if opening_budget_error and not expected_runtime:
             raise opening_budget_error
@@ -4333,6 +4340,8 @@ class ToolDispatcher:
                 runtime["deferred_tools"] = {"version": 2 if schema_budget else 1, "names": sorted(deferred.definitions)}
             if schema_budget:
                 runtime["tool_schema_budget"] = schema_budget
+            if schema_eager is not None:
+                runtime["tool_schema_eager"] = sorted(schema_eager)
             if skills:
                 runtime["local_skills"] = {
                     "version": GRIMOIRE_SKILLDOC_PROFILE if skilldocs else 1, "entries": skills.contract(),
@@ -4430,7 +4439,7 @@ class ToolDispatcher:
                             sources = {td.name: source for td, source in tool_entries}
                             deferred = self._deferred_catalog(
                                 [(td, sources[td.name]) for td in prior if td is not search],
-                                max_tool_rounds, schema_budget=schema_budget,
+                                max_tool_rounds, schema_budget=schema_budget, schema_eager=schema_eager,
                             )
                             actual_hidden = set(deferred.definitions) if deferred else set()
                             if actual_hidden != hidden:
