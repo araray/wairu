@@ -244,18 +244,21 @@ def test_cli_detaches_and_reads_both_streams_through_new_processes(tmp_path):
 def test_cli_terminal_input_resize_and_reattach_preserve_the_process(tmp_path):
     import fcntl
     import select
+    import stat
     import struct
     import termios
     from contextlib import contextmanager
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    home = tmp_path / "home"
+    home = tmp_path / ("home-with-a-long-journal-path-" * 4 if sys.platform == "linux" else "home")
     home.mkdir()
     journal = SessionJournal(home / ".local/share/wairu/journal")
     jobs = ProcessJobs(journal, workspace, "conversation")
     command = [str(Path(PYTHON).with_name("wairu")), "jobs"]
-    options = {"cwd": workspace, "env": {**os.environ, "HOME": str(home)}}
+    options = {"cwd": workspace, "env": {
+        **os.environ, "HOME": str(home), "XDG_DATA_HOME": str(home / ".local/share"),
+    }}
 
     def cli(*arguments, data=None):
         return subprocess.run([*command, *arguments], **options, input=data, capture_output=True, timeout=15)
@@ -313,6 +316,11 @@ def test_cli_terminal_input_resize_and_reattach_preserve_the_process(tmp_path):
     try:
         until(lambda: b"ready" in jobs.read(job_id, "stdout", 0, 200)[1])
         if sys.platform == "linux":
+            directory = jobs.journal.path.parent / "terminals"
+            [endpoint] = list(directory.iterdir())
+            assert len(os.fsencode(endpoint)) > 107 and stat.S_ISSOCK(endpoint.stat().st_mode)
+            assert stat.S_IMODE(endpoint.stat().st_mode) == 0o600
+            assert stat.S_IMODE(directory.stat().st_mode) == 0o700
             sample = until(lambda: jobs.inspect(job_id, include_sample=True).get("process_sample"))
             assert sample["states"].get("sleeping") and sample["basis"] == "linux_proc_session"
             shown = cli("show", job_id)
@@ -342,6 +350,8 @@ def test_cli_terminal_input_resize_and_reattach_preserve_the_process(tmp_path):
             os.write(terminal, b"second\n")
             read_until(terminal, b"answer-2 37x103")
         assert settled(jobs, job_id)["returncode"] == 7
+        if sys.platform == "linux":
+            assert not endpoint.exists()
         page, data = jobs.read(job_id, "stdout", 0, 200)
         assert page["job"]["terminal"] == "pty"
         assert [line for line in data.split(b"\r\n") if not line.startswith(b"resized ")] == [

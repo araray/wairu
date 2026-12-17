@@ -11,7 +11,6 @@ import select
 import signal
 import socket
 import sqlite3
-import stat
 import struct
 import sys
 import termios
@@ -20,6 +19,7 @@ import tty
 from contextlib import suppress
 from pathlib import Path
 
+from wairu.host.local_socket import is_owner, local_socket_path
 from wairu.sessions.live_process_usage import observe_local_process
 from wairu.sessions.process_jobs import (
     ACTIVE_JOB_STATES,
@@ -53,15 +53,13 @@ except OSError as exc:
 """
 
 
-def _endpoint(jobs, job_id, *, create=False):
-    directory = Path("/tmp") / f"wairu-job-tty-{os.getuid()}"
-    if create:
-        directory.mkdir(mode=0o700, exist_ok=True)
-    info = directory.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise JobError("The local terminal control directory is unavailable")
-    key = hashlib.sha256(os.fsencode(jobs.journal.path.resolve()) + b"\0" + job_id.encode()).hexdigest()
-    return directory / key[:32]
+def _endpoints(jobs, job_id):
+    journal = jobs.journal.path.resolve()
+    key = hashlib.sha256(os.fsencode(journal) + b"\0" + job_id.encode()).hexdigest()[:32]
+    legacy = Path("/tmp") / f"wairu-job-tty-{os.getuid()}" / key
+    if sys.platform == "linux":
+        return journal.parent / "terminals" / key, legacy
+    return (legacy,)
 
 
 def _resize(master, rows, columns):
@@ -132,7 +130,7 @@ async def _stop_terminal(process, master, done):
 
 async def run_terminal(jobs, job_id, argv, *, cwd, timeout_seconds, output, on_process_sample=None):
     master, slave = os.openpty()
-    path = server = done = None
+    path = identity = server = done = None
     clients = set()
     loop = asyncio.get_running_loop()
     eof = loop.create_future()
@@ -155,6 +153,9 @@ async def run_terminal(jobs, job_id, argv, *, cwd, timeout_seconds, output, on_p
                 eof.set_result(None)
 
     async def control(reader, writer):
+        if sys.platform == "linux" and not is_owner(writer.get_extra_info("socket")):
+            writer.close()
+            return
         client = asyncio.current_task()
         clients.add(client)
         try:
@@ -175,14 +176,17 @@ async def run_terminal(jobs, job_id, argv, *, cwd, timeout_seconds, output, on_p
     try:
         os.set_blocking(master, False)
         _resize(master, 24, 80)
-        address = _endpoint(jobs, job_id, create=True)
+        address = _endpoints(jobs, job_id)[0]
+        address.parent.mkdir(mode=0o700, exist_ok=True)
         # Binding first makes ownership of the filesystem entry explicit.
         # A failed bind leaves any pre-existing entry untouched.
         listener = socket.socket(socket.AF_UNIX)
         try:
-            listener.bind(str(address))
-            path = address
-            path.chmod(0o600)
+            with local_socket_path(address, listener=True) as endpoint:
+                listener.bind(str(endpoint))
+                path = address
+                identity = endpoint.lstat()
+                endpoint.chmod(0o600)
             listener.listen()
             server = await asyncio.start_unix_server(control, sock=listener)
         except BaseException:
@@ -236,8 +240,10 @@ async def run_terminal(jobs, job_id, argv, *, cwd, timeout_seconds, output, on_p
         os.close(master)
         if slave is not None:
             os.close(slave)
-        if path is not None:
-            path.unlink(missing_ok=True)
+        if identity is not None:
+            with suppress(FileNotFoundError):
+                if os.path.samestat(identity, path.lstat()):
+                    path.unlink()
         output.flush()
 
 
@@ -248,21 +254,36 @@ def terminal_job(jobs, job_id):
     return job
 
 
+def _connect_terminal(client, endpoints):
+    for position, path in enumerate(endpoints):
+        try:
+            with local_socket_path(path, listener=True) as endpoint:
+                client.connect(str(endpoint))
+        except (FileNotFoundError, ConnectionRefusedError):
+            continue
+        except (PermissionError, ValueError) as exc:
+            if position:
+                continue  # An unusable old directory must not block a new job that is starting.
+            raise JobError("The job's terminal control directory is unavailable") from exc
+        if sys.platform == "linux" and not is_owner(client):
+            raise JobError("The terminal supervisor belongs to a different user")
+        return True
+    return False
+
+
 def _request(jobs, job_id, data, *, probe=False):
     deadline = time.monotonic() + _READY_WAIT
+    endpoints = _endpoints(jobs, job_id)
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(_REQUEST_WAIT + 1)
         while True:
             if terminal_job(jobs, job_id)["state"] not in {"queued", "running"}:
                 raise JobError("The job's terminal is no longer running")
-            try:
-                client.connect(str(_endpoint(jobs, job_id)))
-            except (FileNotFoundError, ConnectionRefusedError) as exc:
-                if time.monotonic() >= deadline:
-                    raise JobError("The job's terminal control is unavailable") from exc
-                time.sleep(0.05)
-            else:
+            if _connect_terminal(client, endpoints):
                 break
+            if time.monotonic() >= deadline:
+                raise JobError("The job's terminal control is unavailable")
+            time.sleep(0.05)
         try:
             client.sendall(data)
             reply = client.recv(1)

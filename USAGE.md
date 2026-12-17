@@ -5216,6 +5216,10 @@ resizes the job's PTY when your terminal size changes. Use
 `jobs send` reads up to 16 KiB from stdin. The terminal's echo setting
 determines whether typed input also appears in the retained output.
 
+On Linux, Wairu keeps new terminal control sockets beside the job
+journal. A client that reopens the same journal can also attach to jobs
+started by older supervisors.
+
 PTY jobs report `terminal: pty`. Both output descriptors share the
 `stdout` byte cursor and `stderr` is empty. Attach replays retained terminal
 bytes from the selected cursor. `jobs read` still supports exact base64
