@@ -110,6 +110,9 @@ def test_attached_summary_retires_verified_citations_across_recorded_turns(route
                 assert old not in handoff and '"superseded_source":true' in handoff
             else:
                 assert handoff == original_handoff
+            if phase in {"change", "restore"}:
+                patch_reply = fixture.native_feedback(messages, "patch")[-1][1]
+                assert json.loads(patch_reply)["replaced"] == 1
             assert sibling in handoff and prepare in handoff
         return {**message, "content": answer}
 
