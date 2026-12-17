@@ -1340,8 +1340,9 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
 @pytest.mark.parametrize("cut", ["review_before_workers", "review_after_members"], ids=["subset", "offline-seal"])
 def test_workflow_swarm_recovers_with_reviewers_offline(tmp_path, cut):
-    from benchmarks import replacement as fixture
     from llmcore.api import LLMCore
+
+    from benchmarks import replacement as fixture
 
     root = tmp_path / "workspace"
     root.mkdir()
