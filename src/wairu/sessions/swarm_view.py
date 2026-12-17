@@ -153,6 +153,7 @@ def swarm_batch_label(row: dict, *, full_id: bool = False) -> str:
 
 def _provider_activity(roster: dict, now: float) -> dict[int, tuple[str, str]]:
     activity = {}
+    budget_activity = {}
     for route in roster.get("routes", ()):
         target = f"{route['provider']}/{route['model']}"
         account_until = route.get("account_capacity", {}).get("blocked_until", 0.0)
@@ -177,6 +178,13 @@ def _provider_activity(roster: dict, now: float) -> dict[int, tuple[str, str]]:
         ):
             for ordinal in route.get(field, ()):
                 activity[ordinal] = status
+        for waiter in route.get("peer_budget_waiters", ()):
+            denial = waiter["denial"]
+            required, available = (format_usd(denial[key]) for key in ("required_nusd", "available_nusd"))
+            budget_activity[waiter["member"]] = (
+                "waiting for budget", f"{target} · needs {required} reserved · {available} available",
+            )
+    activity.update(budget_activity)
     return activity
 
 
@@ -212,6 +220,7 @@ def format_swarm_progress(roster: dict) -> str:
     for count, label in (
         (states["started"], "running"),
         (states["waiting for provider"], "waiting for provider"),
+        (states["waiting for budget"], "waiting for budget"),
         (states["provider cooldown"], "in provider cooldown"),
         (states["account cooldown"], "in account cooldown"),
         (states["overload cooldown"], "in overload cooldown"),

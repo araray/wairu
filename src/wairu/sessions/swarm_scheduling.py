@@ -56,6 +56,7 @@ SHRINK_INTERVAL = 2
 POLL_SECONDS = 0.15
 logger = logging.getLogger(__name__)
 _wait_observer: ContextVar[Callable[[str, str, str], None] | None] = ContextVar("route_wait_observer", default=None)
+_active_ticket: ContextVar[tuple[MemberSchedule, str] | None] = ContextVar("swarm_active_ticket", default=None)
 _ADMISSION_COUNT = "count(CASE WHEN state<>'expired_before_dispatch' THEN started_at END)"
 _UNSENT_COUNT = "sum(state IN ('queued','held','abandoned','cancelled','expired','expired_before_dispatch'))"
 
@@ -67,6 +68,22 @@ def observe_schedule_wait(observer: Callable[[str, str, str], None] | None):
         yield
     finally:
         _wait_observer.reset(token)
+
+
+def live_swarm_budget_ticket(journal: SessionJournal, workspace: str, owner: str) -> str | None:
+    """Locate the active route ticket of this exact recorded worker request."""
+    if active := _active_ticket.get():
+        schedule, token = active
+        expected = f"swarm/{schedule.batch}/generation/{schedule.generation}/member/{schedule.member}"
+        if (owner == expected and schedule.request_start_seq is not None
+                and schedule.scheduler.journal is journal and schedule.scheduler.workspace == workspace):
+            return token
+    return None
+
+
+def set_peer_budget_wait_in(db: Connection, token: str, denial: dict | None) -> None:
+    db.execute("UPDATE swarm_slots SET peer_budget_wait=? WHERE id=? AND state='active'",
+               (json.dumps(denial) if denial is not None else None, token))
 
 
 class ScheduleDeadline(ValueError):
@@ -99,12 +116,14 @@ def _ensure_scheduling(db: Connection) -> None:
         seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, workspace TEXT NOT NULL,
         provider TEXT NOT NULL, model TEXT NOT NULL, batch TEXT NOT NULL, generation INTEGER NOT NULL,
         member INTEGER NOT NULL, state TEXT NOT NULL, queued_at REAL NOT NULL,
-        started_at REAL, ended_at REAL, request_start_seq INTEGER, request_stream TEXT)""")
+        started_at REAL, ended_at REAL, request_start_seq INTEGER, request_stream TEXT, peer_budget_wait TEXT)""")
     columns = _slot_columns(db)
     if "request_start_seq" not in columns:
         db.execute("ALTER TABLE swarm_slots ADD COLUMN request_start_seq INTEGER")
     if "request_stream" not in columns:
         db.execute("ALTER TABLE swarm_slots ADD COLUMN request_stream TEXT")
+    if "peer_budget_wait" not in columns:
+        db.execute("ALTER TABLE swarm_slots ADD COLUMN peer_budget_wait TEXT")
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_route
         ON swarm_slots(workspace,provider,model,state,seq)""")
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_batch
@@ -1095,6 +1114,7 @@ class RouteScheduler:
                 (self.workspace, batch, generation),
             ).fetchall()
             result = [dict(row) for row in rows]
+            budget_waits = self._peer_budget_waits_in(db, batch, generation)
             overload = overload_status(db, self.workspace, self.clock())
             for scope, field in ((self.workspace, "shared_capacity"), (ACCOUNT_SCOPE, "account_capacity")):
                 capacity_by_instance = {
@@ -1105,6 +1125,8 @@ class RouteScheduler:
                     if capacity := capacity_by_instance.get(route["provider"]):
                         route[field] = capacity
             for route in result:
+                if waiting := budget_waits.get((route["provider"], route["model"])):
+                    route["peer_budget_waiters"] = waiting
                 if policy := overload.get((route["provider"], route["model"])):
                     route["overload"] = policy
                     if policy["probe_after"]:
@@ -1114,6 +1136,31 @@ class RouteScheduler:
                     csv = route[field]
                     route[field] = sorted(map(int, csv.split(","))) if csv else []
             return result
+
+    def _peer_budget_waits_in(self, db, batch, generation):
+        from wairu.sessions.spending import valid_budget_denial
+
+        waits = {}
+        if "peer_budget_wait" not in _slot_columns(db):
+            return waits
+        rows = db.execute(
+            """SELECT provider,model,member,request_start_seq,peer_budget_wait FROM swarm_slots
+            WHERE workspace=? AND batch=? AND generation=? AND state='active'
+              AND request_start_seq IS NOT NULL AND peer_budget_wait IS NOT NULL
+            ORDER BY member,seq""", (self.workspace, batch, generation),
+        ).fetchall()
+        if not rows or not JournalWriter(self.journal, self.workspace, "", "swarm", batch).claimed():
+            return waits
+        for row in rows:
+            try:
+                denial = json.loads(row["peer_budget_wait"])
+            except (TypeError, ValueError):
+                continue
+            if valid_budget_denial(denial):
+                waits.setdefault((row["provider"], row["model"]), []).append({
+                    "member": row["member"], "attempt_sequence": row["request_start_seq"], "denial": denial,
+                })
+        return waits
 
 
 async def _write(journal: SessionJournal, operation, *args, **kwargs):
@@ -1251,7 +1298,11 @@ class MemberSchedule:
                 raise ScheduleDeadline("Request reached its scheduling deadline before provider dispatch")
             self._delay_managed_error = None
             provider_entered = True
-            yield
+            context = _active_ticket.set((self, token))
+            try:
+                yield
+            finally:
+                _active_ticket.reset(context)
             state = "completed"
         except StopBeforeDispatch as exc:
             state = "cancelled"

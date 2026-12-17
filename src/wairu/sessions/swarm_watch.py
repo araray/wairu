@@ -385,6 +385,8 @@ def swarm_watch_snapshot(journal, workspace, batch, members=()):
         raise ValueError("Choose worker ordinals from this swarm")
     activity = observe_swarm_workers(journal, workspace, roster, members=members)
     routing = _provider_activity(roster, time()) if activity["coordinator_active"] and activity["observation"] == "observed" else {}
+    peer_waits = {wait["member"]: wait for route in roster.get("routes", ())
+                  for wait in route.get("peer_budget_waiters", ())} if routing else {}
     rows = []
     for member in roster["members"]:
         ordinal = member["ordinal"]
@@ -412,7 +414,10 @@ def swarm_watch_snapshot(journal, workspace, batch, members=()):
             row["writer_receipts"] = receipts
         if member.get("generation", 1) == roster["generation"] and ordinal in routing:
             phase, detail = routing[ordinal]
-            row["scheduling"] = {"state": phase, "detail": detail}
+            if phase != "waiting for budget" or member["state"] == "started":
+                row["scheduling"] = {"state": phase, "detail": detail}
+                if phase == "waiting for budget":
+                    row["peer_budget_wait"] = peer_waits[ordinal]
         rows.append(row)
     return {"schema": "wairu.swarm.watch.v1", "batch_id": batch, "generation": roster["generation"],
             "through_seq": roster["through_seq"], "state": roster["state"], "members": rows,

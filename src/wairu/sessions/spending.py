@@ -1341,14 +1341,35 @@ class BudgetGuard:
 
     async def _admit_with_peers(self, peers: _PeerReservations, attempt: str, ceiling: int, reserve):
         from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
-        from wairu.sessions.swarm_scheduling import POLL_SECONDS
+        from wairu.sessions.swarm_scheduling import POLL_SECONDS, live_swarm_budget_ticket, set_peer_budget_wait_in
+
+        journal = self.ledger.journal
+        ticket = live_swarm_budget_ticket(journal, self.ledger.workspace, self.owner)
+        published = None
+
+        def clear_on_admission(db):
+            if self._check_admission is not None:
+                self._check_admission(db)
+            set_peer_budget_wait_in(db, ticket, None)
 
         def try_reserve():
             try:
-                reserve()
+                if published is None:
+                    reserve()
+                else:
+                    reserve(check_admission=clear_on_admission)
             except (_ReservationFundsError, BudgetDispatchPaused, StopBeforeDispatch) as denial:
                 return denial
             return None
+
+        def publish_wait(denial):
+            try:
+                with journal.write_receipts(timeout=0) as db:
+                    set_peer_budget_wait_in(db, ticket, denial)
+            except (sqlite3.Error, OSError):
+                # A live observation must never change the admission decision.
+                return False
+            return True
 
         clock = asyncio.get_running_loop().time
         while True:
@@ -1372,11 +1393,15 @@ class BudgetGuard:
                     if peers.releasable(self.budget, self._peer_attempts) < denial.shortfall:
                         raise denial
             if isinstance(denial, BudgetDispatchPaused):
+                if published is not None and await journal.run_write(publish_wait, None):
+                    published = None
                 await asyncio.sleep(POLL_SECONDS)
                 continue
             started = clock()
             self.reservation_waits += 1
             try:
+                if ticket is not None and denial.denial != published and await journal.run_write(publish_wait, denial.denial):
+                    published = denial.denial
                 await changed.wait()
             finally:
                 self.reservation_wait_seconds += clock() - started

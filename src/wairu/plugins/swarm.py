@@ -825,13 +825,15 @@ class LocalSwarm:
                 wait = max(0, math.ceil(route["blocked_until"] - time.time()))
                 detail = f" · retry in {wait}s" if wait else ""
                 detail += format_route_capacity(route)
+                if peer_waiters := route.get("peer_budget_waiters"):
+                    detail += f" · {len(peer_waiters)} waiting for budget"
                 waiting = route["queued_members"]
                 if waiting:
                     detail += " · waiting members " + ", ".join(map(str, waiting[:5]))
                     if len(waiting) > 5:
                         detail += f" (+{len(waiting) - 5})"
                 lines.append(
-                    f"{route['provider']}/{route['model']} · {route['active']} active, "
+                    f"{route['provider']}/{route['model']} · {route['active']} active route slots, "
                     f"{route['queued']} waiting · route limit {route['capacity']}{detail}"
                 )
         if budget_id:

@@ -4399,6 +4399,96 @@ main()
             assert len(script.requests) == 4 and not script.failures
 
 
+@pytest.mark.parametrize("interrupted", [False, True], ids=["peer-settles", "coordinator-killed"])
+def test_installed_watch_distinguishes_peer_budget_wait_from_request_dispatch(tmp_path, interrupted):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_view import format_swarm_progress
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    entered, release = threading.Event(), threading.Event()
+
+    class Reviews:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            assert body["stream"]
+            if len(self.requests) == 1:
+                def hold():
+                    entered.set()
+                    assert release.wait(60)
+                    return "First review verified. GOAL_COMPLETE"
+
+                return hold
+            return "Second review verified. GOAL_COMPLETE"
+
+    with fixture.serve(script := Reviews()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        budget = BudgetLedger(journal, str(workspace)).create(400_000_000, 160)
+        command = [str(entry), *flags[:2], "swarm", "run", "--budget", budget, "--require-complete",
+                   "--model", f"deepseek:{fixture.MODEL}", "--task", "Check one.", "--task", "Check two."]
+
+        def cli(*arguments):
+            code, expired, stdout, stderr = fixture.invoke(entry, [*flags[:2], "swarm", *arguments], env, workspace, 25)
+            assert code == 0 and not expired, (code, stderr)
+            return stdout
+
+        with subprocess.Popen(command, env=env, cwd=workspace, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True) as owner:
+            try:
+                assert entered.wait(30)
+                [row] = journal.streams(str(workspace), "swarm")
+                batch = row["id"]
+                deadline = time.monotonic() + 15
+                while True:
+                    roster = read_swarm(journal, str(workspace), batch)
+                    waiting = [waiter for route in roster["routes"] for waiter in route.get("peer_budget_waiters", ())]
+                    if waiting:
+                        break
+                    assert time.monotonic() < deadline and owner.poll() is None
+                    time.sleep(0.05)
+                [waiter] = waiting
+                assert waiter["denial"]["scope"] == "workspace"
+                assert waiter["denial"]["required_nusd"] > waiter["denial"]["available_nusd"]
+                assert len(script.requests) == 1
+                assert "1 waiting for budget" in format_swarm_progress(roster)
+                [route] = json.loads(cli("status", batch))["routes"]
+                assert route["active"] == 2 and route["peer_budget_waiters"] == waiting
+                selected = ("watch", batch, "--member", str(waiter["member"]), "--once")
+                snapshot = json.loads(cli(*selected, "--json"))
+                [member] = snapshot["members"]
+                assert snapshot["coordinator_active"] and member["scheduling"]["state"] == "waiting for budget"
+                assert member["peer_budget_wait"] == waiter and member["activity"]["at"] == waiter["attempt_sequence"]
+                rendered = cli(*selected).decode()
+                assert "waiting for budget" in rendered and "reserved" in rendered
+                assert len(script.requests) == 1
+
+                if interrupted:
+                    owner.kill()
+                    assert owner.wait(timeout=15) < 0
+                else:
+                    release.set()
+                    out, err = owner.communicate(timeout=30)
+                    assert owner.returncode == 0 and json.loads(out)["state"] == "completed", (out, err)
+
+                after = json.loads(cli(*selected, "--json"))
+                assert not after["coordinator_active"] and "peer_budget_wait" not in after["members"][0]
+                assert all("peer_budget_waiters" not in route for route in json.loads(cli("status", batch))["routes"])
+                assert len(script.requests) == (1 if interrupted else 2) and not script.failures
+            finally:
+                release.set()
+                if owner.poll() is None:
+                    owner.kill()
+                    owner.wait(timeout=10)
+
+
 @pytest.mark.parametrize(("native", "interrupted", "with_reads"), [
     (False, False, False), (False, True, False), (True, False, False), (False, False, True), (False, True, True),
 ], ids=["buffered-settled", "buffered-owner-killed", "native-settled", "coverage-settled", "coverage-owner-killed"])
