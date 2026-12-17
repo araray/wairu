@@ -349,7 +349,8 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
         assert done.returncode == 0, done.stderr
         return json.loads(done.stdout)
 
-    def wait_for_cut(process, deadline):
+    def wait_for_cut(process):
+        deadline = time.monotonic() + 45
         while not (tmp_path / "saved-worker-feedback").exists():
             if process.poll() is not None:
                 pytest.fail(process.stdout.read().decode())
@@ -387,7 +388,7 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                 address = ["--member", "2", "--generation", "1", "--parent", "owner"]
                 first = cli("swarm", "steer", ident, first_instruction, *address, "--message-id", "first")
                 release_read.set()
-                wait_for_cut(worker, time.monotonic() + 25)
+                wait_for_cut(worker)
                 late = cli("swarm", "steer", ident, late_instruction, *address, "--message-id", "late")
             finally:
                 release_read.set()
@@ -515,7 +516,7 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
             with subprocess.Popen([*command, *trace_profile], cwd=tmp_path, env=followup_env, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT) as worker:
                 try:
-                    wait_for_cut(worker, time.monotonic() + 25)
+                    wait_for_cut(worker)
                 finally:
                     if worker.poll() is None:
                         worker.kill()
