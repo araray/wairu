@@ -1999,7 +1999,8 @@ main()
         command = [*harness.exe, *interactive, "--resume-turn", turn.id]
         with Peer(command, harness.env, tmp_path, 140, tmp_path / "resumed.log") as resumed:
             resumed.terminal(b"Budget still active.")
-            resumed.terminal(b"tokens: in")
+            completion = resumed.terminal(b"tokens: in", b"budget_unconfirmed")
+            assert completion == b"tokens: in"
             resumed.send(b"/quit\r")
             assert resumed.process.wait(timeout=20) == 0
 
