@@ -18,6 +18,7 @@ import time
 import tty
 from contextlib import suppress
 from pathlib import Path
+from typing import Literal
 
 from wairu.host.local_socket import is_owner, local_socket_path
 from wairu.sessions.live_process_usage import observe_local_process
@@ -362,8 +363,8 @@ async def _read_keys(fd, *, wait):
         return None
 
 
-async def attach_terminal(jobs, job_id, offset=0):
-    """Bridge the operator's terminal until disconnect or job settlement."""
+async def attach_terminal(jobs, job_id, offset=0) -> Literal["detached", "settled"]:
+    """Bridge the operator's terminal and report how the attachment ended."""
     await asyncio.to_thread(terminal_job, jobs, job_id)
     input_fd, output_fd = sys.stdin.fileno(), sys.stdout.fileno()
     if not (os.isatty(input_fd) and os.isatty(output_fd)):
@@ -386,7 +387,7 @@ async def attach_terminal(jobs, job_id, offset=0):
             if state not in ACTIVE_JOB_STATES:
                 if more:
                     continue
-                return
+                return "settled"
             if state in {"queued", "running"}:
                 dimensions = os.get_terminal_size(output_fd)
                 if dimensions != size and dimensions.lines and dimensions.columns:
@@ -401,7 +402,7 @@ async def attach_terminal(jobs, job_id, offset=0):
             if keys is None:
                 continue
             if not keys:
-                return
+                return "detached"
             send, escape, _ = keys.partition(b"\x1d")
             if send and state in {"queued", "running"}:
                 try:
@@ -410,7 +411,7 @@ async def attach_terminal(jobs, job_id, offset=0):
                     if (await asyncio.to_thread(terminal_job, jobs, job_id))["state"] in {"queued", "running"}:
                         raise
             if escape:
-                return
+                return "detached"
     finally:
         # A detached full-screen program may have left display modes enabled.
         with suppress(OSError):

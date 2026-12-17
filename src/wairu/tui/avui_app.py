@@ -2851,8 +2851,9 @@ class WairuAvui:
         offset = int(args[1]) if len(args) == 2 else 0
         await asyncio.to_thread(terminal_job, jobs, job_id)
         await asyncio.to_thread(jobs.read, job_id, "stdout", offset, 1)
-        await suspend(lambda: attach_terminal(jobs, job_id, offset))
-        self.notices.announce("Returned to chat · Enter sends")
+        outcome = await suspend(lambda: attach_terminal(jobs, job_id, offset))
+        label = "Terminal ended" if outcome == "settled" else "Terminal detached"
+        self._append(TranscriptRole.SYSTEM, f"{label} · Returned to chat")
 
     def _close_job_output(self):
         if self.job_output is not None and self.surface.tree is not None:
