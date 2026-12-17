@@ -6949,16 +6949,9 @@ class ToolDispatcher:
             raise UnsettledTurn("budget_unconfirmed", "The original OpenRouter reply is awaiting a verified settlement") from exc
 
     async def _confirmed_completion_session(self, saved):
-        from llmcore.exceptions import LLMCoreError
-        from llmcore.sessions import SessionInputPin
+        from wairu.sessions.coding_archive import confirm_saved_completion_session
 
-        try:
-            session = await self._llmcore.get_session(self._session_id)
-        except LLMCoreError as exc:
-            raise UnsettledTurn("history_unavailable", "The saved completion disappeared during recovery") from exc
-        if saved.output_pin != SessionInputPin.from_session(self._session_id, session):
-            raise UnsettledTurn("history_changed", "The saved model reply changed during recovery")
-        return session
+        return await confirm_saved_completion_session(self._llmcore, self._session_id, saved)
 
     async def _bind_saved_completion(self, receipts, step, initial, options, runtime, *, original=None,
                                      prefer_text_stream=False):

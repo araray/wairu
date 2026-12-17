@@ -84,6 +84,20 @@ async def read_bound_saved_completion(client, binding, session_id):
         raise UnsettledTurn("history_unavailable", "The saved model reply could not be checked") from exc
 
 
+async def confirm_saved_completion_session(client, session_id, reply):
+    """Read the same session head before committing its model step."""
+    from llmcore.exceptions import LLMCoreError
+    from llmcore.sessions import SessionInputPin
+
+    try:
+        session = await client.get_session(session_id)
+    except LLMCoreError as exc:
+        raise UnsettledTurn("history_unavailable", "The saved completion disappeared during recovery") from exc
+    if reply.output_pin != SessionInputPin.from_session(session_id, session):
+        raise UnsettledTurn("history_changed", "The saved model reply changed during recovery")
+    return session
+
+
 def saved_completion_spend(reply, key, turn, *, pool, route):
     """Bind a saved completion to the exact charge and admitted destination."""
     if reply is None:
