@@ -142,8 +142,11 @@ Resume checks the recorded pool before sending more work. If its
 members or their settings changed, restore the original pool settings.
 If a member was rate-limited, Wairu keeps it out of eligible routes
 until the original cooldown expires. The corresponding spending hold
-remains visible in the budget. See the recorded cooldown with
-`wairu turn show TURN_ID --events`.
+remains visible in the budget. Use `wairu turn show TURN_ID` for active
+deadlines and `wairu turn watch TURN_ID --once` for recorded cooldowns.
+When every member is cooling down, a resume that needs a new request
+reports `pool_cooling_down`. An approved provider retry stays pending.
+Resume the turn again once its earliest cooldown expires.
 
 Add `--engine darwin` to the command above to cover the recorded parent
 cycle on a direct card-priced native route. The parent stores a verified

@@ -1791,12 +1791,15 @@ def test_headless_exhausted_pool_waits_without_spending_again(tmp_path):
         handler.wfile.write(body)
 
     with guarded_coding(tmp_path, "kimi", "moonshot-v1-8k", pool=True, respond=respond) as harness:
-        def lines(*args, expected=0):
+        def invoke(*args, expected=0):
             result = subprocess.run(
                 [*harness.exe, *args], cwd=tmp_path, env=harness.env, capture_output=True, text=True, timeout=35,
             )
             assert result.returncode == expected, (result.stdout, result.stderr)
-            return [json.loads(line) for line in result.stdout.splitlines()]
+            return result.stdout
+
+        def lines(*args, expected=0):
+            return [json.loads(line) for line in invoke(*args, expected=expected).splitlines()]
 
         cli = harness.cli
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
@@ -1820,21 +1823,25 @@ def test_headless_exhausted_pool_waits_without_spending_again(tmp_path):
         watch = lines("turn", "watch", turn, "--json", "--once")
         watched = [frame for record in watch for frame in record.get("events", ()) if frame["type"] == "model.pool_cooldown"]
         assert [frame["target"] for frame in watched] == [frame["target"] for frame in observed]
+        assert invoke("turn", "watch", turn, "--once").count("HTTP 429 · until") == 2
 
         balance = cli("budget", "show", budget, "--attempts")
         assert [row["state"] for row in balance["attempts"]] == ["unknown", "unknown"]
         resume = ["--resume-turn", turn, "--output-format", "json"]
         rejected_without_approval = cli(*resume, expected=1)
         assert rejected_without_approval["state"] == "provider_outcome_unknown"
-        assert rejected_without_approval["recovery"]["through_seq"] == status["through_seq"]
-        cli("turn", "retry-provider", turn, "--at", str(status["through_seq"]))
+        reviewed = cli("turn", "show", turn)
+        assert rejected_without_approval["recovery"]["through_seq"] == reviewed["through_seq"]
+        cli("turn", "retry-provider", turn, "--at", str(reviewed["through_seq"]))
         pending = cli("turn", "show", turn)
         blocked = cli(*resume, expected=1)
         assert blocked["state"] == "pool_cooling_down" and blocked["pool_retry_at_ms"] == deadline
         limited = lines("--resume-turn", turn, "--output-format", "jsonl", expected=1)[-1]
         assert limited["state"] == "pool_cooling_down" and limited["pool_retry_at_ms"] == deadline
         still_pending = cli("turn", "show", turn)
-        assert still_pending["provider_retry"]["pending"] and still_pending["through_seq"] == pending["through_seq"]
+        assert still_pending["provider_retry"]["pending"] and still_pending["provider_retry"] == pending["provider_retry"]
+        events = cli("turn", "show", turn, "--events")
+        assert sum(event["kind"] == "attempt.started" for event in events) == 1
         assert len(harness.calls) == 2 and cli("budget", "show", budget, "--attempts") == balance
 
         time.sleep(max(0, (deadline + 30 - time.time_ns() // 1_000_000) / 1_000))
