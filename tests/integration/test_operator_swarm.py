@@ -4399,8 +4399,8 @@ main()
             assert len(script.requests) == 4 and not script.failures
 
 
-@pytest.mark.parametrize("interrupted", [False, True], ids=["peer-settles", "coordinator-killed"])
-def test_installed_watch_distinguishes_peer_budget_wait_from_request_dispatch(tmp_path, interrupted):
+@pytest.mark.parametrize("outcome", ["peer-settles", "coordinator-killed", "dispatch-paused"])
+def test_installed_watch_distinguishes_peer_budget_wait_from_request_dispatch(tmp_path, outcome):
     from benchmarks import replacement as fixture
     from wairu.sessions.spending import BudgetLedger
     from wairu.sessions.swarm_view import format_swarm_progress
@@ -4473,10 +4473,31 @@ def test_installed_watch_distinguishes_peer_budget_wait_from_request_dispatch(tm
                 assert "waiting for budget" in rendered and "reserved" in rendered
                 assert len(script.requests) == 1
 
-                if interrupted:
+                if outcome == "coordinator-killed":
                     owner.kill()
                     assert owner.wait(timeout=15) < 0
                 else:
+                    if outcome == "dispatch-paused":
+                        held = json.loads(cli("pause", batch, "--generation", "1"))
+                        assert held["paused_at"] is not None
+
+                        def assert_held():
+                            paused = json.loads(cli("status", batch))
+                            assert paused["dispatch_paused_at"] == held["paused_at"]
+                            assert "1 held before dispatch" in format_swarm_progress(paused)
+                            [worker] = json.loads(cli(*selected, "--json"))["members"]
+                            assert worker["scheduling"]["state"] == "dispatch held"
+                            assert len(script.requests) == 1 and owner.poll() is None
+
+                        assert_held()
+                        release.set()
+                        deadline = time.monotonic() + 20
+                        while not any(member["state"] == "completed"
+                                      for member in read_swarm(journal, str(workspace), batch)["members"]):
+                            assert time.monotonic() < deadline and owner.poll() is None
+                            time.sleep(0.05)
+                        assert_held()
+                        assert json.loads(cli("continue", batch, "--generation", "1"))["paused_at"] is None
                     release.set()
                     out, err = owner.communicate(timeout=30)
                     assert owner.returncode == 0 and json.loads(out)["state"] == "completed", (out, err)
@@ -4484,7 +4505,7 @@ def test_installed_watch_distinguishes_peer_budget_wait_from_request_dispatch(tm
                 after = json.loads(cli(*selected, "--json"))
                 assert not after["coordinator_active"] and "peer_budget_wait" not in after["members"][0]
                 assert all("peer_budget_waiters" not in route for route in json.loads(cli("status", batch))["routes"])
-                assert len(script.requests) == (1 if interrupted else 2) and not script.failures
+                assert len(script.requests) == (1 if outcome == "coordinator-killed" else 2) and not script.failures
             finally:
                 release.set()
                 if owner.poll() is None:

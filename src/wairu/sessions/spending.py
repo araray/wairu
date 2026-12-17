@@ -1365,7 +1365,7 @@ class BudgetGuard:
 
         def publish_wait(denial):
             ticket, (turn_id, sequence) = active
-            evidence = {"turn_id": turn_id, "attempt_sequence": sequence, "denial": denial} if denial is not None else None
+            evidence = {"turn_id": turn_id, "attempt_sequence": sequence, "denial": denial}
             try:
                 with journal.write_receipts(timeout=0) as db:
                     set_peer_budget_wait_in(db, ticket, evidence)
@@ -1396,8 +1396,8 @@ class BudgetGuard:
                     if peers.releasable(self.budget, self._peer_attempts) < denial.shortfall:
                         raise denial
             if isinstance(denial, BudgetDispatchPaused):
-                if published and await journal.run_write(publish_wait, None):
-                    published = False
+                # The active slot is still waiting before dispatch. The views
+                # use the hold to show why it cannot send, even after a peer settles.
                 await asyncio.sleep(POLL_SECONDS)
                 continue
             started = clock()
