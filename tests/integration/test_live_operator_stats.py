@@ -15,6 +15,12 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger, format_usd
 
 
+def _visible_transcript_report(peer, marker):
+    while "Esc hides" in peer.screen.plain_text():
+        peer.read("the report to move to the transcript")
+    peer.visible(marker)
+
+
 def test_buffered_terminal_usage_is_journaled_and_available_after_reopen(tmp_path, monkeypatch):
     pytest.importorskip("openai")
     entry = Path(sys.executable).with_name("wairu-next")
@@ -406,7 +412,7 @@ def test_next_reports_failed_verification_through_the_repair_and_reports_the_pas
             finally:
                 release.set()
             peer.terminal(fixture.FINAL.encode())
-            peer.terminal(b"passed (exit 0).")
+            _visible_transcript_report(peer, "Required shell check · passed (exit 0)")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         turn.load()
@@ -499,9 +505,7 @@ def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monk
                     settle.set()
             peer.terminal(b"The approved check completed")
             if offload:
-                while "Esc hides" in peer.screen.plain_text():
-                    peer.read("the usage report to move to the transcript")
-                peer.visible("Shell feedback offload")
+                _visible_transcript_report(peer, "Shell feedback offload")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
