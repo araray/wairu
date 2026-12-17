@@ -444,7 +444,7 @@ def _file_citation(spec, flag):
 def freeze_sources(
     specs: list[str], seats: list[str], ref: str | None, reads: list[str] | None = None, *,
     config_path: Path | None = None, stop=None, workspace=False, json_specs=None, required_reads=(), checked_findings=(),
-    include_line_ranges=False, required_cite=(),
+    include_line_ranges=False, required_cite=(), check_read_batch=None,
 ) -> dict:
     passage_type()
     max_mib = _source_max_mib(config_path, workspace=workspace)
@@ -471,6 +471,8 @@ def freeze_sources(
         if not match:
             raise ValueError("Use --cite-read SEAT=BATCH/READ_ID or SEAT=BATCH/#SEQUENCE")
         seat, batch, address = match.groups()
+        if check_read_batch:
+            check_read_batch(batch)
         row = _checked_read(batch, address)
         key = row["id"]
         receipts[key] = row
@@ -555,6 +557,10 @@ def freeze_sources(
                                  commit=commit if multiple else None)
             if include_line_ranges and isinstance(selection, tuple):
                 fields["first_line"], fields["last_line"] = selection
+            elif include_line_ranges and isinstance(selection, str):
+                row = receipts[selection]
+                if len(span.text.splitlines()) == row["last"] - row["first"] + 1:
+                    fields["first_line"], fields["last_line"] = row["first"], row["last"]
             entry_id = fields["entry_id"]
             ranges[selection] = entry_id
             if entry_id in entries:
@@ -668,7 +674,7 @@ def freeze_index_sources(specs: list[str], seats: list[str], search_specs=None) 
 def freeze_evidence(
     cite, cite_read, cite_index, seats, source_ref, cite_search=None, *, config_path=None, stop=None, workspace=False,
     cite_json=None, cite_receipt=None, required_reads=(), checked_findings=(), include_line_ranges=False,
-    research_conversation=None, required_cite=(),
+    research_conversation=None, required_cite=(), check_read_batch=None,
 ):
     """Resolve all explicitly granted sources before model admission."""
     required_files, required_entries = [], []
@@ -691,7 +697,7 @@ def freeze_evidence(
         freeze_sources(cite or [], seats, source_ref, cite_read, config_path=config_path, stop=stop,
                        workspace=workspace, json_specs=cite_json, required_reads=required_reads,
                        checked_findings=checked_findings, include_line_ranges=include_line_ranges,
-                       required_cite=required_files)
+                       required_cite=required_files, check_read_batch=check_read_batch)
         if file_specs else None
     )
     if code_specs:

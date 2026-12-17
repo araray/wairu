@@ -265,22 +265,26 @@ class LocalCouncilConsult:
                 draft = packet.get("draft")
                 fields = ("source", "start", "end") if packet["commit"] else ("source", "start", "end", "revision")
 
-                def review_source(entry_id):
+                def review_source(seat, entry_id):
                     entry = packet["entries"][entry_id]
                     if entry.get("origin") == "dialogue":
                         from wairu.sessions.council_dialogue import dialogue_reference
 
                         return {**dialogue_reference(entry), **{key: entry[key] for key in fields}}
-                    lines = (packet["schema"] == MIXED_DRAFT_SCHEMA and "first_line" in entry)
+                    reads = packet.get("worker_reads", {}).get(seat, {}).get(entry_id)
+                    lines = "first_line" in entry and (reads or packet["schema"] == MIXED_DRAFT_SCHEMA)
                     return {
                         **{key: entry[key] for key in fields},
                         **(research_passage_reference(entry) if entry.get("origin") == "research" else {}),
                         **(draft_passage_scope(draft, entry_id) if draft else {}),
                         **({key: entry[key] for key in ("first_line", "last_line")} if lines else {}),
+                        **({"worker_reads": [
+                            {key: row[key] for key in ("batch", "member", "generation", "id")} for row in reads
+                        ]} if reads else {}),
                     }
 
                 sources = {**({"source_commit": packet["commit"]} if packet["commit"] else {}), "source_grants": {
-                    seat: [review_source(entry) for entry in entries]
+                    seat: [review_source(seat, entry) for entry in entries]
                     for seat, entries in packet["seats"].items() if entries
                 }}
                 if draft:
@@ -319,6 +323,8 @@ class LocalCouncilConsult:
                 source_note += " Each finding requires a verified line citation. Ask for deliverables those excerpts can support."
             if admission.parent_evidence_bytes:
                 source_note += " The owner authorized bounded source excerpts for evaluating cited findings."
+            if packet and packet.get("worker_reads"):
+                source_note += " Selected excerpts match confirmed Swarm file reads."
         return [ToolDefinition(
             name=COUNCIL_CONSULT_TOOL,
             description=(

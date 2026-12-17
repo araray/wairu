@@ -54,13 +54,15 @@ def private_council_limits(config, preset):
     if preset.get("seat_memory") and mode != "consultation":
         raise ValueError("A preset with owner-taught memory requires private Council consultation mode.")
     citations = limits["council_tool_citations"]
+    reads = limits["council_tool_read_receipts"]
+    workspace_reads = limits["council_tool_source_workspace"]
     search_receipts = limits["council_tool_search_receipts"]
     research_receipts = limits["council_tool_research_receipts"]
     dialogue_receipts = limits["council_tool_dialogue_receipts"]
     draft_receipts = limits["council_tool_draft_receipts"]
     draft_paths = limits["council_tool_draft_paths"]
     repair_only = limits["council_tool_draft_repair_only"]
-    source_grants = citations or search_receipts or research_receipts or dialogue_receipts or draft_receipts
+    source_grants = citations or reads or search_receipts or research_receipts or dialogue_receipts or draft_receipts
     require_source_citations = limits["council_tool_require_source_citations"]
     if type(require_source_citations) is not bool:
         raise ValueError("council_tool_require_source_citations must be a boolean")
@@ -72,7 +74,8 @@ def private_council_limits(config, preset):
     ref = limits["council_tool_source_ref"]
     source_bytes = limits["council_tool_source_bytes"]
     if (any(not isinstance(items, list) or any(not isinstance(item, str) or not item.isprintable() for item in items)
-            for items in (citations, search_receipts, research_receipts, dialogue_receipts, draft_receipts, draft_paths))
+                 for items in (citations, reads, search_receipts, research_receipts, dialogue_receipts, draft_receipts, draft_paths))
+            or type(workspace_reads) is not bool
             or type(repair_only) is not bool
             or not isinstance(ref, str) or not ref.strip() or not ref.isprintable()
             or type(source_bytes) is not int or not 0 < source_bytes <= 65_536):
@@ -83,11 +86,13 @@ def private_council_limits(config, preset):
         raise ValueError(f"Use council_tool_research_receipts with {RESEARCH_SELECTOR} for archived web evidence.")
     if source_grants and mode != "consultation":
         raise ValueError("Private Council source grants require consultation mode.")
-    if search_receipts and (citations or ref != "HEAD"):
+    if workspace_reads and (not reads or citations or draft_receipts or ref != "HEAD"):
+        raise ValueError("Use council_tool_source_workspace with worker reads and no committed sources.")
+    if search_receipts and (citations or ref != "HEAD" or (reads and not workspace_reads)):
         raise ValueError("Choose either committed Council source ranges or workspace search receipts.")
-    if dialogue_receipts and ref != "HEAD" and not citations:
+    if dialogue_receipts and ref != "HEAD" and not (citations or reads):
         raise ValueError("Use --source-ref with committed file passages.")
-    if draft_receipts and (search_receipts or research_receipts or ref != "HEAD"):
+    if draft_receipts and (reads or search_receipts or research_receipts or ref != "HEAD"):
         raise ValueError("Use --cite for file passages at the verified draft revision with --cite-draft.")
     if (draft_paths or repair_only) and not draft_receipts:
         raise ValueError("Private Council draft paths and repair scope require an exact draft receipt grant.")
@@ -106,7 +111,9 @@ def private_council_limits(config, preset):
 
 
 async def freeze_private_council_sources(limits, seats, config, *, conversation=None, client=None):
-    from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
+    from functools import partial
+
+    from wairu.sessions.council_sources import _seal_packet, freeze_evidence, scan_evidence_in_thread
     from wairu.sessions.council_dialogue import combine_dialogue_sources, freeze_dialogue_sources
     from wairu.sessions.council_swarm_draft import (
         combine_foreground_draft_passages,
@@ -115,10 +122,11 @@ async def freeze_private_council_sources(limits, seats, config, *, conversation=
     from wairu.sessions.session_redaction import redact_known_secrets
 
     citations = limits["council_tool_citations"]
+    reads = limits["council_tool_read_receipts"]
     receipts = [*limits["council_tool_search_receipts"], *limits["council_tool_research_receipts"]]
     dialogue = limits["council_tool_dialogue_receipts"]
     drafts = limits["council_tool_draft_receipts"]
-    if not (citations or receipts or dialogue or drafts):
+    if not (citations or reads or receipts or dialogue or drafts):
         return None
     names = [seat.name for seat in seats]
     dialogue_packet = None
@@ -148,12 +156,21 @@ async def freeze_private_council_sources(limits, seats, config, *, conversation=
                 config_path=config, include_line_ranges=True,
             )
             packet = combine_foreground_draft_passages(packet, files)
-    elif citations or receipts:
+    elif citations or reads or receipts:
+        ref = limits["council_tool_source_ref"]
         packet = await scan_evidence_in_thread(
-            freeze_evidence, citations, None, None, names,
-            limits["council_tool_source_ref"] if citations else None, config_path=config,
+            freeze_evidence, citations, reads, None, names,
+            ref if citations or (reads and ref != "HEAD") else None, config_path=config,
+            workspace=limits["council_tool_source_workspace"], check_read_batch=partial(_check_worker_read_batch, conversation),
             cite_receipt=receipts, include_line_ranges=True, research_conversation=conversation,
         )
+        if reads:
+            scope = contract_digest({"conversation": conversation}) if conversation else None
+            for by_entry in packet["worker_reads"].values():
+                for records in by_entry.values():
+                    for record in records:
+                        record["private_conversation_sha256"] = scope
+            packet = _seal_packet({key: value for key, value in packet.items() if key != "sha256"})
     if dialogue_packet is not None:
         packet = combine_dialogue_sources(packet, dialogue_packet) if packet is not None else dialogue_packet
     require_consultation_packet(
@@ -168,6 +185,26 @@ async def freeze_private_council_sources(limits, seats, config, *, conversation=
     ):
         raise ValueError("A selected private Council source contains a recognized credential.")
     return packet
+
+
+def _check_worker_read_batch(conversation, batch):
+    from pathlib import Path
+
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_parent import require_foreground_swarm
+    from wairu.sessions.swarm_submissions import operator_parent
+    from wairu.sessions.swarm_timeline import swarm_reader
+
+    journal, workspace = default_journal(), str(Path.cwd().resolve())
+    with journal.transaction() as db:
+        owner = swarm_reader(journal, db, workspace, batch)
+        opening = next(journal.replay_in(db, workspace, "swarm", batch, through=1), None)
+        if opening is None or opening["kind"] != "batch.opened":
+            raise ValueError("The selected read has no recorded Swarm opening.")
+        if conversation:
+            require_foreground_swarm(db, owner, opening["body"], conversation)
+        elif owner.parent != operator_parent(workspace) or not opening["body"].get("operator_submission"):
+            raise ValueError("Choose a read from an operator Swarm in this workspace.")
 
 
 def private_council_source(session_id, budget, preset, roster, limits, consult, generation, *, automatic=False, source_packet=None):

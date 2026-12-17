@@ -47,7 +47,10 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
     combined = isinstance(packet, dict) and DIALOGUE_BASE_SHA256 in packet
     if combined:
         fields.add(DIALOGUE_BASE_SHA256)
-    if schema == WORKSPACE_SCHEMA:
+    worker_reads = packet.get("worker_reads") if isinstance(packet, dict) else None
+    if worker_reads is not None and schema in (GIT_SCHEMA, WORKSPACE_SCHEMA):
+        fields.add("worker_reads")
+    if schema == WORKSPACE_SCHEMA and (worker_reads is None or "code_receipts" in packet):
         fields.add("code_receipts")
     if schema in DRAFT_SCHEMAS:
         fields.add("draft")
@@ -105,7 +108,9 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
                     if not conversation or scope != conversation_research_digest(conversation):
                         raise ValueError("A research receipt belongs to a different private Council conversation.")
         if workspace:
-            _verify_workspace_ranked_grants(packet)
+            _verify_workspace_grants(packet)
+        if worker_reads is not None:
+            _verify_worker_read_grants(packet, conversation)
         if schema in DRAFT_SCHEMAS:
             require_foreground_draft_packet(packet, conversation)
     if require_source_citations:
@@ -116,23 +121,26 @@ def require_consultation_packet(packet, digest, seats=None, *, require_source_ci
                 raise ValueError(f"Required finding citations need a citable source line for seat {seat}.")
 
 
-def _verify_workspace_ranked_grants(packet):
+def _verify_workspace_grants(packet):
     from wairu.sessions.code_search_receipt import MAX_SEARCH_RECEIPT_HITS
     from wairu.sessions.council_sources import _relative_source, _restore
 
     entries = packet["entries"]
     if packet.get("research"):
         entries = {key: row for key, row in entries.items() if row["origin"] == "workspace"}
-    receipts = packet["code_receipts"]
+    receipts = packet.get("code_receipts", {})
+    reads = packet.get("worker_reads", {})
     grants = {
         seat: selected for seat, ids in packet["seats"].items()
         if (selected := [key for key in ids if key in entries])
     }
-    if not isinstance(receipts, dict) or receipts.keys() != grants.keys():
+    if not isinstance(receipts, dict) or not isinstance(reads, dict) or receipts.keys() - grants.keys():
         raise ValueError("The private Council ranking differs from its seat grants")
     for seat, selected in grants.items():
-        ranked = receipts[seat]
-        if not isinstance(ranked, dict) or ranked.keys() != set(selected):
+        ranked = receipts.get(seat, {})
+        worker = reads.get(seat, {})
+        if (not isinstance(ranked, dict) or not isinstance(worker, dict)
+                or ranked.keys() | worker.keys() != set(selected)):
             raise ValueError("The private Council ranking differs from its seat grants")
         for hits in ranked.values():
             if not isinstance(hits, list) or not hits or any(
@@ -155,6 +163,42 @@ def _verify_workspace_ranked_grants(packet):
                 raise ValueError
         except (KeyError, TypeError, UnicodeError, ValueError) as exc:
             raise ValueError("Invalid workspace passage in the private Council grant") from exc
+
+
+def _verify_worker_read_grants(packet, conversation):
+    from wairu.sessions.council_sources import _restore, _verify_repository_entry, source_origin
+    from wairu.sessions.journal import contract_digest
+    from wairu.sessions.swarm_reads import _PAIR_BOUNDARY
+
+    reads = packet["worker_reads"]
+    grants, entries = packet["seats"], packet["entries"]
+    scope = contract_digest({"conversation": conversation}) if conversation else None
+    workspace = packet["commit"] is None
+    anchor = "revision" if workspace else "commit"
+    fields = {"batch", "id", "member", "generation", "request", "call", "confirmation", "private_conversation_sha256", anchor}
+    if not isinstance(reads, dict) or not reads or reads.keys() - grants.keys():
+        raise ValueError("Invalid private Council worker read grants")
+    for seat, by_entry in reads.items():
+        if not isinstance(by_entry, dict) or not by_entry or by_entry.keys() - set(grants[seat]):
+            raise ValueError("Private worker reads differ from their seat grants")
+        for key, records in by_entry.items():
+            entry = entries[key]
+            origin = source_origin(entry)
+            if origin != ("workspace" if workspace else "git"):
+                raise ValueError("Private worker reads must reference repository file evidence")
+            _verify_repository_entry(packet, {**entry, "origin": origin}, _restore(entry))
+            revision = entry["revision"] if workspace else packet["commit"]
+            if not isinstance(records, list) or not records or any(
+                not isinstance(row, dict) or row.keys() != fields or row[anchor] != revision
+                or (row["private_conversation_sha256"] is not None and row["private_conversation_sha256"] != scope)
+                or not re.fullmatch(r"[a-f0-9]{32}", str(row["batch"]))
+                or not re.fullmatch(r"[a-f0-9]{64}", str(row["id"]))
+                or type(row["member"]) is not int or row["member"] < 1
+                or type(row["generation"]) is not int or row["generation"] < 1
+                or not isinstance(row["confirmation"], dict) or row["confirmation"].get("boundary") != _PAIR_BOUNDARY
+                for row in records
+            ):
+                raise ValueError("Private worker read provenance differs from its admitted conversation or file")
 
 
 def consultation_contract(labels, field_chars: int, max_findings: int, source_sha256=None, *,
@@ -477,6 +521,11 @@ def consultation_source_coverage(seats, rounds, contract, packet, *, projection=
             outcomes[-1]["ranked_ranges"] = [
                 {"range_id": range_ids[key], "ranks": [hit["rank"] for hit in ranked[key]]} for key in grants
                 if key in ranked
+            ]
+        if reads := packet.get("worker_reads", {}).get(seat):
+            outcomes[-1]["worker_read_ranges"] = [
+                {"range_id": range_ids[key], **{field: record[field] for field in ("batch", "member", "generation", "id")}}
+                for key in grants if key in reads for record in reads[key]
             ]
         current = [{**finding, "round": final_round} for finding in row["findings"]] if row.get("status") == "consulted" else []
         cited = {finding["deliverable"] for finding in current if finding.get("source_citation")}

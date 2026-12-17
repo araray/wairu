@@ -6803,6 +6803,30 @@ scope for the grant. Wairu verifies the selected workspace revisions and
 pins the ranked passages before the assistant calls Council. The result
 reports each seat's granted ranks and the file revision for each cited range.
 
+#### Grant a Swarm file read to a private Council seat
+
+Open `/council reads BATCH` in the recorded conversation that launched
+the Swarm. Use the confirmed read's ID or its `#SEQUENCE` to name the
+passage in the private consultation grant.
+
+```text
+/council tool on release --budget ID --consultation --cite-read 'analyst=BATCH/#SEQUENCE'
+```
+
+The Council checks that the selected Git bytes match the worker's
+displayed lines. Use `--source-ref REF` to select a revision, or
+`--source-workspace` to match the current working file, including
+uncommitted edits. Repeat `--cite-read` for each seat and receipt.
+The approval shows the read's batch, worker, generation and ID.
+The Council can cite the pinned bytes after the working file changes.
+
+For headless private Councils, set `council_tool_read_receipts` in
+`[wairu.coordination]` to selectors from an operator Swarm in the
+workspace. Set `council_tool_source_workspace = true` for working-tree
+verification.
+
+#### Grant an archived research passage
+
 To give a private seat an archived web passage or finding, open the result
 from `wairu swarm timeline` with `wairu swarm receipt BATCH TURN RESULT`.
 Use its Council selector and replace `SEAT` with the selected seat when
