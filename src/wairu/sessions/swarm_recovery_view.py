@@ -170,6 +170,7 @@ def _worker_action(roster, member, *, findings_required=False):
         reason = restart_reason
     elif member.get("dispatch_state") == SAVED_ACCOUNTING_REPLY or result.get("recovery_state") == WORKER_ACCOUNTING_PENDING:
         action = "resume"
+        row["saved_accounting_reply"] = True
         reason = "The model reply is saved. Resume to verify the original charge and recover it."
     elif member.get("dispatch_state") == SAVED_CAPACITY_REQUEST:
         action = "resume"
@@ -284,6 +285,14 @@ def _worker_action(roster, member, *, findings_required=False):
 
 def _can_check_saved_reply(worker):
     return bool(worker.get("pending_guarded_reply") or worker.get("pending_buffered_reply"))
+
+
+def _reply_recovery(worker):
+    if worker.get("saved_accounting_reply"):
+        return "saved"
+    if _can_check_saved_reply(worker):
+        return "unconfirmed"
+    return None
 
 
 def _parked_writer_instructions(member):
@@ -471,8 +480,8 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
             )]
             groups = [[worker["ordinal"] for worker in matches]]
             if action == "resume" and not unknown:
-                groups = [[worker["ordinal"] for worker in matches if _can_check_saved_reply(worker) == pending]
-                          for pending in (False, True)]
+                groups = [[worker["ordinal"] for worker in matches if _reply_recovery(worker) == reply]
+                          for reply in ("saved", None, "unconfirmed")]
             for ordinals in filter(None, groups):
                 fresh = ordinals if action == "restart" else []
                 choices.append({"action": action, "members": ordinals, "retry_unknown": unknown,
@@ -493,7 +502,7 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 choices.append({"action": "follow", "members": [worker["ordinal"]], "retry_unknown": False,
                                 "command": command})
         actionable = [worker for worker in workers if worker["action"] in {"resume", "restart"}
-                      and not _can_check_saved_reply(worker)]
+                      and _reply_recovery(worker) is None]
         fresh = [worker["ordinal"] for worker in actionable if worker["action"] == "restart"]
         if 0 < len(fresh) < len(actionable):
             ordinals = [worker["ordinal"] for worker in actionable]
