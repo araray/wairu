@@ -7,7 +7,8 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 
 from wairu.sessions.coordination_roles import (
-    ROLE_REFERENCE, bind_coordination_role, catalog_personas, persona_receipt, recorded_role_selector,
+    PINNED_ROLE_REFERENCE, ROLE_REFERENCE, PersonaPin, PersonaRole, bind_coordination_role, catalog_personas,
+    persona_receipt, pinned_role_selector, recorded_role_selector,
 )
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_index import INDEX_READER
@@ -74,6 +75,48 @@ def bind_worker(runtime, selector):
             raise ValueError(f"{role_id} must use the host review protocol and read-only effects")
         raise ValueError(f"{role_id} must use a supported review or worktree role contract")
     return bound
+
+
+def archive_worker_roles(runtime, selectors, *, worktrees):
+    """Resolve the owner's role selectors before admitting the parent turn."""
+    archived = {}
+    for selector in selectors:
+        bound = bind_worker(runtime, selector)
+        if bound.descriptor.output == WORKTREE_ROLE and not worktrees:
+            raise ValueError("Grant a managed worktree before enabling a coding role")
+        archived[pinned_role_selector(bound)] = asdict(bound)
+    return archived
+
+
+def read_worker_roles(selectors, archived, *, worktrees):
+    """Verify role instructions with Grimoire without reopening the catalog."""
+    from grimoire.roles import RoleDescriptor, bind_instructions
+
+    if (not isinstance(archived, dict) or not selectors
+            or set(archived) != set(selectors)
+            or any(not PINNED_ROLE_REFERENCE.fullmatch(selector) for selector in selectors)
+            or len({selector.partition("@")[0] for selector in selectors}) != len(selectors)):
+        raise ValueError("Invalid archived Swarm role grants")
+    roles = {}
+    for selector in selectors:
+        record = archived[selector]
+        if (not isinstance(record, dict) or set(record) - {"persona"} != {"descriptor", "instructions", "sha256"}
+                or not isinstance(record["descriptor"], dict) or not isinstance(record["instructions"], str)):
+            raise ValueError("Invalid archived Swarm role binding")
+        try:
+            descriptor = RoleDescriptor(**record["descriptor"])
+            bound = bind_instructions(descriptor, record["instructions"])
+            if "persona" in record:
+                recorded_role_selector({"persona": record["persona"]})
+                bound = PersonaRole(descriptor, bound.instructions, bound.sha256, PersonaPin(**record["persona"]))
+            valid = _compatible(descriptor)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid archived Swarm role binding") from exc
+        if (not valid or pinned_role_selector(bound) != selector or bound.sha256 != record["sha256"]
+                or (descriptor.output == WORKTREE_ROLE and not worktrees)):
+            raise ValueError("An archived Swarm role differs from its recorded grant")
+        roles[selector] = bound
+    return roles
 
 
 def worker_info(runtime, selector=None, *, scoped=None, writer_tools=()):
@@ -211,6 +254,43 @@ def freeze_roles(packets, base, scoped):
         "default_system": base,
         "reader_catalog": reader_catalog(scoped),
     }
+
+
+def require_parent_worker_roles(scope, opened, arguments):
+    archived = scope.get("worker_role_bindings")
+    if not archived:
+        return
+    from wairu.sessions.swarm_worktrees import member_worktrees
+
+    continued = len(opened.get("continuations", ()))
+    count = len(opened["items"]) - continued
+    if "member_roles" in arguments and "role" in arguments:
+        raise ValueError("Choose either role or member_roles for fresh items only")
+    choices = arguments.get("member_roles", [arguments.get("role")] * count)
+    if not isinstance(choices, list) or len(choices) != count:
+        raise ValueError("Swarm roles differ from the recorded parent proposal")
+    roles = read_worker_roles(scope["roles"], archived, worktrees=scope.get("worktree_grants"))
+    packets = manifest_roles(opened) or [None] * len(opened["items"])
+    checkouts = member_worktrees(opened) or [None] * len(packets)
+    for ordinal, selector in enumerate(choices, continued):
+        actual = packets[ordinal]
+        expected = None
+        if selector is not None:
+            if not isinstance(selector, str) or selector not in roles:
+                raise ValueError("Swarm role is outside the recorded parent grant")
+            if actual is None:
+                raise ValueError("Swarm roles differ from the recorded parent proposal or grant")
+            bound = roles[selector]
+            checkout = checkouts[ordinal]
+            check_role_assignment(bound.descriptor.output, checkout, ordinal + 1)
+            base = worktree_instructions(opened["worktree_system"], checkout) if checkout else opened["default_system"]
+            expected = role_packet(bound, base)
+            if checkout:
+                expected["worktree_assignment"] = checkout["assignment"]
+            if "reader_tools" in actual:
+                expected["reader_tools"] = actual["reader_tools"]
+        if contract_digest(actual) != contract_digest(expected):
+            raise ValueError("Swarm roles differ from the recorded parent proposal or grant")
 
 
 def manifest_roles(opened):

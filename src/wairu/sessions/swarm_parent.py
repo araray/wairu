@@ -24,6 +24,7 @@ from wairu.sessions.swarm_continuations import continuation_records
 from wairu.sessions.swarm_routes import (
     MemberRoute, manifest_routes, pinned_route, read_member_route, swarm_route_digest, worker_grant,
 )
+from wairu.sessions.swarm_roles import require_parent_worker_roles
 from wairu.sessions.swarm_worktrees import (
     ASSIGNMENT_ID, member_worktrees, required_edit_members, required_worktree_positions, validate_required_edit_worktrees,
 )
@@ -46,12 +47,16 @@ def headless_swarm_scope(budget, route=None, *, compaction=None, worker_tool_sch
 
 
 def _headless_base_scope(scope, route):
+    roles = {}
+    if "worker_role_bindings" in scope:
+        roles = {"roles": scope["roles"], "worker_role_bindings": scope["worker_role_bindings"]}
     return {
         **headless_swarm_scope(
             scope["budget_id"], route, compaction=scope.get("worker_compaction"),
             worker_tool_schema=scope.get("worker_tool_schema"), worktrees=scope.get("worktree_grants"),
             required_edits=scope.get("required_edit_worktrees"),
         ),
+        **roles,
         **({"darwin_worker_policy": scope["darwin_worker_policy"]} if "darwin_worker_policy" in scope else {}),
     }
 
@@ -79,21 +84,28 @@ def validate_headless_darwin_swarm_scope(scope):
         raise ValueError("Invalid recorded headless Darwin Swarm route or budget")
 
 
-def prepare_headless_swarm_worktrees(client, runtime, journal, workspace, scope, darwin_config):
+def prepare_headless_swarm_scope(client, runtime, journal, workspace, scope, darwin_config, role_selectors):
     from pathlib import Path
 
     from wairu.sessions.swarm_darwin import admit_darwin_binding
+    from wairu.sessions.swarm_roles import archive_worker_roles
     from wairu.sessions.worktrees import Worktrees
 
-    assignments = Worktrees(journal, Path(workspace))
-    for assignment in scope["worktree_grants"]:
-        assignments.bind_worker(assignment)
-    if darwin_config is None:
-        return scope
-    return {**scope, "darwin_worker_policy": admit_darwin_binding(
-        client, darwin_config, runtime, guarded=scope["guarded_streams"],
-        pooled=any(route.startswith("pool:") for route in scope["routes"]),
-    )}
+    saved = dict(scope)
+    if grants := scope.get("worktree_grants"):
+        assignments = Worktrees(journal, Path(workspace))
+        for assignment in grants:
+            assignments.bind_worker(assignment)
+    if darwin_config is not None:
+        saved["darwin_worker_policy"] = admit_darwin_binding(
+            client, darwin_config, runtime, guarded=scope["guarded_streams"],
+            pooled=any(route.startswith("pool:") for route in scope["routes"]),
+        )
+    if role_selectors:
+        roles = archive_worker_roles(runtime, role_selectors, worktrees=grants)
+        saved.update(roles=list(roles), worker_role_bindings=roles)
+    validate_swarm_scope(saved, None)
+    return saved
 
 
 def validate_swarm_scope(scope, session):
@@ -104,7 +116,7 @@ def validate_swarm_scope(scope, session):
                 "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
                 "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds",
                 "board_draft_checks", "foreground_draft_checks", "required_edit_worktrees", "worker_tool_schema",
-                "darwin_worker_policy"}
+                "darwin_worker_policy", "worker_role_bindings"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "member_timeout_seconds" in scope:
@@ -157,6 +169,10 @@ def validate_swarm_scope(scope, session):
     if any(not isinstance(scope[key], list) or any(not isinstance(item, str) or not item for item in scope[key])
            for key in grants):
         raise ValueError("Invalid recorded swarm grants")
+    if "worker_role_bindings" in scope:
+        from wairu.sessions.swarm_roles import read_worker_roles
+
+        read_worker_roles(scope["roles"], scope["worker_role_bindings"], worktrees=scope.get("worktree_grants"))
     if "worker_preset" in scope:
         profiles = worker_profiles(scope["worker_preset"])
         preset_route_bindings(profiles, scope.get("worker_preset_routes"))
@@ -414,7 +430,8 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
                 raise ValueError("Swarm routes differ from the approved routing")
         inherited = opened.get("inherited_worker_route")
         check_launch = ("worker_tool_schema" in scope or "member_tool_schema_eager" in opened.get("worker_tool_schema", {})
-                        or "darwin_worker_policy" in scope or "member_engines" in opened)
+                        or "darwin_worker_policy" in scope or "member_engines" in opened
+                        or "worker_role_bindings" in scope)
         if inherited or check_launch:
             step = effect["step"]
             settled = db.execute(
@@ -437,6 +454,7 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
                 raise ValueError("Swarm worker policy requires the recorded parent proposal")
             _require_worker_tool_schema(scope, opened, call["arguments"])
             _require_worker_engines(scope, opened, call["arguments"])
+            require_parent_worker_roles(scope, opened, call["arguments"])
         _require_scope_manifest(scope, receipt, effect, opened)
     return started["seq"]
 
@@ -483,6 +501,7 @@ def darwin_parent_start(db, receipt, effect, *, opened=None, current=False):
             raise ValueError("Swarm routes differ from the approved Darwin routing")
         _require_worker_tool_schema(scope, opened, arguments)
         _require_worker_engines(scope, opened, arguments)
+        require_parent_worker_roles(scope, opened, arguments)
         if inherited := opened.get("inherited_worker_route"):
             route = FlyDarwinRoute.from_extra(opening)
             if (inherited != {"instance": route.provider, "model": route.model}

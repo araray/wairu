@@ -14283,6 +14283,20 @@ individual granted assignments. Readers use Lite. Each worktree listed
 with `--swarm-require-edit` requires a recorded native edit when assigned
 to a worker. Buffered workers need a persistent llmcore session store.
 
+Use repeatable `--swarm-role ROLE` to grant specialist roles to either
+recorded parent. Run `wairu swarm roles` to list qualified role IDs and
+persona selectors. You can append `@SHA256` to require the exact revision
+you inspected. The parent sees the granted names and selects a common
+`role` or one `member_roles` entry per fresh item. Use a review role for
+a read-only worker and a coding role for a granted worktree. For example,
+add `--swarm-role wairu/subagents/roles/explore` and ask for the Explore role
+on the independent review.
+
+Wairu saves the resolved Grimoire instructions and persona revision with
+the turn. Recovery reuses the saved role even if its source is edited or
+removed. The worker still needs its approved tools and checkout. Grant a
+role on a new turn to adopt a later revision.
+
 The launch saves the worktree grants and Darwin policy with the parent.
 After interruption, use `wairu turn recovery TURN` or
 `wairu swarm recovery BATCH` and resume without resupplying grant flags.

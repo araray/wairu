@@ -18,6 +18,9 @@ from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_receipts import read_swarm
 
+REVIEW_INSTRUCTION = "Check for REVIEWER_SCOPE_ORIGINAL in your assignment."
+WRITER_INSTRUCTION = "Keep the edit within WRITER_SCOPE_ORIGINAL."
+
 
 CUT_HOST = """
 import asyncio
@@ -55,6 +58,9 @@ class MixedSwarm(Script):
     lite_calls = 0
     darwin_phases = 0
     parent_report = None
+    selectors = ()
+    expected_roles = None
+    check_wrong_role = False
 
     def __init__(self, prompt, *, darwin_parent, check_missing_checkout=False):
         super().__init__()
@@ -86,6 +92,20 @@ class MixedSwarm(Script):
                 "items": ["Inspect the immutable origin", "Update the assigned checkout"],
                 "member_engines": ["lite", "darwin"],
             }
+            if self.expected_roles:
+                assert REVIEW_INSTRUCTION not in raw and WRITER_INSTRUCTION not in raw
+                allowed = entry["parameters"]["properties"]["role"]["enum"]
+                self.selectors = tuple(allowed)
+                assert [role.partition("@")[0] for role in allowed] == self.expected_roles
+                assert all(len(role.partition("@")[2]) == 64 for role in allowed)
+                args["member_roles"] = allowed
+                if self.check_wrong_role:
+                    feedback = fixture.native_feedback(messages, "wrong-role")
+                    if not feedback:
+                        return "wrong-role", "agent_swarm", {
+                            **args, "member_roles": list(reversed(allowed)), "member_worktrees": [None, self.assignment],
+                        }
+                    assert "managed worktree for its coding role" in feedback[-1][1]
             if not self.check_missing_checkout:
                 return "mixed", "agent_swarm", {**args, "member_worktrees": [None, self.assignment]}
             if feedback := fixture.native_feedback(messages, "missing-checkout"):
@@ -95,12 +115,16 @@ class MixedSwarm(Script):
         if "Inspect the immutable origin" in raw:
             self.lite_calls += 1
             assert "patch_file" not in tools
+            if self.expected_roles:
+                assert REVIEW_INSTRUCTION in raw and WRITER_INSTRUCTION not in raw
             if feedback := fixture.native_feedback(messages, "origin-read"):
                 assert "state=pending" in feedback[-1][1]
                 return "Verified unchanged origin. GOAL_COMPLETE"
             return "origin-read", "read_file_lines", {"path": "answer.txt"}
         assert "Update the assigned checkout" in raw
         self.darwin_phases += 1
+        if self.expected_roles:
+            assert WRITER_INSTRUCTION in raw and REVIEW_INSTRUCTION not in raw
         if self.darwin_phases == 1:
             assert not tools
             return "Plan:\n1. Read answer.txt.\n2. Update its state and verify the result.\nReasoning:\nKeep the edit isolated."
@@ -128,6 +152,32 @@ def create_workspace(tmp_path):
     fixture.git(workspace, "add", ".")
     fixture.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Inputs")
     return workspace, checkout
+
+
+def create_headless_roles(pack):
+    from grimoire import Grimoire
+    from grimoire.models import MessageBlock, MessageRole, Spell
+    from grimoire.personas import PersonaDraft
+    from grimoire.store.repo import GrimoireRepo
+
+    from wairu.sessions.swarm_roles import REVIEW, WORKTREE_ROLE
+
+    pack.mkdir()
+    repo = GrimoireRepo.load(pack)
+    for role_id, output, effects, text in (
+        ("roles/native-reviewer", REVIEW, ["read_fs"], REVIEW_INSTRUCTION),
+        ("roles/native-writer", WORKTREE_ROLE, ["read_fs", "write_fs"], WRITER_INSTRUCTION),
+    ):
+        repo.write_spell(Spell(
+            id=role_id, name=role_id, version="1.0.0",
+            attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": output, "effects": effects}},
+            raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content=text)],
+        ))
+    persona = Grimoire(pack).persona_catalog().publish_persona(PersonaDraft.model_validate({
+        "display_name": "Independent evidence reviewer",
+        "modes": [{"purpose": "swarm_worker", "role_id": "roles/native-reviewer", "output": REVIEW}],
+    }), operation_id="native-test-reviewer")
+    return [f"persona:{persona.persona_id}", "roles/native-writer"]
 
 
 def check_completed(model, journal, workspace, checkout, batch_id):
@@ -254,6 +304,9 @@ def test_headless_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, engine
     workspace, checkout = create_workspace(tmp_path)
     prompt = "Delegate the independent edit and review."
     model = MixedSwarm(prompt, darwin_parent=engine == "darwin")
+    pack = tmp_path / "role-pack"
+    model.expected_roles = create_headless_roles(pack)
+    model.check_wrong_role = engine == "lite" and boundary == "launch"
     marker = tmp_path / "cut-ready"
     launcher = [sys.executable, "-c", f"""
 import asyncio
@@ -301,6 +354,7 @@ main()
         settings = profile.read_text() + (
             '\n[wairu.swarm_darwin]\nplanning_mode="first"\nreflection_mode="on_failure"\n'
             'observe_source_reads=true\nmax_tool_attempts=6\n'
+            f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n'
         )
         profile.write_text(settings)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
@@ -313,6 +367,7 @@ main()
         model.assignment = json.loads(assignment.stdout)["assignment"]
         args = ["--engine", engine, "--swarm", "--swarm-worktree", model.assignment,
                 "--swarm-worker-engine", "darwin", "--swarm-require-edit", model.assignment,
+                "--swarm-role", model.expected_roles[0], "--swarm-role", model.expected_roles[1],
                 "--allowed-tools", "agent_swarm", "--output-format", "jsonl", *route, "-p", prompt]
 
         if engine == "lite" and boundary == "launch":
@@ -351,6 +406,9 @@ main()
                 assert scope["routes"] == [canonical_worker_route(route[1])]
         assert scope["worktree_grants"] == scope["required_edit_worktrees"] == [model.assignment]
         assert scope["darwin_worker_policy"]["max_tool_attempts"] == 6
+        assert scope["roles"] == list(model.selectors)
+        review, writer = [scope["worker_role_bindings"][role] for role in model.selectors]
+        assert (review["instructions"], writer["instructions"]) == (REVIEW_INSTRUCTION, WRITER_INSTRUCTION)
 
         resume = ["--resume-turn", turn, "--output-format", "json"]
         if boundary == "launch":
@@ -364,11 +422,15 @@ main()
             assert model.lite_calls == 2 and model.darwin_phases == 3
             resume.extend(("--swarm-retry", f"{batch_id} --generation 1 --member 2"))
         profile.write_text(settings.replace("max_tool_attempts=6", "max_tool_attempts=1"))
+        pack.rename(tmp_path / "previous-role-pack")
         completed = run(*resume)
         assert completed.returncode == 0, (completed.stdout, completed.stderr, model.failures)
         final = json.loads(completed.stdout)
         assert final["response"] == "MIXED_WORKERS_VERIFIED"
         check_completed(model, journal, workspace, checkout, batch_id)
+        roles = [member["role"] for member in read_swarm(journal, str(workspace), batch_id)["members"]]
+        assert roles[0]["persona"]["id"] == model.expected_roles[0].partition(":")[2]
+        assert roles[1]["id"] == model.expected_roles[1] and roles[1]["worktree_assignment"] == model.assignment
         calls = len(model.requests)
         replayed = run(*resume[:4])
         assert replayed.returncode == 0 and json.loads(replayed.stdout) == final

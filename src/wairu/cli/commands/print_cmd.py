@@ -160,7 +160,7 @@ from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_tur
 from wairu.sessions.swarm_parent import (
     coding_swarm_effects,
     headless_swarm_scope,
-    prepare_headless_swarm_worktrees,
+    prepare_headless_swarm_scope,
     validate_headless_swarm_scope,
 )
 from wairu.sessions.swarm_retry import parse_retry_options
@@ -281,6 +281,7 @@ def print_command(
     swarm_worktrees: list[str] | None = None,
     swarm_worker_engine: str | None = None,
     swarm_required_edits: list[str] | None = None,
+    swarm_roles: list[str] | None = None,
     swarm_retry: str | None = None,
     council_preset: str | None = None,
     council_budget: str | None = None,
@@ -511,9 +512,9 @@ def print_command(
                           if swarm_retry is not None else None)
         swarm_scope = None
         swarm_darwin_config = None
-        if swarm_worktrees or swarm_required_edits or swarm_worker_engine is not None:
+        if swarm_worktrees or swarm_required_edits or swarm_worker_engine is not None or swarm_roles:
             if not swarm or resume_turn is not None:
-                raise ValueError("Use Swarm worktree and engine grants with --swarm on a new --print prompt.")
+                raise ValueError("Use Swarm grants with --swarm on a new --print prompt.")
             if swarm_worker_engine not in (None, "lite", "darwin"):
                 raise ValueError("Choose lite or darwin for --swarm-worker-engine.")
             if swarm_worker_engine == "darwin":
@@ -888,6 +889,7 @@ def print_command(
                 "response_schema": response_schema, "native_response_repair": native_response_repair,
                 "darwin_swarm_scope": swarm_scope, "swarm_retry": swarm_recovery,
                 "swarm_darwin_config": swarm_darwin_config,
+                "swarm_roles": swarm_roles,
                 "darwin_swarm_route": swarm_route, "darwin_swarm_budget": swarm_budget,
                 "darwin_parent_budget": budget,
                 "darwin_parent_pool": pool,
@@ -1324,6 +1326,7 @@ def print_command(
                 **({"program_config": early_config} if program_opt_in else {}),
                 **({"swarm_retry": swarm_recovery} if swarm_recovery else {}),
                 **({"swarm_darwin_config": swarm_darwin_config} if swarm_darwin_config is not None else {}),
+                **({"swarm_roles": swarm_roles} if swarm_roles else {}),
                 **({"retry_timeout": (retry_provider_at, retry_read_timeout)} if retry_read_timeout is not None else {}),
                 **({"deferred_opening": deferred_opening} if deferred_opening is not None else {}),
                 **({"council_preset": council_preset, "council_budget": council_budget or budget,
@@ -1452,6 +1455,8 @@ async def _bind_headless_swarm(registry, dispatcher, provider, model, scope, jou
     await asyncio.to_thread(source.restore_recorded_scope, scope)
     if source.worktree_grants and not (source.guarded_streams or plugin.buffered_worker_store()):
         raise ValueError("Swarm worktrees need a persistent session store with recorded native tool feedback.")
+    if scope.get("worker_role_bindings") and not (source.guarded_streams or plugin.buffered_worker_store()):
+        raise ValueError("Recorded Swarm roles need a persistent session store with native tool feedback.")
     return source
 
 
@@ -1603,6 +1608,7 @@ async def _run_headless(
     darwin_opening: dict | None = None,
     darwin_swarm_scope: dict | None = None,
     swarm_darwin_config: dict | None = None,
+    swarm_roles: list[str] | None = None,
     darwin_swarm_route: str | None = None,
     darwin_swarm_budget: str | None = None,
     darwin_parent_budget: str | None = None,
@@ -1721,11 +1727,11 @@ async def _run_headless(
         draft = direct_opening or deferred_opening
         preview_or_opening = draft[0] if draft else opening_preview
         scope = (preview_or_opening or {}).get("swarm_scope")
-        if scope and scope.get("worktree_grants"):
+        if scope and (scope.get("worktree_grants") or swarm_roles):
             journal = receipts.journal if receipts else default_journal()
             scope = await asyncio.to_thread(
-                prepare_headless_swarm_worktrees, llmcore, runtime, journal, str(Path.cwd().resolve()),
-                scope, swarm_darwin_config,
+                prepare_headless_swarm_scope, llmcore, runtime, journal, str(Path.cwd().resolve()),
+                scope, swarm_darwin_config, swarm_roles,
             )
             preview_or_opening["swarm_scope"] = scope
             if draft:
@@ -1972,10 +1978,10 @@ async def _run_headless(
                         llmcore, darwin_recording.writer, route, darwin_swarm_scope,
                         selector=darwin_swarm_route, budget=darwin_swarm_budget,
                     )
-                if darwin_swarm_scope and darwin_swarm_scope.get("worktree_grants"):
+                if darwin_swarm_scope and (darwin_swarm_scope.get("worktree_grants") or swarm_roles):
                     darwin_swarm_scope = await asyncio.to_thread(
-                        prepare_headless_swarm_worktrees, llmcore, runtime, darwin_recording.writer.journal,
-                        darwin_recording.writer.workspace, darwin_swarm_scope, swarm_darwin_config,
+                        prepare_headless_swarm_scope, llmcore, runtime, darwin_recording.writer.journal,
+                        darwin_recording.writer.workspace, darwin_swarm_scope, swarm_darwin_config, swarm_roles,
                     )
                 await darwin_recording.open({
                     **(darwin_opening or {}), "prompt": prompt, "attachments": attachments,

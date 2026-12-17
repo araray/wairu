@@ -100,6 +100,7 @@ from wairu.sessions.swarm_roles import (
     manifest_roles,
     public_role,
     reader_catalog,
+    read_worker_roles,
     role_packet,
     worker_info,
     worktree_instructions,
@@ -307,6 +308,8 @@ class LocalSwarm:
         self.nested_peer_group: str | None = None
         self.nested_peer_wakes: int | None = None
         self.role_grants: tuple[str, ...] = ()
+        self._worker_role_bindings: dict = {}
+        self._archived_roles: dict = {}
         self.worker_preset: dict | None = None
         self._preset_routes: dict[str, WorkerRoute] = {}
         self.worktree_grants: tuple[str, ...] = ()
@@ -395,6 +398,7 @@ class LocalSwarm:
         budget_id: str | None = None,
         routes: list[str] | None = None,
         roles: list[str] | None = None,
+        worker_role_bindings: dict | None = None,
         guarded_streams: bool = False,
         worktree_grants: list[str] | None = None,
         required_edit_worktrees: list[str] | None = None,
@@ -532,8 +536,11 @@ class LocalSwarm:
             if not self.dispatcher.coding_loop or task_board:
                 raise ValueError("Foreground draft checks require the recorded Lite coding loop outside a task board")
         pins = {}
+        archived_roles = {}
+        if enabled and worker_role_bindings is not None:
+            archived_roles = read_worker_roles(roles, worker_role_bindings, worktrees=worktree_grants)
         for selector in roles or []:
-            bound = bind_worker(self.runtime, selector)
+            bound = archived_roles[selector] if archived_roles else bind_worker(self.runtime, selector)
             if bound.descriptor.output == WORKTREE_ROLE and not worktree_grants:
                 raise ValueError("Grant a managed worktree before enabling a coding role")
             pinned = pinned_role_selector(bound)
@@ -663,7 +670,17 @@ class LocalSwarm:
         if "board_tasks" in properties:
             self._tool.parameters["required"] = ["description"]
         self.role_grants = tuple(pins.values()) if enabled else ()
+        self._worker_role_bindings = deepcopy(worker_role_bindings) if archived_roles else {}
+        self._archived_roles = archived_roles
         if self.role_grants and not profiles:
+            role_description = "One role per fresh item in input order. Use null for the ordinary worker."
+            if archived_roles:
+                descriptions = []
+                for selector, bound in archived_roles.items():
+                    name = bound.persona.name if hasattr(bound, "persona") else bound.descriptor.name
+                    kind = "managed writer" if bound.descriptor.output == WORKTREE_ROLE else "reviewer"
+                    descriptions.append(f"{name} ({kind}): {selector}")
+                role_description += "\n" + "\n".join(descriptions)
             properties["role"] = {
                 "type": "string", "enum": list(self.role_grants),
                 "description": "Use this granted review role for every fresh item.",
@@ -671,7 +688,7 @@ class LocalSwarm:
             properties["member_roles"] = {
                 "type": "array", "minItems": 1, "maxItems": MAX_MEMBERS,
                 "items": {"anyOf": [{"type": "string", "enum": list(self.role_grants)}, {"type": "null"}]},
-                "description": "One role per fresh item in input order. Use null for the ordinary worker.",
+                "description": role_description,
             }
         else:
             properties.pop("role", None)
@@ -1039,6 +1056,7 @@ class LocalSwarm:
             "budget_id": self.budget_id, "routes": list(self.route_grants), "roles": list(self.role_grants),
             "guarded_streams": self.guarded_streams, "history": history,
             **({"member_timeout_seconds": self.member_timeout_seconds} if self.member_timeout_seconds is not None else {}),
+            **({"worker_role_bindings": deepcopy(self._worker_role_bindings)} if self._worker_role_bindings else {}),
             **({"worker_tool_schema": deepcopy(self._worker_tool_schema)} if self._worker_tool_schema else {}),
             **({"darwin_worker_policy": deepcopy(self.darwin_worker_policy)} if self.darwin_worker_policy else {}),
             **({"code_index": self.code_index} if self.code_index else {}),
@@ -1138,20 +1156,26 @@ class LocalSwarm:
 
     def _review_member_options(self, arguments: dict, fresh_count: int) -> None:
         engines = ()
+        worktrees = arguments.get("member_worktrees")
         if "member_engines" in arguments:
             from wairu.sessions.swarm_darwin import fresh_worker_engines
 
             if not self.darwin_worker_policy:
                 raise ValueError("Grant the Darwin worker engine before requesting member_engines")
-            worktrees = arguments.get("member_worktrees")
             engines = fresh_worker_engines(arguments["member_engines"], fresh_count, worktrees)
-            if worktrees is not None:
-                if (not isinstance(worktrees, list) or len(worktrees) != fresh_count
-                        or any(key is not None and key not in self.worktree_grants for key in worktrees)):
-                    raise ValueError("Grant each requested managed worktree before assigning its writer")
-                selected = [key for key in worktrees if key is not None]
-                if len(set(selected)) != len(selected) or (selected and arguments.get("fork")):
-                    raise ValueError("Use distinct managed worktrees without a parent history fork")
+        if worktrees is not None and (engines or self._archived_roles):
+            if (not isinstance(worktrees, list) or len(worktrees) != fresh_count
+                    or any(key is not None and key not in self.worktree_grants for key in worktrees)):
+                raise ValueError("Grant each requested managed worktree before assigning its writer")
+            selected = [key for key in worktrees if key is not None]
+            if len(set(selected)) != len(selected) or (selected and arguments.get("fork")):
+                raise ValueError("Use distinct managed worktrees without a parent history fork")
+        if self._archived_roles:
+            roles = self._fresh_roles(arguments.get("role", _OMITTED), arguments.get("member_roles", _OMITTED),
+                                      fresh_count, 0)
+            for ordinal, (bound, checkout) in enumerate(zip(roles, worktrees or [None] * fresh_count, strict=True), 1):
+                if bound:
+                    check_role_assignment(bound.descriptor.output, checkout, ordinal)
         if "member_tool_schema_eager" in arguments:
             if not self._worker_tool_schema:
                 raise ValueError("Enable wairu.subagents.tool_schema_budget for per-worker initial tool choices")
@@ -1641,7 +1665,7 @@ class LocalSwarm:
                 raise ValueError(f"Member {ordinal} requested an ungranted worker role")
             if selector not in bound:
                 try:
-                    bound[selector] = bind_worker(self.runtime, selector)
+                    bound[selector] = self._archived_roles[selector] if self._archived_roles else bind_worker(self.runtime, selector)
                 except ValueError as exc:
                     raise ValueError(f"Member {ordinal}: {exc}") from exc
             selected.append(bound[selector])

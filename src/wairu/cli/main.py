@@ -326,6 +326,9 @@ def main_callback(
     swarm_require_edit: list[str] = typer.Option(
         [], "--swarm-require-edit", metavar="ASSIGNMENT", help="Require a native edit when the Swarm uses this granted checkout.",
     ),
+    swarm_role: list[str] = typer.Option(
+        [], "--swarm-role", metavar="ROLE[@SHA256]", help="Grant a versioned Grimoire role or persona to the headless Swarm.",
+    ),
     swarm_route: str | None = typer.Option(
         None, "--swarm-route", metavar="INSTANCE:MODEL[?effort=LEVEL]|pool:NAME",
         help="Pin the reviewer model or budgeted pool for a new headless Darwin Swarm.",
@@ -538,8 +541,10 @@ def main_callback(
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if swarm and print_prompt is None:
         raise typer.BadParameter("--swarm requires a new --print prompt.")
-    if (swarm_worktree or swarm_require_edit or swarm_worker_engine is not None) and (not swarm or resume_turn is not None):
-        raise typer.BadParameter("Use Swarm worktree and engine grants with --swarm on a new --print prompt.")
+    if (swarm_worktree or swarm_require_edit or swarm_worker_engine is not None or swarm_role) and (
+        not swarm or resume_turn is not None
+    ):
+        raise typer.BadParameter("Use Swarm grants with --swarm on a new --print prompt.")
     if swarm_worker_engine not in (None, "lite", "darwin"):
         raise typer.BadParameter("Choose lite or darwin for --swarm-worker-engine.")
     if swarm_worker_engine == "darwin" and not swarm_worktree:
@@ -639,6 +644,7 @@ def main_callback(
                 **({"swarm_worktrees": swarm_worktree} if swarm_worktree else {}),
                 **({"swarm_worker_engine": swarm_worker_engine} if swarm_worker_engine is not None else {}),
                 **({"swarm_required_edits": swarm_require_edit} if swarm_require_edit else {}),
+                **({"swarm_roles": swarm_role} if swarm_role else {}),
                 **({"swarm_route": swarm_route} if swarm_route is not None else {}),
                 **({"swarm_budget": swarm_budget} if swarm_budget is not None else {}),
                 **({"council_preset": council_preset} if council_preset is not None else {}),
