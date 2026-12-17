@@ -34,10 +34,13 @@ def project(tmp_path, monkeypatch):
     return root
 
 
-async def _plugin(root, *, include_roots=None, allowed=None):
+async def _plugin(root, *, include_roots=None, quote_roots=None, allowed=None):
     plugin = SemantiscanPlugin(workspace_semantiscan_config({
         "files": {"allowed_dirs": [str(path) for path in (allowed or (root,))]},
-        "semantiscan": {"cpp_include_roots": ["preferred", "include"] if include_roots is None else include_roots},
+        "semantiscan": {
+            "cpp_include_roots": ["preferred", "include"] if include_roots is None else include_roots,
+            "cpp_quote_include_roots": [] if quote_roots is None else quote_roots,
+        },
     }))
     await plugin.initialize()
     return plugin
@@ -170,15 +173,17 @@ async def test_recorded_cpp_search_retires_only_superseded_evidence(project, cas
         assert json.loads(projected.text.splitlines()[-1])["text"] == projection.text
 
 
-async def test_cpp_quote_rechecks_resolution_before_adding_evidence_to_the_draft(project):
+@pytest.mark.parametrize("directive", ['#include "board.hpp"', "#include <board.hpp>"])
+async def test_cpp_quote_rechecks_resolution_before_adding_evidence_to_the_draft(project, directive):
     pytest.importorskip("avui")
     from wairu.tui.file_picker import DraftFiles
 
+    (project / "src/main.cpp").write_text(f"{directive}\nint main() {{}}\n")
     plugin = await _plugin(project)
     report = await plugin.search_code("what does main.cpp include?")
     hit, = report["results"]
     picker = DraftFiles(project, [str(project)])
-    assert '#include "board.hpp"' in picker.quote_search_hit(hit)
+    assert directive in picker.quote_search_hit(hit)
     (project / "preferred/board.hpp").write_text("constexpr int replacement = 42;\n")
     with pytest.raises(ValueError, match="Include resolution changed"):
         picker.quote_search_hit(hit)
@@ -206,3 +211,49 @@ async def test_cpp_graph_works_without_include_paths_for_quoted_local_headers(pr
     assert report["count"] == 1
     assert report["dependency"]["include_roots"] == []
     assert report["results"][0]["relationships"][0]["imported"] == "include/rules.hpp"
+
+
+async def test_cpp_quote_and_angle_include_searches_pin_distinct_root_order(project, tmp_path):
+    (project / "src/main.cpp").write_text(
+        '#include <board.hpp>\n#include "rules.hpp"\n#include <rules.hpp>\nint main() {}\n'
+    )
+    (project / "src/board.hpp").write_text("// This file must be ignored by the angle lookup.\n")
+    quote_root = project / "quoted"
+    quote_root.mkdir()
+    (quote_root / "rules.hpp").write_text("// A quote-only header.\n")
+    plugin = await _plugin(project, quote_roots=["quoted"])
+    report = await plugin.search_code("what does main.cpp include?")
+    hits = {hit["content"]: hit["relationships"][0] for hit in report["results"]}
+    assert {evidence: edge["imported"] for evidence, edge in hits.items()} == {
+        "#include <board.hpp>": "include/board.hpp",
+        '#include "rules.hpp"': "quoted/rules.hpp",
+        "#include <rules.hpp>": "include/rules.hpp",
+    }
+    assert hits["#include <board.hpp>"]["resolution"]["form"] == "angle"
+    assert hits["#include <board.hpp>"]["resolution"]["quote_include_roots"] == []
+    quote = hits['#include "rules.hpp"']["resolution"]
+    assert quote["form"] == "quote" and quote["quote_include_roots"] == ["quoted"]
+
+    receipt = tmp_path / "mixed-includes.json"
+    saved = save_code_search_receipt(receipt, project, report, elapsed_ms=1)
+    assert saved["schema"] == "wairu.code-search-receipt.v5"
+    assert verify_code_search_receipt(receipt, expect=saved["sha256"], source_root=project)["source_verified"]
+
+    (project / "src/board.hpp").write_text("// A changed decoy still cannot shadow an angle lookup.\n")
+    assert verify_code_search_receipt(receipt, source_root=project)["source_verified"]
+    (project / "preferred/board.hpp").write_text("// A new common-root header does shadow the prior angle match.\n")
+    changed = verify_code_search_receipt(receipt, source_root=project)
+    assert changed["status"] == "source_mismatch"
+    assert [edge for row in changed["source_checks"] for edge in row["imported_sources"]
+            if edge["status"] != "current"] == [{"path": "include/board.hpp", "status": "resolution_changed"}]
+    fresh = await plugin.search_code("what does main.cpp include?")
+    assert {hit["content"]: hit["relationships"][0]["imported"] for hit in fresh["results"]} == {
+        "#include <board.hpp>": "preferred/board.hpp",
+        '#include "rules.hpp"': "quoted/rules.hpp",
+        "#include <rules.hpp>": "include/rules.hpp",
+    }
+    scoped = await _plugin(project, include_roots=[], quote_roots=["quoted"])
+    without_common_roots = await scoped.search_code("what does main.cpp include?")
+    [quoted_hit] = without_common_roots["results"]
+    assert quoted_hit["relationships"][0]["imported"] == "quoted/rules.hpp"
+    assert without_common_roots["skipped"]["unresolved_angle_include"] == 2

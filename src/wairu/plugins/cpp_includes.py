@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ CPP_FILE_SUFFIXES = frozenset({
     ".inl", ".ipp", ".tcc", ".tpp", ".txx",
 })
 CPP_INCLUDE_RESOLUTION = "cpp-quoted-workspace-v1"
+CPP_HEADER_RESOLUTION = "cpp-header-workspace-v2"
 _EXCLUDED_PARTS = frozenset({".git", ".hg", ".svn"})
 _MAX_INCLUDE_ROOTS = 16
 
@@ -30,20 +32,23 @@ def _portable_path(value: str) -> PurePosixPath | None:
     return path if not path.is_absolute() else None
 
 
-def include_root_paths(values) -> tuple[Path, ...]:
+def include_root_paths(values, *, name="cpp_include_roots") -> tuple[Path, ...]:
     """Accept bounded, checkout-relative include roots from the trusted profile."""
     if not isinstance(values, list) or len(values) > _MAX_INCLUDE_ROOTS:
-        raise ValueError("cpp_include_roots must be a list of up to 16 checkout-relative directories")
+        raise ValueError(f"{name} must be a list of up to {_MAX_INCLUDE_ROOTS} checkout-relative directories")
     roots = []
     for value in values:
         path = _portable_path(value)
         if path is None or ".." in path.parts or _EXCLUDED_PARTS.intersection(path.parts):
-            raise ValueError("cpp_include_roots must contain checkout-relative directories")
+            raise ValueError(f"{name} must contain checkout-relative directories")
         roots.append(Path(path))
     return tuple(dict.fromkeys(roots))
 
 
-def _include_candidates(importer: Path, specifier: str, include_roots: tuple[Path, ...]) -> tuple[Path, ...]:
+def _include_candidates(
+    importer: Path, specifier: str, include_roots: tuple[Path, ...], *,
+    form="quote", quote_roots: tuple[Path, ...] = (),
+) -> tuple[Path, ...]:
     path = _portable_path(specifier)
     if path is None or not path.name or path.name == ".." or specifier.endswith("/"):
         return ()
@@ -52,9 +57,8 @@ def _include_candidates(importer: Path, specifier: str, include_roots: tuple[Pat
     first_local = next((index for index, part in enumerate(path.parts) if part != ".."), len(path.parts))
     if ".." in path.parts[first_local:]:
         return ()
-    return tuple(dict.fromkeys(
-        Path(os.path.normpath(root / path)) for root in (importer.parent, *include_roots)
-    ))
+    search = (importer.parent, *quote_roots, *include_roots) if form == "quote" else include_roots
+    return tuple(dict.fromkeys(Path(os.path.normpath(root / path)) for root in search))
 
 
 def _within_scope(path: Path, checkout: Path, roots: list[Path]) -> bool:
@@ -62,10 +66,10 @@ def _within_scope(path: Path, checkout: Path, roots: list[Path]) -> bool:
             and any(path.is_relative_to(root) for root in roots))
 
 
-def prepare_include_roots(values, checkout: Path, roots: list[Path]) -> tuple[tuple[Path, ...], int]:
+def prepare_include_roots(values, checkout: Path, roots: list[Path], *, name="cpp_include_roots") -> tuple[tuple[Path, ...], int]:
     include_roots = []
     excluded = 0
-    for relative in include_root_paths(values):
+    for relative in include_root_paths(values, name=name):
         path = checkout / relative
         try:
             permitted = _within_scope(path, checkout, roots) and path.resolve() == path
@@ -80,17 +84,27 @@ def prepare_include_roots(values, checkout: Path, roots: list[Path]) -> tuple[tu
 
 def recorded_include_candidates(importer: Path, imported: Path, resolution: dict) -> tuple[Path, ...]:
     """Reconstruct the search prefix ending at the recorded include target."""
-    if (not isinstance(resolution, dict)
-            or resolution.keys() != {"policy", "specifier", "include_roots", "conditional"}
-            or resolution["policy"] != CPP_INCLUDE_RESOLUTION or type(resolution["conditional"]) is not bool):
+    if not isinstance(resolution, dict) or type(resolution.get("conditional")) is not bool:
+        return ()
+    common = {"policy", "specifier", "include_roots", "conditional"}
+    policy = resolution.get("policy")
+    if policy == CPP_INCLUDE_RESOLUTION and resolution.keys() == common:
+        form, quote_values = "quote", []
+    elif policy == CPP_HEADER_RESOLUTION and resolution.keys() == common | {"form", "quote_include_roots"}:
+        form, quote_values = resolution["form"], resolution["quote_include_roots"]
+        if form not in ("quote", "angle") or (form == "angle" and quote_values != []):
+            return ()
+    else:
         return ()
     try:
         roots = include_root_paths(resolution["include_roots"])
+        quote_roots = include_root_paths(quote_values, name="cpp_quote_include_roots")
     except ValueError:
         return ()
-    if [path.as_posix() for path in roots] != resolution["include_roots"]:
+    if ([path.as_posix() for path in roots] != resolution["include_roots"]
+            or [path.as_posix() for path in quote_roots] != quote_values):
         return ()
-    candidates = _include_candidates(importer, resolution["specifier"], roots)
+    candidates = _include_candidates(importer, resolution["specifier"], roots, form=form, quote_roots=quote_roots)
     return candidates[:candidates.index(imported) + 1] if imported in candidates else ()
 
 
@@ -119,7 +133,8 @@ def cpp_resolution_is_current(checkout: Path, edge: dict, roots: list[Path]) -> 
 
 def build_cpp_include_graph(
     checkout: Path, modules: dict[Path, tuple[CppIncludeSite, ...]], include_roots: tuple[Path, ...], budget: SearchBudget,
-) -> tuple[DependencyGraph, dict[tuple[str, str], list[CppIncludeSite]], int]:
+    *, quote_roots: tuple[Path, ...] = (),
+) -> tuple[DependencyGraph, dict[tuple[str, str], list[CppIncludeSite]], Counter[str]]:
     from semantiscan.analysis import DependencyGraph, ModuleDependency
 
     graph = DependencyGraph()
@@ -127,15 +142,16 @@ def build_cpp_include_graph(
     for path, module_id in module_ids.items():
         graph.add_module(ModuleDependency(str(path), module_id))
     edge_sites: dict[tuple[str, str], list[CppIncludeSite]] = {}
-    unresolved = 0
+    unresolved: Counter[str] = Counter()
     for path, sites in modules.items():
         origin = module_ids[path]
         for site in sites:
             budget.check()
-            candidates = _include_candidates(path, site.source, include_roots)
+            form = getattr(site, "form", "quote")
+            candidates = _include_candidates(path, site.source, include_roots, form=form, quote_roots=quote_roots)
             target = next((module_ids[candidate] for candidate in candidates if candidate in module_ids), None)
             if target is None:
-                unresolved += 1
+                unresolved["unresolved_angle_include" if form == "angle" else "unresolved_quoted_include"] += 1
             elif origin != target:
                 graph.add_edge(origin, target)
                 edge_sites.setdefault((origin, target), []).append(site)

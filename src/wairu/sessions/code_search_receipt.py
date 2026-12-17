@@ -13,7 +13,7 @@ from threading import Event
 
 from wairu.plugins.code_dependencies import dependency_resolution_is_current
 from wairu.plugins.code_index import LOCAL_STALE_OVERLAY
-from wairu.plugins.cpp_includes import recorded_include_candidates
+from wairu.plugins.cpp_includes import CPP_HEADER_RESOLUTION, CPP_INCLUDE_RESOLUTION, recorded_include_candidates
 from wairu.plugins.ecmascript_imports import recorded_relative_candidates
 from wairu.plugins.lexical_search import SearchSkip, display_lines, indexed_lines, snapshot_text
 from wairu.plugins.text_edits import byte_revision
@@ -24,6 +24,7 @@ SCHEMA = "wairu.code-search-receipt.v1"
 MIXED_SCHEMA = "wairu.code-search-receipt.v2"
 RESOLUTION_SCHEMA = "wairu.code-search-receipt.v3"
 CPP_INCLUDE_SCHEMA = "wairu.code-search-receipt.v4"
+CPP_HEADER_SCHEMA = "wairu.code-search-receipt.v5"
 _MAX_BYTES = 128 * 1024
 MAX_SEARCH_SOURCE_BYTES = 5_000_000
 MAX_SEARCH_RECEIPT_HITS = 50
@@ -130,7 +131,7 @@ def _hit(row: dict, rank: int, *, indexed: bool, source: str) -> dict:
 
 
 def _validate_hit(
-    hit, rank: int, source: PurePosixPath, *, indexed: bool, mixed: bool = False, resolved=False, cpp=False,
+    hit, rank: int, source: PurePosixPath, *, indexed: bool, mixed: bool = False, resolved=False, cpp=False, cpp_headers=False,
 ) -> None:
     _check(_fields(
         hit, {"rank", "path", "file_revision", "excerpt_revision", "locator", "excerpt", "score", "strategy"},
@@ -197,17 +198,22 @@ def _validate_hit(
                 _check(bool(candidates) and all(".." not in path.parts and path.is_relative_to(Path(source))
                                                for path in candidates), "Invalid receipt import resolution")
                 if cpp:
-                    _check(all(_path(root, root=True).is_relative_to(source)
-                               for root in edge["resolution"]["include_roots"]), "Invalid receipt include root")
+                    resolution = edge["resolution"]
+                    _check(resolution["policy"] == CPP_INCLUDE_RESOLUTION or cpp_headers,
+                           "This receipt version requires a quoted workspace include")
+                    roots = resolution["include_roots"] + resolution.get("quote_include_roots", [])
+                    _check(all(_path(root, root=True).is_relative_to(source) for root in roots),
+                           "Invalid receipt include root")
 
 
 def _validate(payload: dict) -> None:
     _check(_fields(payload, {"schema", "scope", "search", "hits", "sha256"})
-           and payload["schema"] in (SCHEMA, MIXED_SCHEMA, RESOLUTION_SCHEMA, CPP_INCLUDE_SCHEMA),
+           and payload["schema"] in (SCHEMA, MIXED_SCHEMA, RESOLUTION_SCHEMA, CPP_INCLUDE_SCHEMA, CPP_HEADER_SCHEMA),
            "Unsupported code search receipt")
     mixed = payload["schema"] == MIXED_SCHEMA
-    cpp = payload["schema"] == CPP_INCLUDE_SCHEMA
-    resolved = payload["schema"] in (RESOLUTION_SCHEMA, CPP_INCLUDE_SCHEMA)
+    cpp_headers = payload["schema"] == CPP_HEADER_SCHEMA
+    cpp = cpp_headers or payload["schema"] == CPP_INCLUDE_SCHEMA
+    resolved = cpp or payload["schema"] == RESOLUTION_SCHEMA
     scope, search, hits = payload["scope"], payload["search"], payload["hits"]
     _check(_fields(scope, {"workspace_sha256", "source_root", "collection", "generation"})
            and _matches(scope["workspace_sha256"], _REVISION) and _matches(scope["collection"], _COLLECTION)
@@ -234,7 +240,7 @@ def _validate(payload: dict) -> None:
     normalizations = set()
     for rank, hit in enumerate(hits, 1):
         from_index = ("chunk_id_sha256" in hit if isinstance(hit, dict) else False) if mixed else scope["generation"] is not None
-        _validate_hit(hit, rank, source, indexed=from_index, mixed=mixed, resolved=resolved, cpp=cpp)
+        _validate_hit(hit, rank, source, indexed=from_index, mixed=mixed, resolved=resolved, cpp=cpp, cpp_headers=cpp_headers)
         normalizations.add(from_index)
     if mixed:
         _check(scope["generation"] is not None and normalizations == {True, False}
@@ -242,6 +248,9 @@ def _validate(payload: dict) -> None:
     if resolved:
         _check(scope["generation"] is None and search["strategy_selected"] == "dependency"
                and _has_relative_resolution(hits), "Invalid dependency resolution receipt")
+    if cpp_headers:
+        _check(any(edge["resolution"]["policy"] == CPP_HEADER_RESOLUTION
+                   for hit in hits for edge in hit["relationships"]), "Missing workspace header resolution")
     checksum = byte_revision(contract_bytes({key: value for key, value in payload.items() if key != "sha256"}))
     _check(payload["sha256"] == checksum, "Code search receipt checksum mismatch")
 
@@ -269,7 +278,10 @@ def code_search_receipt(
         "elapsed_ms": elapsed_ms,
     }
     schema = MIXED_SCHEMA if search["strategy_selected"] == LOCAL_STALE_OVERLAY else SCHEMA
-    if any(edge["kind"] == "includes" for hit in report["results"] for edge in hit.get("relationships", ())):
+    includes = [edge for hit in report["results"] for edge in hit.get("relationships", ()) if edge["kind"] == "includes"]
+    if any(edge.get("resolution", {}).get("policy") == CPP_HEADER_RESOLUTION for edge in includes):
+        schema = CPP_HEADER_SCHEMA
+    elif includes:
         schema = CPP_INCLUDE_SCHEMA
     elif _has_relative_resolution(report["results"]):
         schema = RESOLUTION_SCHEMA

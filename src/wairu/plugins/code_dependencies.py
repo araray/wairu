@@ -11,6 +11,7 @@ from io import BytesIO
 from pathlib import Path, PurePosixPath
 
 from wairu.plugins.cpp_includes import (
+    CPP_HEADER_RESOLUTION,
     CPP_FILE_SUFFIXES,
     CPP_INCLUDE_RESOLUTION,
     build_cpp_include_graph,
@@ -105,6 +106,7 @@ def find_dependencies(
     *,
     python_only: bool = False,
     cpp_include_roots: list | None = None,
+    cpp_quote_include_roots: list | None = None,
 ) -> dict:
     """Build the graph from bounded working-tree reads and verify the traversed edges."""
     from semantiscan.analysis import (
@@ -128,15 +130,26 @@ def find_dependencies(
     import_sites = 0
     seen_target_file = False
     if cpp:
-        from semantiscan.analysis import extract_cpp_local_includes
+        try:
+            from semantiscan.analysis import extract_cpp_includes
+        except ImportError:
+            from semantiscan.analysis import extract_cpp_local_includes as extract_cpp_includes
+
+            degraded.append("cpp_angle_include_reader_unavailable")
 
         include_roots, excluded = prepare_include_roots(
             [] if cpp_include_roots is None else cpp_include_roots, checkout, roots,
         )
+        quote_roots, quote_excluded = prepare_include_roots(
+            [] if cpp_quote_include_roots is None else cpp_quote_include_roots, checkout, roots,
+            name="cpp_quote_include_roots",
+        )
+        excluded += quote_excluded
         if excluded:
             degraded.append("cpp_include_root_outside_scope")
             skipped["cpp_include_root_outside_scope"] = excluded
         relative_include_roots = [path.relative_to(checkout).as_posix() for path in include_roots]
+        relative_quote_roots = [path.relative_to(checkout).as_posix() for path in quote_roots]
 
     def candidates():
         for root in roots:
@@ -180,7 +193,7 @@ def find_dependencies(
                 text = data.decode("utf-8")
                 if text and text.splitlines() != text.replace("\r\n", "\n").removesuffix("\n").split("\n"):
                     raise SearchSkip("unsupported_line_endings")
-                cpp_includes = extract_cpp_local_includes(
+                cpp_includes = extract_cpp_includes(
                     data, max_sites=_MAX_IMPORT_SITES - import_sites + 1, check=budget.check,
                 )
                 count = len(cpp_includes)
@@ -234,13 +247,12 @@ def find_dependencies(
             skipped["ambiguous_relative_import"] = ambiguous
             degraded.append("ambiguous_relative_import")
     elif cpp:
-        graph, edge_sites, unresolved = build_cpp_include_graph(checkout, cpp_modules, include_roots, budget)
+        graph, edge_sites, unresolved = build_cpp_include_graph(checkout, cpp_modules, include_roots, budget, quote_roots=quote_roots)
         component = "cpp_include_graph"
         language = "cpp"
         if skipped["cpp_parser_unavailable"]:
             degraded.append("cpp_parser_unavailable")
-        if unresolved:
-            skipped["unresolved_quoted_include"] = unresolved
+        skipped.update(unresolved)
     else:
         graph = build_dependency_graph(project)
         component = "python_import_graph"
@@ -259,8 +271,11 @@ def find_dependencies(
     if ecmascript:
         detail["resolution"] = "workspace_relative_paths"
     elif cpp:
-        detail["resolution"] = CPP_INCLUDE_RESOLUTION
+        detail["resolution"] = CPP_HEADER_RESOLUTION if (
+            relative_quote_roots or "cpp_angle_include_reader_unavailable" not in degraded
+        ) else CPP_INCLUDE_RESOLUTION
         detail["include_roots"] = relative_include_roots
+        detail["quote_include_roots"] = relative_quote_roots
     report = {
         "status": "success",
         "dependency": detail,
@@ -380,10 +395,16 @@ def find_dependencies(
                         continue
             elif cpp:
                 for site in sorted(sites, key=lambda item: item.conditional):
+                    form = getattr(site, "form", "quote")
+                    quote_only = relative_quote_roots if form == "quote" else []
                     relationship["resolution"] = {
                         "policy": CPP_INCLUDE_RESOLUTION, "specifier": site.source,
                         "include_roots": relative_include_roots, "conditional": site.conditional,
                     }
+                    if form == "angle" or quote_only:
+                        relationship["resolution"].update(
+                            policy=CPP_HEADER_RESOLUTION, form=form, quote_include_roots=quote_only,
+                        )
                     if cpp_resolution_is_current(checkout, relationship, roots):
                         break
                 else:
