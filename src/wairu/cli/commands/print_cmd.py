@@ -1601,7 +1601,8 @@ async def _run_headless(
             **({"require_default_provider": False} if pooled_lite else {}),
             **({"key_from_dotenv": key_from_dotenv, "saved_scope": saved_route.scope if saved_route else None}
                if key_from_dotenv is not None else {}),
-            **({"validate_config": validate_config, "disable_warm_up": True} if darwin_recording is not None else {}),
+            **({"validate_config": validate_config} if darwin_recording is not None else {}),
+            **({"disable_warm_up": True} if darwin_recording is not None or opening_preview else {}),
         )
     except ProviderStartupError as exc:
         if exc.requirement:

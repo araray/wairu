@@ -55,6 +55,8 @@ def coding(tmp_path, monkeypatch, router_script):
         assert request.url.host == "openrouter.ai"
         path = request.url.path
         if path in (f"/api/v1/model/{MODEL}", "/api/v1/models"):
+            if on_model_catalog := router_script.get("on_model_catalog"):
+                on_model_catalog()
             row = {"id": MODEL, "canonical_slug": MODEL}
             if reasoning := router_script.get("reasoning"):
                 row.update(reasoning=reasoning, supported_parameters=["max_tokens", "reasoning", "reasoning_effort", "tools"])
@@ -139,6 +141,35 @@ def coding(tmp_path, monkeypatch, router_script):
     start = ("--engine", "lite", "--record-turn", "--budget", budget, "--model", f"router-fixture:{MODEL}",
              "--allowed-tools", "edit_file", "--output-format", "json", "-p", "Change answer to one in fixture.py.")
     return invoke, start, budget, source, wire, accounting, billing
+
+
+def test_managed_openrouter_draft_prices_only_when_the_turn_is_sent(coding, router_script, tmp_path):
+    invoke, start, budget, _, wire, accounting, _ = coding
+
+    def reject_catalog_lookup():
+        pytest.fail("A local context preview contacted the OpenRouter catalog")
+
+    router_script.update(on_catalog=reject_catalog_lookup, on_model_catalog=reject_catalog_lookup)
+    before = invoke("budget", "show", budget, "--attempts").output
+    preview = invoke(*start, "--preview-context")
+    assert preview.exit_code == 0, preview.output
+    context = json.loads(preview.output)
+    assert context["status"] == "ready" and context["guarded_quote_status"] == "requires_live_endpoint_quote"
+    assert "guarded_limits" not in context and not wire and not accounting
+    assert invoke("budget", "show", budget, "--attempts").output == before
+    assert default_journal().streams(str(tmp_path), "coding") == []
+
+    del router_script["on_catalog"], router_script["on_model_catalog"]
+    capture = tmp_path / "managed-draft.jsonl"
+    turn = invoke(*start, "--trace-draft", "--trace-file", str(capture))
+    assert turn.exit_code == 0, turn.output
+    assert len(wire) == len(accounting) == 2
+    attempts = json.loads(invoke("trace", "context", str(capture)).output)["attempts"]
+    opening = attempts[0]
+    assert opening["draft_context"]["status"] == "compared"
+    assert opening["draft_context"]["estimate_delta"]["max_tokens_for_model"] == 0
+    [original, _] = json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"]
+    assert opening["input"]["estimated_budget"]["max_tokens_for_model"] == original["quote"]["input_limit"]
 
 
 @pytest.mark.parametrize("reject_charge", [False, True])

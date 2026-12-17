@@ -6,10 +6,17 @@ import logging
 from collections import Counter
 from pathlib import Path
 
-from wairu.repl.context_view import _context_excerpt, format_context, format_pool_context, memory_preview_row
+from wairu.repl.context_view import (
+    MANAGED_PREVIEW_NOTE,
+    _context_excerpt,
+    format_context,
+    format_guarded_limits,
+    format_pool_context,
+    memory_preview_row,
+)
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import default_journal
-from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.spending import BudgetLedger, preview_card_coding_quote
 from wairu.sessions.user_questions import recorded_question_tools
 
 logger = logging.getLogger(__name__)
@@ -74,15 +81,11 @@ async def capture_opening_draft(
             guidance = instructions["text"] or None
         input_limit = None
         if route := enrollment.get("member_route"):
-            from llmcore.routing.reservations import SpendQuote
-
             provider, model = route.instance, route.model
-            adapter = client.get_provider(provider)
-            tariff = getattr(client, "get_chat_tariff_card", client.get_chat_model_card)
-            card = tariff(adapter, model)
-            guard = enrollment["spend_guard"]
-            quote = SpendQuote.from_card(card.provider if card else adapter.get_name(), model, card, guard.output_limit)
-            input_limit = quote.input_limit
+            if managed_quote := route.openrouter_quote:
+                input_limit = managed_quote["input_limit"]
+            elif quote := preview_card_coding_quote(client, provider, model, enrollment["spend_guard"].output_limit):
+                input_limit = quote.input_limit
         await dispatcher.preview_context(
             prompt, system_prompt, workspace=Path(receipts.workspace), recorded=True, planning=None,
             questions=recorded_question_tools(receipts), swarm_scope=swarm_scope, provider=provider, model=model,
@@ -103,7 +106,7 @@ async def show_opening_context(
     from llmcore.exceptions import RequiredContextOverflow
 
     workspace = Path.cwd().resolve()
-    pool, balance = None, None
+    pool = balance = quote = None
     pool_name, show_text = options["pool_name"], options["show_text"]
     omissions = []
     if options["budget_id"]:
@@ -112,7 +115,9 @@ async def show_opening_context(
         if pool_name:
             pool = CodingPool.preview(client, pool_name, balance["output_token_limit"], bind_destinations=True)
         else:
-            omissions.append("Guarded input and output caps are applied at send time.")
+            quote = preview_card_coding_quote(client, provider, model, balance["output_token_limit"])
+            if quote is None:
+                omissions.append(MANAGED_PREVIEW_NOTE)
     recall = options.get("recall_preview")
     recall_row = memory_preview_row(recall) if recall is not None else None
     if recall_row and recall["basis"] != "sqlite_lexical":
@@ -142,12 +147,20 @@ async def show_opening_context(
         report["budget"] = {"id": options["budget_id"], "available_nusd": balance["available"],
                             "held_nusd": balance["held"], "output_token_limit": balance["output_token_limit"],
                             "quote_breached": balance["quote_breached"]}
+    if quote is not None:
+        report["guarded_limits"] = {
+            "input_limit": quote.input_limit, "output_limit": quote.output_limit, "ceiling_nusd": quote.ceiling_nusd,
+            "fits_available_funds": not balance["quote_breached"] and quote.ceiling_nusd <= balance["available"],
+        }
+    elif balance is not None and pool is None:
+        report["guarded_quote_status"] = "requires_live_endpoint_quote"
     code = 0
     try:
         details, tools, _ = await dispatcher.preview_context(
             prompt, system_prompt, workspace=workspace, recorded=options["recorded"], planning=None, questions=(),
             swarm_scope=options["swarm_scope"], provider=provider, model=model, attachments=attachments,
             handoff=None, guidance=guidance, omissions=omissions, pool=pool, fresh=True,
+            guarded_input_limit=quote.input_limit if quote is not None else None,
             offload_file_feedback=options.get("offload_file_feedback", False),
         )
     except RequiredContextOverflow as exc:
@@ -158,8 +171,13 @@ async def show_opening_context(
     else:
         report["tools"] = tools
         if pool is None:
-            report["context"] = _context_summary(details, show_text)
+            context = _context_summary(details, show_text)
+            report["context"] = context
             text = format_context(details, tools=tools, omissions=omissions, show_text=show_text)
+            if quote is not None and "estimated_overflow_tokens" in context:
+                report.update(status="context_overflow", required_input_tokens=details["final_token_count"],
+                              available_input_tokens=details["available_context_tokens"], context_source="local_estimate")
+                code = 1
         else:
             report.update(pool=pool_name, candidates=[_pool_candidate(candidate, show_text) for candidate in details])
             if not any("context" in candidate for candidate in details):
@@ -171,6 +189,8 @@ async def show_opening_context(
     elif output_format == "json":
         print(json.dumps(report, ensure_ascii=True, allow_nan=False))
     else:
+        if quote is not None:
+            text = f"{format_guarded_limits(quote, balance)}\n{text}"
         if recall_row and recall_row not in omissions:
             text = f"{text}\n{recall_row}"
         print(text)

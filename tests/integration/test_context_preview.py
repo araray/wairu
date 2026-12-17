@@ -11,6 +11,96 @@ from threading import Lock
 import pytest
 
 
+def test_direct_guarded_preview_uses_the_configured_tariff_window(tmp_path, monkeypatch):
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    instance, model = "preview-kimi", "kimi-k2.6"
+    cards = tmp_path / "cards"
+    cards.mkdir()
+    (cards / "preview-kimi.json").write_text(json.dumps({
+        "provider": instance, "model_id": model, "model_type": "chat",
+        "context": {"max_input_tokens": 4096, "max_output_tokens": 96},
+        "pricing": {"per_million_tokens": {"input": 1, "output": 2}},
+    }))
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.send = False
+
+        def answer(self, body):
+            assert self.send, "Local guarded preview sent a model request"
+            return "The configured tariff was used."
+
+    script = Script()
+    entry = Path(sys.executable).with_name("wairu.exe" if os.name == "nt" else "wairu")
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write(f"\n[providers.{instance}]\ntype=\"kimi\"\nbase_url=\"{endpoint}/v1\"\n"
+                         f"api_key=\"{fixture.KEY}\"\ndefault_model=\"{model}\"\nresponses_api=\"never\"\n"
+                         f"[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n")
+
+        def run(*args, expected=0):
+            code, expired, stdout, stderr = fixture.invoke(entry, [*flags[:2], *args], env, workspace, 65)
+            assert code == expected and not expired, (stdout, stderr, script.failures)
+            return json.loads(stdout)
+
+        budget = run("budget", "create", "--usd", "1", "--max-output-tokens", "40")["budget_id"]
+        original = run("budget", "show", budget, "--attempts")
+        common = ["--engine", "lite", "--record-turn", "--model", f"{instance}:{model}", "--budget", budget,
+                  "--max-tool-rounds", "0", "--output-format", "json"]
+        oversized = " record" * 4800
+        pressured = run(*common, "--preview-context", "-p", oversized, expected=1)
+        assert pressured["status"] == "context_overflow"
+        assert pressured["required_input_tokens"] > pressured["available_input_tokens"]
+        assert pressured["available_input_tokens"] < 4096 and oversized not in json.dumps(pressured)
+        draft = "Confirm the selected model can use the recorded budget."
+        report = run(*common, "--preview-context", "-p", draft)
+        assert report["context"]["max_context_length"] == 4096
+        assert report["context"]["configured_instance"] == instance and report["tools"] == []
+        assert report["guarded_limits"] == {
+            "input_limit": 4096, "output_limit": 40, "ceiling_nusd": 4_176_000, "fits_available_funds": True,
+        }
+        assert draft not in json.dumps(report)
+        assert run("turn", "list") == [] and run("budget", "show", budget, "--attempts") == original
+        assert script.requests == [] and not script.failures
+
+        if os.name != "nt":
+            monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+            from replacement_interactive import Peer
+
+            command = [str(entry), *flags[:2], "run", "--engine", "lite", "--record-turns", "--tui-backend", "avui",
+                       "--budget", budget, "--model", f"{instance}:{model}", "--session", "direct-tariff-preview"]
+            with Peer(command, {**env, "TERM": "xterm-256color"}, workspace, 65, tmp_path / "terminal.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(f"/context {draft}\r".encode())
+                peer.terminal(b"Guarded window 4,096 tokens", b"output cap 40 tokens", b"Window 4,096 tokens")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=15) == 0
+            assert script.requests == [] and not script.failures
+            assert run("turn", "list") == []
+
+        trace = tmp_path / "direct.jsonl"
+        script.send = True
+        result = run(*common, "--trace-draft", "--trace-file", str(trace), "-p", draft)
+        assert result["response"] == "The configured tariff was used."
+        [request] = script.requests
+        assert request["body"]["model"] == model and request["body"]["max_completion_tokens"] == 40
+        [charge] = run("budget", "show", budget, "--attempts")["attempts"]
+        assert charge["state"] == "settled" and charge["quote"]["input_limit"] == 4096
+        assert charge["quote"]["configured_instance"] == instance
+        [attempt] = run("trace", "context", str(trace))["attempts"]
+        assert attempt["input"]["estimated_budget"]["max_tokens_for_model"] == 4096
+        assert attempt["draft_context"]["estimate_delta"]["max_tokens_for_model"] == 0
+
+
 def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_turn(tmp_path):
     from benchmarks import replacement as fixture
 

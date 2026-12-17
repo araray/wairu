@@ -10,7 +10,7 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
@@ -268,6 +268,24 @@ def supports_budgeted_coding_effort(provider, model) -> bool:
         return True
     supports = getattr(provider, "supports_guarded_stream_for_model", None)
     return callable(supports) and supports(model or provider.default_model) is True
+
+
+def preview_card_coding_quote(client, provider, model, output_limit):
+    """Read the configured route's native tariff without starting a turn."""
+    from llmcore.routing.reservations import SpendQuote
+
+    active = client.get_provider(provider)
+    if getattr(active, "requires_explicit_managed_quote", False) is True:
+        return None  # An OpenRouter endpoint quote requires a separate live lookup.
+    instance, model = provider or active.get_name(), model or active.default_model
+    selected = client.preview_chat_target(f"{instance}:{model}#{instance}", guarded_output_tokens=output_limit,
+                                          guarded_stream=True)
+    if not selected.instance or client.get_provider(selected.instance) is not active or selected.model != model:
+        raise ValueError("The quoted preview differs from the configured route")
+    tariff = getattr(client, "get_chat_tariff_card", None) or client.get_chat_model_card
+    card = tariff(active, model)
+    quote = SpendQuote.from_card(card.provider if card else active.get_name(), model, card, output_limit)
+    return replace(quote, configured_instance=selected.instance)
 
 
 async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, model=None, effort=None, reactive=False):

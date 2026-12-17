@@ -4,6 +4,8 @@ from collections import Counter
 
 from wairu.sessions.trace_context import preparation_truncated_input
 
+MANAGED_PREVIEW_NOTE = "Managed OpenRouter pricing requires a live endpoint quote. The preview uses the adapter's local window."
+
 
 def _route_label(provider, instance, model):
     provider = provider or "unknown provider"
@@ -172,6 +174,17 @@ def _draft_comparison_rows(candidates):
     return rows
 
 
+def format_guarded_limits(quote, balance):
+    from wairu.sessions.spending import format_usd
+
+    if balance["quote_breached"]:
+        funds = "budget blocked by overrun"
+    else:
+        funds = "fits available funds" if quote.ceiling_nusd <= balance["available"] else "insufficient available funds"
+    return (f"Guarded window {quote.input_limit:,} tokens · output cap {quote.output_limit:,} tokens"
+            f" · ceiling {format_usd(quote.ceiling_nusd)} · {funds}")
+
+
 def format_pool_context(name, balance, candidates, *, tools, omissions=(), show_text=False) -> str:
     from llmcore.context.budgeting import build_context_budget
     from llmcore.routing.reservations import SpendQuote
@@ -186,13 +199,7 @@ def format_pool_context(name, balance, candidates, *, tools, omissions=(), show_
         offer = candidate["offer"]
         quote = SpendQuote(**offer["quote"])
         route = _route_label(offer["provider"], offer["instance"], offer["model"])
-        if balance["quote_breached"]:
-            funds = "budget blocked by overrun"
-        else:
-            funds = "fits available funds" if quote.ceiling_nusd <= balance["available"] else "insufficient available funds"
-        rows.extend(("", route,
-                     f"Guarded window {quote.input_limit:,} tokens · output cap {quote.output_limit:,} tokens"
-                     f" · ceiling {format_usd(quote.ceiling_nusd)} · {funds}"))
+        rows.extend(("", route, format_guarded_limits(quote, balance)))
         if candidate.get("preparation_basis") == "guarded_input_limit":
             rows.append("Local preparation uses the quoted input limit.")
         else:

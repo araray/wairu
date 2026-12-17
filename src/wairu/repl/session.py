@@ -1965,9 +1965,11 @@ class REPLSession:
 
     async def preview_draft_context(self, draft, *, routes=(), show_text=False, compact=False, track=False) -> str:
         from wairu.repl.context_view import (
-            format_alternate_context, format_context, format_pool_context, memory_preview_excerpt, memory_preview_row,
+            MANAGED_PREVIEW_NOTE, format_alternate_context, format_context, format_guarded_limits,
+            format_pool_context, memory_preview_excerpt, memory_preview_row,
             pressure_rows,
         )
+        from wairu.sessions.spending import preview_card_coding_quote
 
         if self.active_engine != "lite" or self._tool_dispatcher is None or self._llmcore is None:
             raise ValueError("Draft context preview requires the Lite dispatcher")
@@ -1991,7 +1993,7 @@ class REPLSession:
                 tracked = DraftContext.start(
                     (str(workspace), self.session_id, self.llmcore_session_id), history["archive_digest"], draft,
                 )
-        pool = balance = None
+        pool = balance = quote = None
         if self.recorded_pool_name and not routes:
             if self._pending_attachments:
                 raise ValueError("Guarded pool turns require text-only input. Remove staged images to preview this draft.")
@@ -2060,8 +2062,6 @@ class REPLSession:
                 omissions.append("Automatic compaction runs at send time. Published handoffs are included here.")
             if not planning and offload_shell_feedback_from_config(self._wairu_config_section("protocol")):
                 omissions.append("Later requests can use excerpts backed by complete shell output artifacts.")
-            if self._recorded_budget is not None and pool is None and not routes:
-                omissions.append("The recorded spend cap can reduce the context window at send time.")
         elif self._scoped_instructions():
             from wairu.workspace_instructions import capture_workspace_instructions
 
@@ -2083,6 +2083,17 @@ class REPLSession:
             route = self._maybe_route(draft, announce=False)
             instance, model = ((route.provider, route.model) if route is not None
                                else (self.provider, self.model) if self.manual_route else (None, None))
+            if self._recorded_budget is not None and pool is None:
+                if self._pending_attachments:
+                    raise ValueError("Budgeted interactive turns require text-only input. Remove staged images to preview this draft.")
+                instance, model = instance or self.provider, model or self.model
+                ledger = BudgetLedger(default_journal(), str(workspace))
+                balance = await asyncio.to_thread(ledger.status, self._recorded_budget)
+                quote = preview_card_coding_quote(self._llmcore, instance, model, balance["output_token_limit"])
+                if quote is None:
+                    omissions.append(MANAGED_PREVIEW_NOTE)
+                else:
+                    instance, model = quote.configured_instance, quote.model
             if compaction:
                 from wairu.sessions.automatic_compaction import preview_context_pressure
 
@@ -2090,8 +2101,6 @@ class REPLSession:
                     self._recorded_budget is not None or (route is None and self.manual_route)
                     or (not planning and max_output_tokens_from_config(self._wairu_config_section("protocol")) is not None)
                 )
-                if self._recorded_budget is not None and pool is None:
-                    instance, model = instance or self.provider, model or self.model
                 pressure_preview = partial(
                     preview_context_pressure, self._llmcore, default_journal(), str(workspace), self.session_id,
                     self.llmcore_session_id, compaction, exact=exact,
@@ -2103,6 +2112,7 @@ class REPLSession:
             guidance=guidance, omissions=omissions, automatic_handoff=bool(compaction),
             provider=instance, model=model, pool=pool, routes=routes, pressure_preview=pressure_preview,
             draft_context=tracked,
+            guarded_input_limit=quote.input_limit if quote is not None else None,
             offload_file_feedback=offload_file_feedback_from_config(self._wairu_config_section("protocol")),
             **({"dialogue_tool": dialogue_tool} if dialogue_tool is not None else {}),
         )
@@ -2121,7 +2131,8 @@ class REPLSession:
             return format_pool_context(pool.name, balance, details, tools=tools, omissions=omissions, show_text=show_text)
         if routes:
             return format_alternate_context(details, tools=tools, omissions=omissions, show_text=show_text, compact=compact)
-        return format_context(details, tools=tools, omissions=omissions, show_text=show_text)
+        text = format_context(details, tools=tools, omissions=omissions, show_text=show_text)
+        return f"{format_guarded_limits(quote, balance)}\n{text}" if quote is not None else text
 
     @contextmanager
     def _one_turn_swarm(self, spending=None):
