@@ -105,14 +105,22 @@ def chrome_tab(home, link, *flags, downloads=None):
     profile = home / "chrome"
     profile.mkdir()
     env = {**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile), "XDG_CACHE_HOME": str(profile)}
-    with (home / "chrome.log").open("wb") as log, subprocess.Popen(
+    # Keep Chrome's singleton socket inside the fixture while giving it a short Unix socket address.
+    if sys.platform.startswith("linux") and Path("/proc/self/cwd").is_dir():
+        env["TMPDIR"] = "/proc/self/cwd"
+    startup_log = home / "chrome.log"
+    with startup_log.open("wb") as log, subprocess.Popen(
         [chrome, "--headless", "--disable-gpu", "--no-first-run", "--disable-background-networking", "--no-proxy-server",
          "--remote-debugging-port=0", "--user-data-dir=" + str(profile), *flags, "about:blank"],
-        env=env, stdout=subprocess.DEVNULL, stderr=log,
+        cwd=profile, env=env, stdout=subprocess.DEVNULL, stderr=log,
     ) as process:
         try:
             def connect():
-                assert process.poll() is None, "Chrome exited before opening DevTools"
+                if (code := process.poll()) is not None:
+                    with startup_log.open("rb") as diagnostic:
+                        diagnostic.seek(max(0, startup_log.stat().st_size - 2048))
+                        detail = diagnostic.read().decode(errors="replace").strip()
+                    pytest.fail(f"Chrome exited with {code} before opening DevTools.\n{detail}")
                 try:
                     port = int((profile / "DevToolsActivePort").read_text().splitlines()[0])
                     with urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1) as reply:
