@@ -2233,6 +2233,7 @@ class CodingReceipts(JournalWriter):
                 source is None or (source == "history_handoff" and (self.active_handoff or self.rolling_cut))
                 or (source == "chat_request" and (
                     self.opened.get("response_token_reserve") is not None or self.requires_guarded_context(step)
+                    or (self.budget_id and (attempt.get("completion") or {}).get("spend") is True)
                 ))
                 or (source == "inline_images" and step == 0 and (
                     options.get("attachment_references") or (
@@ -3877,25 +3878,31 @@ class CodingReceipts(JournalWriter):
                 self._lite_pool_refusal(body)
             elif kind == "attempt.pool_cooldown":
                 self._pool_cooldown(body)
-        if (kind == "attempt.context_rejected" and "input_limit" in body.get("rejection", {})
-                and (self.category == "coding" or (self.category == "swarm-turn" and self.worker.engine is None))):
+        native_input_refusal = (
+            kind == "attempt.context_rejected" and "input_limit" in body.get("rejection", {})
+            and (self.category == "coding" or (self.category == "swarm-turn" and self.worker.engine is None))
+        )
+        guarded_query_refusal = (
+            kind == "attempt.not_sent" and body.get("context_source") == "chat_request" and self.budget_id is not None
+        )
+        if native_input_refusal:
             self._validate_reactive_input_refusal(body)
-            if self.budget_id:
-                from wairu.sessions.spending import BudgetLedger
+        if self.budget_id and (native_input_refusal or guarded_query_refusal):
+            from wairu.sessions.spending import BudgetLedger
 
-                completion = (self.provider_attempt or {}).get("completion", {})
-                if not completion.get("spend"):
-                    raise ValueError("A guarded input refusal requires the saved spending request")
-                key = completion["key"]
-                attempts = self.pool.attempt_ids(key) if self.pool else [key]
-                ledger = BudgetLedger(self.journal, self.workspace)
-                prior_refusal_check = before_insert
+            completion = (self.provider_attempt or {}).get("completion") or {}
+            if not completion.get("spend"):
+                raise ValueError("A guarded input refusal requires the saved spending request")
+            key = completion["key"]
+            attempts = self.pool.attempt_ids(key) if self.pool else [key]
+            ledger = BudgetLedger(self.journal, self.workspace)
+            prior_refusal_check = before_insert
 
-                def before_insert(db):
-                    if prior_refusal_check is not None:
-                        prior_refusal_check(db)
-                    if ledger.has_admission(db, self.budget_id, attempts):
-                        raise UnsettledTurn("provider_outcome_unknown", "The native input refusal lacks a no-send ledger check")
+            def before_insert(db):
+                if prior_refusal_check is not None:
+                    prior_refusal_check(db)
+                if ledger.has_admission(db, self.budget_id, attempts):
+                    raise UnsettledTurn("provider_outcome_unknown", "The input refusal lacks a no-send ledger check")
         if kind == "attempt.not_sent" and "pool_refusal_sequence" in body:
             self._validate_lite_pool_stop(body)
             prior_stop_check = before_insert
