@@ -22,6 +22,7 @@ from llmcore.exceptions import ConfigError
 
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.coding_pool import CodingPool, checked_destination
+from wairu.sessions.deferred_tools import member_tool_schema, normalize_member_eager_tools, worker_tool_schema_from_config
 from wairu.sessions.journal import CoordinatorBusy, SessionJournal, contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd, prepare_managed_coding_quote
 from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message
@@ -1628,6 +1629,7 @@ class LocalSwarm:
         if nested_limit and (_parent_effect is None or workflow_review or nested_parent or goal_round):
             return {"ok": False, "error": "Nested reviewers require a recorded coding parent and approved swarm request"}
         spec_board = None
+        member_eager = []
         try:
             if board_tasks is not _OMITTED:
                 if not task_board or not _parent_effect or _parent_effect.get("board_tasks") != board_tasks:
@@ -1645,6 +1647,8 @@ class LocalSwarm:
                 minimum=1 if solo_allowed else 2,
                 worktrees=member_worktrees if _operator_submission is not None else None,
             )
+            if _operator_submission and _operator_submission.member_tool_schema_eager is not None:
+                member_eager = normalize_member_eager_tools(_operator_submission.member_tool_schema_eager, len(items))
             if member_required_reads is not None or (_operator_submission and _operator_submission.requires_reads):
                 from wairu.sessions.swarm_evidence import validate_required_reads
 
@@ -1673,6 +1677,7 @@ class LocalSwarm:
                 require_comparison_size(prompts[0], len(member_models))
                 items = items * len(member_models)
                 prompts = prompts * len(member_models)
+                member_eager *= len(member_models)
                 if member_required_reads:
                     member_required_reads = member_required_reads * len(member_models)
                 if member_required_findings is not None:
@@ -1949,6 +1954,18 @@ class LocalSwarm:
                     fresh_engines = ["darwin" if binding else None for binding in workflow_engines]
                 engine_names = [resumed_engines.get(source["agent_id"]) for source in sources]
                 engine_names.extend(fresh_engines or [None] * (len(items) - len(sources)))
+                worker_tool_schema = {}
+                if (guarded or worker_store) and any(name != "darwin" for name in engine_names):
+                    config = getattr(self.dispatcher._llmcore, "config", {}) or {}
+                    worker_tool_schema = worker_tool_schema_from_config(config.get("wairu", {}).get("subagents", {}))
+                if any(entry is not None for entry in member_eager):
+                    if not worker_tool_schema:
+                        raise ValueError("Set wairu.subagents.tool_schema_budget for recorded Lite initial tool choices")
+                    eager_by_member = [None] * len(sources) + member_eager
+                    if any(eager is not None and engine == "darwin"
+                           for eager, engine in zip(eager_by_member, engine_names, strict=True)):
+                        raise ValueError("Per-worker initial tool choices require Lite workers")
+                    worker_tool_schema["member_tool_schema_eager"] = eager_by_member
                 expected = (_operator_submission.expected_destinations or {}) if _operator_submission else {}
                 pool_reviews = (_operator_submission.expected_pool_reviews or {}) if _operator_submission else {}
                 if any(isinstance(route, CodingPool) for route in routes):
@@ -2146,12 +2163,6 @@ class LocalSwarm:
                 compaction = None
                 compaction_policy = self.worker_compaction
                 worker_generation_budget = None
-                worker_tool_schema = {}
-                if (guarded or worker_checkpoint) and any(name != "darwin" for name in engine_names):
-                    from wairu.sessions.deferred_tools import worker_tool_schema_from_config
-
-                    config = getattr(self.dispatcher._llmcore, "config", {}) or {}
-                    worker_tool_schema = worker_tool_schema_from_config(config.get("wairu", {}).get("subagents", {}))
                 if _operator_submission and not tower_launch:
                     requested_generation = _operator_submission.worker_generation_budget
                     direct_lite = (worker_checkpoint and not budget_id and not any(engine_names) and routes
@@ -3627,7 +3638,8 @@ class LocalSwarm:
                     workflow_review_file=workflow_review["files"][ordinal - 1] if workflow_review else None,
                     workflow_stream_idle_seconds=workflow_review.get("stream_idle_seconds") if workflow_review else None,
                     generation_budget=worker_generation_budget,
-                    tool_schema=worker_tool_schema if not (member_engines and member_engines[ordinal - 1]) else None,
+                    tool_schema=(None if member_engines and member_engines[ordinal - 1]
+                                 else member_tool_schema(worker_tool_schema, ordinal)),
                     required_edit_retry_turns=required_edit_retry_turns if ordinal in required_edits else 0,
                     required_edit_read_limit_turns=required_edit_read_limit_turns if ordinal in required_edits else 0,
                     required_edit_count_uncapped_turns=required_edit_count_uncapped_turns and ordinal in required_edits,

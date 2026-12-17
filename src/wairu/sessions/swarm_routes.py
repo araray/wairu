@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from wairu.router import EFFORTS
 from wairu.sessions.coding_pool import CodingPool
-from wairu.sessions.deferred_tools import validate_worker_tool_schema
+from wairu.sessions.deferred_tools import validate_swarm_tool_schema
 from wairu.sessions.journal import contract_digest
 
 SWARM_POOL_VERSION = 5
@@ -292,7 +292,8 @@ def manifest_routes(opened: dict) -> list[WorkerRoute | None]:
     if raw_version == SWARM_TOOL_SCHEMA_VERSION:
         if not (opened.get("worker_checkpoint") or opened.get("worker_transport")):
             raise ValueError("Swarm tool schema budgets require recorded workers")
-        validate_worker_tool_schema(opened.get("worker_tool_schema"))
+        items = opened.get("items")
+        validate_swarm_tool_schema(opened.get("worker_tool_schema"), len(items) if isinstance(items, list) else 0)
     elif {"worker_tool_schema", "worker_tool_schema_profile"} & opened.keys():
         raise ValueError("Unsupported Swarm tool schema profile")
     version = swarm_manifest_version(opened)

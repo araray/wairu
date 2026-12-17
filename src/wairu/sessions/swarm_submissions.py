@@ -47,7 +47,7 @@ _FIELDS = {
     "member_timeout_seconds", "require_edit", "member_required_edits", "member_required_edit_paths",
     "compare_models", "expected_destinations", "expected_pool_reviews", "member_required_reads",
     "member_required_findings", "review_commits", "stream",
-    "worker_generation_budget", "member_opening_sources", "member_opening_queries",
+    "worker_generation_budget", "member_opening_sources", "member_opening_queries", "member_tool_schema_eager",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
@@ -226,6 +226,14 @@ def _positioned_options(count, options, label, usage, valid):
     return result
 
 
+def eager_tool_options(count: int, options: list[str]) -> list[list[str] | None]:
+    from wairu.sessions.deferred_tools import valid_tool_names
+
+    selected = _positioned_options(count, options, "initial tool list", "--member-eager-tools POSITION=TOOL,TOOL",
+                                   lambda value: valid_tool_names(value.split(",") if value else []))
+    return [None if value is None else value.split(",") if value else [] for value in selected]
+
+
 def validate_submission(args, *, preset: str | None = None, code_index: str | None = None,
                         member_timeout: int | None = None, minimum_fresh: int = 1, stream: bool = False,
                         worker_generation_budget: dict | None = None) -> dict:
@@ -276,6 +284,10 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         args.get("description"), args.get("prompt_template"), args.get("items", []), args.get("resume_agent_ids", {}),
         minimum=minimum_fresh, worktrees=args.get("member_worktrees"),
     )
+    if "member_tool_schema_eager" in args:
+        from wairu.sessions.deferred_tools import normalize_member_eager_tools
+
+        args["member_tool_schema_eager"] = normalize_member_eager_tools(args["member_tool_schema_eager"], len(items))
     if "member_required_reads" in args:
         validate_required_reads(args["member_required_reads"], len(items), commits=args.get("review_commits"))
     if "member_required_findings" in args:
@@ -477,6 +489,7 @@ class OperatorSubmission:
     member_engines: list[str | None] | None = None
     resume_engines: dict[str, str] | None = None
     worker_generation_budget: dict | None = None
+    member_tool_schema_eager: list[list[str] | None] | None = None
     opening_sources: dict | None = None
     opening_queries: dict | None = None
 
@@ -544,6 +557,7 @@ class OperatorSubmission:
                    member_required_edits=tuple(args.get("member_required_edits", ())),
                    member_required_edit_paths=args.get("member_required_edit_paths"),
                    worker_generation_budget=args.get("worker_generation_budget"),
+                   member_tool_schema_eager=args.get("member_tool_schema_eager"),
                    opening_sources=opening_source_specs(args["member_opening_sources"], args.get("member_worktrees"))
                    if "member_opening_sources" in args else None,
                    opening_queries=opening_query_specs(

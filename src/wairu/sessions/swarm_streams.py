@@ -35,7 +35,7 @@ from wairu.sessions.coding_receipts import (
     UnsettledTurn,
     guarded_worker_context_version,
 )
-from wairu.sessions.deferred_tools import FIND_TOOLS, SWARM_TOOL_SCHEMA_TURN_VERSION, TOOL_SCHEMA_FIELDS
+from wairu.sessions.deferred_tools import FIND_TOOLS, SWARM_TOOL_SCHEMA_TURN_VERSION, TOOL_SCHEMA_FIELDS, member_tool_schema
 from wairu.sessions.journal import JournalConflict, SessionJournal, _is_contention, contract_digest
 from wairu.sessions.pool_input import coding_opening_profile_version
 from wairu.sessions.provider_failure import buffered_retry_failure
@@ -268,7 +268,7 @@ class RecordedWorker:
                 raise ValueError("The worker's file or stream policy differs from workflow approval")
         if self.generation_budget != manifest.get("worker_generation_budget"):
             raise ValueError("The worker's generation settings differ from admission")
-        if self.tool_schema is not None and self.tool_schema != (manifest.get("worker_tool_schema") or {}):
+        if self.tool_schema is not None and self.tool_schema != member_tool_schema(manifest.get("worker_tool_schema") or {}, self.member):
             raise ValueError("The worker's tool schema budget differs from admission")
         if self.member in required_edit_members(manifest):
             edit_policy = (

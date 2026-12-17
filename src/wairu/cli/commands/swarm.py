@@ -55,6 +55,7 @@ from wairu.sessions.swarm_submissions import (
     check_inline_template,
     continuation_routes,
     draft_check_options,
+    eager_tool_options,
     engine_options,
     fresh_routes,
     operator_manifest,
@@ -304,6 +305,7 @@ def _submit_operator(
         args.pop("member_required_edits", None)
         args.pop("member_required_edit_paths", None)
         args.pop("worker_generation_budget", None)
+        args.pop("member_tool_schema_eager", None)
         code_index = follow_review_index(journal, workspace, submission, args.pop("code_index", None))
         routes, roles = [], []
         if selector is None:
@@ -413,6 +415,8 @@ def run_swarm(
                                           help="Give a numbered --task or --item a Grimoire review role."),
     member_engine: list[str] = typer.Option([], "--member-engine", metavar="POSITION=ENGINE",
                                             help="Choose lite or darwin for a numbered fresh worktree worker."),
+    member_eager_tools: list[str] = typer.Option([], "--member-eager-tools", metavar="POSITION=TOOL,TOOL",
+                                                help="Choose initial tools for a fresh worker with a Lite schema budget."),
     member_timeout: int | None = typer.Option(None, "--member-timeout", metavar="SECONDS",
                                               help="Maximum running time for each reviewer."),
     max_output_tokens: int | None = typer.Option(None, "--max-output-tokens", min=1,
@@ -474,6 +478,8 @@ def run_swarm(
             raise ValueError("Use --member-role POSITION=ROLE_ID with explicit --task or --item assignments and individual roles.")
         if member_engine and (not (task or item) or compare_models or preset is not None):
             raise ValueError("Use --member-engine POSITION=ENGINE with fresh --task or --item assignments.")
+        if member_eager_tools and not (task or item or changes is not None):
+            raise ValueError("Use --member-eager-tools for inline assignments or member_tool_schema_eager in a manifest.")
         if not (changes is not None or task or item) and (model or role is not None or compare_models):
             raise ValueError("Use --model, --role and --compare-models with an inline assignment or --changes.")
         submission = None
@@ -553,6 +559,8 @@ def run_swarm(
                 args["member_required_edit_paths"] = required_edit_path_options(len(tasks), require_edit_path)
             if member_engine:
                 args["member_engines"] = engine_options(len(tasks), member_engine)
+            if member_eager_tools:
+                args["member_tool_schema_eager"] = eager_tool_options(len(tasks), member_eager_tools)
             if check_base:
                 args["check_base"] = True
             args = validate_submission(args, preset=preset, code_index=code_index, member_timeout=member_timeout,

@@ -9,6 +9,7 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.swarm_routes import (
     OPERATOR_REPLAY_SCOPE,
+    SWARM_TOOL_SCHEMA_VERSION,
     MemberRoute,
     RouteEvidenceError,
     canonical_worker_route,
@@ -17,7 +18,7 @@ from wairu.sessions.swarm_routes import (
     read_member_route,
     worker_replay_config,
 )
-from wairu.sessions.swarm_submissions import bootstrap_route
+from wairu.sessions.swarm_submissions import bootstrap_route, validate_submission
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
@@ -58,6 +59,22 @@ def test_historical_swarm_route_receipts():
         manifest_routes({"version": 2, "items": items, "member_routes": [record, record]})
         == [MemberRoute("cfg/org/model:1", "adapter")] * 2
     )
+
+
+@pytest.mark.parametrize("choices", [[[]], [["glob", "glob"], None], ["glob", None]])
+def test_invalid_initial_tools_cannot_be_positioned_in_a_swarm_manifest(choices):
+    items = ["inspect", "search"]
+    with pytest.raises(ValueError, match="tool name list or null per assignment"):
+        validate_submission({"description": "Review files", "prompt_template": "{{item}}", "items": items,
+                             "member_tool_schema_eager": choices})
+    with pytest.raises(ValueError, match="tool name list or null per assignment"):
+        manifest_routes({
+            "version": SWARM_TOOL_SCHEMA_VERSION,
+            "items": items,
+            "worker_checkpoint": {"version": 1},
+            "worker_tool_schema_profile": 1,
+            "worker_tool_schema": {"tool_schema_budget": 1200, "member_tool_schema_eager": choices},
+        })
 
 
 def test_worker_effort_is_pinned_with_the_configured_target():

@@ -3986,6 +3986,22 @@ that case. `wairu swarm status BATCH` includes the saved profile in its
 JSON output and the recorded attempts carry the requested schema digests
 for each worker.
 
+When assignments use different tools, choose the initial list per worker.
+
+```sh
+wairu swarm run --model deepseek:deepseek-chat \
+  --task 'Review the complete README.' \
+  --task 'Check lines 8 through 16 of the README.' \
+  --member-eager-tools 1=read_file \
+  --member-eager-tools 2=read_file_lines
+```
+
+In a swarm manifest, use `"member_tool_schema_eager": [["read_file"],
+["read_file_lines"]]`, with one entry per fresh item. `null` inherits
+the shared list and `[]` starts with discovery. The normal worker
+grants determine which named tools can be offered. The roster retains
+the choices for queued starts and resumes under the same batch.
+
 ### Keep the Lite worker's assignment with its tool results
 
 Guarded Lite workers pin their full assignment alongside tool results by

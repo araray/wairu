@@ -1499,6 +1499,101 @@ next_main()
             assert len(script.requests) == 3 * len(workers)
 
 
+@pytest.mark.parametrize("surface", ["manifest", "inline"])
+def test_swarm_member_initial_tools_keep_their_scope_and_batch_binding(tmp_path, surface):
+    from benchmarks import replacement as fixture
+    from tests.integration.test_repl_route_picker import Script
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "observations.txt").write_text("Verified observation.\n")
+    tasks = [f"Assignment {n}. Review observations.txt." for n in range(1, 5)]
+    preferences = [["run_command", "read_file_lines"], ["read_file"], None, []]
+    expected_tools = ["read_file_lines", "read_file", "read_file_lines", "read_file_lines"]
+
+    class Review(Script):
+        def answer(self, body):
+            history = json.dumps(body["messages"])
+            [index] = [n for n, task in enumerate(tasks) if task in history]
+            reader = expected_tools[index]
+            names = {item["function"]["name"] for item in body["tools"]}
+            if feedback := fixture.native_feedback(body["messages"], "file"):
+                assert names == {"find_tools", reader}
+                assert feedback[0] == ("call", reader) and "Verified observation." in feedback[-1][1]
+                return "Reviewed the recorded observation. GOAL_COMPLETE"
+            discovery = fixture.native_feedback(body["messages"], "select")
+            if index == 3 and not discovery:
+                assert names == {"find_tools"}
+                return "select", "find_tools", {"names": [reader]}
+            assert names == {"find_tools", reader}
+            return "file", reader, {"path": "observations.txt"}
+
+    host = """
+import os
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+save = CodingReceipts.add_call
+async def stop_after_read(self, kind, step, wire_id, **body):
+    await save(self, kind, step, wire_id, **body)
+    if kind == 'tool.result' and wire_id == 'file':
+        os._exit(75)
+CodingReceipts.add_call = stop_after_read
+next_main()
+"""
+    with fixture.serve(script := Review()) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        profile = Path(flags[1])
+        base = profile.read_text() + "\n[wairu.subagents]\nmax_parallel=1\n"
+        profile.write_text(base + 'tool_schema_budget=1200\ntool_schema_eager=["read_file_lines"]\n'
+                           'tool_search_exact_names=true\n')
+        model = f"deepseek:{fixture.MODEL}"
+        entry = Path(sys.executable).with_name("wairu")
+
+        def invoke(command, args):
+            code, expired, output, error = fixture.invoke(command, args, env, workspace, 70)
+            assert not expired, error.decode()
+            return code, output, error.decode()
+
+        if surface == "manifest":
+            manifest = tmp_path / "assignments.json"
+            manifest.write_text(json.dumps({"description": "Read observations", "prompt_template": "{{item}}",
+                                            "items": tasks, "model": model, "member_tool_schema_eager": preferences}))
+            code, _, error = invoke(sys.executable, ["-c", host, *flags[:2], "swarm", "run", "--manifest", str(manifest)])
+            assert code == 75 and len(script.requests) == 1 and not script.failures, error
+        else:
+            args = [*flags[:2], "swarm", "run", "--model", model, "--require-complete"]
+            for task in tasks:
+                args.extend(["--task", task])
+            args.extend(["--member-eager-tools", "1=run_command,read_file_lines",
+                         "--member-eager-tools", "2=read_file", "--member-eager-tools", "4="])
+            code, _, error = invoke(entry, args)
+            assert code == 0, (error, script.failures)
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        if surface == "manifest":
+            assert len(journal.streams(str(workspace), "swarm-turn")) == 1
+            profile.write_text(base + 'tool_schema_budget=0\n')
+            code, _, error = invoke(entry, [*flags[:2], "swarm", "resume", batch["id"], "--generation", "1"])
+            assert code == 0, (error, script.failures)
+        assert [len([row for row in script.requests if task in json.dumps(row["body"]["messages"])])
+                for task in tasks] == [2, 2, 2, 3]
+        assert not script.failures
+        roster = read_swarm(journal, str(workspace), batch["id"])
+        sorted_preferences = [sorted(row) if row is not None else None for row in preferences]
+        assert roster["worker_tool_schema"]["member_tool_schema_eager"] == sorted_preferences
+        assert all(row["state"] == "completed" for row in roster["members"])
+        workers = journal.streams(str(workspace), "swarm-turn")
+        assert len(workers) == 4
+        for worker in workers:
+            opening = next(iter(journal.replay(str(workspace), "swarm-turn", worker["id"])))["body"]
+            preferred = sorted_preferences[opening["worker"]["member"] - 1]
+            assert opening["tool_schema_eager"] == (["read_file_lines"] if preferred is None else preferred)
+
+
 @pytest.mark.parametrize("cut_after_restart", [False, True], ids=["resume", "new-attempt-unconfirmed"])
 def test_swarm_opening_preflight_proves_the_worker_request_was_unsent(tmp_path, cut_after_restart):
     from benchmarks import replacement as fixture

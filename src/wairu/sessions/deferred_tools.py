@@ -76,6 +76,34 @@ def validate_worker_tool_schema(policy: object) -> None:
         raise ValueError("Invalid recorded Swarm tool schema budget")
 
 
+def normalize_member_eager_tools(entries, count: int) -> list[list[str] | None]:
+    if (not isinstance(entries, list) or not count or len(entries) != count
+            or any(entry is not None and not valid_tool_names(entry) for entry in entries)):
+        raise ValueError("Supply a tool name list or null per assignment in member_tool_schema_eager")
+    return [sorted(entry) if entry is not None else None for entry in entries]
+
+
+def validate_swarm_tool_schema(policy: object, member_count: int) -> None:
+    if not isinstance(policy, dict):
+        raise ValueError("Invalid recorded Swarm tool schema budget")
+    base = dict(policy)
+    if "member_tool_schema_eager" in base:
+        entries = base.pop("member_tool_schema_eager")
+        if normalize_member_eager_tools(entries, member_count) != entries:
+            raise ValueError("Invalid recorded Swarm member tool order")
+    validate_worker_tool_schema(base)
+
+
+def member_tool_schema(policy: dict | None, ordinal: int) -> dict | None:
+    if not policy or "member_tool_schema_eager" not in policy:
+        return policy
+    eager = policy["member_tool_schema_eager"][ordinal - 1]
+    base = {key: value for key, value in policy.items() if key != "member_tool_schema_eager"}
+    if eager is not None:
+        base["tool_schema_eager"] = eager
+    return base
+
+
 def compact_tool_annotations_from_config(section: object) -> bool:
     enabled = section.get("compact_tool_annotations", True) if isinstance(section, dict) else True
     if type(enabled) is not bool:
