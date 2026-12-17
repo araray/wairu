@@ -2843,15 +2843,21 @@ def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_a
 
         def inspect_without_settlement():
             set_fixture_state("unknown")
+            if winner.get("completion_saved"):
+                recovery = cli("turn", "recovery", turn.id, "--json")
+                assert recovery["card_native_reply"] == "unknown"
+                cli("turn", "retry-provider", turn.id, "--at", str(recovery["through_seq"]),
+                    expected=2, error="The native reply is saved")
             return b"/recovery\r"
 
         try:
+            hint = (b"Use /resume-turn to reopen the saved turn." if winner.get("completion_saved")
+                    else b"authorizes one resend")
             run_terminal_case(
                 [*harness.exe, "run", "--engine", "lite", "--record-turns", "--budget", budget,
                  "--session", "owner", "--tui-backend", "avui", *launch_route],
                 harness.env,
-                [(b"Enter sends", b"/status\r"), (b"Reply saved", inspect_without_settlement),
-                 (b"authorizes one resend", b"/quit\r")],
+                [(b"Enter sends", b"/status\r"), (b"Reply saved", inspect_without_settlement), (hint, b"/quit\r")],
                 cwd=tmp_path, dimensions=(25, 100), line_input=False,
             )
             assert len(harness.calls) == initial_calls
