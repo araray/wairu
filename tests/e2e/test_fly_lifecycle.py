@@ -224,10 +224,15 @@ class TestSessionCleanup:
     @pytest.mark.asyncio
     async def test_resume_restores_state_and_continues_from_checkpoint(
         self,
+        tmp_path,
         mock_session,
         mock_session_manager,
     ):
         """--resume restores session id, counters, engine, and Darwin state."""
+        from wairu.config import fly_checkpoint_paths
+        from wairu.sessions.darwin_effects import save_fly_checkpoint
+        from wairu.sessions.fly_checkpoint import read_fly_checkpoint
+
         mock_session.execution_engine = "darwin"
         mock_session._iteration = 0
         mock_session._total_cost = 0.0
@@ -244,12 +249,13 @@ class TestSessionCleanup:
                 "engine": "darwin",
             }
         )
-        previous_state = SimpleNamespace(
-            is_empty=False,
-            session_id="resume-session",
-            iteration=2,
-            total_cost_usd=0.25,
-            extra={
+        checkpoint, _ = fly_checkpoint_paths(None, tmp_path.resolve())
+        save_fly_checkpoint(checkpoint, {
+            "session_id": "resume-session",
+            "iteration": 2,
+            "phase": "think",
+            "total_cost_usd": 0.25,
+            "extra": {
                 "execution_engine": "darwin",
                 "darwin_state": {
                     "resume_snapshot": {
@@ -262,15 +268,16 @@ class TestSessionCleanup:
                     }
                 },
             },
-        )
-        state_mgr = MagicMock()
-        state_mgr.load = AsyncMock(return_value=previous_state)
-        state_mgr.checkpoint = AsyncMock()
-        state_mgr.reset = AsyncMock()
+        })
+        snapshots = []
+
+        def record(path, snapshot, **options):
+            save_fly_checkpoint(path, snapshot, **options)
+            snapshots.append(read_fly_checkpoint(path))
 
         with (
             patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager),
-            patch("wairu.cli.commands.fly._create_state_manager", return_value=state_mgr),
+            patch("wairu.sessions.darwin_effects.save_fly_checkpoint", side_effect=record),
         ):
             await _run_autonomous(
                 goal="test",
@@ -291,16 +298,14 @@ class TestSessionCleanup:
         assert mock_session._iteration == 2
         assert mock_session._total_cost == 0.25
         assert mock_session._agent_state.session_id == "fly-resume-session"
-        assert state_mgr.checkpoint.await_args_list[0].kwargs["extra"]["darwin_route"]["model"] == "fixture-model"
-        checkpoint_phases = [
-            call.kwargs["phase"] for call in state_mgr.checkpoint.await_args_list
-            if "phase" in call.kwargs
-        ]
-        assert checkpoint_phases == ["resumed", "iteration_start", "completion_ready"]
-        completion = state_mgr.checkpoint.await_args.kwargs
+        assert snapshots[0]["extra"]["darwin_route"]["model"] == "fixture-model"
+        phases = [snapshot["phase"] for snapshot in snapshots]
+        assert set(phases[:-3]) == {"think"}
+        assert phases[-3:] == ["resumed", "iteration_start", "completion_ready"]
+        completion = snapshots[-1]
         assert completion["iteration"] == 3
         assert completion["extra"]["darwin_completion"]["answer"] == "done"
-        state_mgr.reset.assert_awaited_once()
+        assert not checkpoint.exists()
 
     @pytest.mark.asyncio
     async def test_session_closed_on_dry_run(self, mock_session, mock_session_manager):
