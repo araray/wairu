@@ -166,6 +166,11 @@ file's directory and before the common roots. For example,
 shows the verified workspace edges. `--receipt PATH` saves their original
 lookup order for later verification.
 
+Set `cpp_compilation_database = "build/compile_commands.json"` in the
+same section to use a translation unit's build flags in forward
+searches. Wairu reads the compiler entry as data and binds saved results
+to that database revision.
+
 [All families ↑](#browse-by-family)
 
 ## jobs
