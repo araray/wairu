@@ -14667,6 +14667,13 @@ committed before shell execution or, when configured, before the pre-tool
 hook. An admitted verifier with no saved outcome requires inspection.
 A saved early verifier supplies its diagnosis on resume.
 
+On a budgeted Darwin turn, resume can settle a saved provider reply's
+original charge before loading provider credentials. `turn recovery` and
+the terminal's `/recovery` show when the charge is settled. Restore the
+original provider and credentials to continue the pending phase. Darwin
+checks the rebuilt input against the saved request and applies its usual
+approval policy before acting on a tool proposal.
+
 To review related file edits in one native call, grant `patch_files` in
 the recorded headless Darwin turn's `--allowed-tools`. Include
 `run_command` when you set `--require-check`. Each existing source

@@ -93,7 +93,11 @@ def _next_boundary(recording, snapshot):
             return "resume", "The approved retry can resume once a recorded route is eligible.", resume
         if attempt:
             if attempt["reply_saved"]:
-                return "recover_provider_reply", f"Check the saved guarded reply for phase {attempt['number']} and its charge.", resume
+                phase = attempt["number"]
+                detail = (f"Resume with the saved reply for phase {phase}. Its charge is settled."
+                          if attempt["charge_state"] == "settled"
+                          else f"Check the saved guarded reply for phase {phase} and its charge.")
+                return "recover_provider_reply", detail, resume
             if attempt.get("rejected_before_reply"):
                 return "recover_pool_fallback", "Check the saved rejection before continuing the original pool request.", resume
             if attempt.get("local_input_refused"):

@@ -414,6 +414,12 @@ affinity="{'session' if boundary == 'retained' else 'none'}"
 max_attempts={1 if boundary == "limit" else 2}
 targets={json.dumps([f"primary:{replacement.MODEL}", *fallback_routes])}
 """)
+        key_variable = "WAIRU_DARWIN_RETAINED_TEST_KEY"
+        if boundary == "retained":
+            profile.write_text(profile.read_text().replace(
+                f'api_key="{replacement.KEY}"', f'api_key_env_var="{key_variable}"',
+            ))
+            env[key_variable] = replacement.KEY
         ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal"), str(workspace))
         budget = ledger.create(1_000_000_000, 256)
         common = ["--engine", "darwin", "--record-turn", "--budget", budget, "--pool", "parent",
@@ -464,6 +470,33 @@ targets={json.dumps([f"primary:{replacement.MODEL}", *fallback_routes])}
         assert cooldown["target"] == f"deepseek:{replacement.MODEL}#primary"
         assert 0 < cooldown["until_ms"] - time.time_ns() // 1_000_000 <= 90_000
         before = ledger.status(budget, attempts=True)["attempts"]
+        if boundary == "retained":
+            assert report["parent_phase"]["charge_state"] == "started"
+            assert before[-1]["state"] == "started"
+            key = env.pop(key_variable)
+            receipt = (turn, report["parent_phase"]["number"])
+            with ledger.journal.transaction(write=True) as db:
+                original_digest = db.execute("SELECT digest FROM darwin_guarded_replies WHERE turn=? AND number=?",
+                                             receipt).fetchone()[0]
+                db.execute("UPDATE darwin_guarded_replies SET digest=? WHERE turn=? AND number=?", ("0" * 64, *receipt))
+            rejected = run("--resume-turn", turn, "--output-format", "json")
+            assert rejected.returncode and "saved reply differs" in rejected.stderr, (rejected.stdout, rejected.stderr)
+            assert ledger.status(budget, attempts=True)["attempts"] == before and not target.exists()
+            with ledger.journal.transaction(write=True) as db:
+                db.execute("UPDATE darwin_guarded_replies SET digest=? WHERE turn=? AND number=?", (original_digest, *receipt))
+            offline = run("--resume-turn", turn, "--output-format", "json")
+            assert offline.returncode and key_variable in offline.stdout, (offline.stdout, offline.stderr)
+            saved = ledger.status(budget, attempts=True)["attempts"]
+            assert saved[:-1] == before[:-1]
+            assert saved[-1]["id"] == before[-1]["id"] and saved[-1]["state"] == "settled"
+            repeat = run("--resume-turn", turn, "--output-format", "json")
+            assert repeat.returncode and ledger.status(budget, attempts=True)["attempts"] == saved
+            assert calls == expected + [("fallback", "tool")] and not target.exists()
+            pending = json.loads(run("turn", "recovery", turn, "--json").stdout)
+            assert pending["recovery"]["kind"] == "recover_provider_reply"
+            assert "Its charge is settled" in pending["recovery"]["detail"]
+            assert pending["parent_phase"]["charge_state"] == "settled"
+            env[key_variable] = key
         if saved_fallback:
             original = profile.read_text()
             profile.write_text(original.replace(second, third))

@@ -924,7 +924,8 @@ class TurnRecovery:
             elif budget:
                 attempt = guard
                 if attempt is not None and attempt["reply_saved"]:
-                    lines.append(f"Guarded phase {attempt['number']} has a saved reply. Use /resume-turn to verify its charge and continue.")
+                    charge = "Its charge is settled." if attempt["charge_state"] == "settled" else "Resume verifies its charge."
+                    lines.append(f"Guarded phase {attempt['number']} has a saved reply. {charge} Use /resume-turn to continue.")
                 elif attempt is not None and attempt.get("rejected_before_reply"):
                     lines.append("Use /resume-turn to verify the saved rejection and continue under the original pool limit.")
                 elif attempt is not None and attempt["charge_state"] is not None:

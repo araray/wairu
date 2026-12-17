@@ -4,6 +4,7 @@ import asyncio
 import sys
 
 from wairu.sessions.darwin_headless import DarwinHeadlessLimits
+from wairu.sessions.darwin_parent_spending import recover_retained_parent_usage
 from wairu.sessions.darwin_recording import DarwinRecording, snapshot_limits
 from wairu.sessions.darwin_verifier_job import restore_verifier_job
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
@@ -69,6 +70,7 @@ def run_recorded_darwin(
                     raise ValueError("Resume with the recorded Darwin reasoning effort.")
                 if (options.get("key_from_dotenv") is not None) != opening["isolated_key"]:
                     raise ValueError("Resume with the recorded Darwin credential loading mode.")
+                asyncio.run(recover_retained_parent_usage(recording))
                 saved_mode, saved_tools = opening["policy"]
                 options.update(
                     prompt=opening["prompt"], provider=route.provider, model=route.model, effort=effort,

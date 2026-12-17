@@ -35,7 +35,13 @@ from wairu.sessions.darwin_read_observation import (
     read_post_hook_scope,
     recover_read_decisions,
 )
-from wairu.sessions.darwin_parent_spending import PARENT_SPEND, DarwinParentSpending, prepare_parent_pool, prepare_parent_spend
+from wairu.sessions.darwin_parent_spending import (
+    PARENT_SPEND,
+    DarwinParentSpending,
+    prepare_parent_pool,
+    prepare_parent_spend,
+    recover_retained_parent_usage,
+)
 from wairu.sessions.darwin_recording import (
     DARWIN_COORDINATION_HOOK_VERSION,
     DARWIN_EDITOR_HANDOFF_VERSION,
@@ -560,6 +566,7 @@ async def resume_recorded_darwin(
                 raise ValueError("The verified edit images changed. Inspect the workspace before abandoning the recorded turn.")
         if (payload := latest.recover_completion()) is not None:
             return await _finish_recovered_darwin(session, latest, payload)
+        await recover_retained_parent_usage(latest)
         if session._llmcore is None:
             raise ValueError("The recorded Darwin turn needs its configured provider to resume.")
         saved = FlyDarwinRoute.from_extra(latest.opening)
