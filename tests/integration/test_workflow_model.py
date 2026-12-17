@@ -47,6 +47,16 @@ from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from pathlib import Path
 
+if startup := os.getenv("WORKFLOW_MODEL_STARTUP_LOG"):
+    from llmcore.providers.manager import ProviderManager
+
+    initialize = ProviderManager._initialize_configured_provider
+    def record_provider(self, name, *args, **kwargs):
+        with open(startup, "a", encoding="utf-8") as log:
+            log.write(name + "\\n")
+        return initialize(self, name, *args, **kwargs)
+    ProviderManager._initialize_configured_provider = record_provider
+
 record = JournalWriter.record
 async def cut_reply(self, command, kind, body, **kwargs):
     cut = os.getenv("MODEL_CUT")
@@ -414,6 +424,8 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
     tmp_path, monkeypatch
 ):
     pytest.importorskip("openai")
+    from llmcore.api import LLMCore
+
     from wairu.sessions.journal import JournalWriter, SessionJournal
     from wairu.sessions.swarm_scheduling import RouteScheduler
     from wairu.sessions.workflow_model_observation import format_workflow_model_activity
@@ -480,10 +492,18 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
         config = tmp_path / "wairu.toml"
         with config.open("a") as stream:
             stream.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
+            stream.write(f'\n[providers.unrelated]\ntype="deepseek"\napi_key="{fixture.KEY}"\n'
+                         f'base_url="{endpoint}/unrelated/v1"\ndefault_model="{fixture.MODEL}"\n')
         enrolled_config = config.read_text()
+        scoped = getattr(LLMCore, "supports_scoped_provider_startup", False)
+        offline = scoped and getattr(LLMCore, "supports_optional_default_provider", False)
+        dispatch_startup = tmp_path / "model-dispatch-startup.out"
+        recovery_startup = tmp_path / "model-recovery-startup.out"
 
-        def cli(*args, status=0, cut=None, cwd=root, json_lines=False):
+        def cli(*args, status=0, cut=None, cwd=root, json_lines=False, startup=None):
             child = {**env, **({"MODEL_CUT": cut} if cut else {})}
+            if startup is not None:
+                child["WORKFLOW_MODEL_STARTUP_LOG"] = str(startup)
             code, expired, stdout, stderr = fixture.invoke(
                 harness, ["--config", str(config), *args], child, cwd, 45
             )
@@ -531,7 +551,8 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
             return report, report["steps"][0]
 
         with ThreadPoolExecutor(max_workers=1) as executor:
-            host = executor.submit(cli, "workflow", "run", run, *tracing, cut="after_reply", status=-signal.SIGKILL)
+            host = executor.submit(cli, "workflow", "run", run, *tracing, cut="after_reply",
+                                   status=-signal.SIGKILL, startup=dispatch_startup)
             try:
                 assert script.entered.wait(15)
                 live, ask = watch(run)
@@ -602,8 +623,14 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
 
         # A shifted endpoint prevents new sends but cannot erase already proved bytes.
         drift_run, _ = approve_model(budget)
-        config.write_text(enrolled_config.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
-        recovered = cli("workflow", "run", run, *tracing)
+        moved_config = enrolled_config.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1")
+        config.write_text(moved_config.replace(f'api_key="{fixture.KEY}"\n', "", 1) if offline else moved_config)
+        recovered = cli("workflow", "run", run, *tracing, startup=recovery_startup)
+        if scoped:
+            assert dispatch_startup.read_text(encoding="utf-8").splitlines() == ["deepseek"]
+        if offline:
+            assert not recovery_startup.exists()
+        config.write_text(moved_config)
         model = recovered["steps"]["ask"]
         assert (
             model["recovery"] == "saved_completion" and model["outputs"]["text"] == "Verified gate."

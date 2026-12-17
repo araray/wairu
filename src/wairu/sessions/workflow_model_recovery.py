@@ -65,7 +65,9 @@ def validate_model_retry(call_id, record, body):
         raise ValueError("Model retry differs from the pending workflow attempt")
 
 
-async def run_workflow_model(client_factory, writer, step, record, *, recovering, schedule, capture, retry=None):
+async def run_workflow_model(
+    client_factory, writer, step, record, *, recovering, schedule, capture, retry=None, saved_client=None,
+):
     from wairu.sessions.workflow_model_observation import record_workflow_model
 
     request, call = record["request"], record["call_id"]
@@ -123,6 +125,7 @@ async def run_workflow_model(client_factory, writer, step, record, *, recovering
         result = await run_model(
             client_factory, ledger, writer.id, selected, recovering=recovering, schedule=schedule,
             owner_key=call, dispatch=send, check_admission=check_admission,
+            saved_client=saved_client,
             observation=partial(record_workflow_model, writer, step, record, capture=capture, sequence=sequence),
         )
         if sequence is not None and result.get("recovery") == "unadmitted_request_dispatched":

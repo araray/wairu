@@ -793,6 +793,7 @@ class Workflows:
         host: WorkflowTools,
         *,
         model_client=None,
+        saved_model_client=None,
         council_client=None,
         review_client=None,
         grimoire_runtime=None,
@@ -978,6 +979,7 @@ class Workflows:
                     record,
                     recovering=recovering,
                     capture=model_capture,
+                    saved_client=saved_model_client,
                     retry=model_retry[1] if model_retry and step["id"] == model_retry[0] else None,
                     schedule=scheduler.bind(
                         run_id,

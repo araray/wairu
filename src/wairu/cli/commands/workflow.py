@@ -384,10 +384,23 @@ async def drive_workflow(workflows, workflow, config, config_path, *, cursor=Non
 
     host = await WorkflowTools.load(Path(workflows.workspace), config)
     client = partial(_model_client, config_path)
+
+    def serve_model(instance, model):
+        return client(instance, model, startup_providers=(instance,))
+
+    def read_model_receipt(instance, model):
+        from llmcore.api import LLMCore
+
+        if (getattr(LLMCore, "supports_scoped_provider_startup", False)
+                and getattr(LLMCore, "supports_optional_default_provider", False)):
+            return client(None, None, startup_providers=())
+        return serve_model(instance, model)
+
     return await workflows.run(
         workflow,
         host,
-        model_client=client,
+        model_client=serve_model,
+        saved_model_client=read_model_receipt,
         council_client=client,
         review_client=client,
         grimoire_runtime=lambda: build_grimoire_runtime(

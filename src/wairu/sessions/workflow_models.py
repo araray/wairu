@@ -291,6 +291,7 @@ async def run_model(
     owner_key: str | None = None,
     dispatch: bool = True,
     check_admission=None,
+    saved_client=None,
 ) -> dict:
     from llmcore.exceptions import LLMCoreError
     from llmcore.sessions import SessionInputPin
@@ -314,8 +315,10 @@ async def run_model(
     ):
         return {"state": "unconfirmed" if previous else "failed", "reason": "model_policy_changed"}
     pin = SessionInputPin(request["session"], None)
+    # An existing admission needs only the session store to prove its outcome.
+    factory = saved_client if saved_client is not None and (previous is not None or not dispatch) else client_factory
     try:
-        async with client_factory(model["instance"], model["model"]) as client:
+        async with factory(model["instance"], model["model"]) as client:
             _require_client(client)
             if storage_binding(client) != model["store"]:
                 return {
