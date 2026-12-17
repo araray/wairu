@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -91,9 +92,36 @@ targets=["primary:{replacement.MODEL}", "standby:moonshot-v1-8k"]
         waiting = run(*resume, code=1)
         assert waiting["termination_reason"] == "pool_cooling_down"
         assert waiting["pool_retry_at_ms"] == status["pool_retry_at_ms"]
+        waiting_status = run("turn", "recovery", turn, "--json")
+        assert waiting_status["recovery"]["kind"] == "wait_for_pool"
+        assert waiting_status["pool_retry_authorization"] == approval
         assert attempts == expected and ledger.status(budget, attempts=True)["attempts"] == held
         deadline = waiting["pool_retry_at_ms"]
         time.sleep(max(0, (deadline + 60 - time.time_ns() // 1_000_000) / 1_000))
+
+        launcher = [sys.executable, "-c", """
+import os
+from wairu.cli.main import main
+from wairu.sessions.darwin_parent_spending import DarwinParentSpending
+
+save = DarwinParentSpending._save
+def retain(self, binding, key, proof):
+    save(self, binding, key, proof)
+    if binding['number'] == 4:
+        os._exit(75)
+
+DarwinParentSpending._save = retain
+main()
+"""]
+        cut_result = subprocess.run([*launcher, "--config", str(profile), *resume], cwd=workspace, env=env,
+                                    capture_output=True, text=True, timeout=85)
+        assert cut_result.returncode == 75 and not target.exists(), (cut_result.stdout, cut_result.stderr)
+        saved = run("turn", "recovery", turn, "--json")
+        assert saved["recovery"]["kind"] == "recover_provider_reply" and saved["parent_phase"]["number"] == 4
+        assert saved["parent_phase"]["reply_saved"]
+        assert len(primary.requests) == 3 and len(standby.requests) == 1
+        assert primary.requests[1]["body"] == primary.requests[2]["body"]
+
         completed = run(*resume)
         assert completed["response"] == "Verified the original artifact."
         assert target.read_text() == "Verified\n"
@@ -102,7 +130,10 @@ targets=["primary:{replacement.MODEL}", "standby:moonshot-v1-8k"]
         settled = ledger.status(budget, attempts=True)["attempts"]
         assert settled[:len(held)] == held
         assert all(charge["state"] == "settled" for charge in settled[len(held):])
+        request_count = len(primary.requests) + len(standby.requests)
+        assert len(settled) == request_count
         assert run(*resume) == completed and not primary.failures and not standby.failures
+        assert len(primary.requests) + len(standby.requests) == request_count
 
 
 @pytest.mark.parametrize("fallback_policy", ["recover", "ceiling", "disabled"])
@@ -334,6 +365,11 @@ targets=["primary:{replacement.MODEL}", "standby:moonshot-v1-8k?top_p=0.92", "un
             turn = json.loads(failed.stdout)["turn_id"]
             result = run("--resume-turn", turn, "--output-format", "json")
             assert result.returncode and not target.exists(), (result.stdout, result.stderr)
+            recovery = run("turn", "recovery", turn, "--json")
+            assert recovery.returncode == 0, recovery.stderr
+            cursor = json.loads(recovery.stdout)["through_seq"]
+            retry = run("turn", "retry-provider", turn, "--at", str(cursor))
+            assert retry.returncode and "fully rate-limited" in retry.stderr
             assert calls == [("primary", "plan"), ("primary", "tool")]
             assert [row["state"] for row in ledger.status(budget, attempts=True)["attempts"]] == ["settled", "unknown"]
             return

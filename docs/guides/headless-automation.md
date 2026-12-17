@@ -168,6 +168,15 @@ Cooldowns also carry across a restart, including when the pool uses
 no session affinity. `wairu turn recovery TURN_ID` shows active deadlines
 for the pool members.
 
+When every member rejects the same phase with HTTP 429 and Wairu records
+each cooldown, `turn recovery TURN_ID` shows the retry command. Its JSON
+form includes the rejected attempt numbers. Authorize one more walk with
+`wairu turn retry-provider TURN_ID --at CURSOR`. Resume the turn once a
+member is eligible. An early resume reports `pool_cooling_down` and
+keeps the authorization pending. The retry keeps the original phase,
+budget and held charges. The original per-walk and turn-wide limits
+still apply.
+
 ## Pattern 5: structured answers
 
 The checkout includes a [review schema](../examples/review.schema.json).
