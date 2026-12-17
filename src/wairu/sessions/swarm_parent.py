@@ -34,12 +34,25 @@ from wairu.sessions.workflow_parent import (
 )
 
 
-def headless_swarm_scope(budget, route=None, *, compaction=None, worker_tool_schema=None):
+def headless_swarm_scope(budget, route=None, *, compaction=None, worker_tool_schema=None, worktrees=None, required_edits=None):
     return {
         "allow_fork": False, "allow_peers": False, "peer_group": None, "budget_id": budget,
         "routes": [route] if route else [], "roles": [], "guarded_streams": budget is not None, "history": None,
         **({"worker_compaction": compaction} if compaction else {}),
         **({"worker_tool_schema": worker_tool_schema} if worker_tool_schema else {}),
+        **({"worktree_grants": worktrees} if worktrees else {}),
+        **({"required_edit_worktrees": required_edits} if required_edits else {}),
+    }
+
+
+def _headless_base_scope(scope, route):
+    return {
+        **headless_swarm_scope(
+            scope["budget_id"], route, compaction=scope.get("worker_compaction"),
+            worker_tool_schema=scope.get("worker_tool_schema"), worktrees=scope.get("worktree_grants"),
+            required_edits=scope.get("required_edit_worktrees"),
+        ),
+        **({"darwin_worker_policy": scope["darwin_worker_policy"]} if "darwin_worker_policy" in scope else {}),
     }
 
 
@@ -49,8 +62,7 @@ def validate_headless_swarm_scope(scope, budget, pool):
     route = routes[0] if len(routes) == 1 else None
     if ((budget is not None) != (route is not None) or (pool and route != f"pool:{pool}")
             or (not pool and route and route.startswith("pool:"))
-            or scope != headless_swarm_scope(budget, route, compaction=scope.get("worker_compaction"),
-                                             worker_tool_schema=scope.get("worker_tool_schema"))):
+            or scope["budget_id"] != budget or scope != _headless_base_scope(scope, route)):
         raise ValueError("Invalid headless swarm reader or spending scope")
 
 
@@ -62,10 +74,26 @@ def validate_headless_darwin_swarm_scope(scope):
     route = read_member_route(scope["worker_default"])
     if not route.destination_bindings() or (isinstance(route, MemberRoute) and route.openrouter_quote is not None):
         raise ValueError("Headless Darwin Swarm requires an exact recorded reviewer destination")
-    base = headless_swarm_scope(scope["budget_id"], route.grant, compaction=scope.get("worker_compaction"),
-                                worker_tool_schema=scope.get("worker_tool_schema"))
+    base = _headless_base_scope(scope, route.grant)
     if scope != {**base, "worker_default": route.record()}:
         raise ValueError("Invalid recorded headless Darwin Swarm route or budget")
+
+
+def prepare_headless_swarm_worktrees(client, runtime, journal, workspace, scope, darwin_config):
+    from pathlib import Path
+
+    from wairu.sessions.swarm_darwin import admit_darwin_binding
+    from wairu.sessions.worktrees import Worktrees
+
+    assignments = Worktrees(journal, Path(workspace))
+    for assignment in scope["worktree_grants"]:
+        assignments.bind_worker(assignment)
+    if darwin_config is None:
+        return scope
+    return {**scope, "darwin_worker_policy": admit_darwin_binding(
+        client, darwin_config, runtime, guarded=scope["guarded_streams"],
+        pooled=any(route.startswith("pool:") for route in scope["routes"]),
+    )}
 
 
 def validate_swarm_scope(scope, session):

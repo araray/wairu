@@ -8,7 +8,7 @@ from dataclasses import replace
 
 from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.fly_checkpoint import FlyDarwinRoute
-from wairu.sessions.swarm_parent import darwin_swarm_result, headless_swarm_scope, validate_headless_darwin_swarm_scope
+from wairu.sessions.swarm_parent import darwin_swarm_result, validate_headless_darwin_swarm_scope
 from wairu.sessions.swarm_routes import canonical_worker_route, pool_grant, split_worker_route, verify_worker_efforts, worker_grant
 from wairu.sessions.tool_routes import ToolRoute
 
@@ -37,9 +37,7 @@ async def prepare_headless_darwin_swarm(client, writer, parent_route, scope, *, 
         destination = await asyncio.to_thread(checked_destination, client, route.target)
         route = replace(route, destination_revision=destination)
         await verify_worker_efforts(client, [route])
-    saved = {**headless_swarm_scope(budget, grant, compaction=scope.get("worker_compaction"),
-                                    worker_tool_schema=scope.get("worker_tool_schema")),
-             "worker_default": route.record()}
+    saved = {**scope, "budget_id": budget, "routes": [grant], "guarded_streams": guarded, "worker_default": route.record()}
     validate_headless_darwin_swarm_scope(saved)
     return saved
 

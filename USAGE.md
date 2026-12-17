@@ -14204,10 +14204,11 @@ an artifact's retained bytes in pages.
 
 ### Delegate reviews from a headless turn
 
-`--swarm` enables recording and gives the Lite model an `agent_swarm` tool.
-The tool starts independent read-only reviewers. The parent gets their results
-in assignment order as native tool feedback. The normal headless approval
-policy applies, so name `agent_swarm` in `--allowed-tools` to let it run.
+`--swarm` enables recording and gives the model an `agent_swarm` tool.
+By default, the tool starts independent read-only reviewers. The parent gets
+their results in assignment order as native tool feedback. The normal
+headless approval policy applies, so name `agent_swarm` in
+`--allowed-tools` to let it run.
 
 ```sh
 wairu --swarm --allowed-tools agent_swarm --output-format jsonl \
@@ -14261,6 +14262,32 @@ member allowed by that policy. Use `wairu swarm status BATCH` to check
 which configured instances served a worker and which reservations are
 still held. Changing a pool's membership, destination, tariff or
 routing policy requires a fresh grant on a new turn.
+
+#### Delegate an edit and an independent review
+
+Create a managed checkout with `wairu worktree create` and copy its
+assignment ID. From the original workspace, grant it to a new recorded
+Lite or Darwin parent. Each granted checkout must start clean at its
+registered base.
+
+```sh
+wairu --engine lite --swarm --swarm-worktree ASSIGNMENT \
+  --swarm-worker-engine darwin --swarm-require-edit ASSIGNMENT \
+  --allowed-tools agent_swarm --output-format jsonl \
+  -p 'Use a Lite worker to review the original parser and a Darwin worker to fix it in ASSIGNMENT. Verify the edit and report both outcomes.'
+```
+
+Repeat `--swarm-worktree` for additional managed checkouts.
+`--swarm-worker-engine darwin` allows the agent to choose Darwin for
+individual granted assignments. Readers use Lite. Each worktree listed
+with `--swarm-require-edit` requires a recorded native edit when assigned
+to a worker. Buffered workers need a persistent llmcore session store.
+
+The launch saves the worktree grants and Darwin policy with the parent.
+After interruption, use `wairu turn recovery TURN` or
+`wairu swarm recovery BATCH` and resume without resupplying grant flags.
+If a worker saved its edit before the interruption, recovery verifies
+that edit and can finish the writer while keeping its completed reviews.
 
 Use `[wairu.swarm_compaction]` to compact settled history in the recorded
 reviewers. For example, set `auto = "literal"` and

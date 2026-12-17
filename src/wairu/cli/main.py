@@ -316,7 +316,16 @@ def main_callback(
         ),
     ),
     allow_questions: bool = typer.Option(False, "--allow-questions", help="Let a recorded headless turn ask blocking questions."),
-    swarm: bool = typer.Option(False, "--swarm", help="Expose an independent reviewer Swarm to a new recorded prompt."),
+    swarm: bool = typer.Option(False, "--swarm", help="Expose an independent Swarm to a new recorded prompt."),
+    swarm_worktree: list[str] = typer.Option(
+        [], "--swarm-worktree", metavar="ASSIGNMENT", help="Grant a managed checkout to the headless Swarm. Repeat for more workers.",
+    ),
+    swarm_worker_engine: str | None = typer.Option(
+        None, "--swarm-worker-engine", metavar="ENGINE", help="Allow Darwin for managed writers alongside the default Lite engine.",
+    ),
+    swarm_require_edit: list[str] = typer.Option(
+        [], "--swarm-require-edit", metavar="ASSIGNMENT", help="Require a native edit when the Swarm uses this granted checkout.",
+    ),
     swarm_route: str | None = typer.Option(
         None, "--swarm-route", metavar="INSTANCE:MODEL[?effort=LEVEL]|pool:NAME",
         help="Pin the reviewer model or budgeted pool for a new headless Darwin Swarm.",
@@ -529,6 +538,12 @@ def main_callback(
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if swarm and print_prompt is None:
         raise typer.BadParameter("--swarm requires a new --print prompt.")
+    if (swarm_worktree or swarm_require_edit or swarm_worker_engine is not None) and (not swarm or resume_turn is not None):
+        raise typer.BadParameter("Use Swarm worktree and engine grants with --swarm on a new --print prompt.")
+    if swarm_worker_engine not in (None, "lite", "darwin"):
+        raise typer.BadParameter("Choose lite or darwin for --swarm-worker-engine.")
+    if swarm_worker_engine == "darwin" and not swarm_worktree:
+        raise typer.BadParameter("Grant a managed checkout with --swarm-worktree ASSIGNMENT to allow Darwin writers.")
     if (swarm_route is not None or swarm_budget is not None) and not swarm:
         raise typer.BadParameter("--swarm-route and --swarm-budget require --swarm on a new Darwin prompt.")
     if council_budget is not None and council_preset is None:
@@ -621,6 +636,9 @@ def main_callback(
                 **({"review_only": review_only} if review_only is not None else {}),
                 **({"allow_questions": True} if allow_questions else {}),
                 **({"swarm": True} if swarm else {}),
+                **({"swarm_worktrees": swarm_worktree} if swarm_worktree else {}),
+                **({"swarm_worker_engine": swarm_worker_engine} if swarm_worker_engine is not None else {}),
+                **({"swarm_required_edits": swarm_require_edit} if swarm_require_edit else {}),
                 **({"swarm_route": swarm_route} if swarm_route is not None else {}),
                 **({"swarm_budget": swarm_budget} if swarm_budget is not None else {}),
                 **({"council_preset": council_preset} if council_preset is not None else {}),
