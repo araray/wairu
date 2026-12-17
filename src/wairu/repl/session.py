@@ -2096,7 +2096,9 @@ class REPLSession:
                     omissions.append(MANAGED_PREVIEW_NOTE)
                 else:
                     instance, model = quote.configured_instance, quote.model
-            if compaction:
+            if compaction and balance is not None and pool is None and quote is None:
+                omissions.append("Automatic compaction uses the verified endpoint window at send time.")
+            elif compaction:
                 from wairu.sessions.automatic_compaction import preview_context_pressure
 
                 exact = (

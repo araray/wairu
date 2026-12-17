@@ -644,7 +644,13 @@ async def record_context_pressure(
             elif route := receipts.opened.get("budget_route"):
                 from wairu.sessions.swarm_routes import MemberRoute
 
-                route_options["target"] = MemberRoute(**route).target
+                admitted = MemberRoute(**route)
+                if quote := admitted.openrouter_quote:
+                    route_options["windows"] = [{
+                        "instance": admitted.instance, "model": admitted.model, "window": quote["input_limit"],
+                    }]
+                else:
+                    route_options["target"] = admitted.target
             elif worker and worker.route:
                 route_options["target"] = worker.route.target
             if worker and (reserves := worker_context_reserves(receipts.opened)):

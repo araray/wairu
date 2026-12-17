@@ -35,7 +35,8 @@ configured model card's quoted input window. They show the output cap,
 worst-case charge, and whether the current balance covers it. The headless
 JSON response puts these in `guarded_limits` and reports an oversized
 draft as `context_overflow`. Managed OpenRouter uses the adapter's local
-window for an unsent preview and obtains the endpoint quote on send.
+window for an unsent preview. At send time, it obtains the endpoint quote
+and uses the quoted window for automatic history compaction.
 
 ### Read the estimate
 

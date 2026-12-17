@@ -65,7 +65,8 @@ def coding(tmp_path, monkeypatch, router_script):
             if on_catalog := router_script.get("on_catalog"):
                 on_catalog()
             return 200, {"data": {"id": MODEL, "endpoints": [{
-                "model_id": MODEL, "tag": ENDPOINT, "provider_name": UPSTREAM, "context_length": 32768,
+                "model_id": MODEL, "tag": ENDPOINT, "provider_name": UPSTREAM,
+                "context_length": router_script.get("context_length", 32768),
                 "max_completion_tokens": 256,
                 "supported_parameters": router_script.get("catalog_parameters", ["max_tokens", "tools"]),
                 "pricing": {"prompt": router_script.get("prompt_price", "0.0000000356"), "completion": "0.0000000815"},
@@ -170,6 +171,66 @@ def test_managed_openrouter_draft_prices_only_when_the_turn_is_sent(coding, rout
     assert opening["draft_context"]["estimate_delta"]["max_tokens_for_model"] == 0
     [original, _] = json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"]
     assert opening["input"]["estimated_budget"]["max_tokens_for_model"] == original["quote"]["input_limit"]
+
+
+def test_managed_openrouter_compacts_history_under_the_admitted_window(coding, router_script, monkeypatch, tmp_path):
+    from tests.integration.test_interactive_handoff import _closed_turn, conversation
+    from wairu.repl.session import REPLSession
+    from wairu.sessions.coding_handoff import CATEGORY
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    invoke, _, budget, _, wire, accounting, _ = coding
+    session = conversation()
+    store = tmp_path / "sessions"
+    store.mkdir()
+    (store / "owner.json").write_text(session.model_dump_json())
+    original = _closed_turn(tmp_path, session.messages, "owner", "router-fixture", MODEL)
+    with (tmp_path / "wairu.toml").open("a") as config:
+        config.write('tool_schema_budget=3072\n\n[wairu.compaction]\nauto="literal"\nkeep_recent=2\nthreshold=0.7\n')
+
+    catalog_reads = []
+    window = 8192
+    task = "Use the settled build result to advise on the next step."
+    router_script.update(
+        context_length=window, on_catalog=lambda: catalog_reads.append("endpoint"),
+        on_model_catalog=lambda: catalog_reads.append("model"),
+        respond=lambda body: (200, [({"content": "The verification is settled."}, "stop")]),
+    )
+    journal = default_journal()
+    workspace = str(tmp_path)
+
+    async def submit(self, **kwargs):
+        before = await self.preview_draft_context(task)
+        assert "requires a live endpoint quote" in before
+        assert "Automatic compaction uses the verified endpoint window at send time." in before
+        assert "Automatic compaction · local forecast" not in before
+        assert not catalog_reads and not wire and not accounting
+        assert not journal.streams(workspace, CATEGORY)
+        await self.process_input(task)
+
+    monkeypatch.setattr(REPLSession, "run", submit)
+    result = invoke("run", "--engine", "lite", "--record-turns", "--budget", budget,
+                    "--model", f"router-fixture:{MODEL}", "--session", "owner", "--no-tui")
+    assert result.exit_code == 0 and "The verification is settled." in result.output, (result.output, result.exception)
+    assert len(wire) == len(accounting) == 1 and "endpoint" in catalog_reads
+    [fresh] = [row for row in journal.streams(workspace, "coding") if row["id"] != original.id]
+    turn = CodingReceipts(journal, workspace, fresh["id"], parent="owner")
+    turn.load()
+    pressure = turn.context_pressure
+    assert pressure["budget"]["context_window_tokens"] == window, pressure
+    assert pressure["outcome"] == "compacted", pressure
+    assert pressure["before_tokens"] > pressure["watermark_tokens"] > pressure["after_tokens"]
+    [handoff_stream] = journal.streams(workspace, CATEGORY)
+    [handoff] = journal.events(workspace, CATEGORY, handoff_stream["id"])
+    assert handoff["seq"] == pressure["handoff"]["sequence"]
+    assert handoff["body"]["source_turn"] == original.id
+    messages = wire[0]["messages"]
+    handoff_text = handoff["body"]["text"]
+    assert "VERIFIED RESULT" in handoff_text and handoff_text in [row["content"] for row in messages]
+    assert session.messages[-2].content in [row["content"] for row in messages]
+    assert not any(row.get("tool_call_id") == "reusable" for row in messages)
+    [attempt] = json.loads(invoke("budget", "show", budget, "--attempts").output)["attempts"]
+    assert attempt["quote"]["input_limit"] == window and attempt["state"] == "settled"
 
 
 @pytest.mark.parametrize("reject_charge", [False, True])
