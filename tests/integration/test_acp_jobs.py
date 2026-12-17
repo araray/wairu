@@ -16,6 +16,7 @@ from tests.integration.test_acp_recorded import (
     _new,
     _prompt,
     _turn,
+    _wait_for_cut,
     acp,
 )
 from tests.integration.test_process_jobs import PYTHON, settled, until
