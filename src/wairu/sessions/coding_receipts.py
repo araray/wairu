@@ -10,7 +10,7 @@ from copy import deepcopy
 import sqlite3
 from base64 import b64encode
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -4010,9 +4010,11 @@ class CodingReceipts(JournalWriter):
                 raise
 
     @asynccontextmanager
-    async def coordinate_interactive(self, *, keep_wal: bool = False) -> AsyncIterator[None]:
+    async def coordinate_interactive(self, *, keep_wal: bool | None = False) -> AsyncIterator[None]:
+        """Claim the turn. With None, inherit the caller's journal retention scope."""
+        wal = nullcontext() if keep_wal is None else self.journal.retain_wal(enabled=keep_wal)
         with self.claim():
-            async with self.journal.retain_wal(enabled=keep_wal):
+            async with wal:
                 try:
                     yield
                 except UnsettledTurn as exc:

@@ -286,6 +286,22 @@ async def test_wal_opt_out_uses_an_independent_writer_inside_a_retained_scope(tm
             assert restored is original
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_retains", [False, True])
+async def test_nested_turn_inherits_the_parent_journal_writer_policy(tmp_path, parent_retains):
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    journal = SessionJournal(tmp_path)
+    receipts = CodingReceipts(journal, "repo", parent="owner")
+    async with journal.retain_wal(enabled=parent_retains):
+        with journal.write_receipts() as parent_writer:
+            pass
+        async with receipts.coordinate_interactive(keep_wal=None):
+            with journal.write_receipts(timeout=5, reuse_with_timeout=True) as nested_writer:
+                assert (nested_writer is parent_writer) is parent_retains
+                assert nested_writer.execute("PRAGMA synchronous").fetchone()[0] == 2
+
+
 def test_sync_retention_spans_async_phases_and_reuses_the_idle_connection(tmp_path, monkeypatch):
     journal = SessionJournal(tmp_path)
     wal = journal.path.with_name(journal.path.name + "-wal")

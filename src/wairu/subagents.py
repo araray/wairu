@@ -1235,7 +1235,7 @@ class SubagentRunner:
 
         generation = self._recorded_worker.generation_budget
         receipts.cutoff = self._cutoff
-        async with receipts.coordinate_interactive():
+        async with receipts.coordinate_interactive(keep_wal=None):
             try:
                 exists = await asyncio.to_thread(receipts.load_if_started)
                 if checks_base(receipts):
