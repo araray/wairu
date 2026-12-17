@@ -1482,6 +1482,7 @@ add = CodingReceipts.add
 admit = BudgetGuard.admit
 finish = BudgetGuard.finish
 cut = os.environ["WAIRU_TEST_CUT"]
+verified_replies = 0
 
 async def wait_at_cut():
     Path("at-settlement-cut").touch()
@@ -1508,15 +1509,18 @@ async def pause_before_admission(self, attempt, quote):
     await admit(self, attempt, quote)
 
 async def pause_before_finish(self, attempt, *, usage, model, **kwargs):
+    global verified_replies
     if usage is not None:
-        await wait_at_cut()
+        verified_replies += 1
+        if cut == "before-finish" or verified_replies == 2:
+            await wait_at_cut()
     return await finish(self, attempt, usage=usage, model=model, **kwargs)
 
 if cut in ("after-journal", "settled-final"):
     CodingReceipts.add = pause_at_journal
 elif cut in ("before-first-admission", "before-next-admission"):
     BudgetGuard.admit = pause_before_admission
-elif cut == "before-finish":
+elif cut in ("before-finish", "before-final-finish"):
     BudgetGuard.finish = pause_before_finish
 elif cut == "pool-refusal":
     from llmcore.memory.manager import MemoryManager
@@ -1626,6 +1630,15 @@ def test_guarded_native_proposal_recovers_from_its_private_reply(tmp_path, pool,
                                env=harness.env, capture_output=True, text=True, timeout=25, check=True)
         assert any(row.get("card_native_reply") == winner["state"] for row in map(json.loads, watch.stdout.splitlines()))
         resume = [*output, "--resume-turn", turn.id]
+        if not pool and cut == "before-finish":
+            key = harness.env.pop("WAIRU_TEST_LOCAL_KEY")
+            try:
+                missing = harness.cli(*resume, expected=3)
+                assert missing["state"] == "provider_credentials_required"
+            finally:
+                harness.env["WAIRU_TEST_LOCAL_KEY"] = key
+            assert harness.source.read_text() == harness.original and len(harness.calls) == initial_calls
+            assert harness.cli("budget", "show", budget, "--attempts")["attempts"] == charges
         if pool:
             # A retained reply for a modified receipt must never admit its edit or resend the provider call.
             with journal.transaction(write=True) as db:
@@ -1648,6 +1661,57 @@ def test_guarded_native_proposal_recovers_from_its_private_reply(tmp_path, pool,
         settled = harness.cli("budget", "show", budget, "--attempts")["attempts"]
         assert [row["state"] for row in settled] == (["unknown"] if pool else []) + ["settled", "settled"]
         assert not any(row.get("completion_saved") for row in settled)
+
+
+@pytest.mark.parametrize(("pool", "key_present"), [(False, False), (True, False), (True, True)],
+                         ids=["direct-missing-key", "pool-missing-key", "pool-key-present"])
+def test_headless_recovers_a_retained_final_reply_without_provider_startup(tmp_path, pool, key_present):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    provider, model = ("kimi", "moonshot-v1-8k") if pool else ("deepseek", "deepseek-chat")
+    with guarded_coding(tmp_path, provider, model, pool=pool) as harness:
+        budget = harness.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        route = ["--pool", "review"] if pool else ["--provider", provider, "--model", model]
+        output = ["--engine", "lite", "--allowed-tools", "edit_file", "--output-format", "json"]
+        expected_calls = 3 if pool else 2
+        kill_at_spend_cut(harness, "before-final-finish", [*route, *output, "--record-turn", "--budget", budget,
+                                                         "-p", "Set the fixture answer to one."],
+                          expected_calls=expected_calls, edited=True)
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        [stream] = journal.streams(str(tmp_path), "coding")
+        turn = CodingReceipts(journal, str(tmp_path), stream["id"])
+        turn.load()
+        assert turn.inflight == 1 and len(turn.effects) == 1
+        before = harness.cli("budget", "show", budget, "--attempts")["attempts"][-1]
+        assert before["completion_saved"] and before["state"] == "started"
+
+        if not key_present:
+            harness.env.pop("WAIRU_TEST_LOCAL_KEY")
+        entry = """\
+from llmcore.providers.manager import ProviderManager
+from wairu.cli.main import main
+
+def unexpected_provider(*args, **kwargs):
+    raise AssertionError('The retained final answer attempted provider startup')
+
+ProviderManager._initialize_configured_provider = unexpected_provider
+main()
+"""
+        command = [*harness.exe[:2], entry, *harness.exe[3:], *output, "--resume-turn", turn.id]
+
+        def resume():
+            result = subprocess.run(command, cwd=tmp_path, env=harness.env, capture_output=True, text=True, timeout=40)
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            return json.loads(result.stdout)
+
+        result = resume()
+        assert result["response"] == "Updated the fixture." and result["tokens_used"] == 42
+        assert resume() == result and len(harness.calls) == expected_calls
+        after = harness.cli("budget", "show", budget, "--attempts")["attempts"][-1]
+        assert after["id"] == before["id"] and after["state"] == "settled" and not after.get("completion_saved")
+        turn.load()
+        assert turn.closed == result and len(turn.effects) == 1 and turn.steps[1]["spend"]["attempt"] == before["id"]
 
 
 @pytest.mark.parametrize(("pool", "cut"), [(False, "saved-final"), (False, "settled-final"), (True, "saved-final")])

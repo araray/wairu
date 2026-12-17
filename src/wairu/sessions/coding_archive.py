@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import sqlite3
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
@@ -96,6 +97,32 @@ async def confirm_saved_completion_session(client, session_id, reply):
     if reply.output_pin != SessionInputPin.from_session(session_id, session):
         raise UnsettledTurn("history_changed", "The saved model reply changed during recovery")
     return session
+
+
+async def recover_bound_card_completion(client, turn, binding, guard, *, pool, verify_reply, adopt_if=None):
+    """Recover only the original card-priced charge for a pinned native request."""
+    from llmcore.exceptions import LLMCoreError, SessionInputChanged
+    from llmcore.sessions import SessionInputPin
+
+    recover = getattr(client, "recover_card_native_completion", None)
+    if not callable(recover) or (adopt_if is not None and "adopt_if" not in inspect.signature(recover).parameters):
+        return None
+    key = binding["key"]
+    attempts = pool.attempt_ids(key) if pool else [key]
+    try:
+        owner = turn.spend_owner_for_completion(key)
+        if owner != guard.owner:
+            guard = guard.ledger.bind(guard.budget, owner)
+        return await recover(
+            SessionInputPin(**binding["session"]), key, spend_guard=guard, attempts=attempts, verify_reply=verify_reply,
+            **({"adopt_if": adopt_if} if adopt_if is not None else {}),
+        )
+    except SessionInputChanged as exc:
+        raise UnsettledTurn("history_changed", "The pending reply no longer matches the saved session") from exc
+    except UnsettledTurn:
+        raise
+    except (OSError, ValueError, sqlite3.Error, LLMCoreError) as exc:
+        raise UnsettledTurn("budget_unconfirmed", "The original native reply is awaiting a verified settlement") from exc
 
 
 def saved_completion_spend(reply, key, turn, *, pool, route):

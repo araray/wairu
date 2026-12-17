@@ -8,6 +8,7 @@ import sqlite3
 from wairu.sessions.coding_archive import (
     confirm_saved_completion_session,
     read_bound_saved_completion,
+    recover_bound_card_completion,
     saved_completion_spend,
 )
 from wairu.sessions.coding_receipts import UnsettledTurn, history_receipt
@@ -84,14 +85,12 @@ def _charge_verifier(turn, reply, spend):
     return check
 
 
-async def recover_headless_answer(client, turn, attempt, session_id, *, provider=None, model=None):
-    """Verify and adopt a complete reply without model calls or tool dispatch."""
-    if turn.steering_enabled and await asyncio.to_thread(queued_steering, turn):
-        return None
-    if check_reminder_needed(turn) or (required_edits_report(turn) or {}).get("missing"):
-        return None
-    step, completion = attempt["step"], attempt["completion"]
-    reply = await read_bound_saved_completion(client, completion, session_id)
+def has_retained_card_reply(turn):
+    with turn.journal.transaction() as db:
+        return turn.pending_card_reply_in(db) is not None
+
+
+def _final_answer(turn, reply):
     if (reply is None or reply.assistant.tool_calls or reply.assistant.metadata.get("llmcore_tool_proposal_rejection")
             or (reply.stream_finish_reason or reply.usage.finish_reason) != "stop"):
         return None
@@ -104,6 +103,32 @@ async def recover_headless_answer(client, turn, attempt, session_id, *, provider
         if check.reason is not None and turn.response_repair is None:
             return None
         structured = turn.response_schema.result(check, turn.response_repair is not None)
+    return answer, structured
+
+
+async def recover_headless_answer(client, turn, attempt, session_id, *, provider=None, model=None,
+                                  retained_card_reply=False):
+    """Verify and adopt a complete reply without model calls or tool dispatch."""
+    if turn.steering_enabled and await asyncio.to_thread(queued_steering, turn):
+        return None
+    if check_reminder_needed(turn) or (required_edits_report(turn) or {}).get("missing"):
+        return None
+    step, completion = attempt["step"], attempt["completion"]
+    reply = await read_bound_saved_completion(client, completion, session_id)
+    if reply is None and retained_card_reply:
+        from wairu.sessions.spending import BudgetLedger
+
+        ledger = BudgetLedger(turn.journal, turn.workspace)
+        guard = await asyncio.to_thread(ledger.bind, turn.budget_id, turn.budget_owner)
+        reply = await recover_bound_card_completion(
+            client, turn, completion, guard, pool=turn.pool,
+            verify_reply=lambda saved: _headless_charge(turn, saved, completion["key"], provider, model),
+            adopt_if=lambda saved: _final_answer(turn, saved) is not None,
+        )
+    final = _final_answer(turn, reply)
+    if final is None:
+        return None
+    answer, structured = final
     spend, check_charge = None, None
     if completion.get("spend"):
         spend = _headless_charge(turn, reply, completion["key"], provider, model)

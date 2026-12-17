@@ -1386,6 +1386,12 @@ wairu turn recovery TURN_ID
 wairu --resume-turn TURN_ID --retry-provider-at THROUGH_SEQ --allowed-tools patch_file,run_command --output-format json
 ```
 
+When recovery shows a retained card-priced reply, use ordinary `--resume-turn`.
+If the reply completes the recorded turn, Wairu settles its original charge
+and returns the answer from local storage, even if the provider key is
+unavailable. If tools or further model work are pending, the turn resumes
+through the usual provider and approval path.
+
 To authorize a resend for later, use `wairu turn retry-provider TURN_ID --at
 THROUGH_SEQ`. This saves the authorization without contacting the provider.
 For a recorded REPL or AVUI turn, use `wairu run --resume-turn TURN_ID` after

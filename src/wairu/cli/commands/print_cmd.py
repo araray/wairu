@@ -1562,7 +1562,7 @@ async def _run_headless(
                   else f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}")
     if (engine == "lite" and receipts and receipts.opened and (provider or receipts.pool) and moderation is None
             and not (retry_timeout or swarm_retry or key_from_dotenv)):
-        recovered = await _recover_headless_without_key(
+        recovered = await _recover_headless_locally(
             receipts, config, provider, model, saved_route, session_id,
             response_schema=response_schema, recorder=recorder, output_format=output_format, stream=stream,
         )
@@ -2236,10 +2236,10 @@ async def _run_headless(
             logger.debug("Headless llmcore close error (safe to ignore): %s", e)
 
 
-async def _recover_headless_without_key(
+async def _recover_headless_locally(
     receipts, config, provider, model, saved_route, session_id, *, response_schema, recorder, output_format, stream,
 ):
-    from wairu.sessions.headless_answer import headless_answer_attempt, recover_headless_answer
+    from wairu.sessions.headless_answer import has_retained_card_reply, headless_answer_attempt, recover_headless_answer
 
     if (attempt := headless_answer_attempt(receipts)) is None:
         return None
@@ -2256,7 +2256,12 @@ async def _recover_headless_without_key(
         return None
     pool = receipts.pool
     instances = [offer["instance"] for offer in pool.offers] if pool is not None else [provider]
-    if not await asyncio.to_thread(first_missing_provider_credential, SimpleNamespace(config_path=config), instances):
+    retained_card_reply = bool(
+        attempt["completion"].get("spend") and await asyncio.to_thread(has_retained_card_reply, receipts)
+    )
+    if not retained_card_reply and not await asyncio.to_thread(
+        first_missing_provider_credential, SimpleNamespace(config_path=config), instances,
+    ):
         return None
     route = None if pool is not None else {"provider": provider, "model": model}
     async with session_store_client(config, route=route) as store:
@@ -2269,7 +2274,8 @@ async def _recover_headless_without_key(
             )
         was_settled = attempt["step"] in receipts.steps
         recovered = await recover_headless_answer(store, receipts, attempt, session_id,
-                                                 provider=provider_instance_name(provider), model=model)
+                                                 provider=provider_instance_name(provider), model=model,
+                                                 retained_card_reply=retained_card_reply)
         if recovered is None:
             return None
         outcome, check_charge = recovered
