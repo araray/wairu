@@ -1233,7 +1233,7 @@ class BudgetLedger:
                                reported_fee_usd=reported_fee_usd)
 
     def check_settled(self, db, budget, owner, attempt, model, usage, *, quote=None, generation_sha256=None,
-                      reported_fee_usd=None) -> int:
+                      reported_fee_usd=None, configured_instance=None) -> int:
         """Verify within the caller's transaction and return the settled amount in nanoUSD."""
         if any(type(count) is not int or count < 0 for count in usage.values()):
             raise ValueError("Invalid saved provider usage")
@@ -1246,6 +1246,12 @@ class BudgetLedger:
             raise ValueError("The saved provider reply has no matching within-budget settlement")
         actual = json.loads(row["quote"])
         record = json.loads(row["receipt"] or "null")
+        # Legacy card-priced direct charges lacked an instance. The host checks
+        # their original request binding and the verified saved reply separately.
+        if configured_instance is not None and (
+            actual.get("configured_instance", configured_instance), actual.get("model")
+        ) != (configured_instance, model):
+            raise ValueError("The charge belongs to a different configured instance or model")
         managed = "charge_basis" in actual
         if managed:
             if (quote is None or not generation_sha256 or not record or record.get("charge_basis") != actual["charge_basis"]

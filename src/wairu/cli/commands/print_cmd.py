@@ -1528,7 +1528,7 @@ async def _run_headless(
         return EXIT_FATAL
     session_id = (darwin_recording.session_id if darwin_recording is not None
                   else f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}")
-    if (engine == "lite" and receipts and receipts.opened and provider and moderation is None
+    if (engine == "lite" and receipts and receipts.opened and (provider or receipts.pool) and moderation is None
             and not (retry_timeout or swarm_retry or key_from_dotenv)):
         recovered = await _recover_headless_without_key(
             receipts, config, provider, model, saved_route, session_id,
@@ -2206,7 +2206,7 @@ async def _recover_headless_without_key(
 
     from llmcore.api import LLMCore
 
-    from wairu.credentials import missing_provider_credential
+    from wairu.credentials import first_missing_provider_credential
     from wairu.sessions.coding_archive import session_store_client
     from wairu.sessions.turn_steering import SteeringAdvanced
 
@@ -2214,33 +2214,43 @@ async def _recover_headless_without_key(
             and getattr(LLMCore, "supports_optional_default_provider", False)
             and getattr(LLMCore, "supports_scoped_provider_startup", False)):
         return None
-    if not await asyncio.to_thread(missing_provider_credential, SimpleNamespace(config_path=config), provider):
+    pool = receipts.pool
+    instances = [offer["instance"] for offer in pool.offers] if pool is not None else [provider]
+    if not await asyncio.to_thread(first_missing_provider_credential, SimpleNamespace(config_path=config), instances):
         return None
-    async with session_store_client(config, route={"provider": provider, "model": model}) as store:
+    route = None if pool is not None else {"provider": provider, "model": model}
+    async with session_store_client(config, route=route) as store:
+        if pool is not None and contract_digest({"routing": store.config.get("routing", {})}) != pool.policy:
+            raise UnsettledTurn("contract_changed", "The guarded pool routing policy changed")
         if saved_route is not None and provider_config_scope(store, provider) != saved_route.scope:
             raise UnsettledTurn(
                 "contract_changed", f"The saved provider configuration changed. Restore the original settings for "
                 f"{provider} before resuming this turn.",
             )
-        outcome = await recover_headless_answer(store, receipts, attempt, session_id)
-        if outcome is None:
+        was_settled = attempt["step"] in receipts.steps
+        recovered = await recover_headless_answer(store, receipts, attempt, session_id,
+                                                 provider=provider_instance_name(provider), model=model)
+        if recovered is None:
             return None
+        outcome, check_charge = recovered
         if recorder:
             from wairu.sessions.trace_catalog import index_capture
 
             await asyncio.to_thread(index_capture, receipts, recorder.path, recorder)
-            if adoption := receipts.reconciled_attempts.get(attempt["step"]):
-                recorder.receipt("attempt.reconciled", adoption["sequence"])
+            if not was_settled:
+                recorder.receipt("attempt.reconciled", receipts.step_sequences[attempt["step"]])
         try:
             return await _publish_headless_result(
                 outcome, receipts, store, session_id, session_id,
-                response_schema=response_schema, output_format=output_format, stream=stream,
+                response_schema=response_schema, output_format=output_format, stream=stream, check_charge=check_charge,
             )
         except SteeringAdvanced:
             return None
 
 
-async def _publish_headless_result(turn, receipts, llmcore, session_id, usage_session, *, response_schema, output_format, stream):
+async def _publish_headless_result(
+    turn, receipts, llmcore, session_id, usage_session, *, response_schema, output_format, stream, check_charge=None,
+):
     from wairu.repl.session import clean_assistant_text
 
     if receipts and receipts.local_stall_at is not None:
@@ -2279,7 +2289,7 @@ async def _publish_headless_result(turn, receipts, llmcore, session_id, usage_se
                     and not turn.output_truncated and not receipts.truncated_tool_stream \
                     and not answer.get("response_validation", {}).get("reason"):
                 payload["verified_completion"] = marker
-            await _record_headless_result(receipts, payload)
+            await _record_headless_result(receipts, payload, **({"check_charge": check_charge} if check_charge else {}))
     return _emit_headless(payload, output_format, stream,
                           empty_catalog_rejection=_empty_catalog_rejection(receipts))
 
@@ -2343,7 +2353,7 @@ def _provider_retry_hint(turn_id, through_seq: int) -> str:
     )
 
 
-async def _record_headless_result(receipts, payload):
+async def _record_headless_result(receipts, payload, *, check_charge=None):
     from wairu.sessions.turn_steering import require_steering_drained
 
     payload["turn_id"] = receipts.id
@@ -2365,8 +2375,14 @@ async def _record_headless_result(receipts, payload):
             payload["spec_verification"] = await asyncio.to_thread(observe_spec_completion, receipts, check)
     if "required_edit_paths" in receipts.opened:
         payload.update(await asyncio.to_thread(required_edit_completion, receipts))
-    before_insert = partial(require_steering_drained, receipts=receipts) if receipts.steering_enabled else None
-    await receipts.add("turn.closed", "", before_insert=before_insert, **payload)
+    def verify(db):
+        if receipts.steering_enabled:
+            require_steering_drained(db, receipts)
+        if check_charge is not None:
+            check_charge(db)
+
+    await receipts.add("turn.closed", "", before_insert=verify if receipts.steering_enabled or check_charge else None,
+                       **payload)
 
 
 def _empty_catalog_rejection(receipts) -> bool:

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
+
 from wairu.sessions.coding_archive import (
     confirm_saved_completion_session,
     read_bound_saved_completion,
+    saved_completion_spend,
 )
 from wairu.sessions.coding_receipts import UnsettledTurn, history_receipt
 from wairu.sessions.required_check import check_follows_rejected_proposal, check_reminder_needed
@@ -17,7 +21,7 @@ from wairu.sessions.turn_usage import capture_model_usage
 
 def headless_answer_attempt(turn):
     """Return the pinned candidate only when the journal needs no further work."""
-    if (turn is None or not turn.opened or not turn.step_scoped or turn.budget_id or turn.paused
+    if (turn is None or not turn.opened or turn.interactive or not turn.step_scoped or turn.paused
             or turn.archived or turn.archive_request or turn.cancelled or turn.closed or turn.context_retry_stop
             or turn.tool_stall or turn.session_hook == "session_hook.started"):
         return None
@@ -28,7 +32,7 @@ def headless_answer_attempt(turn):
                 or attempt["step"] != max(turn.steps, default=-1)):
             return None
     step = attempt["step"]
-    if (not attempt.get("completion") or attempt["completion"].get("spend")
+    if (not attempt.get("completion")
             or step in turn.checkpoints or step == turn.check_reminder_step
             or (turn.response_repair and step < turn.response_repair["step"])
             or (turn.final_redraft and step < turn.final_redraft[0])
@@ -43,9 +47,50 @@ def headless_answer_attempt(turn):
     return attempt
 
 
-async def recover_headless_answer(client, turn, attempt, session_id):
+def _headless_charge(turn, reply, key, provider, model):
+    """Bind the saved charge to a recorded route or the original direct instance."""
+    from wairu.sessions.swarm_routes import MemberRoute
+
+    route = turn.managed_budget_route
+    if route is None and (record := (turn.headless_context_binding or {}).get("budget_route")):
+        route = MemberRoute(**record)
+    if turn.pool is not None or route is not None:
+        if turn.pool is None and reply.pool is not None:
+            raise UnsettledTurn("budget_unconfirmed", "The saved reply belongs to an unexpected pool")
+        return saved_completion_spend(reply, key, turn, pool=turn.pool, route=route)
+
+    # Earlier direct headless openings bind the instance and selected model
+    # through the launch contract. The actual quote independently pins both.
+    usage = reply.usage
+    if (reply.pool is not None or reply.spend_attempt_id != key or not provider
+            or usage.configured_instance != provider or not usage.reported_model
+            or (model is not None and usage.reported_model != model)):
+        raise UnsettledTurn("budget_unconfirmed", "The saved reply lacks its original direct charge identity")
+    return {"attempt": key, "model": usage.reported_model,
+            "prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens}
+
+
+def _charge_verifier(turn, reply, spend):
+    from wairu.sessions.spending import BudgetLedger, coding_charge_options
+
+    ledger = BudgetLedger(turn.journal, turn.workspace)
+    usage = {key: spend[key] for key in ("prompt_tokens", "completion_tokens")}
+
+    def check(db):
+        try:
+            ledger.check_settled(
+                db, turn.budget_id, turn.budget_owner, spend["attempt"], spend["model"], usage,
+                configured_instance=reply.usage.configured_instance, **coding_charge_options(turn, spend),
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise UnsettledTurn("budget_unconfirmed", "The model step has no matching within-budget settlement") from exc
+
+    return check
+
+
+async def recover_headless_answer(client, turn, attempt, session_id, *, provider=None, model=None):
     """Verify and adopt a complete reply without model calls or tool dispatch."""
-    if turn.steering_enabled and queued_steering(turn):
+    if turn.steering_enabled and await asyncio.to_thread(queued_steering, turn):
         return None
     if check_reminder_needed(turn) or (required_edits_report(turn) or {}).get("missing"):
         return None
@@ -54,8 +99,6 @@ async def recover_headless_answer(client, turn, attempt, session_id):
     if (reply is None or reply.assistant.tool_calls or reply.assistant.metadata.get("llmcore_tool_proposal_rejection")
             or (reply.stream_finish_reason or reply.usage.finish_reason) != "stop"):
         return None
-    if reply.spend_attempt_id is not None:
-        raise UnsettledTurn("budget_unconfirmed", "The saved reply belongs to an unexpected spending attempt")
     answer = reply.assistant.content
     if not isinstance(answer, str) or not answer.strip():
         return None
@@ -65,11 +108,20 @@ async def recover_headless_answer(client, turn, attempt, session_id):
         if check.reason is not None and turn.response_repair is None:
             return None
         structured = turn.response_schema.result(check, turn.response_repair is not None)
+    spend, check_charge = None, None
+    if completion.get("spend"):
+        spend = _headless_charge(turn, reply, completion["key"], provider, model)
+        check_charge = _charge_verifier(turn, reply, spend)
+    elif reply.spend_attempt_id is not None:
+        raise UnsettledTurn("budget_unconfirmed", "The saved reply belongs to an unexpected spending attempt")
+
+    session = await confirm_saved_completion_session(client, session_id, reply)
     if settled := turn.steps.get(step):
         if settled["text"] != answer or settled.get("runtime") != completion["runtime"]:
             raise UnsettledTurn("history_changed", "The saved answer differs from the settled model step")
+        if settled.get("spend") != spend:
+            raise UnsettledTurn("budget_unconfirmed", "The saved reply does not match the settled model charge")
     else:
-        session = await confirm_saved_completion_session(client, session_id, reply)
         finish = {}
         if reply.stream_finish_reason:
             finish["stream_finish_reason"] = reply.stream_finish_reason
@@ -80,15 +132,17 @@ async def recover_headless_answer(client, turn, attempt, session_id):
             "attempt.reconciled", str(step), step=step, text=answer, calls=[],
             runtime=completion["runtime"], attempt_sequence=attempt["sequence"], assistant_id=reply.assistant.id,
             history=history_receipt(session.messages)["digest"] if turn.response_schema or turn.steering_enabled else None,
-            model_usage=capture_model_usage(reply), **finish,
+            model_usage=capture_model_usage(reply), before_insert=check_charge, **finish,
+            **({"spend": spend} if spend is not None else {}),
             **({"review_notice_cursor": notice_tip(packet)} if packet is not None else {}),
         )
     results = [turn.results[turn.call_key(number, call["id"])]
                for number, row in sorted(turn.steps.items()) for call in row["calls"]]
-    return ToolTurnResult(
+    outcome = ToolTurnResult(
         response_text=answer, structured_output=structured,
         tools_executed=[row["result"] for row in results if row["executed"]],
         pending_approvals=[row["pending"] for row in results if row["pending"]],
         tool_round_limit_reached=turn.tool_round_limit_reached,
         output_truncated=bool(turn.truncated_tool_stream),
     )
+    return outcome, check_charge

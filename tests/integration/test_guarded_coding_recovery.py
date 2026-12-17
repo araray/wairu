@@ -1481,15 +1481,17 @@ async def wait_at_cut():
 
 async def pause_at_save(self, session):
     step = session.messages[-1]
-    if step.tool_calls and step.metadata.get("llmcore_saved_completion", {}).get("version") in (2, 4):
-        if cut == "after-save":
+    matches = not step.tool_calls if cut == "saved-final" else bool(step.tool_calls)
+    if matches and step.metadata.get("llmcore_saved_completion", {}).get("version") in (2, 4):
+        if cut in ("after-save", "saved-final"):
             await persist(self, session)
         await wait_at_cut()
     return await persist(self, session)
 
 async def pause_at_journal(self, kind, key, **kwargs):
     await add(self, kind, key, **kwargs)
-    if kind == "attempt.settled" and kwargs.get("calls"):
+    matches = kwargs.get("step") == 1 and not kwargs.get("calls") if cut == "settled-final" else kwargs.get("calls")
+    if kind == "attempt.settled" and matches:
         await wait_at_cut()
 
 async def pause_before_admission(self, attempt, quote):
@@ -1497,7 +1499,7 @@ async def pause_before_admission(self, attempt, quote):
         await wait_at_cut()
     await admit(self, attempt, quote)
 
-if cut == "after-journal":
+if cut in ("after-journal", "settled-final"):
     CodingReceipts.add = pause_at_journal
 elif cut in ("before-first-admission", "before-next-admission"):
     BudgetGuard.admit = pause_before_admission
@@ -1576,6 +1578,80 @@ def kill_at_spend_cut(harness, cut, args, *, interactive=False, expected_calls=1
             child.kill()
         child.wait(timeout=10)
         child.stdout.close()
+
+
+@pytest.mark.parametrize(("pool", "cut"), [(False, "saved-final"), (False, "settled-final"), (True, "saved-final")])
+def test_headless_guarded_final_reply_can_recover_without_a_provider(tmp_path, pool, cut):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    provider, model = ("kimi", "moonshot-v1-8k") if pool else ("deepseek", "deepseek-chat")
+    with guarded_coding(tmp_path, provider, model, pool=pool) as harness:
+        budget = harness.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        route = ["--pool", "review"] if pool else ["--provider", provider, "--model", model]
+        output = ["--engine", "lite", "--allowed-tools", "edit_file", "--output-format", "json"]
+        kill_at_spend_cut(harness, cut, [*route, *output, "--record-turn", "--budget", budget,
+                                       "-p", "Set the fixture answer to one."], expected_calls=3 if pool else 2, edited=True)
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        workspace = str(tmp_path)
+        [stream] = journal.streams(workspace, "coding")
+        turn = CodingReceipts(journal, workspace, stream["id"])
+        turn.load()
+        assert not turn.closed and turn.inflight == (None if cut == "settled-final" else 1)
+        if cut == "settled-final":
+            # Older direct quotes did not include the instance. Exercise that
+            # recovery format while leaving the pinned session reply intact.
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE spend_attempts SET quote=json_remove(quote,'$.configured_instance') WHERE budget=?",
+                           (budget,))
+        before = harness.cli("budget", "show", budget, "--attempts")
+        attempts = before["attempts"]
+        assert len(attempts) == len(harness.calls)
+        assert [row["state"] for row in attempts if row["state"] != "settled"] == (["unknown"] if pool else [])
+        winner = attempts[-1]["id"]
+        assert attempts[-1]["quote"].get("configured_instance", provider) == provider
+
+        harness.env.pop("WAIRU_TEST_LOCAL_KEY")
+        entry = """\
+from llmcore.providers.manager import ProviderManager
+from wairu.cli.main import main
+
+def unexpected_provider(*args, **kwargs):
+    raise AssertionError('A settled answer attempted provider startup')
+
+ProviderManager._initialize_configured_provider = unexpected_provider
+main()
+"""
+        command = [*harness.exe[:2], entry, *harness.exe[3:], *([] if pool else route), *output,
+                   "--resume-turn", turn.id]
+
+        def resume(expected):
+            result = subprocess.run(command, cwd=workspace, env=harness.env, capture_output=True, text=True, timeout=40)
+            assert result.returncode == expected, (result.stdout, result.stderr)
+            return json.loads(result.stdout)
+
+        with journal.transaction(write=True) as db:
+            db.execute("UPDATE spend_attempts SET state='unknown' WHERE attempt=?", (winner,))
+        assert resume(1)["state"] == "budget_unconfirmed"
+        turn.load()
+        assert not turn.closed and turn.inflight == (None if cut == "settled-final" else 1)
+        with journal.transaction(write=True) as db:
+            db.execute("""UPDATE spend_attempts SET state='settled', quote=json_set(quote,'$.configured_instance','other')
+                          WHERE attempt=?""", (winner,))
+        assert resume(1)["state"] == "budget_unconfirmed"
+        with journal.transaction(write=True) as db:
+            db.execute("UPDATE spend_attempts SET quote=? WHERE attempt=?", (json.dumps(attempts[-1]["quote"]), winner))
+
+        saved = resume(0)
+        assert saved["response"] == "Updated the fixture." and saved["budget_id"] == budget
+        assert saved["tokens_used"] == 42 and len(saved["tool_calls"]) == 1 and saved["tool_calls"][0]["ok"]
+        if pool:
+            assert saved["pool"] == "review"
+        assert resume(0) == saved
+        turn.load()
+        assert turn.closed == saved and turn.steps[1]["spend"]["attempt"] == winner
+        assert len(turn.effects) == 1 and harness.source.read_text() == harness.updated
+        assert len(harness.calls) == len(attempts) and harness.cli("budget", "show", budget, "--attempts") == before
 
 
 @pytest.mark.parametrize(("surface", "input_limit"), [

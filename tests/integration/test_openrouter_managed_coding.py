@@ -177,6 +177,57 @@ def test_openrouter_budget_verifies_the_charge_before_the_native_edit(coding, re
     assert json.loads(reopened.output)["response"] == "Updated the file." and len(wire) == len(accounting) == 2
 
 
+def test_openrouter_final_reply_recovers_offline_against_the_exact_generation(coding, monkeypatch):
+    from llmcore.providers.manager import ProviderManager
+
+    from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
+
+    invoke, start, budget, source, wire, accounting, _ = coding
+    add = CodingReceipts.add
+
+    async def interrupt(self, kind, key, **body):
+        if kind == "attempt.settled" and body.get("step") == 1:
+            raise UnsettledTurn("fixture_cut", "Interrupted after saving the final answer")
+        return await add(self, kind, key, **body)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CodingReceipts, "add", interrupt)
+        stopped = invoke(*start)
+    assert stopped.exit_code == 1 and json.loads(stopped.stdout)["state"] == "fixture_cut"
+    assert source.read_text() == "answer = 1\n" and len(wire) == len(accounting) == 2
+
+    journal, workspace = default_journal(), str(Path.cwd())
+    [stream] = journal.streams(workspace, "coding")
+    turn = CodingReceipts(journal, workspace, stream["id"])
+    turn.load()
+    attempt = turn.recoverable_provider_attempt["completion"]["key"]
+    original = json.loads(invoke("budget", "show", budget, "--attempts").stdout)
+    with journal.transaction(write=True) as db:
+        [charge] = db.execute("SELECT receipt FROM spend_attempts WHERE attempt=?", (attempt,)).fetchone()
+        db.execute("""UPDATE spend_attempts SET receipt=json_set(receipt,'$.openrouter_generation_sha256',?)
+                      WHERE attempt=?""", ("f" * 64, attempt))
+
+    def unexpected_provider(*args, **kwargs):
+        pytest.fail("A saved answer attempted provider startup")
+
+    monkeypatch.delenv("WAIRU_FIXTURE_TOOL_KEY")
+    monkeypatch.setattr(ProviderManager, "_initialize_configured_provider", unexpected_provider)
+    resume = ("--engine", "lite", "--resume-turn", turn.id, "--allowed-tools", "edit_file", "--output-format", "json")
+    refused = invoke(*resume)
+    assert refused.exit_code == 1 and json.loads(refused.stdout)["state"] == "budget_unconfirmed"
+    with journal.transaction(write=True) as db:
+        db.execute("UPDATE spend_attempts SET receipt=? WHERE attempt=?", (charge, attempt))
+
+    reopened = invoke(*resume)
+    assert reopened.exit_code == 0, reopened.output
+    result = json.loads(reopened.stdout)
+    assert result["response"] == "Updated the file." and result["budget_id"] == budget
+    turn.load()
+    assert turn.closed == result and turn.steps[1]["spend"]["attempt"] == attempt
+    assert len(turn.effects) == 1 and len(wire) == len(accounting) == 2
+    assert json.loads(invoke("budget", "show", budget, "--attempts").stdout) == original
+
+
 @pytest.mark.parametrize("interruption", ["upstream-finished", "upstream-cancelled", "process-cut"])
 def test_interrupted_openrouter_stream_retains_only_its_charge_identity(coding, router_script, monkeypatch, interruption):
     from llmcore.providers.openrouter_spending import generation_fingerprint
