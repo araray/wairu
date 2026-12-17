@@ -3467,9 +3467,10 @@ class ToolDispatcher:
         provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False, pool=None, routes=(),
         fresh=False, pressure_preview=None, draft_context=None, guarded_input_limit=None, durable_tasks=True,
         host_validation_policy=HOST_TOOL_VALIDATION_POLICY, offload_file_feedback=False,
-        dialogue_tool=None,
+        dialogue_tool=None, pool_input_limit=0,
     ):
         """Build the opening Lite request with a local, inspection-only catalog."""
+        from wairu.sessions.pool_input import pool_input_forecast
         from wairu.sessions.session_plans import CRITERIA_PLAN_TURN_VERSION, plan_proposal_tool, trusted_plan_read
         from wairu.sessions.session_tasks import TASK_READ, TASK_WRITE
 
@@ -3574,6 +3575,7 @@ class ToolDispatcher:
         loaded = self._llmcore.get_available_providers() if routes else ()
         candidates = []
         quoted_preparation = pool is not None and _accepts_kwarg(preview, "guarded_input_limit")
+        forecast_input = quoted_preparation and pool_input_limit and _accepts_kwarg(preview, "guarded_output_limit")
         for offer in offers:
             candidate = {"offer": offer}
             candidates.append(candidate)
@@ -3583,6 +3585,8 @@ class ToolDispatcher:
                 candidate["preparation_basis"] = "guarded_input_limit"
             elif pool is not None:
                 candidate["preparation_basis"] = "adapter_local_limit"
+            if forecast_input:
+                route_request["guarded_output_limit"] = offer["quote"]["output_limit"]
             if routes and offer["instance"] not in loaded:
                 candidate["unavailable"] = f"Provider {offer['instance']} is unavailable. Check /auth or its configuration."
                 continue
@@ -3603,6 +3607,8 @@ class ToolDispatcher:
                 ) if expected in offer):
                     raise ValueError("Draft preparation resolved a different configured route")
                 candidate["context"] = details
+                if forecast_input:
+                    candidate["native_input_forecast"] = pool_input_forecast(details, pool_input_limit)
                 if draft_context is not None:
                     draft_context.capture(details, request["tools"])
         if pin is not None and pin != await inspect_input(self._session_id):

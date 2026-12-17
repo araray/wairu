@@ -33,6 +33,22 @@ def native_input_limit_options(limit):
     return {"max_input_tokens": limit} if limit else {}
 
 
+def pool_input_forecast(details, configured_limit):
+    """Compare an offline estimate to the native input policy's local allowance."""
+    from llmcore.context.recovery import ContextRecovery
+
+    policy = ContextRecovery(**native_input_limit_options(configured_limit))
+    reserve = details["reserved_response_tokens"] + details["safety_margin_tokens"]
+    limit = policy.input_limit(details["max_context_length"], reserve)
+    estimated = details["final_token_count"] + details["tool_schema_tokens"]
+    return {
+        "status": "estimated_overflow" if estimated > limit else "within_estimate",
+        "basis": "local_prepared_context",
+        "estimated_input_tokens": estimated,
+        "input_limit_tokens": limit,
+    }
+
+
 def require_pool_input_policy(client, expected=None, *, input_limit=None):
     from wairu.sessions.coding_receipts import UnsettledTurn
 

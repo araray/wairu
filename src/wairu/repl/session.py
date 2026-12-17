@@ -1967,7 +1967,7 @@ class REPLSession:
         from llmcore.exceptions import RequiredContextOverflow
 
         from wairu.repl.context_view import (
-            MANAGED_PREVIEW_NOTE, format_alternate_context, format_context, format_guarded_limits,
+            MANAGED_PREVIEW_NOTE, POOL_PREVIEW_NOTE, format_alternate_context, format_context, format_guarded_limits,
             format_pool_context, memory_preview_excerpt, memory_preview_row,
             pressure_rows,
         )
@@ -1996,12 +1996,20 @@ class REPLSession:
                     (str(workspace), self.session_id, self.llmcore_session_id), history["archive_digest"], draft,
                 )
         pool = balance = quote = None
+        pool_input_limit = 0
+        omissions = []
         if self.recorded_pool_name and not routes:
             if self._pending_attachments:
                 raise ValueError("Guarded pool turns require text-only input. Remove staged images to preview this draft.")
             if getattr(self._llmcore, "supports_guarded_chat_pools", False) is not True:
                 raise ValueError("This llmcore build lacks saved guarded pools")
             require_guarded_chat(self._llmcore, stream=True)
+            from wairu.sessions.pool_input import configured_pool_input_limit, require_pool_input_policy
+
+            pool_input_limit = configured_pool_input_limit(self._wairu_config_section("protocol"))
+            if pool_input_limit:
+                require_pool_input_policy(self._llmcore, input_limit=pool_input_limit)
+                omissions.append(POOL_PREVIEW_NOTE)
             ledger = BudgetLedger(default_journal(), str(workspace))
             balance = await asyncio.to_thread(ledger.status, self._recorded_budget)
             if self._recorded_pool is not None:
@@ -2009,7 +2017,6 @@ class REPLSession:
                 pool.require_current(self._llmcore, balance["output_token_limit"])
             else:
                 pool = CodingPool.preview(self._llmcore, self.recorded_pool_name, balance["output_token_limit"])
-        omissions = []
         guidance = planning = swarm_scope = None
         dialogue_tool = None
         handoff = await asyncio.to_thread(self._read_history_handoff)
@@ -2118,6 +2125,7 @@ class REPLSession:
                 provider=instance, model=model, pool=pool, routes=routes, pressure_preview=pressure_preview,
                 draft_context=tracked,
                 guarded_input_limit=quote.input_limit if quote is not None else None,
+                pool_input_limit=pool_input_limit,
                 offload_file_feedback=offload_file_feedback_from_config(self._wairu_config_section("protocol")),
                 **({"dialogue_tool": dialogue_tool} if dialogue_tool is not None else {}),
             )
@@ -2138,7 +2146,8 @@ class REPLSession:
         if pressure is not None:
             omissions.extend(pressure_rows(pressure))
         if pool is not None:
-            return format_pool_context(pool.name, balance, details, tools=tools, omissions=omissions, show_text=show_text)
+            return format_pool_context(pool.name, balance, details, tools=tools, omissions=omissions, show_text=show_text,
+                                       pool_input_limit=pool_input_limit)
         if routes:
             return format_alternate_context(details, tools=tools, omissions=omissions, show_text=show_text, compact=compact)
         text = format_context(details, tools=tools, omissions=omissions, show_text=show_text)

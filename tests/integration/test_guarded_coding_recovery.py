@@ -1,6 +1,7 @@
 """Exercise installed guarded coding recovery across the ledger and session writes."""
 
 import asyncio
+import importlib.util
 import json
 import os
 import selectors
@@ -34,12 +35,18 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
     source = tmp_path / "fixture.py"
     source.write_text(original)
     calls = []
+    requests = []
 
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
+        def do_GET(self):
+            requests.append(("GET", self.path))
+            self.send_error(501)
+
         def do_POST(self):
+            requests.append(("POST", self.path))
             if self.path == "/v1/tokenizers/estimate-token-count" and (provider == "kimi" or pool):
                 self.send_error(404)
                 return
@@ -171,7 +178,7 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
 
     try:
         yield SimpleNamespace(
-            root=tmp_path, exe=exe, env=env, cli=cli, calls=calls,
+            root=tmp_path, exe=exe, env=env, cli=cli, calls=calls, requests=requests,
             source=source, original=original, updated=updated, config=config,
         )
     finally:
@@ -1853,6 +1860,66 @@ def test_headless_exhausted_pool_waits_without_spending_again(tmp_path):
         assert final["held"] == balance["held"]
         closed = cli("turn", "show", turn)
         assert closed["closed"] and "pool_cooldowns" not in closed
+
+
+def test_pool_preview_distinguishes_the_native_input_cap_from_the_quote(tmp_path, monkeypatch):
+    with guarded_coding(tmp_path, "kimi", "moonshot-v1-8k", pool=True,
+                        settings="coding_pool_input_limit=2000\n") as harness:
+        cli = harness.cli
+        budget = cli("budget", "create", "--usd", "2", "--max-output-tokens", "1000")["budget_id"]
+        spending = ["--budget", budget, "--pool", "review"]
+        common = ["--engine", "lite", "--record-turn", "--max-tool-rounds", "0", "--output-format", "json", *spending]
+        draft = "Retain this opening input." + " record" * 2750
+        before = cli("budget", "show", budget, "--attempts")
+        preview = cli(*common, "--preview-context", "-p", draft, expected=1)
+        assert preview["status"] == "estimated_input_overflow"
+        assert preview["pool_input_limit"] == 2000
+        for candidate in preview["candidates"]:
+            assert candidate["context"]["reserved_response_tokens"] == 1000
+            assert candidate["guarded_limits"]["input_limit"] > 2000
+            estimate = candidate["native_input_forecast"]
+            assert estimate["status"] == "estimated_overflow"
+            assert estimate["estimated_input_tokens"] > estimate["input_limit_tokens"] == 2000
+        assert draft not in json.dumps(preview)
+        assert not harness.requests and cli("turn", "list") == []
+        assert cli("budget", "show", budget, "--attempts") == before
+
+        entry = Path(sys.executable).with_name("wairu")
+        if os.name != "nt" and entry.is_file() and importlib.util.find_spec("avui") is not None:
+            monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+            from replacement_interactive import Peer
+
+            command = [str(entry), "--config", str(harness.config), "run", "--engine", "lite", "--record-turns",
+                       "--tui-backend", "avui", *spending]
+            with Peer(command, harness.env, tmp_path, 100, tmp_path / "terminal.log") as terminal:
+                terminal.terminal(b"Enter sends")
+                terminal.send(f"\x1b[200~/context {draft}\x1b[201~\r".encode())
+                terminal.terminal(b"Configured native input limit")
+                terminal.terminal(b"estimated overflow")
+                terminal.send(b"/quit\r")
+                assert terminal.process.wait(timeout=15) == 0
+            assert not harness.requests and cli("turn", "list") == []
+
+        refusal = cli(*common, "-p", draft, expected=1)
+        turn = cli("turn", "show", refusal["turn_id"])
+        assert turn["last_context_preflight"]["available_input_tokens"] == 2000
+        events = cli("turn", "show", refusal["turn_id"], "--events")
+        refusals = [row["body"]["rejection"] for row in events if row["kind"] == "attempt.pool_input_refused"]
+        assert {row["instance"] for row in refusals} == {"deepseek-primary", "kimi"}
+        assert all(row["input_tokens"] > row["input_limit"] == 2000 for row in refusals)
+        assert not harness.calls and cli("budget", "show", budget, "--attempts") == before
+
+        inspected_requests = list(harness.requests)
+        harness.config.write_text(harness.config.read_text().replace(
+            "coding_pool_input_limit=2000", 'coding_pool_input_limit="model-window"',
+        ))
+        ready = cli(*common, "--preview-context", "-p", draft)
+        assert ready["status"] == "ready" and ready["pool_input_limit"] == "model-window"
+        for candidate in ready["candidates"]:
+            forecast = candidate["native_input_forecast"]
+            assert forecast["status"] == "within_estimate"
+            assert forecast["input_limit_tokens"] == candidate["guarded_limits"]["input_limit"] - 1000
+        assert harness.requests == inspected_requests and cli("budget", "show", budget, "--attempts") == before
 
 
 @pytest.mark.parametrize(("surface", "input_limit"), [

@@ -5,6 +5,7 @@ from collections import Counter
 from wairu.sessions.trace_context import preparation_truncated_input
 
 MANAGED_PREVIEW_NOTE = "Managed OpenRouter pricing requires a live endpoint quote. The preview uses the adapter's local window."
+POOL_PREVIEW_NOTE = "The serving window and serialized native input are checked at send time."
 
 
 def _route_label(provider, instance, model):
@@ -185,7 +186,7 @@ def format_guarded_limits(quote, balance):
             f" · ceiling {format_usd(quote.ceiling_nusd)} · {funds}")
 
 
-def format_pool_context(name, balance, candidates, *, tools, omissions=(), show_text=False) -> str:
+def format_pool_context(name, balance, candidates, *, tools, omissions=(), show_text=False, pool_input_limit=0) -> str:
     from llmcore.context.budgeting import build_context_budget
     from llmcore.routing.reservations import SpendQuote
 
@@ -194,6 +195,9 @@ def format_pool_context(name, balance, candidates, *, tools, omissions=(), show_
     rows = [f"Draft context · guarded pool {name} · local estimates",
             f"Budget snapshot · {format_usd(balance['available'])} available · {format_usd(balance['held'])} held",
             "Configured candidates · route selection happens at send time"]
+    if pool_input_limit:
+        limit = f"{pool_input_limit:,} tokens" if type(pool_input_limit) is int else "serving model window"
+        rows.append(f"Configured native input limit · {limit}")
     comparisons = _draft_comparison_rows(candidates)
     for index, candidate in enumerate(candidates):
         offer = candidate["offer"]
@@ -210,6 +214,12 @@ def format_pool_context(name, balance, candidates, *, tools, omissions=(), show_
             continue
         rows.extend(_context_rows(details, preview=True))
         rows.extend(comparisons.get(index, ()))
+        if forecast := candidate.get("native_input_forecast"):
+            status = "estimated overflow" if forecast["status"] == "estimated_overflow" else "within estimate"
+            rows.append(f"Native input forecast · {forecast['estimated_input_tokens']:,} of "
+                        f"{forecast['input_limit_tokens']:,} tokens · {status}")
+        elif pool_input_limit:
+            rows.append("Native input forecast is unavailable on this llmcore version.")
         if quote.input_limit != details["max_context_length"]:
             guarded = build_context_budget(
                 context_window_tokens=quote.input_limit, reserved_output_tokens=details["reserved_response_tokens"],

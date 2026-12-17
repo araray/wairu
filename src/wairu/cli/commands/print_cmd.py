@@ -1285,6 +1285,7 @@ def print_command(
                 **({"opening_preview": {
                     "recorded": journaled, "show_text": context_text, "swarm_scope": swarm_scope,
                     "required_check": require_check, "budget_id": budget, "pool_name": pool,
+                    "pool_input_limit": configured_pool_input_limit(protocol_section or {}) if pool else 0,
                     "pin_task": pin_task,
                     "offload_shell_feedback": offload_shell_feedback,
                     "offload_file_feedback": offload_file_feedback,

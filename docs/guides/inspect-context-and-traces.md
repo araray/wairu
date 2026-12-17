@@ -38,6 +38,13 @@ draft as `context_overflow`. Managed OpenRouter uses the adapter's local
 window for an unsent preview. At send time, it obtains the endpoint quote
 and uses the quoted window for automatic history compaction.
 
+When a pool has `wairu.protocol.coding_pool_input_limit` set, each candidate
+shows a local input forecast beside its quote. The forecast reserves the
+quoted output allowance where it exceeds the normal response reserve. The
+serving window and serialized input are checked at dispatch. If every
+locally prepared candidate exceeds the estimated limit, the headless
+preview reports `estimated_input_overflow` and exits with status 1.
+
 ### Read the estimate
 
 ![The context window and the breakdown of the allocated portion](../diagrams/context-budget.svg)

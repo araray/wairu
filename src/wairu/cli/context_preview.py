@@ -8,6 +8,7 @@ from pathlib import Path
 
 from wairu.repl.context_view import (
     MANAGED_PREVIEW_NOTE,
+    POOL_PREVIEW_NOTE,
     _context_excerpt,
     format_context,
     format_guarded_limits,
@@ -16,6 +17,7 @@ from wairu.repl.context_view import (
 )
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import default_journal
+from wairu.sessions.pool_input import require_pool_input_policy
 from wairu.sessions.spending import BudgetLedger, preview_card_coding_quote
 from wairu.sessions.user_questions import recorded_question_tools
 
@@ -58,6 +60,8 @@ def _pool_candidate(candidate, show_text):
     }
     if "context" in candidate:
         result["context"] = _context_summary(candidate["context"], show_text)
+        if forecast := candidate.get("native_input_forecast"):
+            result["native_input_forecast"] = forecast
     else:
         result["unavailable"] = candidate["unavailable"]
         if "context_overflow" in candidate:
@@ -91,6 +95,7 @@ async def capture_opening_draft(
             questions=recorded_question_tools(receipts), swarm_scope=swarm_scope, provider=provider, model=model,
             attachments=attachments, handoff=None, guidance=guidance, omissions=[],
             pool=enrollment.get("coding_pool"), guarded_input_limit=input_limit, fresh=True, draft_context=draft,
+            pool_input_limit=receipts.opened.get("pool_input_limit", 0),
             durable_tasks=durable_tasks,
             host_validation_policy=receipts.opened.get("host_tool_validation"),
             offload_file_feedback=receipts.opened.get("offload_file_feedback", False),
@@ -108,11 +113,15 @@ async def show_opening_context(
     workspace = Path.cwd().resolve()
     pool = balance = quote = None
     pool_name, show_text = options["pool_name"], options["show_text"]
+    pool_input_limit = options.get("pool_input_limit", 0)
     omissions = []
     if options["budget_id"]:
         ledger = BudgetLedger(default_journal(), str(workspace))
         balance = await asyncio.to_thread(ledger.status, options["budget_id"])
         if pool_name:
+            if pool_input_limit:
+                require_pool_input_policy(client, input_limit=pool_input_limit)
+                omissions.append(POOL_PREVIEW_NOTE)
             pool = CodingPool.preview(client, pool_name, balance["output_token_limit"], bind_destinations=True)
         else:
             quote = preview_card_coding_quote(client, provider, model, balance["output_token_limit"])
@@ -143,6 +152,8 @@ async def show_opening_context(
         report["offload_shell_feedback"] = True
     if options.get("offload_file_feedback"):
         report["offload_file_feedback"] = True
+    if pool_input_limit:
+        report["pool_input_limit"] = pool_input_limit
     if balance is not None:
         report["budget"] = {"id": options["budget_id"], "available_nusd": balance["available"],
                             "held_nusd": balance["held"], "output_token_limit": balance["output_token_limit"],
@@ -162,6 +173,7 @@ async def show_opening_context(
             handoff=None, guidance=guidance, omissions=omissions, pool=pool, fresh=True,
             guarded_input_limit=quote.input_limit if quote is not None else None,
             offload_file_feedback=options.get("offload_file_feedback", False),
+            pool_input_limit=pool_input_limit,
         )
     except RequiredContextOverflow as exc:
         report.update(status="context_overflow", required_input_tokens=exc.required_input,
@@ -180,10 +192,15 @@ async def show_opening_context(
                 code = 1
         else:
             report.update(pool=pool_name, candidates=[_pool_candidate(candidate, show_text) for candidate in details])
-            if not any("context" in candidate for candidate in details):
+            prepared = [candidate for candidate in details if "context" in candidate]
+            if not prepared:
                 report["status"] = "unavailable"
                 code = 1
-            text = format_pool_context(pool_name, balance, details, tools=tools, omissions=omissions, show_text=show_text)
+            elif all(row.get("native_input_forecast", {}).get("status") == "estimated_overflow" for row in prepared):
+                report["status"] = "estimated_input_overflow"
+                code = 1
+            text = format_pool_context(pool_name, balance, details, tools=tools, omissions=omissions, show_text=show_text,
+                                       pool_input_limit=pool_input_limit)
     if stream is not None:
         stream.payload = report
     elif output_format == "json":
