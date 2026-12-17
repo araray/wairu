@@ -46,7 +46,7 @@ def recent_source_retirement_enabled(settings, client=None):
         return False
 
 
-def source_history_options(settings, recent, rolling):
+def source_history_options(settings, recent, rolling, client=None):
     enabled = recent or (rolling or {}).get("retire_stale_sources") is True
     options = {}
     for setting, field in (("retire_whole_file_sources", "whole_file_source_history"),
@@ -56,6 +56,17 @@ def source_history_options(settings, recent, rolling):
             raise ValueError(f"wairu.compaction.{setting} must be a boolean")
         if enabled and value:
             options[field] = True
+    if options.get("search_source_history"):
+        if client is None:
+            from llmcore.api import LLMCore
+
+            client = LLMCore
+        try:
+            supported = "required_staged_tool_result_projections" in signature(client.chat).parameters
+        except (AttributeError, TypeError, ValueError):
+            supported = False
+        if supported:
+            options["staged_search_source_history"] = True
     return options
 
 

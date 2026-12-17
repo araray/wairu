@@ -381,13 +381,17 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                            and 0 <= entries[sequence].get("step", -1) < step}
                 if valid_source_retirement(retired, allowed):
                     entry["handoff_source_retirement"] = {key: retired[key] for key in ("pages", "edit_results")}
-        if kind == "attempt.started" and type(step) is int and isinstance(retired := body.get("recent_source_retirement"), dict):
+        if kind == "attempt.started" and type(step) is int:
             from wairu.sessions.swarm_source_retirement import valid_recent_source_retirement
 
-            allowed = {seq for seq, previous in entries.items()
-                       if seq < tail and previous["kind"] == "tool.result" and 0 <= previous.get("step", -1) < step}
-            if valid_recent_source_retirement(retired, allowed, allowed):
-                entry["recent_source_retirement"] = retired
+            for field in ("recent_source_retirement", "staged_source_retirement"):
+                if not isinstance(retired := body.get(field), dict):
+                    continue
+                first = step - 1 if field == "staged_source_retirement" else 0
+                allowed = {seq for seq, previous in entries.items()
+                           if seq < tail and previous["kind"] == "tool.result" and first <= previous.get("step", -1) < step}
+                if valid_recent_source_retirement(retired, allowed, allowed):
+                    entry[field] = retired
         if kind == "check.finish" and type(source := body.get("result_sequence")) is int and (
             source < tail and entries.get(source, {}).get("kind") == "tool.result"
         ):
@@ -1384,6 +1388,8 @@ def format_timeline_entry(entry):
         lines.append(f"  Superseded handoff source · {retired['pages']} pages")
     if retired := entry.get("recent_source_retirement"):
         lines.append(f"  Superseded recent source · {retired['pages']} pages")
+    if retired := entry.get("staged_source_retirement"):
+        lines.append(f"  Superseded source in current tool feedback · {retired['pages']} pages")
     lines.extend(f"  {line}" for line in provider_diagnostic_lines(entry.get("provider_diagnostics")))
     if message := COMPLETION_ISSUES.get(entry.get("completion_issue")):
         lines.append(f"  {message}")

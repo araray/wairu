@@ -180,7 +180,6 @@ from wairu.sessions.tool_outcomes import (
     EXIT_TOOL_REJECTED,
     EXIT_TOOL_STALLED,
     HEADLESS_LOCAL_STALL_POLICY,
-    HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_NOTICE,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
@@ -190,7 +189,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_STALL_CONTINUATIONS,
     TOOL_SYNTHESIS_EMPTY,
     TRUNCATED_TOOL_NOTICE,
-    WORKSPACE_SEARCH_HISTORY_POLICY,
+    foreground_source_validation,
     max_output_tokens_from_config,
     max_tool_rounds_from_config,
     offload_shell_feedback_from_config,
@@ -928,7 +927,8 @@ def print_command(
                 offload_shell_feedback = receipts.opened.get("offload_shell_feedback")
                 offload_file_feedback = receipts.opened.get("offload_file_feedback")
                 recent_source_retirement = receipts.opened.get("retire_recent_sources") is True
-                source_history = {field: True for field in ("whole_file_source_history", "search_source_history")
+                source_history = {field: True for field in ("whole_file_source_history", "search_source_history",
+                                                            "staged_search_source_history")
                                   if receipts.opened.get(field) is True}
                 if capture_workers and not swarm_scope:
                     raise ValueError("Headless worker tracing requires a recorded swarm")
@@ -1151,8 +1151,7 @@ def print_command(
                         **({"llmcore_session_id": f"headless-{receipts.id}"}
                            if headless_compaction or headless_context or swarm_scope is not None or council_preset is not None else {}),
                         repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
-                        host_tool_validation=(WORKSPACE_SEARCH_HISTORY_POLICY if source_history.get("search_source_history")
-                                              else HOST_TOOL_VALIDATION_POLICY),
+                        host_tool_validation=foreground_source_validation(source_history),
                         **({"output_limit_redraft": OUTPUT_LIMIT_REDRAFT_POLICY}
                            if stream and isinstance(protocol_section, dict) and protocol_section.get("stream_tools") is True
                            and not moderation_guard and not response_schema and budget is None else {}),

@@ -1292,6 +1292,172 @@ CodingReceipts.add = stop_after_edit
     assert old not in trace.read_text()
 
 
+@pytest.mark.parametrize("case", ["restart", "resend", "streamed", "edit-first", "denied"])
+def test_recorded_search_feedback_matches_the_approved_edit_in_its_own_exchange(tmp_path, monkeypatch, case):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_timeline import inspect_timeline
+
+    pytest.importorskip("semantiscan")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    old, new, other = "fixtureMarker = 5", "fixtureMarker = 9", "fixtureMarker = 23"
+    (workspace / "board.py").write_text(old + "\n")
+    (workspace / "sibling.py").write_text(other + "\n")
+    search = "search", "search_code", {"query": "fixtureMarker", "top_k": 2}
+    edit = "patch", "patch_file", {"path": "board.py", "old_string": old, "new_string": new}
+    neighbor = "read", "read_file_lines", {"path": "sibling.py", "limit": 1}
+    proposed = [edit, search, neighbor] if case == "edit-first" else [search, neighbor, edit]
+    task, final = "Search this workspace and apply the reviewed edit.", "Observed the reviewed workspace."
+    projected = case in {"restart", "resend", "streamed"}
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.position = 0
+
+        def answer(self, body):
+            messages = body["messages"]
+            if fixture.TITLE in json.dumps(messages) and not body.get("tools"):
+                return "Workspace search"
+            if case == "streamed":
+                assert body.get("stream") is True
+            self.position += 1
+            if self.position == 1:
+                return proposed
+            assert self.position == 2
+            [assistant] = [m for m in messages if m.get("tool_calls")]
+            assert [call["id"] for call in assistant["tool_calls"]] == [call_id for call_id, *_ in proposed]
+            assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == [call_id for call_id, *_ in proposed]
+            payload = json.loads(fixture.native_feedback(messages, "search")[-1][1])
+            hits = {row["file_path"]: row for row in payload["results"]}
+            assert hits["sibling.py"]["content"] == other and hits["sibling.py"]["status"] == "current"
+            assert other in fixture.native_feedback(messages, "read")[-1][1]
+            patch = fixture.native_feedback(messages, "patch")[-1][1]
+            if case == "denied":
+                assert "denied" in patch.lower()
+            else:
+                assert json.loads(patch)["replaced"] == 1
+            updated = hits["board.py"]
+            if projected:
+                assert updated == {"file_path": "board.py", "status": "superseded", "source_revision_superseded": True,
+                                   "read_current": {"path": str(workspace / "board.py"),
+                                                    "expected_revision": json.loads(patch)["revision"]}}
+                assert old not in json.dumps(payload)
+            else:
+                assert updated["status"] == "current" and updated["content"] == (old if case == "denied" else new)
+            return final
+
+    cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+original = CodingReceipts.add
+async def stop(self, kind, *args, **body):
+    await original(self, kind, *args, **body)
+    if __CUT__:
+        os._exit(74)
+
+CodingReceipts.add = stop
+main()
+"""
+    cut = cut.replace("__CUT__", 'kind == "attempt.started" and body.get("step") == 1' if case == "resend" else
+                      'kind == "tool.result" and body.get("result", {}).get("tool_name") == "patch_file"')
+    script = Script()
+    trace = tmp_path / "native.jsonl"
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            if case == "streamed":
+                config.write("stream_tools=true\n")
+            config.write('\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="lexical"\n')
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        if case == "denied":
+            pytest.importorskip("avui")
+            monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+            from replacement_interactive import Peer
+
+            traces = tmp_path / "traces"
+            traces.mkdir()
+            entry = Path(sys.executable).with_name("wairu-next")
+            launch = [str(entry), *flags[:2], "run", "--engine", "lite", "--tui-backend", "avui", "--record-turns",
+                      "--session", "owner", "--max-tool-rounds", "4", "--trace-dir", str(traces), "--trace-context"]
+            with Peer(launch, env, workspace, 45, tmp_path / "terminal.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(task.encode() + b"\r")
+                peer.terminal(b"/deny 1")
+                peer.send(b"/deny 1 Keep the original image.\r")
+                peer.terminal(final.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            [stream] = journal.streams(str(workspace), "coding")
+            [trace] = traces.glob(f"{stream['id']}-*.jsonl")
+        else:
+            entry = Path(sys.executable).with_name("wairu")
+            common = [*flags[:2], "--engine", "lite", "--allowed-tools", "search_code,patch_file,read_file_lines",
+                      "--output-format", "jsonl"]
+            if case in {"restart", "resend"}:
+                code, expired, out, err = fixture.invoke(
+                    sys.executable, ["-B", "-c", cut, *common, "--record-turn", "-p", task], env, workspace, 45,
+                )
+                assert (code, expired) == (74, False), (script.failures, out, err)
+                assert script.position == 1 and (workspace / "board.py").read_text() == new + "\n"
+                [stream] = journal.streams(str(workspace), "coding")
+                continuation = ["--resume-turn", stream["id"]]
+                if case == "resend":
+                    pending = CodingReceipts(journal, str(workspace), stream["id"])
+                    pending.load()
+                    continuation += ["--retry-provider-at", str(pending.tail)]
+                with profile.open("a") as config:
+                    config.write("\n[wairu.compaction]\nretire_search_sources=false\n")
+            else:
+                continuation = ["--record-turn", "-p", task]
+            code, expired, out, err = fixture.invoke(
+                entry, [*common, *continuation, "--trace-file", str(trace), "--trace-context"], env, workspace, 45,
+            )
+            assert (code, expired) == (0, False), (script.failures, out, err)
+        assert not script.failures and script.position == 2, script.failures
+
+    [stream] = journal.streams(str(workspace), "coding")
+    turn = CodingReceipts(journal, str(workspace), stream["id"])
+    turn.load()
+    assert turn.opened["staged_search_source_history"] is True
+    [patch_receipt] = [row for row in turn.results.values() if row["result"]["tool_name"] == "patch_file"]
+    assert patch_receipt["executed"] is (case != "denied")
+    search_receipt = turn.results[turn.call_key(0, "search")]["result"]["result"]
+    assert (new if case == "edit-first" else old) in json.dumps(search_receipt)
+    assert (workspace / "board.py").read_text() == (old if case == "denied" else new) + "\n"
+    events = inspect_timeline([trace], journal=journal, workspace=str(workspace))["events"]
+    attempts = [row for row in events if row["kind"] == "attempt.started" and row["step"] == 1]
+    assert len(attempts) == (2 if case == "resend" else 1)
+    if projected:
+        proof = {
+            "pages": 1, "read_results": [turn.result_sequences[turn.call_key(0, "search")]],
+            "edit_results": [turn.result_sequences[turn.call_key(0, "patch")]],
+        }
+        assert all(attempt["staged_source_retirement"] == proof for attempt in attempts)
+        if case == "resend":
+            started = [row["body"] for row in journal.replay(str(workspace), "coding", turn.id)
+                       if row["kind"] == "attempt.started" and row["body"]["step"] == 1]
+            assert started[0]["replay_pin"] == started[1]["replay_pin"]
+        capture = inspect_trace(trace, include_context=True)
+        assert any(["required_staged_tool_result", "tool_exchange", 1] in row["context"]["preparation"]["changes"]
+                   for row in capture["provider_attempts"] if row.get("context"))
+        [session] = (tmp_path / "sessions").glob("headless-*.json")
+        [stored] = [m for m in json.loads(session.read_text())["messages"] if m.get("tool_call_id") == "search"]
+        assert old in stored["content"]
+    else:
+        assert "staged_source_retirement" not in attempts[0]
+
+
 @pytest.mark.parametrize("history", ["pending-retry", "rolling-retry", "rolling-full", "rolling-restricted"])
 def test_headless_reopens_a_search_excerpt_after_a_native_context_retry(tmp_path, history):
     from benchmarks import replacement as fixture

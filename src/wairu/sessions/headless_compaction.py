@@ -608,7 +608,7 @@ async def _fit_serving_feedback(client, receipts, step, request, options, prepar
                 raise UnsettledTurn("history_changed", "The settled history changed before serving feedback measurement")
             prior, active = resolve_history_handoffs(session, options.get("history_handoff"), options.get("active_history_handoff"))
             inputs = _rolling_request_messages(_project_replay(session.messages, prior, active),
-                                               prepared["extra_messages"][1:], request, options.get("request_guidance"))
+                                               _measured_extras(prepared)[1:], request, options.get("request_guidance"))
             count = await count_worker_projection(tokenizer, inputs)
     except NativeRollingMeasurementUnavailable:
         return options
@@ -852,7 +852,8 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         return None
     projected = _project_replay(messages, prior_range, active)
     # The assistant declaration in extras repeats the last saved assistant message.
-    feedback = extras if opening else extras[1:]
+    measured_extras = _measured_extras(options)
+    feedback = measured_extras if opening else measured_extras[1:]
     guidance = options.get("request_guidance")
     before_guidance = (worker_assignment_guidance(guidance, task)
                        if (current or {}).get("retain_assignment") and not assignment_pinned else guidance)
@@ -1112,6 +1113,16 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     if decision is not None:
         return decision
     return {"outcome": declined, **observation} if diagnose_skip else None
+
+
+def _measured_extras(options):
+    """Measure the staged projection that will reach the provider."""
+    extras = options.get("extra_messages") or ()
+    replacements = {item.message_id: item.text for item in options.get("required_staged_tool_result_projections") or ()}
+    if not replacements:
+        return extras
+    return [message.model_copy(update={"content": replacements[message.id], "tokens": None})
+            if message.id in replacements else message for message in extras]
 
 
 def _rolling_request_messages(history, feedback, request, guidance):

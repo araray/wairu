@@ -5825,6 +5825,22 @@ class ToolDispatcher:
             options = self._project_feedback(options, offloaded["feedback"])
             if self._recorder:
                 self._recorder.receipt("feedback.offloaded", offloaded["sequence"])
+        staged_source_retirement = staged_revisions = None
+        if (step and receipts.opened.get("staged_search_source_history") is True
+                and options.get("required_tool_result_ids")
+                and any(row["step"] == step - 1 and row["result"].get("workspace_search") is True
+                        for row in receipts.results.values())):
+            from wairu.sessions.search_source_retirement import staged_search_projections
+            from wairu.sessions.swarm_source_retirement import coding_source_revisions
+
+            staged_revisions = await asyncio.to_thread(coding_source_revisions, receipts, step)
+            staged, staged_source_retirement = await asyncio.to_thread(
+                staged_search_projections, receipts, step, options, staged_revisions, self._session_id,
+            )
+            if staged:
+                if not self._supports_chat_field("required_staged_tool_result_projections"):
+                    raise UnsettledTurn("contract_changed", "Staged search retirement requires llmcore support")
+                options = {**options, "required_staged_tool_result_projections": staged}
         headless_rolling = receipts.opened.get("headless_compaction")
         if headless_rolling:
             from wairu.sessions.coding_handoff import supports_handoff
@@ -6084,7 +6100,8 @@ class ToolDispatcher:
             original_handoff = prepared_options.get("history_handoff")
             original_active_handoff = prepared_options.get("active_history_handoff")
             source_retirement = None
-            source_session = source_revisions = whole_files = searches = None
+            source_session = whole_files = searches = None
+            source_revisions = staged_revisions
             retirement_key = None
             feedback_reuse = None
             if (worker_turn and step and worker_turn.worker.checkout
@@ -6110,7 +6127,8 @@ class ToolDispatcher:
                     result.get("workspace_search") is True for result in earlier
                 )
                 if scan_plain or scan_search:
-                    source_revisions = await asyncio.to_thread(coding_source_revisions, receipts, step)
+                    if source_revisions is None:
+                        source_revisions = await asyncio.to_thread(coding_source_revisions, receipts, step)
                     if source_revisions:
                         source_session = await self._saved_source_session()
                         if scan_plain:
@@ -6213,8 +6231,8 @@ class ToolDispatcher:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "feedback_reuse": feedback_reuse})
             if replay_basis is not None and source_retirement:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "source_retirement": source_retirement})
-            if recent_source_retirement and replay_basis is None:
-                raise UnsettledTurn("contract_changed", "Recent source retirement requires a replayable request")
+            if (recent_source_retirement or staged_source_retirement) and replay_basis is None:
+                raise UnsettledTurn("contract_changed", "Source retirement requires a replayable request")
             if pool_input_limit:
                 if replay_basis is None:
                     raise UnsettledTurn("contract_changed", "Pool input fallback requires replayable native input")
@@ -6350,6 +6368,7 @@ class ToolDispatcher:
                     **({"handoff_feedback_reuse": feedback_reuse} if feedback_reuse else {}),
                     **({"handoff_source_retirement": source_retirement} if source_retirement else {}),
                     **({"recent_source_retirement": recent_source_retirement} if recent_source_retirement else {}),
+                    **({"staged_source_retirement": staged_source_retirement} if staged_source_retirement else {}),
                     **({"replay_pin": replay_pin, "replay_parts": parts} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),
                     **({"completion": completion} if completion is not None else {}),
@@ -7115,7 +7134,10 @@ class ToolDispatcher:
 
         search_reader = text_reader if any(tool.name == SAVED_TEXT_READ_TOOL for tool in options.get("tools") or ()) else None
         projected = {}
+        retired = {item.message_id for item in options.get("required_staged_tool_result_projections") or ()}
         for message in options["extra_messages"][1:]:
+            if message.id in retired:
+                continue
             saved = receipts.results[receipts.call_key(step - 1, message.tool_call_id)]["result"]
             compact = None
             if saved.get("output_artifacts"):
@@ -7181,6 +7203,9 @@ class ToolDispatcher:
             message.tool_call_id for message in messages[1:]
         }:
             raise UnsettledTurn("contract_changed", "Saved compact feedback cannot be paired with the active tool step")
+        retired = {item.message_id for item in options.get("required_staged_tool_result_projections") or ()}
+        if any(message.id in retired and message.tool_call_id in projection for message in messages[1:]):
+            raise UnsettledTurn("contract_changed", "Saved compact feedback overlaps staged source retirement")
         messages = [messages[0], *(
             message.model_copy(update={"content": projection[message.tool_call_id]})
             if message.tool_call_id in projection else message for message in messages[1:]
@@ -10453,6 +10478,7 @@ class ToolDispatcher:
         history_handoff: Any = None,
         active_history_handoff: Any = None,
         tool_result_projections: tuple[Any, ...] = (),
+        required_staged_tool_result_projections: tuple[Any, ...] = (),
         request_guidance: str | None = None,
         context_recovery: Any = None,
         session_input_pin: Any = None,
@@ -10507,6 +10533,8 @@ class ToolDispatcher:
                 **({"history_handoff": history_handoff} if history_handoff is not None else {}),
                 **({"active_history_handoff": active_history_handoff} if active_history_handoff is not None else {}),
                 **({"tool_result_projections": tool_result_projections} if tool_result_projections else {}),
+                **({"required_staged_tool_result_projections": required_staged_tool_result_projections}
+                   if required_staged_tool_result_projections else {}),
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 **({"session_input_pin": session_input_pin} if session_input_pin is not None else {}),
@@ -10545,6 +10573,7 @@ class ToolDispatcher:
         history_handoff: Any = None,
         active_history_handoff: Any = None,
         tool_result_projections: tuple[Any, ...] = (),
+        required_staged_tool_result_projections: tuple[Any, ...] = (),
         request_guidance: str | None = None,
         context_recovery: Any = None,
         session_input_pin: Any = None,
@@ -10607,6 +10636,8 @@ class ToolDispatcher:
             kwargs["active_history_handoff"] = active_history_handoff
         if tool_result_projections:
             kwargs["tool_result_projections"] = tool_result_projections
+        if required_staged_tool_result_projections:
+            kwargs["required_staged_tool_result_projections"] = required_staged_tool_result_projections
         if request_guidance is not None:
             kwargs["request_guidance"] = request_guidance
         if context_recovery is not None:

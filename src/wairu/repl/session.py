@@ -2339,7 +2339,7 @@ class REPLSession:
             if not planning:
                 recent = recent_source_retirement_enabled(settings, self._llmcore)
                 context_options["retire_recent_sources"] = recent
-                context_options.update(source_history_options(settings, recent, rolling))
+                context_options.update(source_history_options(settings, recent, rolling, self._llmcore))
             from wairu.sessions.context_retry_evidence import direct_input_window_from_config
 
             direct_input_window = not self.recorded_pool_name and direct_input_window_from_config(

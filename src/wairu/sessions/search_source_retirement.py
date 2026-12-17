@@ -6,6 +6,7 @@ from pathlib import Path
 
 from wairu.plugins.cpp_includes import recorded_include_candidates
 from wairu.plugins.ecmascript_imports import recorded_relative_candidates
+from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.saved_search_reads import settled_search_projection, verified_search_excerpts
 from wairu.sessions.saved_text_reads import (
     _saved_feedback,
@@ -100,3 +101,29 @@ def search_retirements(turn, messages, current):
         if superseded:
             retired[message.id] = (message.content, {**released, "results": rows, "repeat_search": True}, read_at, superseded)
     return retired
+
+
+def staged_search_projections(turn, step, options, current, session_id):
+    """Use the recorded proposal identity to bind the staged echo's native results."""
+    from llmcore.context import ToolResultProjection, history_handoff_digest
+
+    messages = options.get("extra_messages") or ()
+    required = set(options.get("required_tool_result_ids") or ())
+    request_id = turn.steps.get(step - 1, {}).get("request_id")
+    if not messages or not required or not request_id or not current:
+        return (), None
+    request, *results = messages
+    retired = search_retirements(turn, [request.model_copy(update={"id": request_id}), *results], current)
+    projections, reads, edits = [], set(), set()
+    pages = 0
+    for message in results:
+        if message.id not in required or not (search := retired.get(message.id)):
+            continue
+        _, payload, read_at, superseded = search
+        original = message.model_copy(update={"session_id": session_id})
+        projections.append(ToolResultProjection(message.id, history_handoff_digest((original,)), json_line(payload)))
+        reads.add(read_at)
+        edits.update(superseded)
+        pages += len(superseded)
+    proof = {"read_results": sorted(reads), "edit_results": sorted(edits), "pages": pages} if projections else None
+    return tuple(projections), proof

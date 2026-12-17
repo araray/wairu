@@ -199,8 +199,8 @@ from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
     FOREGROUND_OUTPUT_ARTIFACT_POLICIES, FOREGROUND_OUTPUT_LIMIT_POLICIES, STRUCTURED_OUTPUT_LIMIT_POLICIES,
     GUARDED_OUTPUT_LIMIT_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
-    HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY, TOOL_DIAGNOSIS_POLICIES,
-    WORKSPACE_SEARCH_HISTORY_POLICY,
+    HOST_TOOL_VALIDATION_POLICIES, TOOL_DIAGNOSIS_POLICIES,
+    STAGED_SEARCH_HISTORY_POLICY, WORKSPACE_SEARCH_HISTORY_POLICY, foreground_source_validation,
     TOOL_SCHEMA_BOUND_RULES, TOOL_SCHEMA_FIELD_POLICIES, TOOL_SCHEMA_POLICIES,
     OUTPUT_LIMIT_REDRAFT_POLICIES, OUTPUT_LIMIT_REDRAFT_POLICY,
     CONTEXTUAL_READ_CYCLE_POLICIES, FAILURE_CYCLE_POLICIES, MIXED_TOOL_FAILURE_POLICIES, ORDERED_READ_CYCLE_POLICY,
@@ -448,6 +448,8 @@ def request_fingerprint(request, runtime, options):
     reserves = options.get("context_reserves")
     route = options.get("route_options") or {}
     response_format = route.get("response_format")
+    staged = options.get("required_staged_tool_result_projections") or ()
+    call_ids = {message.id: message.tool_call_id for message in options.get("extra_messages") or ()} if staged else {}
     return contract_digest({
         "request": request, "runtime": runtime, "guidance": options.get("request_guidance"),
         "extras": [m.model_dump(mode="json", exclude={"id", "timestamp", "session_id", "tokens"})
@@ -462,6 +464,8 @@ def request_fingerprint(request, runtime, options):
            if active is not None else {}),
         **({"tool_result_projections": [[item.message_id, item.source_digest, item.text] for item in projections]}
            if (projections := options.get("tool_result_projections")) else {}),
+        **({"required_staged_tool_result_projections": [[call_ids[item.message_id], item.text] for item in staged]}
+           if staged else {}),
     })
 
 
@@ -1190,12 +1194,17 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid whole-file source history policy")
             if "search_source_history" in body and (
                 body["search_source_history"] is not True or self.stream_category != "coding" or version == 1
-                or body.get("host_tool_validation") != WORKSPACE_SEARCH_HISTORY_POLICY
+                or body.get("host_tool_validation") not in (WORKSPACE_SEARCH_HISTORY_POLICY, STAGED_SEARCH_HISTORY_POLICY)
                 or (body.get("retire_recent_sources") is not True and not (
                     body.get("interactive_compaction") or body.get("headless_compaction") or {}
                 ).get("retire_stale_sources"))
             ):
                 raise ValueError("Invalid workspace search history policy")
+            if ("staged_search_source_history" in body or body.get("host_tool_validation") == STAGED_SEARCH_HISTORY_POLICY) and (
+                body.get("staged_search_source_history") is not True or body.get("search_source_history") is not True
+                or body.get("host_tool_validation") != STAGED_SEARCH_HISTORY_POLICY
+            ):
+                raise ValueError("Invalid staged workspace search policy")
             if structured_interactive or version in STRUCTURED_CODING_VERSIONS.values():
                 self.response_schema = ResponseSchema.from_record(body.get("response_schema"))
             elif "response_schema" in body:
@@ -1928,6 +1937,18 @@ class CodingReceipts(JournalWriter):
                 if (self.opened.get("retire_recent_sources") is not True or not body.get("replay_pin")
                         or not valid_recent_source_retirement(body["recent_source_retirement"], reads, edits)):
                     raise ValueError("Invalid recent source retirement receipt")
+            if "staged_source_retirement" in body:
+                from wairu.sessions.search_source_retirement import native_workspace_search
+                from wairu.sessions.swarm_source_retirement import coding_source_revisions, valid_recent_source_retirement
+
+                same_round = {self.result_sequences[key]: row for key, row in self.results.items() if row["step"] == step - 1}
+                reads = {sequence for sequence, row in same_round.items() if native_workspace_search(row)}
+                edits = {sequence for _, sequence in coding_source_revisions(self, step).values() if sequence in same_round}
+                proof = body["staged_source_retirement"]
+                if (self.opened.get("staged_search_source_history") is not True or not body.get("replay_pin")
+                        or not valid_recent_source_retirement(proof, reads, edits)
+                        or max(proof["read_results"]) >= max(proof["edit_results"])):
+                    raise ValueError("Invalid staged source retirement receipt")
             if "handoff_feedback_reuse" in body:
                 from wairu.sessions.swarm_feedback_reuse import feedback_reuse_version, valid_feedback_reuse
                 from wairu.sessions.worktree_read_context import native_numbered_pages
@@ -4081,8 +4102,7 @@ class CodingReceipts(JournalWriter):
         await self.add(
             "turn.opened", "", version=version,
             repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
-            host_tool_validation=(WORKSPACE_SEARCH_HISTORY_POLICY if body.get("search_source_history")
-                                  else HOST_TOOL_VALIDATION_POLICY),
+            host_tool_validation=foreground_source_validation(body),
             **({"output_limit_redraft": OUTPUT_LIMIT_REDRAFT_POLICY}
                if "plan_policy" not in body and "response_schema" not in body else {}),
             parent_session=self.parent, before_insert=require_idle,
