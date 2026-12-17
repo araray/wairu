@@ -2188,14 +2188,18 @@ def test_pooled_coding_recovers_the_actual_member_charge_before_an_edit(tmp_path
         result = cli(*resume)
         assert result["pool"] == "review" and result["response"] == "Updated the fixture."
         assert source.read_text() == harness.updated
+        expected_models = ["deepseek-chat", "moonshot-v1-8k", "moonshot-v1-8k"]
         if cut == "before-save":
-            assert calls[:2] == calls[2:4]
+            expected_models.append("moonshot-v1-8k")
+            assert calls[1] == calls[2]
+        assert [call["model"] for call in calls] == expected_models
         settled = cli("turn", "show", turn["id"])["settled_spend_attempts"]
         ledger = cli("budget", "show", budget, "--attempts")
         assert ledger["attempts"][:2] == [first, winner]
+        assert ledger["held"] == balance["held"]
         assert len(ledger["attempts"]) == len(calls)
         if cut == "after-save":
-            assert settled[0] == winner["id"] and len(calls) == 4
+            assert settled[0] == winner["id"]
         else:
             assert settled[0] != winner["id"]
         sends = len(calls)

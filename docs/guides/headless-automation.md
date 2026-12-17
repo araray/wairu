@@ -140,6 +140,10 @@ its original pool, member destinations, tariffs, routing policy and
 budget even if the profile's default provider, model or engine changes.
 Resume checks the recorded pool before sending more work. If its
 members or their settings changed, restore the original pool settings.
+If a member was rate-limited, Wairu keeps it out of eligible routes
+until the original cooldown expires. The corresponding spending hold
+remains visible in the budget. See the recorded cooldown with
+`wairu turn show TURN_ID --events`.
 
 Add `--engine darwin` to the command above to cover the recorded parent
 cycle on a direct card-priced native route. The parent stores a verified
