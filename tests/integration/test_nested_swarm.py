@@ -62,6 +62,10 @@ async def stop_after_receipt(marker='nested-cut-recorded'):
 
 async def pause(self, command, kind, body, **kwargs):
     global competing
+    if cut in {'retained', 'retained-stopped'} and kind == 'member.result' and body['result']['ok']:
+        [opening] = self.journal.events(self.workspace, 'swarm', self.id, limit=1)
+        if opening['body'].get('parent_effect', {}).get('root_batch') and opening['body']['items'] == ['leaf']:
+            await stop_after_receipt()
     if cut == 'race' and kind == 'batch.opened' and body.get('parent_effect', {}).get('root_batch'):
         competing += 1
         if competing == 2:
@@ -380,7 +384,8 @@ class NestedScript:
 
 @pytest.mark.parametrize(
     ("cut", "depth", "retry_cut"),
-    [("sealed", None, None), ("undispatched", None, None), ("sent", None, None), ("stop", None, None),
+    [("sealed", None, None), ("retained", None, None), ("retained", 3, None), ("retained-stopped", 3, None),
+     ("undispatched", None, None), ("sent", None, None), ("stop", None, None),
      ("sent", 3, None), ("stop", 3, None), ("race", 1, None),
      ("sent", 3, "admitted"), ("sent", 3, "prepared"), ("sent", 3, "sent"), ("compacted", 2, None),
      ("ancestor_stopped", 2, None), ("peer_compacted", 2, None), ("owner_wake", 2, None)],
@@ -492,7 +497,8 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 assert current["wake_ancestry"] == final["wake_ancestry"]
 
         with Peer([sys.executable, "-c", PAUSE_CHILD, *launch, "--record-turns", "--session", "owner"],
-                  {**env, "WAIRU_FIXTURE_NESTED_CUT": cut}, workspace, 65 if cut in {"owner_wake", "sealed"} else 40,
+                  {**env, "WAIRU_FIXTURE_NESTED_CUT": cut}, workspace,
+                  65 if cut in {"owner_wake", "sealed", "retained", "retained-stopped"} else 40,
                   tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             if depth == 3 and cut == "sent":
@@ -600,6 +606,33 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
         report = inspect_swarm_timeline(journal, str(workspace), nested["id"])
         original = cli("swarm", "status", nested["id"])
         assert original["budget_id"] == budget and report["parent"]["root_batch"] == root["id"]
+        if cut in {"retained", "retained-stopped"}:
+            from wairu.sessions.swarm_recovery_view import format_swarm_recovery
+            from wairu.sessions.swarm_tree import format_swarm_tree
+
+            assert original["state"] == "open" and original["members"][0]["retained_completion"]
+            assert "result" not in original["members"][0] and script.child_sends == 2
+            tree = cli("swarm", "tree", nested["id"])
+            assert tree["nodes"][-1]["retained_members"] == [1]
+            assert "Saved results awaiting publication · member 1" in format_swarm_tree(tree)
+            recovery = cli("swarm", "recovery", nested["id"])
+            assert not recovery["choices"] and recovery["delegated_by"]["root_batch"] == root["id"]
+            assert f"wairu swarm recovery {root['id']} --text" in format_swarm_recovery(recovery)
+            with journal.transaction() as db:
+                [saved] = db.execute("SELECT payload FROM swarm_completed_members WHERE batch=?", (nested["id"],))
+                exact_result = json.loads(saved["payload"])["result"]
+            if cut == "retained-stopped":
+                from wairu.sessions.swarm_control import StopBeforeDispatch
+                from wairu.sessions.swarm_receipts import SwarmReceipts
+
+                [opening] = journal.events(str(workspace), "swarm", nested["id"], limit=1)
+                cli("swarm", "stop", root["id"], "--member", "1", "--generation", "1")
+                receipt = SwarmReceipts(journal, str(workspace), "owner", nested["id"])
+                with pytest.raises(StopBeforeDispatch):
+                    asyncio.run(receipt.reconcile_parent(opening["body"]["parent_effect"]))
+                assert cli("swarm", "status", nested["id"]) == original and script.child_sends == 2
+                return
+            sample.write_text("Changed sample content.\n")
         chain = [root, *reversed(intermediate), nested]
         if script.compacts:
             openings = [
@@ -706,7 +739,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             [summary_charge] = cli("budget", "show", summary_budget, "--attempts")["attempts"]
             assert summary_charge["state"] == "settled"
             sample.write_text("Changed sample content.\n")
-        else:
+        elif cut != "retained":
             assert script.child_sends == int(cut == "sent")
         [turn] = journal.streams(str(workspace), "coding", limit=1)
         generation = 1
@@ -784,6 +817,11 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
         assert child["members"][0]["result"]["summary"] == "Leaf confirmed original sample."
         if cut == "sealed":
             assert child == original and settled == report
+        elif cut == "retained":
+            assert child["generation"] == 1 and child["members"][0]["result"] == exact_result
+            [publication] = [row for row in settled["batch_events"] if "retained_completion" in row]
+            assert publication["retained_completion"]["settled_from"] == original["through_seq"]
+            assert publication["member"] == 1 and publication["generation"] == 1
         elif cut == "undispatched":
             assert child["generation"] == 2
             assert sum(row["kind"] == "attempt.undispatched_retry" for row in settled["worker_events"]) == 1

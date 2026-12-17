@@ -8,7 +8,9 @@ from collections import defaultdict
 from pathlib import Path
 
 from wairu.sessions.journal import default_journal
+from wairu.sessions.swarm_completed_members import retained_member_positions_in
 from wairu.sessions.swarm_continuations import continuation_records
+from wairu.sessions.swarm_control import member_stops_in
 from wairu.sessions.swarm_nested import (
     _batch_manifest,
     nested_parent_start,
@@ -33,10 +35,19 @@ def _batch_node(db, receipt, manifest, parent):
     count = len(manifest["items"])
     events, _ = _batch_timeline(rows, manifest, receipt.id)
     last = next(row for row in reversed(events) if row["kind"] in ("batch.opened", "batch.resumed", "batch.closed"))
+    state = last.get("outcome", "open")
+    generation, cursor = last["generation"], events[-1]["sequence"]
+    retained = []
+    if state == "open":
+        saved = retained_member_positions_in(db, receipt.id, generation, cursor)
+        if saved:
+            stops = member_stops_in(db, receipt.workspace, receipt.id)
+            retained = sorted(ordinal for ordinal in saved if (generation, ordinal) not in stops)
     return {
-        "batch_id": receipt.id, "generation": last["generation"], "state": last.get("outcome", "open"),
-        "member_count": count, "through_sequence": events[-1]["sequence"], "parent": parent,
+        "batch_id": receipt.id, "generation": generation, "state": state,
+        "member_count": count, "through_sequence": cursor, "parent": parent,
         "depth": (parent.get("depth", 1) if parent else 0),
+        **({"retained_members": retained} if retained else {}),
     }
 
 
@@ -209,6 +220,9 @@ def format_swarm_tree_row(report, node):
         f"  Batch {node['batch_id']}",
         f"  {count} {'reviewer' if count == 1 else 'reviewers'} · journal through #{node['through_sequence']}",
     ]
+    if retained := node.get("retained_members"):
+        members = ", ".join(map(str, retained))
+        lines.append(f"  Saved results awaiting publication · {'member' if len(retained) == 1 else 'members'} {members}")
     if parent := node["parent"]:
         lines.extend((
             f"  Parent {parent.get('parent_batch', parent['root_batch'])} · member {parent['member']}",

@@ -2189,8 +2189,11 @@ reviewer depth and leave the fresh reviewer count unchanged. Browse older wakes
 with `--before SEQUENCE` or **Older peer wakes** in AVUI. The timeline for
 each batch shows the originating worker and exact tool receipt.
 Recover an interrupted child through the original root reviewer with
-`/swarm recover ROOT --generation G --member N`. Inspect an unconfirmed child
-request before authorizing the root retry with `--retry-unknown`.
+`/swarm recover ROOT --generation G --member N`. The tree shows finished
+reviewers whose results are saved but still awaiting publication. A root
+retry reuses those results in their original child generation. Inspect an
+unconfirmed child request before authorizing the root retry with
+`--retry-unknown`.
 
 <a id="run-exact-swarm-assignments-from-a-file"></a>
 

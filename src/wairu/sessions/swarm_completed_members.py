@@ -33,8 +33,10 @@ def keeps_member_completions(manifest):
         return bool(operator and not operator.get("tower"))
     if operator or not isinstance(parent, dict):
         return False
-    return is_foreground_swarm_effect(parent) or (
-        isinstance(parent.get("workflow"), str) and isinstance(parent.get("review"), dict)
+    return (
+        is_foreground_swarm_effect(parent)
+        or (isinstance(parent.get("workflow"), str) and isinstance(parent.get("review"), dict))
+        or (isinstance(parent.get("root_batch"), str) and isinstance(parent.get("turn"), str))
     )
 
 

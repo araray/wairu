@@ -577,16 +577,19 @@ class SwarmReceipts(JournalWriter):
 
     async def seal_recovered_parent(self, effect, result) -> None:
         # A previous coordinator can have closed the generation without a parent result.
+        state = "completed" if result["ok"] else "partial"
+
         def verify(db):
             require_parent_effect(db, self, effect)
             opened = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
             if json.loads(opened["body"]).get("member_memory") and result != owner_swarm_feedback(result):
                 raise ValueError("The parent result exposes an owner-only Swarm.")
+            close_member_completions_in(db, self, state)
             supersede_queued_retries(db, self.id)
 
         event = {
             "generation": self.generation,
-            "state": "completed" if result["ok"] else "partial",
+            "state": state,
             "coding_result": result,
         }
         sequence = await super().record(f"{self.generation}:parent-seal", "batch.closed", event, before_insert=verify)
