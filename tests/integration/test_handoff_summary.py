@@ -188,6 +188,12 @@ def test_attached_summary_retires_verified_citations_across_recorded_turns(route
     assert observed_summaries[-1] == observed_summaries[-2] != original_handoff
     if not interrupt:
         assert observed_summaries[0] == original_handoff
+    if reader == "numbered" and not interrupt:
+        # The latest approved edit still points to the newer revision.
+        phase = "external_restored"
+        board.write_text(old + "\n")
+        run_turn("Use the editor's restored rule.")
+        board.write_text(new + "\n")
     phase = "restore"
     run_turn(restore, "y")
     phase = "reread"
@@ -294,6 +300,18 @@ def test_attached_summary_retires_verified_citations_across_recorded_turns(route
         assert observed_summaries[-1] == original_handoff
         phase = "external"
         run_turn("Review the edit again in a new turn.")
+    elif reader == "numbered":
+        config.write_text(config.read_text().replace(
+            'summary_route="deepseek:deepseek-fixture"',
+            'summary_route="deepseek:deepseek-fixture"\nsummary_live_max_bytes=0',
+        ))
+        board.write_text(new + "\n")
+        run_turn("Continue using the approved-edits-only policy.")
+        turn_id = _command([*scope, "turn", "list"])[0]["id"]
+        legacy = CodingReceipts(journal, str(root), turn_id, parent="owner")
+        legacy.load()
+        assert legacy.opened["host_tool_validation"] == 36
+        assert "summary_source_snapshot" not in legacy.provider_attempt
 
 
 @pytest.mark.parametrize(
