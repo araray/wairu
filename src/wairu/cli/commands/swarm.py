@@ -10,6 +10,7 @@ from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
 from time import sleep
+from types import SimpleNamespace
 from typing import Annotated
 
 import typer
@@ -631,7 +632,11 @@ def resume_swarm(
     trace_http_bodies: _WorkerTraceBodies = None,
 ) -> None:
     """Recover a manifest-submitted batch from its saved route, role and reader scope."""
-    from wairu.credentials import compatible_provider_needs_key
+    from wairu.credentials import (
+        compatible_provider_needs_key,
+        first_missing_provider_credential,
+        format_missing_provider_credential,
+    )
     from wairu.sessions.swarm_receipts import operator_settlement_state, settle_operator_swarm
     from wairu.sessions.swarm_retry import fresh_worker_selection, retry_candidate, select_retry_members
     from wairu.sessions.swarm_index import reviewed_index
@@ -723,7 +728,14 @@ def resume_swarm(
                 if deferred:
                     if exact_selection or len(deferred) == len(ordinals):
                         unavailable = ", ".join(f"worker {row['ordinal']} ({row['instance']})" for row in deferred)
-                        raise ValueError(f"Restore the approved provider for {unavailable} before retrying this selection.")
+                        detail = f"Restore the approved provider for {unavailable} before retrying this selection."
+                        requirement = await asyncio.to_thread(
+                            first_missing_provider_credential, SimpleNamespace(_llmcore=client),
+                            [row["instance"] for row in deferred], config=client.config,
+                        )
+                        if requirement:
+                            detail += f" {format_missing_provider_credential(requirement)}"
+                        raise ValueError(detail)
                     blocked = {row["ordinal"] for row in deferred}
                     attempted = [ordinal for ordinal in ordinals if ordinal not in blocked]
             result = await swarm.resume(batch, generation=generation, members=attempted,
