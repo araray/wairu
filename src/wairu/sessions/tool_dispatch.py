@@ -2605,6 +2605,7 @@ class ToolDispatcher:
         keep_coding_journal_open: bool = True,
         tool_schema_budget: int = 0,
         tool_schema_eager: frozenset[str] | None = None,
+        tool_search_exact_names: bool = False,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
         tool_limit_synthesis: bool = False,
         recorder: Optional["TraceRecorder"] = None,
@@ -2647,6 +2648,7 @@ class ToolDispatcher:
         self.coding_loop = coding_loop
         self.tool_schema_budget = tool_schema_budget
         self.tool_schema_eager = tool_schema_eager
+        self.tool_search_exact_names = tool_search_exact_names
         self.max_tool_rounds = max_tool_rounds
         self._tool_limit_synthesis = tool_limit_synthesis
         self._recorder = recorder
@@ -3436,15 +3438,15 @@ class ToolDispatcher:
             ]
         return []
 
-    def _deferred_catalog(self, entries, max_tool_rounds, *, schema_budget=0, schema_eager=None):
+    def _deferred_catalog(self, entries, max_tool_rounds, *, schema_budget=0, schema_eager=None, exact_names=False):
         deferred, budget_error = self._plan_deferred_catalog(
-            entries, max_tool_rounds, schema_budget=schema_budget, schema_eager=schema_eager,
+            entries, max_tool_rounds, schema_budget=schema_budget, schema_eager=schema_eager, exact_names=exact_names,
         )
         if budget_error:
             raise budget_error
         return deferred
 
-    def _plan_deferred_catalog(self, entries, max_tool_rounds, *, schema_budget, schema_eager=None):
+    def _plan_deferred_catalog(self, entries, max_tool_rounds, *, schema_budget, schema_eager=None, exact_names=False):
         """Build a catalog for contract matching and report an eager schema overflow."""
         if max_tool_rounds == 0:
             return None, None
@@ -3465,7 +3467,7 @@ class ToolDispatcher:
         def fits(names):
             return estimate_tool_schema_tokens([*eager, *(available[name] for name in names)], counter=counter) <= schema_budget
 
-        deferred = DeferredTools(candidates, self._is_tool_allowed, fits=fits) if candidates else None
+        deferred = DeferredTools(candidates, self._is_tool_allowed, fits=fits, exact_names=exact_names) if candidates else None
         if deferred:
             eager.extend(convert_tools_to_llmcore([deferred.definition()]))
         floor = estimate_tool_schema_tokens(eager, counter=counter)
@@ -3548,8 +3550,10 @@ class ToolDispatcher:
             # A pinned schema budget preserves the user's budgeted catalog:
             # only the implicitly added local range reader is dropped here.
             entries = [(td, source) for td, source in entries if not _implicit_builtin_range_reader(td)]
-        deferred = self._deferred_catalog(entries, max_tool_rounds=self.max_tool_rounds,
-                                          schema_budget=schema_budget, schema_eager=self.tool_schema_eager)
+        deferred = self._deferred_catalog(
+            entries, self.max_tool_rounds, schema_budget=schema_budget, schema_eager=self.tool_schema_eager,
+            exact_names=self.tool_search_exact_names,
+        )
         definitions = ([td for td, _ in entries if td is plan_tool or self._tool_is_advertisable(td)]
                        if self.max_tool_rounds else [])
         if deferred:
@@ -4169,13 +4173,16 @@ class ToolDispatcher:
         )
         schema_eager = receipts.opened.get("tool_schema_eager") if receipts else self.tool_schema_eager
         schema_eager = frozenset(schema_eager) if schema_budget and schema_eager is not None else None
+        exact_names = bool(schema_budget) and (
+            receipts.opened.get("tool_search_exact_names", False) if receipts else self.tool_search_exact_names
+        )
         if schema_budget and schema_eager is None:
             # A pinned schema budget preserves the user's budgeted catalog:
             # only the implicitly added local range reader is dropped here.
             tool_entries = [(td, source) for td, source in tool_entries if not _implicit_builtin_range_reader(td)]
         advertised = [td for td, _src in tool_entries if self._tool_is_advertisable(td) or td is plan_tool]
         deferred, opening_budget_error = self._plan_deferred_catalog(
-            tool_entries, max_tool_rounds, schema_budget=schema_budget, schema_eager=schema_eager,
+            tool_entries, max_tool_rounds, schema_budget=schema_budget, schema_eager=schema_eager, exact_names=exact_names,
         )
         if opening_budget_error and not expected_runtime:
             raise opening_budget_error
@@ -4337,7 +4344,9 @@ class ToolDispatcher:
             if route_options:
                 runtime["manual_route"] = route_options
             if deferred:
-                runtime["deferred_tools"] = {"version": 2 if schema_budget else 1, "names": sorted(deferred.definitions)}
+                runtime["deferred_tools"] = {
+                    "version": 3 if exact_names else (2 if schema_budget else 1), "names": sorted(deferred.definitions),
+                }
             if schema_budget:
                 runtime["tool_schema_budget"] = schema_budget
             if schema_eager is not None:
@@ -4440,6 +4449,7 @@ class ToolDispatcher:
                             deferred = self._deferred_catalog(
                                 [(td, sources[td.name]) for td in prior if td is not search],
                                 max_tool_rounds, schema_budget=schema_budget, schema_eager=schema_eager,
+                                exact_names=exact_names,
                             )
                             actual_hidden = set(deferred.definitions) if deferred else set()
                             if actual_hidden != hidden:

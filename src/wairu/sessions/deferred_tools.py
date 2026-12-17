@@ -7,6 +7,8 @@ from wairu.plugins.base import ToolDefinition
 
 FIND_TOOLS = "find_tools"
 EAGER_TOOL_SCHEMA_TURN_VERSION = 57
+EXACT_TOOL_SEARCH_TURN_VERSION = 58
+TOOL_SCHEMA_TURN_VERSIONS = (EAGER_TOOL_SCHEMA_TURN_VERSION, EXACT_TOOL_SEARCH_TURN_VERSION)
 REQUEST_TOOL_COMPACTION = "request.tool_schemas_compacted"
 FEEDBACK_TOOL_COMPACTION = "feedback.tool_schemas_compacted"
 TOOL_COMPACTION_EVENTS = frozenset({REQUEST_TOOL_COMPACTION, FEEDBACK_TOOL_COMPACTION})
@@ -29,7 +31,7 @@ def tool_schema_budget_from_config(section: object, *, override: int | None = No
     return budget
 
 
-def valid_eager_tools(names: object) -> bool:
+def valid_tool_names(names: object) -> bool:
     return (isinstance(names, list) and all(isinstance(name, str) and _TOOL_NAME.fullmatch(name) for name in names)
             and len(set(names)) == len(names))
 
@@ -38,9 +40,16 @@ def eager_tools_from_config(section: dict) -> frozenset[str] | None:
     if "tool_schema_eager" not in section:
         return None
     names = section["tool_schema_eager"]
-    if not valid_eager_tools(names):
+    if not valid_tool_names(names):
         raise ValueError("wairu.protocol.tool_schema_eager must be a list of distinct tool names")
     return frozenset(names)
+
+
+def exact_tool_search_from_config(section: object) -> bool:
+    enabled = section.get("tool_search_exact_names", False) if isinstance(section, dict) else False
+    if type(enabled) is not bool:
+        raise ValueError("wairu.protocol.tool_search_exact_names must be a boolean")
+    return enabled
 
 
 def compact_tool_annotations_from_config(section: object) -> bool:
@@ -74,12 +83,13 @@ def compact_tool_descriptions(tools):
 class DeferredTools:
     def __init__(
         self, definitions: list[ToolDefinition], allowed: Callable[[str], bool], *,
-        fits: Callable[[list[str]], bool] | None = None,
+        fits: Callable[[list[str]], bool] | None = None, exact_names: bool = False,
     ):
         self.definitions = {definition.name: definition for definition in definitions}
         self._active: list[str] = []
         self._allowed = allowed
         self._fits = fits
+        self._exact_names = exact_names
         self._index = {}
         for definition in definitions:
             description = " ".join(definition.description[:1024].split())
@@ -90,27 +100,54 @@ class DeferredTools:
             )
 
     def definition(self) -> ToolDefinition:
+        description = (
+            "Search additional tools by capability or exact name. Matching schemas become callable on the next "
+            "step. The result lists active names and names that exceed the schema budget."
+            if self._fits else
+            "Search deferred MCP tools by capability (e.g. 'search documents') or exact tool name. "
+            "Matching schemas become callable on the next step. Search again to reload older matches."
+        )
+        parameters = {
+            "type": "object",
+            "properties": {"query": {"type": "string", "minLength": 1, "maxLength": _QUERY_LIMIT}},
+            "required": ["query"],
+            "additionalProperties": False,
+        }
+        if self._exact_names:
+            description = (
+                "Use names to load exact tool names together, or query to search by capability. "
+                "Supply only one argument. Selected schemas become callable on the next step. "
+                "The result lists active, over-budget and unavailable names."
+            )
+            parameters.pop("required")
+            parameters["properties"]["names"] = {
+                "type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128},
+                "minItems": 1, "maxItems": _RESULT_LIMIT, "uniqueItems": True,
+            }
         return ToolDefinition(
             name=FIND_TOOLS,
-            description=(
-                "Search additional tools by capability or exact name. Matching schemas become callable on the next "
-                "step. The result lists active names and names that exceed the schema budget."
-                if self._fits else
-                "Search deferred MCP tools by capability (e.g. 'search documents') or exact tool name. "
-                "Matching schemas become callable on the next step. Search again to reload older matches."
-            ),
-            parameters={
-                "type": "object",
-                "properties": {"query": {"type": "string", "minLength": 1, "maxLength": _QUERY_LIMIT}},
-                "required": ["query"],
-                "additionalProperties": False,
-            },
+            description=description,
+            parameters=parameters,
             handler=self.search,
             idempotent=True,
             exclusive=True,
         )
 
-    async def search(self, query: str) -> dict:
+    async def search(self, query: str | None = None, names: list[str] | None = None) -> dict:
+        if names is not None:
+            if not self._exact_names or query is not None:
+                raise ValueError("Use either query or the enabled exact names selector")
+            if not valid_tool_names(names) or not 1 <= len(names) <= _RESULT_LIMIT:
+                raise ValueError(f"Use one to {_RESULT_LIMIT} distinct exact tool names")
+            matches, unavailable = [], []
+            for name in names:
+                if name in self._index and self._allowed(name):
+                    matches.append((name, self._index[name][2]))
+                else:
+                    unavailable.append(name)
+            return {**self._select(matches), "unavailable": unavailable}
+        if query is None:
+            raise ValueError("Provide a tool discovery query or enabled exact names")
         query = query.strip().casefold()
         terms = frozenset(_WORDS.findall(query))
         matches = []

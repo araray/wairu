@@ -5,7 +5,7 @@ import pytest
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.approval_policy import build_approval_callback
 from wairu.sessions.deferred_tools import (
-    DeferredTools, compact_tool_annotations_from_config, compact_tool_descriptions,
+    DeferredTools, compact_tool_annotations_from_config, compact_tool_descriptions, exact_tool_search_from_config,
 )
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
@@ -80,3 +80,46 @@ async def test_headless_tool_discovery_cannot_restore_a_tool_without_approval():
     assert "write_example" not in deferred.definitions
     assert "write_example" not in {row["name"] for row in (await deferred.search("write_example"))["matches"]}
     assert [row["name"] for row in (await deferred.search("inspect_example"))["matches"]] == ["inspect_example"]
+
+
+async def test_exact_name_batch_respects_order_budget_and_grants():
+    async def handle():
+        return {}
+
+    sizes = {"read_saved_text": 1, "read_file": 2, "read_file_lines": 2, "patch_file": 1, "blocked": 1}
+    definitions = [ToolDefinition(name, "Read a file or modify a file.", {}, handle) for name in sizes]
+    allowed = set(sizes) - {"blocked"}
+
+    def fits(names):
+        return sum(sizes[name] for name in names) <= 3
+
+    catalog = DeferredTools(definitions, allowed.__contains__, fits=fits, exact_names=True)
+    assert (await catalog.search(query="read_file"))["active"] == ["read_file"]
+    result = await catalog.search(names=["read_file_lines", "patch_file", "read_file", "blocked", "unknown"])
+    assert result["active"] == ["read_file_lines", "patch_file"]
+    assert [row["name"] for row in result["matches"]] == result["active"]
+    assert result["over_budget"] == ["read_file"]
+    assert result["unavailable"] == ["blocked", "unknown"]
+    assert catalog.active_definitions() == []
+    restored = DeferredTools(definitions, allowed.__contains__, fits=fits, exact_names=True)
+    assert restored.observe([{"tool_name": "find_tools", "success": True, "result": result}])
+    assert [tool.name for tool in restored.active_definitions()] == result["active"]
+    allowed.remove("patch_file")
+    assert [tool.name for tool in restored.active_definitions()] == ["read_file_lines"]
+
+    for names in ([], ["read_file"] * 2, [str(index) for index in range(6)], ["read file"]):
+        with pytest.raises(ValueError, match="distinct exact tool names"):
+            await catalog.search(names=names)
+    with pytest.raises(ValueError, match="either query"):
+        await catalog.search(query="read_file", names=["read_file"])
+    with pytest.raises(ValueError, match="Provide a tool discovery query"):
+        await catalog.search()
+    legacy = DeferredTools(definitions, allowed.__contains__, fits=fits)
+    assert legacy.definition().parameters["required"] == ["query"]
+    with pytest.raises(ValueError, match="enabled exact names"):
+        await legacy.search(names=["read_file"])
+
+    assert exact_tool_search_from_config({}) is False
+    assert exact_tool_search_from_config({"tool_search_exact_names": True}) is True
+    with pytest.raises(ValueError, match="must be a boolean"):
+        exact_tool_search_from_config({"tool_search_exact_names": "true"})

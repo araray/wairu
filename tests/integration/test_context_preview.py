@@ -484,8 +484,10 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             history = json.dumps(messages)
             if fixture.TITLE in history and not request.get("tools"):
                 return "Context preview fixture"
-            names = {tool["function"]["name"] for tool in request["tools"]}
+            catalog = {tool["function"]["name"]: tool["function"] for tool in request["tools"]}
+            names = set(catalog)
             assert {"read_file_lines", "find_tools"} <= names and "demo__record_message" not in names
+            assert ("names" in catalog["find_tools"]["parameters"]["properties"]) is custom_eager
             if custom_eager:
                 assert names == {"read_file_lines", "find_tools"}
             assert ("web_search" in names) == (schema_budget == 0)
@@ -518,7 +520,7 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             if schema_budget:
                 config.write("tool_schema_budget=10\n")
             if custom_eager:
-                config.write('tool_schema_eager=["read_file_lines"]\n')
+                config.write('tool_schema_eager=["read_file_lines"]\ntool_search_exact_names=true\n')
             if offload_file:
                 config.write("offload_file_feedback=true\n")
             config.write('\n[wairu.compaction]\nauto="literal"\n')
@@ -606,6 +608,7 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             assert [json.loads(body).get("tool_schema_budget", 0) for (body,) in openings] == [schema_budget] * 2
             if custom_eager:
                 assert [json.loads(body)["tool_schema_eager"] for (body,) in openings] == [["read_file_lines"]] * 2
+                assert all(json.loads(body)["tool_search_exact_names"] is True for (body,) in openings)
             expected_policy = COMPACT_FILE_FEEDBACK_POLICY if offload_file else False
             assert [json.loads(body).get("offload_file_feedback", False) for (body,) in openings] == [expected_policy] * 2
             assert db.execute("SELECT count(*) FROM events WHERE kind='feedback.offloaded'").fetchone() == (int(offload_file),)
@@ -613,13 +616,14 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
         assert not calls.exists() and not script.failures
 
 
-@pytest.mark.parametrize(("historic_terminal", "custom_eager"), [
-    pytest.param(False, False, id="current-catalog"),
-    pytest.param(True, False, id="before-terminal-tools"),
-    pytest.param(False, True, id="custom-initial-tools"),
+@pytest.mark.parametrize(("historic_terminal", "custom_eager", "exact_batch"), [
+    pytest.param(False, False, False, id="current-catalog"),
+    pytest.param(True, False, False, id="before-terminal-tools"),
+    pytest.param(False, True, False, id="custom-initial-tools"),
+    pytest.param(False, True, True, id="exact-name-batch"),
 ])
 def test_tool_schema_budget_defers_native_tools_and_restores_their_selection(tmp_path, monkeypatch, historic_terminal,
-                                                                         custom_eager):
+                                                                         custom_eager, exact_batch):
     if historic_terminal and os.name != "posix":
         pytest.skip("The native terminal catalog requires POSIX")
     pytest.importorskip("openai")
@@ -636,6 +640,7 @@ def test_tool_schema_budget_defers_native_tools_and_restores_their_selection(tmp
     evidence = "Unique text from a real file read."
     (workspace / "evidence.txt").write_text(evidence + "\n")
     budget = 1000 if custom_eager else 3072
+    selected = ["read_file", "glob"] if exact_batch else ["read_file"]
 
     class Script:
         def __init__(self):
@@ -651,17 +656,20 @@ def test_tool_schema_budget_defers_native_tools_and_restores_their_selection(tmp
             if "Answer without tools." in messages[-1]["content"]:
                 assert not tools
                 return "No tools needed."
-            names = {item["function"]["name"] for item in tools}
+            catalog = {item["function"]["name"]: item["function"] for item in tools}
+            names = set(catalog)
             size = estimate_tool_schema_tokens(tools, counter=EstimateCounter())
             self.sizes[self.mode].append(size)
             if custom_eager and self.mode == "compact":
-                assert {"read_file_lines", "find_tools"} <= names <= {"read_file_lines", "find_tools", "read_file"}
+                eager = {"read_file_lines", "find_tools"}
+                assert eager <= names <= eager | set(selected)
             else:
                 assert {"read_file_lines", "edit_file", "run_command"} <= names
             if historic_terminal and self.mode == "full":
                 assert "start_terminal" in names
             if self.mode == "compact":
                 assert size <= budget and "find_tools" in names
+                assert ("names" in catalog["find_tools"]["parameters"]["properties"]) is exact_batch
             if result := fixture.native_feedback(messages, "optional-read"):
                 assert evidence in result[-1][1]
                 if historic_terminal and self.mode == "compact":
@@ -678,10 +686,12 @@ def test_tool_schema_budget_defers_native_tools_and_restores_their_selection(tmp
             if self.mode == "compact":
                 search = fixture.native_feedback(messages, "discover")
                 if not search:
-                    assert "read_file" not in names
-                    return "discover", "find_tools", {"query": "read_file"}
+                    assert not names.intersection(selected)
+                    arguments = {"names": selected} if exact_batch else {"query": "read_file"}
+                    return "discover", "find_tools", arguments
                 result = json.loads(search[-1][1])
-                assert result["active"] == ["read_file"] and result["over_budget"] == []
+                assert result["active"] == selected and result["over_budget"] == []
+                assert set(selected) <= names
             assert "read_file" in names
             return "optional-read", "read_file", {"path": "evidence.txt"}
 
@@ -720,6 +730,8 @@ ProcessJobsPlugin.get_tools = older_tools
         launch = original + "tool_schema_budget=10\n"
         if custom_eager:
             launch += 'tool_schema_eager=["read_file_lines"]\n'
+        if exact_batch:
+            launch += 'tool_search_exact_names=true\n'
         allowed = "edit_file,run_command,start_terminal" if historic_terminal else "edit_file,run_command"
         args = ["--config", str(config), "--output-format", "json", "--provider", "deepseek", "--model", fixture.MODEL,
                 "--allowed-tools", allowed]
@@ -755,7 +767,9 @@ ProcessJobsPlugin.get_tools = older_tools
                 entry, ["--config", str(config), "turn", "show", match[1]], env, workspace, 45,
             )
             assert code == 0 and not timed_out, error.decode()
-            assert json.loads(output)["tool_schema_eager"] == ["read_file_lines"]
+            opening = json.loads(output)
+            assert opening["tool_schema_eager"] == ["read_file_lines"]
+            assert opening.get("tool_search_exact_names", False) is exact_batch
         print(f"Estimated schema tokens by request: {script.sizes}")
 
         previous = len(script.requests)

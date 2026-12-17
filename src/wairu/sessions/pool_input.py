@@ -1,6 +1,6 @@
 """Durable no-send evidence from guarded pool input checks."""
 
-from wairu.sessions.deferred_tools import EAGER_TOOL_SCHEMA_TURN_VERSION
+from wairu.sessions.deferred_tools import TOOL_SCHEMA_TURN_VERSIONS
 from wairu.sessions.journal import contract_digest
 
 CAPPED_CODING_POOL_TURN_VERSION = 53
@@ -10,7 +10,7 @@ MODEL_WINDOW_INPUT_LIMIT = "model-window"
 
 def coding_opening_profile_version(opening):
     version = opening.get("version")
-    return opening.get("tool_schema_profile_version") if version == EAGER_TOOL_SCHEMA_TURN_VERSION else version
+    return opening.get("tool_schema_profile_version") if version in TOOL_SCHEMA_TURN_VERSIONS else version
 
 
 def coding_opening_version(opening):

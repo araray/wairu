@@ -239,6 +239,8 @@ wairu run --tool-schema-budget 2800
 tool_schema_budget = 3072
 # Optional initial list for this profile
 # tool_schema_eager = ["read_file_lines", "recall_conversation"]
+# Optional batch lookup by exact names
+# tool_search_exact_names = true
 ```
 
 A positive budget enables dependent tool rounds. File reads, search, edits and
@@ -253,13 +255,19 @@ with discovery alone. The list applies when the budget is positive and
 there are at least two tool rounds. Existing tool permissions and
 MCP deferral settings still apply. `/tools all` shows each tool's exposure.
 
+Set `tool_search_exact_names = true` to let the model call `find_tools` with
+an ordered `names` list, such as `["read_file_lines", "patch_file"]`, when
+both tools are deferred. A request can contain up to five distinct names.
+Wairu loads permitted schemas in that order as the budget allows. Use `query`
+for discovery by capability. Each call accepts one selector.
+
 Use `/tools schema-budget` to see the ceiling and `/tools schema-budget 2800`
 to set it for new Lite turns in the current terminal. `0` restores the regular
 catalog and `default` restores the configured ceiling. Inspect the opening
 schema estimate with `/context PROMPT` or `--preview-context` in a headless
-launch. `wairu turn show TURN_ID` reports the recorded budget and any custom
-initial list. A resumed turn uses its original list, ceiling and
-`find_tools` selections.
+launch. `wairu turn show TURN_ID` reports the recorded budget, any custom
+initial list and whether exact-name lookup was enabled. A resumed turn uses
+its original catalog settings and `find_tools` selections.
 If Wairu recognizes an older catalog after an upgrade, the saved turn uses
 that catalog under the current tool grants and checks it against the recorded
 ceiling. Newly added tools are available to new turns.

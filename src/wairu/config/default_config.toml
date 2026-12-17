@@ -433,6 +433,8 @@ interactive_native_response_repair = false
 # tool_schema_budget = 2304
 # Optional initial tool names for that budget. Other permitted tools remain discoverable.
 # tool_schema_eager = ["list_dir", "read_file_lines", "recall_conversation"]
+# Allow find_tools to load several exact tool names in one call.
+# tool_search_exact_names = false
 
 # Shorten tool and parameter descriptions after a proved local context refusal.
 # Recorded Lite Swarm workers with an admitted opening context can shorten the

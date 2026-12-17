@@ -31,7 +31,8 @@ from wairu.sessions.coding_program_contract import (
 from wairu.sessions.context_observation import valid_context_observation
 from wairu.sessions.context_retry_evidence import counted_context_input, measured_native_context_excess, native_context_api
 from wairu.sessions.deferred_tools import (
-    EAGER_TOOL_SCHEMA_TURN_VERSION, REQUEST_TOOL_COMPACTION, TOOL_COMPACTION_EVENTS, valid_eager_tools,
+    EAGER_TOOL_SCHEMA_TURN_VERSION, EXACT_TOOL_SEARCH_TURN_VERSION, REQUEST_TOOL_COMPACTION,
+    TOOL_COMPACTION_EVENTS, TOOL_SCHEMA_TURN_VERSIONS, valid_tool_names,
 )
 from wairu.sessions.trace_context import context_pressure_fields
 from wairu.sessions.conversation_index import conversation_positions, pending_interactive_darwin_in
@@ -1439,13 +1440,21 @@ class CodingReceipts(JournalWriter):
                 or type(body["tool_schema_budget"]) is not int or body["tool_schema_budget"] <= 0
             ):
                 raise ValueError("Invalid recorded tool schema budget")
-            if body.get("version") == EAGER_TOOL_SCHEMA_TURN_VERSION:
-                eager = body.get("tool_schema_eager")
-                if not (self.stream_category == "coding" and body.get("tool_schema_budget")
-                        and valid_eager_tools(eager) and eager == sorted(eager)):
-                    raise ValueError("Invalid recorded initial tool schema selection")
+            schema_version = body.get("version")
+            if schema_version in TOOL_SCHEMA_TURN_VERSIONS:
+                if self.stream_category != "coding" or not body.get("tool_schema_budget"):
+                    raise ValueError("Recorded tool discovery requires a coding turn with a schema budget")
+                if schema_version == EAGER_TOOL_SCHEMA_TURN_VERSION or "tool_schema_eager" in body:
+                    eager = body.get("tool_schema_eager")
+                    if not valid_tool_names(eager) or eager != sorted(eager):
+                        raise ValueError("Invalid recorded initial tool schema selection")
             elif {"tool_schema_eager", "tool_schema_profile_version"} & body.keys():
                 raise ValueError("Unsupported recorded initial tool schema selection")
+            if schema_version == EXACT_TOOL_SEARCH_TURN_VERSION:
+                if body.get("tool_search_exact_names") is not True:
+                    raise ValueError("Invalid recorded exact tool discovery")
+            elif "tool_search_exact_names" in body:
+                raise ValueError("Unsupported recorded exact tool discovery")
             if "swarm_result_reader" in body and (
                 self.stream_category != "coding" or not body.get("parent_session")
                 or "plan_policy" in body or body["swarm_result_reader"] is not True
@@ -3896,9 +3905,13 @@ class CodingReceipts(JournalWriter):
                 self._lite_pool_refusal(body)
             elif kind == "attempt.pool_cooldown":
                 self._pool_cooldown(body)
-            if kind == "turn.opened" and "tool_schema_eager" in body and body["version"] != EAGER_TOOL_SCHEMA_TURN_VERSION:
-                body["tool_schema_profile_version"] = body["version"]
-                body["version"] = EAGER_TOOL_SCHEMA_TURN_VERSION
+            if kind == "turn.opened" and body["version"] not in TOOL_SCHEMA_TURN_VERSIONS:
+                if "tool_search_exact_names" in body:
+                    body["tool_schema_profile_version"] = body["version"]
+                    body["version"] = EXACT_TOOL_SEARCH_TURN_VERSION
+                elif "tool_schema_eager" in body:
+                    body["tool_schema_profile_version"] = body["version"]
+                    body["version"] = EAGER_TOOL_SCHEMA_TURN_VERSION
         native_input_refusal = (
             kind == "attempt.context_rejected" and "input_limit" in body.get("rejection", {})
             and (self.category == "coding" or (self.category == "swarm-turn" and self.worker.engine is None))
@@ -5646,6 +5659,7 @@ class CodingReceipts(JournalWriter):
             **({"tool_round_limit_reached": limit_reached} if limit_reached is not None else {}),
             **({"tool_schema_budget": self.opened["tool_schema_budget"]} if "tool_schema_budget" in self.opened else {}),
             **({"tool_schema_eager": self.opened["tool_schema_eager"]} if "tool_schema_eager" in self.opened else {}),
+            **({"tool_search_exact_names": True} if self.opened.get("tool_search_exact_names") else {}),
             **({"participant_guidance": [
                 {key: row[key] for key in ("request_id", "alias", "membership_id", "sha256", "source_evidence_sha256")
                  if key in row}
