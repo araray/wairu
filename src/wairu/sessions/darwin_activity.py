@@ -236,8 +236,10 @@ def format_darwin_receipt(record):
         if "resend_of" in event:
             parts.append(f"resends call {event['resend_of']}")
         parts.extend(str(event[key]) for key in ("phase", "tool", "state", "outcome") if key in event)
-        if event["type"] == "darwin.question":
-            parts.extend((event["question_id"], f"question revision #{event['at']}"))
+        if event["type"] == "darwin.question" and (question_id := event.get("question_id")):
+            parts.append(question_id)
+            if "at" in event:
+                parts.append(f"question revision #{event['at']}")
         if event["type"] in ("darwin.read_observation_ready", "darwin.read_observation_committed"):
             parts.extend((f"iteration {event['iteration']}", f"{event['bytes']} bytes"))
         if (instance := event.get("configured_instance") or event.get("provider")) and "model" in event:
