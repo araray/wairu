@@ -2059,6 +2059,8 @@ To retry the original assignment in its parent session and working directory, en
 and then `/swarm resume BATCH_ID`. Wairu starts fresh review attempts for queued
 and failed members under the original reader, route and budget settings.
 Completed members keep their results. The roster retains the previous generation.
+When a worker cannot resume, the terminal lists its original member number
+and the reason beneath the detailed result.
 If the provider outcome is unconfirmed, that attempt may already have incurred
 provider charges. To authorize another attempt for it, use
 `/swarm resume BATCH_ID --retry-unknown`. Only one local coordinator can own

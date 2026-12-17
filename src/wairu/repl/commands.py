@@ -2919,6 +2919,12 @@ class REPLCommandHandler:
                     else:
                         result = await swarm.resume(tokens[1], **options)
                         console.print(json.dumps(result, ensure_ascii=True), markup=False, highlight=False)
+                        if error := result.get("error"):
+                            console.print(_escape_terminal_controls(error), markup=False, highlight=False)
+                        for member in result.get("members", ()):
+                            if error := member.get("error"):
+                                detail = _escape_terminal_controls(" ".join(error.splitlines()))
+                                console.print(f"Member {member['ordinal']}: {detail}", markup=False, highlight=False)
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     console.print(str(exc), markup=False)
         elif (choice.split()[:1] == ["on"] and self.session.active_engine != "lite"

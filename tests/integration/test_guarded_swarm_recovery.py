@@ -493,7 +493,7 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                     config.write_text(original_config)
             set_fixture_spend("unknown")
             try:
-                reopen(b"budget_unconfirmed")
+                reopen("Member 2: budget_unconfirmed")
             finally:
                 set_fixture_spend("settled")
             set_fixture_instruction("Different source text.")
