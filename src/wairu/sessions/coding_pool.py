@@ -5,10 +5,26 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from dataclasses import asdict, dataclass, replace
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
+
+MAX_POOL_COOLDOWN_MS = 253402300799999
+
+
+def cooldown_status(deadlines: dict[str, int], pool_size: int) -> dict:
+    if not deadlines:
+        return {}
+    now_ms = time.time_ns() // 1_000_000
+    cooling = sorted((deadline, target) for target, deadline in deadlines.items() if deadline > now_ms)
+    if not cooling:
+        return {}
+    status = {"pool_cooldowns": [{"target": target, "until_ms": deadline} for deadline, target in cooling]}
+    if len(cooling) == pool_size:
+        status["pool_retry_at_ms"] = cooling[0][0]
+    return status
 
 
 def checked_destination(client, target) -> str:

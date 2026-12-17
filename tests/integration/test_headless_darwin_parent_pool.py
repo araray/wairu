@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -129,7 +130,7 @@ targets=["primary:moonshot-v1-8k", "alternate:{replacement.MODEL}"]
         assert all(row["quote"]["configured_instance"] == "alternate" for row in charges[1:])
 
 
-@pytest.mark.parametrize("boundary", ["rejection", "retained", "ambiguous", "limit"])
+@pytest.mark.parametrize("boundary", ["rejection", "retained", "cooldown", "ambiguous", "limit"])
 def test_guarded_parent_pool_spends_and_recovers_the_original_offer(tmp_path, boundary):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -152,7 +153,10 @@ def test_guarded_parent_pool_spends_and_recovers_the_original_offer(tmp_path, bo
                 assert body["top_p"] == 0.92
             if offer == "primary":
                 status = 503 if boundary == "ambiguous" else 429
-                return replacement.HttpFailure(status, {"message": "fixture admission response", "type": "fixture"})
+                return replacement.HttpFailure(
+                    status, {"message": "fixture admission response", "type": "fixture"},
+                    headers={"Retry-After": "90"} if status == 429 else {},
+                )
             return "pool-native-call", "write_file", {"path": target.name, "content": "Approved bytes\n"}
         if "You are a reflective AI agent" in rendered:
             calls.append((offer, "reflect"))
@@ -184,7 +188,7 @@ async def checkpoint(self, command, kind, body, **kwargs):
 
 def retain(self, binding, key, proof):
     save(self, binding, key, proof)
-    if {boundary!r} == 'retained' and binding['phase'] == 'think' and binding['offer'] == 1:
+    if {boundary!r} in ('retained', 'cooldown') and binding['phase'] == 'think' and binding['offer'] == 1:
         Path({str(marker)!r}).touch()
         threading.Event().wait()
 
@@ -246,14 +250,18 @@ targets=["primary:{replacement.MODEL}", "standby:moonshot-v1-8k?top_p=0.92", "un
 
         turn = cut(workspace, env, profile, [*common, "--output-format", "jsonl"], marker.is_file, cli=launcher, timeout=85)
         expected = [("primary", "plan"), ("primary", "tool")]
-        assert calls == expected + ([("fallback", "tool")] if boundary == "retained" else [])
+        saved_fallback = boundary in {"retained", "cooldown"}
+        assert calls == expected + ([("fallback", "tool")] if saved_fallback else [])
         assert not target.exists()
         report = json.loads(run("turn", "recovery", turn, "--json").stdout)
         assert report["parent_pool"] == "parent"
-        assert report["recovery"]["kind"] == ("recover_provider_reply" if boundary == "retained" else "recover_pool_fallback")
-        assert report["parent_phase"]["instance"] == ("standby" if boundary == "retained" else "primary")
+        assert report["recovery"]["kind"] == ("recover_provider_reply" if saved_fallback else "recover_pool_fallback")
+        assert report["parent_phase"]["instance"] == ("standby" if saved_fallback else "primary")
+        [cooldown] = report["pool_cooldowns"]
+        assert cooldown["target"] == f"deepseek:{replacement.MODEL}#primary"
+        assert 0 < cooldown["until_ms"] - time.time_ns() // 1_000_000 <= 90_000
         before = ledger.status(budget, attempts=True)["attempts"]
-        if boundary == "retained":
+        if saved_fallback:
             original = profile.read_text()
             profile.write_text(original.replace(second, third))
             denied = run("--resume-turn", turn, "--output-format", "json")
@@ -265,11 +273,13 @@ targets=["primary:{replacement.MODEL}", "standby:moonshot-v1-8k?top_p=0.92", "un
         result = json.loads(resumed.stdout)
         assert result["response"] == answer and target.read_text() == "Approved bytes\n"
         assert calls.count(("primary", "plan")) == calls.count(("primary", "tool")) == calls.count(("fallback", "tool")) == 1
-        if boundary == "retained":
-            assert calls[-1] == ("fallback", "answer")
+        assert [call for call in calls if call[0] == "primary"] == expected
+        assert calls[-1] == ("fallback", "answer")
         assert len([effect for effect in result["native_effects"] if effect["tool"] == "write_file"]) == 1
-        after = ledger.status(budget, attempts=True)["attempts"]
+        balance = ledger.status(budget, attempts=True)
+        after = balance["attempts"]
         assert [row["id"] for row in after[:len(before)]] == [row["id"] for row in before]
         assert [row["quote"]["configured_instance"] for row in after[:3]] == ["primary", "primary", "standby"]
         assert [row["state"] for row in after[:3]] == ["settled", "unknown", "settled"]
+        assert balance["held"] == after[1]["ceiling"]
         assert len(after) == len(calls) and not unused.requests

@@ -9,7 +9,7 @@ from functools import partial
 from importlib.util import find_spec
 from uuid import NAMESPACE_URL, uuid5
 
-from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.coding_pool import MAX_POOL_COOLDOWN_MS, CodingPool, cooldown_status
 from wairu.sessions.darwin_attempts import native_context_receipts, phase_input_limit
 from wairu.sessions.darwin_retry import provider_request_digest
 from wairu.sessions.journal import contract_digest
@@ -108,6 +108,40 @@ def validate_parent_attempt(recording, binding, row):
                 selected["adapter"], selected["quote"]["model"], selected["quote"]["configured_instance"],
             )):
         raise ValueError("Invalid recorded Darwin parent model attempt.")
+
+
+def validate_parent_rejection(recording, rejection, recent):
+    number = recent.get("number")
+    if (
+        "pool" not in recording.opening.get(PARENT_SPEND, {}) or number not in recording.parent_attempts
+        or number in recording.parent_rejections or recent.get("outcome") not in {"failed", "interrupted", "unconfirmed"}
+        or not isinstance(rejection, dict) or rejection.keys() not in ({"number", "status"}, {"number", "status", "until_ms"})
+        or type(rejection["number"]) is not int or rejection["number"] != number or rejection["status"] != 429
+        or ("until_ms" in rejection and (
+            type(rejection["until_ms"]) is not int or not 0 < rejection["until_ms"] <= MAX_POOL_COOLDOWN_MS
+        ))
+    ):
+        raise ValueError("Invalid recorded Darwin parent pool rejection.")
+    return number
+
+
+def _parent_cooldown_deadlines(recording):
+    scope = recording.opening.get(PARENT_SPEND, {})
+    deadlines = {}
+    for number, rejection in recording.parent_rejections.items():
+        if (deadline := rejection.get("until_ms")) is not None:
+            route = _route_scope(scope, recording.parent_attempts[number])
+            quote = route["quote"]
+            target = f"{route['adapter']}:{quote['model']}#{quote['configured_instance']}"
+            deadlines[target] = max(deadline, deadlines.get(target, 0))
+    return deadlines
+
+
+def parent_pool_cooldown_status(recording):
+    if not recording.pending:
+        return {}
+    pool = recording.opening.get(PARENT_SPEND, {}).get("pool")
+    return cooldown_status(_parent_cooldown_deadlines(recording), len(pool["offers"])) if pool else {}
 
 
 def discard_parent_replies(db, turn, through=None):
@@ -370,8 +404,30 @@ class DarwinParentSpending:
         result = await self._client.routing.execute_prepared_guarded_pool(
             self.pool.name, request, select, rejected_members=tuple(rejected), served_member=self._last_served,
             **({"input_limit_failover": True, "input_rejections": tuple(input_rejections)} if self.input_limit_failover else {}),
+            **self._cooldown_options(),
         )
         return result.value
+
+    def _cooldown_options(self):
+        deadlines = _parent_cooldown_deadlines(self._recording)
+        if not deadlines:
+            return {}
+        if not getattr(self._client.routing, "supports_prepared_pool_cooldowns", False):
+            from llmcore.routing.reservations import SpendError
+
+            raise SpendError("The installed llmcore cannot restore the recorded Darwin pool cooldowns.")
+        return {"expected_destinations": self.pool.destination_bindings(), "cooldown_deadlines": deadlines}
+
+    def rejection(self, binding, failure):
+        from llmcore.routing.reservations import pooled_fallback_error
+
+        if self.pool is None or pooled_fallback_error(failure) is None:
+            return None
+        record = {"number": binding["number"], "status": 429}
+        retry_at = getattr(self._client.routing, "guarded_pool_retry_at_ms", None)
+        if callable(retry_at) and (deadline := retry_at(failure)) is not None:
+            record["until_ms"] = deadline
+        return record
 
     def attempt(self, binding, *, read_native_input=None):
         from llmcore.routing.reservations import GuardedAttempt, SpendQuote

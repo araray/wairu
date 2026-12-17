@@ -22,7 +22,10 @@ from wairu.sessions.darwin_attempts import (
 )
 from wairu.sessions.darwin_edit_gate import terminal_verifier_edit_images, terminal_verifier_edit_plan
 from wairu.sessions.darwin_native_timing import NATIVE_STREAM_TIMING, valid_native_stream_timing
-from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED
+from wairu.sessions.darwin_parent_spending import (
+    PARENT_ATTEMPT, PARENT_REJECTION, PARENT_SPEND, POOL_INPUT_EXHAUSTED,
+    parent_pool_cooldown_status, validate_parent_rejection,
+)
 from wairu.sessions.darwin_read_observation import (
     READ_OBSERVATION,
     READ_POST_HOOK,
@@ -694,11 +697,7 @@ class DarwinRecording:
                 if PARENT_REJECTION in body:
                     rejection = body[PARENT_REJECTION]
                     recent = saved["recent"][-1] if saved and saved["recent"] else {}
-                    number = recent.get("number")
-                    if ("pool" not in self.opening.get(PARENT_SPEND, {}) or number not in self.parent_attempts
-                            or number in self.parent_rejections or recent.get("outcome") not in {"failed", "interrupted", "unconfirmed"}
-                            or rejection != {"number": number, "status": 429}):
-                        raise ValueError("Invalid recorded Darwin parent pool rejection.")
+                    number = validate_parent_rejection(self, rejection, recent)
                     self.parent_rejections[number] = rejection
                 if "state" in body and PARENT_SPEND in self.opening:
                     self.parent_phase_anchor = len(self.parent_attempts)
@@ -1399,6 +1398,7 @@ class DarwinRecording:
             "pending_provider_at": self.unconfirmed_provider_attempt,
             **({"parent_budget_id": scope["budget"], **({"parent_pool": scope["pool"]["name"]} if "pool" in scope else {})}
                if (scope := self.opening.get(PARENT_SPEND)) else {}),
+            **parent_pool_cooldown_status(self),
             **({"native_decision_stream_bytes": stream_bytes} if stream_bytes else {}),
             **({"swarm_reviewer": {"route": worker["grant"], "budget_id": worker_scope["budget_id"],
                                    "guarded": worker_scope["guarded_streams"]}}

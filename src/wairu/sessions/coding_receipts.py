@@ -6,7 +6,6 @@ import asyncio
 import json
 import math
 import re
-import time
 from copy import deepcopy
 import sqlite3
 from base64 import b64encode
@@ -18,6 +17,7 @@ from typing import Any
 from wairu.plugins.base import ToolDefinition
 from wairu.plugins.line_reader import WORKFLOW_REVIEW_REVISION_CHANGED, WORKFLOW_REVIEW_REVISION_NOTICE
 from wairu.sessions.approval_policy import HEADLESS_APPROVAL_CATALOG_VERSION, PERMISSION_MODES, parse_allowed_tools
+from wairu.sessions.coding_pool import MAX_POOL_COOLDOWN_MS, cooldown_status
 from wairu.sessions.coding_program_contract import (
     ACP_PROGRAM_TURN_VERSION,
     HEADLESS_PROGRAM_TURN_VERSION,
@@ -819,7 +819,7 @@ class CodingReceipts(JournalWriter):
             or not isinstance(target, str)
             or not isinstance(body["destination"], str)
             or self.pool.destination_bindings().get(target) != body["destination"]
-            or type(deadline) is not int or not 0 < deadline <= 253402300799999
+            or type(deadline) is not int or not 0 < deadline <= MAX_POOL_COOLDOWN_MS
         ):
             raise ValueError("A guarded pool cooldown requires its original request and destination")
         return target, deadline
@@ -5497,14 +5497,7 @@ class CodingReceipts(JournalWriter):
     def pool_cooldown_status(self) -> dict[str, Any]:
         if not self.pool_cooldowns or not self.pool or self.closed or self.cancelled or self.archive_request:
             return {}
-        now_ms = time.time_ns() // 1_000_000
-        cooling = sorted((deadline, target) for target, deadline in self.pool_cooldowns.items() if deadline > now_ms)
-        if not cooling:
-            return {}
-        status = {"pool_cooldowns": [{"target": target, "until_ms": deadline} for deadline, target in cooling]}
-        if len(cooling) == len(self.pool.offers):
-            status["pool_retry_at_ms"] = cooling[0][0]
-        return status
+        return cooldown_status(self.pool_cooldowns, len(self.pool.offers))
 
     def status(self) -> dict[str, Any]:
         from wairu.sessions.darwin_dialogue import dialogue_metadata

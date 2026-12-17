@@ -511,7 +511,6 @@ class _MeteredDarwinProvider:
         return response
 
     async def _dispatch_guarded(self, binding, checkpoint, kwargs, wire, native_budget, *, steering, bind_queued):
-        from llmcore.routing.reservations import pooled_fallback_error
         from llmcore.routing.scheduling import call_provider
 
         from wairu.sessions.darwin_parent_spending import PARENT_ATTEMPT
@@ -544,7 +543,7 @@ class _MeteredDarwinProvider:
         started = monotonic_ns()
         failure = None
         response = None
-        rejected = False
+        rejection = None
         timing = None
         async with self._usage.live_phase(binding["number"]) as progress:
             try:
@@ -565,13 +564,13 @@ class _MeteredDarwinProvider:
                     if not spend.input_limit_failover:
                         self._stop_on_input_refusal(exc)
                     raise
-                rejected = spend.pool is not None and pooled_fallback_error(exc) is not None
-                if not rejected and isinstance(exc, Exception):
+                rejection = spend.rejection(binding, exc)
+                if rejection is None and isinstance(exc, Exception):
                     self._stop_guarded_request(exc)
                 raise
             finally:
                 await self._finish_guarded(checkpoint, binding, response, kwargs, failure=failure,
-                                           elapsed=monotonic_ns() - started, rejected=rejected, timing=timing)
+                                           elapsed=monotonic_ns() - started, rejection=rejection, timing=timing)
         return response
 
     @staticmethod
@@ -599,14 +598,14 @@ class _MeteredDarwinProvider:
                 raise DarwinStop("native_stream_unconfirmed", "The saved native decision reached its output limit.")
 
     async def _finish_guarded(self, checkpoint, binding, response, kwargs, *, recovering=False, failure=None, elapsed=0,
-                              rejected=False, native_input=None, timing=None):
+                              rejection=None, native_input=None, timing=None):
         from wairu.sessions.darwin_parent_spending import PARENT_REJECTION
 
         spend = self._usage.parent_spend
         extra = None
         guard = None
-        if rejected:
-            extra = {PARENT_REJECTION: {"number": binding["number"], "status": 429}}
+        if rejection is not None:
+            extra = {PARENT_REJECTION: rejection}
             guard = partial(spend.check_rejection, binding)
         elif response is not None:
             if self._checkpoint_result is not None:

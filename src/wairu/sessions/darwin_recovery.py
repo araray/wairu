@@ -5,6 +5,7 @@ import shlex
 import sqlite3
 import subprocess
 import time
+from datetime import datetime, timezone
 
 from wairu.sessions.required_check import required_check_summary
 from wairu.sessions.darwin_verifier_job import VERIFIER_POST_HOOK, DarwinVerifierJob, pending_verifier_job
@@ -145,6 +146,9 @@ def format_headless_darwin_recovery(snapshot):
         lines.append(f"Darwin parent · {parent_route} · budget {budget}")
     if (phase := snapshot.get("parent_phase")) and "instance" in phase:
         lines.append(f"Pending phase {phase['number']} · {phase['instance']}:{phase['model']} · {phase['charge_state'] or 'unreserved'}")
+    for cooldown in snapshot.get("pool_cooldowns", ()):
+        until = datetime.fromtimestamp(cooldown["until_ms"] / 1000, timezone.utc)
+        lines.append(f"{cooldown['target']} · HTTP 429 · until {until.isoformat(timespec='milliseconds')}")
     if reviewer := snapshot.get("swarm_reviewer"):
         budget = reviewer["budget_id"]
         scope = f" · budget {budget}" if budget else ""
