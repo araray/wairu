@@ -856,8 +856,9 @@ def test_late_http_progress_advances_only_the_bound_open_exchange():
 
 
 def test_stream_drain_publishes_without_new_chunks_and_keeps_its_original_time(monkeypatch):
+    from importlib.util import find_spec
+
     from wairu.sessions import recorded_provider
-    from wairu.tui.avui_app import _ModelRequest
 
     published = []
     observation = recorded_provider.ProviderObservation(
@@ -882,9 +883,12 @@ def test_stream_drain_publishes_without_new_chunks_and_keeps_its_original_time(m
     fields = recorded_provider.provider_activity_fields(live)
     assert progress is False and fields["stream_drain"] == {"at_ns": 40}
     assert recorded_provider.live_model_activity(fields) == "settling_reply"
-    request = _ModelRequest(step=0, sequence=2, started_ns=0)
-    request.observe(live)
-    assert "Provider stream drained · settling reply" in request.label()
+    if find_spec("avui") is not None:
+        from wairu.tui.avui_app import _ModelRequest
+
+        request = _ModelRequest(step=0, sequence=2, started_ns=0)
+        request.observe(live)
+        assert "Provider stream drained · settling reply" in request.label()
 
     clock = 50
     observation.observe_stream_activity(SimpleNamespace(**{**sample, "chunks": 2, "usage_chunks": 1}, drained=True))
