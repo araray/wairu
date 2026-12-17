@@ -10,6 +10,7 @@ import pytest
 from benchmarks import replacement
 from tests.integration.test_recorded_darwin import cut, invoke, profile_for
 from tests.integration.test_repl_route_picker import Script
+from wairu.sessions.darwin_recording import DARWIN_RECORDING
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_scheduling import RouteScheduler
@@ -215,11 +216,29 @@ main()
         if boundary == "settled-tool":
             original = profile.read_text()
             drift = Script()
+            saved_rows = list(ledger.journal.replay(str(workspace), DARWIN_RECORDING, turn))
+            prior_requests = len(provider.requests)
             with replacement.serve(drift) as changed:
                 profile.write_text(original.replace(endpoint, changed))
-                refused = invoke(workspace, env, profile, "--resume-turn", turn, timeout=85)
-                assert refused.returncode and "configuration changed" in refused.stderr.lower(), refused.stderr
-                assert not drift.requests and len(sent) == attempt
+                for surface in ("text", "json", "jsonl"):
+                    refused = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", surface,
+                                     timeout=85)
+                    assert refused.returncode == 3, (refused.stdout, refused.stderr)
+                    if surface == "text":
+                        assert not refused.stdout and "configuration changed" in refused.stderr.lower(), refused.stderr
+                        assert "Restore the original provider settings" in refused.stderr
+                    else:
+                        frames = [json.loads(line) for line in refused.stdout.splitlines()]
+                        [report] = [frame for frame in frames if surface == "json" or frame["type"] == "result"]
+                        assert not refused.stderr
+                        assert report["state"] == "saved_provider_configuration_changed"
+                        assert report["stage"] == "configuration" and report["turn_id"] == turn
+                        assert "Restore the original provider settings" in report["detail"]
+                    assert changed not in refused.stdout + refused.stderr
+                    assert not drift.requests and len(provider.requests) == prior_requests
+                    assert not target.exists()
+                    assert ledger.status(budget, attempts=True)["attempts"] == before
+                    assert list(ledger.journal.replay(str(workspace), DARWIN_RECORDING, turn)) == saved_rows
             profile.write_text(original)
 
         resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json", timeout=85)

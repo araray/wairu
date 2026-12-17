@@ -46,7 +46,7 @@ def _route(provider, model):
 
 
 def llmcore_startup_diagnostic(failure: BaseException) -> dict | None:
-    """Describe a known initialization stage using only schema metadata."""
+    """Describe a known initialization failure without serializing its cause."""
     try:
         from llmcore.exceptions import InitializationError
     except ImportError:
@@ -56,6 +56,15 @@ def llmcore_startup_diagnostic(failure: BaseException) -> dict | None:
         return None
 
     stage = failure.stage
+    if stage == "configuration":
+        from wairu.repl.startup_route import SavedProviderConfigurationChanged
+
+        if isinstance(failure.__cause__, SavedProviderConfigurationChanged):
+            return {
+                "state": "saved_provider_configuration_changed",
+                "stage": stage,
+                "detail": SavedProviderConfigurationChanged.restore_detail,
+            }
     component, advice = _INITIALIZATION_COMPONENTS[stage]
     fields = list(failure.fields)
     detail = f"Could not initialize {component}. {advice}"

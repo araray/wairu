@@ -1582,6 +1582,8 @@ async def _run_headless(
             logger.debug("Headless bootstrap failed (%s)", type(exc).__name__)
             fields = {"state": "provider_unavailable",
                       "detail": "Could not start llmcore. Check the installation and the selected profile."}
+        if darwin_recording is not None and darwin_recording.opening:
+            fields["turn_id"] = darwin_recording.writer.id
         _report_headless_provider_failure(fields, output_format, stream, receipts)
         return EXIT_PROVIDER_UNAVAILABLE
     if llmcore is None:

@@ -66,6 +66,8 @@ class SessionRoute:
 class SavedProviderConfigurationChanged(ValueError):
     """The provider settings differ from those bound to a saved route."""
 
+    restore_detail = "The saved provider configuration changed. Restore the original provider settings before resuming."
+
 
 def _stream(config_path):
     path = Path(config_path) if config_path is not None else get_user_config_path()

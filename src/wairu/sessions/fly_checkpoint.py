@@ -83,7 +83,8 @@ class FlyDarwinRoute:
 
     def preflight(self, config_path: Path | None):
         from llmcore.api import LLMCore
-        from llmcore.exceptions import ConfigError
+
+        from wairu.repl.startup_route import SavedProviderConfigurationChanged
 
         try:
             effective = LLMCore.load_config(str(config_path) if config_path else None)
@@ -91,16 +92,15 @@ class FlyDarwinRoute:
             raise FlyRouteError("Could not read the profile for the saved Darwin Fly route.") from None
         try:
             self.verify_config(effective)
-        except ConfigError as exc:
+        except SavedProviderConfigurationChanged as exc:
             raise FlyRouteError(str(exc)) from None
 
     def verify_config(self, config):
-        from llmcore.exceptions import ConfigError
-
         from wairu.repl.model_catalog import configured_provider_scope
+        from wairu.repl.startup_route import SavedProviderConfigurationChanged
 
         if configured_provider_scope(config, self.provider) != self.scope:
-            raise ConfigError("The saved Darwin Fly provider configuration changed. Restore the original route to resume.")
+            raise SavedProviderConfigurationChanged(SavedProviderConfigurationChanged.restore_detail)
 
 
 class FlyCheckpointTooLarge(ValueError):
