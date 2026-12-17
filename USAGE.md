@@ -14379,6 +14379,7 @@ repl_record_turns = true
 # repl_history_recall_candidates = 96
 # repl_history_recall_bytes = 2048
 # repl_history_recall_min_score = 0.6
+# repl_history_recall_prefer_recent = true
 # repl_stream_native_decisions = true
 # repl_stream_decision_bytes = 2097152
 # repl_share_approvals = true

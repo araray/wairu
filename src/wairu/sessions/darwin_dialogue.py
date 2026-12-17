@@ -14,7 +14,8 @@ DEFAULT_HISTORY_TURNS = 6
 DEFAULT_HISTORY_BYTES = 8192
 DIALOGUE_POLICY_KEYS = frozenset({
     "repl_history_turns", "repl_history_bytes", "repl_history_recall_turns", "repl_history_recall_candidates",
-    "repl_history_recall_bytes", "repl_history_recall_min_score", "repl_history_fork_swarm",
+    "repl_history_recall_bytes", "repl_history_recall_min_score", "repl_history_recall_prefer_recent",
+    "repl_history_fork_swarm",
 })
 _DIALOGUE_HEADER = (
     "Earlier settled dialogue in chronological order. Use later evidence when a fact changes. "
@@ -30,6 +31,7 @@ class DialogueRecall:
     candidates: int = 96
     bytes: int = 2048
     min_score: float = 0.6
+    prefer_recent: bool = True
 
     @classmethod
     def from_config(cls, config: dict) -> DialogueRecall:
@@ -44,7 +46,10 @@ class DialogueRecall:
         score = config.get("repl_history_recall_min_score", defaults.min_score)
         if type(score) not in (int, float) or not 0 < score <= 1:
             raise ValueError("[wairu.darwin].repl_history_recall_min_score must be greater than 0 and at most 1.")
-        return cls(**values, min_score=score)
+        prefer_recent = config.get("repl_history_recall_prefer_recent", defaults.prefer_recent)
+        if type(prefer_recent) is not bool:
+            raise ValueError("[wairu.darwin].repl_history_recall_prefer_recent must be a boolean.")
+        return cls(**values, min_score=score, prefer_recent=prefer_recent)
 
 
 def dialogue_limits(config: dict) -> tuple[int, int]:
@@ -253,21 +258,37 @@ def _recall_dialogue(journal, workspace, parent, lite_session, client, *, query,
     if not query or not policy.turns or not policy.candidates or budget <= 0:
         return [], 0, 0
     try:
-        from semantiscan.memory.lexical import memory_lexical_score, memory_query_words
+        from semantiscan.memory import lexical
     except ImportError:
         return [], 0, 0
-    words = memory_query_words(query)
+    words = lexical.memory_query_words(query)
     if len(words) < 2:
         return [], 0, 0
     older = read_dialogue(journal, workspace, parent, limit=policy.candidates, lite_session=lite_session, offset=recent)
-    ranked = [
-        (score, candidate) for candidate in older
-        if (score := memory_lexical_score(words, candidate["response"], candidate["prompt"])) >= policy.min_score
-    ]
+    lexical_match = getattr(lexical, "memory_lexical_match", None) if policy.prefer_recent else None
+    ranked = []
+    for row in older:
+        if lexical_match is None:
+            score, matched = lexical.memory_lexical_score(words, row["response"], row["prompt"]), None
+        else:
+            score, matched = lexical_match(words, row["response"], row["prompt"])
+        if score >= policy.min_score:
+            ranked.append((score, row, matched))
     ranked.sort(key=lambda match: (match[0], match[1]["position"]), reverse=True)
+    if lexical_match is not None and ranked:
+        # Prefer a more recent exchange covering the same words as the strongest phrase match.
+        _, strongest, strongest_words = ranked[0]
+        newer = (
+            index for index, (_, row, matched) in enumerate(ranked[1:], start=1)
+            if row["position"] > strongest["position"] and matched == strongest_words
+            and approval_evidence_allowed(client, row["prompt"], row["response"])
+        )
+        latest = max(newer, key=lambda index: ranked[index][1]["position"], default=None)
+        if latest is not None:
+            ranked.insert(0, ranked.pop(latest))
     terms = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, words)) + r")(?!\w)", re.IGNORECASE)
     context, left, omitted = _pack_dialogue(
-        ({**candidate, "relevance": round(score, 4)} for score, candidate in ranked),
+        ({**candidate, "relevance": round(score, 4)} for score, candidate, _ in ranked),
         client, budget, recall_terms=terms, max_pairs=policy.turns,
     )
     return context, budget - left, omitted

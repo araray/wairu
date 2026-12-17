@@ -1,6 +1,7 @@
 """Verify recorded follow-ups through the actual terminal and request transport."""
 
 import json
+import os
 import shlex
 import sys
 import time
@@ -767,6 +768,130 @@ def test_older_dialogue_is_recalled_on_both_engines(tmp_path, monkeypatch):
             metadata = json.loads(shown.stdout)["prior_dialogue"]
             assert [row["turn_id"] for row in metadata["sources"] if row.get("selection") == "lexical"] == [selected]
         assert not provider.failures
+
+
+@pytest.mark.parametrize(("engine", "preferred"), [("lite", True), ("darwin", True), ("darwin", False)])
+def test_recall_keeps_a_newer_correction_with_the_same_query_words(tmp_path, monkeypatch, engine, preferred):
+    pytest.importorskip("avui")
+    pytest.importorskip("semantiscan.memory.lexical")
+    import asyncio
+
+    from wairu.sessions.darwin_recording import INTERACTIVE_DARWIN_RECORDING, DarwinRecording
+    from wairu.sessions.fly_checkpoint import FlyDarwinRoute
+    from wairu.sessions.journal import JournalWriter
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    parent = "recall-corrected-setting"
+    old, current, foreign_value = "30 seconds", "11 seconds", "90 seconds"
+    correction = f"On Atlas, replace the previous timeout for its cache with {current}."
+    prior = f"Atlas cache timeout was initially set to {old}."
+    repeated = f"Atlas cache timeout was confirmed at {old}."
+    query = "Atlas cache timeout"
+    provider, sent = Script(), []
+
+    def answer(body):
+        text = "\n".join(str(message.get("content") or "") for message in body["messages"])
+        sent.append(text)
+        if "strategic planning agent" in text:
+            return "1. Read the conversation.\n2. Report the current setting."
+        result = "Observed timeout: " + (current if correction in text else old if old in text else "unknown")
+        return f"Final Answer: {result}" if engine == "darwin" else result
+
+    provider.answer = answer
+    entry = [sys.executable, "-B", "-c", "from wairu.cli.main import main; main()"]
+    barrier = workspace / "saved-opening"
+    parked = [sys.executable, "-B", "-c", """
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+append = JournalWriter.record
+
+async def record(self, command, kind, body, **kwargs):
+    seq = await append(self, command, kind, body, **kwargs)
+    if kind in ('darwin.opened', 'turn.opened'):
+        Path('saved-opening').write_text(self.id)
+        await asyncio.Event().wait()
+    return seq
+
+JournalWriter.record = record
+main()
+"""]
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        if source_path := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = source_path
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        settings = profile.read_text() + "repl_record_turns = true\n"
+        opt_out = "repl_history_recall_prefer_recent = false\n"
+        profile.write_text(settings if preferred else settings + opt_out)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+
+        async def seed():
+            route = FlyDarwinRoute("deepseek", replacement.MODEL, "0" * 64)
+
+            async def settle(root, prompt, reply):
+                writer = JournalWriter(journal, str(root), parent, INTERACTIVE_DARWIN_RECORDING)
+                turn = DarwinRecording(writer)
+                await turn.open({"prompt": prompt}, route, None)
+                await turn.complete({"response": reply, "session_id": turn.session_id})
+                return writer.id
+
+            first = await settle(workspace, prior, "Saved the initial value.")
+            old_confirmed = await settle(workspace, repeated, "Saved the confirmation.")
+            updated = await settle(workspace, correction, "Understood.")
+            outside = await settle(tmp_path, f"Atlas cache timeout is {foreign_value}.", "Saved.")
+            for _ in range(6):
+                await settle(workspace, "Inspect an unrelated widget.", "Inspection complete.")
+            return first, old_confirmed, updated, outside
+
+        first, old_confirmed, updated, outside = asyncio.run(seed())
+
+        args = ["--config", str(profile), "run", "--engine", engine, "--tui-backend", "avui", "--session", parent]
+        if engine == "lite":
+            args.append("--record-turns")
+        with Peer([*parked, *args], env, workspace, DIALOGUE_TERMINAL_TIMEOUT, tmp_path / "cut.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(query.encode() + b"\r")
+            while (not barrier.is_file() or not barrier.stat().st_size) and time.monotonic() < peer.deadline:
+                assert peer.process.poll() is None
+                time.sleep(0.025)
+            pending = barrier.read_text()
+            peer.kill()
+        assert not sent
+        opening = invoke(workspace, env, profile, "turn", "show", pending)
+        assert opening.returncode == 0, opening.stderr
+        admitted = json.loads(opening.stdout)["prior_dialogue"]
+
+        # A pending turn uses its saved recall even when the new-turn policy changes.
+        with profile.open("a") as stream:
+            stream.write("repl_history_recall_turns = 0\n")
+        expected = f"Observed timeout: {current if preferred else old}".encode()
+        with Peer([*entry, *args, "--resume-turn", pending], env, workspace, DIALOGUE_TERMINAL_TIMEOUT,
+                  tmp_path / "resumed.log") as peer:
+            answers = tuple(f"Observed timeout: {value}".encode() for value in (old, current, "unknown"))
+            assert peer.terminal(*answers) == expected
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+        shown = invoke(workspace, env, profile, "turn", "show", pending)
+        assert shown.returncode == 0, shown.stderr
+        assert json.loads(shown.stdout)["prior_dialogue"] == admitted
+        recalled = [row for row in admitted["sources"] if row.get("selection") == "lexical"]
+        assert [(row["turn_id"], row["sequence"]) for row in recalled] == (
+            [(old_confirmed, 2), (updated, 2)] if preferred else [(first, 2), (old_confirmed, 2)]
+        )
+        decisions = [text for text in sent if "strategic planning agent" not in text]
+        assert len(decisions) == 1 and not provider.failures
+        [text] = decisions
+        assert outside not in text and foreign_value not in text
+        assert text.count(repeated) == 1 and (correction in text) is preferred
+        if preferred:
+            assert prior not in text and text.index(repeated) < text.index(correction)
 
 
 def test_native_conversation_lookup_and_owner_commands(tmp_path, monkeypatch):
