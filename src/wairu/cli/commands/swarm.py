@@ -706,8 +706,6 @@ def resume_swarm(
                 report = asyncio.run(settle_operator_swarm(journal, workspace, batch, generation, roster["through_seq"]))
                 typer.echo(json.dumps(report))
                 return
-        if retained and "dispatch_paused_at" not in roster:
-            raise ValueError("Use swarm recovery to settle the retained worker results before retrying")
         if restart and not member:
             raise ValueError("A fresh worker restart requires individual --member selections")
         fresh_members = fresh_worker_selection(member, restart, restart_member)

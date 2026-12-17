@@ -223,6 +223,8 @@ def fresh_reader_reason(roster: dict, member: dict) -> str | None:
 
 
 def select_retry_members(roster, members, retry_unknown, *, fresh_members=()):
+    if any(member.get("retained_completion") for member in roster["members"]):
+        raise ValueError("Use swarm recovery to settle the retained worker results before retrying")
     selected = [
         member for member in roster["members"]
         if (retry_candidate(member)

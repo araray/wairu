@@ -1003,6 +1003,7 @@ def project_swarm_view(batch, roster):
         roster.get("retry_available", False)
         and not any(key in roster for key in ("delegated_by", "goal", "workflow", "coding_result_sealed"))
         and not any(r["state"] == "queued" and r["generation"] == generation for r in requests)
+        and not any(member.get("retained_completion") for member in roster["members"])
     )
     paused = "dispatch_paused_at" in roster
     pause = " · dispatch paused" if paused else ""
