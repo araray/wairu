@@ -4494,9 +4494,10 @@ class WairuAvui:
                     spending = ("Workspace spending · USD",)
                     hold_prefix = "Workspace · "
                 check_summary = ("Required shell check", *tool_summary)
+                request_summary = ("Model request", "Dispatch timing", "First visible text") if token == "status" else ()
                 lines_visible += sum(name in labels for name in check_summary)
                 priority = {name: order for order, name in enumerate((
-                    "Activity", *check_summary,
+                    "Activity", *check_summary, *request_summary,
                     "Recorded route" if "Recorded route" in labels else "Model route",
                     "Provider-reported fees", "This run · provider-reported fees", "Current turn · provider-reported fees",
                     "Recorded input / output", "This run · token sources", "This run · cache read", "This run · reasoning output",
