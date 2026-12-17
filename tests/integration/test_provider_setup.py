@@ -392,10 +392,18 @@ next_main()
             assert all(secret.encode() not in stdout + stderr for secret in (key, ambient, unused))
             return code, stdout, stderr
 
-        conflict, _, error = invoke(entry, *common, *new_turn, *source, env={**env, "OPENROUTER_API_KEY": unused})
-        assert conflict == 3 and b"environment credential" in error
-        wrong_variable, _, error = invoke(entry, *common, *new_turn, *source[:-1], "MISSING_KEY")
-        assert wrong_variable == 3 and b"missing or empty" in error
+        def rejected(result, detail):
+            code, stdout, stderr = result
+            assert code == 3 and not stderr
+            frames = [json.loads(line) for line in stdout.splitlines()]
+            [failure] = [frame for frame in frames if frame["type"] == "result"]
+            assert failure["status"] == "provider_unavailable" and failure["exit_code"] == 3
+            assert failure["state"] == "provider_credential_source_unavailable"
+            assert detail in failure["detail"]
+
+        rejected(invoke(entry, *common, *new_turn, *source, env={**env, "OPENROUTER_API_KEY": unused}),
+                 "environment credential")
+        rejected(invoke(entry, *common, *new_turn, *source[:-1], "MISSING_KEY"), "missing or empty")
         assert not received
 
         killed, stdout, error = invoke(sys.executable, "-c", cut_after_tool, *common, *new_turn, *source)
@@ -410,8 +418,7 @@ next_main()
 
         original = profile.read_text()
         profile.write_text(original.replace("/admitted/v1", "/changed/v1"))
-        changed, _, error = invoke(entry, *common, *resume)
-        assert changed == 3 and b"different provider configuration" in error
+        rejected(invoke(entry, *common, *resume), "different provider configuration")
         assert received == before_resume
 
         profile.write_text(original)
