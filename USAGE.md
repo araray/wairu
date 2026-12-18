@@ -2334,8 +2334,10 @@ wairu --config PROFILE swarm resume BATCH_ID --generation G --settle --at SEQ
 ```
 
 Wairu checks the saved final answer, its original settled charge and any
-required evidence. A saved tool proposal, an unconfirmed charge, or a
-reply that still owes work remains pending for selective resume.
+required evidence. It can recover a card-priced draft retained with an
+existing charge before the session was saved. A saved tool proposal, an
+unconfirmed charge, or a reply that still owes work remains pending for
+selective resume.
 
 An interrupted batch can also settle this way from a Lite worker's saved
 local context stop, including when the host exited before writing the

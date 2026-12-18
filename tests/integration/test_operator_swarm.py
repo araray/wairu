@@ -1212,6 +1212,8 @@ main()
         if boundary == "staged":
             with journal.transaction() as db:
                 assert db.execute("SELECT count(*) FROM card_native_completions").fetchone()[0] == 0
+            [staged] = [attempt for attempt in charges["attempts"] if attempt.get("completion_saved")]
+            del staged["completion_saved"]
         assert cli(*args) == finished
     assert ledger.status(budget, attempts=True) == charges
 
