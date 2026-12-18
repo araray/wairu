@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
+from wairu.sessions.conversation_index import INTERACTIVE_DARWIN_RECORDING
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.required_check import ShellTestPolicy, settled_shell_verdict
 from wairu.sessions.required_edits import observe_edit_images
@@ -17,10 +18,51 @@ from wairu.sessions.test_output import (
 )
 from wairu.sessions.worktree_verifiers import (
     DEFAULT_DIAGNOSTIC_BYTES,
+    DIAGNOSTIC_STREAM_FIELDS,
     MAX_DIAGNOSTIC_BYTES,
     MIN_DIAGNOSTIC_BYTES,
+    valid_verifier_diagnostic_streams,
     verifier_diagnostic_preview,
 )
+
+TERMINAL_VERIFIER_DIAGNOSTIC = "terminal_verifier_diagnostic"
+TERMINAL_DIAGNOSTIC_LIMIT = "repl_verifier_diagnostic_bytes"
+TERMINAL_DIAGNOSTIC_STATES = frozenset({"failed", "inconsistent", "timed_out", "unconfirmed"})
+
+
+def terminal_diagnostic_limit(config):
+    limit = config.get(TERMINAL_DIAGNOSTIC_LIMIT, DEFAULT_DIAGNOSTIC_BYTES)
+    if type(limit) is not int or (limit != 0 and not MIN_DIAGNOSTIC_BYTES <= limit <= MAX_DIAGNOSTIC_BYTES):
+        raise ValueError(f"[wairu.darwin].{TERMINAL_DIAGNOSTIC_LIMIT} must be zero or an integer from "
+                         f"{MIN_DIAGNOSTIC_BYTES} to {MAX_DIAGNOSTIC_BYTES}.")
+    return limit
+
+
+def valid_terminal_diagnostic(preview, *, limit):
+    return (isinstance(preview, dict) and bool(preview) and preview.keys() <= DIAGNOSTIC_STREAM_FIELDS
+            and valid_verifier_diagnostic_streams(preview, diagnostic_bytes=limit))
+
+
+def terminal_diagnostic_fields(recording, report, payload):
+    if (recording is None or recording.writer.category != INTERACTIVE_DARWIN_RECORDING
+            or report["status"] not in TERMINAL_DIAGNOSTIC_STATES):
+        return {}
+    limit = recording.opening["darwin_config"].get(TERMINAL_DIAGNOSTIC_LIMIT, 0)
+    if limit and (preview := verifier_diagnostic_preview(payload, diagnostic_bytes=limit)):
+        return {TERMINAL_VERIFIER_DIAGNOSTIC: preview}
+    return {}
+
+
+def validate_terminal_diagnostic(recording, checkpoint):
+    report = checkpoint.get("check_report")
+    limit = recording.opening["darwin_config"].get(TERMINAL_DIAGNOSTIC_LIMIT, 0)
+    if (recording.writer.category != INTERACTIVE_DARWIN_RECORDING
+            or recording.extra.get("pending_verifier") is not True or recording.extra.get("terminal_verified")
+            or checkpoint.get("terminal_verified") is not True or checkpoint.get("pending_verifier") is not False
+            or not isinstance(report, dict) or report.get("status") not in TERMINAL_DIAGNOSTIC_STATES
+            or type(report.get("exit_code")) is not int
+            or not valid_terminal_diagnostic(checkpoint[TERMINAL_VERIFIER_DIAGNOSTIC], limit=limit)):
+        raise ValueError("The diagnostic does not match its settled Darwin verifier.")
 
 
 def checkpoint_feedback(report, payload=None, *, diagnostic_bytes=DEFAULT_DIAGNOSTIC_BYTES):
@@ -232,7 +274,7 @@ class DarwinCompletionCheck:
     async def run(
         self, tool_manager, session_id: str, *, iteration: int | None = None,
         before_effect: Callable[[dict | None], Awaitable[None]] | None = None,
-        on_exit: Callable[[dict, str], Awaitable[None]] | None = None,
+        on_exit: Callable[[dict, str, dict], Awaitable[None]] | None = None,
         confirm_candidate: Callable[[], Awaitable[None]] | None = None,
     ) -> str:
         from llmcore.models import ToolCall
@@ -256,7 +298,7 @@ class DarwinCompletionCheck:
             if iteration is not None:
                 diagnostic_feedback = checkpoint_feedback(report, payload, diagnostic_bytes=self.diagnostic_bytes)
             if on_exit is not None and "exit_code" in report:
-                await on_exit(outcome, diagnostic_feedback or "")
+                await on_exit(outcome, diagnostic_feedback or "", payload)
 
         self._active_report = report
         self._before_effect = before_effect
@@ -308,13 +350,14 @@ class DarwinCompletionCheck:
             except Exception as exc:
                 raise DarwinStop("effect_checkpoint_failed", "Could not save the Darwin verifier receipt.") from exc
 
-        async def save_verdict(feedback: str, observed_calls: list[dict]) -> None:
+        async def save_verdict(feedback: str, observed_calls: list[dict], *, terminal_diagnostic=None) -> None:
             nonlocal pending
             await save({
                 "pending_verifier": False, "check_report": deepcopy(self.report), "tool_calls": observed_calls,
                 **(self.post_hook_job.post_hook_settlement if self.post_hook_job is not None else {}),
                 **({VERIFIER_PRE_HOOK: None} if recording is not None and recording.extra.get(VERIFIER_PRE_HOOK) else {}),
                 **({"terminal_verified": True} if iteration is None else {"check_feedback": feedback}),
+                **(terminal_diagnostic or {}),
             })
             pending = False
 
@@ -332,7 +375,7 @@ class DarwinCompletionCheck:
             await save(admission)
             pending = True
 
-        async def record_exit(outcome: dict, feedback: str) -> None:
+        async def record_exit(outcome: dict, feedback: str, payload: dict) -> None:
             # Persist before observational hooks or result callbacks can interrupt the turn.
             if direct_inputs is not None and self.report["status"] == "passed":
                 after = await asyncio.to_thread(observe_edit_images, images)
@@ -340,7 +383,8 @@ class DarwinCompletionCheck:
                 if paths:
                     self.report.update(status="superseded", unconfirmed_edit_inputs=paths)
                     outcome = {**outcome, "ok": False}
-            await save_verdict(feedback, [*tool_calls, outcome])
+            diagnostic = terminal_diagnostic_fields(recording, self.report, payload) if iteration is None else None
+            await save_verdict(feedback, [*tool_calls, outcome], terminal_diagnostic=diagnostic)
 
         if (recording is not None and recording.opening.get("supervise_required_check") is True
                 and (confirm_candidate is None or recording.opening.get("verify_after_edits"))):

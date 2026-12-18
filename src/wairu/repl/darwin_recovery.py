@@ -344,6 +344,10 @@ async def start_recorded_darwin(
         if getattr(cognitive_cycle_of(manager), "supports_act_resume", False) is not True:
             raise ValueError("The installed llmcore cannot record native edits for verified delivery.")
         paths = prepare_edit_paths(Path.cwd(), paths)
+    if verifier is not None:
+        from wairu.sessions.darwin_check import TERMINAL_DIAGNOSTIC_LIMIT, terminal_diagnostic_limit
+
+        darwin_config[TERMINAL_DIAGNOSTIC_LIMIT] = terminal_diagnostic_limit(cfg)
     snapshot_limits(darwin_config)
     if not darwin_model_calls_metered(manager):
         raise ValueError("The installed llmcore cannot record interactive Darwin model attempts.")

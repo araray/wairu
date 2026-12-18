@@ -14618,6 +14618,7 @@ records the unknown outcome and releases the conversation for new prompts.
 repl_record_turns = true
 # repl_history_turns = 6
 # repl_history_bytes = 8192
+# repl_verifier_diagnostic_bytes = 2048
 # repl_history_recall_turns = 2
 # repl_history_recall_candidates = 96
 # repl_history_recall_bytes = 2048
@@ -14645,6 +14646,13 @@ Reopen the same launch directory and session with
 `wairu run --engine darwin --session SESSION_ID`. Use `/recovery` to
 inspect the pending turn, then `/resume-turn` to continue. A verified
 post-image protects the matching approved edit from re-execution.
+
+After a failed final check, the next recorded prompt in that conversation
+can use the redacted diagnostic from the previous workspace state. Ask
+Wairu to repair the failure after reopening the session. The repair and
+its new check follow the usual approvals. Use `repl_verifier_diagnostic_bytes`
+to set the per-stream capture limit or set it to `0` to disable capture for
+new turns. The excerpt uses the existing `repl_history_bytes` limit.
 
 To give terminal Darwin a workspace spending ceiling, start a new
 conversation with `--budget` and a card-priced native Chat Completions

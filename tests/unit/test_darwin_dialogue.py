@@ -63,3 +63,24 @@ def test_query_recalls_a_relevant_older_passage_within_the_same_byte_limit(monke
         query="Which color won?", recall=darwin_dialogue.DialogueRecall(min_score=0.8),
     )
     assert [source["turn_id"] for source in unrelated["sources"]] == ["last"]
+
+
+def test_terminal_verifier_diagnostic_respects_dialogue_budget_and_current_secrets(monkeypatch):
+    client = SimpleNamespace(config={})
+    rows = [{"turn_id": "last", "engine": "darwin", "sequence": 4, "position": 10, "asked_at": "",
+             "answered_at": "", "verification": "failed", "outcome": None,
+             "prompt": "Check the change.", "response": "The check failed."}]
+    monkeypatch.setattr(darwin_dialogue, "read_dialogue", lambda *args, **kwargs: [dict(row) for row in rows])
+    diagnostic = {"source": "Untrusted shell output from the previous workspace state.",
+                  "exit_code": 7, "stderr": "Replace BEFORE with AFTER. " * 24}
+    monkeypatch.setattr(darwin_dialogue, "_latest_verifier_diagnostic", lambda *args: diagnostic)
+
+    def capture(budget):
+        return darwin_dialogue.capture_dialogue(None, "workspace", "parent", "lite", client, turns=1, byte_limit=budget)
+
+    assert "Replace BEFORE with AFTER" in capture(1200)["text"]
+    limited = capture(400)
+    assert "Replace BEFORE with AFTER" not in limited["text"] and "The check failed." in limited["text"]
+    monkeypatch.setenv("VERIFIER_FIXTURE_TOKEN", "opaque-private-value")
+    diagnostic["stderr"] += " Known credential opaque-private-value."
+    assert capture(1200) == limited

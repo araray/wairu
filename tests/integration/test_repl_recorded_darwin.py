@@ -43,6 +43,93 @@ def _recorded_darwin_status(workspace, env, profile):
     return json.loads(invoke(workspace, env, profile, "turn", "show", turn["id"]).stdout)
 
 
+@pytest.mark.parametrize("boundary", ["settled-direct", "supervisor-exit"])
+def test_reopened_darwin_repair_receives_the_previous_terminal_verifier_diagnosis(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("avui")
+    from tests.integration.test_recorded_darwin import hold_verifier_job_checkpoint
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "candidate.txt"
+    target.write_text("BEFORE\n")
+    ledger, barrier = tmp_path / "checks", tmp_path / "exit-barrier"
+    diagnostic = "Set candidate to AFTER."
+    secret = "sk-fixtureNeverCarryThisValue"
+    (workspace / "verify.py").write_text(
+        "from pathlib import Path\n"
+        "value = Path('candidate.txt').read_text().strip()\n"
+        f"with Path({str(ledger)!r}).open('a') as stream: print(value, file=stream)\n"
+        f"if value != 'AFTER':\n    print({f'{diagnostic} token={secret}'!r})\n    raise SystemExit(7)\n"
+    )
+    repair_inputs = []
+
+    class VerifierScript(Script):
+        def answer(self, body):
+            wire = json.dumps(body["messages"])
+            if "strategic planning agent" in wire:
+                return "1. Inspect the saved evidence.\n2. Report the result."
+            if "You are a reflective AI agent" in wire:
+                return "STEP_COMPLETED: no\nPROGRESS: 0.5"
+            if "Repair the previous failure." not in wire:
+                return "Final Answer: The candidate is ready to check."
+            repair_inputs.append(diagnostic in wire)
+            if diagnostic not in wire:
+                return "Final Answer: No saved diagnostic."
+            assert secret not in wire and "token=[REDACTED]" in wire
+            if target.read_text() == "BEFORE\n":
+                return "repair", "patch_file", {"path": target.name, "old_string": "BEFORE", "new_string": "AFTER"}
+            return "Final Answer: The candidate repair is ready."
+
+    provider = VerifierScript()
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        config = profile.read_text() + "repl_record_turns = true\nrepl_max_iterations = 6\n"
+        if boundary == "settled-direct":
+            config = config.replace("[wairu.protocol]\n", "[wairu.protocol]\nsupervise_required_check = false\n")
+        profile.write_text(config)
+        cli = [str(Path(sys.executable).with_name("wairu"))]
+        args = ["--config", str(profile), "run", "--engine", "darwin", "--session", "repair-diagnosis",
+                "--tui-backend", "avui", "--require-check", f"{shlex.quote(sys.executable)} -B verify.py"]
+        opening = cli if boundary == "settled-direct" else hold_verifier_job_checkpoint(barrier)
+        with Peer([*opening, *args], env, workspace, 60, tmp_path / "original.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Check the candidate.\r")
+            peer.terminal(b"/allow 1")
+            peer.send(b"/allow 1\r")
+            if boundary == "supervisor-exit":
+                while not barrier.is_file() and peer.process.poll() is None and time.monotonic() < peer.deadline:
+                    time.sleep(0.04)
+                assert barrier.is_file() and ledger.read_text() == "BEFORE\n"
+                peer.kill()
+            else:
+                peer.terminal(b"Required shell check failed")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=15) == 0
+        before = len(provider.requests)
+        with Peer([*cli, *args], env, workspace, 60, tmp_path / "repair.log") as peer:
+            peer.terminal(b"Enter sends")
+            if boundary == "supervisor-exit":
+                peer.send(b"/resume-turn\r")
+                peer.terminal(b"Required shell check failed")
+                assert len(provider.requests) == before
+            assert _recorded_darwin_status(workspace, env, profile)["required_check"]["exit_code"] == 7
+            peer.send(b"Repair the previous failure.\r")
+            observed = peer.terminal(b"/allow 1", b"No saved diagnostic")
+            assert observed == b"/allow 1" and repair_inputs == [True], repair_inputs
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"/allow 2")
+            peer.send(b"/allow 2\r")
+            peer.terminal(b"Required shell check passed")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+    assert target.read_text() == "AFTER\n" and ledger.read_text().splitlines() == ["BEFORE", "AFTER"]
+    assert not provider.failures and secret not in json.dumps(provider.requests)
+
+
 @pytest.mark.parametrize("surface", ["cli", "avui", "picker-file", "picker-unknown"])
 def test_interactive_darwin_accepts_an_operator_observation_after_shell_interruption(tmp_path, monkeypatch, surface):
     pytest.importorskip("avui")

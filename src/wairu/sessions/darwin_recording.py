@@ -626,6 +626,10 @@ class DarwinRecording:
                     if len(job_keys) != 1:
                         raise ValueError("A Darwin verifier admission must bind one job.")
                     self._validate_verifier_job(body, next(iter(job_keys)))
+                if "terminal_verifier_diagnostic" in body:
+                    from wairu.sessions.darwin_check import validate_terminal_diagnostic
+
+                    validate_terminal_diagnostic(self, body)
                 hook = body.get("pending_tool_hook") or {}
                 if VERIFIER_PRE_HOOK in body:
                     self._validate_verifier_pre_hook(body)

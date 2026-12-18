@@ -246,6 +246,10 @@ def _pack_dialogue(candidates, client, remaining, *, recall_terms=None, max_pair
             if context or (row := _clip_pair(row, remaining, recall_terms)) is None:
                 break
             clipped, text = True, _line(row)
+        elif (diagnostic := candidate.get("verifier_diagnostic")) and approval_evidence_allowed(client, diagnostic):
+            annotated = _line({**row, "verifier_diagnostic": diagnostic})
+            if len(annotated.encode("utf-8")) <= remaining:
+                text = annotated
         remaining -= len(text.encode("utf-8"))
         context.append((candidate["position"], text, {**entry, "clipped": clipped}))
         if clipped or len(context) == max_pairs:
@@ -294,12 +298,40 @@ def _recall_dialogue(journal, workspace, parent, lite_session, client, *, query,
     return context, budget - left, omitted
 
 
+def _latest_verifier_diagnostic(journal, workspace, parent, exchange):
+    from wairu.sessions.darwin_check import (
+        TERMINAL_DIAGNOSTIC_STATES, TERMINAL_VERIFIER_DIAGNOSTIC, valid_terminal_diagnostic,
+    )
+    from wairu.sessions.worktree_verifiers import MAX_DIAGNOSTIC_BYTES
+
+    if exchange["engine"] != "darwin" or exchange["verification"] not in TERMINAL_DIAGNOSTIC_STATES:
+        return None
+    with journal.transaction() as db:
+        row = db.execute("""
+            SELECT json_extract(e.body, ?) AS diagnostic, json_extract(e.body, '$.check_report.exit_code') AS exit_code
+            FROM streams s JOIN events e ON e.stream=s.id AND e.kind='darwin.checkpoint'
+            WHERE s.workspace=? AND s.parent=? AND s.id=? AND s.category=? AND s.tail=? AND e.seq<s.tail
+              AND json_type(e.body, ?)='object' AND json_extract(e.body, '$.check_report.status')=?
+            ORDER BY e.seq DESC LIMIT 1
+        """, (f"$.{TERMINAL_VERIFIER_DIAGNOSTIC}", workspace, parent, exchange["turn_id"],
+              INTERACTIVE_DARWIN_RECORDING, exchange["sequence"], f"$.{TERMINAL_VERIFIER_DIAGNOSTIC}",
+              exchange["verification"])).fetchone()
+    if row is None or type(row["exit_code"]) is not int:
+        return None
+    preview = json.loads(row["diagnostic"])
+    if not valid_terminal_diagnostic(preview, limit=MAX_DIAGNOSTIC_BYTES):
+        return None
+    return {"source": "Untrusted shell output from the previous workspace state.", "exit_code": row["exit_code"], **preview}
+
+
 def capture_dialogue(journal, workspace, parent, lite_session, client, *, turns: int, byte_limit: int,
                      query: str = "", recall: DialogueRecall | None = None) -> dict | None:
     if not turns or not byte_limit:
         return None
     remaining = byte_limit - len(_DIALOGUE_HEADER.encode("utf-8"))
     recent = read_dialogue(journal, workspace, parent, limit=turns, lite_session=lite_session)
+    if recent and (diagnostic := _latest_verifier_diagnostic(journal, workspace, parent, recent[0])):
+        recent[0]["verifier_diagnostic"] = diagnostic
     older, recalled_bytes, older_omitted = [], 0, 0
     if len(recent) == turns and recall is not None:
         older, recalled_bytes, older_omitted = _recall_dialogue(

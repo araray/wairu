@@ -311,7 +311,7 @@ async def restore_verifier_job(recording, *, shell=None, hooks=None):
     """Adopt the original exit offline or start a queued job under the restored shell policy."""
     if not (proof := pending_verifier_job(recording)):
         return
-    from wairu.sessions.darwin_check import DarwinCompletionCheck, checkpoint_feedback
+    from wairu.sessions.darwin_check import DarwinCompletionCheck, checkpoint_feedback, terminal_diagnostic_fields
     from wairu.sessions.worktree_verifiers import DEFAULT_DIAGNOSTIC_BYTES
 
     job = DarwinVerifierJob(recording, proof)
@@ -354,7 +354,7 @@ async def restore_verifier_job(recording, *, shell=None, hooks=None):
             result["edit_verdict"] = job.edit_gate.verdict_for(job.candidate, report["checkpoint"], report["command_sha256"])
     else:
         outcome = check.observe_shell_report(report, payload)
-        result = {"terminal_verified": True}
+        result = {"terminal_verified": True, **terminal_diagnostic_fields(recording, report, payload)}
     await recording.checkpoint(session_id=recording.session_id, extra={
         "pending_verifier": False, "check_report": report, **result, **job.post_hook_settlement,
         **({VERIFIER_PRE_HOOK: None} if "pre_hook" in proof else {}),

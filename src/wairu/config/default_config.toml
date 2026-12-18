@@ -198,6 +198,7 @@ repl_record_turns = false
 # Set either value to zero to disable this context on new turns.
 repl_history_turns = 6
 repl_history_bytes = 8192
+# repl_verifier_diagnostic_bytes = 2048  # Bytes per failed verifier stream. Set to zero to disable capture.
 # Use Semantiscan lexical recall for older settled dialogue. Zero disables the corresponding allowance.
 # repl_history_recall_turns = 2
 # repl_history_recall_candidates = 96
