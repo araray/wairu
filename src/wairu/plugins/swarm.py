@@ -2448,7 +2448,7 @@ class LocalSwarm:
                         require_darwin_descriptor,
                     )
                     from wairu.sessions.swarm_darwin_archive import darwin_follow_history
-                    from wairu.sessions.swarm_darwin_live_sources import LIVE_SOURCE_LIMITS
+                    from wairu.sessions.swarm_darwin_live_sources import ARCHIVED_GREP_SOURCE_POLICY, LIVE_SOURCE_LIMITS
 
                     if not (guarded or worker_checkpoint):
                         raise ValueError("Darwin workers require recorded model phases")
@@ -2483,6 +2483,7 @@ class LocalSwarm:
                                     self.runtime, recall_source_reads=prior_engine.get("recall_source_reads") is True,
                                     checkout=checkout_mounts.get(ordinal),
                                     source_limits=prior_engine.get(LIVE_SOURCE_LIMITS),
+                                    exact_grep=prior_engine.get(ARCHIVED_GREP_SOURCE_POLICY) is True,
                                 ),
                             }
                         position = str(ordinal)

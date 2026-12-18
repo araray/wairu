@@ -1352,6 +1352,118 @@ main()
     assert (origin / "source.txt").read_text() == original
 
 
+@pytest.mark.parametrize("transition", ["follow", "settled-turn"])
+def test_darwin_refreshes_an_inherited_grep_of_a_read_only_dependency(tmp_path, transition):
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    old, current, latest = ("RULE-old-dependency", "RULE-current-dependency", "RULE-latest-dependency")
+    neighbour = "RULE-stable-sibling"
+    (origin / "dependency.txt").write_text(old + "\n")
+    (origin / "neighbor.txt").write_text(neighbour + "\n")
+    (origin / "remainder.txt").write_text("RULE-third-match\n")
+    (origin / "state.txt").write_text("pending\n")
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "base")
+    cli = Path(sys.executable).with_name("wairu")
+    dependency = checkout / "dependency.txt"
+    cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop(self, kind, key, **body):
+    await record(self, kind, key, **body)
+    if kind == 'attempt.started' and body['step'] == 0:
+        os._exit(74)
+RecordedWorkerTurn.add = stop
+main()
+"""
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, wire):
+            phase = len(self.requests)
+            text = "\n".join(message["content"] or "" for message in wire["messages"])
+            if phase == 1:
+                return "Plan:\n1. Inspect the dependency rules."
+            if phase == 2:
+                return "lookup", "grep", {"pattern": "RULE", "include": "*.txt", "max_results": 2, "view": "grouped"}
+            if phase == 3:
+                assert old in text and neighbour in text and "next_search" in text
+                dependency.write_text(current + "\n")
+                if transition == "follow":
+                    return "Final Answer: Measured the original rule. GOAL_COMPLETE"
+                return "Final Answer: Measured the original rule. The edit is still pending."
+            if phase >= 4:
+                if old in text or neighbour not in text:
+                    raise ValueError(f"Phase {phase} kept old dependency={old in text}, sibling={neighbour in text}")
+                assert "rerun_search" in text and "next_search" not in text
+                expected = current if phase < 8 else latest
+                assert byte_revision((expected + "\n").encode()) in text
+            if phase == 4:
+                return "Plan:\n1. Confirm the dependency.\n2. Record the current rule in the assigned file."
+            if phase == 5:
+                return "target", "read_file_lines", {"path": "state.txt", "limit": 1}
+            if phase == 6:
+                return "prepare", "patch_file", {"path": "state.txt", "old_string": "pending", "new_string": "checking",
+                                                  "expected_revision": byte_revision(b"pending\n")}
+            if phase == 7:
+                assert (checkout / "state.txt").read_text() == "checking\n"
+                dependency.write_text(latest + "\n")
+                return "dependency", "read_file_lines", {"path": "dependency.txt", "limit": 1}
+            if phase == 8:
+                assert f"1|{latest}" in text and byte_revision((current + "\n").encode()) not in text
+                return "record", "patch_file", {"path": "state.txt", "old_string": "checking", "new_string": latest,
+                                                 "expected_revision": byte_revision(b"checking\n")}
+            assert phase == 9
+            return "Final Answer: Recorded the verified dependency rule. GOAL_COMPLETE"
+
+    writer = Writer()
+    with fixture.serve(writer) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        if "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write("\n[wairu.swarm_darwin]\nturn_history_bytes=16384\n"
+                         '[wairu.subagents]\nmax_iterations_per_child=2\n')
+
+        def run(*args, cut_before_send=False):
+            launch, prefix = (sys.executable, ["-B", "-c", cut]) if cut_before_send else (cli, [])
+            code, expired, out, err = fixture.invoke(launch, [*prefix, *flags[:2], *args], env, origin, 65)
+            assert (code, expired, writer.failures) == (74 if cut_before_send else 0, False, []), (out, err, writer.failures)
+            return None if cut_before_send else json.loads(out)
+
+        assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "state.txt")["assignment"]
+        batch = run("swarm", "run", "--task", "Inspect the dependency rule.",
+                    "--model", f"deepseek:{fixture.MODEL}", "--member-engine", "1=darwin",
+                    "--worktree", f"1={assignment}")
+        if transition == "follow":
+            assert batch["state"] == "completed" and len(writer.requests) == 3
+            [first] = batch["members"]
+            run("swarm", "follow", first["agent_id"], "Record the current dependency rule in state.txt.",
+                "--engine", "darwin", "--require-edit", cut_before_send=True)
+            assert len(writer.requests) == 3
+            [follow] = [row for row in run("swarm", "list") if row["id"] != batch["batch_id"]]
+            profile.write_text(profile.read_text().replace(
+                "turn_history_bytes=16384\n", "turn_history_bytes=16384\nretire_archived_grep_sources=false\n",
+            ))
+            batch = run("swarm", "resume", follow["id"], "--generation", "1", "--member", "1", "--retry-unknown")
+        assert batch["state"] == "completed" and len(writer.requests) == 9, (
+            [member.get("result") for member in batch["members"]], len(writer.requests),
+        )
+        assert batch["members"][0]["engine"] == "darwin"
+        assert (checkout / "state.txt").read_text() == latest + "\n"
+        assert dependency.read_text() == latest + "\n"
+    assert (origin / "dependency.txt").read_text() == old + "\n"
+    assert (origin / "state.txt").read_text() == "pending\n"
+
+
 @pytest.mark.parametrize(
     "boundary", ["completion", "closed-partial", "restart", "revised", "drift", "exhausted", "owner-blocked"],
 )

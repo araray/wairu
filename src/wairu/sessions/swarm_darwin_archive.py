@@ -196,9 +196,8 @@ class DarwinReadArchive:
         )
 
 
-def _transcript_reads(prefix):
-    """Index journal-backed numbered results by position in the frozen worker transcript."""
-    reads = []
+def _transcript_results(prefix, tools):
+    """Locate paired, journal-backed tool results in the frozen worker transcript."""
     for index in range(len(prefix) - 1, 0, -1):
         message, proposal = prefix[index], prefix[index - 1]
         if (message.role != "tool" or proposal.role != "assistant" or len(proposal.tool_calls or ()) != 1
@@ -209,18 +208,23 @@ def _transcript_reads(prefix):
             continue
         [call] = proposal.tool_calls
         tool = call.get("function", {}).get("name")
-        if call.get("id") != message.tool_call_id or tool not in {"read_file_lines", "read_file_ranges"}:
+        if call.get("id") != message.tool_call_id or tool not in tools:
             continue
         try:
             page = json.loads(message.content)
         except ValueError:
             continue
-        if not isinstance(page, dict):
-            continue
+        if isinstance(page, dict):
+            yield index + 1, tool, page
+
+
+def _transcript_reads(prefix):
+    reads = []
+    for position, tool, page in _transcript_results(prefix, {"read_file_lines", "read_file_ranges"}):
         if tool == "read_file_lines":
-            reads.append((index + 1, tool, [(None, page)]))
+            reads.append((position, tool, [(None, page)]))
         elif isinstance(pages := page.get("results"), list) and 1 <= len(pages) <= READ_FILE_RANGES_LIMIT:
-            reads.append((index + 1, tool, list(enumerate(pages, 1))))
+            reads.append((position, tool, list(enumerate(pages, 1))))
     return reads
 
 
@@ -242,20 +246,29 @@ def _archived_worktree_reads(messages, checkout):
             yield position, tool, paths
 
 
-def _snapshot_archived_sources(messages, checkout, limits):
+def _snapshot_archived_sources(messages, checkout, limits, *, grep_reader=None, prefer_owned=False):
+    from wairu.sessions.darwin_source_history import grep_source_cursors
     from wairu.sessions.summary_live_sources import LiveSourceChecks
 
-    def allowed(_tool, relative):
+    def allowed(tool, relative):
         path = checkout.root / relative
         try:
+            if tool == "grep":
+                return grep_reader._resolve(str(path)) == path
             return checkout.resolve(relative, [str(checkout.root)]) == path
-        except PermissionError:
+        except (OSError, RuntimeError, ValueError):
             return False
 
     checks = LiveSourceChecks(checkout.root, limits, allowed)
-    for _, tool, paths in _archived_worktree_reads(messages, checkout):
-        for path in paths:
-            checks.revision(tool, path.relative_to(checkout.root).as_posix())
+    candidates = [(position, tool, path) for position, tool, paths in _archived_worktree_reads(messages, checkout)
+                  for path in paths]
+    if grep_reader is not None:
+        candidates.extend((position, tool, Path(cursor["path"]))
+                          for position, tool, result in _transcript_results(messages, {"grep"})
+                          for cursor in grep_source_cursors(result, checkout.root))
+        candidates.sort(key=lambda item: (prefer_owned and not checkout.owns(item[2]), -item[0]))
+    for _, tool, path in candidates:
+        checks.revision(tool, path.relative_to(checkout.root).as_posix())
     return {path: revision for path, revision in checks.revisions.items() if revision != "unavailable"}
 
 
@@ -281,6 +294,10 @@ def _owned_read_ids(messages, checkout):
     return {messages[position - 1].id for position, _, _ in _archived_worktree_reads(messages, checkout)}
 
 
+def _grep_read_ids(messages):
+    return {messages[position - 1].id for position, _, _ in _transcript_results(messages, {"grep"})}
+
+
 def _prepare_follow_sources(messages, checkout, limits):
     exact = _owned_read_ids(messages, checkout)
     revisions = _snapshot_archived_sources(messages, checkout, limits)
@@ -289,7 +306,7 @@ def _prepare_follow_sources(messages, checkout, limits):
 
 
 async def darwin_follow_history(client, source, max_bytes, runtime=None, *, recall_source_reads=False,
-                                checkout=None, source_limits=None):
+                                checkout=None, source_limits=None, exact_grep=False):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
 
     from wairu.integrations.grimoire_runtime import bundled_runtime
@@ -303,9 +320,11 @@ async def darwin_follow_history(client, source, max_bytes, runtime=None, *, reca
     _, messages = await read_review_prefix(client, source)
     options = {"native_calls": True, "worker_evidence": True, "line_evidence": True, "alias_repeated_user_text": True}
     replaced = ()
-    exact = ()
+    exact = set()
     if checkout is not None and source_limits:
         messages, exact, replaced = await asyncio.to_thread(_prepare_follow_sources, messages, checkout, source_limits)
+    if exact_grep:
+        exact |= _grep_read_ids(messages)
     try:
         try:
             text, excerpts = await asyncio.to_thread(
@@ -350,21 +369,36 @@ def _settled_messages(worker, iteration, max_turns):
     ]
 
 
-def snapshot_darwin_turn_sources(worker, iteration, max_turns, limits):
+def snapshot_darwin_turn_sources(worker, iteration, max_turns, limits, entries=()):
     """Capture worktree revisions once for a newly admitted Darwin iteration."""
-    return _snapshot_archived_sources(_settled_messages(worker, iteration, max_turns), worker.checkout, limits)
+    from wairu.sessions.swarm_darwin_live_sources import ARCHIVED_GREP_SOURCE_POLICY, LIVE_SOURCE_OWNED_FIRST
+    from wairu.sessions.tool_dispatch import _is_builtin_grep
+
+    grep_reader = None
+    if worker.engine.get(ARCHIVED_GREP_SOURCE_POLICY):
+        grep_reader = next((tool.handler.__self__ for tool, source in entries if source is None
+                            and _is_builtin_grep(tool) and tool.idempotent and not tool.requires_approval
+                            and tool.execution_target != "remote" and tool.handler.__self__.worker_checkout is worker.checkout),
+                           None)
+    return _snapshot_archived_sources(
+        _settled_messages(worker, iteration, max_turns), worker.checkout, limits,
+        grep_reader=grep_reader, prefer_owned=worker.engine.get(LIVE_SOURCE_OWNED_FIRST) is True,
+    )
 
 
 def darwin_turn_history(worker, iteration, question, max_bytes, *, max_turns, source_revisions=None, exact_numbered=False):
     """Recover the original assignment and project a bounded window of settled turns."""
     from wairu.sessions.coding_handoff import HandoffSizeExceeded, _archive_extract, _bounded_literal_extract
+    from wairu.sessions.swarm_darwin_live_sources import ARCHIVED_GREP_SOURCE_POLICY
     from wairu.sessions.worktree_read_context import opening_worktree_read_evidence
 
     question = darwin_assignment(worker, question)
     messages = _settled_messages(worker, iteration, max_turns)
     if not messages:
         return question, "", False
-    exact = _owned_read_ids(messages, worker.checkout) if exact_numbered else ()
+    exact = _owned_read_ids(messages, worker.checkout) if exact_numbered else set()
+    if worker.engine.get(ARCHIVED_GREP_SOURCE_POLICY):
+        exact |= _grep_read_ids(messages)
     replaced = {}
     if source_revisions is not None:
         messages, replaced = _project_archived_sources(messages, worker.checkout, source_revisions)

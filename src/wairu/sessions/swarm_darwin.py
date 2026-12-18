@@ -26,6 +26,7 @@ from wairu.sessions.summary_live_sources import live_limits, valid_live_limits
 from wairu.sessions.swarm_retry import WORKER_BUDGET_WAIT
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_darwin_live_sources import (
+    ARCHIVED_GREP_SOURCE_POLICY,
     ARCHIVE_SOURCE_REFRESH,
     LIVE_SOURCE_LIMITS,
     LIVE_SOURCE_OWNED_FIRST,
@@ -163,7 +164,7 @@ def read_darwin_binding(binding):
         "edit_correction_evidence", "scope_reserved_edit_decisions", "max_draft_repair_turns", "show_spend_availability",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "workflow_reader", "observe_source_reads", "recall_source_reads", "preserve_original_assignment",
-        LIVE_SOURCE_LIMITS, LIVE_SOURCE_OWNED_FIRST, GREP_SOURCE_POLICY,
+        LIVE_SOURCE_LIMITS, LIVE_SOURCE_OWNED_FIRST, GREP_SOURCE_POLICY, ARCHIVED_GREP_SOURCE_POLICY,
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -194,7 +195,8 @@ def read_darwin_binding(binding):
             or descriptor.get("project_history_results") is not True
         ))
         or any(binding[key] is not True or LIVE_SOURCE_LIMITS not in binding
-               for key in (GREP_SOURCE_POLICY, LIVE_SOURCE_OWNED_FIRST) if key in binding)
+               for key in (GREP_SOURCE_POLICY, LIVE_SOURCE_OWNED_FIRST, ARCHIVED_GREP_SOURCE_POLICY) if key in binding)
+        or (ARCHIVED_GREP_SOURCE_POLICY in binding and GREP_SOURCE_POLICY not in binding)
         or ("history_limits" in descriptor and (
             not descriptor["history_limits"] or not _valid_history_limits(descriptor["history_limits"])
             or ("retry_excerpt_chars" in descriptor["history_limits"] and not descriptor.get("retry_history_iterations"))
@@ -384,6 +386,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     retire_grep = config.get(GREP_SOURCE_POLICY, True)
     if type(retire_grep) is not bool:
         raise ValueError(f"Set wairu.swarm_darwin.{GREP_SOURCE_POLICY} to true or false")
+    retire_archived_grep = config.get(ARCHIVED_GREP_SOURCE_POLICY, True)
+    if type(retire_archived_grep) is not bool:
+        raise ValueError(f"Set wairu.swarm_darwin.{ARCHIVED_GREP_SOURCE_POLICY} to true or false")
     prefer_owned = config.get(LIVE_SOURCE_OWNED_FIRST, True)
     if type(prefer_owned) is not bool:
         raise ValueError(f"Set wairu.swarm_darwin.{LIVE_SOURCE_OWNED_FIRST} to true or false")
@@ -548,6 +553,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         **({LIVE_SOURCE_LIMITS: scope_limits} if scope_limits else {}),
         **({LIVE_SOURCE_OWNED_FIRST: True} if scope_limits and prefer_owned else {}),
         **({GREP_SOURCE_POLICY: True} if scope_limits and retire_grep else {}),
+        **({ARCHIVED_GREP_SOURCE_POLICY: True} if scope_limits and retire_grep and retire_archived_grep else {}),
         **({"recall_source_reads": True} if recall_source_reads else {}),
         **({"preserve_original_assignment": True} if preserve_assignment else {}),
         **({"observe_source_reads": True} if observe_reads else {}),
@@ -849,13 +855,16 @@ def _history_source_projectors(receipts, archives, live_sources=None):
             return None
         step = refresh(ordinal)
         inherited = live_sources.archived_revisions(step) if live_sources is not None else {}
-        if not (current or inherited):
+        if not (current or inherited or (live_sources is not None and receipts.worker.engine.get(ARCHIVED_GREP_SOURCE_POLICY))):
             return None
         for archive in archives:
             if archive in text:
                 if archive not in projections:
-                    projections[archive] = retire_archived_source_text(
+                    projection = retire_archived_source_text(
                         archive, inherited | current, refresh_cursors=bool(inherited),
+                    )
+                    projections[archive] = (
+                        live_sources.project_archived_grep(step, projection) if live_sources is not None else projection
                     )
                 text = text.replace(archive, projections[archive])
         return text
@@ -2181,6 +2190,7 @@ async def run_darwin_worker(dispatcher, receipts):
         archives.append(archive)
     if live_sources is not None:
         live_sources.attach_archives(archives)
+        await live_sources.prepare_opening()
     provider, model = ("pool", route.name) if isinstance(route, CodingPool) else (route.instance or route.provider, route.model)
     project_result, project_context = _history_source_projectors(receipts, archives, live_sources)
     project_results = policy.pop("project_history_results", False)

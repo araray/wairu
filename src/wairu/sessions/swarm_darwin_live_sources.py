@@ -16,7 +16,7 @@ from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.journal import contract_bytes
 from wairu.sessions.saved_text_reads import valid_saved_text_source
 from wairu.sessions.summary_live_sources import LiveSourceChecks
-from wairu.sessions.swarm_source_retirement import archived_numbered_source_paths
+from wairu.sessions.swarm_source_retirement import _archive_tool_quotes, _object, archived_numbered_source_paths
 from wairu.sessions.worktree_read_context import native_numbered_pages
 
 LIVE_SOURCE_LIMITS = "live_source_limits"
@@ -24,6 +24,7 @@ LIVE_SOURCE_OWNED_FIRST = "source_live_prefer_owned_paths"
 LIVE_SOURCE_RECEIPT = "darwin_live_source_revisions"
 OPENING_SOURCE_REVISIONS = "darwin_opening_source_revisions"
 ARCHIVE_SOURCE_REFRESH = "darwin_archive_source_refresh"
+ARCHIVED_GREP_SOURCE_POLICY = "retire_archived_grep_sources"
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 
 
@@ -60,6 +61,36 @@ def _owned_archive_paths(text, checkout):
                 yield reader, relative
 
 
+def _archived_grep_quotes(lines, root):
+    for position, tool, _, quote in _archive_tool_quotes(lines, None):
+        if tool != "grep":
+            continue
+        payload = _object(quote.get("text"))
+        if "error" in payload:
+            continue
+        cursors = [cursor for cursor in grep_source_cursors(payload, root)
+                   if _valid_archive_path(Path(cursor["path"]).relative_to(root).as_posix())]
+        if cursors:
+            yield position, quote, payload, cursors
+
+
+def _valid_archive_path(path):
+    return valid_saved_text_source(path) and "\\" not in path and ":" not in path and ".git" not in path.lower().split("/")
+
+
+def _archive_grep_paths(text, root):
+    return tuple(dict.fromkeys(Path(cursor["path"]).relative_to(root).as_posix()
+                               for _, _, _, cursors in _archived_grep_quotes(text.split("\n"), root)
+                               for cursor in cursors))
+
+
+def _follow_grep_paths(turn):
+    engine = turn.worker.engine
+    if engine.get(ARCHIVED_GREP_SOURCE_POLICY) and (history := engine.get("follow_history")):
+        return _archive_grep_paths(history["text"], turn.worker.checkout.root)
+    return ()
+
+
 def _admitted_archive_paths(turn):
     opening = turn.opened or {}
     if not opening.get(ARCHIVE_SOURCE_REFRESH):
@@ -67,6 +98,7 @@ def _admitted_archive_paths(turn):
     paths = set(opening.get(OPENING_SOURCE_REVISIONS, ()))
     if history := turn.worker.engine.get("follow_history"):
         paths.update(path for _, path in _owned_archive_paths(history["text"], turn.worker.checkout))
+    paths.update(_follow_grep_paths(turn))
     return paths
 
 
@@ -80,6 +112,8 @@ def valid_live_source_receipt(turn, step, revisions, limits):
     paths = {path for _, path in _recorded_paths(turn, step)}
     if step:
         paths.update(_admitted_archive_paths(turn))
+    else:
+        paths.update(_follow_grep_paths(turn))
     return all(path in paths and isinstance(revision, str) and (revision == "missing" or _REVISION.fullmatch(revision))
                for path, revision in revisions.items())
 
@@ -91,8 +125,9 @@ def valid_opening_source_revisions(turn, revisions):
     return (
         turn.iteration > 0 and worker.checkout is not None and engine.get("turn_history") and limits
         and isinstance(revisions, dict) and len(revisions) <= limits["paths"]
-        and all(valid_saved_text_source(path) and "\\" not in path and ":" not in path
-                and worker.checkout.owns(worker.checkout.root / path) and isinstance(revision, str)
+        and all(_valid_archive_path(path)
+                and (engine.get(ARCHIVED_GREP_SOURCE_POLICY) or worker.checkout.owns(worker.checkout.root / path))
+                and isinstance(revision, str)
                 and (revision == "missing" or _REVISION.fullmatch(revision)) for path, revision in revisions.items())
     )
 
@@ -125,6 +160,8 @@ class WorktreeHistorySources:
         self._prepared_step = None
         self._prepared = {}
         self._archives = ()
+        self._follow_grep = ()
+        self._archived_grep = ()
 
     def attach_archives(self, archives):
         if not (self._turn.opened or {}).get(ARCHIVE_SOURCE_REFRESH):
@@ -133,6 +170,11 @@ class WorktreeHistorySources:
         admitted = _admitted_archive_paths(self._turn)
         self._archives = tuple(dict.fromkeys((name, path) for text in archives
                                               for name, path in _owned_archive_paths(text, checkout) if path in admitted))
+        if self._turn.worker.engine.get(ARCHIVED_GREP_SOURCE_POLICY):
+            self._follow_grep = _follow_grep_paths(self._turn)
+            self._archived_grep = tuple(dict.fromkeys(path for text in archives
+                                                     for path in _archive_grep_paths(text, self.root)
+                                                     if path in admitted))
 
     def archived_revisions(self, step):
         if not step or not self._archives:
@@ -151,7 +193,9 @@ class WorktreeHistorySources:
     def _check(self, step):
         checks = LiveSourceChecks(self.root, self._limits, self._allowed)
         revisions = {}
-        sources = chain(_recorded_paths(self._turn, step), self._archives if step else ())
+        grep_paths = self._archived_grep if step else self._follow_grep
+        sources = chain(_recorded_paths(self._turn, step), self._archives if step else (),
+                        (("grep", path) for path in grep_paths))
         worker = self._turn.worker
         if worker.engine.get(LIVE_SOURCE_OWNED_FIRST):
             sources = sorted(sources, key=lambda source: not worker.checkout.owns(self.root / source[1]))
@@ -164,14 +208,40 @@ class WorktreeHistorySources:
 
     async def prepare(self, ordinal):
         step = ordinal - 1
-        if step not in self._turn.darwin_live_source_revisions:
+        opening_prepared = step == 0 and self._prepared_step == 0 and bool(self._follow_grep)
+        if not opening_prepared and step not in self._turn.darwin_live_source_revisions:
             self._prepared = await asyncio.to_thread(self._check, step)
             self._prepared_step = step
+
+    async def prepare_opening(self):
+        if self._follow_grep:
+            await self.prepare(1)
 
     def revisions(self, step):
         return self._turn.darwin_live_source_revisions.get(
             step, self._prepared if step == self._prepared_step else {},
         )
+
+    def project_archived_grep(self, step, text):
+        if not self._turn.worker.engine.get(ARCHIVED_GREP_SOURCE_POLICY):
+            return text
+        revisions = self.revisions(step)
+        if not step:
+            revisions = (self._turn.opened or {}).get(OPENING_SOURCE_REVISIONS, {}) | revisions
+        lines = text.split("\n")
+        for position, quote, payload, cursors in _archived_grep_quotes(lines, self.root):
+            live = {cursor["path"]: revisions.get(Path(cursor["path"]).relative_to(self.root).as_posix(), "unavailable")
+                    for cursor in cursors}
+            if update := project_grep_sources(cursors, payload, 0, {}, live):
+                bound = len(lines[position].encode())
+                rendered = json_line({**quote, "text": json_line(update)})
+                if len(rendered.encode()) > bound:
+                    compact = project_grep_sources(cursors, None, 0, {}, live, bound=len(quote["text"]))
+                    rendered = json_line({**quote, "text": json_line(compact)})
+                if len(rendered.encode()) > bound:
+                    rendered = json_line({**quote, "text": json_line({"rerun_search": True})})
+                lines[position] = rendered
+        return "\n".join(lines)
 
     def project_grep(self, step, result, current):
         from wairu.sessions.tool_dispatch import format_tool_result_content

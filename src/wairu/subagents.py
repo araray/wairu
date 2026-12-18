@@ -1329,10 +1329,13 @@ class SubagentRunner:
                     from wairu.sessions.swarm_darwin_live_sources import LIVE_SOURCE_LIMITS
 
                     if limits := engine.get(LIVE_SOURCE_LIMITS):
+                        archive_readers = (
+                            () if self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool) else self._tool_entries
+                        )
                         try:
                             darwin_opening_sources = await asyncio.to_thread(
                                 snapshot_darwin_turn_sources, self._recorded_worker, iteration,
-                                history.get("max_turns", 1), limits,
+                                history.get("max_turns", 1), limits, archive_readers,
                             )
                         except ValueError as exc:
                             raise UnsettledTurn("history_changed", str(exc)) from exc

@@ -12081,6 +12081,13 @@ or repeat the search for a new page. Set
 `[wairu.swarm_darwin].retire_grep_sources` to `false` to disable the
 grep checks for new workers.
 
+Darwin also rechecks grep pages carried into a later turn or a
+`swarm follow --engine darwin` session. A changed match becomes a
+reread cursor for the new revision. A missing or unchecked match is
+marked with its state, and the worker can repeat the search for a new
+continuation. Set `[wairu.swarm_darwin].retire_archived_grep_sources`
+to `false` to disable this archive projection for new workers.
+
 When Darwin confirms an inner limit, Wairu can continue unfinished work
 within the remaining Swarm turns. A report that needs an operator decision
 still stops the worker. If the original checkout is unchanged and the

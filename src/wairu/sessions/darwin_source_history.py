@@ -429,6 +429,8 @@ def _cursor_marker(cursor, through, current, live):
             return None
         if observed == "missing":
             return {"source_revision_superseded": True, "source_state": "missing", "path": path}
+        if observed == "unavailable":
+            return {"source_state": "unavailable", "path": path}
         return {"source_revision_superseded": True, "read_current": {"path": path, "expected_revision": observed}}
     retired = retire_whole_file_source(Path(path), revision, through, current)
     return retired[0] if retired else None
