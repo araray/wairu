@@ -1294,11 +1294,19 @@ def test_avui_rechecks_native_source_during_the_same_turn(tmp_path, monkeypatch)
     assert attempt["body"]["live_source_retirement"] == {str(read["seq"]): {source.name: byte_revision(current)}}
 
 
-@pytest.mark.parametrize("surface", ["headless", "interactive"])
-@pytest.mark.parametrize("storage", ["handoff", "native"])
-@pytest.mark.parametrize("reader", ["numbered", "plain", "search"])
-def test_foreground_retires_a_source_read_after_a_confirmed_edit(tmp_path, monkeypatch, surface, storage, reader):
+@pytest.mark.parametrize("surface,storage,reader", [
+    (surface, storage, reader)
+    for surface in ("headless", "interactive")
+    for storage, readers in (("handoff", ("numbered", "plain", "search")),
+                             ("native", ("numbered", "plain", "search")),
+                             ("external", ("numbered", "plain", "batch")))
+    for reader in readers
+] + [("headless", "external_resend", "numbered"), ("headless", "external_refuse", "numbered")])
+def test_foreground_retires_a_source_read_after_an_edit(tmp_path, monkeypatch, surface, storage, reader):
+    import select
+
     from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.trace import inspect_trace
@@ -1306,7 +1314,11 @@ def test_foreground_retires_a_source_read_after_a_confirmed_edit(tmp_path, monke
     from wairu.sessions.trace_timeline import inspect_timeline
 
     interactive = surface == "interactive"
-    rolling = storage == "handoff"
+    external = storage.startswith("external")
+    resend = storage in ("external_resend", "external_refuse")
+    changed_resend = storage == "external_refuse"
+    rolling = storage != "native"
+    batch = reader == "batch"
     plain = reader == "plain"
     search = reader == "search"
     if search:
@@ -1329,6 +1341,7 @@ def test_foreground_retires_a_source_read_after_a_confirmed_edit(tmp_path, monke
     original_bytes = target.read_bytes()
     neighbor.write_text(sibling + "\n" + "y! " * 420 + "\n")
     (workspace / "notes.txt").write_text("x! " * 1300 + "\n")
+    (workspace / "checkpoint.txt").write_text("CHECKPOINT\n")
     task = "Read the numbered source, repair its first row, and inspect the live revision."
     final = "Verified the current row."
 
@@ -1351,6 +1364,10 @@ def test_foreground_retires_a_source_read_after_a_confirmed_edit(tmp_path, monke
                 if plain:
                     return [("old", "read_file", {"path": "edited.txt"}),
                             ("neighbor", "read_file", {"path": "untouched.txt"})]
+                if batch:
+                    return [("old", "read_file_ranges", {"ranges": [{"path": target.name, "limit": 1},
+                                                                       {"path": neighbor.name, "limit": 1}]}),
+                            ("neighbor", "read_file_lines", {"path": neighbor.name, "limit": 2})]
                 return [("old", "read_file_lines", {"path": "edited.txt", "limit": 2}),
                         ("neighbor", "read_file_lines", {"path": "untouched.txt", "limit": 2})]
             if position == 2:
@@ -1369,9 +1386,24 @@ def test_foreground_retires_a_source_read_after_a_confirmed_edit(tmp_path, monke
             if position == 3:
                 if not (search and rolling and quotes["old"].get("omitted_chars")):
                     assert old in json.dumps(quotes["old"]), "The request did not retain the original source row"
+                if external:
+                    return "checkpoint", "read_file_lines", {"path": "checkpoint.txt", "limit": 1}
                 return "edit", "patch_file", {"path": target.name, "old_string": old, "new_string": new}
             observation = quotes["old"]
             assert old not in json.dumps(observation)
+            if external:
+                assert old not in json.dumps(messages)
+            if batch:
+                if "text" in observation:
+                    affected, unaffected = json.loads(observation["text"])["results"]
+                    assert sibling in json.dumps(unaffected)
+                else:
+                    [affected] = observation["numbered_ranges"]
+                    [unaffected] = observation["read_ranges_again"]
+                    assert unaffected["range"] == 2
+                    assert unaffected["read_again"]["path"] == str(neighbor)
+                    assert unaffected["read_again"]["expected_revision"] == byte_revision(neighbor.read_bytes())
+                observation = affected
             if search and not observation.get("search_evidence_superseded"):
                 projection = json.loads(observation["text"]) if "text" in observation else observation
                 by_path = {hit["file_path"]: hit for hit in projection["results"]}
@@ -1381,10 +1413,15 @@ def test_foreground_retires_a_source_read_after_a_confirmed_edit(tmp_path, monke
                 search and rolling and observation.get("search_evidence_superseded") and observation.get("repeat_search")
             )
             if position == 4:
-                edit = json.loads(fixture.native_feedback(messages, "edit")[-1][1])
-                assert edit["replaced"] == 1
+                if external:
+                    assert not fixture.native_feedback(messages, "edit")
+                    revision = byte_revision(target.read_bytes())
+                else:
+                    edit = json.loads(fixture.native_feedback(messages, "edit")[-1][1])
+                    assert edit["replaced"] == 1
+                    revision = edit["revision"]
                 current = observation.get("read_current")
-                expected = {"path": str(target), "expected_revision": edit["revision"]}
+                expected = {"path": str(target), "expected_revision": revision}
                 if not observation.get("search_evidence_superseded"):
                     assert current == expected
                 else:
@@ -1399,24 +1436,29 @@ from wairu.cli.main import main, next_main
 from wairu.sessions.coding_receipts import CodingReceipts
 
 original = CodingReceipts.add
-async def stop_after_edit(self, kind, *args, **body):
+async def stop_after_effect(self, kind, *args, **body):
     await original(self, kind, *args, **body)
-    if kind == "tool.result" and body.get("result", {}).get("tool_name") == "patch_file":
+    if kind == "tool.result" and body.get("result", {}).get("call_id") == os.environ["SOURCE_FIXTURE_STOP"]:
+        os._exit(74)
+    if kind == "attempt.started" and body["step"] == 3 and os.environ.get("SOURCE_FIXTURE_WITHHOLD") == "1":
         os._exit(74)
 
-CodingReceipts.add = stop_after_edit
+CodingReceipts.add = stop_after_effect
 """
     cut += "next_main()\n" if interactive else "main()\n"
     script = Script()
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
-        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"),
+                   SOURCE_FIXTURE_STOP="checkpoint" if external else "edit")
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         profile = Path(flags[1])
         with profile.open("a") as config:
             if search:
                 config.write('\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="lexical"\n')
+            if batch:
+                config.write("\n[wairu.plugins.files]\nbatch_reads=true\n")
             config.write("\n[wairu.compaction]\n")
             if rolling:
                 config.write(f"{surface}_threshold_bytes=8200\nkeep_recent=1\n")
@@ -1428,11 +1470,21 @@ CodingReceipts.add = stop_after_edit
             with Peer(launch, env, workspace, 45, tmp_path / "initial-terminal.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(task.encode() + b"\r")
-                peer.terminal(b"/allow 1")
-                peer.send(b"/allow 1\r")
-                assert peer.process.wait(timeout=20) == 74, script.failures
+                if not external:
+                    peer.terminal(b"/allow 1")
+                    peer.send(b"/allow 1\r")
+
+                def stopped():
+                    result = peer.process.poll()
+                    if result is None and select.select([peer.output], [], [], 0)[0]:
+                        peer.read("the pre-edit process cut")
+                    return None if result is None else (result,)
+
+                assert until(stopped, seconds=25) == (74,), script.failures
         else:
-            tools = "read_file_lines,patch_file" + (",read_file" if plain else ",search_code" if search else "")
+            tools = "read_file_lines,patch_file" + {
+                "plain": ",read_file", "search": ",search_code", "batch": ",read_file_ranges",
+            }.get(reader, "")
             common += ["--engine", "lite", "--allowed-tools", tools, "--output-format", "jsonl"]
             code, expired, output, error = fixture.invoke(
                 sys.executable, ["-B", "-c", cut, *common, "--record-turn", "-p", task], env, workspace, 45,
@@ -1446,6 +1498,9 @@ CodingReceipts.add = stop_after_edit
         turn.load()
         original_cut = turn.rolling_cut
         assert bool(original_cut) is rolling
+        if external:
+            assert target.read_bytes() == original_bytes and old in original_cut["text"]
+            target.write_bytes(original_bytes.replace(old.encode(), new.encode()))
         assert new in target.read_text() and old not in target.read_text()
         with profile.open("a") as config:
             option = f"{surface}_retire_stale_sources" if rolling else "retire_recent_sources"
@@ -1454,6 +1509,8 @@ CodingReceipts.add = stop_after_edit
                 config.write("retire_whole_file_sources=false\n")
             if search:
                 config.write("retire_search_sources=false\n")
+            if external:
+                config.write("recent_live_max_paths=0\n")
         resume = [*common, "--resume-turn", turn.id, "--trace-context"]
         if interactive:
             traces = tmp_path / "traces"
@@ -1461,25 +1518,51 @@ CodingReceipts.add = stop_after_edit
             with Peer([str(entry), *resume, "--trace-dir", str(traces)], env, workspace, 45,
                       tmp_path / "resumed-terminal.log") as peer:
                 peer.terminal(final.encode())
+
+                def sealed():
+                    if select.select([peer.output], [], [], 0)[0]:
+                        peer.read("the resumed source turn to close")
+                    return any(row["kind"] == "turn.closed" for row in journal.replay(str(workspace), "coding", turn.id))
+
+                until(sealed)
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
             [trace] = traces.glob(f"{turn.id}-*.jsonl")
         else:
             trace = tmp_path / "resumed.jsonl"
+            if resend:
+                code, expired, output, error = fixture.invoke(
+                    sys.executable, ["-B", "-c", cut, *common, "--resume-turn", turn.id],
+                    {**env, "SOURCE_FIXTURE_WITHHOLD": "1"}, workspace, 45,
+                )
+                assert (code, expired, script.position) == (74, False, 3), (script.failures, output.decode(), error.decode())
+                turn.load()
+                original_attempt = turn.provider_attempt
+                resume += ["--retry-provider-at", str(turn.tail)]
+                if changed_resend:
+                    target.write_bytes(b"EDITED-AFTER-RESEND-ADMISSION\n")
             code, expired, output, error = fixture.invoke(
                 entry, [*resume, "--trace-file", str(trace)], env, workspace, 45,
             )
+            if changed_resend:
+                assert code != 0 and not expired and b"provider_retry_changed" in error
+                assert not script.failures and script.position == 3
+                turn.load()
+                assert turn.provider_attempt == original_attempt
+                assert original_attempt["live_handoff_source_retirement"]
+                return
             assert (code, expired) == (0, False), (script.failures, output, error)
         assert not script.failures, script.failures
         assert script.position == 5
     turn.load()
     rows = list(journal.replay(str(workspace), "coding", turn.id))
     events = inspect_timeline([trace], journal=journal, workspace=str(workspace))["events"]
-    [first] = [event for event in events if event["kind"] == "attempt.started" and event["step"] == 3]
-    edit = turn.result_sequences[turn.call_key(2, "edit")]
+    candidates = [event for event in events if event["kind"] == "attempt.started" and event["step"] == 3]
+    assert len(candidates) == (2 if resend else 1)
+    first = candidates[-1]
+    read_sequence = turn.result_sequences[turn.call_key(0, "old")]
+    edit = None if external else turn.result_sequences[turn.call_key(2, "edit")]
     if plain:
-        from wairu.plugins.text_edits import byte_revision
-
         saved = turn.results[turn.call_key(0, "old")]["result"]
         assert saved["local_text_observation"] == {"path": target.name, "revision": byte_revision(original_bytes)}
         assert "\r" not in saved["result"]["content"]
@@ -1494,7 +1577,14 @@ CodingReceipts.add = stop_after_edit
         assert cut_row["body"]["text"] == original_cut["text"]
         if not search:
             assert old in cut_row["body"]["text"]
-        assert first["handoff_source_retirement"] == {"pages": 1, "edit_results": [edit]}
+        if external:
+            assert first["live_source_retirement"] == {"read_results": [read_sequence], "sources": 1}
+            assert first["live_handoff_source_retirement"]["read_results"] == [read_sequence]
+            if resend:
+                attempts = [row["body"] for row in rows if row["kind"] == "attempt.started" and row["body"]["step"] == 3]
+                assert all(attempt["replay_pin"] == original_attempt["replay_pin"] for attempt in attempts)
+        else:
+            assert first["handoff_source_retirement"] == {"pages": 1, "edit_results": [edit]}
         ancestry = inspect_ancestry(capture, "1")
         if interactive:
             ancestry = ancestry["active_history"]

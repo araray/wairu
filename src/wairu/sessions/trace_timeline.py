@@ -399,6 +399,10 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                 if live.keys() <= reads and all(isinstance(paths, dict) and paths for paths in live.values()):
                     entry["live_source_retirement"] = {"read_results": sorted(map(int, live)),
                                                        "sources": sum(len(paths) for paths in live.values())}
+                    from wairu.sessions.live_native_sources import valid_live_handoff_retirement
+
+                    if valid_live_handoff_retirement(handoff := body.get("live_handoff_source_retirement"), set(map(int, live))):
+                        entry["live_handoff_source_retirement"] = {"read_results": handoff["read_results"]}
         if kind == "attempt.started" and (summary := body.get("summary_source_retirement")):
             from wairu.sessions.summary_source_retirement import valid_summary_retirement
 
@@ -1412,6 +1416,8 @@ def format_timeline_entry(entry):
         lines.append(f"  Superseded source in current tool feedback · {retired['pages']} pages")
     if retired := entry.get("live_source_retirement"):
         lines.append(f"  Superseded native workspace source · {retired['sources']} observations")
+    if retired := entry.get("live_handoff_source_retirement"):
+        lines.append(f"  Superseded workspace source in rolling handoff · {len(retired['read_results'])} reads")
     if retired := entry.get("summary_source_retirement"):
         lines.append(f"  Superseded summary evidence · {retired['entries']} advisory entries")
     if checks := entry.get("summary_source_snapshot"):

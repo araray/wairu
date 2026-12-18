@@ -1,6 +1,7 @@
 """Keep verified native file feedback current without rewriting its receipt."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 from wairu.sessions.handoff_summary import json_line
@@ -10,7 +11,10 @@ from wairu.sessions.summary_live_sources import (
     _revision,
     cursor_matches_observation,
 )
+from wairu.sessions.swarm_feedback_reuse import handoff_projection_digest
 from wairu.sessions.swarm_source_retirement import (
+    _DIGEST,
+    _object,
     native_numbered_feedback,
     native_whole_file_feedback,
 )
@@ -44,39 +48,40 @@ class LiveNativeSources:
             return self._replace(tool, target.relative_to(self.root).as_posix(), page.get("revision"), sequence)
         return None
 
-    def _projections(self, messages, selected, prior, session_id=None):
-        from llmcore.context import ToolResultProjection, history_handoff_digest
-
-        projected = {row.message_id: row for row in prior}
-        selected = set(selected)
-
-        def replace(message, payload):
-            original = message if session_id is None else message.model_copy(update={"session_id": session_id})
-            projected[message.id] = ToolResultProjection(message.id, history_handoff_digest((original,)), json_line(payload))
-
+    def _updates(self, messages, selected):
         for message, tool, sequence in native_numbered_feedback(self.turn, messages):
             if message.id not in selected:
                 continue
             payload = json.loads(message.content)
             if tool == "read_file_lines":
                 if marker := self._page(tool, payload, sequence):
-                    replace(message, marker)
+                    yield message, sequence, marker
                 continue
             pages = payload.get("results")
             if not isinstance(pages, list):
                 continue
             markers = [self._page(tool, page, sequence) for page in pages]
             if any(markers):
-                if existing := projected.get(message.id):
-                    payload = json.loads(existing.text)
-                replace(message, {**payload, "results": [marker or page for marker, page in
-                                                         zip(markers, payload["results"], strict=True)]})
+                yield message, sequence, markers
         if self.turn.opened.get("whole_file_source_history") is True:
             for message, source, sequence in native_whole_file_feedback(self.turn, messages):
                 if message.id not in selected:
                     continue
                 if marker := self._replace("read_file", source["path"], source["revision"], sequence):
-                    replace(message, marker)
+                    yield message, sequence, marker
+
+    def _projections(self, messages, selected, prior, session_id=None):
+        from llmcore.context import ToolResultProjection, history_handoff_digest
+
+        projected = {row.message_id: row for row in prior}
+        for message, _, update in self._updates(messages, set(selected)):
+            payload = update
+            if isinstance(update, list):
+                existing = projected.get(message.id)
+                payload = json.loads(existing.text if existing else message.content)
+                payload["results"] = [marker or page for marker, page in zip(update, payload["results"], strict=True)]
+            original = message if session_id is None else message.model_copy(update={"session_id": session_id})
+            projected[message.id] = ToolResultProjection(message.id, history_handoff_digest((original,)), json_line(payload))
         return tuple(projected.values())
 
     def staged(self, step, options, session_id):
@@ -97,6 +102,72 @@ class LiveNativeSources:
                 excluded.update(handoff.source_message_ids)
         selected = {message.id for message in messages if message.role == "tool"} - excluded
         return self._projections(messages, selected, options.get("tool_result_projections", ()))
+
+    def handoff(self, messages, handoff, base):
+        """Retire only literal quotes backed by verified native result occurrences."""
+        from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
+
+        covered = set(handoff.source_message_ids)
+        lines = handoff.text.split("\n")
+        quotes = {row["source"]: (index, row) for index, line in enumerate(lines) if line.startswith("{")
+                  and isinstance((row := _object(line)).get("source"), str) and row["source"] in covered
+                  and row.get("role", "tool") == "tool"
+                  and "result_for" in row}
+        selected = {message.id for message in messages if message.role == "tool" and message.id in quotes
+                    and quotes[message.id][1]["result_for"] == (message.tool_call_id or message.metadata.get("tool_call_id"))}
+        changed = {}
+        for message, sequence, update in self._updates(messages, selected):
+            index, quote = quotes[message.id]
+            envelope = {key: quote[key] for key in ("source", "role", "result_for") if key in quote}
+            superseded = {**envelope, "source_revision_superseded": True}
+            revised = (_batch_quote(quote, envelope, update, message.content)
+                       if isinstance(update, list) else {**envelope, **update})
+            rendered = json_line(revised)
+            if rendered != lines[index]:
+                changed[index] = (sequence, rendered, json_line(superseded))
+        if not changed:
+            return handoff, None
+        for index, (_, rendered, _) in changed.items():
+            lines[index] = rendered
+        text = "\n".join(lines)
+        if len(text.encode()) > MAX_HANDOFF_BYTES:
+            # Keep the handoff admissible even if the new cursors are larger than the old excerpts.
+            for index, (_, _, marker) in changed.items():
+                lines[index] = marker
+            text = "\n".join(lines)
+            if len(text.encode()) > MAX_HANDOFF_BYTES:
+                text = "\n".join(line for index, line in enumerate(lines) if index not in changed)
+        return replace(handoff, text=text), {
+            "base_sha256": handoff_projection_digest(base, base.text),
+            "projection_sha256": handoff_projection_digest(handoff, text),
+            "read_results": sorted({sequence for sequence, _, _ in changed.values()}),
+        }
+
+
+def _batch_quote(quote, envelope, markers, original):
+    from wairu.sessions.worktree_read_context import batch_read_cursors
+
+    payload = _object(quote.get("text"))
+    if isinstance(pages := payload.get("results"), list) and len(pages) == len(markers):
+        payload["results"] = [marker or page for marker, page in zip(markers, pages, strict=True)]
+        return {**envelope, "text": json_line(payload)}
+    replaced = {index: {"range": index, **marker} for index, marker in enumerate(markers, 1) if marker}
+    ranges = {page["range"]: page for page in quote.get("numbered_ranges", ())} | replaced
+    cursors = quote.get("read_ranges_again")
+    if cursors is None:
+        # A clipped JSON batch has no reliable boundaries in its text fragments.
+        cursors = batch_read_cursors(original, ranges.values())
+    unaffected = [entry for entry in cursors if entry["range"] not in replaced]
+    return {**envelope, "numbered_ranges": [ranges[index] for index in sorted(ranges)],
+            **({"read_ranges_again": unaffected} if unaffected else {})}
+
+
+def valid_live_handoff_retirement(record, reads):
+    return (isinstance(record, dict) and record.keys() == {"base_sha256", "projection_sha256", "read_results"}
+            and all(isinstance(record[key], str) and _DIGEST.fullmatch(record[key]) for key in ("base_sha256", "projection_sha256"))
+            and record["base_sha256"] != record["projection_sha256"]
+            and isinstance(positions := record["read_results"], list) and bool(positions)
+            and all(type(seq) is int and seq in reads for seq in positions) and positions == sorted(set(positions)))
 
 
 def valid_live_retirement(record, turn, step):

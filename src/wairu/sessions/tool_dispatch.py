@@ -6317,7 +6317,7 @@ class ToolDispatcher:
                     )
                     if projections:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}
-            live_retirement = None
+            live_retirement = live_handoff_retirement = None
             if step and live_source_allowed and receipts.opened.get("recent_live_source_limits"):
                 from wairu.sessions.live_native_sources import LiveNativeSources
 
@@ -6329,6 +6329,14 @@ class ToolDispatcher:
                        for row in receipts.results.values()):
                     if source_session is None:
                         source_session = await self._saved_source_session()
+                    if (receipts.opened.get("live_rolling_source_history") is True and retirement_key
+                            and (handoff := prepared_options.get(retirement_key))):
+                        base = original_active_handoff if retirement_key == "active_history_handoff" else original_handoff
+                        handoff, live_handoff_retirement = await asyncio.to_thread(
+                            live.handoff, source_session.messages, handoff, base,
+                        )
+                        if live_handoff_retirement:
+                            prepared_options = {**prepared_options, retirement_key: handoff}
                     projections = await asyncio.to_thread(live.history, source_session.messages, prepared_options)
                     if projections:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}
@@ -6349,6 +6357,8 @@ class ToolDispatcher:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "feedback_reuse": feedback_reuse})
             if replay_basis is not None and source_retirement:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "source_retirement": source_retirement})
+            if replay_basis is not None and live_handoff_retirement:
+                replay_basis["input"] = contract_digest({"input": replay_basis["input"], "live_handoff": live_handoff_retirement})
             if replay_basis is not None and summary_retirement:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "summary_retirement": summary_retirement})
             if replay_basis is not None and summary_snapshot:
@@ -6428,7 +6438,9 @@ class ToolDispatcher:
                     )
                 else:
                     ancestry = await asyncio.to_thread(self._recorder.capture_ancestry, receipts)
-                retired_history = summary_retirement or (source_retirement if retirement_key == "history_handoff" else None)
+                retired_history = summary_retirement or (
+                    (live_handoff_retirement or source_retirement) if retirement_key == "history_handoff" else None
+                )
                 if feedback_reuse or retired_history:
                     binding = self._recorder.bind_handoff_projection(
                         local_ancestry or ancestry, prepared_options["history_handoff"],
@@ -6443,9 +6455,9 @@ class ToolDispatcher:
                 active_ancestry = await asyncio.to_thread(
                     self._recorder.capture_local_ancestry, receipts, interactive_cut, original_active_handoff, active=True,
                 )
-                if source_retirement and retirement_key == "active_history_handoff":
+                if (live_handoff_retirement or source_retirement) and retirement_key == "active_history_handoff":
                     active_ancestry = self._recorder.bind_handoff_projection(
-                        active_ancestry, prepared_options["active_history_handoff"], source_retirement,
+                        active_ancestry, prepared_options["active_history_handoff"], live_handoff_retirement or source_retirement,
                     )
             traced_inputs = None
             traced_feedback = None
@@ -6495,6 +6507,7 @@ class ToolDispatcher:
                     **({"recent_source_retirement": recent_source_retirement} if recent_source_retirement else {}),
                     **({"staged_source_retirement": staged_source_retirement} if staged_source_retirement else {}),
                     **({"live_source_retirement": live_retirement} if live_retirement else {}),
+                    **({"live_handoff_source_retirement": live_handoff_retirement} if live_handoff_retirement else {}),
                     **({"replay_pin": replay_pin, "replay_parts": parts} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),
                     **({"completion": completion} if completion is not None else {}),
