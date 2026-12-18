@@ -5581,23 +5581,19 @@ class ToolDispatcher:
                 receipts.check_checkpoint_candidate, _round + 1, observe_files=True,
             )):
                 await receipts.add("check.checkpoint", str(_round + 1), **checkpoint)
-            if reserves_check and tool_stall is None and (finish := receipts.check_finish_candidate(_round + 1)):
-                if (receipts.opened.get("observe_required_check_edits")
-                        and check_step is None and finish["step"] < ordinary_round_limit
-                        and finish["step"] not in receipts.checkpoints
-                        and any(tool.name in NATIVE_EDIT_TOOLS and self._is_tool_allowed(tool.name)
-                                for tool in ordinary_tools or ())):
-                    check = required_check_report(receipts)
-                    inputs = await asyncio.to_thread(observe_final_check_edits, receipts, check)
-                else:
-                    inputs = None
+            next_step = _round + 1
+            if (check_reminder_enabled and tool_stall is None
+                    and any(tool.name in NATIVE_EDIT_TOOLS and self._is_tool_allowed(tool.name)
+                            for tool in ordinary_tools or ())
+                    and (check := receipts.check_repair_candidate(next_step))):
+                inputs = await asyncio.to_thread(observe_final_check_edits, receipts, check)
                 if any(row["state"] != "after" for row in inputs or ()):
-                    await receipts.add("check.repair_needed", str(finish["step"]), **finish, inputs=inputs)
-                else:
-                    await receipts.add("check.finish", str(finish["step"]), **finish)
-                    check_finish_step = finish["step"]
+                    await receipts.add("check.repair_needed", str(next_step), step=next_step,
+                                       result_sequence=check["result_sequence"], inputs=inputs)
+            if reserves_check and tool_stall is None and (finish := receipts.check_finish_candidate(next_step)):
+                await receipts.add("check.finish", str(next_step), **finish)
+                check_finish_step = next_step
             if reserves_check and check_step is None:
-                next_step = _round + 1
                 after_stall = check_follows_tool_stall(receipts, next_step)
                 if (after_stall or (tool_stall is None and next_step == ordinary_round_limit)) and check_reminder_needed(receipts):
                     check_step = next_step

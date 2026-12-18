@@ -1841,13 +1841,12 @@ class CodingReceipts(JournalWriter):
                 self.checkpoint_allocations[body.get("after_rounds", step)] = body
         elif kind == "check.repair_needed":
             step = body.get("step")
-            candidate = self.check_finish_candidate(step)
-            if (candidate is None or step >= self.ordinary_tool_round_limit or step in self.checkpoints
+            check = self.check_repair_candidate(step)
+            if (check is None
                     or type(body.get("result_sequence")) is not int
                     or set(body) != {"step", "result_sequence", "inputs"}
-                    or candidate["result_sequence"] != body["result_sequence"]):
+                    or check["result_sequence"] != body["result_sequence"]):
                 raise ValueError("A verifier repair needs the current passing result and an ordinary tool round")
-            check = required_check_report(self)
             inputs = body["inputs"]
             if not isinstance(inputs, list) or validate_final_check_edits(self, check, inputs)["status"] != "superseded":
                 raise ValueError("A verifier repair needs a changed approved edit")
@@ -4713,10 +4712,24 @@ class CodingReceipts(JournalWriter):
             return None
         if (edits := required_edits_report(self)) and edits["missing"]:
             return None
-        check = required_check_report(self)
-        if check and check["status"] == "passed" and check["step"] == step - 1:
+        if check := self._passing_check_before(step):
             return {"step": step, "result_sequence": check["result_sequence"]}
         return None
+
+    def check_repair_candidate(self, step: object) -> dict | None:
+        """Find the pass that supplies feedback to an ordinary repair round."""
+        if (self.opened.get("observe_required_check_edits") is not True
+                or self.check_finish is not None or self.check_reminder_step is not None
+                or self.inflight is not None or self.closed or self.cancelled or self.tool_stall
+                or type(step) is not int or not 1 <= step < self.ordinary_tool_round_limit
+                or step != max(self.steps, default=-1) + 1 or step in self.checkpoints
+                or not self._settled_tool_group(step - 1)):
+            return None
+        return self._passing_check_before(step)
+
+    def _passing_check_before(self, step: int) -> dict | None:
+        check = required_check_report(self)
+        return check if check and check["status"] == "passed" and check["step"] == step - 1 else None
 
     @property
     def check_summary_step(self) -> int:
@@ -4730,9 +4743,7 @@ class CodingReceipts(JournalWriter):
     def summary_verifier(self, step: int) -> dict | None:
         """Identify the exact settled pass feeding this closing step, before any later drift."""
         if type(step) is int and step == self.check_summary_step:
-            check = required_check_report(self)
-            if check and check["status"] == "passed" and check["step"] == step - 1:
-                return check
+            return self._passing_check_before(step)
         return None
 
     @property

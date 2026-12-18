@@ -1348,12 +1348,15 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             elif last.tool_call_id == "read-drifted-candidate":
                 assert "value = 3" in last.content
                 name, args = "patch_file", {"path": "answer.py", "old_string": "value = 3", "new_string": "value = 2"}
-            elif finish_case == "repair-drift" and names[-2:] == ["read_file_lines", "patch_file"]:
+            elif (finish_case.startswith("repair-drift")
+                  and names[-3:] == ["run_command", "read_file_lines", "patch_file"]):
                 assert '"replaced": 1' in last.content
                 name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
-            elif finish_case == "repair-drift" and names[-4:] == ["run_command", "read_file_lines", "patch_file", "run_command"]:
-                assert "Exit code: 0" in last.content and not tools
-                assert "passed on the current work" in context[-1].content
+            elif (finish_case.startswith("repair-drift")
+                  and names[-4:] == ["run_command", "read_file_lines", "patch_file", "run_command"]):
+                finishes = finish_case == "repair-drift"
+                assert "Exit code: 0" in last.content and bool(tools) is not finishes
+                assert ("passed on the current work" in context[-1].content) is finishes
                 return {"message": {"role": "assistant", "content": "Repaired and verified the candidate."}}
             elif last.tool_call_id == "inspect-unpublished":
                 assert "value = 1" in last.content
@@ -1558,9 +1561,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     if any("approved edits were unconfirmed" in (row.content or "") for row in context):
                         append_line("superseded-feedback", "unconfirmed approved edits")
                     return {"message": {"role": "assistant", "content": "The required check no longer covers this edit."}}
-                if finish_case == "repair-drift":
+                if finish_case.startswith("repair-drift"):
                     assert {"read_file_lines", "patch_file"} <= {tool.name for tool in tools or ()}
-                    assert "approved edits were unconfirmed" in context[-1].content
+                    assert "approved edits were unconfirmed" in context[-1].content, "Missing the stale verifier warning"
                     assert '["answer.py"]' in context[-1].content and "passed on the current work" not in context[-1].content
                     return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                         "id": "read-drifted-candidate", "type": "function", "function": {
@@ -6191,13 +6194,23 @@ def test_required_check_cannot_deliver_a_changed_implicitly_tracked_edit(workspa
     assert required_check_report(turn) == check
 
 
-@pytest.mark.parametrize("cut_after_drift", [False, True])
-def test_recover_a_repairable_edit_changed_after_a_passing_check(workspace, cut_after_drift):
-    (workspace / "finish-after-check").write_text("repair-drift")
+@pytest.mark.parametrize("cut_after_drift,finish,reserved", [
+    pytest.param(False, True, True, id="auto-finish"),
+    pytest.param(True, True, True, id="auto-finish-second-cut"),
+    pytest.param(False, False, True, id="finish-opt-out"),
+    pytest.param(False, False, False, id="no-reservation"),
+])
+def test_recover_a_repairable_edit_changed_after_a_passing_check(workspace, cut_after_drift, finish, reserved):
+    (workspace / "finish-after-check").write_text("repair-drift" if finish else "repair-drift-continue")
+    profile = workspace / "fixture.toml"
+    with profile.open("a") as config:
+        config.write(f"\n[wairu.protocol]\nfinish_after_check={str(finish).lower()}\n"
+                     f"reserve_check_after_required_edits={str(reserved).lower()}\n")
     turn = interrupted(workspace, "check-result", launch_options=[
         "--require-edit", "answer.py", "--require-check", shlex.join([sys.executable, "verify.py"]),
         "--max-tool-rounds", "8",
     ])
+    assert turn.check_round_reserved is reserved
     before = turn.status()["required_check"]
     assert before["status"] == "passed" and turn.check_finish is None
     target = workspace / "answer.py"
@@ -6231,7 +6244,10 @@ def test_recover_a_repairable_edit_changed_after_a_passing_check(workspace, cut_
     assert result["required_check"]["result_sequence"] > before["result_sequence"]
     assert result["required_edits"]["status"] == "passed"
     turn.load()
-    assert turn.check_finish["step"] == 6
+    if finish:
+        assert turn.check_finish["step"] == 6
+    else:
+        assert turn.check_finish is None
     assert (workspace / "checks").read_text().splitlines() == ["file checked"] * 2
     assert target.read_text() == "value = 2\n"
     assert (workspace / "handlers").read_text().splitlines() == [
