@@ -2593,8 +2593,8 @@ def _emit_headless(
     if missing_edits:
         print(required_edit_notice(edits), file=sys.stderr)
     spec_check = payload.get("spec_verification")
-    if check and check["status"] != "passed":
-        detail = (required_check_summary(check) if check.get("unconfirmed_edit_inputs")
+    if check and (check["status"] != "passed" or check.get("reconfirmed_edit_inputs")):
+        detail = (required_check_summary(check) if check.get("unconfirmed_edit_inputs") or check.get("reconfirmed_edit_inputs")
                   else check["status"].replace("_", " "))
         print(f"Required shell check {detail}.", file=sys.stderr)
     if spec_check is not None:

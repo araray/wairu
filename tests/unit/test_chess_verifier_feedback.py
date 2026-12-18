@@ -127,6 +127,19 @@ def test_chess_observer_supports_older_timelines_without_the_finish_result_link(
     assert historic == {key: value for key, value in verification.items() if key != "result_sequence"}
 
 
+def test_summary_warning_exposes_counts_without_file_names():
+    frames = []
+    projector = CodingFrames(lambda kind, **fields: frames.append({"type": kind, **fields}))
+    projector.receipt("attempt.started", {"step": 4, "check_summary_inputs": [
+        {"path": "private.py", "result_sequence": 7, "state": "before"},
+        {"path": "changed.py", "result_sequence": 8, "state": "diverged"},
+        {"path": "unchanged.py", "result_sequence": 9, "state": "after"},
+    ]}, 22, replayed=True)
+    [frame] = frames
+    assert frame["type"] == "model.started" and frame["unconfirmed_edit_count"] == 2
+    assert frame["replayed"] and ".py" not in str(frame)
+
+
 def test_chess_observer_selects_only_distinct_capture_paths_inside_the_trial(tmp_path):
     root = tmp_path / "trial"
     first = root / "interrupted" / "trace.jsonl"

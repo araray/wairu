@@ -6195,6 +6195,8 @@ def test_reopen_superseded_summary_keeps_its_input_and_rechecks_at_close(workspa
     assert code == 0, (result, stderr)
     assert result["response"] == "The required check no longer covers this edit."
     assert result["required_check"]["status"] == result["required_edits"]["status"] == "passed"
+    assert result["required_check"]["reconfirmed_edit_inputs"] == ["answer.py"]
+    assert "matched again at close" in stderr and "The check was not repeated" in stderr
     assert result["required_check"]["result_sequence"] == turn.check_finish["result_sequence"]
     assert result["required_check_final_inputs"] == [{**image, "state": "after"}]
     turn.load()

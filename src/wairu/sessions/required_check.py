@@ -529,6 +529,9 @@ def required_check_summary(report: dict) -> str:
         state += f" (exit {report['exit_code']})"
     if paths := report.get("unconfirmed_edit_inputs"):
         state += f" · approved edit revisions unconfirmed for {json.dumps(paths, ensure_ascii=True)}"
+    if paths := report.get("reconfirmed_edit_inputs"):
+        state += (f" · approved edits for {json.dumps(paths)} matched again at close after the model "
+                  "received a warning. The check was not repeated")
     return state
 
 

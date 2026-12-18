@@ -288,7 +288,14 @@ def observe_final_check_edits(turn, report):
 
 
 def validate_final_check_edits(turn, report, observations):
-    return validate_final_verifier_edits(report, final_check_edit_images(turn, report), observations)
+    check = validate_final_verifier_edits(report, final_check_edit_images(turn, report), observations)
+    if observations and (summary := getattr(turn, "check_summary_inputs", None)):
+        # The answer can describe an earlier snapshot, including after an authorized resend.
+        reconfirmed = [row["path"] for prior, row in zip(summary, observations, strict=True)
+                       if prior["state"] != "after" and row["state"] == "after"]
+        if reconfirmed:
+            return {**check, "reconfirmed_edit_inputs": reconfirmed}
+    return check
 
 
 def validate_final_verifier_edits(report, images, observations):

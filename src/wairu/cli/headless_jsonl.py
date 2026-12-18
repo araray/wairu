@@ -500,8 +500,10 @@ class CodingFrames:
             self.emit(kind, step=body["step"], result_sequence=body["result_sequence"], **origin)
         elif kind == "attempt.started":
             self._request_starts[body["step"]] = at
+            unconfirmed = sum(row["state"] != "after" for row in body.get("check_summary_inputs", ()))
             self.emit("model.started", step=body["step"], **origin, **_context_links(body),
                       **self._tool_stall.synthesis(body["step"]),
+                      **({"unconfirmed_edit_count": unconfirmed} if unconfirmed else {}),
                       **({"http_read_timeout": body["http_read_timeout"]} if "http_read_timeout" in body else {}),
                       **({"steering_count": len(body["steering"])} if body.get("steering") else {}),
                       **({"task_pinned": True} if self._pin_task and body["step"] > 0 else {}))
