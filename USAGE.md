@@ -7199,6 +7199,10 @@ It keeps the ordered seats, roles, routes, effort, round count, facilitator, and
 voting settings. Each run asks for its own question, options, evidence, and
 budget. Use `/council presets --forget NAME` to remove a locally saved preset.
 Recorded councils retain their original preset.
+The preset listing and roster preview show the winning configuration
+layer for each supplied setting, including individual seat-role
+assignments. Council status and `council usage ID` show the layers
+recorded when the Council opened. A fresh run uses the current layers.
 
 You can also configure rosters in `~/.config/wairu/config.toml` or the file
 given to `wairu --config`. A TOML entry takes precedence over a local preset
