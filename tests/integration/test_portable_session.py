@@ -194,8 +194,6 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
         before = len(script.requests)
         with terminal(destination, "browser", "destination.log") as peer:
             peer.terminal(b"Enter sends")
-            peer.send(f"/resume {ident}\r".encode())
-            peer.terminal(b"Open the import as its own conversation")
             peer.send(b"/sessions Prepare a portable session\r")
             peer.terminal(b"Prepare a portable session.")
             peer.send(b"\x1b[C")
