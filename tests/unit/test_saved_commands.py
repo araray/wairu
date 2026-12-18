@@ -478,6 +478,26 @@ def test_timeout_recheck_uses_the_admitted_policy_and_a_later_effect():
     assert not check_reminder_needed(turn)
 
 
+def test_verifier_shell_defaults_match_only_unpinned_ordinary_steps():
+    turn = preview_turn({})
+    args = {"command": "make check", "timeout": 0, "output_tail_lines": 0}
+    call = preview_call(dict(args))
+    assert matches_turn_verifier_call(turn, 0, call)
+    assert call["arguments"] == args
+    for key in ("timeout", "output_tail_lines"):
+        assert matches_turn_verifier_call(turn, 0, preview_call({"command": "make check", key: 0}))
+        for value in (False, 0.0, -1, 1):
+            assert not matches_turn_verifier_call(turn, 0, preview_call({**args, key: value}))
+    assert not matches_turn_verifier_call(turn, 0, preview_call({**args, "command": "make check extra"}))
+    assert not matches_turn_verifier_call(turn, 0, preview_call({**args, "other": 0}))
+    turn.checkpoints = {1}
+    turn.check_reminder_step = 2
+    assert not matches_turn_verifier_call(turn, 1, call)
+    assert not matches_turn_verifier_call(turn, 2, call)
+    for key in ("required_check_timeout", "required_check_tail_lines"):
+        assert not matches_turn_verifier_call(preview_turn({key: 10}), 0, call)
+
+
 def test_optional_preview_tail_matches_only_ordinary_steps():
     opening = {
         "version": REQUIRED_CHECK_TURN_VERSION,

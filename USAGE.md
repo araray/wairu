@@ -14480,6 +14480,10 @@ counts. Run the configured verifier again after further edits.
 
 New recorded Lite turns, including terminal `/verify` and spec workflows,
 supervise exact built-in local checks when tool hooks are disabled. The
+ordinary shell can supply its default `timeout=0` and `output_tail_lines=0`
+when neither setting was pinned. Wairu supervises that invocation just
+like the command with both defaults omitted. Reserved and scheduled
+checks still require the exact arguments in their schemas. The
 supervisor keeps the check attached until its exit, timeout, or
 cancellation, even if other foreground jobs have a detach deadline.
 It saves the approved file observations for `--require-edit` or the

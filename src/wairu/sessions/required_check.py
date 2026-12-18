@@ -1021,22 +1021,27 @@ def matches_required_check_call(turn, step: int, call) -> bool:
 
 
 def matches_turn_verifier_call(turn, step: int, call) -> bool:
-    """Match a verifier call, allowing the bounded preview tail on ordinary steps.
+    """Match an exact verifier or equivalent ordinary shell arguments.
 
-    The strict replay match still wins. The optional-preview fallback never
-    relaxes the pinned timeout and keeps every other argument exact; only a
-    valid output_tail_lines supplied by the model is forgiven, and only on an
-    ordinary step of a turn opened under the optional-preview policy.
+    Built-in shell schemas can produce explicit integer zeroes for omitted
+    defaults. With a pinned timeout, only the optional-preview policy permits
+    an extra bounded output tail.
     """
     command = turn.opened.get("required_check")
     if matches_verifier_call(call, command, opening=turn.opened):
         return True
+    if step == getattr(turn, "check_reminder_step", None) or step in getattr(turn, "checkpoints", ()):
+        return False
+    if "required_check_timeout" not in turn.opened and "required_check_tail_lines" not in turn.opened:
+        arguments = call["arguments"].copy()
+        for name in ("timeout", "output_tail_lines"):
+            if type(arguments.get(name)) is int and arguments[name] == 0:
+                del arguments[name]
+        return matches_verifier_call({**call, "arguments": arguments}, command)
     policy = _previous_runner_policy(turn.opened.get("required_check_evidence"))
     if policy in _BEFORE_COMPLETION_EVIDENCE_VERSIONS:
         policy -= BEFORE_COMPLETION_CHECK_EVIDENCE_POLICY_OFFSET
     if policy not in _OPTIONAL_PREVIEW_EVIDENCE_VERSIONS:
-        return False
-    if step == getattr(turn, "check_reminder_step", None) or step in turn.checkpoints:
         return False
     if not valid_output_tail_lines(call["arguments"].get("output_tail_lines")):
         return False

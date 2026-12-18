@@ -1440,6 +1440,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                         args["output_tail_lines"] = 2
                 if clipped_test:
                     args["output_tail_lines"] = 1
+                if finish_case == "shell-defaults":
+                    args.update(timeout=0, output_tail_lines=0)
                 if search_version == "context":
                     name, args = "grep", {"pattern": "ContextMarker", "path": "context.py", "before": 1, "after": 1,
                                           "max_results": 1}
@@ -6155,13 +6157,13 @@ def test_required_check_cannot_deliver_a_changed_implicitly_tracked_edit(workspa
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
-@pytest.mark.parametrize("mode", ["default-settled", "default-queued", "opt-out"])
+@pytest.mark.parametrize("mode", ["default-settled", "default-queued", "shell-defaults", "opt-out"])
 def test_required_check_recovery_freezes_its_supervision_at_opening(workspace, mode):
     from wairu.sessions.process_jobs import ProcessJobs
 
     supervised = mode != "opt-out"
     queued = mode == "default-queued"
-    (workspace / "finish-after-check").write_text("passed")
+    (workspace / "finish-after-check").write_text("shell-defaults" if mode == "shell-defaults" else "passed")
     profile = workspace / "fixture.toml"
     original = profile.read_text() + "\n[wairu.protocol]\nfinish_after_check=true\n"
     profile.write_text(original if supervised else original + "supervise_required_check=false\n")
