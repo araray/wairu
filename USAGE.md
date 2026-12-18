@@ -5430,11 +5430,13 @@ Shell control flow still determines the final status. An unconditional
 such as `head` can cause an upstream command to exit on SIGPIPE. Run a
 required verifier directly when possible.
 
-When `pipefail` is off, a recognized test command such as
-`go test -json ./... | tail -n 1` can return a shell exit of `0` with only
-a passing package in view. Wairu reports that required check as
-`unconfirmed` and preserves the original shell exit. Any failure Wairu
-can still see takes precedence and produces an `inconsistent` result.
+When `pipefail` is off, commands such as `go test -json ./... | tail -n 1`
+and `npm test --silent 2>&1 | tee verifier.log | tail -n 1` can return a
+shell exit of `0` after the test runner fails. Wairu reports recognized
+test pipelines as `unconfirmed` and preserves the original shell exit.
+A failure visible in the captured test summary produces an
+`inconsistent` result. For a pipeline that writes a log, Wairu preserves
+the approved command and its output file.
 
 For compact build or test feedback, call the command directly with
 `output_tail_lines`. For example, `run_command` accepts

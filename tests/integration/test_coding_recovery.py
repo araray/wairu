@@ -1452,7 +1452,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 elif name == "run_command" and shell_pipeline:
                     args["command"] += " 2>&1 | tail -n 2"
                 elif finish_case == "go-pipeline":
-                    args["command"] = f"{shlex.quote(str(workspace / 'go'))} test -json ./... | tail -n 1"
+                    args["command"] = f"{shlex.quote(str(workspace / 'go'))} test -json ./... | tee test.log | tail -n 1"
             elif search_version is not None and names[-1] == "grep":
                 page = json.loads(last.content)
                 assert page["truncated"] and ("next_search" in page) == (search_version != "unpaged")
@@ -4271,13 +4271,14 @@ def test_required_check_recovers_a_shell_pipeline_with_an_unconfirmed_runner_exi
         if not supervised:
             config.write("supervise_required_check=false\n")
     (workspace / "finish-after-check").write_text("go-pipeline")
-    command = f"{shlex.quote(str(runner))} test -json ./... | tail -n 1"
+    command = f"{shlex.quote(str(runner))} test -json ./... | tee test.log | tail -n 1"
     turn = interrupted(workspace, "check-result", launch_options=["--require-check", command, "--max-tool-rounds", "8"])
     check = turn.status()["required_check"]
     assert check["status"] == "unconfirmed" and check["exit_code"] == 0 and check["test_pipeline_runner"] == "go_test"
     saved = next(row["result"]["result"] for row in turn.results.values() if row["result"]["tool_name"] == "run_command")
     assert ("job_id" in saved) is supervised
     assert '"Action":"pass"' in saved["stdout"] and '"Action":"fail"' not in saved["stdout"]
+    assert "test_retry_arguments" not in saved and '"Action":"fail"' in (workspace / "test.log").read_text()
     resume = ["--resume-turn", turn.id]
     code, result, stderr = run_host(workspace, resume)
     assert code == EXIT_REQUIRED_CHECK_FAILED, (result, stderr)

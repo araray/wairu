@@ -74,13 +74,15 @@ _UNITTEST_OUTCOMES = {
 RUNNER_LABELS = {
     "pytest": "Pytest", "ctest": "CTest", "node_tap": "Node TAP",
     "cargo": "Cargo", "go_test": "Go test", "vitest": "Vitest", "unittest": "Python unittest",
+    "package_test": "package test script",
 }
 _RUNNER_POLICIES = {
     "cargo": ShellTestPolicy.GO_CARGO, "go_test": ShellTestPolicy.GO_CARGO, "vitest": ShellTestPolicy.VITEST,
     "unittest": ShellTestPolicy.UNITTEST,
 }
 _AGGREGATE_OUTCOMES = ("total", "passed", "failed", "cancelled", "skipped", "todo", "measured")
-_TAIL_PIPE = re.compile(r"(.+?)(?: +2>&1)? *\| *tail(?: +(?:-([0-9]{1,4})|-n +([0-9]{1,4})))? *\Z")
+_TAIL_STAGE = re.compile(r"tail(?: +(?:-([0-9]{1,4})|-n +([0-9]{1,4})))?\Z")
+_STDERR_TO_STDOUT = re.compile(r" +2>&1\Z")
 _SHELL_EXPANSION = re.compile(r"[\x00-\x1f\x7f$`;&|<>(){}*?\[\]~#\\]")
 _PYTHON = re.compile(r"python(?:3(?:\.[0-9]+)?)?\Z")
 _PYTHON_TEST_FLAGS = {"-B", "-E", "-I", "-O", "-OO", "-s", "-S", "-u"}
@@ -423,6 +425,8 @@ def _test_runner(words: list[str]) -> str | None:
             return None
     if program in ("node", "nodejs") and "--test" in words[1:]:
         return "node_tap"
+    if program in ("npm", "pnpm", "yarn") and (words[1:2] == ["test"] or words[1:3] == ["run", "test"]):
+        return "package_test"
     if words[1:2] == ["test"]:
         return {"go": "go_test", "cargo": "cargo"}.get(program)
     if program == "vitest" and words[1:2] == ["run"]:
@@ -430,11 +434,14 @@ def _test_runner(words: list[str]) -> str | None:
     return None
 
 
-def _literal_test_tail(arguments: dict) -> tuple[str, dict | None] | None:
+def _literal_test_pipeline(arguments: dict) -> tuple[str, str, list[str]] | None:
     command = arguments.get("command", "")
-    if not isinstance(command, str) or len(command) > 2048 or not (pipe := _TAIL_PIPE.fullmatch(command)):
+    if not isinstance(command, str) or len(command) > 2048:
         return None
-    statement, *after_cd = re.split(r" +&& +", pipe[1].strip(), maxsplit=1)
+    first, *consumers = command.strip().split("|")
+    if not consumers or any(not _literal_words(stage) for stage in consumers):
+        return None
+    statement, *after_cd = re.split(r" +&& +", _STDERR_TO_STDOUT.sub("", first.rstrip()), maxsplit=1)
     prefix = ""
     if after_cd:
         cd = _literal_words(statement)
@@ -445,19 +452,26 @@ def _literal_test_tail(arguments: dict) -> tuple[str, dict | None] | None:
     words = _literal_words(statement)
     if not words or (runner := _test_runner(words)) is None:
         return None
-    lines = int(pipe[2] or pipe[3] or "10")
+    return runner, prefix + shlex.join(words), consumers
+
+
+def _tail_retry(arguments: dict, command: str, consumers: list[str]) -> dict | None:
+    if len(consumers) != 1 or not (tail := _TAIL_STAGE.fullmatch(consumers[0].strip())):
+        return None
+    lines = int(tail[1] or tail[2] or "10")
     preview = arguments.get("output_tail_lines", 0)
     if not lines or not valid_output_tail_lines(lines) or not valid_output_tail_lines(preview):
-        return runner, None
-    return runner, {**arguments, "command": prefix + shlex.join(words), "output_tail_lines": min(lines, preview or lines)}
+        return None
+    return {**arguments, "command": command, "output_tail_lines": min(lines, preview or lines)}
 
 
 def record_test_pipeline_exit(payload: dict, arguments: dict, *, pipefail: bool) -> dict:
-    """Record when a literal test-and-tail pipeline did not expose the runner exit."""
+    """Record when a literal pipeline did not expose the upstream test exit."""
     if pipefail or type(payload.get("returncode")) is not int or payload["returncode"] != 0 or payload.get("timed_out"):
         return payload
-    if tail := _literal_test_tail(arguments):
-        runner, retry = tail
+    if pipeline := _literal_test_pipeline(arguments):
+        runner, command, consumers = pipeline
+        retry = _tail_retry(arguments, command, consumers)
         return {**payload, "test_pipeline_runner": runner, **({"test_retry_arguments": retry} if retry else {})}
     return payload
 
@@ -470,8 +484,8 @@ def annotate_shell_test_result(
         return payload
     report = observed_test_output("run_command", {"success": True, "result": payload}, test_policy=test_policy)
     if conflicts := conflicting_test_summaries(report):
-        tail = _literal_test_tail(arguments) if arguments is not None else None
-        retry = tail[1] if tail and tail[0] in conflicts else None
+        pipeline = _literal_test_pipeline(arguments) if arguments is not None else None
+        retry = _tail_retry(arguments, *pipeline[1:]) if pipeline and pipeline[0] in conflicts else None
         return {**payload, "test_summary_conflicts": conflicts, **({"test_retry_arguments": retry} if retry else {})}
     return payload
 

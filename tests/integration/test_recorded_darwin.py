@@ -772,6 +772,51 @@ def test_recorded_darwin_closes_a_settled_pipeline_with_an_unconfirmed_test_exit
     assert (workspace / "executions").read_text() == "verified\n"
 
 
+def test_recorded_darwin_recovers_a_clipped_npm_test_with_its_log(tmp_path):
+    from shutil import which
+
+    if os.name != "posix" or not all(which(command) for command in ("npm", "node", "tee", "tail")):
+        pytest.skip("requires npm and POSIX pipelines")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "package.json").write_text(json.dumps({
+        "scripts": {"test": "node --test --test-reporter=tap quote.test.cjs"},
+    }))
+    (workspace / "quote.test.cjs").write_text(
+        'const test = require("node:test");\n'
+        'const assert = require("node:assert/strict");\n'
+        'test("computes quote", () => {\n'
+        '  require("node:fs").appendFileSync("executions", "verified\\n");\n'
+        '  assert.equal(3 * 7, 22);\n'
+        '});\n'
+    )
+    command = "npm test --silent 2>&1 | tee verifier.log | tail -n 1"
+    provider = Script()
+    provider.answer = lambda body: ("1. Answer the fixture." if "strategic planning agent" in json.dumps(body)
+                                    else "Final Answer: The synthesized answer.")
+    with replacement.serve(provider) as endpoint:
+        env, profile = profile_for(tmp_path, endpoint)
+        barrier = tmp_path / "checkpoint"
+        turn = cut(workspace, env, profile, [
+            "--engine", "darwin", "--record-turn", "--output-format", "jsonl", "--allowed-tools", "run_command",
+            "--require-check", command, "-p", "Verify the quote fixture.",
+        ], barrier.is_file, cli=hold_verifier_job_checkpoint(barrier))
+        before = len(provider.requests)
+        profile.write_text('[llmcore]\ndefault_provider = "unavailable-fixture"\n')
+        resumed = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        assert resumed.returncode == 9, resumed.stdout + resumed.stderr
+        result = json.loads(resumed.stdout)
+        check = result["required_check"]
+        assert (check["status"], check["exit_code"], check["test_pipeline_runner"]) == ("unconfirmed", 0, "package_test")
+        [tool] = result["tool_calls"]
+        assert tool["ok"] is False and tool["job_id"] and tool["test_pipeline_runner"] == "package_test"
+        replay = invoke(workspace, env, profile, "--resume-turn", turn, "--output-format", "json")
+        assert replay.returncode == 9 and json.loads(replay.stdout) == result, replay.stdout + replay.stderr
+        assert len(provider.requests) == before and not provider.failures
+    assert "# fail 1" in (workspace / "verifier.log").read_text()
+    assert (workspace / "executions").read_text() == "verified\n"
+
+
 @pytest.mark.parametrize("boundary", ["queued", "running", "exited", "failed"])
 def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, boundary):
     from base64 import b64decode

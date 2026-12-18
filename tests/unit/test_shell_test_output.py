@@ -236,6 +236,23 @@ def test_test_pipeline_without_a_bounded_retry_still_marks_the_unconfirmed_exit(
         assert record_test_pipeline_exit(result, {"command": other}, pipefail=False) is result
 
 
+@pytest.mark.parametrize(("command", "runner"), [
+    ("npm test --silent 2>&1 | tee 'report with spaces.log' | tail -n 1", "package_test"),
+    ("cd frontend && pnpm run test | tee report.log", "package_test"),
+    ("yarn test | head -n 1", "package_test"),
+    ("python -m unittest 2>&1 | tee report.log | tail -n 1", "unittest"),
+    ("npm test || true", None),
+    ("npm install | tee report.log", None),
+    ("pytest 'literal|argument'", None),
+    ("pytest | tail; printf done", None),
+])
+def test_only_a_literal_pipeline_marks_the_upstream_test_exit_unconfirmed(command, runner):
+    result = shell("")["result"]
+    observed = record_test_pipeline_exit(result, {"command": command}, pipefail=False)
+    assert observed == ({**result, "test_pipeline_runner": runner} if runner else result)
+    assert record_test_pipeline_exit(result, {"command": command}, pipefail=True) == result
+
+
 @pytest.mark.parametrize("text", [
     '{"Action":"fail","Package":"example.org/project","Test":"TestQuote","Elapsed":0.001}',
     '{"Action":"fail","Package":"example.org/project","Elapsed":true}',
