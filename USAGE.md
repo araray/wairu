@@ -14518,6 +14518,11 @@ reuses the original shell result throughout this recovery.
 If the model finishes with a missing or superseded
 check and has a tool round left, Lite makes one follow-up request with only the
 exact verifier available. The command goes through normal tool approval.
+If the check already found that approved edits were missing or changed,
+the model can use the remaining tools to repair them. If it instead
+answers while the mismatch persists and no new action occurred, Wairu
+reports the superseded check and skips the automatic follow-up. Restore
+the intended files or approve a repair before verifying again.
 Missing, denied, timed-out, unconfirmed, failed, inconsistent, or superseded
 checks yield exit code 9 when the turn otherwise succeeds. JSON and JSONL
 include a `required_check` result with its status, command digest, and the
