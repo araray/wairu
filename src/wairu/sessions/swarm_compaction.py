@@ -10,6 +10,7 @@ from wairu.sessions.automatic_compaction import compaction_policy
 from wairu.sessions.headless_compaction import (
     DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS, ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE,
 )
+from wairu.sessions.prior_live_sources import MAX_PRIOR_TURNS, WORKTREE_PRIOR_LIVE_TURNS, prior_live_turn_limit
 from wairu.sessions.summary_live_sources import live_limits, valid_live_limits
 from wairu.sessions.worktree_read_context import (
     BATCHED_WORKTREE_HISTORY,
@@ -21,7 +22,9 @@ HISTORICAL_EVIDENCE = 1
 WORKTREE_CONTINUATION_EVIDENCE = 1
 WORKTREE_LIVE_LIMITS = "worktree_live_source_limits"
 WORKTREE_LIVE_GREP = "worktree_live_grep"
-WORKTREE_LIVE_SETTINGS = frozenset({"worktree_live_max_bytes", "worktree_live_max_paths", WORKTREE_LIVE_GREP})
+WORKTREE_LIVE_SETTINGS = frozenset({
+    "worktree_live_max_bytes", "worktree_live_max_paths", WORKTREE_LIVE_GREP, WORKTREE_PRIOR_LIVE_TURNS,
+})
 DEFAULT_CONTINUATION_TOKENS = 6000
 DEFAULT_WORKTREE_ROLLING_TOKENS = 24000
 DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES = 8192
@@ -186,6 +189,7 @@ def _base_policy(settings):
 
 
 def worker_compaction_policy(settings):
+    prior_turns = prior_live_turn_limit(settings, worktree=True)
     live_grep = settings.get(WORKTREE_LIVE_GREP, True)
     if type(live_grep) is not bool:
         raise ValueError(f"wairu.swarm_compaction.{WORKTREE_LIVE_GREP} must be a boolean")
@@ -235,6 +239,8 @@ def worker_compaction_policy(settings):
         settings, scope="worktree", section="wairu.swarm_compaction",
     )):
         policy[WORKTREE_LIVE_LIMITS] = limits
+        if prior_turns:
+            policy[WORKTREE_PRIOR_LIVE_TURNS] = prior_turns
         if live_grep:
             policy[WORKTREE_LIVE_GREP] = True
     return {**policy, "history_evidence": HISTORICAL_EVIDENCE, "worktree_continuation_evidence": continuation}
@@ -280,6 +286,10 @@ def validate_worker_compaction_policy(policy):
         base.pop(WORKTREE_LIVE_GREP) is not True or WORKTREE_LIVE_LIMITS not in base
     ):
         raise ValueError("Invalid recorded worktree grep policy")
+    if WORKTREE_PRIOR_LIVE_TURNS in base:
+        prior_turns = base.pop(WORKTREE_PRIOR_LIVE_TURNS)
+        if WORKTREE_LIVE_LIMITS not in base or type(prior_turns) is not int or not 0 < prior_turns <= MAX_PRIOR_TURNS:
+            raise ValueError("Invalid recorded worktree prior-source policy")
     if WORKTREE_LIVE_LIMITS in base:
         limits = base.pop(WORKTREE_LIVE_LIMITS)
         if base.get("worktree_retire_stale_sources") is not True or not valid_live_limits(limits):
@@ -335,7 +345,8 @@ def admit_worker_compaction(client, receipt, policy):
     if WORKTREE_LIVE_LIMITS in policy and any(
         "tool_result_projections" not in signature(method).parameters for method in methods if method is not None
     ):
-        policy = {key: value for key, value in policy.items() if key != WORKTREE_LIVE_LIMITS}
+        policy = {key: value for key, value in policy.items()
+                  if key not in (WORKTREE_LIVE_LIMITS, WORKTREE_LIVE_GREP, WORKTREE_PRIOR_LIVE_TURNS)}
     if _pins_context_reserves(policy) and "context_reserves" not in policy:
         defaults = getattr(client, "default_context_reserves", None)
         if defaults is not None:

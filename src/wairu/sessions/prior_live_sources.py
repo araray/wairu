@@ -8,30 +8,52 @@ from wairu.sessions.live_native_sources import LiveNativeSources
 from wairu.sessions.swarm_feedback_reuse import handoff_projection_digest
 
 MAX_PRIOR_TURNS = 32
+WORKTREE_PRIOR_LIVE_TURNS = "worktree_prior_live_max_turns"
 _TURN_ID = re.compile(r"[a-f0-9]{32}")
 _SOURCE_TOOLS = {"read_file", "read_file_lines", "read_file_ranges", "grep", "search_code"}
 
 
-def prior_live_turn_limit(settings):
-    value = (settings or {}).get("prior_live_max_turns", 6)
+def prior_live_turn_limit(settings, *, worktree=False):
+    section = "wairu.swarm_compaction" if worktree else "wairu.compaction"
+    key = WORKTREE_PRIOR_LIVE_TURNS if worktree else "prior_live_max_turns"
+    value = (settings or {}).get(key, 6)
     if type(value) is not int or not 0 <= value <= MAX_PRIOR_TURNS:
-        raise ValueError(f"wairu.compaction.prior_live_max_turns must be an integer from 0 to {MAX_PRIOR_TURNS}")
+        raise ValueError(f"{section}.{key} must be an integer from 0 to {MAX_PRIOR_TURNS}")
     return value
 
 
+def admitted_prior_live_turn_limit(opened):
+    worker = opened.get("worker") or {}
+    if worker.get("worktree") and not worker.get("engine"):
+        return (opened.get("compaction") or {}).get(WORKTREE_PRIOR_LIVE_TURNS, 0)
+    return opened.get("prior_live_source_turns", 0)
+
+
 def _prior_turns(db, turn):
-    return db.execute("""
-        SELECT origin.id, settled.seq AS through FROM streams origin
+    worker = turn.opened.get("worker")
+    if worker:
+        scope = """
+            AND json_remove(json_extract(admitted.body,'$.worker'),'$.iteration')
+                = json_remove(json_extract(current.body,'$.worker'),'$.iteration')
+            AND json_extract(admitted.body,'$.worker.iteration') < json_extract(current.body,'$.worker.iteration')
+        """
+        parent = turn.parent
+    else:
+        scope = "AND json_extract(admitted.body,'$.parent_session')=origin.parent"
+        parent = turn.opened["parent_session"]
+    return db.execute(f"""
+        SELECT origin.id, settled.seq AS through, json_extract(admitted.body,'$.worker.iteration') AS iteration
+        FROM streams origin
         JOIN events admitted ON admitted.stream=origin.id AND admitted.seq=1 AND admitted.kind='turn.opened'
         JOIN events settled ON settled.stream=origin.id AND settled.kind='turn.closed'
         JOIN events current ON current.stream=? AND current.seq=1
-        WHERE origin.workspace=? AND origin.parent=? AND origin.category='coding'
-          AND json_extract(admitted.body,'$.parent_session')=origin.parent
+        WHERE origin.workspace=? AND origin.parent=? AND origin.category=?
           AND json_extract(admitted.body,'$.llmcore_session_id')=?
           AND settled.rowid<current.rowid
+          {scope}
         ORDER BY settled.rowid DESC LIMIT ?
-    """, (turn.id, turn.workspace, turn.opened["parent_session"], turn.opened["llmcore_session_id"],
-          turn.opened["prior_live_source_turns"])).fetchall()
+    """, (turn.id, turn.workspace, parent, turn.stream_category, turn.opened["llmcore_session_id"],
+          admitted_prior_live_turn_limit(turn.opened))).fetchall()
 
 
 def prior_source_turns(turn):
@@ -74,7 +96,12 @@ def refresh_prior_native_sources(turn, session, options, live, candidates):
                 by_turn.setdefault(match["stream"], []).extend(exchanges[match["request_id"]])
         for row in candidates:
             if messages := by_turn.get(row["id"]):
-                origin = CodingReceipts(turn.journal, turn.workspace, row["id"], parent=turn.opened["parent_session"])
+                if turn.stream_category == "swarm-turn":
+                    origin = turn.worker.turn(row["iteration"])
+                    if origin.id != row["id"]:
+                        raise ValueError("Prior source turn differs from its admitted worker iteration")
+                else:
+                    origin = CodingReceipts(turn.journal, turn.workspace, row["id"], parent=turn.opened["parent_session"])
                 origin.load_in(db, through=row["through"])
                 origins.append((origin, messages))
 
@@ -112,7 +139,7 @@ def valid_prior_source_retirement(rows):
 
 
 def verify_prior_source_retirement(db, turn, rows):
-    if not (turn.opened.get("prior_live_source_turns") and valid_prior_source_retirement(rows)):
+    if not (admitted_prior_live_turn_limit(turn.opened) and valid_prior_source_retirement(rows)):
         raise ValueError("Invalid prior native source observations")
     origins = {row["id"]: row["through"] for row in _prior_turns(db, turn)}
     for row in rows:

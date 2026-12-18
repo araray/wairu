@@ -6357,8 +6357,9 @@ class ToolDispatcher:
                 or (retirement_key == "history_handoff" and receipts.context_retry_handoff)
             )
             from wairu.sessions.live_native_sources import LiveNativeSources, live_grep_enabled, live_native_source_limits
+            from wairu.sessions.prior_live_sources import admitted_prior_live_turn_limit
 
-            prior_live = receipts.opened.get("prior_live_source_turns")
+            prior_live = admitted_prior_live_turn_limit(receipts.opened)
             if (step or prior_live) and live_source_allowed and live_native_source_limits(receipts.opened):
                 replay_revisions = previous.get("live_source_retirement", {}) if worker_turn and owner_retry else None
                 live = LiveNativeSources(receipts, live_source_allowed, replay_revisions=replay_revisions)

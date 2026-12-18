@@ -2069,9 +2069,9 @@ class CodingReceipts(JournalWriter):
                         or not valid_live_retirement(body["live_source_retirement"], self, step)):
                     raise ValueError("Invalid live native source retirement receipt")
             if "prior_live_source_retirement" in body:
-                from wairu.sessions.prior_live_sources import valid_prior_source_retirement
+                from wairu.sessions.prior_live_sources import admitted_prior_live_turn_limit, valid_prior_source_retirement
 
-                if (not self.opened.get("prior_live_source_turns") or not body.get("replay_pin")
+                if (not admitted_prior_live_turn_limit(self.opened) or not body.get("replay_pin")
                         or not valid_prior_source_retirement(body["prior_live_source_retirement"])):
                     raise ValueError("Invalid prior native source retirement receipt")
             if "live_search_edge_retirement" in body:
