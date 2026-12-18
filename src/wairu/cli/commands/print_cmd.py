@@ -2336,7 +2336,9 @@ async def _run_headless(
 async def _recover_headless_locally(
     receipts, config, provider, model, saved_route, session_id, *, response_schema, recorder, output_format, stream,
 ):
-    from wairu.sessions.recorded_answer import has_retained_card_reply, recorded_answer_attempt, recover_recorded_answer
+    from wairu.sessions.recorded_answer import (
+        has_recoverable_answer_draft, recorded_answer_attempt, recover_recorded_answer,
+    )
 
     if (attempt := recorded_answer_attempt(receipts)) is None:
         return None
@@ -2353,10 +2355,10 @@ async def _recover_headless_locally(
         return None
     pool = receipts.pool
     instances = [offer["instance"] for offer in pool.offers] if pool is not None else [provider]
-    retained_card_reply = bool(
-        attempt["completion"].get("spend") and await asyncio.to_thread(has_retained_card_reply, receipts)
+    retained_reply = bool(
+        attempt["completion"].get("spend") and await asyncio.to_thread(has_recoverable_answer_draft, receipts)
     )
-    if not retained_card_reply and not await asyncio.to_thread(
+    if not retained_reply and not await asyncio.to_thread(
         first_missing_provider_credential, SimpleNamespace(config_path=config), instances,
     ):
         return None
@@ -2372,7 +2374,7 @@ async def _recover_headless_locally(
         was_settled = attempt["step"] in receipts.steps
         recovered = await recover_recorded_answer(store, receipts, attempt, session_id,
                                                  provider=provider_instance_name(provider), model=model,
-                                                 retained_card_reply=retained_card_reply)
+                                                 retained_reply=retained_reply)
         if recovered is None:
             return None
         outcome, check_charge = recovered

@@ -2977,16 +2977,15 @@ class REPLSession:
     async def _recover_local_recorded_answer(self, receipts: CodingReceipts, recorder):
         from wairu.sessions.coding_archive import session_store_client
         from wairu.sessions.recorded_answer import (
-            has_retained_card_reply, recorded_answer_attempt, recover_recorded_answer,
+            has_recoverable_answer_draft, recorded_answer_attempt, recover_recorded_answer,
         )
 
-        if (not receipts.budget_id or receipts.managed_budget_route is not None
-                or self._wairu_config_section("moderation").get("enabled")):
+        if not receipts.budget_id or self._wairu_config_section("moderation").get("enabled"):
             return None
         attempt = recorded_answer_attempt(receipts)
         if attempt is None:
             return None
-        retained = await asyncio.to_thread(has_retained_card_reply, receipts)
+        retained = await asyncio.to_thread(has_recoverable_answer_draft, receipts)
         if not (retained or self._llmcore is None or receipts.saved_answer_only):
             return None
         if receipts.opened["llmcore_session_id"] != self.llmcore_session_id:
@@ -3009,7 +3008,7 @@ class REPLSession:
                 raise UnsettledTurn("contract_changed", "The guarded pool routing policy changed")
             was_settled = attempt["step"] in receipts.steps
             recovered = await recover_recorded_answer(
-                client, receipts, attempt, self.llmcore_session_id, retained_card_reply=retained,
+                client, receipts, attempt, self.llmcore_session_id, retained_reply=retained,
             )
             if recovered is None:
                 if receipts.saved_answer_only:

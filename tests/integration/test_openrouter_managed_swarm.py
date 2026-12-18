@@ -1026,6 +1026,9 @@ def test_managed_openrouter_swarm_recovers_its_settled_read_proposal(coding, rou
 @_NEEDS_FORK
 @pytest.mark.parametrize("boundary", ["published", "charged-draft", "unsettled-draft", "charged-proposal"])
 def test_managed_swarm_settles_a_charged_terminal_reply_offline(coding, router_script, monkeypatch, boundary):
+    import inspect
+
+    from llmcore.api import LLMCore
     from llmcore.providers.manager import ProviderManager
     from llmcore.sessions.manager import SessionManager
 
@@ -1035,6 +1038,9 @@ def test_managed_swarm_settles_a_charged_terminal_reply_offline(coding, router_s
     from wairu.sessions.swarm_streams import RecordedWorkerTurn
     from wairu.sessions.tool_dispatch import ToolDispatcher
 
+    recover = getattr(LLMCore, "recover_openrouter_native_completion", None)
+    if boundary == "charged-draft" and (recover is None or "settled_only" not in inspect.signature(recover).parameters):
+        pytest.skip("Requires provider-free recovery of settled OpenRouter drafts")
     invoke, _, budget, source, wire, accounting, _ = coding
     manifest = source.with_name("offline-review.json")
     manifest.write_text(json.dumps({

@@ -182,14 +182,9 @@ async def _retain_candidate(client, receipt, manifest, turns):
         ledger = BudgetLedger(receipt.journal, receipt.workspace)
         guard = await asyncio.to_thread(ledger.bind, turn.budget_id, turn.spend_owner_for_completion(key))
         if managed := turn.managed_budget_route:
-            def adopt_saved_reply(saved_reply):
-                if completed_answer(saved_reply) is None:
-                    return False
-                verified_spend(saved_reply)
-                return True
-
             reply = await recover_settled_openrouter_completion(
-                client, binding, managed, guard, adopt_if=adopt_saved_reply,
+                client, binding, managed, guard, verify_reply=verified_spend,
+                adopt_if=lambda saved_reply: completed_answer(saved_reply) is not None,
             )
         else:
             reply = await recover_bound_card_completion(

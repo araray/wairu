@@ -14151,6 +14151,14 @@ code 8. JSON and JSONL show `completion_issue: empty_response` and keep the
 tool results in the result payload. Replay uses the saved answer and tool
 outcomes without issuing another provider request.
 
+A recorded Lite turn can finish after a crash from a terminal OpenRouter
+draft whose provider charge already settled. Resume headless with
+`wairu --resume-turn TURN_ID`, or reopen the terminal with
+`wairu run --resume-turn TURN_ID` or its saved session. Wairu uses the
+original configuration and checks the retained reply, charge, and recorded
+work. Recovery needs no model credential. Drafts with pending accounting
+or another tool proposal continue through ordinary recovery.
+
 In the Lite coding profile, two consecutive tool rounds with the same
 arguments and failures stop ordinary tool calls for that turn. JSONL shows a
 `tools.stalled` receipt for recorded turns and a final `status: stalled`.

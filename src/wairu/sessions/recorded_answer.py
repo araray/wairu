@@ -9,6 +9,7 @@ from wairu.sessions.coding_archive import (
     confirm_saved_completion_session,
     read_bound_saved_completion,
     recover_bound_card_completion,
+    recover_settled_openrouter_completion,
     saved_completion_spend,
 )
 from wairu.sessions.coding_receipts import UnsettledTurn, history_receipt
@@ -91,8 +92,11 @@ def _charge_verifier(turn, reply, spend):
     return check
 
 
-def has_retained_card_reply(turn):
+def has_recoverable_answer_draft(turn):
+    """Check whether the original ledger can supply a reply without a model provider."""
     with turn.journal.transaction() as db:
+        if turn.managed_budget_route is not None:
+            return turn.pending_openrouter_reply_in(db) == "settled"
         return turn.pending_card_reply_in(db) is not None
 
 
@@ -114,7 +118,7 @@ def saved_terminal_answer(turn, reply):
 
 
 async def recover_recorded_answer(client, turn, attempt, session_id, *, provider=None, model=None,
-                                  retained_card_reply=False):
+                                  retained_reply=False):
     """Verify and adopt a complete reply without model calls or tool dispatch."""
     if turn.steering_enabled and await asyncio.to_thread(queued_steering, turn):
         return None
@@ -128,16 +132,25 @@ async def recover_recorded_answer(client, turn, attempt, session_id, *, provider
         return None
     step, completion = attempt["step"], attempt["completion"]
     reply = await read_bound_saved_completion(client, completion, session_id)
-    if reply is None and retained_card_reply:
+    if reply is None and retained_reply:
         from wairu.sessions.spending import BudgetLedger
 
         ledger = BudgetLedger(turn.journal, turn.workspace)
         guard = await asyncio.to_thread(ledger.bind, turn.budget_id, turn.budget_owner)
-        reply = await recover_bound_card_completion(
-            client, turn, completion, guard, pool=turn.pool,
-            verify_reply=lambda saved: _recorded_charge(turn, saved, completion["key"], provider, model),
-            adopt_if=lambda saved: saved_terminal_answer(turn, saved) is not None,
-        )
+
+        def verify_charge(saved):
+            return _recorded_charge(turn, saved, completion["key"], provider, model)
+
+        if managed := turn.managed_budget_route:
+            reply = await recover_settled_openrouter_completion(
+                client, completion, managed, guard, verify_reply=verify_charge,
+                adopt_if=lambda saved: saved_terminal_answer(turn, saved) is not None,
+            )
+        else:
+            reply = await recover_bound_card_completion(
+                client, turn, completion, guard, pool=turn.pool, verify_reply=verify_charge,
+                adopt_if=lambda saved: saved_terminal_answer(turn, saved) is not None,
+            )
     final = saved_terminal_answer(turn, reply)
     if final is None:
         return None

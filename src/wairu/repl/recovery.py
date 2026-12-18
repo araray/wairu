@@ -124,7 +124,7 @@ async def pending_terminal_answer(session):
                 or turn.session_hook == "session_hook.started" or await asyncio.to_thread(turn.claimed)):
             return None
         if attempt := turn.recoverable_provider_attempt:
-            from wairu.sessions.recorded_answer import has_retained_card_reply, recorded_answer_attempt
+            from wairu.sessions.recorded_answer import has_recoverable_answer_draft, recorded_answer_attempt
 
             reply = (
                 await read_bound_saved_completion(client, attempt["completion"], session.llmcore_session_id)
@@ -133,7 +133,7 @@ async def pending_terminal_answer(session):
             if reply is not None:
                 if reply.assistant.tool_calls:
                     return None
-            elif not (recorded_answer_attempt(turn) and await asyncio.to_thread(has_retained_card_reply, turn)):
+            elif not (recorded_answer_attempt(turn) and await asyncio.to_thread(has_recoverable_answer_draft, turn)):
                 return None
         elif turn.inflight is not None or not turn.steps or turn.steps[max(turn.steps)]["calls"]:
             return None
@@ -154,7 +154,7 @@ async def missing_terminal_answer_credential(session, *, turn=None):
         turn = session._resume_coding_turn
     if turn is None and session._requested_session and session._record_coding_turns:
         turn = await asyncio.to_thread(_pending, str(Path.cwd().resolve()), session.session_id)
-    if not turn or not turn.budget_id or turn.managed_budget_route is not None or not recorded_answer_attempt(turn):
+    if not turn or not turn.budget_id or not recorded_answer_attempt(turn):
         return None
     route = turn.opened.get("budget_route", {}).get("instance")
     instances = [offer["instance"] for offer in turn.pool.offers] if turn.pool else [route]

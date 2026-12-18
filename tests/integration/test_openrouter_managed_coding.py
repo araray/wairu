@@ -331,6 +331,131 @@ def test_openrouter_final_reply_recovers_offline_against_the_exact_generation(co
     assert json.loads(invoke("budget", "show", budget, "--attempts").stdout) == original
 
 
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="cuts the original turn before publication")
+@pytest.mark.parametrize(("surface", "boundary"), [
+    ("headless", "charged"), ("headless", "key-present"), ("headless", "unsettled"),
+    ("headless", "proposal"), ("terminal-resume", "charged"), ("terminal-session", "charged"),
+])
+def test_openrouter_recovers_a_charged_terminal_draft_without_the_provider(coding, router_script, monkeypatch, surface, boundary):
+    import inspect
+    import os
+
+    from llmcore.api import LLMCore
+    from llmcore.providers.manager import ProviderManager
+    from llmcore.sessions.manager import SessionManager
+
+    from wairu.repl.session import REPLSession
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    recover = getattr(LLMCore, "recover_openrouter_native_completion", None)
+    if recover is None or "settled_only" not in inspect.signature(recover).parameters:
+        pytest.skip("Requires provider-free recovery of settled OpenRouter drafts")
+    invoke, start, budget, source, wire, accounting, _ = coding
+    interactive = surface != "headless"
+    if interactive:
+        start = ("run", "--engine", "lite", "--record-turns", "--budget", budget,
+                 "--model", f"router-fixture:{MODEL}", "--session", "fixture", "--no-tui")
+
+        async def approve(self, label):
+            assert label.startswith("Approve edit_file?")
+            return "y"
+
+        async def submit(self, **kwargs):
+            await self.process_input("Change answer to one in fixture.py.")
+
+        monkeypatch.setattr(REPLSession, "_prompt_turn_input", approve)
+        monkeypatch.setattr(REPLSession, "run", submit)
+
+    publish = SessionManager.save_session_if_input
+
+    async def interrupt_publication(self, session, pin):
+        reply = session.messages[-1]
+        if (bool(reply.tool_calls) if boundary == "proposal" else reply.content == "Updated the file."):
+            sends = 1 if boundary == "proposal" else 2
+            assert len(wire) == len(accounting) == sends
+            os._exit(74)
+        return await publish(self, session, pin)
+
+    def interrupt_accounting(generation):
+        if generation == "gen-tool-fixture-2":
+            assert len(wire) == len(accounting) == 2
+            os._exit(74)
+
+    with monkeypatch.context() as cut:
+        if boundary == "unsettled":
+            router_script["on_accounting"] = interrupt_accounting
+        else:
+            cut.setattr(SessionManager, "save_session_if_input", interrupt_publication)
+        child = multiprocessing.get_context("fork").Process(target=invoke, args=start)
+        child.start()
+        try:
+            child.join(180)
+            assert child.exitcode == 74
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join(10)
+
+    journal, workspace = default_journal(), str(Path.cwd())
+    [stream] = journal.streams(workspace, "coding")
+    turn = CodingReceipts(journal, workspace, stream["id"], parent="fixture" if interactive else None)
+    turn.load()
+    assert turn.interactive is interactive and turn.closed is None
+    expected_edits = int(boundary != "proposal")
+    assert len(turn.effects) == expected_edits and source.read_text() == f"answer = {expected_edits}\n"
+    balance = json.loads(invoke("budget", "show", budget, "--attempts").stdout)
+    [draft_charge] = [row for row in balance["attempts"] if row.get("completion_saved")]
+    assert len(balance["attempts"]) == expected_edits + 1
+    assert balance["settled"] == (714 if boundary in {"charged", "key-present"} else 357)
+    assert draft_charge["state"] == ("unknown" if boundary == "unsettled" else "settled")
+    assert (balance["held"] > 0) is (boundary == "unsettled")
+
+    initializations, traffic = [], []
+
+    def refuse_startup(*args, **kwargs):
+        initializations.append(True)
+        raise AssertionError("A retained final answer opened a model provider")
+
+    def refuse_request(*args, **kwargs):
+        traffic.append(True)
+        raise AssertionError("Local recovery requested serving, catalog, or accounting")
+
+    if boundary != "key-present":
+        monkeypatch.delenv("WAIRU_FIXTURE_TOOL_KEY")
+    monkeypatch.setattr(ProviderManager, "_initialize_configured_provider", refuse_startup)
+    router_script.update(respond=refuse_request, on_catalog=refuse_request,
+                         on_model_catalog=refuse_request, on_accounting=refuse_request)
+    if interactive:
+        async def reopen(self, **kwargs):
+            assert await self.resume_recorded_turn()
+
+        monkeypatch.setattr(REPLSession, "run", reopen)
+        target = ("--resume-turn", turn.id) if surface == "terminal-resume" else ("--session", "fixture")
+        result = invoke("run", "--engine", "lite", "--record-turns", "--no-tui", *target)
+        assert result.exit_code == 0 and "Updated the file." in result.stdout, (result.output, result.exception)
+    else:
+        args = ("--resume-turn", turn.id, "--allowed-tools", "edit_file", "--output-format", "json")
+        result = invoke(*args)
+        payload = json.loads(result.stdout)
+        if boundary in {"unsettled", "proposal"}:
+            assert result.exit_code == 3 and payload["state"] == "provider_credentials_required", result.output
+            assert json.loads(invoke("budget", "show", budget, "--attempts").stdout) == balance
+            turn.load()
+            assert turn.closed is None and len(turn.effects) == expected_edits
+            assert not traffic and source.read_text() == f"answer = {expected_edits}\n"
+            return
+        assert result.exit_code == 0 and payload["response"] == "Updated the file.", (result.output, result.exception)
+        assert json.loads(invoke(*args).stdout) == payload
+
+    turn.load()
+    assert not initializations and not traffic and source.read_text() == "answer = 1\n"
+    assert turn.closed["response"] == "Updated the file." and len(turn.effects) == 1
+    assert turn.steps[1]["spend"]["attempt"] == draft_charge["id"]
+    assert len(turn.reconciled_attempts) == 1
+    del draft_charge["completion_saved"]
+    assert json.loads(invoke("budget", "show", budget, "--attempts").stdout) == balance
+
+
 @pytest.mark.parametrize("interruption", ["upstream-finished", "upstream-cancelled", "process-cut"])
 def test_interrupted_openrouter_stream_retains_only_its_charge_identity(coding, router_script, monkeypatch, interruption):
     from llmcore.providers.openrouter_spending import generation_fingerprint
