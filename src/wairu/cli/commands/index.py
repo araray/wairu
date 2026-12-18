@@ -67,12 +67,12 @@ def search(
     query: str,
     collection: str = typer.Option("", "--collection"),
     strategy: str = typer.Option(
-        "", "--strategy", help="Auto finds identifiers in live text and configured language servers. "
+        "", "--strategy", help="Auto finds qualified C++ declarations, live identifiers and configured language server results. "
         "Dependency questions use live import graphs. Other queries use hybrid ranking with a live keyword fallback. "
         "Use local for automatic search without embeddings, live-keyword to rank current lines, "
         "or regex to match a regular expression in current files."
     ),
-    path: str = typer.Option("", "--path", help="Checkout-relative file or directory for live lexical or regex search."),
+    path: str = typer.Option("", "--path", help="Checkout-relative file or directory for live lexical, regex, or C++ symbol search."),
     top_k: int = typer.Option(0, "--top", min=0, max=50),
     generation: str | None = typer.Option(None, "--generation", help="Search an exact retained generation. Defaults to sparse."),
     receipt: Path | None = typer.Option(None, "--receipt", help="Save the verified results to a new private file."),

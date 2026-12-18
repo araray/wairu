@@ -29,6 +29,7 @@ from wairu.plugins.lexical_search import (
     indexed_lines,
     indexed_read_coordinates,
     inherited_ignore_rules,
+    line_match,
 )
 from wairu.plugins.text_edits import byte_revision
 from wairu.plugins.workspace import open_canonical_file
@@ -1133,6 +1134,61 @@ class WorkspaceCodeIndex:
         report["count"] = len(report["results"])
         if report["count"]:
             report["strategies_observed"].append("live-keyword")
+        return report
+
+    async def search_cpp_symbols(
+        self, query: str, collection: str, *, top_k: int, target_path: str, files_config: dict,
+        settings: dict, path: str = "",
+    ) -> dict:
+        from wairu.plugins.builtin.files import FilesPlugin
+        from wairu.plugins.code_symbols import cpp_symbol_name, find_cpp_symbols
+
+        strategy = "cpp-symbol"
+        report = _search_report(query, collection, strategy)
+        name = cpp_symbol_name(query)
+        if name is None:
+            return {**report, "status": "error", "error": "Use a qualified C++ name such as Namespace::Type::member"}
+        source, roots, grants = await self._live_scope(collection, target_path, path)
+        files = FilesPlugin(files_config)
+        await files.initialize()
+        budget = SearchBudget(files.search_timeout)
+        limit = max(1, min(top_k, _MAX_HITS))
+        try:
+            async with asyncio.timeout(files.search_timeout):
+                matches, skipped, notes = await asyncio.to_thread(
+                    find_cpp_symbols, name, roots, grants, limit, budget, settings,
+                )
+        except (ImportError, OSError):
+            return {**report, "status": "unavailable", "degradation": ["cpp_symbol_parser_unavailable"],
+                    "error": "C++ symbol search needs Semantiscan with the Tree-sitter C++ grammar"}
+        except TimeoutError:
+            return {**report, "status": "unavailable", "degradation": ["search_timeout"]}
+        except SearchPageError as exc:
+            return {**report, "status": "unavailable", "error": str(exc), "degradation": [exc.code]}
+        finally:
+            budget.stop.set()
+        report.update(source_root=source.relative_to(self.root).as_posix(), retrieval_components=["cpp_declarations"],
+                      degradation=notes, **({"skipped": skipped} if skipped else {}))
+        if path:
+            report["search_path"] = Path(path).as_posix()
+        remaining = _MAX_EXCERPT_BYTES
+        for file, row, text, revision, declaration in matches:
+            match = line_match(file, row, text, revision, 0, min(1, len(text)))
+            hit = _live_evidence(self.root, match)
+            hit.pop("column")
+            hit.pop("end_column")
+            hit.update(strategy=strategy, declaration={
+                "qualified_name": declaration.qualified_name,
+                **({"selector": declaration.selector} if declaration.selector and len(declaration.selector) <= 256 else {}),
+            })
+            remaining -= len(json.dumps(hit, ensure_ascii=False).encode("utf-8"))
+            if remaining < 0:
+                report["degradation"].append("output_budget")
+                break
+            report["results"].append(hit)
+        report["count"] = len(report["results"])
+        if report["count"]:
+            report["strategies_observed"].append(strategy)
         return report
 
     @staticmethod

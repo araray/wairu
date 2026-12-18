@@ -127,6 +127,8 @@ def _hit(row: dict, rank: int, *, indexed: bool, source: str) -> dict:
             "server_sha256": byte_revision(symbol["server"].encode()),
             "method": symbol["method"], "kind": symbol["kind"],
         }
+    if "declaration" in row:
+        result["declaration"] = row["declaration"]
     if "relationships" in row:
         result["relationships"] = [{key: edge[key] for key in (
             "kind", "importer", "imported", "imported_revision", "depth", "resolution",
@@ -140,7 +142,8 @@ def _validate_hit(
 ) -> None:
     _check(_fields(
         hit, {"rank", "path", "file_revision", "excerpt_revision", "locator", "excerpt", "score", "strategy"},
-        frozenset({"chunk_id", "chunk_id_sha256", "candidate_rank", "excerpt_truncated", "match_columns", "symbol", "relationships"}),
+        frozenset({"chunk_id", "chunk_id_sha256", "candidate_rank", "excerpt_truncated", "match_columns", "symbol",
+                   "relationships", "declaration"}),
     ), "Invalid receipt hit")
     path = _path(hit["path"])
     score = hit["score"]
@@ -184,6 +187,11 @@ def _validate_hit(
                and symbol["method"] in ("workspace_symbol", "definition")
                and (symbol["kind"] is None or (_integer(symbol["kind"], 1) and symbol["kind"] <= 26)),
                "Invalid receipt symbol")
+    if "declaration" in hit:
+        declaration = hit["declaration"]
+        _check(hit["strategy"] == "cpp-symbol" and _fields(declaration, {"qualified_name"}, {"selector"})
+               and all(isinstance(value, str) and 0 < len(value) <= 256 and value.splitlines() == [value]
+                       for value in declaration.values()), "Invalid receipt C++ declaration")
     if cpp_policies:
         _check("relationships" in hit, "C++ receipt evidence requires an include relationship")
     if "relationships" in hit:

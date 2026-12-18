@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from wairu.plugins.base import WairuPlugin, tool
 from wairu.plugins.code_dependencies import parse_dependency_query
 from wairu.plugins.code_index import WorkspaceCodeIndex, is_code_identifier
+from wairu.plugins.code_symbols import cpp_symbol_name
 from wairu.plugins.code_synthesis import EVIDENCE_HEADER, PreparedCodeQuery
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.tool_routes import (
@@ -62,7 +63,8 @@ _DEFAULT_MAX_CONTEXT_TOKENS: int = 8000
 _DEFAULT_COLLECTION: str = "default"
 _AUTOMATIC_SEARCH_STRATEGIES = frozenset({"auto", "local"})
 _TEXT_SEARCH_STRATEGIES = frozenset({"lexical", "regex"})
-_LIVE_SEARCH_STRATEGIES = _TEXT_SEARCH_STRATEGIES | {"dependency", "live-keyword"}
+_PATH_SEARCH_STRATEGIES = _TEXT_SEARCH_STRATEGIES | {"cpp-symbol"}
+_LIVE_SEARCH_STRATEGIES = _PATH_SEARCH_STRATEGIES | {"dependency", "live-keyword"}
 _LOCAL_SEARCH_STRATEGIES = _LIVE_SEARCH_STRATEGIES | {"sparse"}
 _code_tool: ContextVar[str | None] = ContextVar("wairu_code_tool", default=None)
 # semantiscan's validated RetrievalConfig.strategy only accepts these
@@ -257,6 +259,8 @@ class SemantiscanPlugin(WairuPlugin):
         requested = strategy or self.strategy
         if requested in _AUTOMATIC_SEARCH_STRATEGIES:
             if self._workspace_index is not None:
+                if cpp_symbol_name(query):
+                    return "cpp-symbol"
                 if is_code_identifier(query):
                     return "lexical"
                 if parse_dependency_query(query) is not None:
@@ -270,7 +274,7 @@ class SemantiscanPlugin(WairuPlugin):
         index = self._workspace_index
         if index is None or str(index.cwd) != workspace:
             return None
-        requested = strategy or ("lexical" if path else self.strategy)
+        requested = strategy or (("cpp-symbol" if cpp_symbol_name(query) else "lexical") if path else self.strategy)
         selected = self.search_strategy(query, requested)
         if selected not in _TEXT_SEARCH_STRATEGIES or (path and requested not in _TEXT_SEARCH_STRATEGIES):
             return None
@@ -483,8 +487,8 @@ class SemantiscanPlugin(WairuPlugin):
             top_k: Number of results to return (0 = use default).
             collection: Collection name (default: configured collection).
             strategy: Ranking strategy (default: configured strategy).
-            path: Checkout-relative file or directory for lexical or regex search.
-                If a path is given without a strategy, use lexical search.
+            path: Checkout-relative file or directory for lexical, regex, or C++ symbol search.
+                Without a strategy, scoped queries use C++ symbol search for qualified names and lexical otherwise.
 
         Returns:
             Dict with ``status``, ``query``, ``results`` list, and
@@ -507,9 +511,10 @@ class SemantiscanPlugin(WairuPlugin):
     async def _search_code(self, query: str, top_k: int, collection: str, strategy: str, *,
                            generation: str | None = None, path: str = "") -> dict[str, Any]:
         target = collection or self.collection
-        requested = strategy or ("lexical" if path else self.strategy)
-        if path and requested not in _TEXT_SEARCH_STRATEGIES:
-            return {"status": "error", "query": query, "error": "Choose lexical or regex search when supplying a path"}
+        requested = strategy or (("cpp-symbol" if cpp_symbol_name(query) else "lexical") if path else self.strategy)
+        if path and requested not in _PATH_SEARCH_STRATEGIES:
+            return {"status": "error", "query": query,
+                    "error": "Choose lexical, regex, or cpp-symbol search when supplying a path"}
         strategy = self.search_strategy(query, requested)
         automatic = requested in _AUTOMATIC_SEARCH_STRATEGIES
         limit = top_k if top_k > 0 else self.top_k
@@ -546,6 +551,10 @@ class SemantiscanPlugin(WairuPlugin):
                     )
                 elif strategy == "live-keyword":
                     report = await self._workspace_index.search_live_keywords(query, target, **live_options)
+                elif strategy == "cpp-symbol":
+                    report = await self._workspace_index.search_cpp_symbols(
+                        query, target, **live_options, path=path, settings=self.config.get("cpp_symbol_search", {}),
+                    )
                 elif strategy == "dependency" and graph is not None:
                     report = graph
                 else:

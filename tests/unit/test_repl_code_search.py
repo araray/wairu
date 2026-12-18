@@ -71,7 +71,7 @@ async def test_classic_search_scopes_literal_and_regex_search_to_current_files(t
     for args, message in [
         ("id --path alias", "without symlinks"),
         ("id --path ../src", "checkout-relative search path"),
-        ("id --path src --strategy sparse", "Choose lexical or regex"),
+        ("id --path src --strategy sparse", "Choose lexical, regex, or cpp-symbol"),
         ("id --path src --generation retained", "requires current files"),
         ("'[' --strategy regex --path src", "Invalid regex"),
     ]:
@@ -104,6 +104,52 @@ def test_cli_saves_and_verifies_a_scoped_regex_receipt(tmp_path, monkeypatch, pa
     verified = runner.invoke(app, ["index", "verify", str(receipt), "--checkout", str(tmp_path)])
     assert verified.exit_code == 0, verified.output
     assert json.loads(verified.output)["source_verified"]
+
+
+def test_cpp_symbol_search_skips_text_mentions_and_saves_the_current_declaration(tmp_path, monkeypatch):
+    pytest.importorskip("tree_sitter_cpp")
+    pytest.importorskip("semantiscan.analysis")
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    (workspace / "000_notes.cpp").write_text("// chessdawn::Position::make and Position::make_move\n")
+    declaration = "int Position::make() const { return 17; }"
+    source = workspace / "moves.cpp"
+    source.write_text("namespace chessdawn {\n" + declaration + "\n"
+                      "int Position::make_unchecked() const { return 9; }\n}\n")
+    (workspace / ".gitignore").write_text("ignored.cpp\n")
+    (workspace / "ignored.cpp").write_bytes(source.read_bytes())
+    runner = CliRunner()
+
+    def search(*args):
+        result = runner.invoke(app, ["index", "search", *args])
+        assert result.exit_code == 0, result.output
+        return json.loads(result.output)
+
+    receipt = tmp_path / "declaration.json"
+    report = search("chessdawn::Position::make", "--receipt", str(receipt))
+    assert report["strategy_selected"] == "cpp-symbol" and report["generation"] is None
+    [hit] = report["results"]
+    assert (hit["file_path"], hit["start_line"], hit["content"]) == ("moves.cpp", 2, declaration)
+    assert hit["declaration"]["qualified_name"] == "chessdawn::Position::make"
+    assert hit["next_read"]["expected_revision"] == hit["file_revision"]
+    assert search("Position::make", "--path", "moves.cpp")["results"] == [hit]
+    assert search("Position::make_move")["results"] == []
+    assert search("::Position::make")["results"] == []
+    assert search("Position::make", "--strategy", "lexical", "--path", "000_notes.cpp")["results"]
+    verified = runner.invoke(app, ["index", "verify", str(receipt), "--checkout", str(workspace)])
+    assert verified.exit_code == 0, verified.output
+    assert json.loads(verified.output)["source_verified"]
+    source.write_text("\n" + source.read_text())
+    assert search("Position::make")["results"][0]["start_line"] == 3
+    stale = runner.invoke(app, ["index", "verify", str(receipt), "--checkout", str(workspace)])
+    assert stale.exit_code == 1 and json.loads(stale.output)["status"] == "source_mismatch"
 
 
 async def test_default_search_finds_live_imports_and_rechecks_the_dependency_target(tmp_path, monkeypatch):

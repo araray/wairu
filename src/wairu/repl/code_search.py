@@ -13,7 +13,7 @@ from wairu.sessions.code_index_job import run_index_list, run_index_search, run_
 from wairu.sessions.code_search_receipt import verify_code_search_receipt
 from wairu.sessions.tool_routes import provider_tool_scope
 
-SEARCH_STRATEGIES = ("lexical", "regex", "live-keyword", "dependency", "sparse", "dense", "hybrid", "local", "auto")
+SEARCH_STRATEGIES = ("lexical", "regex", "cpp-symbol", "live-keyword", "dependency", "sparse", "dense", "hybrid", "local", "auto")
 SEARCH_USAGE = "/search QUERY [--path PATH] [--strategy STRATEGY] [--collection NAME] [--generation ID] [--top N]"
 
 
