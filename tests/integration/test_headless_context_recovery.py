@@ -3208,6 +3208,7 @@ main()
             saved_reader = SavedTextReader(turn, lambda name, path: path in (None, "notes.txt"))
             cue = saved_reader.continuation_cue(turn.rolling_cut, 1024)
             entry = json.loads(cue.splitlines()[-1])
+            assert entry["indexed_only"] is True
             assert entry["ranges"] == [{"batch_index": notes_index, "path": "notes.txt"}]
             assert saved_reader.continuation_cue(turn.rolling_cut, 16) == ""
             reopened = asyncio.run(saved_reader.read(script.selector, batch_index=notes_index, line=3, limit=160))
@@ -3221,6 +3222,8 @@ main()
                     asyncio.run(saved_reader.read(script.selector, batch_index=index))
         elif batched:
             saved_reader = SavedTextReader(turn, lambda name, path: path in (None, "notes.txt"))
+            if indexed == "legacy":
+                assert saved_reader.continuation_cue(turn.rolling_cut, 1024) == ""
             with pytest.raises(ValueError, match="access was withdrawn"):
                 asyncio.run(saved_reader.read(script.selector))
         if reader == "read_file":

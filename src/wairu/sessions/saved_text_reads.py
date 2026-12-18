@@ -1034,6 +1034,10 @@ class SavedTextReader:
                           if self.allowed(name, path)]
                 if not ranges:
                     continue
+                if len(ranges) < len(execution["result"]["results"]):
+                    if not partial_saved_batches_enabled(self.turn):
+                        continue
+                    row["indexed_only"] = True
                 row["ranges"] = ranges
             else:
                 paths = _source_paths(self.turn, execution)
