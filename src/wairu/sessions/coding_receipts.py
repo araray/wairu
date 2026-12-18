@@ -1225,6 +1225,11 @@ class CodingReceipts(JournalWriter):
                 or (body.get("interactive_compaction") or body.get("headless_compaction") or {}).get("retire_stale_sources") is not True
             ):
                 raise ValueError("Invalid live rolling source policy")
+            if "live_search_source_history" in body and (
+                body["live_search_source_history"] is not True or not body.get("recent_live_source_limits")
+                or body.get("staged_search_source_history") is not True
+            ):
+                raise ValueError("Invalid live workspace search policy")
             if "whole_file_source_history" in body and (
                 body["whole_file_source_history"] is not True or self.stream_category != "coding" or version == 1
                 or (body.get("retire_recent_sources") is not True and not (
@@ -2051,6 +2056,12 @@ class CodingReceipts(JournalWriter):
                 if (not self.opened.get("recent_live_source_limits") or not body.get("replay_pin")
                         or not valid_live_retirement(body["live_source_retirement"], self, step)):
                     raise ValueError("Invalid live native source retirement receipt")
+            if "live_search_edge_retirement" in body:
+                from wairu.sessions.live_search_sources import valid_live_search_edges
+
+                if (self.opened.get("live_search_source_history") is not True or not body.get("replay_pin")
+                        or not valid_live_search_edges(body["live_search_edge_retirement"], self, step)):
+                    raise ValueError("Invalid live workspace search relationship receipt")
             if "live_handoff_source_retirement" in body:
                 from wairu.sessions.coding_handoff import _handoff
                 from wairu.sessions.live_native_sources import valid_live_handoff_retirement
@@ -2059,7 +2070,8 @@ class CodingReceipts(JournalWriter):
                 cut = (self.interactive_cut(step, apply_retry=True) if self.opened.get("interactive_compaction")
                        else self.context_retry_handoff or self.rolling_cut)
                 proof = body["live_handoff_source_retirement"]
-                reads = {int(key) for key in body.get("live_source_retirement", {})}
+                reads = {int(key) for field in ("live_source_retirement", "live_search_edge_retirement")
+                         for key in body.get(field, {})}
                 if (self.opened.get("live_rolling_source_history") is not True or not body.get("replay_pin") or not cut
                         or not valid_live_handoff_retirement(proof, reads)
                         or proof["base_sha256"] != handoff_projection_digest(_handoff(cut), cut["text"])):

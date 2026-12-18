@@ -5,6 +5,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from wairu.sessions.handoff_summary import json_line
+from wairu.sessions.live_search_sources import LiveSearchUpdate, observe_live_search
+from wairu.sessions.search_source_retirement import native_search_feedback, native_workspace_search
 from wairu.sessions.summary_live_sources import (
     LiveSourceChecks,
     _relative_path,
@@ -26,6 +28,7 @@ class LiveNativeSources:
         self.root = Path(turn.workspace)
         self.checks = LiveSourceChecks(self.root, turn.opened["recent_live_source_limits"], allowed)
         self.retired = {}
+        self.retired_edges = {}
 
     def _replace(self, tool, path, revision, sequence):
         if not _revision(revision):
@@ -48,7 +51,7 @@ class LiveNativeSources:
             return self._replace(tool, target.relative_to(self.root).as_posix(), page.get("revision"), sequence)
         return None
 
-    def _updates(self, messages, selected):
+    def _updates(self, messages, selected, *, staged_at=None):
         for message, tool, sequence in native_numbered_feedback(self.turn, messages):
             if message.id not in selected:
                 continue
@@ -69,17 +72,28 @@ class LiveNativeSources:
                     continue
                 if marker := self._replace("read_file", source["path"], source["revision"], sequence):
                     yield message, sequence, marker
+        if self.turn.opened.get("live_search_source_history") is True:
+            for message, report, released, sequence in native_search_feedback(self.turn, messages, staged_at=staged_at):
+                if message.id not in selected or not (update := observe_live_search(self.checks, report, released)):
+                    continue
+                if update.sources:
+                    self.retired[str(sequence)] = update.sources
+                if update.positions:
+                    self.retired_edges[str(sequence)] = update.positions
+                yield message, sequence, update
 
-    def _projections(self, messages, selected, prior, session_id=None):
+    def _projections(self, messages, selected, prior, session_id=None, *, staged_at=None):
         from llmcore.context import ToolResultProjection, history_handoff_digest
 
         projected = {row.message_id: row for row in prior}
-        for message, _, update in self._updates(messages, set(selected)):
+        for message, _, update in self._updates(messages, set(selected), staged_at=staged_at):
             payload = update
+            existing = projected.get(message.id)
             if isinstance(update, list):
-                existing = projected.get(message.id)
                 payload = json.loads(existing.text if existing else message.content)
                 payload["results"] = [marker or page for marker, page in zip(update, payload["results"], strict=True)]
+            elif isinstance(update, LiveSearchUpdate):
+                payload = update.apply(json.loads(existing.text if existing else message.content))
             original = message if session_id is None else message.model_copy(update={"session_id": session_id})
             projected[message.id] = ToolResultProjection(message.id, history_handoff_digest((original,)), json_line(payload))
         return tuple(projected.values())
@@ -92,7 +106,8 @@ class LiveNativeSources:
         if not messages or not required or not (request := self.turn.steps.get(step - 1, {}).get("request_id")):
             return prior
         assistant, *results = messages
-        return self._projections([assistant.model_copy(update={"id": request}), *results], required, prior, session_id)
+        return self._projections([assistant.model_copy(update={"id": request}), *results], required, prior, session_id,
+                                 staged_at=step)
 
     def history(self, messages, options):
         excluded = {message.id for message in options.get("extra_messages") or ()}
@@ -120,8 +135,13 @@ class LiveNativeSources:
             index, quote = quotes[message.id]
             envelope = {key: quote[key] for key in ("source", "role", "result_for") if key in quote}
             superseded = {**envelope, "source_revision_superseded": True}
-            revised = (_batch_quote(quote, envelope, update, message.content)
-                       if isinstance(update, list) else {**envelope, **update})
+            if isinstance(update, list):
+                revised = _batch_quote(quote, envelope, update, message.content)
+            elif isinstance(update, LiveSearchUpdate):
+                revised = update.quote(quote, envelope)
+                superseded = {**envelope, "search_evidence_superseded": True, "repeat_search": True}
+            else:
+                revised = {**envelope, **update}
             rendered = json_line(revised)
             if rendered != lines[index]:
                 changed[index] = (sequence, rendered, json_line(superseded))
@@ -178,7 +198,8 @@ def valid_live_retirement(record, turn, step):
     reads = {str(turn.result_sequences[key]): row["result"] for key, row in turn.results.items()
              if row["step"] < step and row.get("executed") is True and row["result"].get("success") is True
              and (row["result"].get("file_page") is True or row["result"].get("compact_range_feedback") is True
-                  or (turn.opened.get("whole_file_source_history") and row["result"].get("local_text_observation")))}
+                  or (turn.opened.get("whole_file_source_history") and row["result"].get("local_text_observation"))
+                  or (turn.opened.get("live_search_source_history") and native_workspace_search(row)))}
     root, paths = Path(turn.workspace), set()
     for sequence, affected in record.items():
         if sequence not in reads or not isinstance(affected, dict) or not affected:

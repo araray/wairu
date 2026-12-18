@@ -1073,7 +1073,9 @@ main()
     assert source.read_text() == "CHANGED-WORKING-COPY\n"
 
 
-@pytest.mark.parametrize("case", ["staged", "history", "batch", "deleted", "resend", "changed_resend"])
+@pytest.mark.parametrize("case", ["staged", "history", "batch", "deleted", "resend", "changed_resend",
+                                  "search_staged", "search_history", "search_deleted", "search_edge", "search_shadow",
+                                  "search_resend", "search_changed_resend"])
 def test_foreground_rechecks_native_source_after_an_external_edit(tmp_path, case):
     from benchmarks import replacement as fixture
     from wairu.plugins.text_edits import byte_revision
@@ -1083,22 +1085,44 @@ def test_foreground_rechecks_native_source_after_an_external_edit(tmp_path, case
 
     workspace = tmp_path / "checkout"
     workspace.mkdir()
-    source = workspace / "source.txt"
-    neighbor = workspace / "neighbor.txt"
+    search = case.startswith("search_")
+    edge = case in {"search_edge", "search_shadow"}
+    mode = case.removeprefix("search_")
+    delete = mode == "deleted"
+    if search:
+        pytest.importorskip("semantiscan")
+    if edge:
+        pytest.importorskip("tree_sitter_javascript")
+    suffix = ".js" if edge else ".py" if search else ".txt"
+    source = workspace / f"source{suffix}"
+    neighbor = workspace / f"neighbor{suffix}"
     original = b"ORIGINAL-WORKSPACE-ROW\n"
     updated = b"UPDATED-WORKSPACE-ROW\n"
+    stable = "UNCHANGED-WORKSPACE-ROW"
+    if edge:
+        original = b"import './dependency';\nimport './steady';\n"
+        (workspace / "dependency.js").write_text("export const changed = 1;\n")
+        (workspace / "steady.js").write_text("export const stable = 1;\n")
+        stable = f"// {stable}"
+    elif search:
+        original, updated = (b"# fixtureMarker " + row for row in (original, updated))
+        stable = f"# fixtureMarker {stable}"
     source.write_bytes(original)
-    neighbor.write_text("UNCHANGED-WORKSPACE-ROW\n")
-    later = case == "history"
-    retry = case in {"resend", "changed_resend"}
-    reader = "read_file" if case == "deleted" else "read_file_ranges" if case == "batch" else "read_file_lines"
+    neighbor.write_text(stable + "\n")
+    later = mode == "history"
+    retry = mode in {"resend", "changed_resend"}
+    reader = "search_code" if search else {"deleted": "read_file", "batch": "read_file_ranges"}.get(mode, "read_file_lines")
     read = {"path": source.name}
+    if search:
+        read = {"query": "what does source.js import?", "strategy": "dependency"} if edge else {"query": "fixtureMarker", "top_k": 2}
     if case == "batch":
         read = {"ranges": [read, {"path": neighbor.name}]}
-    marker = ({"source_revision_superseded": True, "source_state": "missing", "path": str(source)} if case == "deleted"
+    marker = ({"source_revision_superseded": True, "source_state": "missing", "path": str(source)} if delete
               else {"source_revision_superseded": True, "read_current": {
                   "path": str(source), "expected_revision": byte_revision(updated),
               }})
+    if search:
+        marker = {"file_path": source.name, "status": "superseded", **{key: value for key, value in marker.items() if key != "path"}}
 
     class Script:
         def __init__(self):
@@ -1120,9 +1144,21 @@ def test_foreground_rechecks_native_source_after_an_external_edit(tmp_path, case
                 content = json.loads(content)["results"]
                 assert "UNCHANGED-WORKSPACE-ROW" in json.dumps(content[1:])
                 content = json.dumps(content[0])
+            if search:
+                report = json.loads(content)
+                rows = {hit["file_path"]: hit for hit in report["results"]}
+                assert report.get("repeat_search") is True
+                if edge:
+                    [hit] = [hit for hit in report["results"] if hit.get("dependency_evidence_superseded")]
+                    assert hit["status"] == "current" and "import './dependency';" in hit["content"]
+                    assert [item["imported"] for row in report["results"] for item in row["relationships"]] == ["steady.js"]
+                    return "Verified the edited workspace."
+                assert stable == rows[neighbor.name]["content"]
+                assert original.decode().strip() not in content
+                content = json.dumps(rows[source.name])
             if position == 2 + int(later):
                 assert json.loads(content) == marker
-                if case == "deleted":
+                if delete:
                     return "Verified the edited workspace."
                 return "fresh", "read_file_lines", marker["read_current"]
             assert json.loads(content) == marker
@@ -1167,6 +1203,9 @@ main()
         if case == "batch":
             with Path(flags[1]).open("a") as profile:
                 profile.write("\n[wairu.plugins.files]\nbatch_reads=true\n")
+        if search:
+            with Path(flags[1]).open("a") as profile:
+                profile.write('\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="lexical"\n')
         tools = ",".join(dict.fromkeys(["read_file_lines", reader]))
         common = [*flags[:2], "--engine", "lite", "--allowed-tools", tools, "--output-format", "jsonl"]
         code, expired, output, error = fixture.invoke(
@@ -1182,8 +1221,12 @@ main()
         assert turn.opened["recent_live_source_limits"] == {"paths": 64, "bytes": 8 * 1024 * 1024}
         with Path(flags[1]).open("a") as profile:
             profile.write("\n[wairu.compaction]\nrecent_live_max_paths=0\n")
-        if case == "deleted":
+        if delete:
             source.unlink()
+        elif case == "search_edge":
+            (workspace / "dependency.js").write_text("export const changed = 2;\n")
+        elif case == "search_shadow":
+            (workspace / "dependency.ts").write_text("export const changed = 3;\n")
         else:
             source.write_bytes(updated)
         entry = Path(sys.executable).with_name("wairu")
@@ -1196,28 +1239,35 @@ main()
             assert (code, expired, len(script.requests)) == (74, False, 1), (output, error)
             turn.load()
             resume += ["--retry-provider-at", str(turn.tail)]
-            if case == "changed_resend":
+            if mode == "changed_resend":
                 source.write_bytes(b"CHANGED-AFTER-ADMISSION\n")
         code, expired, output, error = fixture.invoke(
             entry, [*resume, "--trace-file", str(trace)], env, workspace, 45,
         )
         assert not script.failures and not expired, (script.failures, output, error)
-        if case == "changed_resend":
+        if mode == "changed_resend":
             assert code != 0 and b"provider_retry_changed" in error and len(script.requests) == 1
         else:
             assert code == 0 and b"Verified the edited workspace." in output, (output, error)
-            assert len(script.requests) == (2 if case == "deleted" else 3 + int(later))
+            assert len(script.requests) == (2 if delete or edge else 3 + int(later))
     turn.load()
     assert turn.results[turn.call_key(0, "evidence")] == original_result
-    assert original.decode().strip() in json.dumps(original_result)
+    assert (original.decode().splitlines()[0] if edge else original.decode().strip()) in json.dumps(original_result)
     sequence = turn.result_sequences[turn.call_key(0, "evidence")]
-    expected = {str(sequence): {source.name: "missing" if case == "deleted" else byte_revision(updated)}}
+    expected = {str(sequence): {source.name: "missing" if delete else byte_revision(updated)}}
     attempts = [row["body"] for row in journal.replay(str(workspace), "coding", turn.id)
                 if row["kind"] == "attempt.started" and row["body"]["step"] == 1 + int(later)]
-    assert [attempt["live_source_retirement"] for attempt in attempts] == [expected] * (2 if case == "resend" else 1)
-    if case != "changed_resend":
+    if edge:
+        [(rank, ordinal)] = [(rank, ordinal)
+                             for rank, row in enumerate(original_result["result"]["result"]["results"], 1)
+                             for ordinal, item in enumerate(row["relationships"], 1) if item["imported"] == "dependency.js"]
+        assert [attempt["live_search_edge_retirement"] for attempt in attempts] == [{str(sequence): [[rank, ordinal]]}]
+    else:
+        assert [attempt["live_source_retirement"] for attempt in attempts] == [expected] * (2 if mode == "resend" else 1)
+    if mode != "changed_resend":
         observed = inspect_timeline([trace], journal=journal, workspace=str(workspace))["events"]
-        assert any(event.get("live_source_retirement") == {"read_results": [sequence], "sources": 1} for event in observed)
+        field, count = ("live_search_edge_retirement", "edges") if edge else ("live_source_retirement", "sources")
+        assert any(event.get(field) == {"read_results": [sequence], count: 1} for event in observed)
 
 
 def test_avui_rechecks_native_source_during_the_same_turn(tmp_path, monkeypatch):
@@ -1299,7 +1349,7 @@ def test_avui_rechecks_native_source_during_the_same_turn(tmp_path, monkeypatch)
     for surface in ("headless", "interactive")
     for storage, readers in (("handoff", ("numbered", "plain", "search")),
                              ("native", ("numbered", "plain", "search")),
-                             ("external", ("numbered", "plain", "batch")))
+                             ("external", ("numbered", "plain", "batch", "search")))
     for reader in readers
 ] + [("headless", "external_resend", "numbered"), ("headless", "external_refuse", "numbered")])
 def test_foreground_retires_a_source_read_after_an_edit(tmp_path, monkeypatch, surface, storage, reader):
@@ -1409,6 +1459,11 @@ def test_foreground_retires_a_source_read_after_an_edit(tmp_path, monkeypatch, s
                 by_path = {hit["file_path"]: hit for hit in projection["results"]}
                 assert by_path[neighbor.name]["content"] == sibling
                 observation = by_path[target.name]
+            elif search and external:
+                by_path = {hit["file_path"]: hit for hit in observation["search_results"]}
+                assert by_path[neighbor.name]["next_read"]["expected_revision"] == byte_revision(neighbor.read_bytes())
+                assert observation["repeat_search"] is True
+                observation = by_path[target.name]
             assert observation.get("source_revision_superseded") or (
                 search and rolling and observation.get("search_evidence_superseded") and observation.get("repeat_search")
             )
@@ -1499,7 +1554,9 @@ CodingReceipts.add = stop_after_effect
         original_cut = turn.rolling_cut
         assert bool(original_cut) is rolling
         if external:
-            assert target.read_bytes() == original_bytes and old in original_cut["text"]
+            assert target.read_bytes() == original_bytes
+            if not search:
+                assert old in original_cut["text"]
             target.write_bytes(original_bytes.replace(old.encode(), new.encode()))
         assert new in target.read_text() and old not in target.read_text()
         with profile.open("a") as config:
@@ -1769,7 +1826,7 @@ main()
         assert "staged_source_retirement" not in attempts[0]
 
 
-@pytest.mark.parametrize("history", ["pending-retry", "rolling-retry", "rolling-full", "rolling-restricted"])
+@pytest.mark.parametrize("history", ["pending-retry", "pending-live", "rolling-retry", "rolling-full", "rolling-restricted"])
 def test_headless_reopens_a_search_excerpt_after_a_native_context_retry(tmp_path, history):
     from benchmarks import replacement as fixture
     from wairu.sessions.coding_receipts import CodingReceipts
@@ -1784,7 +1841,8 @@ def test_headless_reopens_a_search_excerpt_after_a_native_context_retry(tmp_path
     for index in range(16):
         (source / f"{stem}_{index:02d}.py").write_text(f"fixtureMarker {index} " + "z!" * 480 + "\n")
     (workspace / "recent.txt").write_text("A subsequent file observation.\n")
-    rolling = history != "pending-retry"
+    live = history == "pending-live"
+    rolling = history.startswith("rolling-")
     full = history in {"rolling-full", "rolling-restricted"}
 
     class Script:
@@ -1799,6 +1857,12 @@ def test_headless_reopens_a_search_excerpt_after_a_native_context_retry(tmp_path
                 return "search", "search_code", {"query": "fixtureMarker", "top_k": 2 if full else 16}
             if position == 2:
                 projection = json.loads(fixture.native_feedback(messages, "search")[-1][1])
+                if live:
+                    hit, unaffected, *_ = projection["results"]
+                    assert projection["repeat_search"] is True
+                    assert hit["status"] == "superseded" and "saved_text" not in hit
+                    assert unaffected["status"] == "current" and "saved_text" in unaffected and "content" not in unaffected
+                    return "fresh", "read_file_lines", hit["read_current"]
                 if not full:
                     assert projection["omitted_excerpts"] == 16
                     self.original_ref = projection["results"][0]["saved_text"]
@@ -1825,6 +1889,10 @@ def test_headless_reopens_a_search_excerpt_after_a_native_context_retry(tmp_path
                     assert hit["saved_text"] == self.original_ref
                 return "archived", "read_saved_text", {"ref": hit["saved_text"], "limit": 1024}
             assert position == (5 if rolling else 3)
+            if live:
+                current = json.loads(fixture.native_feedback(messages, "fresh")[-1][1])
+                assert current["lines"] == ["1|CHANGED-WORKING-COPY"]
+                return "Verified the current search source."
             page = json.loads(fixture.native_feedback(messages, "archived")[-1][1])
             assert page["scope"] == "historical code search excerpt" and page["data"].startswith("fixtureMarker ")
             return "Reopened the original search excerpt."
@@ -1857,6 +1925,9 @@ main()
             '\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="lexical"\ntarget_path="code"\n'
             '\n[wairu.compaction]\nauto="literal"\nreactive=true\n'
             f'headless_threshold_bytes={4096 if rolling else 65536}\nheadless_reopen_text_reads=true\nkeep_recent=1\n')
+        if not live:
+            with profile.open("a") as config:
+                config.write("recent_live_max_paths=0\n")
         common = [*flags[:2], "--engine", "lite", "--provider", "local-vllm", "--model", fixture.MODEL,
                   "--allowed-tools", "search_code,read_file_lines,read_saved_text", "--output-format", "jsonl"]
         code, expired, output, error = fixture.invoke(
@@ -1887,6 +1958,15 @@ main()
     if not rolling:
         assert turn.settled_retry_feedback[1]["sequence"] == origin
     pages = list(turn.saved_text_pages.values())
+    if live:
+        assert not pages
+        pending = json.loads(turn.settled_retry_feedback[1]["feedback"]["search"])
+        assert pending["results"][0]["saved_text"]
+        sequence = turn.result_sequences[turn.call_key(0, "search")]
+        [attempt] = [row["body"] for row in journal.replay(str(workspace), "coding", turn.id)
+                     if row["kind"] == "attempt.started" and row["body"]["step"] == 1 and row["body"].get("live_source_retirement")]
+        assert set(attempt["live_source_retirement"][str(sequence)]) == {hit["file_path"]}
+        return
     assert len(pages) == (2 if rolling else 1)
     origin_field = "context_cut_sequence" if rolling else "context_retry_sequence"
     assert all(page[origin_field] >= origin for page in pages)

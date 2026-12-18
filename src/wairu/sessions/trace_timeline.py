@@ -392,17 +392,23 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                            if seq < tail and previous["kind"] == "tool.result" and first <= previous.get("step", -1) < step}
                 if valid_recent_source_retirement(retired, allowed, allowed):
                     entry[field] = retired
-            if isinstance(live := body.get("live_source_retirement"), dict) and live:
+            checked_reads = set()
+            for field, tools, items, label in (
+                ("live_source_retirement", {"read_file", "read_file_lines", "read_file_ranges", "search_code"}, dict, "sources"),
+                ("live_search_edge_retirement", {"search_code"}, list, "edges"),
+            ):
+                if not isinstance(live := body.get(field), dict) or not live:
+                    continue
                 reads = {str(seq) for seq, row in entries.items() if seq < tail and row["kind"] == "tool.result"
-                         and 0 <= row.get("step", -1) < step and row.get("outcome") == "succeeded"
-                         and row.get("tool") in ("read_file", "read_file_lines", "read_file_ranges")}
-                if live.keys() <= reads and all(isinstance(paths, dict) and paths for paths in live.values()):
-                    entry["live_source_retirement"] = {"read_results": sorted(map(int, live)),
-                                                       "sources": sum(len(paths) for paths in live.values())}
-                    from wairu.sessions.live_native_sources import valid_live_handoff_retirement
+                         and 0 <= row.get("step", -1) < step and row.get("outcome") == "succeeded" and row.get("tool") in tools}
+                if live.keys() <= reads and all(isinstance(values, items) and values for values in live.values()):
+                    checked_reads.update(map(int, live))
+                    entry[field] = {"read_results": sorted(map(int, live)), label: sum(len(values) for values in live.values())}
+            if checked_reads:
+                from wairu.sessions.live_native_sources import valid_live_handoff_retirement
 
-                    if valid_live_handoff_retirement(handoff := body.get("live_handoff_source_retirement"), set(map(int, live))):
-                        entry["live_handoff_source_retirement"] = {"read_results": handoff["read_results"]}
+                if valid_live_handoff_retirement(handoff := body.get("live_handoff_source_retirement"), checked_reads):
+                    entry["live_handoff_source_retirement"] = {"read_results": handoff["read_results"]}
         if kind == "attempt.started" and (summary := body.get("summary_source_retirement")):
             from wairu.sessions.summary_source_retirement import valid_summary_retirement
 
@@ -1416,6 +1422,8 @@ def format_timeline_entry(entry):
         lines.append(f"  Superseded source in current tool feedback · {retired['pages']} pages")
     if retired := entry.get("live_source_retirement"):
         lines.append(f"  Superseded native workspace source · {retired['sources']} observations")
+    if retired := entry.get("live_search_edge_retirement"):
+        lines.append(f"  Superseded workspace search relationships · {retired['edges']} edges")
     if retired := entry.get("live_handoff_source_retirement"):
         lines.append(f"  Superseded workspace source in rolling handoff · {len(retired['read_results'])} reads")
     if retired := entry.get("summary_source_retirement"):

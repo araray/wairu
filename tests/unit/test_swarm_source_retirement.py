@@ -31,22 +31,22 @@ def test_summary_live_limits_charge_failed_reads_and_enforce_current_path_grants
     revision = byte_revision(b"abc")
     limits = live_limits({"summary_live_max_bytes": 8, "summary_live_max_paths": 5})
     source = LiveSummarySources(root, limits, lambda tool, path: path != "denied", {})
-    assert source._compare("read_file_lines", "../secret", revision) == "unavailable"
-    assert source._compare("read_file_lines", "denied", revision) == "unavailable"
+    assert source.state("read_file_lines", "../secret", revision) == "unavailable"
+    assert source.state("read_file_lines", "denied", revision) == "unavailable"
     if os.name != "nt":
         (root / "link").symlink_to(tmp_path / "secret")
-        assert source._compare("read_file_lines", "link", revision) == "unavailable"
+        assert source.state("read_file_lines", "link", revision) == "unavailable"
     assert source.remaining_bytes == 8
-    assert source._compare("read_file_lines", "binary", revision) == "unavailable"
+    assert source.state("read_file_lines", "binary", revision) == "unavailable"
     assert source.remaining_bytes == 4
-    assert source._compare("read_file_lines", "text", revision) == "current"
-    assert source._compare("read_file_lines", "text", byte_revision(b"old")) == "changed"
+    assert source.state("read_file_lines", "text", revision) == "current"
+    assert source.state("read_file_lines", "text", byte_revision(b"old")) == "changed"
     assert source.remaining_bytes == 0
-    assert source._compare("read_file_lines", "empty", revision) == "unavailable"
+    assert source.state("read_file_lines", "empty", revision) == "unavailable"
 
     budget = LiveSummarySources(root, {"bytes": 100, "paths": 1}, lambda *_: True, {})
-    assert budget._compare("read_file_lines", "missing", revision) == "missing"
-    assert budget._compare("read_file_lines", "text", revision) == "unavailable"
+    assert budget.state("read_file_lines", "missing", revision) == "missing"
+    assert budget.state("read_file_lines", "text", revision) == "unavailable"
     assert live_limits({"summary_live_max_paths": 0}) is None
 
 

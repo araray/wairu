@@ -6317,7 +6317,7 @@ class ToolDispatcher:
                     )
                     if projections:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}
-            live_retirement = live_handoff_retirement = None
+            live_retirement = live_edge_retirement = live_handoff_retirement = None
             if step and live_source_allowed and receipts.opened.get("recent_live_source_limits"):
                 from wairu.sessions.live_native_sources import LiveNativeSources
 
@@ -6325,7 +6325,10 @@ class ToolDispatcher:
                 staged = await asyncio.to_thread(live.staged, step, prepared_options, self._session_id)
                 if staged:
                     prepared_options = {**prepared_options, "required_staged_tool_result_projections": staged}
-                if any(row["step"] < step - 1 and row["result"]["tool_name"] in ("read_file", "read_file_lines", "read_file_ranges")
+                history_tools = {"read_file", "read_file_lines", "read_file_ranges"}
+                if receipts.opened.get("live_search_source_history") is True:
+                    history_tools.add("search_code")
+                if any(row["step"] < step - 1 and row["result"]["tool_name"] in history_tools
                        for row in receipts.results.values()):
                     if source_session is None:
                         source_session = await self._saved_source_session()
@@ -6341,9 +6344,12 @@ class ToolDispatcher:
                     if projections:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}
                 live_retirement = live.retired
-                if live_retirement and (completion is None or not all(self._supports_chat_field(field) for field in (
-                    "tool_result_projections", "required_staged_tool_result_projections",
-                ))):
+                live_edge_retirement = live.retired_edges
+                if (live_retirement or live_edge_retirement) and (
+                    completion is None or not all(self._supports_chat_field(field) for field in (
+                        "tool_result_projections", "required_staged_tool_result_projections",
+                    ))
+                ):
                     raise UnsettledTurn("contract_changed", "Live source retirement requires pinned llmcore tool results")
             fingerprint_options = (
                 {**prepared_options, "disabled_tool_catalog_sha256": disabled_tool_catalog_sha256}
@@ -6363,7 +6369,7 @@ class ToolDispatcher:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "summary_retirement": summary_retirement})
             if replay_basis is not None and summary_snapshot:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "summary_snapshot": summary_snapshot})
-            if (live_retirement or recent_source_retirement or staged_source_retirement or summary_retirement
+            if (live_retirement or live_edge_retirement or recent_source_retirement or staged_source_retirement or summary_retirement
                     or summary_snapshot) and replay_basis is None:
                 raise UnsettledTurn("contract_changed", "Source retirement requires a replayable request")
             if pool_input_limit:
@@ -6507,6 +6513,7 @@ class ToolDispatcher:
                     **({"recent_source_retirement": recent_source_retirement} if recent_source_retirement else {}),
                     **({"staged_source_retirement": staged_source_retirement} if staged_source_retirement else {}),
                     **({"live_source_retirement": live_retirement} if live_retirement else {}),
+                    **({"live_search_edge_retirement": live_edge_retirement} if live_edge_retirement else {}),
                     **({"live_handoff_source_retirement": live_handoff_retirement} if live_handoff_retirement else {}),
                     **({"replay_pin": replay_pin, "replay_parts": parts} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),

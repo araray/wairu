@@ -5,7 +5,9 @@ import re
 from pathlib import Path
 from threading import Event
 
-from wairu.plugins.code_dependencies import dependency_resolution_is_current
+from wairu.plugins.cpp_compile_database import parse_compilation_reference
+from wairu.plugins.cpp_includes import CPP_COMPILE_RESOLUTION, cpp_resolution_is_current
+from wairu.plugins.ecmascript_imports import relative_resolution_is_current
 from wairu.plugins.lexical_search import snapshot_text
 from wairu.plugins.text_edits import byte_revision
 from wairu.plugins.workspace import supports_nofollow_reads
@@ -106,17 +108,47 @@ class LiveSourceChecks:
             self.revisions[path] = observed
         return self.revisions[path]
 
+    def state(self, tool, path, expected):
+        observed = self.revision(tool, path)
+        if observed in ("missing", "unavailable"):
+            return observed
+        return "current" if observed == expected else "changed"
+
+    def edge_state(self, edge, importer, source_root="."):
+        tool = "search_code"
+        if (not isinstance(edge, dict) or edge.get("importer") != importer
+                or not _relative_path(path := edge.get("imported")) or not _revision(revision := edge.get("imported_revision"))):
+            return "unavailable"
+        state = self.state(tool, path, revision)
+        if state != "current" or "resolution" not in edge:
+            return state
+        resolution = edge["resolution"]
+        candidates = recorded_edge_candidates(edge, Path(importer), Path(path))
+        if not candidates or not all(self._admit(tool, candidate.as_posix()) for candidate in candidates):
+            return "unavailable"
+        if source_root != "." and not _relative_path(source_root):
+            return "unavailable"
+        roots = [self.root / source_root]
+        if edge["kind"] == "includes":
+            if resolution.get("policy") == CPP_COMPILE_RESOLUTION:
+                reference = parse_compilation_reference(resolution.get("compilation"))
+                if reference is None:
+                    return "unavailable"
+                database, expected, _ = reference
+                state = self.state(tool, database.as_posix(), expected)
+                if state != "current":
+                    return state
+            # The bounded snapshot already checked the recorded compilation database bytes.
+            current = cpp_resolution_is_current(self.root, edge, roots, check_compilation=False)
+        else:
+            current = relative_resolution_is_current(self.root, edge, roots)
+        return "current" if current else "changed"
+
 
 class LiveSummarySources(LiveSourceChecks):
     def __init__(self, root, limits, allowed, opened):
         super().__init__(root, limits, allowed)
         self.opened = opened
-
-    def _compare(self, tool, path, expected):
-        observed = self.revision(tool, path)
-        if observed in ("missing", "unavailable"):
-            return observed
-        return "current" if observed == expected else "changed"
 
     def _numbered_checks(self, tool, pages):
         for page in pages:
@@ -125,30 +157,17 @@ class LiveSummarySources(LiveSourceChecks):
             path = page.get("path")
             if isinstance(path, str) and (target := Path(path)).is_relative_to(self.root):
                 relative = target.relative_to(self.root).as_posix()
-                yield relative, self._compare(tool, relative, revision)
-
-    def _edge_state(self, edge, importer):
-        tool = "search_code"
-        if (not isinstance(edge, dict) or edge.get("importer") != importer
-                or not _relative_path(path := edge.get("imported")) or not _revision(revision := edge.get("imported_revision"))):
-            return "unavailable"
-        state = self._compare(tool, path, revision)
-        if state != "current" or "resolution" not in edge:
-            return state
-        candidates = recorded_edge_candidates(edge, Path(importer), Path(path))
-        if not candidates or not all(self._admit(tool, candidate.as_posix()) for candidate in candidates):
-            return "unavailable"
-        return "current" if dependency_resolution_is_current(self.root, edge, [self.root]) else "changed"
+                yield relative, self.state(tool, relative, revision)
 
     def _search_checks(self, report, released):
         for rank, hit in verified_search_excerpts(report, self.root):
             path = hit["file_path"]
-            yield path, self._compare("search_code", path, hit["file_revision"])
+            yield path, self.state("search_code", path, hit["file_revision"])
             row = released["results"][rank - 1]
             if isinstance(row, dict):
                 for edge in row.get("relationships") or ():
                     if edge in (hit.get("relationships") or ()):
-                        yield None, self._edge_state(edge, path)
+                        yield None, self.edge_state(edge, path, report.get("source_root", "."))
 
     def _observation(self, sequence, checks):
         observed = list(checks)
@@ -164,7 +183,7 @@ class LiveSummarySources(LiveSourceChecks):
             for message, source, sequence in native_whole_file_feedback(origin, messages):
                 if _revision(revision := source["revision"]):
                     path = source["path"]
-                    yield message.id, self._observation(sequence, [(path, self._compare("read_file", path, revision))])
+                    yield message.id, self._observation(sequence, [(path, self.state("read_file", path, revision))])
         if self.opened.get("search_source_history"):
             for message, report, released, sequence in native_search_feedback(origin, messages):
                 if record := self._observation(sequence, self._search_checks(report, released)):

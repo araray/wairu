@@ -72,6 +72,8 @@ def source_history_options(settings, recent, rolling, client=None):
 
             if limits := live_limits(settings, scope="recent"):
                 options["recent_live_source_limits"] = limits
+                if options.get("staged_search_source_history") is True:
+                    options["live_search_source_history"] = True
                 if (rolling or {}).get("retire_stale_sources") is True:
                     options["live_rolling_source_history"] = True
     return options

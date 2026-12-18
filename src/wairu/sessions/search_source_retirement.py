@@ -96,7 +96,7 @@ def search_retirements(turn, messages, current, *, positions=None):
     return retired
 
 
-def native_search_feedback(turn, messages):
+def native_search_feedback(turn, messages, *, staged_at=None):
     for message, _, step, call in covered_tool_results(turn, messages, "search_code"):
         key = turn.call_key(step, call["id"])
         saved = turn.results.get(key, {})
@@ -104,7 +104,12 @@ def native_search_feedback(turn, messages):
             continue
         execution = saved["result"]
         projection, _ = settled_search_projection(turn, step + 1, call["id"])
-        if message.content != projection and message.content != _saved_feedback(execution):
+        pending = ()
+        if step + 1 == staged_at:
+            retry = turn.context_retry or {}
+            pending = (turn.compact_feedback.get(staged_at, {}).get(call["id"]),
+                       retry.get("feedback", {}).get(call["id"]) if retry.get("step") == staged_at else None)
+        if message.content not in (projection, _saved_feedback(execution), *pending):
             continue
         report = execution["result"]
         original_rows = report.get("results")
