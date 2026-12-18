@@ -1718,6 +1718,7 @@ class REPLSession:
 
     def _recorded_binding(
         self, policy: str | None = None, *, managed_source: bool = False, frozen_swarm_preset: bool = False,
+        frozen_council_preset: bool = False,
         frozen_worker_tools: bool = False, frozen_darwin_workers: bool = False,
         frozen_interactive_compaction: bool = False,
         frozen_recent_source_policy: bool = False,
@@ -1803,17 +1804,18 @@ class REPLSession:
                 config["wairu"] = wairu
             else:
                 config.pop("wairu")
-        if (frozen_swarm_preset and isinstance(config, dict)
-                and isinstance(settings := config.get("wairu"), dict)
-                and isinstance(swarm := settings.get("swarm"), dict)):
-            # The admitted preset lives in the turn scope. Edits to its TOML
-            # catalog govern new grants, while runtime policy remains bound.
+        if ((frozen_swarm_preset or frozen_council_preset) and isinstance(config, dict)
+                and isinstance(settings := config.get("wairu"), dict)):
+            # Admitted presets live in the turn scope. Catalog edits affect
+            # future grants. Other runtime policy stays bound to this turn.
             wairu = dict(settings)
-            other = {key: value for key, value in swarm.items() if key != "presets"}
-            if other:
-                wairu["swarm"] = other
-            else:
-                wairu.pop("swarm", None)
+            for feature, frozen in (("swarm", frozen_swarm_preset), ("council", frozen_council_preset)):
+                if frozen and isinstance(section := settings.get(feature), dict):
+                    other = {key: value for key, value in section.items() if key != "presets"}
+                    if other:
+                        wairu[feature] = other
+                    else:
+                        wairu.pop(feature)
             config = {**config, "wairu": wairu}
         if (frozen_dialogue_policy and isinstance(config, dict)
                 and isinstance(settings := config.get("wairu"), dict)
@@ -2393,6 +2395,7 @@ class REPLSession:
                 council = None
             private_council_scope = council.recorded_scope() if council is not None and not planning and not restricted else None
             frozen_swarm_preset = bool(swarm_scope and swarm_scope.get("worker_preset"))
+            frozen_council_preset = bool(private_council_scope and private_council_scope.get("launch"))
             frozen_worker_tools = bool(swarm_scope and swarm_scope.get("worker_tool_schema"))
             frozen_darwin_workers = bool(swarm_scope and swarm_scope.get("darwin_worker_policy"))
             context_options = {}
@@ -2519,6 +2522,7 @@ class REPLSession:
                 **tool_limits,
                 binding=self._recorded_binding(
                     RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset,
+                    frozen_council_preset=frozen_council_preset,
                     frozen_worker_tools=frozen_worker_tools, frozen_darwin_workers=frozen_darwin_workers,
                     frozen_context_retry_limit=bool(compaction and compaction.get("reactive")),
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
@@ -2542,9 +2546,11 @@ class REPLSession:
                 **budget_fields,
                 **({"swarm_scope": swarm_scope} if swarm_scope else {}),
                 **({"private_council_scope": private_council_scope} if private_council_scope else {}),
+                **({"frozen_council_preset": True} if frozen_council_preset else {}),
                 **({"program_profile": program_profile} if program_profile else {}),
                 **({"managed_source_binding": self._recorded_binding(
                     managed_source=True, frozen_swarm_preset=frozen_swarm_preset,
+                    frozen_council_preset=frozen_council_preset,
                     frozen_worker_tools=frozen_worker_tools, frozen_darwin_workers=frozen_darwin_workers,
                     frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload,
                     frozen_recent_source_policy=not planning,
@@ -3019,6 +3025,7 @@ class REPLSession:
         await self._refresh_reference_dirs()
         frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
         binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
+                           "frozen_council_preset": opened.get("frozen_council_preset", False),
                            "frozen_worker_tools": bool(opened.get("swarm_scope", {}).get("worker_tool_schema")),
                            "frozen_darwin_workers": bool(opened.get("swarm_scope", {}).get("darwin_worker_policy")),
                            "frozen_context_retry_limit": receipts.reactive_context,

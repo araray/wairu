@@ -1180,6 +1180,12 @@ class CodingReceipts(JournalWriter):
                                      and (not self.parent or self.parent == grant.session_id))
                 if self.stream_category != "coding" or not valid_council:
                     raise ValueError("Invalid recorded private Council scope")
+            if "frozen_council_preset" in body and (
+                body["frozen_council_preset"] is not True or version not in _INTERACTIVE_VERSIONS
+                or body.get("binding_policy") != RECORDED_PROJECT_BINDING
+                or "launch" not in body.get("private_council_scope", {})
+            ):
+                raise ValueError("A frozen Council preset requires an interactive turn with a saved Council launch")
             if version not in (
                 1, CODING_RECEIPT_VERSION, *STRUCTURED_CODING_VERSIONS.values(),
                 *_BUDGETED_VERSIONS, *_INTERACTIVE_VERSIONS,
