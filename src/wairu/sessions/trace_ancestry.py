@@ -189,7 +189,8 @@ def record_ancestry(receipts, key: bytes) -> dict:
                 if not rows and handoff_context_identity is not None:
                     identity = handoff_context_identity(key, _handoff(body))
                     if identity is not None and (receipts.stream_category == "swarm-turn"
-                                                 or receipts.opened.get("summary_source_history") is True):
+                                                 or receipts.opened.get("summary_source_history") is True
+                                                 or receipts.opened.get("prior_live_source_turns")):
                         projection["projection_sha256"] = projection_digest(body)
                 previous = body["previous_sequence"]
                 digest = body["previous"]

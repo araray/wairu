@@ -6349,6 +6349,7 @@ class ToolDispatcher:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}
             live_retirement = live_edge_retirement = live_handoff_retirement = None
             prior_live_retirement = None
+            prior_handoff_retirement = {}
             from wairu.sessions.live_native_sources import LiveNativeSources, live_grep_enabled, live_native_source_limits
 
             prior_live = receipts.opened.get("prior_live_source_turns")
@@ -6382,16 +6383,24 @@ class ToolDispatcher:
                 live_retirement = live.retired
                 live_edge_retirement = live.retired_edges
                 if prior_live:
-                    from wairu.sessions.prior_live_sources import prior_source_turns, refresh_prior_native_sources
+                    from wairu.sessions.prior_live_sources import (
+                        prior_handoff_projection,
+                        prior_source_turns,
+                        refresh_prior_native_sources,
+                    )
 
                     if origins := await asyncio.to_thread(prior_source_turns, receipts):
                         if source_session is None:
                             source_session = await self._saved_source_session()
-                        projections, prior_live_retirement = await asyncio.to_thread(
+                        refreshed, prior_live_retirement = await asyncio.to_thread(
                             refresh_prior_native_sources, receipts, source_session, prepared_options, live, origins,
                         )
                         if prior_live_retirement:
-                            prepared_options = {**prepared_options, "tool_result_projections": projections}
+                            for key, base in (("history_handoff", original_handoff),
+                                              ("active_history_handoff", original_active_handoff)):
+                                if base and refreshed[key] != prepared_options[key]:
+                                    prior_handoff_retirement[key] = prior_handoff_projection(base, refreshed[key])
+                            prepared_options = refreshed
                 if (live_retirement or live_edge_retirement or prior_live_retirement) and (
                     completion is None or not self._supports_chat_field("tool_result_projections")
                     or (not worker_turn and not self._supports_chat_field("required_staged_tool_result_projections"))
@@ -6411,6 +6420,10 @@ class ToolDispatcher:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "source_retirement": source_retirement})
             if replay_basis is not None and live_handoff_retirement:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "live_handoff": live_handoff_retirement})
+            if replay_basis is not None and prior_handoff_retirement:
+                replay_basis["input"] = contract_digest(
+                    {"input": replay_basis["input"], "prior_handoffs": prior_handoff_retirement},
+                )
             if replay_basis is not None and summary_retirement:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "summary_retirement": summary_retirement})
             if replay_basis is not None and summary_snapshot:
@@ -6491,7 +6504,7 @@ class ToolDispatcher:
                     )
                 else:
                     ancestry = await asyncio.to_thread(self._recorder.capture_ancestry, receipts)
-                retired_history = summary_retirement or (
+                retired_history = prior_handoff_retirement.get("history_handoff") or summary_retirement or (
                     (live_handoff_retirement or source_retirement) if retirement_key == "history_handoff" else None
                 )
                 if feedback_reuse or retired_history:
@@ -6508,9 +6521,12 @@ class ToolDispatcher:
                 active_ancestry = await asyncio.to_thread(
                     self._recorder.capture_local_ancestry, receipts, interactive_cut, original_active_handoff, active=True,
                 )
-                if (live_handoff_retirement or source_retirement) and retirement_key == "active_history_handoff":
+                retired_active = prior_handoff_retirement.get("active_history_handoff")
+                if retired_active is None and retirement_key == "active_history_handoff":
+                    retired_active = live_handoff_retirement or source_retirement
+                if retired_active:
                     active_ancestry = self._recorder.bind_handoff_projection(
-                        active_ancestry, prepared_options["active_history_handoff"], live_handoff_retirement or source_retirement,
+                        active_ancestry, prepared_options["active_history_handoff"], retired_active,
                     )
             traced_inputs = None
             traced_feedback = None

@@ -187,10 +187,10 @@ class LiveNativeSources:
         lines = handoff.text.split("\n")
         quotes = {row["source"]: (index, row) for index, line in enumerate(lines) if line.startswith("{")
                   and isinstance((row := _object(line)).get("source"), str) and row["source"] in covered
-                  and row.get("role", "tool") == "tool"
-                  and "result_for" in row}
+                  and (row.get("role") == "tool" or ("role" not in row and "result_for" in row))}
         selected = {message.id for message in messages if message.role == "tool" and message.id in quotes
-                    and quotes[message.id][1]["result_for"] == (message.tool_call_id or message.metadata.get("tool_call_id"))}
+                    and ("result_for" not in quotes[message.id][1] or
+                         quotes[message.id][1]["result_for"] == (message.tool_call_id or message.metadata.get("tool_call_id")))}
         changed = {}
         for message, sequence, update in self._updates(messages, selected, literal_quotes=quotes):
             index, quote = quotes[message.id]

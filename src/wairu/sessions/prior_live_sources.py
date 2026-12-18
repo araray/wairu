@@ -5,6 +5,7 @@ import re
 from collections import Counter
 
 from wairu.sessions.live_native_sources import LiveNativeSources
+from wairu.sessions.swarm_feedback_reuse import handoff_projection_digest
 
 MAX_PRIOR_TURNS = 32
 _TURN_ID = re.compile(r"[a-f0-9]{32}")
@@ -43,16 +44,19 @@ def refresh_prior_native_sources(turn, session, options, live, candidates):
 
     from wairu.sessions.coding_receipts import CodingReceipts
 
-    projections = options.get("tool_result_projections", ())
     if session.id != turn.opened["llmcore_session_id"]:
-        return projections, []
+        return options, []
+    keys = ("history_handoff", "active_history_handoff")
+    if turn.opened.get("live_rolling_source_history") is not True:
+        keys = ("history_handoff",)
+    handoffs = {key: options[key] for key in keys if options.get(key)}
     excluded = {source for key in ("history_handoff", "active_history_handoff")
-                if (handoff := options.get(key)) for source in handoff.source_message_ids}
+                if (handoff := options.get(key)) and key not in handoffs for source in handoff.source_message_ids}
     exchanges = {session.messages[start].id: session.messages[start:end]
                  for start, end in tool_exchange_spans(session.messages)
                  if end > start + 1 and any(message.id not in excluded for message in session.messages[start + 1:end])}
     if not exchanges:
-        return projections, []
+        return options, []
 
     origins = []
     with turn.journal.transaction() as db:
@@ -74,13 +78,25 @@ def refresh_prior_native_sources(turn, session, options, live, candidates):
                 origin.load_in(db, through=row["through"])
                 origins.append((origin, messages))
 
-    retired = []
+    projected, retired = dict(options), []
     for origin, messages in origins:
         source = LiveNativeSources(origin, live.checks.allowed, checks=live.checks, current_opening=turn.opened)
-        projections = source.history(messages, {**options, "tool_result_projections": projections})
+        if projections := source.history(messages, projected):
+            projected["tool_result_projections"] = projections
+        for key, base in handoffs.items():
+            handoff, proof = source.handoff(messages, projected[key], base)
+            if proof:
+                projected[key] = handoff
         if positions := sorted({int(key) for key in (*source.retired, *source.retired_edges)}):
             retired.append({"turn_id": origin.id, "read_results": positions})
-    return projections, retired
+    return projected, retired
+
+
+def prior_handoff_projection(base, current):
+    return {
+        "base_sha256": handoff_projection_digest(base, base.text),
+        "projection_sha256": handoff_projection_digest(current, current.text),
+    }
 
 
 def valid_prior_source_retirement(rows):
