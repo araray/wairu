@@ -440,6 +440,8 @@ async def test_recorded_model_receipt_timing_measures_sql_and_omits_grouped_comm
     path = tmp_path / "private.jsonl"
     capture = TraceRecorder(path, turn_id=writer.id)
 
+    with capture.attempt(0, 0, 0):
+        pass
     with journal.measure_append() as marks:
         start = time.monotonic_ns()
         sequence = await writer.record(
@@ -457,6 +459,7 @@ async def test_recorded_model_receipt_timing_measures_sql_and_omits_grouped_comm
 
     timing = inspect_trace_timing(path)["categories"]
     assert timing["model_receipt"]["measured"] == 2
+    assert timing["reply_before_receipt"]["measured"] == 1
     assert timing["journal_insert"]["measured"] == 1
     assert timing["journal_insert"]["sum_ns"] >= 20_000_000
     assert timing["journal_commit"]["measured"] == timing["journal_queue"]["measured"] == 1

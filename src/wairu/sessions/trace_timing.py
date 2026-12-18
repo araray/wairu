@@ -17,7 +17,7 @@ _LABELS = {
     "model_request": "Host model requests",
     "first_stream_text": "First streamed text",
     "reply_to_tool_proposal": "Model return to first tool proposal",
-    "reply_before_receipt": "Model return to receipt preparation",
+    "reply_before_receipt": "Model receipt preparation",
     **SETTLEMENT_LABELS,
     "provider_adapter": "Provider attempts from adapter entry",
     "scheduled_adapter": "Scheduled buffered adapter windows",
@@ -83,7 +83,7 @@ class TraceTiming:
             if row["recovered"]:
                 reference += " · recovered"
             for phase, span in row["windows"].items():
-                self.settlements.setdefault(phase, []).append((reference, span))
+                self.settlements.setdefault(phase, []).append((reference, tuple(span)))
             if "attempt" in row:
                 host = self.host.get(row["attempt"], {})
                 start = host.get("attempt.returned") if _closed_window(host, "attempt.started", _HOST_ENDINGS) else None
