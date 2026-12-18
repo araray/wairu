@@ -1152,3 +1152,138 @@ def test_managed_swarm_settles_a_charged_terminal_reply_offline(coding, router_s
         assert db.execute("SELECT count(*) FROM openrouter_native_completions").fetchone()[0] == 0
     assert ledger.status(budget, attempts=True) == charges
     assert invoke(*args).stdout == settled.stdout
+
+
+@_NEEDS_FORK
+@pytest.mark.parametrize("boundary", ["published", "charged-draft", "changed-checkout"])
+def test_managed_swarm_publishes_a_checked_writer_offline(coding, router_script, monkeypatch, boundary):
+    import subprocess
+    import sys
+
+    from llmcore.providers.manager import ProviderManager
+    from llmcore.sessions.manager import SessionManager
+
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_streams import RecordedWorkerTurn
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
+    invoke, _, budget, source, wire, accounting, _ = coding
+    root = source.parent
+    for command in (("init", "-qb", "main"), ("add", "fixture.py"), ("commit", "-qm", "Original file")):
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", *command],
+                       cwd=root, check=True)
+    checkout = root.with_name(root.name + "-writer")
+    counter = root / "verify-count"
+    expected = "answer = 1\n"
+    checker = ("from pathlib import Path\n"
+               f"with Path({str(counter)!r}).open('a') as count:\n    count.write('check\\n')\n"
+               f"assert Path('fixture.py').read_text() == {expected!r}\n")
+    profile = root / "checks.toml"
+    profile.write_text(f'version=1\n[[checks]]\nname="candidate"\ntimeout_seconds=15\n'
+                       f'argv={json.dumps([sys.executable, "-B", "-c", checker])}\n')
+    created = invoke("worktree", "create", str(checkout), "--target", "main", "--owns", "fixture.py",
+                     "--require-verification", "--verifier-profile", str(profile))
+    assert created.exit_code == 0, (created.output, created.exception)
+    assignment = json.loads(created.stdout)["assignment"]
+
+    def respond(body):
+        if len(wire) == 1:
+            call = {"index": 0, "id": "edit", "type": "function", "function": {"name": "patch_file",
+                    "arguments": json.dumps({"path": "fixture.py", "old_string": "answer = 0", "new_string": "answer = 1",
+                                             "expected_revision": byte_revision(source.read_bytes())})}}
+            return 200, [({"tool_calls": [call]}, "tool_calls")]
+        assert len(wire) == 2
+        [feedback] = [row for row in body["messages"] if row["role"] == "tool"]
+        assert json.loads(feedback["content"])["draft_check"]["state"] == "passed"
+        return 200, [({"content": "Updated and verified the assigned file. GOAL_COMPLETE"}, "stop")]
+
+    router_script["respond"] = respond
+    publish = SessionManager.save_session_if_input
+    require = ToolDispatcher._require_coding_settlement
+
+    async def cut_before_publish(self, session, pin):
+        if session.id.startswith("swarm-") and session.messages[-1].content == "Updated and verified the assigned file. GOAL_COMPLETE":
+            assert len(wire) == len(accounting) == 2 and counter.read_text() == "check\n"
+            os._exit(74)
+        return await publish(self, session, pin)
+
+    async def cut_after_publish(self, spend, receipts):
+        await require(self, spend, receipts)
+        if isinstance(receipts, RecordedWorkerTurn) and receipts.provider_attempt["step"] == 1:
+            assert len(wire) == len(accounting) == 2 and counter.read_text() == "check\n"
+            os._exit(74)
+
+    launch_log = root / "launch.log"
+
+    def launch():
+        result = invoke("swarm", "run", "--task", "Edit fixture.py and report the verified change.",
+                        "--model", f"router-fixture:{MODEL}", "--budget", budget, "--worktree", f"1={assignment}",
+                        "--draft-check", "1=candidate", "--require-edit", "1", "--require-edit-path", "1=fixture.py")
+        launch_log.write_text(result.output)
+        if result.exception and not isinstance(result.exception, SystemExit):
+            raise result.exception
+        raise SystemExit(result.exit_code)
+
+    with monkeypatch.context() as cut:
+        if boundary == "published":
+            cut.setattr(ToolDispatcher, "_require_coding_settlement", cut_after_publish)
+        else:
+            cut.setattr(SessionManager, "save_session_if_input", cut_before_publish)
+        process = multiprocessing.get_context("fork").Process(target=launch)
+        process.start()
+        try:
+            process.join(100)
+            assert process.exitcode == 74, launch_log.read_text() if launch_log.exists() else "Writer missed the cut"
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join(10)
+
+    def unavailable(*args, **kwargs):
+        pytest.fail("Offline settlement tried to use a provider")
+
+    monkeypatch.delenv("WAIRU_FIXTURE_TOOL_KEY")
+    monkeypatch.setattr(ProviderManager, "_initialize_configured_provider", unavailable)
+    router_script.update(respond=unavailable, on_catalog=unavailable, on_model_catalog=unavailable, on_accounting=unavailable)
+    journal, workspace = default_journal(), str(root)
+    [stream] = journal.streams(workspace, "swarm")
+    batch = stream["id"]
+    roster = read_swarm(journal, workspace, batch)
+    assert roster["state"] == "open" and roster["members"][0]["state"] == "started"
+    ledger = BudgetLedger(journal, workspace)
+    charges = ledger.status(budget, attempts=True)
+    assert len(charges["attempts"]) == 2 and charges["settled"] == 714
+    saved_file = checkout / "fixture.py"
+    assert saved_file.read_text() == expected and source.read_text() == "answer = 0\n"
+    settle = ("swarm", "resume", batch, "--generation", "1", "--settle", "--at", str(roster["through_seq"]))
+    if boundary != "published":
+        recovery = invoke("swarm", "recovery", batch)
+        assert recovery.exit_code == 0, recovery.output
+        [choice] = [row for row in json.loads(recovery.stdout)["choices"] if row["action"] == "check_saved_reply"]
+        assert choice["members"] == [1] and choice["command"].split()[1:] == list(settle)
+    if boundary == "changed-checkout":
+        saved_file.write_text("answer = 2\n")
+        refused = invoke(*settle)
+        assert refused.exit_code == 2 and "unfinished results" in refused.output
+        assert ledger.status(budget, attempts=True) == charges
+        assert read_swarm(journal, workspace, batch)["through_seq"] == roster["through_seq"]
+        assert saved_file.read_text() == "answer = 2\n" and counter.read_text() == "check\n"
+        saved_file.write_text(expected)
+
+    settled = invoke(*settle)
+    assert settled.exit_code == 0, (settled.output, settled.exception)
+    completed = json.loads(settled.stdout)
+    [writer] = completed["members"]
+    result = writer["result"]
+    assert completed["state"] == "completed" and writer["state"] == "completed"
+    assert result["summary"] == "Updated and verified the assigned file."
+    assert result["verified_draft"]["state"] == "passed" and result["transcript"]
+    assert result["required_edits"]["status"] == "passed" and result["worktree_writes"] == 1
+    assert result["required_edits"]["edits"][0]["path"] == "fixture.py"
+    assert counter.read_text() == "check\n" and saved_file.read_text() == expected
+    for attempt in charges["attempts"]:
+        attempt.pop("completion_saved", None)
+    assert ledger.status(budget, attempts=True) == charges
+    assert invoke(*settle).stdout == settled.stdout

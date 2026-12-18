@@ -1,10 +1,12 @@
-"""Settle stored terminal replies from standalone guarded Lite reviewers."""
+"""Settle stored terminal replies from standalone guarded Lite workers."""
 
 import asyncio
 import logging
 import sqlite3
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import asdict
+from pathlib import Path
 
 from wairu.sessions.coding_archive import (
     confirm_saved_completion_session,
@@ -27,20 +29,24 @@ from wairu.sessions.swarm_control import (
     dispatch_hold_in,
     ensure_dispatch_control,
 )
+from wairu.sessions.swarm_draft_checks import verified_checkpoint, verified_checkpoint_in
 from wairu.sessions.swarm_findings import finding_completion, finding_summary, findings_pass
 from wairu.sessions.swarm_history import review_transcript
 from wairu.sessions.swarm_inbox import close_idle_inbox_in
 from wairu.sessions.swarm_job_notices import notice_tip
 from wairu.sessions.swarm_offline_settlement import tally_saved_worker_turn
+from wairu.sessions.swarm_required_paths import assigned_required_paths, worker_path_edits
 from wairu.sessions.swarm_timeline import (
     replay_worker_turn,
     require_worker_result_admission,
     swarm_batch_events,
     swarm_worker_turns,
 )
+from wairu.sessions.swarm_worktrees import WorkerCheckout, count_worktree_writes
 from wairu.sessions.turn_cancellation import cancellation_requested_in
 from wairu.sessions.turn_usage import capture_model_usage
 from wairu.sessions.usage import UsageRoute, UsageTally, estimate_usage_cost
+from wairu.sessions.worktrees import Worktrees
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +56,9 @@ class _UnfinishedReply(ValueError):
 
 
 def _eligible_attempt(turn):
-    if (turn.worker.engine is not None or turn.worker.checkout or not turn.worker.guarded
+    worker = turn.worker
+    if (worker.engine is not None or not worker.guarded
+            or (worker.checkout and (not worker.draft_check or worker.owner_memory))
             or turn.review_invalidation or turn.response_schema or turn.context_retry
             or turn.effects.keys() - turn.results.keys()
             or (turn.closed and (turn.closed.get("tool_stop") or turn.closed.get("output_truncated")))):
@@ -94,8 +102,9 @@ def _append_turn(receipt, db, turn, kind, key, body):
     turn.tail = sequence
 
 
-def _retain(receipt, manifest, turns, reply, session, step_body, result):
-    with receipt.journal.write_receipts() as db:
+def _retain(receipt, manifest, turns, reply, session, step_body, result, checkout):
+    lease = checkout.worktrees.coordinator.claim(wait_seconds=10) if checkout else nullcontext()
+    with lease, receipt.journal.write_receipts() as db:
         batch = db.execute("SELECT tail FROM streams WHERE id=?", (receipt.id,)).fetchone()
         if batch is None or batch["tail"] != receipt.tail:
             raise JournalConflict("The reviewed roster has changed")
@@ -134,6 +143,8 @@ def _retain(receipt, manifest, turns, reply, session, step_body, result):
                 result.transcript = None
         if worker.steering and not close_idle_inbox_in(db, worker.batch, worker.member, worker.generation):
             raise _UnfinishedReply("The worker has a newer queued instruction")
+        if checkout:
+            _retain_checked_edit(db, receipt, manifest, worker, checkout, result)
         close = {"response": answer, "output_pin": pin}
         if (reached := turn.tool_round_limit_reached) is not None:
             close["tool_round_limit_reached"] = reached
@@ -157,6 +168,24 @@ def _retain(receipt, manifest, turns, reply, session, step_body, result):
         retain_completed_member_in(db, receipt, body)
 
 
+def _retain_checked_edit(db, receipt, manifest, worker, checkout, result):
+    if not result.transcript:
+        raise _UnfinishedReply("The checked writer has no settled transcript")
+    result.worktree_writes = count_worktree_writes(
+        receipt.journal, worker.workspace, worker.parent, worker.batch,
+        worker.member, worker.origin, checkout.binding["assignment"],
+    )
+    if not result.worktree_writes:
+        raise _UnfinishedReply("The checked writer has no recorded edit")
+    if paths := assigned_required_paths(manifest, worker.member):
+        result.required_edits = worker_path_edits(worker, paths, result.iterations)
+        if result.required_edits["missing"]:
+            raise _UnfinishedReply("The checked writer has unconfirmed required file edits")
+    result.worktree_checkpoint, result.verified_draft = verified_checkpoint_in(
+        db, checkout, receipt, worker.member, worker.origin, worker.draft_check,
+    )
+
+
 async def _retain_candidate(client, receipt, manifest, turns):
     from wairu.subagents import SubagentResult
 
@@ -165,6 +194,11 @@ async def _retain_candidate(client, receipt, manifest, turns):
     attempt = _eligible_attempt(turn)
     binding = attempt["completion"]
     key = binding["key"]
+    checkout = None
+    if worker.checkout:
+        worktrees = await asyncio.to_thread(Worktrees, receipt.journal, Path(worker.workspace))
+        checkout = WorkerCheckout(worktrees, worker.checkout.binding)
+        await asyncio.to_thread(verified_checkpoint, checkout, receipt, worker.member, worker.origin, worker.draft_check)
 
     def verified_spend(saved_reply):
         return saved_completion_spend(saved_reply, key, turn, pool=turn.pool, route=worker.route)
@@ -222,7 +256,7 @@ async def _retain_candidate(client, receipt, manifest, turns):
             )
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.debug("No closed worker history (%s)", type(exc).__name__)
-    await receipt.journal.run_write(_retain, receipt, manifest, turns, reply, session, body, result)
+    await receipt.journal.run_write(_retain, receipt, manifest, turns, reply, session, body, result, checkout)
     return True
 
 

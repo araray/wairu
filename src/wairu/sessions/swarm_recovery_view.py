@@ -462,7 +462,8 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
             charged_replies = [
                 member["ordinal"] for member in positions
                 if member["state"] == "started" and member.get("generation", 1) == generation
-                and member.get("saved_reply_charge_settled") and not (member.get("engine") or member.get("worktree"))
+                and member.get("saved_reply_charge_settled") and not member.get("engine")
+                and (not member.get("worktree") or member.get("draft_check"))
             ]
             if charged_replies:
                 choices.insert(0, {

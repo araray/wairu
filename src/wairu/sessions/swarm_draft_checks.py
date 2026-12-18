@@ -572,16 +572,20 @@ def passing_draft_in(db, receipt, member, origin, source, *, before_event=None):
 def verified_checkpoint(checkout, receipt, member, origin, source):
     """Seal a successful writer only if its latest draft check covers these files."""
     manager = checkout.worktrees
-    with manager.coordinator.claim(wait_seconds=10):
+    with manager.coordinator.claim(wait_seconds=10), manager.journal.transaction() as db:
+        db.execute("BEGIN")
+        return verified_checkpoint_in(db, checkout, receipt, member, origin, source)
+
+
+def verified_checkpoint_in(db, checkout, receipt, member, origin, source):
+    """Confirm the checked files while the caller owns the worktree lease."""
+    if passing := passing_draft_in(db, receipt, member, origin, source):
+        checked, verification = passing
+        manager = checkout.worktrees
         checkpoint = manager.worker_checkpoint(checkout.binding)
-        with manager.journal.transaction() as db:
-            db.execute("BEGIN")
-            passing = passing_draft_in(db, receipt, member, origin, source)
-        if passing:
-            checked, verification = passing
-            ref = f"refs/wairu/worktrees/{source['assignment']}/draft-checks/{verification['run']}"
-            if checked == checkpoint and manager._ref(ref) == verification["draft_commit"]:
-                return checkpoint, verification
+        ref = f"refs/wairu/worktrees/{source['assignment']}/draft-checks/{verification['run']}"
+        if checked == checkpoint and manager._ref(ref) == verification["draft_commit"]:
+            return checkpoint, verification
     raise ValueError("The current draft has no passing result for the selected check")
 
 
