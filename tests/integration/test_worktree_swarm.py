@@ -6896,7 +6896,7 @@ main()
     assert (origin / "source.txt").read_text() == original + tail
 
 
-@pytest.mark.parametrize("case", ["native", "literal", "twice", "recovered"])
+@pytest.mark.parametrize("case", ["native", "literal", "twice", "recovered", "changed-ancestor"])
 def test_followed_writer_refreshes_source_in_copied_history(tmp_path, case):
     from benchmarks import replacement
     from wairu.plugins.text_edits import byte_revision
@@ -6974,6 +6974,7 @@ def test_followed_writer_refreshes_source_in_copied_history(tmp_path, case):
         [member] = batch["members"]
         agent = member["agent_id"]
         assert member["state"] == "completed"
+        original_store = tmp_path / "sessions" / f'{member["result"]["session_id"]}.json'
         stages = 3 if case == "twice" else 2
         for stage in range(1, stages):
             follow = ["swarm", "follow", agent, f"Use current evidence and complete follow-up {stage}."]
@@ -7008,6 +7009,18 @@ main()
             retired = attempts[0]["prior_live_source_retirement"]
             assert len(retired) == stage and all(len(row["read_results"]) == 1 for row in retired)
             assert all(attempt["prior_live_source_retirement"] == retired for attempt in attempts)
+        if case == "changed-ancestor":
+            assert len(peer.requests) == 6
+            saved = original_store.read_text()
+            modified = saved.replace("1|STALE-ORIGINAL-VALUE", "1|UNVERIFIED-COPIED-SOURCE")
+            assert modified != saved
+            original_store.write_text(modified)
+            result = run("swarm", "follow", agent, "Use current evidence from the two earlier batches.")
+            [member] = result["members"]
+            assert member["state"] == "failed"
+            assert member["result"]["recovery_state"] == "worker_input_changed"
+            assert len(peer.requests) == 6 and (checkout / "owned.txt").read_text() == second + "\n"
+            original_store.write_text(saved)
     assert len(peer.requests) == stages * 3
     assert (origin / "owned.txt").read_text() == original + "\n"
     assert (checkout / "owned.txt").read_text() == (third if case == "twice" else second) + "\n"
