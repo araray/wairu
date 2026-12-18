@@ -1633,7 +1633,10 @@ CodingReceipts.add = stop_after_effect
             traces.mkdir()
             with Peer([str(entry), *resume, "--trace-dir", str(traces)], env, workspace, 45,
                       tmp_path / "resumed-terminal.log") as peer:
-                peer.terminal(final.encode())
+                try:
+                    peer.terminal(final.encode())
+                except TimeoutError as exc:
+                    pytest.fail(f"{exc}; provider requests={script.position}, failures={script.failures}")
 
                 def sealed():
                     if select.select([peer.output], [], [], 0)[0]:
