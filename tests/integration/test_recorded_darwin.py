@@ -2548,10 +2548,10 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
     ("headless", "grep-lines"), ("interactive", "grep-grouped"), ("headless", "grep-recovered"),
     ("headless", "numbered-external"), ("interactive", "numbered-external"),
     ("headless", "plain-external"), ("headless", "grep-external"), ("headless", "numbered-observe-external"),
-    ("headless", "numbered-delete-external"),
+    ("headless", "numbered-delete-external"), ("headless", "numbered-repeat-external"),
 ], ids=["numbered-headless", "numbered-interactive", "plain-headless", "plain-interactive", "plain-recovered",
         "grep-lines", "grep-grouped", "grep-recovered", "external-headless", "external-avui",
-        "external-plain", "external-grep", "external-observe", "external-delete"])
+        "external-plain", "external-grep", "external-observe", "external-delete", "external-repeat"])
 def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_path, monkeypatch, surface, reader):
     import select
 
@@ -2564,6 +2564,7 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
     recover_observe = reader == "numbered-observe-external"
     recover_read = reader.endswith("-recovered")
     deleted = reader == "numbered-delete-external"
+    repeat = reader == "numbered-repeat-external"
     test_reflection = external and reader == "numbered-external" and not interactive
     retain_raw = recover_read or recover_observe or (grep and external)
     if interactive:
@@ -2616,10 +2617,16 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
         history, = [content[content.index(prefix):] for message in messages
                     if prefix in (content := message.get("content") or "")]
         data, _ = json.JSONDecoder().raw_decode(history)
+        if repeat and step == reread_step + 2:
+            [duplicate] = [row for row in data["recent_iterations"] if (row.get("action") or {}).get("id") == "duplicate"]
+            assert duplicate["tool_result"] is None and "REPEATED ACTION" in duplicate["observation"]["content"]
+            return f"Final Answer: {final}"
         if step == reread_step + 1:
             [current] = [row for row in data["recent_iterations"] if (row.get("action") or {}).get("id") == "current"]
             assert current["tool_result"]["execution_success"] and new in current["tool_result"]["content"]
             assert "sha256:" + hashlib.sha256(edited.read_bytes()).hexdigest() in current["tool_result"]["content"]
+            if repeat:
+                return "duplicate", "read_file_lines", current["action"]["arguments"]
             return f"Final Answer: {final}"
         [read] = [row for row in data["recent_iterations"] if (row.get("action") or {}).get("id") == "original"]
         result = read["tool_result"]["content"]
@@ -2774,7 +2781,7 @@ main()
             )
             assert (code, expired) == (0, False), (provider.failures, output, error)
             assert final.encode() in output
-        assert not provider.failures and seen == list(range(reread_step + (1 if deleted else 2)))
+        assert not provider.failures and seen == list(range(reread_step + (1 if deleted else 2 + int(repeat))))
         if recover_observe:
             assert len(observations) >= 2
 
@@ -3015,7 +3022,10 @@ main()
         def finish(body):
             context = json.dumps(body["messages"])
             assert "strategic planning agent" not in context
-            if saved_result:
+            if case == "avui-grep":
+                assert all(marker in context for marker in ("original.txt", "source_revision_superseded", "missing", "rerun_search"))
+                assert all(excerpt not in context for excerpt in ("original search match", "replacement content"))
+            elif saved_result:
                 assert "original search match" in context and original_revision in context
                 assert "replacement content" not in context
             elif case == "live-glob":
@@ -3043,10 +3053,13 @@ main()
         assert status["state"] == "completed" and status["native_effects_count"] == 0
         with sqlite3.connect(Path(env["XDG_DATA_HOME"]).joinpath("wairu/journal/sessions.sqlite3").as_uri() + "?mode=ro",
                              uri=True) as database:
-            observations = [seq for seq, body in database.execute(
+            observations = [(seq, observation) for seq, body in database.execute(
                 "SELECT seq, body FROM events WHERE stream=? AND kind='darwin.checkpoint'", (turn,),
-            ) if json.loads(body).get("pending_read_observation")]
-        [sequence] = observations  # Only the completed first page is retained after a stale continuation.
+            ) if (observation := json.loads(body).get("pending_read_observation"))]
+        [(sequence, observation)] = observations  # Only the completed first page is retained after a stale continuation.
+        if saved_result:
+            content = observation["result"]["content"]
+            assert "original search match" in content and original_revision in content
         detail = run("turn", "receipt", turn, str(sequence), "--json")
         assert detail.returncode == 0, detail.stderr
         receipt = json.loads(detail.stdout)

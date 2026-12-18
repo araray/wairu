@@ -178,6 +178,7 @@ class DarwinSourceHistory:
             if tool.name in self._readers and (resolver := workspace_read_resolver(tool)) is not None
         }
         self._live_revisions = {}
+        self._source_revisions = {}
         rows = recording.extra.get(SOURCE_HISTORY, ())
         self._reads = {row["iteration"]: row for row in rows if row["tool"] in self._readers}
         # Filter a full saved page before applying the model's history excerpt limit.
@@ -262,7 +263,7 @@ class DarwinSourceHistory:
 
     def _snapshot_sources(self, reads):
         checks = LiveSourceChecks(self._root, self._limits, self._allowed_live_read)
-        revisions, changed = {}, False
+        revisions, superseded = {}, set()
         for read in reads:
             observed = {}
             for cursor in read["cursors"]:
@@ -272,19 +273,27 @@ class DarwinSourceHistory:
                 revision = checks.revision(read["tool"], path.relative_to(self._root).as_posix())
                 if revision != "unavailable":
                     observed[cursor["path"]] = revision
-                    changed |= revision != cursor["expected_revision"]
+                    if revision != cursor["expected_revision"]:
+                        superseded.add(cursor["path"])
             if observed:
                 revisions[read["iteration"]] = observed
-        return revisions, changed
+        return revisions, superseded
+
+    def _check_read_scope(self, state, revisions, superseded):
+        current = {path: revision for row in revisions.values() for path, revision in row.items()}
+        if any(self._source_revisions.get(path) != revision for path, revision in current.items()
+               if path in self._source_revisions or path in superseded):
+            state.invalidate_workspace_reads()
+        return current
 
     async def prepare(self, state, iteration_numbers):
         reads = [self._reads[number] for number in reversed(iteration_numbers) if number in self._reads]
         if not reads:
             self._live_revisions = {}
+            self._source_revisions = {}
             return
-        revisions, changed = await asyncio.to_thread(self._snapshot_sources, reads)
-        if changed and revisions != self._live_revisions:
-            state.invalidate_workspace_reads()
+        revisions, superseded = await asyncio.to_thread(self._snapshot_sources, reads)
+        self._source_revisions = self._check_read_scope(state, revisions, superseded)
         self._live_revisions = revisions
 
     async def project_observation(self, state, iteration, bound):
@@ -293,13 +302,13 @@ class DarwinSourceHistory:
         result = iteration.act_output.tool_result
         if (read := self._read_receipt(iteration.iteration_number, action, result)) is None:
             return None
-        revisions, changed = await asyncio.to_thread(self._snapshot_sources, (read,))
-        if not changed:
+        revisions, superseded = await asyncio.to_thread(self._snapshot_sources, (read,))
+        if not superseded:
             return None
         summary = {"tool_result": {"content": result.content}}
         projected = self._project_read(summary, summary["tool_result"], read, {}, revisions[read["iteration"]], bound)
         if projected is not summary:
-            state.invalidate_workspace_reads()
+            self._source_revisions.update(self._check_read_scope(state, revisions, superseded))
             return projected["tool_result"]["content"]
         return None
 
