@@ -1038,7 +1038,7 @@ async def poll_options(
             question=question, options=options, seat_seconds=plan["seat_seconds"], rounds=1, evidence=None,
             source_packet=packet, budget_id=plan["budget"], role_selectors=plan["roles"],
             guarded_stream=plan["guarded_stream"], order="fixed", poll=plan, evidence_requests=True,
-            require_citations=require_citations,
+            require_citations=require_citations, line_citations=plan.get("line_citations"),
         )
 
 

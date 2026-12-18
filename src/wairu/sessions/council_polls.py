@@ -29,6 +29,7 @@ from wairu.workspace_instructions import read_regular_prefix
 
 _SCHEMA = "wairu.council.poll.v1"
 MAX_POLL_QUESTION_BYTES = 24 * 1024
+_INHERITED_CITATION_SETTINGS = frozenset({"citation_policy", "line_citations"})
 
 
 def read_poll_question(path) -> str:
@@ -154,17 +155,22 @@ def prepare_poll(
         **({"workgroup": reference(group)} if group else {}),
         **({"answer_request": response} if response else {}),
     }
-    if reuse_evidence and memo["body"].get("citation_policy") in (RATIONALE_CITATION_POLICY, REQUIRED_RATIONALE_POLICY):
-        # An existing poll retains the exact plan it admitted before rationale
-        # requirements followed a reused packet.
-        legacy = {**plan, "sha256": contract_digest(plan)}
+    if reuse_evidence:
+        plan["line_citations"] = bool(memo["body"].get("generation_policy", {}).get("line_citations"))
+        if memo["body"].get("citation_policy") in (RATIONALE_CITATION_POLICY, REQUIRED_RATIONALE_POLICY):
+            plan["citation_policy"] = (
+                REQUIRED_RATIONALE_POLICY if packet.get("required_rationale") else RATIONALE_CITATION_POLICY
+            )
+        # A poll created before these settings were inherited keeps its
+        # exact frozen plan when opened again with the same arguments.
+        first = None
         with suppress(UnknownJournalStream), closing(journal.replay(workspace, "council", poll_id(parent, name))) as rows:
             first = next(rows, None)
-            if first and first["kind"] == "council.opened" and first["body"].get("poll") == legacy:
-                return legacy, seats, packet
-        plan["citation_policy"] = (
-            REQUIRED_RATIONALE_POLICY if packet.get("required_rationale") else RATIONALE_CITATION_POLICY
-        )
+        if first and first["kind"] == "council.opened" and (saved := first["body"].get("poll")):
+            matching = {key: value for key, value in plan.items()
+                        if key not in _INHERITED_CITATION_SETTINGS or key in saved}
+            if saved == {**matching, "sha256": contract_digest(matching)}:
+                return saved, seats, packet
     return {**plan, "sha256": contract_digest(plan)}, seats, packet
 
 
@@ -180,6 +186,10 @@ def validate_poll_opening(council_id: str, opened: dict) -> None:
         or ("citation_policy" in plan and (
             plan["citation_policy"] not in (RATIONALE_CITATION_POLICY, REQUIRED_RATIONALE_POLICY)
             or plan["citation_policy"] != opened.get("citation_policy")
+        ))
+        or ("line_citations" in plan and (
+            type(plan["line_citations"]) is not bool
+            or plan["line_citations"] != bool(opened.get("generation_policy", {}).get("line_citations"))
         ))
         or plan["budget"] != opened.get("budget_id") or plan["guarded_stream"] != bool(opened.get("transport"))
         or plan["seat_seconds"] != opened["seat_seconds"]
@@ -212,9 +222,13 @@ def require_poll_parent(db, *, writer, opened: dict) -> None:
         (plan["seal"], "round.sealed", plan["seal_sha256"]), (plan["memo"], "council.closed", plan["memo_sha256"]),
     ]:
         raise ValueError("The poll's parent memo or sealed round changed")
-    if ("citation_policy" in plan and json.loads(events[-1]["body"]).get("citation_policy")
+    parent_memo = json.loads(events[-1]["body"])
+    if ("citation_policy" in plan and parent_memo.get("citation_policy")
             not in (RATIONALE_CITATION_POLICY, REQUIRED_RATIONALE_POLICY)):
         raise ValueError("The poll's rationale citation policy differs from its parent")
+    if ("line_citations" in plan
+            and plan["line_citations"] != bool(parent_memo.get("generation_policy", {}).get("line_citations"))):
+        raise ValueError("The poll's rationale citation format differs from its parent")
     if workgroup := plan.get("workgroup"):
         group = require_current_workgroup(db, writer.workspace, plan["parent"], workgroup)
         if (

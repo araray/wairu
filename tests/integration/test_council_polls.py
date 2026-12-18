@@ -34,6 +34,7 @@ def test_poll_reusing_evidence_preserves_the_parent_rationale_requirement(tmp_pa
         else:
             assert brief["question"] == child_question
             assert "replaced" not in json.dumps(passage)
+            assert [row["line"] for row in passage["lines"]] == [1]
         return json.dumps(ballot)
 
     script = SimpleNamespace(lock=Lock(), requests=[], failures=[], answer=answer)
@@ -57,6 +58,7 @@ def test_poll_reusing_evidence_preserves_the_parent_rationale_requirement(tmp_pa
                 "--option", "A", "--option", "B", "--reuse-evidence")
         preview = cli(*args, "--preview")
         assert preview["poll"]["citation_policy"] == parent["citation_policy"]
+        assert preview["poll"]["line_citations"] is True
         assert len(script.requests) == 2
         source.write_text("The live evidence was replaced after admission.\n")
         launch = (*args, "--expect-plan", preview["poll"]["sha256"])

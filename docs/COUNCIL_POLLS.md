@@ -38,6 +38,8 @@ contains ranked search results. When the parent required verified rationale
 citations, the preview pins that requirement for the poll. Each retained
 voter needs a passage and every counted ballot needs a verified rationale
 citation. Any surviving requirements for particular passages still apply.
+The poll uses the parent's citation format, including numbered lines
+when the parent used `--line-citations`.
 Parent ballot text stays in its memo. The child memo records the parent,
 sealed revision, current ballots, dissent, and verification proposals.
 
