@@ -19,8 +19,8 @@ from wairu.sessions.spending import BudgetLedger
 
 @pytest.mark.parametrize(("approve", "legacy", "edit_preset"), [
     (False, False, None), (True, False, None), (True, True, None),
-    (True, False, "profile"), (True, False, "saved"),
-], ids=["deny", "allow", "legacy-allow", "edited-preset", "live-edited-preset"])
+    (True, False, "profile"), (True, False, "saved"), (True, False, "cold-role"), (True, False, "live-role"),
+], ids=["deny", "allow", "legacy-allow", "edited-preset", "live-edited-preset", "retired-persona", "live-retired-persona"])
 def test_cold_lite_terminal_reopens_private_council_approval(tmp_path, monkeypatch, approve, legacy, edit_preset):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -29,6 +29,11 @@ def test_cold_lite_terminal_reopens_private_council_approval(tmp_path, monkeypat
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     provider = Script()
+    role_change = edit_preset in {"cold-role", "live-role"}
+    saved_preset = edit_preset in {"saved", "cold-role", "live-role"}
+    live = edit_preset in {"saved", "live-role"}
+    original_role = "Use the original crash-recovery review contract."
+    updated_role = "Use the current schema-migration review contract."
     seats = ["council-analyst", "council-auditor"]
     replacement = "council-verifier"
     prompt = "Ask the private Council to choose a recovery journal format."
@@ -42,6 +47,12 @@ def test_cold_lite_terminal_reopens_private_council_approval(tmp_path, monkeypat
         messages = body["messages"]
         if body["model"] in [*seats, replacement]:
             assert approve and question in json.dumps(messages) and prompt not in json.dumps(messages)
+            if role_change:
+                observed = json.dumps(messages)
+                if body["model"] == seats[0]:
+                    assert (original_role if not seat_returns else updated_role) in observed
+                else:
+                    assert original_role not in observed and updated_role not in observed
             seat_returns.append(body["model"])
             return json.dumps({"choice": "SQLite", "rationale": "Use atomic commits.",
                                "strongest_objection": "A storage dependency.", "verification": "Test rollback."})
@@ -67,6 +78,29 @@ def test_cold_lite_terminal_reopens_private_council_approval(tmp_path, monkeypat
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
         profile = Path(flags[1])
+        role_selectors = {}
+        if role_change:
+            from grimoire import Grimoire
+            from grimoire.models import MessageBlock, MessageRole, Spell
+            from grimoire.personas import PersonaDraft
+            from grimoire.store.repo import GrimoireRepo
+
+            from wairu.sessions.council_roles import BALLOT
+
+            pack = tmp_path / "roles"
+            pack.mkdir()
+            for identifier, instruction in (("review/original", original_role), ("review/current", updated_role)):
+                GrimoireRepo.load(pack).write_spell(Spell(
+                    id=identifier, name=identifier, version="1.0.0",
+                    attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": BALLOT, "effects": []}},
+                    raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content=instruction)],
+                ))
+            catalog = Grimoire(pack).persona_catalog()
+            persona = catalog.publish_persona(PersonaDraft.model_validate({
+                "display_name": "Crash recovery analyst",
+                "modes": [{"purpose": "council_vote", "role_id": "review/original", "output": BALLOT}],
+            }), operation_id="publish")
+            role_selectors = {1: f"persona:{persona.persona_id}@{persona.sha256}", 2: "review/current"}
         cards = tmp_path / "cards"
         (cards / "deepseek").mkdir(parents=True)
         for model in [*seats, replacement]:
@@ -78,7 +112,9 @@ def test_cold_lite_terminal_reopens_private_council_approval(tmp_path, monkeypat
         with profile.open("a") as stream:
             stream.write(f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
                          '\n[wairu.council]\nmax_output_tokens=256\n')
-            if edit_preset != "saved":
+            if role_change:
+                stream.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n')
+            if not saved_preset:
                 stream.write('\n[wairu.council.presets.recovery]\nrevision=1\nmax_rounds=1\norder="fixed"\n'
                              f'seats=["analyst=deepseek:{seats[0]}","auditor=deepseek:{seats[1]}"]\n')
 
@@ -90,9 +126,10 @@ def test_cold_lite_terminal_reopens_private_council_approval(tmp_path, monkeypat
                 save_council_preset(profile, "recovery", {
                     "revision": revision, "max_rounds": 1, "order": "fixed",
                     "seats": [f"analyst=deepseek:{seats[0]}", f"auditor=deepseek:{auditor}"],
+                    **({"roles": {"analyst": role_selectors[revision]}} if role_selectors else {}),
                 })
 
-        if edit_preset == "saved":
+        if saved_preset:
             write_saved_preset(1, seats[1])
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 256)
@@ -145,9 +182,13 @@ main()
             [request] = list(turn.pending_approval_requests())
             assert request["tool"] == "agent_council" and not turn.effects
 
+            if role_change:
+                retired = catalog.publish_persona(None, operation_id="retire", persona_id=persona.persona_id,
+                                                  expected_sha256=persona.sha256, retire=True)
+                assert retired.retired
             if edit_preset == "saved":
                 write_saved_preset(2, replacement)
-            else:
+            if not live:
                 peer.kill()
                 if edit_preset == "profile":
                     edited = profile.read_text().replace("revision=1", "revision=2").replace(seats[1], replacement)
@@ -169,6 +210,13 @@ main()
             expected = b"RECOVERED_COUNCIL_RESULT" if approve else b"RECOVERED_COUNCIL_DENIAL"
             assert peer.terminal(expected, b"LOST_COUNCIL_APPROVAL", b"HTTP 400") == expected
             peer.terminal(b"tokens: in")
+            if edit_preset == "live-role":
+                sent = len(provider.requests)
+                peer.send((followup + "\r").encode())
+                peer.terminal(b"The private Council voting roles changed")
+                assert len(provider.requests) == sent
+                peer.send(f"/council tool on recovery --budget {budget}\r".encode())
+                peer.terminal(b"Cannot bind voting role")
 
         turn.load()
         assert turn.opened.get("frozen_council_preset", False) is (not legacy)
@@ -181,6 +229,12 @@ main()
             [council] = councils
             assert council["id"] == effect["proof"]["private_council"]["child"]
             assert sorted(seat_returns) == sorted(seats)
+            if role_change:
+                [opening] = journal.events(str(workspace), "council", council["id"], limit=1)
+                bound = opening["body"]["voter_roles"]["analyst"]
+                assert bound["instructions"] == original_role
+                assert bound["persona"]["sha256"] == persona.sha256
+                write_saved_preset(2, replacement)
             sent = len(provider.requests)
             with tty("settled", "--resume-turn", turn.id) as peer:
                 peer.terminal(b"RECOVERED_COUNCIL_RESULT")

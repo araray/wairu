@@ -7,6 +7,24 @@ import time
 from pathlib import Path
 
 
+def admit_private_council_scope(session, source):
+    """Keep a stale catalog grant out of a fresh parent turn."""
+    from wairu.sessions.council_roles import voter_roles
+    from wairu.sessions.journal import contract_digest
+
+    scope = source.recorded_scope()
+    launch = (scope or {}).get("launch", {})
+    if prompt := launch.get("voter_prompt"):
+        message = "The private Council voting roles changed. Enable the Council tool again or use /council tool off."
+        try:
+            live = voter_roles(session._require_grimoire_runtime(), launch["preset"]["roles"], prompt["base"])
+        except ValueError as exc:
+            raise ValueError(message) from exc
+        if contract_digest(live) != contract_digest(prompt["roles"]):
+            raise ValueError(message)
+    return scope
+
+
 def _consultation_options(session, question, options, budget, preset, seat_seconds, seats, *, consultation=None):
     return {"question_file": None, "question": question, "seat": [], "option": [] if consultation else list(options),
             "seat_seconds": seat_seconds, "consultation": consultation, "rounds": None, "record": True,

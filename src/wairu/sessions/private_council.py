@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -228,10 +229,42 @@ def private_council_source(session_id, budget, preset, roster, limits, consult, 
         parent_evidence_context_lines=limits["council_tool_parent_evidence_context_lines"],
     )
     launch = {"preset": preset, "seat_seconds": limits["council_tool_seat_seconds"], "generation_policy": generation}
+    if preset.get("roles"):
+        launch["voter_prompt"] = {"base": roster["ballot_instructions"], "roles": roster["voter_roles"]}
+        _validate_voter_prompt(launch["voter_prompt"], preset["roles"])
     if source_packet is not None:
         launch["source_packet"] = source_packet
     return LocalCouncilConsult(session_id=session_id, admission=admission, consult=consult,
                                recorded_consult=consult, recorded_launch=launch)
+
+
+def _validate_voter_prompt(prompt, selectors):
+    from wairu.sessions.coordination_roles import PINNED_ROLE_REFERENCE, recorded_role_selector
+
+    if (not isinstance(prompt, dict) or prompt.keys() != {"base", "roles"}
+            or not isinstance(prompt["base"], str) or not prompt["base"]
+            or not isinstance(selectors, dict) or not selectors
+            or not isinstance(prompt["roles"], dict) or prompt["roles"].keys() != selectors.keys()):
+        raise ValueError("Invalid recorded private Council voting instructions")
+    for name, role in prompt["roles"].items():
+        if (not isinstance(role, dict) or not isinstance(role.get("instructions"), str)
+                or not isinstance(role.get("id"), str) or not isinstance(role.get("sha256"), str)
+                or not isinstance(selectors[name], str)):
+            raise ValueError("Invalid recorded private Council voting role")
+        reference = recorded_role_selector(role)
+        selector = selectors[name]
+        rendered = prompt["base"] + "\n\n" + role["instructions"]
+        if (not PINNED_ROLE_REFERENCE.fullmatch(reference)
+                or selector not in {reference, reference.partition("@")[0]}
+                or hashlib.sha256(rendered.encode()).hexdigest() != role.get("system_sha256")):
+            raise ValueError("The recorded private Council voting instructions differ from their role")
+
+
+def _require_voter_opening(scope, opening):
+    prompt = (scope.get("launch") or {}).get("voter_prompt")
+    if prompt is not None and (opening is None or opening.get("voter_system") != prompt["base"]
+                               or contract_digest(opening.get("voter_roles")) != contract_digest(prompt["roles"])):
+        raise ValueError("The private Council voting instructions differ from its parent grant")
 
 
 @dataclass(frozen=True)
@@ -259,11 +292,21 @@ class PrivateCouncilCall:
             return {**body, "private_resumed_parent_at": self.resumed_parent_at}
         return body
 
-    def require_opening(self, db, writer, budget, *, source_packet=None, opening=None):
-        self.require_current(db, writer.workspace)
+    def _require_scope(self, db, workspace):
+        self.require_current(db, workspace)
         scope = _parent_council_scope(db, self.effect)
-        if (scope is None or contract_digest(scope) != self.effect["scope"]
-                or (scope.get("launch") or {}).get("source_packet") != source_packet):
+        if scope is None or contract_digest(scope) != self.effect["scope"]:
+            raise ValueError("The private Council scope differs from its parent grant")
+        return scope
+
+    def voter_prompt(self, writer):
+        with writer.journal.transaction() as db:
+            scope = self._require_scope(db, writer.workspace)
+        return (scope.get("launch") or {}).get("voter_prompt")
+
+    def require_opening(self, db, writer, budget, *, source_packet=None, opening=None):
+        scope = self._require_scope(db, writer.workspace)
+        if (scope.get("launch") or {}).get("source_packet") != source_packet:
             raise ValueError("The private Council source packet differs from its parent grant")
         if scope.get("budget_id") != budget:
             raise ValueError("The private Council budget differs from its parent grant")
@@ -272,6 +315,7 @@ class PrivateCouncilCall:
             or (opening.get("roster_preview") or {}).get("sha256") != scope["roster_sha256"]
         ):
             raise ValueError("The private Council preset or roster differs from its parent grant")
+        _require_voter_opening(scope, opening)
         if self.resumed_parent_at is not None:
             from wairu.sessions.council_usage import council_owner_prefix
             from wairu.sessions.spending import BudgetLedger
@@ -316,12 +360,15 @@ def admission_from_scope(scope):
         raise ValueError("Incomplete private Council scope")
     if "launch" in scope:
         launch = scope["launch"]
-        if (not isinstance(launch, dict) or launch.keys() - {"source_packet"} != {"preset", "seat_seconds", "generation_policy"}
+        if (not isinstance(launch, dict)
+                or launch.keys() - {"source_packet", "voter_prompt"} != {"preset", "seat_seconds", "generation_policy"}
                 or type(launch["seat_seconds"]) is not int or launch["seat_seconds"] < 1
                 or not isinstance(launch["generation_policy"], dict) or not isinstance(launch["preset"], dict)
                 or launch["preset"].get("sha256") != admission.preset_sha256
                 or bool(launch["preset"].get("seat_memory")) != admission.owner_memory):
             raise ValueError("Invalid private Council launch settings")
+        if "voter_prompt" in launch:
+            _validate_voter_prompt(launch["voter_prompt"], launch["preset"].get("roles"))
         packet = launch.get("source_packet")
         if ("source_packet" in launch) != bool(admission.source_sha256):
             raise ValueError("The private Council source packet differs from its admission")
@@ -445,6 +492,7 @@ def _check_opening(scope, arguments, effect, opened):
             or (opened.get("preset") or {}).get("sha256") != admission.preset_sha256
             or (opened.get("roster_preview") or {}).get("sha256") != admission.roster_sha256):
         raise ValueError("The saved private Council opening differs from its parent admission")
+    _require_voter_opening(scope, opened)
     return admission, options
 
 

@@ -1,6 +1,7 @@
 """Private Council admission and delivery through the native tool source."""
 
 import asyncio
+import hashlib
 from dataclasses import FrozenInstanceError, replace
 from time import monotonic
 from types import SimpleNamespace
@@ -19,7 +20,8 @@ from wairu.plugins.sources import ToolSource
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, decide_interactive_approval
 from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.private_council import (
-    CouncilDeliveryRevoked, admit_owner_resume, council_effect, require_parent_effect, unopened_private_council,
+    CouncilDeliveryRevoked, admission_from_scope, admit_owner_resume, council_effect, require_parent_effect,
+    unopened_private_council,
 )
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.tool_dispatch import ToolDispatcher, _tool_policy_digest, tool_argument_schema
@@ -139,7 +141,8 @@ async def test_interactive_recovery_stages_only_the_exact_reviewed_council(admis
     assert pending.question == REQUEST["question"] and pending.admission.budget_id == admission.budget_id
 
 
-async def test_unopened_council_resume_checks_ownership_and_refuses_prior_spending(admission, tmp_path):
+@pytest.mark.parametrize("voter_role", [False, True], ids=["legacy", "frozen-voter"])
+async def test_unopened_council_resume_checks_ownership_and_refuses_prior_spending(admission, tmp_path, voter_role):
     journal = SessionJournal(tmp_path / "journal")
     workspace = str(tmp_path)
     ledger = BudgetLedger(journal, workspace)
@@ -147,10 +150,21 @@ async def test_unopened_council_resume_checks_ownership_and_refuses_prior_spendi
     admission = replace(admission, automatic=True, budget_id=budget)
     preset = {"sha256": admission.preset_sha256, "name": "release"}
     launch = {"preset": preset, "seat_seconds": 60, "generation_policy": {"context_preflight": True}}
+    if voter_role:
+        system, instructions = "Evaluate the proposal.", "Verify the rollback."
+        roles = {"reviewer": {"id": "review/rollback", "sha256": "c" * 64, "instructions": instructions,
+                              "system_sha256": hashlib.sha256(f"{system}\n\n{instructions}".encode()).hexdigest()}}
+        preset["roles"] = {"reviewer": "review/rollback"}
+        launch["voter_prompt"] = {"base": system, "roles": roles}
     source = LocalCouncilConsult(session_id=admission.session_id, admission=admission, consult=unexpected_call,
                                 recorded_consult=unexpected_call, clock=lambda: 5, recorded_launch=launch)
     parent = CodingReceipts(journal, workspace, parent=admission.session_id)
-    await parent.open_interactive(llmcore_session_id=admission.session_id, private_council_scope=source.recorded_scope())
+    scope = source.recorded_scope()
+    if voter_role:
+        altered_prompt = {**launch["voter_prompt"], "base": "Change the scope of review."}
+        with pytest.raises(ValueError, match="instructions differ from their role"):
+            admission_from_scope({**scope, "launch": {**launch, "voter_prompt": altered_prompt}})
+    await parent.open_interactive(llmcore_session_id=admission.session_id, private_council_scope=scope)
     call = {"name": COUNCIL_CONSULT_TOOL, "id": "approved", "arguments": REQUEST}
     await parent.add("attempt.settled", "0", step=0, calls=[call])
     effect = council_effect(parent, 0, call)
@@ -162,19 +176,25 @@ async def test_unopened_council_resume_checks_ownership_and_refuses_prior_spendi
     assert pending.question == REQUEST["question"] and pending.options == tuple(REQUEST["options"])
     child = JournalWriter(journal, workspace, f"session/{parent.parent}", "council", effect["child"])
     opening = {"preset": preset, "roster_preview": {"sha256": admission.roster_sha256}}
+    assert pending.call.voter_prompt(child) == launch.get("voter_prompt")
     with journal.transaction() as db:
         for changed in ({**opening, "preset": {"sha256": "f" * 64}},
                         {**opening, "roster_preview": {"sha256": "f" * 64}}):
             with pytest.raises(ValueError, match="preset or roster differs"):
                 pending.call.require_opening(db, child, budget, opening=changed)
+        if voter_role:
+            opening.update(voter_system=system, voter_roles=roles)
+            for changed in ({**opening, "voter_system": "Change the scope of review."}, {**opening, "voter_roles": {}}):
+                with pytest.raises(ValueError, match="instructions differ from its parent grant"):
+                    pending.call.require_opening(db, child, budget, opening=changed)
     quote = SpendQuote("fixture", "text", "price", 10, 5, 2, 3, "direct")
     ledger.reserve(budget, "council/unrelated/round/1/seat/reviewer", "unrelated", quote, dispatch=True)
     with journal.transaction() as db:
         pending.call.require_opening(db, child, budget, opening=opening)
     ledger.reserve(budget, f"council/{child.id}/round/1/seat/reviewer", "original", quote, dispatch=True)
     with pytest.raises(ValueError, match="already has spending receipts"):
-        await child.record("open", "council.opened", {},
-                           before_insert=lambda db: pending.call.require_opening(db, child, budget))
+        await child.record("open", "council.opened", opening,
+                           before_insert=lambda db: pending.call.require_opening(db, child, budget, opening=opening))
     assert not journal.streams(workspace, "council")
     assert [row["id"] for row in ledger.status(budget, attempts=True)["attempts"]] == ["unrelated", "original"]
 

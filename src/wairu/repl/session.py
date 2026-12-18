@@ -2393,7 +2393,11 @@ class REPLSession:
             council = getattr(self, "_agent_council", None)
             if getattr(self, "_agent_council_engine", "lite") != "lite":
                 council = None
-            private_council_scope = council.recorded_scope() if council is not None and not planning and not restricted else None
+            private_council_scope = None
+            if council is not None and not planning and not restricted:
+                from wairu.repl.council_tool import admit_private_council_scope
+
+                private_council_scope = await asyncio.to_thread(admit_private_council_scope, self, council)
             frozen_swarm_preset = bool(swarm_scope and swarm_scope.get("worker_preset"))
             frozen_council_preset = bool(private_council_scope and private_council_scope.get("launch"))
             frozen_worker_tools = bool(swarm_scope and swarm_scope.get("worker_tool_schema"))

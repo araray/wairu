@@ -67,6 +67,7 @@ main()
 
 
 @pytest.mark.parametrize(("boundary", "mode"), [("approval.decided", "decision"), ("effect.started", "decision"),
+                                               ("effect.started", "retired-role"),
                                                (None, "sourced"), (None, "ranked"),
                                                ("verified.reply", "decision"),
                                                ("verified.tamper", "decision"),
@@ -80,10 +81,11 @@ main()
                                                ("round.sealed", "sourced-history-previous")])
 def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch, boundary, mode):
     memory = mode == "owner-memory"
+    retired_role = mode == "retired-role"
     cut_at_settlement = boundary in {"verified.reply", "verified.tamper"}
     memory_withdrawn = boundary == "memory.withdraw"
     cut_at_seat_return = boundary in {"seat.returned", "memory.withdraw"}
-    explore = mode != "decision"
+    explore = mode not in {"decision", "retired-role"}
     tight = mode == "sourced-tight"
     history = mode in {"sourced-history", "sourced-history-previous"}
     preserve = mode == "sourced-history"
@@ -171,6 +173,8 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                 labels = {"deliverables": deliverables} if explore else {"options": ["SQLite", "JSON"]}
                 return "council-call", "agent_council", {"question": "Choose a storage format.", **labels}
             self.ballots += 1
+            if retired_role:
+                assert ("Analyze durable storage." in json.dumps(messages)) is (self.ballots == 1)
             if explore:
                 content = messages[-1]["content"]
                 assert '"options"' not in content
@@ -303,7 +307,7 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         ledger = BudgetLedger(journal, str(project))
         budget = ledger.create(1_000_000, 256)
-        if memory:
+        if memory or retired_role:
             from grimoire import Grimoire
             from grimoire.models import MessageBlock, MessageRole, Spell
             from grimoire.personas import PersonaDraft
@@ -329,6 +333,13 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                 "display_name": "Storage analyst",
                 "modes": [{"purpose": "council_vote", "role_id": "review/storage", "output": BALLOT}],
             }), operation_id="publish")
+            with config.open("a") as profile:
+                profile.write(
+                    f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n'
+                    '\n[wairu.council.presets.release.roles]\n'
+                    f'analyst="persona:{persona.persona_id}@{persona.sha256}"\n'
+                )
+        if memory:
             origin = persona_catalog(build_grimoire_runtime({"user_repo_path": str(pack)})).origin
             monkeypatch.setenv("HOME", env["HOME"])
             with journal.transaction(write=True) as db:
@@ -340,13 +351,7 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                     "teach", operation="unrelated", text="Water the basil.",
                 )
             with config.open("a") as profile:
-                profile.write(
-                    '\n[wairu.council.presets.release.roles]\n'
-                    f'analyst="persona:{persona.persona_id}@{persona.sha256}"\n'
-                    '[wairu.council.presets.release.seat_memory.spaces]\n'
-                    f'analyst="{space}"\n'
-                    f'[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n'
-                )
+                profile.write(f'\n[wairu.council.presets.release.seat_memory.spaces]\nanalyst="{space}"\n')
         common = [*flags[:2], "--engine", "lite", "--provider", "deepseek", "--model", fixture.MODEL,
                   "--allowed-tools", "agent_council", "--output-format", "json"]
         cli = Path(sys.executable).with_name("wairu")
@@ -467,6 +472,12 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
                 content = content.replace("council_tool_retain_verified_findings=false",
                                           "council_tool_retain_verified_findings=true")
             config.write_text(content)
+        if retired_role:
+            assert not journal.streams(str(project), "council")
+            assert not prior and len(model.requests) == 1
+            retired = catalog.publish_persona(None, operation_id="retire", persona_id=persona.persona_id,
+                                              expected_sha256=persona.sha256, retire=True)
+            assert retired.retired
         if memory:
             with journal.transaction(write=True) as db:
                 owner_participant_memory(db, str(project), space).change(
@@ -495,6 +506,9 @@ def test_owner_can_continue_the_original_headless_council(tmp_path, monkeypatch,
             return
         report = invoke(cli, resumed)
         assert report["council_id"] == child
+        if retired_role:
+            [opening_event] = journal.events(str(project), "council", child, limit=1)
+            assert opening_event["body"]["voter_roles"]["analyst"]["persona"]["sha256"] == persona.sha256
         if explore:
             statuses = ["consulted", "partial", "consulted"] if history else [
                 "partial" if memory_withdrawn else "consulted", "partial" if partial_sources else "consulted",

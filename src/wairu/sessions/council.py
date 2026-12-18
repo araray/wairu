@@ -2245,18 +2245,22 @@ async def deliberate(
         facilitator_system = None
         roles = retry_parent.get("voter_roles", {})
     else:
-        system = voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
-                              require_citations=require_citations, line_citations=line_citations,
-                              consultation=consultation is not None, sourced_consultation=bool(consultation and source_packet),
-                              require_source_citations=bool(consultation and consultation.get("require_source_citations")))
-        if workflow_owned:
-            system += WORKFLOW_EVIDENCE_GUIDANCE
-        try:
-            roles = voter_roles(runtime, role_selectors or {}, system)
-        except ValueError as exc:
-            if expected_roster:
-                raise CouncilRosterChanged(f"Could not confirm the inspected voting roles. {exc}") from exc
-            raise
+        saved_prompt = await asyncio.to_thread(private_call.voter_prompt, writer) if private_call else None
+        if saved_prompt is not None:
+            system, roles = saved_prompt["base"], saved_prompt["roles"]
+        else:
+            system = voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
+                                  require_citations=require_citations, line_citations=line_citations,
+                                  consultation=consultation is not None, sourced_consultation=bool(consultation and source_packet),
+                                  require_source_citations=bool(consultation and consultation.get("require_source_citations")))
+            if workflow_owned:
+                system += WORKFLOW_EVIDENCE_GUIDANCE
+            try:
+                roles = voter_roles(runtime, role_selectors or {}, system)
+            except ValueError as exc:
+                if expected_roster:
+                    raise CouncilRosterChanged(f"Could not confirm the inspected voting roles. {exc}") from exc
+                raise
         facilitator_system = render_facilitator_system(runtime, order) if facilitator else None
         if workflow_owned and facilitator_system is not None:
             facilitator_system += WORKFLOW_EVIDENCE_GUIDANCE

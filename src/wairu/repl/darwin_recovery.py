@@ -421,7 +421,11 @@ async def start_recorded_darwin(
                 session.llmcore_session_id, session._wairu_config_section("history"),
             )
         source = _live_council(session)
-        council_scope = source.recorded_scope() if source is not None and source.remaining_calls else None
+        council_scope = None
+        if source is not None:
+            from wairu.repl.council_tool import admit_private_council_scope
+
+            council_scope = await asyncio.to_thread(admit_private_council_scope, session, source)
         swarm = getattr(session, "_swarm", None)
         swarm_scope = await asyncio.to_thread(swarm.admit_recorded_scope) if swarm is not None else None
         coordination = bool(swarm_scope or council_scope)
