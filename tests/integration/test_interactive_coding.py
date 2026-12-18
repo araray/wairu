@@ -3163,7 +3163,7 @@ def test_terminal_approves_the_repair_when_a_passing_check_becomes_stale(workspa
     terminal = _recorded_avui_terminal(workspace, monkeypatch)
     command = f"{shlex.quote(sys.executable)} verify.py"
     with terminal("repair-drift.log", "--session", "owner", "--record-turns", "--max-tool-rounds", "8",
-                  backend=backend, fault="change-before-finish") as peer:
+                  backend=backend, fault="change-before-finish", screen=backend == "avui") as peer:
         def operate(command):
             peer.deadline = time.monotonic() + 40
             peer.send(command)
@@ -3176,12 +3176,15 @@ def test_terminal_approves_the_repair_when_a_passing_check_becomes_stale(workspa
         operate(PROMPT.encode() + b"\r")
         for index, tool in enumerate(("patch_file", "run_command", "patch_file", "run_command"), start=1):
             if backend == "avui":
-                peer.terminal(f"/allow {index}".encode())
+                peer.visible(f"/allow {index}")
                 operate(f"/allow {index}\r".encode())
             else:
                 peer.terminal(f"Approve {tool}?".encode())
                 operate(b"y\r")
-        peer.terminal(b"Required shell check passed")
+        if backend == "avui":
+            peer.visible("Repaired and verified the candidate.", "Required shell check passed")
+        else:
+            peer.terminal(b"Required shell check passed")
         operate(b"/quit\r")
         assert peer.process.wait(timeout=10) == 0
 
