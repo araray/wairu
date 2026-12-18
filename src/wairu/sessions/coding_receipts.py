@@ -1215,6 +1215,11 @@ class CodingReceipts(JournalWriter):
                 type(body["retire_recent_sources"]) is not bool or self.stream_category != "coding" or version == 1
             ):
                 raise ValueError("Invalid recent source retirement policy")
+            if "recent_live_source_limits" in body:
+                from wairu.sessions.summary_live_sources import valid_live_limits
+
+                if body.get("retire_recent_sources") is not True or not valid_live_limits(body["recent_live_source_limits"]):
+                    raise ValueError("Invalid live native source policy")
             if "whole_file_source_history" in body and (
                 body["whole_file_source_history"] is not True or self.stream_category != "coding" or version == 1
                 or (body.get("retire_recent_sources") is not True and not (
@@ -2035,6 +2040,12 @@ class CodingReceipts(JournalWriter):
                         or not valid_recent_source_retirement(proof, reads, edits)
                         or max(proof["read_results"]) >= max(proof["edit_results"])):
                     raise ValueError("Invalid staged source retirement receipt")
+            if "live_source_retirement" in body:
+                from wairu.sessions.live_native_sources import valid_live_retirement
+
+                if (not self.opened.get("recent_live_source_limits") or not body.get("replay_pin")
+                        or not valid_live_retirement(body["live_source_retirement"], self, step)):
+                    raise ValueError("Invalid live native source retirement receipt")
             if "summary_source_retirement" in body:
                 from wairu.sessions.summary_source_retirement import valid_summary_retirement
 

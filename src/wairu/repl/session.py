@@ -1792,7 +1792,8 @@ class REPLSession:
                         "keep_recent"} if frozen_interactive_compaction else set()
             if frozen_recent_source_policy:
                 admitted.update({"retire_recent_sources", "retire_whole_file_sources", "retire_search_sources",
-                                 "retire_summary_sources", "summary_live_max_bytes", "summary_live_max_paths"})
+                                 "retire_summary_sources", "summary_live_max_bytes", "summary_live_max_paths",
+                                 "recent_live_max_bytes", "recent_live_max_paths"})
             if frozen_context_retry_limit:
                 admitted.add("max_context_retries")
             other = {key: value for key, value in compaction.items() if key not in admitted}

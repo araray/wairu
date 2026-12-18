@@ -3130,7 +3130,7 @@ class ToolDispatcher:
                 and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
                 and all(tool.name != SAVED_TEXT_READ_TOOL for tool, _ in entries))
 
-    def _allows_summary_live_read(self, entries, root, name, path):
+    def _allows_live_source_read(self, entries, root, name, path):
         from wairu.plugins.workspace import resolve_workspace_path
 
         tool, source = self._resolve_tool(name, entries)
@@ -3140,7 +3140,7 @@ class ToolDispatcher:
             return False
         if name == "search_code":
             return (_is_builtin_code_tool(tool, name)
-                    and self._allows_summary_live_read(entries, root, "read_file_lines", path)
+                    and self._allows_live_source_read(entries, root, "read_file_lines", path)
                     and tool.handler.__self__.allows_saved_workspace_excerpt(root, path))
         native = {
             "read_file": _is_builtin_whole_file_reader,
@@ -4893,9 +4893,10 @@ class ToolDispatcher:
                             ),
                             **({"text_reader": saved_reader} if saved_reader else {}),
                             mcp_reader=mcp_reader if any(tool.name == READ_MCP_OUTPUT for tool in llmcore_tools or ()) else None,
-                            summary_live_allowed=partial(
-                                self._allows_summary_live_read, tool_entries, Path(receipts.workspace),
-                            ) if receipts.opened.get("summary_live_limits") else None,
+                            live_source_allowed=partial(
+                                self._allows_live_source_read, tool_entries, Path(receipts.workspace),
+                            ) if (receipts.opened.get("summary_live_limits")
+                                  or receipts.opened.get("recent_live_source_limits")) else None,
                         )
                         if measure_context:
                             details = await read_live_context(self._llmcore, self._session_id)
@@ -5812,7 +5813,7 @@ class ToolDispatcher:
         mcp_catalog_names: list[str] | None = None,
         mcp_catalog_blocked_names: list[str] | None = None,
         review_jobs=None, mcp_reader=None, text_reader=None, output_redraft=False, verifier_cache=None,
-        summary_live_allowed=None,
+        live_source_allowed=None,
     ) -> Any:
         """Admit an exact request with its durable feedback projections."""
         if receipts.saved_answer_only:
@@ -6195,7 +6196,7 @@ class ToolDispatcher:
                 previous_summary = receipts.provider_attempt
                 projected, summary_retirement, summary_snapshot = await asyncio.to_thread(
                     refresh_attached_summary, receipts, source_session, original_handoff,
-                    allowed=summary_live_allowed,
+                    allowed=live_source_allowed,
                     previous=previous_summary if previous_summary and previous_summary["step"] == step else None,
                 )
                 if summary_retirement:
@@ -6316,6 +6317,26 @@ class ToolDispatcher:
                     )
                     if projections:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}
+            live_retirement = None
+            if step and live_source_allowed and receipts.opened.get("recent_live_source_limits"):
+                from wairu.sessions.live_native_sources import LiveNativeSources
+
+                live = LiveNativeSources(receipts, live_source_allowed)
+                staged = await asyncio.to_thread(live.staged, step, prepared_options, self._session_id)
+                if staged:
+                    prepared_options = {**prepared_options, "required_staged_tool_result_projections": staged}
+                if any(row["step"] < step - 1 and row["result"]["tool_name"] in ("read_file", "read_file_lines", "read_file_ranges")
+                       for row in receipts.results.values()):
+                    if source_session is None:
+                        source_session = await self._saved_source_session()
+                    projections = await asyncio.to_thread(live.history, source_session.messages, prepared_options)
+                    if projections:
+                        prepared_options = {**prepared_options, "tool_result_projections": projections}
+                live_retirement = live.retired
+                if live_retirement and (completion is None or not all(self._supports_chat_field(field) for field in (
+                    "tool_result_projections", "required_staged_tool_result_projections",
+                ))):
+                    raise UnsettledTurn("contract_changed", "Live source retirement requires pinned llmcore tool results")
             fingerprint_options = (
                 {**prepared_options, "disabled_tool_catalog_sha256": disabled_tool_catalog_sha256}
                 if verifier_cache else prepared_options
@@ -6332,7 +6353,8 @@ class ToolDispatcher:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "summary_retirement": summary_retirement})
             if replay_basis is not None and summary_snapshot:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "summary_snapshot": summary_snapshot})
-            if (recent_source_retirement or staged_source_retirement or summary_retirement or summary_snapshot) and replay_basis is None:
+            if (live_retirement or recent_source_retirement or staged_source_retirement or summary_retirement
+                    or summary_snapshot) and replay_basis is None:
                 raise UnsettledTurn("contract_changed", "Source retirement requires a replayable request")
             if pool_input_limit:
                 if replay_basis is None:
@@ -6472,6 +6494,7 @@ class ToolDispatcher:
                     **({"summary_source_snapshot": summary_snapshot} if summary_snapshot else {}),
                     **({"recent_source_retirement": recent_source_retirement} if recent_source_retirement else {}),
                     **({"staged_source_retirement": staged_source_retirement} if staged_source_retirement else {}),
+                    **({"live_source_retirement": live_retirement} if live_retirement else {}),
                     **({"replay_pin": replay_pin, "replay_parts": parts} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),
                     **({"completion": completion} if completion is not None else {}),

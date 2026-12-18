@@ -392,6 +392,13 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                            if seq < tail and previous["kind"] == "tool.result" and first <= previous.get("step", -1) < step}
                 if valid_recent_source_retirement(retired, allowed, allowed):
                     entry[field] = retired
+            if isinstance(live := body.get("live_source_retirement"), dict) and live:
+                reads = {str(seq) for seq, row in entries.items() if seq < tail and row["kind"] == "tool.result"
+                         and 0 <= row.get("step", -1) < step and row.get("outcome") == "succeeded"
+                         and row.get("tool") in ("read_file", "read_file_lines", "read_file_ranges")}
+                if live.keys() <= reads and all(isinstance(paths, dict) and paths for paths in live.values()):
+                    entry["live_source_retirement"] = {"read_results": sorted(map(int, live)),
+                                                       "sources": sum(len(paths) for paths in live.values())}
         if kind == "attempt.started" and (summary := body.get("summary_source_retirement")):
             from wairu.sessions.summary_source_retirement import valid_summary_retirement
 
@@ -1403,6 +1410,8 @@ def format_timeline_entry(entry):
         lines.append(f"  Superseded recent source · {retired['pages']} pages")
     if retired := entry.get("staged_source_retirement"):
         lines.append(f"  Superseded source in current tool feedback · {retired['pages']} pages")
+    if retired := entry.get("live_source_retirement"):
+        lines.append(f"  Superseded native workspace source · {retired['sources']} observations")
     if retired := entry.get("summary_source_retirement"):
         lines.append(f"  Superseded summary evidence · {retired['entries']} advisory entries")
     if checks := entry.get("summary_source_snapshot"):

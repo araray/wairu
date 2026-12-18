@@ -56,7 +56,7 @@ def source_history_options(settings, recent, rolling, client=None):
             raise ValueError(f"wairu.compaction.{setting} must be a boolean")
         if enabled and value:
             options[field] = True
-    if options.get("search_source_history"):
+    if recent or options.get("search_source_history"):
         if client is None:
             from llmcore.api import LLMCore
 
@@ -65,8 +65,13 @@ def source_history_options(settings, recent, rolling, client=None):
             supported = "required_staged_tool_result_projections" in signature(client.chat).parameters
         except (AttributeError, TypeError, ValueError):
             supported = False
-        if supported:
+        if supported and options.get("search_source_history"):
             options["staged_search_source_history"] = True
+        if supported and recent:
+            from wairu.sessions.summary_live_sources import live_limits
+
+            if limits := live_limits(settings, scope="recent"):
+                options["recent_live_source_limits"] = limits
     return options
 
 

@@ -27,10 +27,10 @@ def valid_live_limits(limits):
             and all(type(value) is int and value > 0 for value in limits.values()))
 
 
-def live_limits(settings):
-    limits = {key: (settings or {}).get(f"summary_live_max_{key}", default) for key, default in _DEFAULT_LIMITS.items()}
+def live_limits(settings, *, scope="summary"):
+    limits = {key: (settings or {}).get(f"{scope}_live_max_{key}", default) for key, default in _DEFAULT_LIMITS.items()}
     if any(type(value) is not int or value < 0 for value in limits.values()):
-        raise ValueError("wairu.compaction summary live limits must be nonnegative integers")
+        raise ValueError(f"wairu.compaction {scope} live limits must be nonnegative integers")
     return limits if all(limits.values()) else None
 
 
@@ -70,11 +70,10 @@ def cursor_matches_observation(root, cursor, result):
                and _revision(page.get("revision")) and page["revision"] != revision for page in pages)
 
 
-class LiveSummarySources:
-    def __init__(self, root, limits, allowed, opened):
+class LiveSourceChecks:
+    def __init__(self, root, limits, allowed):
         self.root = Path(root)
         self.allowed = allowed
-        self.opened = opened
         self.remaining_bytes = limits["bytes"]
         self.max_paths = limits["paths"]
         self.paths = set()
@@ -91,7 +90,7 @@ class LiveSummarySources:
     def _reserve(self, size):
         self.remaining_bytes -= size
 
-    def _compare(self, tool, path, expected):
+    def revision(self, tool, path):
         if not self._admit(tool, path):
             return "unavailable"
         if path not in self.revisions:
@@ -105,7 +104,16 @@ class LiveSummarySources:
                 except (OSError, ValueError):
                     pass
             self.revisions[path] = observed
-        observed = self.revisions[path]
+        return self.revisions[path]
+
+
+class LiveSummarySources(LiveSourceChecks):
+    def __init__(self, root, limits, allowed, opened):
+        super().__init__(root, limits, allowed)
+        self.opened = opened
+
+    def _compare(self, tool, path, expected):
+        observed = self.revision(tool, path)
         if observed in ("missing", "unavailable"):
             return observed
         return "current" if observed == expected else "changed"

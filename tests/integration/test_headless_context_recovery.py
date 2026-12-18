@@ -1073,6 +1073,218 @@ main()
     assert source.read_text() == "CHANGED-WORKING-COPY\n"
 
 
+@pytest.mark.parametrize("case", ["staged", "history", "batch", "deleted", "resend", "changed_resend"])
+def test_foreground_rechecks_native_source_after_an_external_edit(tmp_path, case):
+    from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.trace_timeline import inspect_timeline
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "source.txt"
+    neighbor = workspace / "neighbor.txt"
+    original = b"ORIGINAL-WORKSPACE-ROW\n"
+    updated = b"UPDATED-WORKSPACE-ROW\n"
+    source.write_bytes(original)
+    neighbor.write_text("UNCHANGED-WORKSPACE-ROW\n")
+    later = case == "history"
+    retry = case in {"resend", "changed_resend"}
+    reader = "read_file" if case == "deleted" else "read_file_ranges" if case == "batch" else "read_file_lines"
+    read = {"path": source.name}
+    if case == "batch":
+        read = {"ranges": [read, {"path": neighbor.name}]}
+    marker = ({"source_revision_superseded": True, "source_state": "missing", "path": str(source)} if case == "deleted"
+              else {"source_revision_superseded": True, "read_current": {
+                  "path": str(source), "expected_revision": byte_revision(updated),
+              }})
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            position = len(self.requests)
+            if position == 1:
+                return [("evidence", reader, read),
+                        ("neighbor", "read_file_lines", {"path": neighbor.name})]
+            messages = body["messages"]
+            content = fixture.native_feedback(messages, "evidence")[-1][1]
+            assert "UNCHANGED-WORKSPACE-ROW" in fixture.native_feedback(messages, "neighbor")[-1][1]
+            if later and position == 2:
+                assert original.decode().strip() in content
+                return "checkpoint", "read_file_lines", {"path": neighbor.name}
+            if case == "batch":
+                content = json.loads(content)["results"]
+                assert "UNCHANGED-WORKSPACE-ROW" in json.dumps(content[1:])
+                content = json.dumps(content[0])
+            if position == 2 + int(later):
+                assert json.loads(content) == marker
+                if case == "deleted":
+                    return "Verified the edited workspace."
+                return "fresh", "read_file_lines", marker["read_current"]
+            assert json.loads(content) == marker
+            assert updated.decode().strip() in fixture.native_feedback(messages, "fresh")[-1][1]
+            return "Verified the edited workspace."
+
+    stop = "checkpoint" if later else "neighbor"
+    cut = f"""
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+save = CodingReceipts.add
+async def record(self, kind, *args, **body):
+    await save(self, kind, *args, **body)
+    if kind == 'tool.result' and args[0].rsplit('/', 1)[-1] == {stop!r}:
+        os._exit(74)
+
+CodingReceipts.add = record
+main()
+"""
+    cut_attempt = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+save = CodingReceipts.add
+async def record(self, kind, *args, **body):
+    await save(self, kind, *args, **body)
+    if kind == 'attempt.started' and body['step'] == 1:
+        os._exit(74)
+
+CodingReceipts.add = record
+main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        if case == "batch":
+            with Path(flags[1]).open("a") as profile:
+                profile.write("\n[wairu.plugins.files]\nbatch_reads=true\n")
+        tools = ",".join(dict.fromkeys(["read_file_lines", reader]))
+        common = [*flags[:2], "--engine", "lite", "--allowed-tools", tools, "--output-format", "jsonl"]
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-B", "-c", cut, *common, "--record-turn", "-p", "Check the workspace files."],
+            env, workspace, 45,
+        )
+        assert (code, expired, script.failures) == (74, False, []), (script.failures, output, error)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+        original_result = turn.results[turn.call_key(0, "evidence")]
+        assert turn.opened["recent_live_source_limits"] == {"paths": 64, "bytes": 8 * 1024 * 1024}
+        with Path(flags[1]).open("a") as profile:
+            profile.write("\n[wairu.compaction]\nrecent_live_max_paths=0\n")
+        if case == "deleted":
+            source.unlink()
+        else:
+            source.write_bytes(updated)
+        entry = Path(sys.executable).with_name("wairu")
+        trace = tmp_path / "resume.jsonl"
+        resume = [*common, "--resume-turn", turn.id]
+        if retry:
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-B", "-c", cut_attempt, *resume], env, workspace, 45,
+            )
+            assert (code, expired, len(script.requests)) == (74, False, 1), (output, error)
+            turn.load()
+            resume += ["--retry-provider-at", str(turn.tail)]
+            if case == "changed_resend":
+                source.write_bytes(b"CHANGED-AFTER-ADMISSION\n")
+        code, expired, output, error = fixture.invoke(
+            entry, [*resume, "--trace-file", str(trace)], env, workspace, 45,
+        )
+        assert not script.failures and not expired, (script.failures, output, error)
+        if case == "changed_resend":
+            assert code != 0 and b"provider_retry_changed" in error and len(script.requests) == 1
+        else:
+            assert code == 0 and b"Verified the edited workspace." in output, (output, error)
+            assert len(script.requests) == (2 if case == "deleted" else 3 + int(later))
+    turn.load()
+    assert turn.results[turn.call_key(0, "evidence")] == original_result
+    assert original.decode().strip() in json.dumps(original_result)
+    sequence = turn.result_sequences[turn.call_key(0, "evidence")]
+    expected = {str(sequence): {source.name: "missing" if case == "deleted" else byte_revision(updated)}}
+    attempts = [row["body"] for row in journal.replay(str(workspace), "coding", turn.id)
+                if row["kind"] == "attempt.started" and row["body"]["step"] == 1 + int(later)]
+    assert [attempt["live_source_retirement"] for attempt in attempts] == [expected] * (2 if case == "resend" else 1)
+    if case != "changed_resend":
+        observed = inspect_timeline([trace], journal=journal, workspace=str(workspace))["events"]
+        assert any(event.get("live_source_retirement") == {"read_results": [sequence], "sources": 1} for event in observed)
+
+
+def test_avui_rechecks_native_source_during_the_same_turn(tmp_path, monkeypatch):
+    from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.journal import SessionJournal
+
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    source = workspace / "source.txt"
+    neighbor = workspace / "neighbor.txt"
+    source.write_bytes(b"BEFORE-EDITOR-SAVE\n")
+    current = b"AFTER-EDITOR-SAVE\n"
+    neighbor.write_text("STABLE-REFERENCE\n")
+    final = "The live workspace was verified."
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures, self.position = [], [], 0
+
+        def answer(self, body):
+            messages = body["messages"]
+            if fixture.TITLE in json.dumps(messages) and not body.get("tools"):
+                return "Live workspace"
+            self.position += 1
+            if self.position == 1:
+                return "source", "read_file_lines", {"path": source.name}
+            content = fixture.native_feedback(messages, "source")[-1][1]
+            if self.position == 2:
+                assert "BEFORE-EDITOR-SAVE" in content
+                source.write_bytes(current)
+                return "other", "read_file_lines", {"path": neighbor.name}
+            assert json.loads(content) == {"source_revision_superseded": True,
+                                           "read_current": {"path": str(source), "expected_revision": byte_revision(current)}}
+            assert "STABLE-REFERENCE" in fixture.native_feedback(messages, "other")[-1][1]
+            assert self.position == 3
+            return final
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        entry = Path(sys.executable).with_name("wairu-next")
+        command = [str(entry), *flags[:2], "run", "--engine", "lite", "--tui-backend", "avui", "--record-turns",
+                   "--session", "owner", "--max-tool-rounds", "4"]
+        with Peer(command, env, workspace, 45, tmp_path / "terminal.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Verify the two workspace files.\r")
+            peer.terminal(final.encode())
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert script.position == 3 and not script.failures, script.failures
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+    [stream] = journal.streams(str(workspace), "coding")
+    rows = list(journal.replay(str(workspace), "coding", stream["id"]))
+    [read] = [row for row in rows if row["kind"] == "tool.result" and row["body"]["result"]["call_id"] == "source"]
+    [attempt] = [row for row in rows if row["kind"] == "attempt.started" and row["body"]["step"] == 2]
+    assert attempt["body"]["live_source_retirement"] == {str(read["seq"]): {source.name: byte_revision(current)}}
+
+
 @pytest.mark.parametrize("surface", ["headless", "interactive"])
 @pytest.mark.parametrize("storage", ["handoff", "native"])
 @pytest.mark.parametrize("reader", ["numbered", "plain", "search"])
