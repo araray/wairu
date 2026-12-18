@@ -689,9 +689,12 @@ async def stop(self, kind, *args, **kwargs):
         await asyncio.Future()
 
 if os.environ.get('TEST_NO_PROVIDER'):
-    async def refuse(*args, **kwargs):
-        raise AssertionError('Offline settlement opened a model client')
-    LLMCore.create = refuse
+    create = LLMCore.create
+    async def open_store(*args, **kwargs):
+        assert kwargs.get('require_default_provider') is False
+        assert kwargs.get('startup_providers') == ()
+        return await create(*args, **kwargs)
+    LLMCore.create = open_store
 RecordedWorkerTurn.add = stop
 ContextRecoveryDispatch.check = narrow
 next_main()
@@ -807,9 +810,12 @@ async def before_publication(self, command, kind, body, **kwargs):
     return await record(self, command, kind, body, **kwargs)
 
 if os.environ.get('TEST_NO_PROVIDER'):
-    async def refuse(*args, **kwargs):
-        raise AssertionError('Offline settlement opened a model client')
-    LLMCore.create = refuse
+    create = LLMCore.create
+    async def open_store(*args, **kwargs):
+        assert kwargs.get('require_default_provider') is False
+        assert kwargs.get('startup_providers') == ()
+        return await create(*args, **kwargs)
+    LLMCore.create = open_store
 else:
     SwarmReceipts.record = before_publication
     SwarmReceipts.member_event = before_result
@@ -852,7 +858,13 @@ next_main()
         if cut == "before_completion":
             assert not expected_result.exists()
             assert not any(choice["action"] == "settle" for choice in recovery["choices"])
-            assert b"unfinished results" in invoke(*settle, expected=None)[1]
+            done = json.loads(invoke(*settle)[0])
+            assert done["generation"] == 1 and done["state"] == "completed"
+            assert done["through_seq"] == cursor + 2
+            [worker] = done["members"]
+            assert worker["result"]["summary"] == "Read the verified source line."
+            assert worker["result"]["read_evidence"]["verified"]
+            assert json.loads(invoke(*settle)[0]) == done
         else:
             assert recovery["choices"][0]["action"] == "settle" and recovery["choices"][0]["members"] == [1]
             if cut == "with_pending_sibling":
