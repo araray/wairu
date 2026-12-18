@@ -1,9 +1,10 @@
 """Carry a real interactive research result into the same session's private Council."""
 
+import asyncio
 import hashlib
 import json
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -320,3 +321,64 @@ async def test_unavailable_research_store_keeps_coding_tools_available(tmp_path,
             assert not model.requests
         finally:
             await session.cleanup()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_repl_can_run_other_tasks_while_research_store_opens(tmp_path, monkeypatch, cancel):
+    monkeypatch.chdir(tmp_path)
+    model = ConversationModel()
+    opening = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+    original_open = ResearchClient.from_config
+    opened = []
+
+    def slow_open(directory, config):
+        loop.call_soon_threadsafe(opening.set)
+        if not release.wait(3):
+            raise TimeoutError("The event loop could not release the research store")
+        client = original_open(directory, config)
+        client.aclose = AsyncMock(wraps=client.aclose)
+        opened.append(client)
+        return client
+
+    monkeypatch.setattr(ResearchClient, "from_config", staticmethod(slow_open))
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        config = Path(flags[1])
+        archive = tmp_path / "archive"
+        with config.open("a") as profile:
+            profile.write(f"\n[wairu.research]\nhost_store_dir = {json.dumps(str(archive))}\n")
+        session = REPLSession(config_path=config, provider="deepseek", model=fixture.MODEL,
+                              engine="lite", enable_tui=False, record_turns=True)
+        startup = asyncio.create_task(session.initialize())
+        try:
+            await asyncio.wait_for(opening.wait(), 5)
+            assert not startup.done() and not opened
+            if cancel:
+                startup.cancel()
+                await asyncio.sleep(0)
+                startup.cancel()
+                await asyncio.sleep(0)
+                assert not startup.done()
+            release.set()
+            if cancel:
+                with pytest.raises(asyncio.CancelledError):
+                    await startup
+                assert session._plugin_registry is None
+                opened[0].aclose.assert_awaited_once()
+            else:
+                await startup
+                names = {tool.name for tool in session._plugin_registry.get_all_tools()}
+                assert {"read_file", "research_read"}.issubset(names)
+                assert opened[0].store.path.parent == archive / hashlib.sha256(session.session_id.encode()).hexdigest()
+                opened[0].aclose.assert_not_awaited()
+            assert not model.requests
+        finally:
+            release.set()
+            await asyncio.gather(startup, return_exceptions=True)
+            await session.cleanup()
+        if not cancel:
+            opened[0].aclose.assert_awaited_once()

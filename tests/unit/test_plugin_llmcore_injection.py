@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
 from wairu.plugins.builtin import BUILTIN_PLUGINS
 from wairu.plugins.builtin.files import FilesPlugin
 from wairu.plugins.builtin.web import WebPlugin
-from wairu.plugins.registry import PluginRegistry
+from wairu.plugins.registry import PluginRegistry, inject_llmcore_into_plugins
 
 
 class TestBuiltinRegistration:
@@ -41,12 +41,7 @@ class TestInjection:
         llmcore = MagicMock()
         llmcore.get_available_search_providers.return_value = []
 
-        # Replicate the core loop of _inject_llmcore_into_plugins
-        for plugin in registry.get_enabled():
-            setter = getattr(plugin, "set_llmcore", None)
-            if callable(setter):
-                setter(llmcore)
-
+        assert await inject_llmcore_into_plugins(registry, llmcore) == 1
         assert web._llmcore is llmcore
 
     async def test_injection_skips_plugins_without_hook(self, tmp_path):
@@ -58,14 +53,10 @@ class TestInjection:
         registry._enabled.add("files")
 
         llmcore = MagicMock()
-        for plugin in registry.get_enabled():
-            setter = getattr(plugin, "set_llmcore", None)
-            if callable(setter):
-                setter(llmcore)
-        # No set_llmcore -> nothing happens, no error
+        assert await inject_llmcore_into_plugins(registry, llmcore) == 0
         assert not hasattr(files, "_llmcore") or getattr(files, "_llmcore", None) is None
 
-    def test_inject_is_noop_without_llmcore(self):
+    async def test_inject_is_noop_without_llmcore(self):
         # Directly exercise the guard in the real AutonomousSession helper
         from wairu.sessions.manager import AutonomousSession
 
@@ -73,12 +64,12 @@ class TestInjection:
         session._llmcore = None
         session._plugin_registry = MagicMock()
         # Should not raise even though registry is set
-        session._inject_llmcore_into_plugins()
+        await session._inject_llmcore_into_plugins()
 
-    def test_inject_is_noop_without_registry(self):
+    async def test_inject_is_noop_without_registry(self):
         from wairu.sessions.manager import AutonomousSession
 
         session = AutonomousSession.__new__(AutonomousSession)
         session._llmcore = MagicMock()
         session._plugin_registry = None
-        session._inject_llmcore_into_plugins()
+        await session._inject_llmcore_into_plugins()

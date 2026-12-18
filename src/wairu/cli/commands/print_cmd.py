@@ -3156,6 +3156,7 @@ async def _load_tools(
     Best-effort: returns ``(registry, tools)``, or ``(None, [])`` on any
     failure, in which case the turn runs as plain chat without tools.
     """
+    registry = None
     try:
         from wairu.plugins.registry import PluginRegistry, inject_llmcore_into_plugins
 
@@ -3163,8 +3164,16 @@ async def _load_tools(
         await registry.discover_and_load()
         if start_session:
             await registry.notify_session_start(session_id)
-        inject_llmcore_into_plugins(registry, llmcore, session_id=session_id)
+        await inject_llmcore_into_plugins(registry, llmcore, session_id=session_id)
         return registry, registry.get_all_tools()
+    except asyncio.CancelledError:
+        if registry is not None:
+            try:
+                if start_session:
+                    await registry.notify_session_end(session_id)
+            finally:
+                await registry.shutdown()
+        raise
     except Exception as e:
         logger.warning("Headless plugin load failed (running without tools): %s", e)
         return None, []

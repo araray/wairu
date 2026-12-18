@@ -17,7 +17,7 @@ async def test_swarm_host_research_policy_is_opt_in_and_tracks_drift(tmp_path):
         "wairu": {"research": {"host_store_dir": str(tmp_path)}},
         "research": {"fetch": {"allowed_hosts": ["a.example"], "max_bytes": 2000}},
     }
-    assert configure_host_research(web, config, "session-a")
+    assert await configure_host_research(web, config, "session-a")
     names = {"web_search", "web_fetch", "research_collect", "research_report", "research_quote", "research_read"}
     parent = SimpleNamespace(
         list_tool_entries=lambda: [
@@ -43,7 +43,7 @@ async def test_swarm_host_research_policy_is_opt_in_and_tracks_drift(tmp_path):
     revised = WebPlugin({"research_page_max_chars": 128})
     await revised.initialize()
     try:
-        assert configure_host_research(revised, config, "session-a")
+        assert await configure_host_research(revised, config, "session-a")
         parent.list_tool_entries = lambda: [(tool, None) for tool in revised.get_tools() if tool.name in names]
         assert revised.host_research_fingerprint() == web.host_research_fingerprint()
         _, current = granted.review_scope()
@@ -56,7 +56,7 @@ async def test_swarm_host_research_policy_is_opt_in_and_tracks_drift(tmp_path):
         await revised.shutdown()
         await revised.initialize()
         config["research"]["fetch"]["max_bytes"] = 1000
-        assert configure_host_research(revised, config, "session-a")
+        assert await configure_host_research(revised, config, "session-a")
         _, current = legacy.review_scope()
         assert current["research"]["fingerprint"] != web.host_research_fingerprint()
         parent.tool_allowlist = {"web_fetch"}
@@ -71,7 +71,7 @@ async def test_research_claim_and_report_limits_only_change_grants_using_the_too
     web = WebPlugin({})
     await web.initialize()
     config = {"wairu": {"research": {"host_store_dir": str(tmp_path)}}}
-    assert configure_host_research(web, config, "session-a")
+    assert await configure_host_research(web, config, "session-a")
     names = {"research_read", "research_report_page", "research_claim", "research_read_claim"}
     parent = SimpleNamespace(list_tool_entries=lambda: [(tool, None) for tool in web.get_tools()], tool_allowlist=names)
     page_reader = SubagentsPlugin({"research_tools": ["research_read", "research_report_page"]})

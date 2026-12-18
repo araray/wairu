@@ -1023,7 +1023,7 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
         web = WebPlugin(settings.get("plugins", {}).get("web", {}))
         await web.initialize()
         cleanup.push_async_callback(web.shutdown)
-        if not configure_host_research(web, client.config, operator_parent(workspace)):
+        if not await configure_host_research(web, client.config, operator_parent(workspace)):
             raise ValueError("Configure wairu.research.host_store_dir before granting research tools")
         tools.extend(
             replace(tool, rune_id=f"wairu/plugins/web/{tool.name}")

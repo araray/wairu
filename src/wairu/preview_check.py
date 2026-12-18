@@ -276,6 +276,10 @@ def _layered_config() -> bool:
 
 
 def _host_research() -> bool:
+    return asyncio.run(_check_host_research())
+
+
+async def _check_host_research() -> bool:
     from llmcore.api import LLMCore
     from tomlkit import dumps
 
@@ -289,11 +293,15 @@ def _host_research() -> bool:
         profile.write_text(dumps({"wairu": {"research": {"host_store_dir": archive}}}), encoding="utf-8")
         config = LLMCore.load_config(str(profile), load_dotenv_file=False)
         web = WebPlugin()
-        return (
-            configure_host_research(web, config, "preview", store_dir=archive)
-            and config.get("wairu.research.host_store_dir") == archive
-            and "research_read" in {tool.name for tool in web.get_tools()}
-        )
+        await web.initialize()
+        try:
+            return (
+                await configure_host_research(web, config, "preview", store_dir=archive)
+                and config.get("wairu.research.host_store_dir") == archive
+                and "research_read" in {tool.name for tool in web.get_tools()}
+            )
+        finally:
+            await web.shutdown()
 
 
 def _mcp() -> bool:

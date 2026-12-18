@@ -611,7 +611,7 @@ class AutonomousSession:
         # set_llmcore().  Without this, plugins like semantiscan that rely
         # on the shared LLMCore instance for retrieval/generation silently
         # fail their tools (e.g. get_context returns "LLMCore not configured").
-        self._inject_llmcore_into_plugins()
+        await self._inject_llmcore_into_plugins()
 
         # 9c. F9: give the research citation plugin a live accessor to the
         # accumulated deduped sources. No-op outside the research preset.
@@ -1473,7 +1473,7 @@ class AutonomousSession:
             logger.info(f"PluginRegistry init skipped: {e}")
             self._plugin_registry = None
 
-    def _inject_llmcore_into_plugins(self) -> None:
+    async def _inject_llmcore_into_plugins(self) -> None:
         """Inject the shared LLMCore instance into plugins that accept it.
 
         Delegates to :func:`wairu.plugins.registry.inject_llmcore_into_plugins`
@@ -1485,7 +1485,7 @@ class AutonomousSession:
 
         from wairu.plugins.registry import inject_llmcore_into_plugins
 
-        inject_llmcore_into_plugins(self._plugin_registry, self._llmcore, session_id=self.session_id)
+        await inject_llmcore_into_plugins(self._plugin_registry, self._llmcore, session_id=self.session_id)
 
     def _inject_research_state_into_plugins(self) -> None:
         """Give research-aware plugins a live accessor to the deduped sources (F9).

@@ -21,6 +21,7 @@ Lifecycle::
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib
 import importlib.metadata
@@ -427,7 +428,7 @@ def workspace_semantiscan_config(plugins: dict[str, dict[str, Any]]) -> dict[str
     }
 
 
-def inject_llmcore_into_plugins(
+async def inject_llmcore_into_plugins(
     registry: "PluginRegistry", llmcore: Any, *, session_id: str | None = None, research_store_dir: str | None = None,
 ) -> int:
     """Hand the shared LLMCore instance to every plugin that accepts it.
@@ -468,7 +469,7 @@ def inject_llmcore_into_plugins(
         logger.debug("Injected LLMCore into %d plugin(s)", injected)
     if session_id is not None and registry.is_enabled("web"):
         try:
-            configure_host_research(
+            await configure_host_research(
                 registry.get("web"), getattr(llmcore, "config", None), session_id, store_dir=research_store_dir,
             )
         except Exception as exc:
@@ -481,7 +482,12 @@ def inject_llmcore_into_plugins(
     return injected
 
 
-def configure_host_research(web: Any, config: Any, session_id: str, *, store_dir: str | None = None) -> bool:
+async def _discard_research_open(opening: asyncio.Task[Any]) -> None:
+    research = await opening
+    await research.aclose()
+
+
+async def configure_host_research(web: Any, config: Any, session_id: str, *, store_dir: str | None = None) -> bool:
     """Bind a built-in web plugin to a private llmcore research namespace."""
     if config is None or not callable(getattr(config, "get", None)):
         return False
@@ -497,7 +503,24 @@ def configure_host_research(web: Any, config: Any, session_id: str, *, store_dir
     from llmcore.research import ResearchClient
 
     namespace = hashlib.sha256(session_id.encode()).hexdigest()
-    research = ResearchClient.from_config(Path(store_dir).expanduser() / namespace, config)
+    directory = Path(store_dir).expanduser() / namespace
+    opening = asyncio.create_task(asyncio.to_thread(ResearchClient.from_config, directory, config))
+    try:
+        research = await asyncio.shield(opening)
+    except asyncio.CancelledError:
+        # SQLite may still be opening on the worker. Close the result on the
+        # session loop before releasing the registry, even on repeated cancel.
+        cleanup = asyncio.create_task(_discard_research_open(opening))
+        while True:
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                if not cleanup.cancelled():
+                    continue
+            except Exception as exc:
+                logger.debug("Cancelled research setup cleanup failed (%s)", type(exc).__name__)
+            break
+        raise
     setter(research, owns_store=True)
     web.host_research_fingerprint = research.admission_fingerprint
     return True

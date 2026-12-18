@@ -3674,7 +3674,7 @@ class REPLSession:
             try:
                 await registry.discover_and_load()
                 await registry.notify_session_start(self.session_id)
-                inject_llmcore_into_plugins(
+                await inject_llmcore_into_plugins(
                     registry, client, session_id=self.session_id,
                     research_store_dir=self._wairu_config_section("research").get("host_store_dir", ""),
                 )
