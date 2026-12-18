@@ -6896,6 +6896,123 @@ main()
     assert (origin / "source.txt").read_text() == original + tail
 
 
+@pytest.mark.parametrize("case", ["native", "literal", "twice", "recovered"])
+def test_followed_writer_refreshes_source_in_copied_history(tmp_path, case):
+    from benchmarks import replacement
+    from wairu.plugins.text_edits import byte_revision
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    original, first, second, third = ("STALE-ORIGINAL-VALUE", "FIRST-EDIT-VALUE", "SECOND-EDIT-VALUE", "THIRD-EDIT-VALUE")
+    (origin / "owned.txt").write_text(original + "\n")
+    (origin / "neighbor.txt").write_text("retain the neighboring constraint\n" + "A long stable reference line.\n" * 360)
+    replacement.git(origin, "init", "-qb", "main")
+    replacement.git(origin, "add", ".")
+    replacement.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "base")
+    literal = case in ("literal", "recovered")
+    stage = 0
+
+    def native_result(messages, call):
+        result = replacement.native_feedback(messages, call)
+        return json.loads(result[-1][1]) if result else None
+
+    def quoted_result(messages, call):
+        return next(json.loads(line) for message in messages if isinstance(message["content"], str)
+                    for line in message["content"].splitlines() if line.startswith('{"source":')
+                    and json.loads(line).get("result_for") == call)
+
+    class Peer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            existing = (original, first, second)[stage]
+            updated = (first, second, third)[stage]
+            read, edit = f"read-{stage}", f"edit-{stage}"
+            cursor = {"path": str(checkout / "owned.txt"), "expected_revision": byte_revision((existing + "\n").encode())}
+            if feedback := native_result(messages, edit):
+                assert feedback["revision"] == byte_revision((updated + "\n").encode())
+                return "Delivered the worktree edit. GOAL_COMPLETE"
+            if page := native_result(messages, read):
+                assert page["lines"] == [f"1|{existing}"] and page["revision"] == cursor["expected_revision"]
+                return edit, "patch_file", {"path": "owned.txt", "old_string": existing, "new_string": updated,
+                                           "expected_revision": page["revision"]}
+            if stage:
+                assert "retain the neighboring constraint" in json.dumps(messages)
+                for earlier in range(stage):
+                    call = f"read-{earlier}"
+                    observation = quoted_result(messages, call) if literal else native_result(messages, call)
+                    assert observation and observation.get("source_revision_superseded") is True
+                    assert observation["read_current"] == cursor
+                    assert (original, first)[earlier] not in json.dumps(observation)
+                return read, "read_file_lines", cursor
+            return [(read, "read_file_lines", {"path": "owned.txt", "limit": 1}),
+                    ("neighbor", "read_file_lines", {"path": "neighbor.txt"})]
+
+    peer = Peer()
+    with replacement.serve(peer) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        env["TIKTOKEN_CACHE_DIR"] = str(Path(sys.prefix) / "share/tiktoken")
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write('\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=1\n'
+                         f'continuation_threshold_tokens={1400 if literal else "false"}\n')
+        cli = Path(sys.executable).with_name("wairu")
+
+        def run(*args):
+            code, expired, output, error = replacement.invoke(cli, [*flags[:2], *args], env, origin, 45)
+            assert (code, expired, peer.failures) == (0, False, []), (output, error, peer.failures)
+            return json.loads(output)
+
+        assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "owned.txt")["assignment"]
+        batch = run("swarm", "run", "--task", "Read and edit the assigned file.", "--model",
+                    f"deepseek:{replacement.MODEL}", "--worktree", f"1={assignment}")
+        [member] = batch["members"]
+        agent = member["agent_id"]
+        assert member["state"] == "completed"
+        stages = 3 if case == "twice" else 2
+        for stage in range(1, stages):
+            follow = ["swarm", "follow", agent, f"Use current evidence and complete follow-up {stage}."]
+            if case == "recovered":
+                cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = RecordedWorkerTurn.add
+async def stop_at_pin(self, kind, *args, **body):
+    await original(self, kind, *args, **body)
+    if kind == "attempt.started" and body.get("prior_live_source_retirement"):
+        os._exit(74)
+
+RecordedWorkerTurn.add = stop_at_pin
+main()
+"""
+                code, expired, output, error = replacement.invoke(
+                    sys.executable, ["-B", "-c", cut, *flags[:2], *follow], env, origin, 45,
+                )
+                assert (code, expired, len(peer.requests)) == (74, False, 3), (output, error, peer.failures)
+                [open_batch] = [item for item in run("swarm", "list") if item["id"] != batch["batch_id"]]
+                result = run("swarm", "resume", open_batch["id"], "--member", "1", "--generation", "1", "--retry-unknown")
+            else:
+                result = run(*follow)
+            [member] = result["members"]
+            assert member["state"] == "completed" and member["agent_id"] == agent
+            timeline = run("swarm", "timeline", result["batch_id"])["worker_events"]
+            attempts = [item for item in timeline if item.get("step") == 0 and item["kind"] == "attempt.started"]
+            assert len(attempts) == (2 if case == "recovered" else 1)
+            retired = attempts[0]["prior_live_source_retirement"]
+            assert len(retired) == stage and all(len(row["read_results"]) == 1 for row in retired)
+            assert all(attempt["prior_live_source_retirement"] == retired for attempt in attempts)
+    assert len(peer.requests) == stages * 3
+    assert (origin / "owned.txt").read_text() == original + "\n"
+    assert (checkout / "owned.txt").read_text() == (third if case == "twice" else second) + "\n"
+
+
 @pytest.mark.parametrize("selection", ["explicit", "profile-default", "masked", "multi-failure", "multi-source"])
 def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(tmp_path, selection):
     from benchmarks import replacement as fixture
