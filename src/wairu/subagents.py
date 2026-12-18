@@ -65,7 +65,13 @@ from wairu.sessions.signals import (
 from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.stream_idle import stream_idle_seconds_from_config
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
-from wairu.sessions.swarm_findings import finding_completion, finding_prompt, finding_summary, findings_pass
+from wairu.sessions.swarm_findings import (
+    finding_completion,
+    finding_prompt,
+    finding_repair_guidance,
+    finding_summary,
+    findings_pass,
+)
 from wairu.sessions.usage import WorkerSpendLimit, WorkerSpendStopped, nonnegative_usd
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_retry import WORKER_ACCOUNTING_PENDING, WORKER_BUDGET_WAIT, WORKER_FEEDBACK_PENDING, WORKER_REPLY_PENDING
@@ -750,6 +756,7 @@ class SubagentRunner:
         pending_error: Optional[str] = None
         worker_output = None
         repair_input = None
+        finding_repair = ""
         repair_focus = False
         retrying_boundary_argument = False
         focus_darwin_edit = False
@@ -807,7 +814,7 @@ class SubagentRunner:
                 if self._recorded_worker:
                     turn, worker_output, turn_admission, turn_path_images = await self._run_recorded_worker_turn(
                         dispatcher, turns, message, instruction, worker_output, prefix=prefix, repair_input=repair_input,
-                        assignment=description,
+                        assignment=description, finding_guidance=finding_repair,
                         protocol=protocol, iteration_limit=iteration_limit,
                         retrying_boundary_argument=retrying_boundary_argument,
                         previous_edit=edit_recorded if lite_worker and edit_retry_limit else None,
@@ -821,6 +828,7 @@ class SubagentRunner:
                     )
                     repair_input = None
                     repair_focus = False
+                    finding_repair = ""
                     retrying_boundary_argument = False
                     require_unchanged_checkout = False
                     focus_darwin_edit = False
@@ -1009,6 +1017,7 @@ class SubagentRunner:
                         result.error = "required_findings_failed"
                         break
                     message = finding_prompt(finding_policy, required_reads, result.finding_evidence)
+                    finding_repair = finding_repair_guidance(finding_policy, result.finding_evidence, text)
                     continue
             if turn.draft_repair:
                 from wairu.sessions.swarm_draft_checks import draft_repair_prompt
@@ -1217,7 +1226,7 @@ class SubagentRunner:
                                         iteration_limit, assignment, repair_input=None, protocol=None, edit_focus_read_rounds=None,
                                         retrying_boundary_argument=False, previous_edit: bool | None = None,
                                         require_unchanged_checkout: bool = False, focus_darwin_edit: bool = False,
-                                        progress_paths=()):
+                                        progress_paths=(), finding_guidance=""):
         from wairu.sessions.coding_archive import storage_binding
         from wairu.sessions.coding_receipts import UnsettledTurn
         from wairu.sessions.swarm_draft_checks import (
@@ -1243,6 +1252,12 @@ class SubagentRunner:
                     prompt = await asyncio.to_thread(base_check_prompt, receipts, prompt, historical=historical)
             except StopBeforeDispatch:
                 raise asyncio.CancelledError(MEMBER_STOP) from None
+            if finding_guidance:
+                # Existing correction requests keep their admitted input. The
+                # refined prompt must reconstruct from the same verified report.
+                corrected = prompt + finding_guidance
+                if not exists or receipts.opened["prompt"] == corrected:
+                    prompt = corrected
             opening_reads = None
             if exists:
                 opening_reads = receipts.opened.get("required_edit_opening_read_rounds")

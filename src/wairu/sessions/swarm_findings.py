@@ -134,6 +134,71 @@ def finding_prompt(policy, ranges, review=None):
     return "\n".join(lines)
 
 
+def literal_repair_guidance(policy, report):
+    """Give the exact value only when the worker already cited that literal."""
+    literals = {check["id"]: check["literal"] for check in policy["checks"] if "literal" in check}
+    lines = {(row["range"], row["line"]): row for row in report["excerpts"]
+             if isinstance(row, dict) and type(row.get("range")) is int and type(row.get("line")) is int}
+    repairs = []
+    for row in report["findings"]:
+        literal = literals.get(row["id"])
+        if literal is None or row.get("issue") != "literal_not_verified":
+            continue
+        citation = row.get("citation")
+        if (not isinstance(citation, dict) or type(citation.get("range")) is not int
+                or type(citation.get("line")) is not int or not isinstance(citation.get("quote"), str)):
+            continue
+        excerpt = lines.get((citation["range"], citation["line"]))
+        offset, receipts = row.get("line_byte_offset"), row.get("read_receipts")
+        if (not excerpt or not isinstance(text := excerpt.get("text"), str)
+                or not isinstance(receipts, list) or not receipts or excerpt.get("read_receipts") != receipts
+                or type(offset) is not int or offset < 0):
+            continue
+        quote = citation["quote"].encode()
+        end = offset + len(quote)
+        if (sha256(quote).hexdigest() == row.get("quote_sha256") and text.encode()[offset:end] == quote
+                and _contains_literal(text, literal, offset, end)):
+            repairs.append({"id": row["id"], "value": literal,
+                            "range": citation["range"], "line": citation["line"]})
+    if not repairs:
+        return ""
+    return (
+        "\n\nThese exact values already occur in your verified citations. Copy each listed value "
+        "as JSON data into the finding's \"value\" field and keep its verified citation. "
+        "Keep the accepted findings.\nVerified literal corrections: " + _dump(repairs)
+    )
+
+
+def finding_repair_guidance(policy, report, response):
+    """Describe a new correction using verified literals and safe parser diagnostics."""
+    if not any(row.get("issue") == "invalid_report" for row in report["findings"]):
+        return literal_repair_guidance(policy, report)
+
+    from wairu.sessions.response_schema import _json
+
+    text = _report_payload(response, policy)
+    detail = ""
+    if text is not None:
+        try:
+            _json(text)
+        except json.JSONDecodeError as error:
+            detail = f" The JSON parser stopped at line {error.lineno}, column {error.colno} of the report."
+        except (ValueError, RecursionError):
+            detail = " The previous object was outside the supported JSON bounds."
+    return (
+        "\n\nThe previous reply did not form a valid findings report." + detail
+        + " Send one plain JSON object with only the \"findings\" field. Close each citation, finding, "
+        "the array and the outer object once. Include each requested ID, then put "
+        + GOAL_COMPLETE + " on its own line. Omit prefaces, code fences and afterwords."
+    )
+
+
+def _contains_literal(text, literal, start, end):
+    expression = r"(?<!\w)" + re.escape(literal) + r"(?!\w)"
+    return any(start <= len(text[:match.start()].encode()) and len(text[:match.end()].encode()) <= end
+               for match in re.finditer(expression, text))
+
+
 def finding_completion(response, policy):
     """Parse an end marker for a worker whose report will also be checked locally."""
     result = worker_completion(response)
@@ -144,9 +209,7 @@ def finding_completion(response, policy):
     return visible[:note.start()].rstrip() if note else None
 
 
-def _report(response, policy=None):
-    from wairu.sessions.response_schema import _json
-
+def _report_payload(response, policy):
     text = finding_completion(response, policy)
     if text is None or len(text.encode()) > MAX_REPORT_BYTES:
         return None
@@ -159,6 +222,15 @@ def _report(response, policy=None):
         # A plain JSON object must occupy the final paragraph in full. The
         # verified projection never carries forward the preceding prose.
         text = text.rsplit("\n\n", 1)[-1].strip()
+    return text
+
+
+def _report(response, policy=None):
+    from wairu.sessions.response_schema import _json
+
+    text = _report_payload(response, policy)
+    if text is None:
+        return None
     try:
         value = _json(text)
     except (ValueError, RecursionError):
@@ -322,11 +394,7 @@ def _binding(source_type, finding, check, ranges, available):
                 "read_receipts": read_ids, "quote_sha256": quote.content_sha256, "line_byte_offset": quote.start}
     if "literal" in check:
         literal = check["literal"]
-        expression = r"(?<!\w)" + re.escape(literal) + r"(?!\w)"
-        if finding.get("value") != literal or not any(
-            quote.start <= len(text[:m.start()].encode()) and len(text[:m.end()].encode()) <= quote.end
-            for m in re.finditer(expression, text)
-        ):
+        if finding.get("value") != literal or not _contains_literal(text, literal, quote.start, quote.end):
             return {**accepted, "issue": "literal_not_verified"}
         accepted["value"] = literal
     elif "expected_value" in check:

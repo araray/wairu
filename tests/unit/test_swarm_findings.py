@@ -16,8 +16,10 @@ from wairu.sessions.swarm_findings import (
     finding_completion,
     finding_counts,
     finding_prompt,
+    finding_repair_guidance,
     finding_summary,
     findings_pass,
+    literal_repair_guidance,
     valid_finding_report,
     validate_member_findings,
 )
@@ -68,6 +70,35 @@ def test_finding_prompt_preserves_the_admitted_value_whitespace():
     indented = {**_POLICY, "checks": [{**_POLICY["checks"][0], "literal": "    100"}]}
     assert 'Omit leading and trailing whitespace in "value".' not in finding_prompt(indented, _RANGES)
     assert "    100" not in finding_prompt(indented, _RANGES)
+
+
+def test_literal_repair_supplies_only_a_value_inside_the_verified_source_span():
+    from semantiscan.indexing.passages import SourcePassage
+
+    quote = "limit = 100"
+    text = f"é {quote}"
+    finding = {"id": "limit", "claim": _INJECTED, "value": quote,
+               "citation": {"range": 2, "line": 40, "quote": quote}}
+    receipts = ["confirmed-read"]
+    failed = _binding(SourcePassage, finding, _POLICY["checks"][0], _RANGES, {(2, 40): (receipts, text)})
+    assert failed["issue"] == "literal_not_verified"
+    source = {"range": 2, "line": 40, "text": text, "read_receipts": receipts}
+    review = {**_review([failed]), "excerpts": [source]}
+    guidance = literal_repair_guidance(_POLICY, review)
+    assert '{"id":"limit","line":40,"range":2,"value":"100"}' in guidance
+    assert _INJECTED not in guidance and quote not in guidance
+    assert not literal_repair_guidance(_POLICY, {**review, "excerpts": [{**source, "text": text + "0"}]})
+    assert not literal_repair_guidance(_POLICY, {**review, "excerpts": [{**source, "read_receipts": ["other"]}]})
+    assert not literal_repair_guidance(_POLICY, _review([failed]))
+
+
+def test_malformed_report_repair_locates_the_error_without_repeating_model_text():
+    review = _review([{"id": "limit", "issue": "invalid_report"}])
+    response = f'{{"findings":[{{"claim":"{_INJECTED}"}}}}]}}\nGOAL_COMPLETE'
+    assert _report(response, _POLICY) is None
+    guidance = finding_repair_guidance(_POLICY, review, response)
+    assert "JSON parser stopped at line 1, column" in guidance
+    assert _INJECTED not in guidance and "100" not in guidance
 
 
 @pytest.mark.parametrize("fenced", [False, True])

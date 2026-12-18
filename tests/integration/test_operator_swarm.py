@@ -2621,7 +2621,7 @@ main()
 @pytest.mark.parametrize("mode", [
     "reject-inaccurate", "recover-correction", "budget-exhausted", "prose-envelope",
     "reject-expected-value", "recover-expected-value", "resume-settled-expected-value",
-    "resume-settled-cut-expected-value", "resume-settled-budget-expected-value",
+    "resume-settled-cut-expected-value", "resume-settled-budget-expected-value", "resume-settled-cut-literal",
 ])
 def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, monkeypatch):
     from benchmarks import replacement
@@ -2631,7 +2631,7 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
     pytest.importorskip("semantiscan.indexing.passages")
     recover = not mode.startswith("reject-")
     settled = mode.startswith("resume-settled-")
-    repair_cut = mode == "resume-settled-cut-expected-value"
+    repair_cut = mode.startswith("resume-settled-cut-")
     initial_cut = recover and not settled
     guarded = mode in {"budget-exhausted", "resume-settled-budget-expected-value"}
     prose = mode == "prose-envelope"
@@ -2697,6 +2697,8 @@ def test_operator_swarm_checks_report_against_confirmed_reads(tmp_path, mode, mo
                 assert "outside the required ranges" not in query and "replacement source" not in query
                 if computed:
                     assert "Recompute each mismatched value" in query and not re.search(r"\b108\b", query)
+                else:
+                    assert 'Verified literal corrections: [{"id":"default","line":1,"range":1,"value":"100"}]' in query
                 result = [finding("default", correct_value, 1, 1, ', 100)'), ceiling,
                           finding("digest", "verify_digests=False", 2, 2, "verify_digests=False")]
             report = json.dumps({"findings": result})
