@@ -3811,6 +3811,7 @@ class LocalSwarm:
                     peer_effects=guarded_peers, wake_inputs=guarded_wake,
                     task_board=task_board,
                     checkout=(checkouts or {}).get(ordinal),
+                    pin_goal_candidate=receipt.goal_at is not None,
                     tower_context=worker_context(tower_plan, ordinal),
                     capture=None if ordinal in memories else self.worker_capture,
                     owner_memory=memories.get(ordinal),

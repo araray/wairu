@@ -160,6 +160,7 @@ class RecordedWorker:
     engine: dict | None = None
     workflow_review_file: dict | None = None
     workflow_stream_idle_seconds: float | None = None
+    pin_goal_candidate: bool = False
     required_edit_retry_turns: int = 0
     required_edit_read_limit_turns: int = 0
     required_edit_count_uncapped_turns: bool = False
@@ -720,6 +721,12 @@ class RecordedWorkerTurn(CodingReceipts):
             if binding := self.feedback_session_binding(body["step"]):
                 if any(body["completion"].get(field) != binding[field] for field in ("session", "store")):
                     raise ValueError("Worker feedback must reuse the settled session pin")
+            if "goal_candidate_checkpoint" in body:
+                worktree = self.opened.get("worker", {}).get("worktree")
+                checkpoint = body["goal_candidate_checkpoint"]
+                if (not worktree or not self.worker.guarded or not _valid_checkpoint(checkpoint)
+                        or checkpoint["head"] != worktree.get("checkpoint", {}).get("head", worktree["base"])):
+                    raise ValueError("Invalid saved goal candidate checkpoint")
             if body.get("worker_synthesis") != self.synthesis_phase(body["step"]):
                 raise ValueError("The request differs from the saved worker synthesis boundary")
             if "feedback_guidance_bytes" in body:
@@ -1555,6 +1562,10 @@ class RecordedWorkerTurn(CodingReceipts):
             cutoff.admit()
         if kind == "attempt.started":
             body["worker_generation"] = self.worker.generation
+            if self.worker.pin_goal_candidate and (checkout := self.worker.checkout) is not None:
+                body["goal_candidate_checkpoint"] = await asyncio.to_thread(
+                    checkout.worktrees.worker_checkpoint, checkout.binding,
+                )
             if phase := self.synthesis_phase(body["step"]):
                 body["worker_synthesis"] = phase
         if self.worker.engine is not None:

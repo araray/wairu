@@ -566,7 +566,7 @@ class SwarmReceipts(JournalWriter):
         from wairu.sessions.swarm_saved_answers import retain_saved_worker_answers
 
         self.tail, self.generation = roster["through_seq"], roster["generation"]
-        if open_sessions is not None and (is_foreground_swarm_effect(effect) or "workflow" in effect):
+        if open_sessions is not None and (is_foreground_swarm_effect(effect) or {"workflow", "goal"}.intersection(effect)):
             if await retain_saved_worker_answers(self, roster, open_sessions=open_sessions, parent_effect=effect):
                 roster = await asyncio.to_thread(read_swarm, self.journal, self.workspace, self.id, reconcile_stops=True)
         members = [member for member in roster["members"] if member.get("retained_completion")]

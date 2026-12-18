@@ -93,13 +93,16 @@ class ForegroundGoalDriver:
         from llmcore.exceptions import LLMCoreError
 
         from wairu.cli.main import _load_toml_config
+        from wairu.sessions.coding_archive import session_store_client
         from wairu.sessions.goal_runner import goal_model_client, run_verified_goal
 
         try:
             config = await asyncio.to_thread(_load_toml_config, self.config_path)
             result = await run_verified_goal(
                 partial(goal_model_client, self.config_path), self.journal, self.workspace, self.session, at,
-                config=config, local_idle=self.local_idle, submission=submission, worker_capture=self.worker_capture, **request,
+                config=config, local_idle=self.local_idle, submission=submission, worker_capture=self.worker_capture,
+                open_sessions=partial(session_store_client, self.config_path),
+                **request,
             )
             settled = result["goal"]
             self.view = {**self.view, "state": result["outcome"],

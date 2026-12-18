@@ -13,6 +13,7 @@ from wairu.plugins.swarm import LocalSwarm
 from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_pool import checked_destination
 from wairu.sessions.coding_receipts import pending_interactive
+from wairu.sessions.goal_candidate_checks import CandidateChanged
 from wairu.sessions.goal_rounds import (
     GoalDeadlineReached,
     deadline_reached,
@@ -111,7 +112,12 @@ async def _runtime(client, journal, workspace, session, assignment, route, budge
                    **({"code_index": index_grant} if index_grant is not None else {})}
 
 
-async def _drive_round(runtime, journal, workspace, session, goal, arguments):
+async def _reconcile_goal_swarm(journal, workspace, session, goal, effect, open_sessions):
+    receipt = SwarmReceipts(journal, workspace, session, effect["batch"], goal_at=goal["at"])
+    return await receipt.reconcile_parent(effect, open_sessions=open_sessions)
+
+
+async def _drive_round(runtime, journal, workspace, session, goal, arguments, open_sessions):
     effect = effect_for(goal)
 
     async def observe():
@@ -133,8 +139,7 @@ async def _drive_round(runtime, journal, workspace, session, goal, arguments):
         outcome = await swarm.run(**arguments, _parent_effect=effect, _goal_at=goal["at"],
                                   **fresh)
     else:
-        receipt = SwarmReceipts(journal, workspace, session, effect["batch"], goal_at=goal["at"])
-        sealed = await receipt.reconcile_parent(effect)
+        sealed = await _reconcile_goal_swarm(journal, workspace, session, goal, effect, open_sessions)
         if sealed is not None:
             return sealed, None
         roster = await asyncio.to_thread(read_swarm, journal, workspace, effect["batch"], reconcile_stops=True)
@@ -150,14 +155,25 @@ async def _drive_round(runtime, journal, workspace, session, goal, arguments):
     return sealed, None if sealed is not None else outcome.get("error", "Worker result is unconfirmed")
 
 
-def _needs_round_client(journal, workspace, session, goal):
+async def _needs_round_client(journal, workspace, session, goal, open_sessions):
     if goal["execution"]["round"]["state"] == "checking_base":
         return False
     effect = effect_for(goal)
-    admitted, sealed = recorded_swarm_result(journal, workspace, session, effect)
+    admitted, sealed = await asyncio.to_thread(recorded_swarm_result, journal, workspace, session, effect)
     if admitted and sealed is None:
-        roster = read_swarm(journal, workspace, effect["batch"], reconcile_stops=True)
-        return "dispatch_paused_at" not in roster and any(retry_candidate(member) for member in roster["members"])
+        roster = await asyncio.to_thread(read_swarm, journal, workspace, effect["batch"], reconcile_stops=True)
+        if "dispatch_paused_at" in roster:
+            return False
+        if open_sessions is not None and roster["state"] == "open":
+            from wairu.sessions.swarm_saved_answers import saved_worker_candidates
+
+            receipt = SwarmReceipts(journal, workspace, session, effect["batch"], goal_at=goal["at"])
+            receipt.generation = roster["generation"]
+            _, candidates = await asyncio.to_thread(saved_worker_candidates, receipt, roster, effect)
+            if candidates:
+                # Admit the queued request before adopting its existing reply.
+                return False
+        return any(retry_candidate(member) for member in roster["members"])
     return not admitted
 
 
@@ -194,7 +210,7 @@ async def _open_goal_runtime(scope, client_factory, lease, goal, route, budget, 
 
 async def run_verified_goal(client_factory, journal, workspace, session, at, *, limit, route, budget, config,
                             local_idle=None, verify_rounds=False, fresh_rounds=False, deadline_seconds=None,
-                            submission=None, worker_capture=None):
+                            submission=None, worker_capture=None, open_sessions=None):
     """Run an explicit operator invocation under the per-session goal coordinator lease."""
     if submission is not None and (submission.at != at or submission.options != {
         "limit": limit, "route": route, "budget": budget, "verify_rounds": verify_rounds,
@@ -245,8 +261,8 @@ async def run_verified_goal(client_factory, journal, workspace, session, at, *, 
                         if execution and execution["round"]["state"] in {"pending", "checking_base"}:
                             authority = execution["authority"]
                             # Validate a queued dispatch before consuming its operator request.
-                            if submission is not None and await asyncio.to_thread(
-                                _needs_round_client, journal, workspace, session, goal,
+                            if submission is not None and await _needs_round_client(
+                                journal, workspace, session, goal, open_sessions,
                             ):
                                 _, authority = await runtime()
                         else:
@@ -278,7 +294,10 @@ async def run_verified_goal(client_factory, journal, workspace, session, at, *, 
                             return {"goal": goal, "outcome": outcome}
                         at = goal["at"]
                         continue
-                    sealed, error = await _drive_round(runtime, journal, workspace, session, goal, arguments)
+                    sealed, error = await _drive_round(runtime, journal, workspace, session, goal, arguments, open_sessions)
+                except CandidateChanged as exc:
+                    status = await asyncio.to_thread(read_verified_goal, journal, workspace, session)
+                    return {"goal": status, "outcome": "pending", "reason": str(exc)}
                 except GoalDeadlineReached:
                     return await record_expiry()
                 except GoalConversationBusy:

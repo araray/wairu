@@ -16,6 +16,8 @@ from wairu.sessions.coding_archive import (
     saved_completion_spend,
 )
 from wairu.sessions.coding_receipts import history_receipt
+from wairu.sessions.goal_candidate_checks import CandidateChanged
+from wairu.sessions.goal_rounds import GoalDeadlineReached
 from wairu.sessions.journal import JournalConflict
 from wairu.sessions.recorded_answer import recorded_answer_attempt, saved_terminal_answer
 from wairu.sessions.spending import BudgetLedger
@@ -46,6 +48,7 @@ from wairu.sessions.swarm_worktrees import WorkerCheckout, count_worktree_writes
 from wairu.sessions.turn_cancellation import cancellation_requested_in
 from wairu.sessions.turn_usage import capture_model_usage
 from wairu.sessions.usage import UsageRoute, UsageTally, estimate_usage_cost
+from wairu.sessions.verified_goals import GoalRevisionChanged
 from wairu.sessions.worktrees import Worktrees
 
 logger = logging.getLogger(__name__)
@@ -55,21 +58,28 @@ class _UnfinishedReply(ValueError):
     """A saved assistant needs another turn or an owner decision."""
 
 
-def _eligible_attempt(turn):
+def _eligible_attempt(turn, parent_effect):
     worker = turn.worker
     if (worker.engine is not None or not worker.guarded
-            or (worker.checkout and (not worker.draft_check or worker.owner_memory))
+            or (worker.checkout and worker.owner_memory)
             or turn.review_invalidation or turn.response_schema or turn.context_retry
             or turn.effects.keys() - turn.results.keys()
             or (turn.closed and (turn.closed.get("tool_stop") or turn.closed.get("output_truncated")))):
         return None
     attempt = recorded_answer_attempt(turn, category="swarm-turn", allow_closed=True)
-    if attempt and attempt["completion"].get("tool_stream") and attempt["completion"].get("spend"):
-        return attempt
-    return None
+    if not attempt or not attempt["completion"].get("tool_stream") or not attempt["completion"].get("spend"):
+        return None
+    if worker.checkout and not worker.draft_check and not _goal_checkpoint(attempt, parent_effect):
+        return None
+    return attempt
 
 
-def _candidates(receipt, roster, parent_effect):
+def _goal_checkpoint(attempt, parent_effect):
+    return attempt.get("goal_candidate_checkpoint") if parent_effect and "goal" in parent_effect else None
+
+
+def saved_worker_candidates(receipt, roster, parent_effect):
+    """Find attempts that may have a saved answer, without adopting it."""
     pending = {member["ordinal"]: member["stream_origin"] for member in roster["members"]
                if member["state"] == "started" and member.get("generation", 1) == receipt.generation
                and "stop_requested_at" not in member and not member.get("retained_completion")}
@@ -82,7 +92,8 @@ def _candidates(receipt, roster, parent_effect):
         if parent_effect is not None:
             if manifest.get("parent_effect") != parent_effect:
                 raise JournalConflict("The saved workers do not belong to the recorded parent effect")
-            require_parent_effect(db, receipt, parent_effect, opened=manifest if "workflow" in parent_effect else None)
+            opening = manifest if {"workflow", "goal"}.intersection(parent_effect) else None
+            require_parent_effect(db, receipt, parent_effect, opened=opening)
         for ordinal, origin, iteration, _, _, worker in swarm_worker_turns(
             receipt.journal, db, receipt, manifest, starts, None, {},
         ):
@@ -93,7 +104,7 @@ def _candidates(receipt, roster, parent_effect):
                 grouped[ordinal].append(turn)
     candidates = [turns for turns in grouped.values()
                   if all(turn.iteration == i for i, turn in enumerate(turns))
-                  and all(turn.closed for turn in turns[:-1]) and _eligible_attempt(turns[-1])]
+                  and all(turn.closed for turn in turns[:-1]) and _eligible_attempt(turns[-1], parent_effect)]
     return manifest, candidates
 
 
@@ -106,14 +117,15 @@ def _append_turn(receipt, db, turn, kind, key, body):
     turn.tail = sequence
 
 
-def _retain(receipt, manifest, turns, reply, session, step_body, result, checkout, parent_effect):
+def _retain(receipt, manifest, turns, reply, session, step_body, result, checkout, parent_effect, goal_checkpoint):
     lease = checkout.worktrees.coordinator.claim(wait_seconds=10) if checkout else nullcontext()
     with lease, receipt.journal.write_receipts() as db:
         batch = db.execute("SELECT tail FROM streams WHERE id=?", (receipt.id,)).fetchone()
         if batch is None or batch["tail"] != receipt.tail:
             raise JournalConflict("The reviewed roster has changed")
         if parent_effect is not None:
-            require_parent_effect(db, receipt, parent_effect, opened=manifest if "workflow" in parent_effect else None)
+            opening = manifest if {"workflow", "goal"}.intersection(parent_effect) else None
+            require_parent_effect(db, receipt, parent_effect, opened=opening)
         ensure_dispatch_control(db)
         if dispatch_hold_in(db, receipt.id) is not None:
             raise JournalConflict("The Swarm dispatch hold changed before reply settlement")
@@ -127,6 +139,8 @@ def _retain(receipt, manifest, turns, reply, session, step_body, result, checkou
         worker.require_current(db, publishing_saved_reply=True)
         if turn.cancellation_enabled and cancellation_requested_in(db, turn.workspace, turn.id):
             raise _UnfinishedReply("The worker has a pending cancellation")
+        if goal_checkpoint:
+            _require_goal_checkpoint(checkout, goal_checkpoint)
         step, spend = step_body["step"], step_body["spend"]
         pin, answer = step_body["worker_output_session"]["session"], step_body["text"]
         if settled := turn.steps.get(step):
@@ -150,7 +164,16 @@ def _retain(receipt, manifest, turns, reply, session, step_body, result, checkou
         if worker.steering and not close_idle_inbox_in(db, worker.batch, worker.member, worker.generation):
             raise _UnfinishedReply("The worker has a newer queued instruction")
         if checkout:
-            _retain_checked_edit(db, receipt, manifest, worker, checkout, result)
+            if not result.transcript:
+                raise _UnfinishedReply("The writer has no settled transcript")
+            result.worktree_writes = count_worktree_writes(
+                receipt.journal, worker.workspace, worker.parent, worker.batch,
+                worker.member, worker.origin, checkout.binding["assignment"],
+            )
+            if goal_checkpoint:
+                result.worktree_checkpoint = goal_checkpoint
+            else:
+                _retain_checked_edit(db, receipt, manifest, worker, checkout, result)
         close = {"response": answer, "output_pin": pin}
         if (reached := turn.tool_round_limit_reached) is not None:
             close["tool_round_limit_reached"] = reached
@@ -175,12 +198,6 @@ def _retain(receipt, manifest, turns, reply, session, step_body, result, checkou
 
 
 def _retain_checked_edit(db, receipt, manifest, worker, checkout, result):
-    if not result.transcript:
-        raise _UnfinishedReply("The checked writer has no settled transcript")
-    result.worktree_writes = count_worktree_writes(
-        receipt.journal, worker.workspace, worker.parent, worker.batch,
-        worker.member, worker.origin, checkout.binding["assignment"],
-    )
     if not result.worktree_writes:
         raise _UnfinishedReply("The checked writer has no recorded edit")
     if paths := assigned_required_paths(manifest, worker.member):
@@ -192,19 +209,33 @@ def _retain_checked_edit(db, receipt, manifest, worker, checkout, result):
     )
 
 
+def _require_goal_checkpoint(checkout, checkpoint):
+    try:
+        if checkout.worktrees.worker_checkpoint(checkout.binding) == checkpoint:
+            return
+    except (OSError, ValueError) as exc:
+        raise CandidateChanged("The goal worktree differs from the saved request") from exc
+    raise CandidateChanged("The goal worktree differs from the saved request")
+
+
 async def _retain_candidate(client, receipt, manifest, turns, parent_effect):
     from wairu.subagents import SubagentResult
 
     turn = turns[-1]
     worker = turn.worker
-    attempt = _eligible_attempt(turn)
+    attempt = _eligible_attempt(turn, parent_effect)
     binding = attempt["completion"]
     key = binding["key"]
     checkout = None
+    goal_checkpoint = None
     if worker.checkout:
         worktrees = await asyncio.to_thread(Worktrees, receipt.journal, Path(worker.workspace))
         checkout = WorkerCheckout(worktrees, worker.checkout.binding)
-        await asyncio.to_thread(verified_checkpoint, checkout, receipt, worker.member, worker.origin, worker.draft_check)
+        goal_checkpoint = _goal_checkpoint(attempt, parent_effect)
+        if goal_checkpoint:
+            await asyncio.to_thread(_require_goal_checkpoint, checkout, goal_checkpoint)
+        else:
+            await asyncio.to_thread(verified_checkpoint, checkout, receipt, worker.member, worker.origin, worker.draft_check)
 
     def verified_spend(saved_reply):
         return saved_completion_spend(saved_reply, key, turn, pool=turn.pool, route=worker.route)
@@ -262,7 +293,9 @@ async def _retain_candidate(client, receipt, manifest, turns, parent_effect):
             )
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.debug("No closed worker history (%s)", type(exc).__name__)
-    await receipt.journal.run_write(_retain, receipt, manifest, turns, reply, session, body, result, checkout, parent_effect)
+    await receipt.journal.run_write(
+        _retain, receipt, manifest, turns, reply, session, body, result, checkout, parent_effect, goal_checkpoint,
+    )
     return True
 
 
@@ -275,7 +308,7 @@ async def retain_saved_worker_answers(receipt, roster, *, open_sessions, parent_
             or getattr(LLMCore, "supports_optional_default_provider", False) is not True
             or getattr(LLMCore, "supports_scoped_provider_startup", False) is not True):
         return False
-    manifest, candidates = await asyncio.to_thread(_candidates, receipt, roster, parent_effect)
+    manifest, candidates = await asyncio.to_thread(saved_worker_candidates, receipt, roster, parent_effect)
     if not candidates:
         return False
     retained = False
@@ -285,6 +318,8 @@ async def retain_saved_worker_answers(receipt, roster, *, open_sessions, parent_
                 try:
                     with turns[-1].claim():
                         retained |= await _retain_candidate(sessions, receipt, manifest, turns, parent_effect)
+                except (CandidateChanged, GoalDeadlineReached, GoalRevisionChanged):
+                    raise
                 except (ValueError, StopBeforeDispatch) as exc:
                     logger.debug("Saved worker reply remains pending (%s)", type(exc).__name__)
     except (LLMCoreError, OSError) as exc:
