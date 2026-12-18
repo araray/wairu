@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import select
 import socket
 import sqlite3
 import sys
@@ -109,16 +110,15 @@ async def pause_before_wake(self, request, **kwargs):
     return await finish_wake(self, request, **kwargs)
 
 async def pause_leaf_reply(self, session, pin):
-    if cut in {'charged-leaf', 'charged-leaf-stopped'} and any(
-        msg.role == 'tool' and msg.tool_call_id == 'read-leaf' for msg in session.messages
-    ):
+    if any(msg.role == 'tool' and msg.tool_call_id == 'read-leaf' for msg in session.messages):
         await stop_after_receipt()
     return await save_session(self, session, pin)
 
 SwarmReceipts.record = pause
 RecordedWorkerTurn.add = pause_request
 LocalSwarm._complete_tree_wake = pause_before_wake
-SessionManager.save_session_if_input = pause_leaf_reply
+if cut in {'charged-leaf', 'charged-leaf-stopped'}:
+    SessionManager.save_session_if_input = pause_leaf_reply
 main()
 """
 
@@ -572,12 +572,14 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             while not ((workspace / "nested-cut-recorded").exists()
                        or (cut in {"sent", "stop"} and script.leaf_entered.is_set())):
                 assert peer.process.poll() is None and time.monotonic() < deadline, script.failures
-                time.sleep(.025)
+                if select.select([peer.output], [], [], .025)[0]:
+                    peer.read("the nested review cut")
             nested, *intermediate, root = journal.streams(str(workspace), "swarm")
             assert len(intermediate) == (depth or 1) - 1
             while read_swarm(journal, str(workspace), root["id"])["members"][1]["state"] != "completed":
                 assert peer.process.poll() is None and time.monotonic() < deadline
-                time.sleep(.025)
+                if select.select([peer.output], [], [], .025)[0]:
+                    peer.read("the completed sibling")
             if cut == "sealed":
                 from wairu.sessions.tasks import ConversationTasks
 
