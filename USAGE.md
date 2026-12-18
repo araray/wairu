@@ -4430,6 +4430,11 @@ worker's current stream. The new assignment keeps its file scope, verifier
 profile and target. Repeating the same request at that path returns the
 same assignment.
 
+If the saved check reports an unconfirmed test exit from a shell
+pipeline, recover the draft with an explicit replacement profile. Set the
+profile to run the test command directly or use Bash pipefail, then verify
+the recovered commit.
+
 Pass the returned `worktree.assignment` to `wairu swarm run --worktree
 1=ASSIGNMENT_ID`. The fresh writer gets the saved verifier result in its
 opening context. The verifier runs after new edits. For an already passing

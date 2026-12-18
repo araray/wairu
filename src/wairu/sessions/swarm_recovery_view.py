@@ -321,17 +321,23 @@ def _checked_draft_recovery(journal, workspace, batch, member, worker):
     if draft["member_result"] != "failed" or draft["stream_origin"] != member.get("stream_origin"):
         return None
     check = draft["check"]
+    pipeline = check.get("test_pipeline_runner")
     command = f"wairu swarm recover-draft {shlex.quote(batch)} {member['ordinal']} --run {shlex.quote(check['run'])}"
     worker["checked_draft"] = {
         "run": check["run"], "state": check["state"], "generation": draft["generation"],
         "edit_receipt": draft["edit_receipt"], "inspect": command + " --output",
+        **({"test_pipeline_runner": pipeline} if pipeline else {}),
     }
     if worker["action"] is None:
         worker["action"] = "recover_draft"
         reason = ("The saved phase reached its context limit." if worker.get("inspect_context") else worker["reason"])
-        worker["reason"] = reason + " Recover the checked draft without rerunning the writer."
+        worker["reason"] = reason + (" Recover the draft with a profile that preserves the test runner's exit."
+                                     if pipeline else " Recover the checked draft without rerunning the writer.")
+    destination = " --worktree <path>"
+    if pipeline:
+        destination += " --verifier-profile <profile>"
     return {"action": "recover_draft", "members": [member["ordinal"]], "retry_unknown": False,
-            "command": command + " --worktree <path>"}
+            "command": command + destination}
 
 
 def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conversation: str | None = None) -> dict:

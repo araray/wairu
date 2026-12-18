@@ -4,7 +4,7 @@ from uuid import UUID, uuid5
 
 from wairu.sessions.journal import JournalWriter, journal_elapsed_us
 from wairu.sessions.tool_inventory_receipts import _event_body
-from wairu.sessions.worktree_verifiers import counter_evidence, verifier_conflict_evidence
+from wairu.sessions.worktree_verifiers import counter_evidence, verifier_test_evidence
 
 GOAL_CHECK_CATEGORY = "goal-candidate-checks"
 
@@ -85,7 +85,7 @@ def _check_activity_in(db, writer, expected, settled, *, before_event=None):
         elif row["kind"] == "candidate.check.finished" and name in starts:
             elapsed = journal_elapsed_us(starts[name], row["at"])
             checks[name] = {"name": name, "state": body["state"], "seq": row["seq"], **counter_evidence(body),
-                            **verifier_conflict_evidence(body),
+                            **verifier_test_evidence(body),
                             "started_at": starts[name], "finished_at": row["at"],
                             **({"elapsed_us": elapsed} if elapsed is not None else {})}
     if settled:
@@ -93,6 +93,7 @@ def _check_activity_in(db, writer, expected, settled, *, before_event=None):
                 and check["seq"] == receipt.get("seq") and check["state"] == receipt["state"]]
     if before_event is None:
         for check in checks.values():
-            if check["state"] == "unconfirmed" and check_lease(writer, check["name"]).claimed():
+            if (check["state"] == "unconfirmed" and "finished_at" not in check
+                    and check_lease(writer, check["name"]).claimed()):
                 check["state"] = "running"
     return list(checks.values())

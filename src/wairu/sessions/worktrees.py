@@ -66,10 +66,12 @@ from wairu.sessions.worktree_verifiers import (
     profile_rounds,
     round_summary,
     run_verifier_command,
+    unconfirmed_verifier_pipeline,
     validate_profile,
     verifier_diagnostic_preview,
     verifier_environment,
     verifier_exit_outcome,
+    verifier_test_evidence,
     verifier_runs,
 )
 
@@ -103,7 +105,8 @@ def _valid_recovered_draft(provenance):
             and provenance["stream_origin"] <= provenance["generation"]
             and all(isinstance(value := provenance[key], str) and _OID.fullmatch(value) for key in commits)
             and isinstance(digest := provenance["evidence_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", digest)
-            and isinstance(provenance["state"], str) and provenance["state"] in {"passed", *VERIFIER_FAILURE_STATES}
+            and isinstance(provenance["state"], str)
+            and provenance["state"] in {"passed", "unconfirmed", *VERIFIER_FAILURE_STATES}
             and isinstance(provenance["check"], str) and bool(provenance["check"]))
 
 
@@ -612,9 +615,12 @@ class Worktrees:
         """Provision a clean assignment from a retained draft with a settled check."""
         if not _valid_recovered_draft(provenance) or path.is_symlink():
             raise ValueError("Choose an unused worktree directory and a valid checked draft")
+        needs_replacement = provenance["state"] == "unconfirmed"
+        if needs_replacement and verification_profile is None:
+            raise ValueError("Use a replacement verifier profile that preserves the test runner's exit")
         if verification_profile is not None:
-            if provenance["state"] != "timed_out":
-                raise ValueError("A replacement verifier profile requires a timed-out draft check")
+            if provenance["state"] != "timed_out" and not needs_replacement:
+                raise ValueError("A replacement verifier profile requires a timeout or an unconfirmed test exit")
             validate_profile(verification_profile)
             if not profile_has_draft_check(verification_profile, provenance["check"]):
                 raise ValueError("The replacement profile must include the original draft check")
@@ -629,6 +635,15 @@ class Worktrees:
                       if key in source}
             if not profile_has_draft_check(policy.get("verification_profile"), provenance["check"]):
                 raise ValueError("The source verifier is not in the original assignment's pinned profile")
+            if needs_replacement:
+                from wairu.sessions.swarm_draft_recovery import recovered_draft_feedback_in
+
+                if verification_profile["sha256"] == policy["verification_profile"]["sha256"]:
+                    raise ValueError("Use a different verifier profile that preserves the test runner's exit")
+                with self.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    if not unconfirmed_verifier_pipeline(recovered_draft_feedback_in(db, self.journal, provenance)):
+                        raise ValueError("The selected draft has no settled test pipeline result")
             if verification_profile is not None:
                 policy["verification_profile"] = verification_profile
             base = provenance["draft_commit"]
@@ -1034,7 +1049,8 @@ class Worktrees:
             else:
                 latest = {tuple(run["argv"]): run for run in verifier_runs(events).values()
                           if (run["base"], run["head"]) == (base, head)}
-                checks = [{key: run[key] for key in ("run", "state", "seq") if key in run}
+                checks = [{**{key: run[key] for key in ("run", "state", "seq") if key in run},
+                           **verifier_test_evidence(run)}
                           for run in latest.values()]
                 passing = [check["seq"] for check in checks if check["state"] == "passed"]
                 if passing:
@@ -1210,8 +1226,8 @@ class Worktrees:
                 preserved = unchanged()
             except ValueError:
                 preserved = False
-            verdict = verifier_exit_outcome(result, test_summaries=test_summaries)
-            if not preserved and verdict["state"] in {"passed", "inconsistent"}:
+            verdict = verifier_exit_outcome(result, test_summaries=test_summaries, argv=argv)
+            if not preserved and result["returncode"] == 0 and not result["timed_out"]:
                 verdict = {"state": "snapshot_changed"}
             result.update(verdict)
             result["diagnostic_preview"] = verifier_diagnostic_preview(

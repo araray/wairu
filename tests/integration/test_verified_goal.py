@@ -75,6 +75,18 @@ def candidate(plan_host, request):
             'assert passed or state.read_text() == "missing",',
             'if not passed and state.read_text() != "missing":\n' + summary + '    print("AssertionError:",',
         ).rstrip() + ', file=sys.stderr)\n')
+    if mode == "pipeline":
+        from shutil import which
+
+        if os.name != "posix" or not all(which(binary) for binary in ("sh", "tee", "tail")):
+            pytest.skip("requires a POSIX test pipeline")
+        (workspace / "check.py").write_text(
+            "import unittest\nfrom pathlib import Path\n"
+            "class GoalTest(unittest.TestCase):\n"
+            "    def test_candidate(self):\n"
+            f"        with Path({str(workspace.parent / 'entered')!r}).open('a') as log: print('checked', file=log)\n"
+            "        self.assertEqual(Path('answer.py').read_text(), 'value = 2\\n')\n"
+        )
     tracked = ["answer.py", "check.py"]
     if mode == "compaction":
         (workspace / "answer.py").write_text("value = 1\n# candidate note\n")
@@ -90,6 +102,11 @@ def candidate(plan_host, request):
         ("syntax", [sys.executable, "-c", "compile(open('answer.py').read(), 'answer.py', 'exec')"]),
         ("behavior", [sys.executable, "check.py", str(state), str(entered)]),
     ]
+    if mode == "pipeline":
+        from shlex import quote
+
+        script = f"{quote(sys.executable)} -B -m unittest check 2>&1 | tee result.log | tail -n 1"
+        checks[1] = ("behavior", [which("sh"), "-c", script])
     if mode == "independent-check":
         gate = workspace.parent / "smoke-state"
         gate.write_text("pass")
@@ -362,6 +379,46 @@ async def test_structured_plan_criteria_follow_exact_candidate_receipts_and_waiv
         await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
         restored = (await _prompt(connection, session, "/goal status")).field_meta["wairu.dev/goal"]
         assert restored["criterion_status"] == complete["criterion_status"]
+
+
+@pytest.mark.parametrize("candidate", ["pipeline"], indirect=True)
+async def test_goal_blocks_when_a_candidate_pipeline_hides_the_runner_exit(plan_host, candidate):
+    from wairu.sessions.goal_candidate_checks import read_candidate_check
+
+    workspace, connect, model, transport, _, env = plan_host
+    cli, assignment, checkout, _, entered = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "240")
+
+    def answer(body):
+        messages = body["messages"]
+        if not transport.native_feedback(messages, "edit"):
+            return "edit", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 0"}
+        return "Candidate edited. GOAL_COMPLETE"
+
+    model.answer = answer
+    editor = EditorClient(workspace)
+    async with connect(editor) as (connection, _):
+        await _initialize(connection, notices=True)
+        await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+        await _prompt(connection, session,
+                      f"/goal run {goal['at']} --rounds 2 --route deepseek/{transport.MODEL} "
+                      f"--budget {budget['budget_id']} --verify-rounds")
+        await asyncio.wait_for(editor.background_notice.wait(), 60)
+        observed = (await _prompt(connection, session, "/goal status")).field_meta
+    current = observed["wairu.dev/goal"]
+    assert observed["wairu.dev/goalDriver"]["state"] == "blocked"
+    assert current["state"] == "active" and current["execution"]["round"]["ordinal"] == 1
+    round_ = current["execution"]["round"]
+    verification = round_["verification"]
+    assert verification["state"] == round_["blocker"]["code"] == "unconfirmed"
+    _, behavior = verification["checks"]
+    assert behavior["name"] == "behavior" and behavior["test_pipeline_runner"] == "unittest"
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    receipt = read_candidate_check(journal, str(workspace), session, verification["id"], "behavior")
+    assert receipt["returncode"] == 0 and receipt["test_pipeline_runner"] == "unittest"
+    assert receipt["seq"] == behavior["seq"] and entered.read_text().splitlines() == ["checked"]
+    assert (checkout / "answer.py").read_text() == "value = 0\n"
 
 
 @pytest.mark.parametrize("repair_round", [2, 3, None], ids=["repair", "repair-after-unchanged", "unchanged"])

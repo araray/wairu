@@ -23,10 +23,10 @@ from wairu.sessions.worktree_verifiers import (
     collect_verifier_counters,
     counter_evidence,
     run_verifier_command,
-    verifier_conflict_evidence,
     verifier_environment,
     verifier_exit_outcome,
     verifier_output,
+    verifier_test_evidence,
 )
 from wairu.sessions.worktrees import (
     Worktrees,
@@ -207,7 +207,7 @@ async def _run_check(writer, goal, check, context):
             elif not await _inspect(_preserved, checkout, checkpoint["head"], inputs):
                 result["state"] = "snapshot_changed"
             else:
-                result.update(verifier_exit_outcome(result, test_summaries=test_summaries))
+                result.update(verifier_exit_outcome(result, test_summaries=test_summaries, argv=check["argv"]))
                 collect_verifier_counters(result, report)
                 if result["state"] in VERIFIER_EXIT_FAILURES and check.get("goal_feedback") == GOAL_DIAGNOSTICS:
                     diagnostic = {**result}
@@ -292,7 +292,7 @@ async def _verify_checks(journal, workspace, session, goal, context, *, names=No
             with check_lease(writer, name).claim():
                 result, seq = await _run_check(writer, goal, check, context)
         status = result["state"]
-        checks.append({"name": name, "state": status, **verifier_conflict_evidence(result), **counter_evidence(result),
+        checks.append({"name": name, "state": status, **verifier_test_evidence(result), **counter_evidence(result),
                        **({"seq": seq} if seq is not None else {})})
         if status not in {"passed", *VERIFIER_EXIT_FAILURES}:
             return {"id": identifier, **proof, "state": status, "checks": checks}
@@ -310,7 +310,7 @@ def candidate_feedback_in(db, workspace, session, feedback):
     checks = []
     for check in feedback["checks"]:
         projection = {"name": check["name"], "state": check["state"],
-                      **verifier_conflict_evidence(check), **counter_evidence(check)}
+                      **verifier_test_evidence(check), **counter_evidence(check)}
         if check["state"] in VERIFIER_EXIT_FAILURES and "seq" in check:
             row = db.execute("""
                 SELECT events.kind, events.digest, events.body FROM events JOIN streams ON streams.id=events.stream
@@ -321,7 +321,7 @@ def candidate_feedback_in(db, workspace, session, feedback):
                 raise JournalConflict("The previous goal check receipt is unavailable")
             body = _event_body(row, label="goal candidate check")
             if {"name": body.get("name"), "state": body.get("state"),
-                    **verifier_conflict_evidence(body), **counter_evidence(body)} != projection:
+                    **verifier_test_evidence(body), **counter_evidence(body)} != projection:
                 raise JournalConflict("The previous goal check differs from its saved outcome")
             if diagnostics := body.get("worker_feedback"):
                 projection.update(diagnostics=diagnostics, verification=feedback["id"], receipt=check["seq"])

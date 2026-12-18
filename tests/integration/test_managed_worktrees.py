@@ -809,6 +809,59 @@ def test_verifier_profile_handles_masked_test_failure(workspace, tmp_path, test_
     assert (call(*approval_args(aid, base, head, check["seq"])).exit_code != 0) == test_summaries
 
 
+@pytest.mark.parametrize(("mode", "check_state", "shell_exit"), [
+    ("default", "unconfirmed", 0), ("pipefail", "failed", 1), ("exit-only", "passed", 0),
+])
+def test_committed_worktree_check_preserves_the_package_script_pipeline_verdict(
+    workspace, tmp_path, monkeypatch, mode, check_state, shell_exit,
+):
+    from shutil import which
+
+    bash = which("bash")
+    if os.name != "posix" or not bash or not all(which(binary) for binary in ("npm", "node", "tee", "tail")):
+        pytest.skip("requires Bash and the local npm toolchain")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    origin, _ = workspace
+    ledger = tmp_path / "invocations"
+    write_commit(origin, "package.json", json.dumps({"scripts": {"test": "node --test --test-reporter=tap quote.test.cjs"}}))
+    write_commit(origin, "quote.test.cjs", (
+        'const test = require("node:test");\n'
+        'const assert = require("node:assert/strict");\n'
+        'test("checks total", () => {\n'
+        f'  require("node:fs").appendFileSync({json.dumps(str(ledger))}, "verified\\n");\n'
+        '  assert.equal(3 * 7, 22);\n'
+        '});\n'
+    ))
+    native = subprocess.run(["npm", "test", "--silent"], cwd=origin, capture_output=True, text=True, timeout=20)
+    assert native.returncode == 1 and "# fail 1" in native.stdout
+    argv = [bash, "--noprofile", "--norc"]
+    if mode == "pipefail":
+        argv.extend(["-o", "pipefail"])
+    argv.extend(["-c", "npm test --silent 2>&1 | tee verifier.log | tail -n 1"])
+    profile = tmp_path / "checks.toml"
+    profile.write_text(f'version=1\n[[checks]]\nname="tests"\nargv={json.dumps(argv)}\ntimeout_seconds=30\n'
+                       + ("test_summaries=false\n" if mode == "exit-only" else ""))
+    checkout = tmp_path / "candidate"
+    assignment = command("create", checkout, "--target", "main", "--owns", "left.txt", "--verifier-profile", profile)
+    aid, base = assignment["assignment"], assignment["base"]
+    head = write_commit(checkout, "left.txt", "changed\n")
+    args = ("verify-profile", aid, "--base", base, "--head", head)
+    result = call(*args)
+    round_ = json.loads(result.output)
+    [check] = round_["checks"]
+    receipt = command("verification", aid, check["run"])
+    assert (receipt["returncode"], receipt["state"], check["state"]) == (shell_exit, check_state, check_state), receipt
+    assert "# duration_ms" in receipt["stdout"] and "# fail 1" not in receipt["stdout"]
+    if mode == "default":
+        assert check["test_pipeline_runner"] == receipt["test_pipeline_runner"] == "package_test"
+        assert round_["state"] == "unconfirmed"
+    else:
+        assert "test_pipeline_runner" not in receipt
+    assert result.exit_code == (0 if check_state == "passed" else 1)
+    assert (call(*approval_args(aid, base, head, check["seq"])).exit_code == 0) is (check_state == "passed")
+    assert json.loads(call(*args).output) == round_ and ledger.read_text().splitlines() == ["verified", "verified"]
+
+
 @pytest.mark.parametrize("test_summaries", [True, False], ids=("observed", "exit-only"))
 def test_verifier_uses_the_native_output_tail_when_the_summary_is_outside_the_preview(
     workspace, tmp_path, test_summaries,

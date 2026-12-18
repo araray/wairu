@@ -33,10 +33,12 @@ from wairu.sessions.worktree_verifiers import (
     MAX_VERIFIER_TIMEOUT_SECONDS,
     VERIFIER_EXIT_FAILURES,
     VERIFIER_FAILURE_STATES,
+    VERIFIER_TEST_FIELDS,
     bounded_verifier_text,
     failed_verifier_exit,
     format_verifier_counters,
     require_draft_verifier,
+    unconfirmed_verifier_pipeline,
     valid_check_name,
     valid_draft_check_name,
     valid_verifier_conflicts,
@@ -52,7 +54,7 @@ _EDITS = WORKTREE_EDITS | {PATCH_FILES}
 _STATES = VERIFIER_FAILURE_STATES | {"passed", "snapshot_changed", "unavailable", "unconfirmed"}
 _DIAGNOSTIC_FIELDS = {
     "state", "exit_code", "counters", "report_error", "source_excerpts", "checks", "timeout_seconds",
-    "test_summary_conflicts", "additional_diagnostics",
+    "additional_diagnostics", *VERIFIER_TEST_FIELDS,
     *DIAGNOSTIC_STREAM_FIELDS,
 }
 
@@ -75,12 +77,13 @@ def _valid_profile_checks(checks):
     fields = {"name", "state", "exit_code"}
     if any(
         not isinstance(check, dict)
-        or not fields <= check.keys() <= fields | {"counters", "report_error", "test_summary_conflicts"}
+        or not fields <= check.keys() <= fields | {"counters", "report_error", *VERIFIER_TEST_FIELDS}
         or not valid_check_name(check["name"])
-        or not isinstance(check["state"], str) or check["state"] not in _STATES or check["state"] == "unconfirmed"
+        or not isinstance(check["state"], str) or check["state"] not in _STATES
+        or (check["state"] == "unconfirmed" and not unconfirmed_verifier_pipeline(check))
         or (check["exit_code"] is not None and type(check["exit_code"]) is not int)
         or (check["state"] == "passed" and check["exit_code"] != 0)
-        or not _valid_summary_conflicts(check)
+        or not _valid_test_evidence(check)
         or ("counters" in check and not valid_verifier_counters(check["counters"]))
         or ("report_error" in check and (
             check["report_error"] not in ("missing", "invalid")
@@ -96,7 +99,9 @@ def _principal_check(checks):
     return next((check for check in checks if check["state"] != "passed"), checks[-1])
 
 
-def _valid_summary_conflicts(check):
+def _valid_test_evidence(check):
+    if "test_pipeline_runner" in check:
+        return "test_summary_conflicts" not in check and unconfirmed_verifier_pipeline(check)
     if check["state"] == "inconsistent":
         return valid_verifier_conflicts(check["exit_code"], check.get("test_summary_conflicts"))
     return "test_summary_conflicts" not in check
@@ -109,7 +114,7 @@ def _valid_profile_diagnostics(output, selection, names, diagnostic_bytes, sourc
     if not _valid_profile_checks(checks) or [check["name"] for check in checks] != names:
         return False
     principal = _principal_check(checks)
-    fields = ("state", "exit_code", "test_summary_conflicts")
+    fields = ("state", "exit_code", *VERIFIER_TEST_FIELDS)
     if any(output.get(field) != principal.get(field) for field in fields):
         return False
     if source_bytes is not None and (type(source_bytes) is not int or not 0 <= source_bytes <= MAX_DIAGNOSTIC_SOURCE_BYTES):
@@ -220,7 +225,7 @@ def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=Fals
                             admitted.get("diagnostic_source_bytes"),
                         )
                         or (diagnostics["exit_code"] is not None and type(diagnostics["exit_code"]) is not int)
-                        or not _valid_summary_conflicts(diagnostics)
+                        or not _valid_test_evidence(diagnostics)
                         or ("counters" in diagnostics and not valid_verifier_counters(diagnostics["counters"]))
                         or ("timeout_seconds" in diagnostics and (
                             state != "timed_out" or type(diagnostics["timeout_seconds"]) is not int
@@ -267,7 +272,8 @@ def draft_check_activity_in(db, worker, turn, step, source):
         return None
     if type(generation := admission.get("worker_generation")) is int and generation > 0:
         check["generation"] = generation
-        if check["state"] == "unconfirmed" and generation == worker.generation:
+        if (check["state"] == "unconfirmed" and "settled_at" not in check.get("timing", {})
+                and generation == worker.generation):
             verifier = JournalWriter(worker.journal, worker.workspace, turn, _CATEGORY, run_id)
             if verifier.claimed():
                 check["state"] = "running"
@@ -633,7 +639,8 @@ def settled_draft_feedback_in(db, turn, step):
     check = draft_check_at(
         db, turn.worker.workspace, turn.id, step, edits[-1], source, output=True, expected_calls=edits,
     )
-    return check is not None and "diagnostics" in check and check["state"] != "unconfirmed"
+    return (check is not None and "diagnostics" in check
+            and (check["state"] != "unconfirmed" or unconfirmed_verifier_pipeline(check["diagnostics"])))
 
 
 def with_draft_check(turn, step, calls, results, *, historical=False):
@@ -777,14 +784,14 @@ def _run_draft_verifier(manager, head, run, revisions):
         return execute(run)
     # Each command gets a fresh copy of the same retained Git object.
     outputs = [execute(check) for check in run["profile_checks"]]
-    stage_fields = ("state", "exit_code", "counters", "report_error", "test_summary_conflicts")
+    stage_fields = ("state", "exit_code", "counters", "report_error", *VERIFIER_TEST_FIELDS)
     stages = [{"name": check["name"], **{key: result[key] for key in stage_fields if key in result}}
               for check, result in zip(run["profile_checks"], outputs, strict=True)]
     principal = _principal_check(outputs)
     fields = {"state", "exit_code"}
     if principal["state"] == "passed":
         return {**{key: principal[key] for key in fields}, "checks": stages}
-    fields |= {"timeout_seconds", "test_summary_conflicts"}
+    fields |= {"timeout_seconds", *VERIFIER_TEST_FIELDS}
     previews = _profile_diagnostic_streams(outputs, run["profile_checks"], run["diagnostic_bytes"])
     groups = fit_profile_source_excerpts(
         [result.get("source_excerpts", []) for result in outputs], run["diagnostic_source_bytes"],
@@ -832,5 +839,7 @@ def _feedback(source, run_id, head, output, *, base=False):
                 guidance += f" The detailed diagnostic is from {failure['name']}."
     if output.get("source_excerpts") or any(row.get("source_excerpts") for row in output.get("additional_diagnostics", ())):
         guidance += " The numbered source excerpts match the checked file revisions."
+    if output.get("test_pipeline_runner") or any(row.get("test_pipeline_runner") for row in output.get("checks", ())):
+        guidance += " A test pipeline hid the runner's exit. Verification needs a profile that preserves that exit."
     return {"check": source["check"], "run": run_id, "draft_commit": head, **output,
             "guidance": guidance}

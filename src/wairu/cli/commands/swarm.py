@@ -1313,7 +1313,7 @@ def recover_draft(
     output: bool = typer.Option(False, "--output", help="Include the bounded diagnostic saved by the verifier."),
     worktree: Path | None = typer.Option(None, "--worktree", help="Seed a fresh managed assignment at this path."),
     verifier_profile: Path | None = typer.Option(
-        None, "--verifier-profile", help="Pin a replacement profile in the new worktree after a verifier timeout.",
+        None, "--verifier-profile", help="Pin a replacement profile after a verifier timeout or unconfirmed test exit.",
     ),
 ) -> None:
     """Inspect or recover a retained checked edit from a worktree writer."""

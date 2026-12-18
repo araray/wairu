@@ -6367,7 +6367,11 @@ def test_required_paths_focus_a_writer_that_stops_making_progress(tmp_path, case
             assert (checkout / test_path).read_text() == "regression proof\n" and len(script.requests) == 7
 
 
-def test_worktree_recovers_a_timed_out_draft_without_resending_to_the_writer(tmp_path):
+@pytest.mark.parametrize("case", ["timeout", "pipeline"])
+def test_worktree_recovers_a_draft_with_a_replacement_verifier(tmp_path, case):
+    from shlex import quote
+    from shutil import which
+
     from benchmarks import replacement as fixture
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.worktrees import Worktrees
@@ -6375,16 +6379,35 @@ def test_worktree_recovers_a_timed_out_draft_without_resending_to_the_writer(tmp
     origin = tmp_path / "origin"
     origin.mkdir()
     (origin / "source.txt").write_text("original\n")
+    pipeline = case == "pipeline"
+    expected = "unconfirmed" if pipeline else "timed_out"
+    selection = "@all" if pipeline else "acceptance"
+    if pipeline:
+        if os.name != "posix" or not all(which(binary) for binary in ("sh", "tee", "tail")):
+            pytest.skip("requires a POSIX test pipeline")
+        ledger = tmp_path / "checks"
+        (origin / "checked_test.py").write_text(
+            "import unittest\nfrom pathlib import Path\n"
+            "class DraftTest(unittest.TestCase):\n"
+            "    def test_candidate(self):\n"
+            f"        with Path({str(ledger)!r}).open('a') as log: print('checked', file=log)\n"
+            "        self.assertEqual(Path('source.txt').read_text(), 'verified\\n')\n"
+        )
     fixture.git(origin, "init", "-q", "-b", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
     profile = tmp_path / "verifier.toml"
     replacement = tmp_path / "replacement.toml"
-    argv = [sys.executable, "-B", "-c", "import time; from pathlib import Path; time.sleep(2); "
-            "assert Path('source.txt').read_text() == 'verified\\n'"]
-    verifier = f'version=1\n[[checks]]\nname="acceptance"\ntimeout_seconds=1\nargv={json.dumps(argv)}\n'
+    if pipeline:
+        repaired = [sys.executable, "-B", "-m", "unittest", "checked_test"]
+        argv = [which("sh"), "-c", f"{quote(sys.executable)} -B -m unittest checked_test 2>&1 | tee checked.log | tail -n 1"]
+    else:
+        argv = repaired = [sys.executable, "-B", "-c", "import time; from pathlib import Path; time.sleep(2); "
+                           "assert Path('source.txt').read_text() == 'verified\\n'"]
+    definition = 'version=1\n[[checks]]\nname="acceptance"\ntimeout_seconds={timeout}\nargv={argv}\n'
+    verifier = definition.format(timeout=15 if pipeline else 1, argv=json.dumps(argv))
     profile.write_text(verifier)
-    replacement.write_text(verifier.replace("timeout_seconds=1", "timeout_seconds=15"))
+    replacement.write_text(definition.format(timeout=15, argv=json.dumps(repaired)))
 
     class Writer:
         def __init__(self):
@@ -6394,7 +6417,11 @@ def test_worktree_recovers_a_timed_out_draft_without_resending_to_the_writer(tmp
         def answer(self, body):
             messages = body["messages"]
             if edit := fixture.native_feedback(messages, "edit"):
-                assert json.loads(edit[-1][1])["draft_check"]["state"] == "timed_out"
+                check = json.loads(edit[-1][1])["draft_check"]
+                assert check["state"] == expected
+                if pipeline:
+                    assert check["exit_code"] == 0 and check["test_pipeline_runner"] == "unittest"
+                    assert check["checks"][0]["test_pipeline_runner"] == "unittest"
                 return "Wrote the assigned bytes. GOAL_COMPLETE"
             if read := fixture.native_feedback(messages, "read"):
                 return "edit", "patch_file", {
@@ -6411,31 +6438,61 @@ def test_worktree_recovers_a_timed_out_draft_without_resending_to_the_writer(tmp
         with Path(flags[1]).open("a") as config:
             config.write("\n[wairu.subagents]\nmax_iterations_per_child=1\n")
 
-        def run(*args, error=None):
+        def run(*args, error=None, expected_code=0):
             status, expired, out, err = fixture.invoke(cli, [*flags[:2], *args], env, origin, 70)
             assert not expired and not script.failures, (out, err, script.failures)
             if error is not None:
                 assert status == 2 and error in err.decode(), (out, err)
                 return None
-            assert status == 0, (out, err)
+            assert status == expected_code, (out, err)
             return json.loads(out)
 
         original = run("worktree", "create", str(tmp_path / "writer"), "--target", "main",
                        "--owns", "source.txt", "--verifier-profile", str(profile))
-        first = run("swarm", "run", "--task", "Write the verified text.", "--model", f"deepseek:{fixture.MODEL}",
-                    "--worktree", f"1={original['assignment']}", "--require-edit", "1", "--draft-check", "1=acceptance")
+        launch = ("swarm", "run", "--task", "Write the verified text.", "--model", f"deepseek:{fixture.MODEL}",
+                  "--worktree", f"1={original['assignment']}", "--require-edit", "1", "--draft-check", f"1={selection}")
+        if pipeline:
+            cut = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.journal import SessionJournal
+
+original = SessionJournal.append
+
+def append(self, **kwargs):
+    result = original(self, **kwargs)
+    if kwargs['kind'] == 'draft_check.settled':
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return result
+
+SessionJournal.append = append
+main()
+"""
+            status, expired, out, err = fixture.invoke(sys.executable, ["-B", "-c", cut, *flags[:2], *launch], env, origin, 45)
+            assert status == -signal.SIGKILL and not expired and not script.failures, (out, err, script.failures)
+            assert len(script.requests) == 2 and ledger.read_text().splitlines() == ["checked"]
+            [batch] = run("swarm", "list")
+            first = run("swarm", "resume", batch["id"], "--member", "1", "--generation", "1", expected_code=1)
+            assert ledger.read_text().splitlines() == ["checked"]
+        else:
+            first = run(*launch)
         assert first["members"][0]["state"] == "failed"
         requests = len(script.requests)
         advice = run("swarm", "recovery", first["batch_id"], "--member", "1")
-        assert advice["workers"][0]["checked_draft"]["state"] == "timed_out"
+        assert advice["workers"][0]["checked_draft"]["state"] == expected
         assert any(choice["action"] == "recover_draft" and not choice["retry_unknown"] for choice in advice["choices"])
         recover = ("swarm", "recover-draft", first["batch_id"], "1")
         source = run(*recover, "--output")
-        assert source["check"]["state"] == source["diagnostics"]["state"] == "timed_out"
+        assert source["check"]["state"] == source["diagnostics"]["state"] == expected
         assert source["verifier"]["profile_sha256"] == original["verification_profile"]["sha256"]
 
         destination = tmp_path / "recovered"
         recovery = (*recover, "--run", source["check"]["run"], "--worktree", str(destination))
+        if pipeline:
+            run(*recovery, error="Use a replacement verifier profile")
+            run(*recovery, "--verifier-profile", str(profile), error="Use a different verifier profile")
+            assert not destination.exists()
         chosen = run(*recovery, "--verifier-profile", str(replacement))["worktree"]
         assert chosen["base"] == chosen["head"] == source["check"]["draft_commit"]
         assert chosen["review_base"] == chosen["target_head"] == original["base"]
@@ -6443,7 +6500,7 @@ def test_worktree_recovers_a_timed_out_draft_without_resending_to_the_writer(tmp
         assert chosen["owned_paths"] == ["source.txt"]
         assert (destination / "source.txt").read_text() == "verified\n"
         assert run(*recovery, "--verifier-profile", str(replacement))["worktree"] == chosen
-        run(*recovery, error="uses a different verifier")
+        run(*recovery, error="Use a replacement verifier profile" if pipeline else "uses a different verifier")
 
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         manager = Worktrees(journal, origin)
@@ -6457,12 +6514,14 @@ def test_worktree_recovers_a_timed_out_draft_without_resending_to_the_writer(tmp
         [check] = verified["checks"]
         assert check["name"] == "acceptance"
         packet = manager.council_packet(*identity, [check["seq"]], pin=False)
-        assert packet["recovered_draft"]["state"] == "timed_out"
+        assert packet["recovered_draft"]["state"] == expected
         assert packet["recovered_draft"]["run"] == source["check"]["run"]
         assert packet["verifications"][0]["state"] == "passed"
         assert packet["profile_sha256"] == chosen["verification_profile_sha256"]
         assert run(*recover)["check"] == source["check"]
         assert len(script.requests) == requests == 3
+        if pipeline:
+            assert ledger.read_text().splitlines() == ["checked", "checked"]
         assert (origin / "source.txt").read_text() == "original\n"
 
 

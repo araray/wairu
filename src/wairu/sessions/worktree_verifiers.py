@@ -12,7 +12,7 @@ from wairu.plugins.workspace import open_canonical_file, supports_nofollow_reads
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.local_process import run_local_command, shell_output_sink
 from wairu.sessions.required_check import ShellTestPolicy, settled_shell_verdict
-from wairu.sessions.test_output import CapturedTestTails, RUNNER_LABELS, retain_test_observations
+from wairu.sessions.test_output import CapturedTestTails, RUNNER_LABELS, record_test_pipeline_exit, retain_test_observations
 
 PROFILED_WORKTREE_CATEGORY = "worktree-profiled"
 ROUND_STARTED = "worktree.verification_round_started"
@@ -20,6 +20,7 @@ VERIFIER_STARTED = "worktree.verification_started"
 VERIFIER_FINISHED = "worktree.verification_finished"
 VERIFIER_EXIT_FAILURES = frozenset({"failed", "inconsistent"})
 VERIFIER_FAILURE_STATES = VERIFIER_EXIT_FAILURES | {"timed_out"}
+VERIFIER_TEST_FIELDS = ("test_summary_conflicts", "test_pipeline_runner")
 _PROFILE_FILE_LIMIT = 32_768
 _CHECK_NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 ALL_DRAFT_CHECKS = "@all"
@@ -128,12 +129,26 @@ async def run_verifier_command(
     return result
 
 
-def verifier_exit_outcome(result, *, test_summaries=True):
+def _shell_verifier_script(argv):
+    """Recognize a literal Bourne shell command with no admitted pipefail option."""
+    if not argv or Path(argv[0]).name not in ("sh", "dash", "bash"):
+        return None
+    for index, option in enumerate(argv[1:-1], start=1):
+        if re.fullmatch(r"-[elu]*c[elu]*", option):
+            return argv[index + 1]
+        if option not in ("--noprofile", "--norc") and not re.fullmatch(r"-[elu]+", option):
+            break
+    return None
+
+
+def verifier_exit_outcome(result, *, test_summaries=True, argv=()):
+    if test_summaries and (script := _shell_verifier_script(argv)):
+        result = record_test_pipeline_exit(result, {"command": script}, pipefail=False)
     verdict = settled_shell_verdict(
         {"success": True, "result": result}, summaries="all" if test_summaries else "none",
         test_policy=ShellTestPolicy.UNITTEST,
     )
-    return {"state": verdict["status"], **verifier_conflict_evidence(verdict)}
+    return {"state": verdict["status"], **verifier_test_evidence(verdict)}
 
 
 def valid_verifier_conflicts(exit_code, runners):
@@ -145,6 +160,16 @@ def verifier_conflict_evidence(result):
     if "test_summary_conflicts" in result:
         return {"test_summary_conflicts": result["test_summary_conflicts"]}
     return {}
+
+
+def verifier_test_evidence(result):
+    return {key: result[key] for key in VERIFIER_TEST_FIELDS if key in result}
+
+
+def unconfirmed_verifier_pipeline(evidence):
+    runner = evidence.get("test_pipeline_runner")
+    return (evidence.get("state") == "unconfirmed" and type(evidence.get("exit_code")) is int
+            and evidence["exit_code"] == 0 and isinstance(runner, str) and runner in RUNNER_LABELS)
 
 
 def failed_verifier_exit(evidence):
@@ -331,7 +356,7 @@ def verifier_output(run, *, head_bytes=0, diagnostic_bytes=None):
     else:
         preview = verifier_diagnostic_preview(run, head_bytes, diagnostic_bytes=diagnostic_bytes)
     return {"state": run["state"], "exit_code": run.get("returncode"),
-            **verifier_conflict_evidence(run), **counter_evidence(run), **preview}
+            **verifier_test_evidence(run), **counter_evidence(run), **preview}
 
 
 def failed_diagnostic_locations(diagnostics, *, include_timeout=False):
@@ -357,7 +382,7 @@ def round_summary(profile, admission, runs, *, superseded=False):
         run = by_name.get(name, {})
         checks.append({"name": name, "state": run.get("state", "pending"),
                        **{key: run[key] for key in ("run", "seq") if key in run},
-                       **verifier_conflict_evidence(run), **counter_evidence(run)})
+                       **verifier_test_evidence(run), **counter_evidence(run)})
     states = {check["state"] for check in checks}
     if superseded:
         state = "superseded"

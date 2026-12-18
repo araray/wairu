@@ -11,7 +11,7 @@ from wairu.sessions.swarm_timeline import (
 )
 from wairu.sessions.swarm_worktrees import _valid_checkpoint
 from wairu.sessions.worktree_retirement import worktree_owner
-from wairu.sessions.worktree_verifiers import failed_verifier_exit, require_draft_verifier
+from wairu.sessions.worktree_verifiers import failed_verifier_exit, require_draft_verifier, unconfirmed_verifier_pipeline
 from wairu.sessions.worktrees import Worktrees, _git
 
 
@@ -89,7 +89,8 @@ def _checked_draft(receipt, manager, member, *, run, output, require_recoverable
         exit_code = diagnostics.get("exit_code")
         exited = ((check["state"] == "passed" and type(exit_code) is int and exit_code == 0)
                   or failed_verifier_exit(diagnostics))
-        if not exited and check["state"] != "timed_out":
+        pipeline = unconfirmed_verifier_pipeline(diagnostics)
+        if not exited and check["state"] != "timed_out" and not pipeline:
             selection = "selected" if run else "latest"
             raise ValueError(f"The {selection} edited draft has no settled verifier exit or timeout")
         check_generation = admission.get("worker_generation")
@@ -118,7 +119,8 @@ def _checked_draft(receipt, manager, member, *, run, output, require_recoverable
         "batch_id": batch, "member": member, "generation": check_generation, "stream_origin": origin,
         "turn_id": turn.id, "edit_receipt": draft["edit_receipt"], "assignment": binding["assignment"],
         "changed_paths": paths, "draft_ref": ref, "verifier": pin,
-        "check": {**{key: value for key, value in check.items() if key != "diagnostics"}, "exit_code": exit_code},
+        "check": {**{key: value for key, value in check.items() if key != "diagnostics"}, "exit_code": exit_code,
+                  **({"test_pipeline_runner": diagnostics["test_pipeline_runner"]} if pipeline else {})},
         "member_result": result["outcome"] if result is not None else None,
         **({"diagnostics": diagnostics} if output else {}),
     }, draft
