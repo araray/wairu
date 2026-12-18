@@ -31,6 +31,8 @@ def format_foreground_job(job_id, observation=None):
     parts.extend((observation["job_state"].replace("_", " "), observation["attachment"]))
     if "returncode" in observation:
         parts.append(f"exit {observation['returncode']}")
+    elif "supervisor_exit_code" in observation:
+        parts.append(f"supervisor exit {observation['supervisor_exit_code']} before command start")
     parts.append(f"stdout {observation['stdout_bytes']:,} B, stderr {observation['stderr_bytes']:,} B")
     return " · ".join(parts)
 

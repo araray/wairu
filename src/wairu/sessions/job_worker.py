@@ -201,10 +201,17 @@ async def supervise(jobs, job_id, row, output_connection):
 
 
 def main():
-    directory, job_id = sys.argv[1:]
+    directory, *scope, job_id = sys.argv[1:]
     jobs = ProcessJobs.for_worker(Path(directory))
-    with suppress(CoordinatorBusy), jobs.worker_lease(job_id):
-        if row := jobs.begin(job_id):
+    foreground_launch_at, wait_seconds = None, 0
+    if scope:
+        launch_at, = scope
+        foreground_launch_at = float(launch_at)
+        wait_seconds = jobs.foreground_start_wait(job_id, foreground_launch_at)
+        if wait_seconds is None or wait_seconds <= 0:
+            return
+    with suppress(CoordinatorBusy), jobs.worker_lease(job_id, wait_seconds=wait_seconds):
+        if row := jobs.begin(job_id, foreground_launch_at=foreground_launch_at):
             with jobs.output_connection() as connection:
                 asyncio.run(supervise(jobs, job_id, row, connection))
 
