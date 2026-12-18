@@ -3907,11 +3907,13 @@ main()
             assert link["source_result_sequence"] == source["receipt"] and link["context_cut_sequence"] == cut["seq"]
 
 
-@pytest.mark.parametrize(("prior_cut", "required", "steering", "buffered"), [
-    (False, False, None, False), (True, False, None, False), (False, True, None, False),
-    (False, False, "opening", False), (False, False, "inherited-cut", False), (False, False, None, True),
-], ids=["first-cut", "after-rolling-cut", "required-rows", "steered-opening", "steered-inherited-cut", "buffered-first-cut"])
-def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, required, steering, buffered):
+@pytest.mark.parametrize(("prior_cut", "required", "steering", "buffered", "writer"), [
+    (False, False, None, False, False), (True, False, None, False, False), (False, True, None, False, False),
+    (False, False, "opening", False, False), (False, False, "inherited-cut", False, False),
+    (False, False, None, True, False), (True, False, None, True, True),
+], ids=["first-cut", "after-rolling-cut", "required-rows", "steered-opening", "steered-inherited-cut",
+        "buffered-first-cut", "verified-writer"])
+def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, required, steering, buffered, writer):
     from benchmarks import replacement
     from wairu.sessions.trace import inspect_trace
     from wairu.sessions.trace_ancestry import inspect_ancestry
@@ -3920,12 +3922,29 @@ def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, req
     workspace.mkdir()
     marker = "original source answer 42"
     source = workspace / "archive.txt"
-    source.write_text("archived background\n" * 70 + marker + "\n" + "older background\n" * 70)
+    original = "archived background\n" * 70 + marker + "\n" + "older background\n" * 70
+    source.write_text(original)
     (workspace / "companion.txt").write_text("companion evidence\n")
     (workspace / "current.txt").write_text("keep this exact active feedback\n")
     task = "Keep the original batch and the latest observation."
     instruction = 'Check the "café" field against the original batch and keep the latest observation.'
     prior_requests = 2 if steering else 0
+    checkout = tmp_path / "writer" if writer else workspace
+    current_source, companion, verified = "different working copy\n", "different companion\n", "verified output\n"
+    if writer:
+        task = "Recheck the worktree evidence, then edit archive.txt to pass the requirement."
+        replacement.git(workspace, "init", "-qb", "main")
+        replacement.git(workspace, "add", ".")
+        replacement.git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid",
+                        "commit", "-qm", "base")
+        script_body = (
+            "from pathlib import Path\n"
+            f"assert Path('archive.txt').read_text() == {verified!r}\n"
+            f"assert Path('companion.txt').read_text() == {companion!r}\n"
+        )
+        verifier = tmp_path / "verifier.toml"
+        verifier.write_text('version=1\n[[checks]]\nname="proof"\ntimeout_seconds=10\n'
+                            f"argv={json.dumps([sys.executable, '-B', '-c', script_body])}\n")
     if steering:
         (workspace / "previous.txt").write_text("The previous iteration's supporting evidence. " * 130 + "\n")
 
@@ -3985,6 +4004,10 @@ def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, req
                 quote = saved_quote(messages)
                 ref = quote["saved_text"]
                 assert not prior_cut or ref == saved_quote(rejected)["saved_text"]
+                if writer:
+                    assert marker not in json.dumps(quote)
+                    assert quote["source_revision_superseded"] is True
+                    assert quote["reread_paths"] == ["archive.txt", "companion.txt"]
                 if required:
                     [excerpt] = quote["required_read_excerpts"]
                     assert excerpt["path"] == "archive.txt" and excerpt["lines"] == [f"71|{marker}"]
@@ -3995,9 +4018,20 @@ def test_native_worker_reopens_sources_on_context_retry(tmp_path, prior_cut, req
                     assert guidance.count("Operator instruction:\n") == 1 and "café" in guidance
                     assert "Treat peer observations as evidence" in guidance
                 return "reopened", "read_saved_text", {"ref": ref, "match": marker, "limit": 128}
+            if writer and step == 5:
+                current = json.loads(replacement.native_feedback(messages, "fresh")[-1][1])
+                assert current["lines"] == ["1|different working copy"]
+                return "edit", "patch_file", {"path": "archive.txt", "old_string": current_source.strip(),
+                                              "new_string": verified.strip(), "expected_revision": current["revision"]}
+            if writer and step == 6:
+                result = json.loads(replacement.native_feedback(messages, "edit")[-1][1])
+                assert result["draft_check"]["state"] == "passed"
+                return "Repaired the current worktree and passed the assigned verifier. GOAL_COMPLETE"
             assert step == 4
             page = json.loads(replacement.native_feedback(messages, "reopened")[-1][1])
             assert page["data"].startswith(marker) and page["data"].encode() == self.archive[page["start"]:page["end"]]
+            if writer:
+                return "fresh", "read_file_lines", {"path": "archive.txt", "limit": 1}
             return "Reopened the original batch after the context refusal. GOAL_COMPLETE"
 
     cut = """
@@ -4021,12 +4055,13 @@ main()
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         profile = Path(flags[1])
-        watermark = 3600 if prior_cut else 64000
+        watermark = 4600 if writer else 3600 if prior_cut else 64000
+        allowed = ["read_file_lines", "read_file_ranges"] + (["patch_file"] if writer else [])
         with profile.open("a") as settings:
             settings.write('\n[providers.retry-vllm]\ntype="vllm"\ntransport="httpx"\n'
                            f'base_url="{endpoint}/v1"\ndefault_model="{replacement.MODEL}"\nfallback_context_length=32768\n'
                            '\n[wairu.plugins.files]\nbatch_reads=true\n'
-                           '\n[wairu.subagents]\nallow_tools=["read_file_lines","read_file_ranges"]\n'
+                           f'\n[wairu.subagents]\nallow_tools={json.dumps(allowed)}\n'
                            '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=1\nreactive=true\n'
                            f'rolling_threshold_bytes={watermark}\nrolling_reopen_text_reads=true\nrolling_reopen_batch_reads=true\n')
             if required:
@@ -4035,6 +4070,15 @@ main()
                 settings.write('continuation_threshold_tokens=600\n')
         common = [*flags[:2], "swarm"]
         required_args = ["--require-workspace-read", "archive.txt:71-71"] if required else []
+        if writer:
+            code, expired, output, error = replacement.invoke(
+                entry, [*flags[:2], "worktree", "create", str(checkout), "--target", "main",
+                        "--owns", "archive.txt", "--owns", "companion.txt",
+                        "--require-verification", "--verifier-profile", str(verifier)], env, workspace, 45,
+            )
+            assert (code, expired) == (0, False), (output, error)
+            assignment = json.loads(output)["assignment"]
+            required_args += ["--worktree", f"1={assignment}", "--require-edit", "1", "--draft-check", "1=proof"]
         initial_traces = tmp_path / "worker-before"
         resumed_traces = tmp_path / "worker-resumed"
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
@@ -4060,8 +4104,8 @@ main()
         [batch] = journal.streams(str(workspace), "swarm")
         turn, *earlier = journal.streams(str(workspace), "swarm-turn")
         assert len(earlier) == bool(steering)
-        source.write_text("different working copy\n")
-        (workspace / "companion.txt").write_text("different companion\n")
+        (checkout / "archive.txt").write_text(current_source)
+        (checkout / "companion.txt").write_text(companion)
         profile.write_text(profile.read_text().split("\n[wairu.swarm_compaction]\n", 1)[0])
         resume = [*common, "resume", batch["id"], "--member", "1", "--generation"]
         generation = 1
@@ -4079,10 +4123,24 @@ main()
                     db.execute("UPDATE swarm_input_occurrences SET query_digest=? WHERE turn=?", (original_digest, turn["id"]))
             generation = 2
         code, expired, output, error = replacement.invoke(
-            entry, [*resume, str(generation), "--trace-dir", str(resumed_traces)], env, workspace, 70,
+            entry, [*resume, str(generation), "--trace-dir", str(resumed_traces),
+                    *(["--retry-unknown"] if writer else [])], env, workspace, 70,
         )
-        assert code == 0 and not expired and not script.failures, (error, script.failures)
-        assert json.loads(output)["state"] == "completed" and len(script.requests) == prior_requests + 5
+        if code != 0 or expired:
+            pytest.fail(error.decode(errors="replace") + repr(script.failures), pytrace=False)
+        assert not script.failures
+        completed = json.loads(output)
+        assert completed["state"] == "completed" and len(script.requests) == prior_requests + (7 if writer else 5), (
+            completed["members"], script.failures,
+        )
+        if writer:
+            [member] = completed["members"]
+            draft = member["result"]["verified_draft"]
+            assert member["state"] == "completed" and draft["check"] == "proof" and draft["state"] == "passed"
+            commit = draft["draft_commit"]
+            assert replacement.git(checkout, "show", f"{commit}:archive.txt") == verified
+            assert replacement.git(checkout, "show", f"{commit}:companion.txt") == companion
+            assert source.read_text() == original and (checkout / "archive.txt").read_text() == verified
         if steering:
             [member] = read_swarm(journal, str(workspace), batch["id"])["members"]
             [delivered] = member["messages"]
@@ -4107,11 +4165,17 @@ main()
         assert retry["body"]["handoff"]["retain_assignment"] is (steering == "inherited-cut")
     [entry] = retry["body"]["saved_text_reads"]
     tools = [row for row in rows if row["kind"] == "tool.result"]
-    assert [row["body"]["result"]["tool_name"] for row in tools] == ["read_file_ranges", "read_file_lines", "read_saved_text"]
+    expected_tools = ["read_file_ranges", "read_file_lines", "read_saved_text"]
+    if writer:
+        expected_tools += ["read_file_lines", "patch_file"]
+    assert [row["body"]["result"]["tool_name"] for row in tools] == expected_tools
     assert entry["receipt"] == tools[0]["seq"]
     timeline = json.loads(output)["worker_events"]
     [link] = [row["saved_text_page"] for row in timeline if "saved_text_page" in row]
     assert link["context_retry_sequence"] == retry["seq"] and link["source_result_sequence"] == entry["receipt"]
+    if writer:
+        [attempt] = [item for item in timeline if item.get("step") == 2 and item.get("live_handoff_source_retirement")]
+        assert attempt["live_handoff_source_retirement"]["read_results"] == [entry["receipt"]]
     [retry_view] = [row["context_retry"] for row in timeline if row["kind"] == "context.retry.prepared"]
     assert retry_view["saved_text_read_count"] == 1
     if prior_cut:
