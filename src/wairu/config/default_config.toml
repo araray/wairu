@@ -573,6 +573,7 @@ warn_usd = 0.0
 # recent_live_max_bytes = 8388608  # total workspace bytes rechecked per request, 0 disables live checks
 # recent_live_max_paths = 64  # total workspace paths rechecked per request, 0 disables live checks
 # recent_live_grep = true  # recheck built-in grep matches under the same request budget
+# prior_live_max_turns = 6  # recheck native results from this many settled Lite turns, 0 disables prior-turn checks
 # retire_whole_file_sources = true  # extend enabled source retirement to native read_file results
 # retire_search_sources = true  # extend enabled source retirement to verified native search_code results
 # retire_summary_sources = true  # refresh superseded native citations in attached model summaries

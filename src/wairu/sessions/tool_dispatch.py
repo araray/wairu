@@ -6348,9 +6348,11 @@ class ToolDispatcher:
                     if projections:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}
             live_retirement = live_edge_retirement = live_handoff_retirement = None
+            prior_live_retirement = None
             from wairu.sessions.live_native_sources import LiveNativeSources, live_grep_enabled, live_native_source_limits
 
-            if step and live_source_allowed and live_native_source_limits(receipts.opened):
+            prior_live = receipts.opened.get("prior_live_source_turns")
+            if (step or prior_live) and live_source_allowed and live_native_source_limits(receipts.opened):
                 replay_revisions = previous.get("live_source_retirement", {}) if worker_turn and owner_retry else None
                 live = LiveNativeSources(receipts, live_source_allowed, replay_revisions=replay_revisions)
                 if not worker_turn:
@@ -6379,7 +6381,18 @@ class ToolDispatcher:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}
                 live_retirement = live.retired
                 live_edge_retirement = live.retired_edges
-                if (live_retirement or live_edge_retirement) and (
+                if prior_live:
+                    from wairu.sessions.prior_live_sources import prior_source_turns, refresh_prior_native_sources
+
+                    if origins := await asyncio.to_thread(prior_source_turns, receipts):
+                        if source_session is None:
+                            source_session = await self._saved_source_session()
+                        projections, prior_live_retirement = await asyncio.to_thread(
+                            refresh_prior_native_sources, receipts, source_session, prepared_options, live, origins,
+                        )
+                        if prior_live_retirement:
+                            prepared_options = {**prepared_options, "tool_result_projections": projections}
+                if (live_retirement or live_edge_retirement or prior_live_retirement) and (
                     completion is None or not self._supports_chat_field("tool_result_projections")
                     or (not worker_turn and not self._supports_chat_field("required_staged_tool_result_projections"))
                 ):
@@ -6402,7 +6415,8 @@ class ToolDispatcher:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "summary_retirement": summary_retirement})
             if replay_basis is not None and summary_snapshot:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "summary_snapshot": summary_snapshot})
-            if (live_retirement or live_edge_retirement or recent_source_retirement or staged_source_retirement or summary_retirement
+            if (live_retirement or live_edge_retirement or prior_live_retirement or recent_source_retirement
+                    or staged_source_retirement or summary_retirement
                     or summary_snapshot) and replay_basis is None:
                 raise UnsettledTurn("contract_changed", "Source retirement requires a replayable request")
             if pool_input_limit:
@@ -6546,6 +6560,7 @@ class ToolDispatcher:
                     **({"recent_source_retirement": recent_source_retirement} if recent_source_retirement else {}),
                     **({"staged_source_retirement": staged_source_retirement} if staged_source_retirement else {}),
                     **({"live_source_retirement": live_retirement} if live_retirement else {}),
+                    **({"prior_live_source_retirement": prior_live_retirement} if prior_live_retirement else {}),
                     **({"live_search_edge_retirement": live_edge_retirement} if live_edge_retirement else {}),
                     **({"live_handoff_source_retirement": live_handoff_retirement} if live_handoff_retirement else {}),
                     **({"replay_pin": replay_pin, "replay_parts": parts} if replay_pin else {}),

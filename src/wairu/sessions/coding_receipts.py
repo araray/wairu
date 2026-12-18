@@ -1234,6 +1234,14 @@ class CodingReceipts(JournalWriter):
                 body["live_grep_source_history"] is not True or not body.get("recent_live_source_limits")
             ):
                 raise ValueError("Invalid live grep source policy")
+            if "prior_live_source_turns" in body:
+                from wairu.sessions.prior_live_sources import MAX_PRIOR_TURNS
+
+                if (self.stream_category != "coding" or not body.get("parent_session")
+                        or (self.parent and body["parent_session"] != self.parent)
+                        or not body.get("recent_live_source_limits") or type(body["prior_live_source_turns"]) is not int
+                        or not 1 <= body["prior_live_source_turns"] <= MAX_PRIOR_TURNS):
+                    raise ValueError("Invalid prior native source policy")
             if "whole_file_source_history" in body and (
                 body["whole_file_source_history"] is not True or self.stream_category != "coding" or version == 1
                 or (body.get("retire_recent_sources") is not True and not (
@@ -2060,6 +2068,12 @@ class CodingReceipts(JournalWriter):
                 if (not live_native_source_limits(self.opened) or not body.get("replay_pin")
                         or not valid_live_retirement(body["live_source_retirement"], self, step)):
                     raise ValueError("Invalid live native source retirement receipt")
+            if "prior_live_source_retirement" in body:
+                from wairu.sessions.prior_live_sources import valid_prior_source_retirement
+
+                if (not self.opened.get("prior_live_source_turns") or not body.get("replay_pin")
+                        or not valid_prior_source_retirement(body["prior_live_source_retirement"])):
+                    raise ValueError("Invalid prior native source retirement receipt")
             if "live_search_edge_retirement" in body:
                 from wairu.sessions.live_search_sources import valid_live_search_edges
 
@@ -3830,6 +3844,10 @@ class CodingReceipts(JournalWriter):
                 from wairu.sessions.summary_source_retirement import verify_summary_receipts
 
                 verify_summary_receipts(db, self, body.get("summary_source_retirement"), body.get("summary_source_snapshot"))
+            if kind == "attempt.started" and "prior_live_source_retirement" in body:
+                from wairu.sessions.prior_live_sources import verify_prior_source_retirement
+
+                verify_prior_source_retirement(db, self, body["prior_live_source_retirement"])
             self._apply(kind, body, sequence)
             if restored:
                 self.restored_saved_text_reads[sequence] = restored
@@ -3964,6 +3982,15 @@ class CodingReceipts(JournalWriter):
                 if check_admission is not None:
                     check_admission(db)
                 verify_summary_receipts(db, self, body.get("summary_source_retirement"), body.get("summary_source_snapshot"))
+        if kind == "attempt.started" and "prior_live_source_retirement" in body:
+            from wairu.sessions.prior_live_sources import verify_prior_source_retirement
+
+            check_sources = before_insert
+
+            def before_insert(db):
+                if check_sources is not None:
+                    check_sources(db)
+                verify_prior_source_retirement(db, self, body["prior_live_source_retirement"])
 
         if self.category == "coding":
             if (kind == "turn.opened" and "pool_input_limit" in body

@@ -1793,7 +1793,8 @@ class REPLSession:
             if frozen_recent_source_policy:
                 admitted.update({"retire_recent_sources", "retire_whole_file_sources", "retire_search_sources",
                                  "retire_summary_sources", "summary_live_max_bytes", "summary_live_max_paths",
-                                 "recent_live_max_bytes", "recent_live_max_paths", "recent_live_grep"})
+                                 "recent_live_max_bytes", "recent_live_max_paths", "recent_live_grep",
+                                 "prior_live_max_turns"})
             if frozen_context_retry_limit:
                 admitted.add("max_context_retries")
             other = {key: value for key, value in compaction.items() if key not in admitted}
@@ -2414,6 +2415,11 @@ class REPLSession:
                 recent = recent_source_retirement_enabled(settings, self._llmcore)
                 context_options["retire_recent_sources"] = recent
                 context_options.update(source_history_options(settings, recent, rolling, self._llmcore))
+                if "recent_live_source_limits" in context_options:
+                    from wairu.sessions.prior_live_sources import prior_live_turn_limit
+
+                    if maximum := prior_live_turn_limit(settings):
+                        context_options["prior_live_source_turns"] = maximum
                 summary_retirement = (settings or {}).get("retire_summary_sources", True)
                 if type(summary_retirement) is not bool:
                     raise ValueError("wairu.compaction.retire_summary_sources must be a boolean")

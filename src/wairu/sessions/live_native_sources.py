@@ -50,10 +50,11 @@ def _live_grep_payload(opened, saved):
 
 
 class LiveNativeSources:
-    def __init__(self, turn, allowed, *, replay_revisions=None):
+    def __init__(self, turn, allowed, *, replay_revisions=None, checks=None, current_opening=None):
         self.turn = turn
         self.root = Path(saved_text_root(turn))
-        self.checks = LiveSourceChecks(self.root, live_native_source_limits(turn.opened), allowed)
+        self.checks = checks if checks is not None else LiveSourceChecks(self.root, live_native_source_limits(turn.opened), allowed)
+        self.current_opening = turn.opened if current_opening is None else current_opening
         self.replay_revisions = replay_revisions
         self.retired = {}
         self.retired_edges = {}
@@ -122,15 +123,17 @@ class LiveNativeSources:
             markers = [self._page(tool, page, sequence) for page in pages]
             if any(markers):
                 yield message, sequence, markers
-        if self.turn.opened.get("whole_file_source_history") is True:
+        if (self.current_opening.get("whole_file_source_history") is True
+                and self.turn.opened.get("whole_file_source_history") is True):
             for message, source, sequence in native_whole_file_feedback(self.turn, messages):
                 if message.id not in selected:
                     continue
                 if marker := self._replace("read_file", source["path"], source["revision"], sequence):
                     yield message, sequence, marker
-        if live_grep_enabled(self.turn.opened):
+        if live_grep_enabled(self.current_opening) and live_grep_enabled(self.turn.opened):
             yield from self._grep_updates(messages, selected, literal_quotes)
-        if self.turn.opened.get("live_search_source_history") is True:
+        if (self.current_opening.get("live_search_source_history") is True
+                and self.turn.opened.get("live_search_source_history") is True):
             for message, report, released, sequence in native_search_feedback(self.turn, messages, staged_at=staged_at):
                 if message.id not in selected or not (update := observe_live_search(self.checks, report, released)):
                     continue

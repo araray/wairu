@@ -27,6 +27,168 @@ from wairu.sessions.journal import default_journal
 workspace = coding_workspace
 
 
+@pytest.mark.parametrize("continuation", ["fresh", "resend", "changed-resend"])
+def test_avui_rechecks_file_evidence_from_a_settled_turn(tmp_path, monkeypatch, continuation):
+    import select
+    from threading import Lock
+
+    from benchmarks import replacement as fixture
+    from tests.integration.test_process_jobs import until
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.journal import SessionJournal
+
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    root = tmp_path / "checkout"
+    root.mkdir()
+    source, neighbor = root / "choice.txt", root / "neighbor.txt"
+    before, current, repaired = "choice = 'old'\n", "choice = 'current'\n", "choice = 'repaired'\n"
+    source.write_text(before)
+    neighbor.write_text("unchanged constraint\n")
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.step = 0
+
+        def answer(self, request):
+            messages = request["messages"]
+            if fixture.TITLE in json.dumps(messages) and not request.get("tools"):
+                return "Source continuity"
+            self.step += 1
+            if self.step == 1:
+                return [("prior", "read_file_lines", {"path": source.name}),
+                        ("stable", "read_file_lines", {"path": neighbor.name})]
+            prior = json.loads(fixture.native_feedback(messages, "prior")[-1][1])
+            assert "unchanged constraint" in fixture.native_feedback(messages, "stable")[-1][1]
+            if self.step == 2:
+                assert prior["revision"] == byte_revision(before.encode())
+                return "Initial source inspected."
+            expected = repaired if self.step == 5 else current
+            assert prior == {"source_revision_superseded": True, "read_current": {
+                "path": str(source), "expected_revision": byte_revision(expected.encode()),
+            }}
+            if self.step == 3:
+                return "fresh", "read_file_lines", prior["read_current"]
+            if self.step == 4:
+                selected = json.loads(fixture.native_feedback(messages, "fresh")[-1][1])
+                assert selected["revision"] == byte_revision(current.encode())
+                return "repair", "patch_file", {"path": source.name, "old_string": current.strip(),
+                                                "new_string": repaired.strip()}
+            assert self.step == 5 and source.read_text() == repaired
+            assert json.loads(fixture.native_feedback(messages, "repair")[-1][1])["revision"] == byte_revision(repaired.encode())
+            return "Verified the repaired choice."
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        terminal = [str(Path(sys.executable).with_name("wairu-next")), *flags[:2], "run", "--engine", "lite",
+                    "--tui-backend", "avui", "--record-turns", "--session", "owner"]
+
+        def closed(peer, count):
+            def probe():
+                if select.select([peer.output], [], [], 0)[0]:
+                    peer.read("the source turn to close")
+                turns = []
+                for stream in journal.streams(str(root), "coding"):
+                    row = CodingReceipts(journal, str(root), stream["id"], parent=stream["parent"])
+                    row.load()
+                    if row.closed:
+                        turns.append(row)
+                return turns if len(turns) == count else None
+
+            return until(probe)
+
+        with Peer(terminal, env, root, 40, tmp_path / "prior-terminal.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Inspect the choice and the neighboring constraint.\r")
+            peer.terminal(b"Initial source inspected.")
+            [origin] = closed(peer, 1)
+            peer.kill()
+        sequence = origin.result_sequences[origin.call_key(0, "prior")]
+        prior_proof = [{"turn_id": origin.id, "read_results": [sequence]}]
+        source.write_text(current)
+        if continuation != "fresh":
+            cut = """
+import os
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+record = CodingReceipts.add
+async def stop_after_pin(self, kind, *args, **body):
+    await record(self, kind, *args, **body)
+    if kind == 'attempt.started' and body['step'] == 0 and body.get('prior_live_source_retirement'):
+        os._exit(74)
+
+CodingReceipts.add = stop_after_pin
+next_main()
+"""
+            with Peer([sys.executable, "-B", "-c", cut, *terminal[1:]], env, root, 30,
+                      tmp_path / "cut-terminal.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"Recheck the current choice, then repair it.\r")
+                assert peer.process.wait(timeout=15) == 74 and script.step == 2
+            cut_id = journal.streams(str(root), "coding")[0]["id"]
+            interrupted = CodingReceipts(journal, str(root), cut_id, parent=origin.parent)
+            interrupted.load()
+            pin = interrupted.provider_attempt["replay_pin"]
+            assert interrupted.provider_attempt["prior_live_source_retirement"] == prior_proof
+            code, expired, output, error = fixture.invoke(terminal[0], [*flags[:2], "turn", "retry-provider", cut_id,
+                                                                       "--at", str(interrupted.tail)], env, root, 15)
+            assert (code, expired) == (0, False), (output.decode(), error.decode())
+            with Path(flags[1]).open("a") as profile:
+                profile.write("\n[wairu.compaction]\nprior_live_max_turns=0\n")
+            terminal = [*terminal[:-2], "--resume-turn", cut_id]
+            if continuation == "changed-resend":
+                changed = "choice = 'changed again'\n"
+                source.write_text(changed)
+                with Peer(terminal, env, root, 30, tmp_path / "refused-terminal.log") as peer:
+                    peer.terminal(b"provider_retry_changed")
+                    peer.send(b"/quit\r")
+                    assert peer.process.wait(timeout=8) == 0
+                interrupted.load()
+                assert script.step == 2 and not script.failures
+                assert interrupted.provider_attempt["replay_pin"] == pin and not interrupted.closed
+                assert source.read_text() == changed
+                return
+        with Peer(terminal, env, root, 30, tmp_path / "current-terminal.log") as peer:
+            peer.terminal(b"Enter sends")
+            if continuation == "fresh":
+                peer.send(b"Recheck the current choice, then repair it.\r")
+            def pending_edit():
+                assert not script.failures, script.failures
+                if select.select([peer.output], [], [], 0)[0]:
+                    peer.read("the reviewed edit")
+                return b"/allow 1" in peer.buffer
+
+            until(pending_edit)
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"Verified the repaired choice.")
+            current_turn, original_turn = closed(peer, 2)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=8) == 0
+    assert not script.failures and script.step == 5
+    assert original_turn.id == origin.id
+    assert original_turn.results[origin.call_key(0, "prior")] == origin.results[origin.call_key(0, "prior")]
+    session = json.loads((tmp_path / "sessions" / f"{origin.opened['llmcore_session_id']}.json").read_text())
+    [stored] = [row for row in session["messages"] if row.get("tool_call_id") == "prior"]
+    assert json.loads(stored["content"])["revision"] == byte_revision(before.encode())
+    assert current_turn.closed["response"] == "Verified the repaired choice."
+    assert source.read_text() == repaired
+    attempts = [row["body"] for row in journal.replay(str(root), "coding", current_turn.id) if row["kind"] == "attempt.started"]
+    assert len(attempts) == (3 if continuation == "fresh" else 4)
+    if continuation == "resend":
+        assert attempts[0]["replay_pin"] == attempts[1]["replay_pin"] == pin
+    assert all(attempt["prior_live_source_retirement"] == prior_proof for attempt in attempts)
+
+
 def conversation():
     from llmcore.models import ChatSession, Message
 
