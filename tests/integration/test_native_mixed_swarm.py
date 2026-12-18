@@ -334,7 +334,11 @@ def test_foreground_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, monk
                     peer.terminal(b"Granted roles: wairu/subagents/roles/recovery@")
                     peer.send((NEXT_PROMPT + "\r").encode())
                     peer.terminal(b"CURRENT_SWARM_GRANT_VERIFIED")
-                    peer.terminal(b"tokens: in")
+                    [fresh] = [row for row in journal.streams(str(workspace), "coding") if row["id"] != parent["id"]]
+                    while not any(event["kind"] == "turn.closed"
+                                  for event in journal.replay(str(workspace), "coding", fresh["id"])):
+                        assert peer.process.poll() is None and time.monotonic() < peer.deadline
+                        time.sleep(0.05)
 
         check_completed(model, journal, workspace, checkout, batch_id)
         assert scope["roles"] == list(model.selectors)
