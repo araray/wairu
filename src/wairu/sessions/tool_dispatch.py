@@ -332,6 +332,7 @@ from wairu.sessions.tower_findings import (
     read_plan_findings,
 )
 from wairu.sessions.tower_surveys import record_survey_call, survey_tools
+from wairu.sessions.turn_cancellation import CancellationQueued
 from wairu.sessions.turn_pausing import HeadlessPauseQueued, require_effect_continuation, require_no_pause
 from wairu.sessions.turn_steering import (
     CONTINUE_STEERED_TURN,
@@ -8381,6 +8382,8 @@ class ToolDispatcher:
                         before_launch=(partial(require_current_shell_grant, workspace=receipts.workspace,
                                                parent=receipts.parent, grant=grant) if grant else None),
                     )
+                except (CancellationQueued, HeadlessPauseQueued):
+                    raise
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise UnsettledTurn("outcome_unknown", f"Could not recover foreground job {job_id}. {exc}") from exc
                 payload = await self._collect_foreground(foreground, step, call_id, receipts.effect_sequences[key])
@@ -10114,7 +10117,7 @@ class ToolDispatcher:
     def _foreground_binding(self, definition, receipts, step, call, *, recover=False, defer_supervisor=False):
         from wairu.sessions.foreground_jobs import ForegroundCommand, capture_foreground_output
         from wairu.sessions.local_process import valid_output_tail_lines
-        from wairu.sessions.process_jobs import START_GRACE
+        from wairu.sessions.process_jobs import DEFAULT_FOREGROUND_START_RETRIES, START_GRACE
 
         tail_lines = call["arguments"].get("output_tail_lines", 0)
         key = receipts.call_key(step, call["id"])
@@ -10154,6 +10157,7 @@ class ToolDispatcher:
         jobs = ProcessJobs(
             receipts.journal, receipts.workspace, receipts.parent or f"headless-{receipts.id}",
             startup_timeout_seconds=shell.config.get("job_startup_timeout_seconds", START_GRACE),
+            foreground_start_retries=shell.config.get("job_foreground_start_retries", DEFAULT_FOREGROUND_START_RETRIES),
         )
         policy = receipts.opened.get("host_tool_validation")
         capture = (
@@ -10249,8 +10253,15 @@ class ToolDispatcher:
                 except ShellGrantExpired as exc:
                     await foreground.cancel()
                     return tool_failure("approval_expired", str(exc))
+                grant = receipts.approvals.get(receipts.call_key(step, call_id), {}).get("shell_grant")
                 try:
-                    await foreground.recover(arguments["command"], allow_launch=True)
+                    await foreground.recover(
+                        arguments["command"], allow_launch=True,
+                        before_launch=(partial(require_current_shell_grant, workspace=receipts.workspace,
+                                               parent=receipts.parent, grant=grant) if grant else None),
+                    )
+                except (CancellationQueued, HeadlessPauseQueued):
+                    raise
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise UnsettledTurn("outcome_unknown", f"Could not launch foreground job {foreground.job_id}. {exc}") from exc
             else:
@@ -10277,6 +10288,8 @@ class ToolDispatcher:
             return result
         except asyncio.CancelledError:
             await foreground.cancel()
+            raise
+        except (CancellationQueued, HeadlessPauseQueued):
             raise
         except (ValueError, OSError, sqlite3.Error) as exc:
             raise UnsettledTurn("outcome_unknown", f"Could not settle foreground job {foreground.job_id}. {exc}") from exc

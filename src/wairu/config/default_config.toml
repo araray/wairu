@@ -1216,6 +1216,7 @@ retrieval_config = {}
 # generate_speech) WRITE files and always stay behind HITL approval.
 # [wairu.plugins.jobs]
 # startup_timeout_seconds = 10  # Limit the wait for a local supervisor to claim an admitted job.
+# foreground_start_retries = 1  # Retry only a supervisor that exited before starting the approved command.
 
 [wairu.plugins.media]
 # Advertise the media tools. Read-only tools are safe defaults; generation

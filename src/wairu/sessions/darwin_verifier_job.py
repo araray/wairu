@@ -12,7 +12,8 @@ from wairu.sessions.foreground_jobs import FOREGROUND_EXIT_STATES, ForegroundCom
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.local_process import shell_command_argv
 from wairu.sessions.process_jobs import (
-    MAX_JOB_TIMEOUT_SECONDS, START_GRACE, ProcessJobs, fits_supervised_shell, foreground_job_observation,
+    DEFAULT_FOREGROUND_START_RETRIES, MAX_JOB_TIMEOUT_SECONDS, START_GRACE, ProcessJobs,
+    fits_supervised_shell, foreground_job_observation,
     job_command_digest, recorded_job_id,
 )
 from wairu.sessions.required_edits import valid_supervisor_edit_observations
@@ -101,9 +102,11 @@ class DarwinVerifierJob:
                 proof, writer.id, self.arguments, recording.opening.get("deadline"), terminal_plan=self.edit_plan,
             ):
                 raise ValueError("The verifier job no longer matches its approved edit images.")
+        shell_config = getattr(shell, "config", {})
         self.jobs = ProcessJobs(
             writer.journal, writer.workspace, writer.parent or f"headless-{writer.id}",
-            startup_timeout_seconds=getattr(shell, "config", {}).get("job_startup_timeout_seconds", START_GRACE),
+            startup_timeout_seconds=shell_config.get("job_startup_timeout_seconds", START_GRACE),
+            foreground_start_retries=shell_config.get("job_foreground_start_retries", DEFAULT_FOREGROUND_START_RETRIES),
         )
         self.foreground = ForegroundCommand(
             self.jobs, proof["id"], writer.id, proof["output_limit"],
@@ -248,10 +251,14 @@ class DarwinVerifierJob:
         }
 
     async def collect(self, *, allow_launch):
+        async def confirm_candidate():
+            if not await self.edit_gate.confirm(self.candidate):
+                raise ValueError("The named edits changed before restarting the verifier supervisor.")
+
         try:
             await asyncio.to_thread(self._verified_job)
             await self.foreground.recover(self.arguments["command"], allow_launch=allow_launch)
-            payload = await self.foreground.collect()
+            payload = await self.foreground.collect(before_start_retry=confirm_candidate if self.edit_gate is not None else None)
             if self.edit_plan is not None and payload["status"] == "exited":
                 observations = await asyncio.to_thread(self._edit_observations)
                 diverged = {row["path"] for phase in ("before", "after")

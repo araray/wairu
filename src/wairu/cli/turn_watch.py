@@ -547,6 +547,8 @@ def _format_pending_tools(record, plain_output):
             parts.append(f"job {row['job_state']}")
             if "supervisor_exit_code" in row:
                 parts.append(f"supervisor exit {row['supervisor_exit_code']} before command start")
+            if used := row.get("startup_retries_used"):
+                parts.append(f"startup retries used {used}")
             parts.append(f"{row['stdout_bytes']:,} stdout bytes · {row['stderr_bytes']:,} stderr bytes retained")
         if usage := row.get("resource_usage"):
             parts.append(format_resource_usage(usage))

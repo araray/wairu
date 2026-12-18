@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 from threading import Thread
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -49,6 +49,7 @@ PAGE_BYTES = 32 * 1024
 MAX_JOB_ARGUMENT_BYTES = 16 * 1024
 MAX_JOB_TIMEOUT_SECONDS = 86400
 START_GRACE = 10
+DEFAULT_FOREGROUND_START_RETRIES = 1
 MAX_ACTIVE = 4
 MAX_JOB_WAIT_SECONDS = 10
 COMPLETION_LIMIT = 24
@@ -77,7 +78,7 @@ class JobCursorError(JobError):
 def foreground_job_observation(view):
     """Project supervisor evidence without commands, labels, or output content."""
     fields = ("attachment", "attachment_required", "detach_reason", "supervisor_start_deadline", "supervisor_exit_code",
-              "stdout_bytes", "stderr_bytes", "resource_usage", "process_sample")
+              "startup_retries_used", "startup_retries_remaining", "stdout_bytes", "stderr_bytes", "resource_usage", "process_sample")
     return {
         "job_state": view["state"], "output_basis": "retained",
         **{field: view[field] for field in fields if field in view},
@@ -140,12 +141,13 @@ class ProcessJobs:
     """Store job facts next to the session journal in a separate SQLite database."""
 
     def __init__(self, journal: SessionJournal, workspace: Path | str, owner: str | None = None, *,
-                 startup_timeout_seconds=START_GRACE):
+                 startup_timeout_seconds=START_GRACE, foreground_start_retries=DEFAULT_FOREGROUND_START_RETRIES):
         self.session_journal = journal
         self.journal = SessionJournal(journal.path.parent / "process-jobs")
         self.workspace = str(Path(workspace).resolve())
         self.owner = owner
         self.startup_timeout_seconds = startup_timeout_seconds
+        self.foreground_start_retries = foreground_start_retries
 
     @classmethod
     def for_worker(cls, journal_dir: Path):
@@ -153,6 +155,7 @@ class ProcessJobs:
         jobs.journal = SessionJournal(journal_dir)
         jobs.workspace = jobs.owner = None
         jobs.startup_timeout_seconds = START_GRACE
+        jobs.foreground_start_retries = 0
         return jobs
 
     @contextmanager
@@ -173,7 +176,8 @@ class ProcessJobs:
                         verifier_edit_plan TEXT, verifier_edit_inputs TEXT,
                         spec_verifier_item TEXT, spec_verifier_observations TEXT,
                         require_attachment INTEGER NOT NULL DEFAULT 0, absolute_deadline REAL,
-                        startup_timeout_seconds INTEGER, launch_confirmed_at REAL, launch_exit_code INTEGER
+                        startup_timeout_seconds INTEGER, launch_confirmed_at REAL, launch_exit_code INTEGER,
+                        startup_retry_limit INTEGER NOT NULL DEFAULT 0, startup_retries_used INTEGER NOT NULL DEFAULT 0
                     ) WITHOUT ROWID
                 """)
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(local_jobs)")}
@@ -215,6 +219,10 @@ class ProcessJobs:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN launch_confirmed_at REAL")
                 if "launch_exit_code" not in columns:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN launch_exit_code INTEGER")
+                if "startup_retry_limit" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN startup_retry_limit INTEGER NOT NULL DEFAULT 0")
+                if "startup_retries_used" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN startup_retries_used INTEGER NOT NULL DEFAULT 0")
                 db.execute("""
                     CREATE INDEX IF NOT EXISTS local_jobs_scope ON local_jobs(workspace, owner, created DESC, id)
                 """)
@@ -288,11 +296,13 @@ class ProcessJobs:
                 data["absolute_deadline"] = row["absolute_deadline"]
             if "detach_reason" in row.keys() and row["detach_reason"] is not None:
                 data["detach_reason"] = row["detach_reason"]
+            if "startup_retries_used" in row.keys() and row["startup_retries_used"]:
+                data["startup_retries_used"] = row["startup_retries_used"]
         state = row["state"]
+        startup_exit = self._supervisor_startup_exit(row)
         if state in _ACTIVE:
             launch_requested = self._launch_requested_at(row)
             probe_alive = alive or self._alive
-            startup_exit = self._supervisor_startup_exit(row)
             if (state == "running" or startup_exit is not None or self._startup_expired(row)) and not probe_alive(row["id"]):
                 if refresh:
                     with self._db() as latest_db:
@@ -302,14 +312,16 @@ class ProcessJobs:
                 detail = "The supervising process is unavailable. The command outcome is unknown."
                 if self._unstarted_foreground(row):
                     detail = "The foreground command did not start. Resume the turn to recover it."
-                if startup_exit is not None:
-                    detail = "The supervisor exited before the foreground command started. Resume the turn to recover it."
-                    data["supervisor_exit_code"] = startup_exit
                 data.update(state="unknown", detail=detail)
             elif row["cancel_requested"]:
                 data["state"] = "stopping"
             elif state == "queued" and self._has_startup_policy(row) and row["launch_retry_at"] is not None:
                 data["supervisor_start_deadline"] = launch_requested + row["startup_timeout_seconds"]
+        if data["state"] == "unknown" and startup_exit is not None:
+            data["detail"] = "The supervisor exited before the foreground command started. Resume the turn to recover it."
+            data["supervisor_exit_code"] = startup_exit
+            if "startup_retry_limit" in row.keys():
+                data["startup_retries_remaining"] = row["startup_retry_limit"] - row["startup_retries_used"]
         if include_sample and data["state"] in {"running", "stopping"} and "process_sample" in row.keys():
             if sample := self._fresh_process_sample(row["process_sample"]):
                 data["process_sample"] = sample
@@ -425,6 +437,9 @@ class ProcessJobs:
         startup = self.startup_timeout_seconds if startup_timeout_seconds is None else startup_timeout_seconds
         if type(startup) is not int or not 1 <= startup <= MAX_JOB_TIMEOUT_SECONDS:
             raise JobError(f"jobs.startup_timeout_seconds must be between 1 and {MAX_JOB_TIMEOUT_SECONDS} seconds")
+        startup_retries = self.foreground_start_retries if defer_supervisor else 0
+        if type(startup_retries) is not int or not 0 <= startup_retries < 2**63:
+            raise JobError("jobs.foreground_start_retries must be a nonnegative integer that fits in a job record")
         if not isinstance(label, str) or (label and (not label.isprintable() or len(label.encode()) > 200)):
             raise JobError("Use a one-line job label up to 200 UTF-8 bytes")
         label = label or "".join(char for char in Path(argv[0]).name[:48] if char.isprintable()) or "Command"
@@ -471,12 +486,12 @@ class ProcessJobs:
             db.execute("""INSERT INTO local_jobs (
                             id,workspace,owner,argv,cwd,label,seconds,state,created,foreground_turn,
                             detach_after_seconds,terminal,swarm_review,swarm_input,verifier_edit_plan,spec_verifier_item,
-                            require_attachment,absolute_deadline,startup_timeout_seconds,launch_retry_at
-                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            require_attachment,absolute_deadline,startup_timeout_seconds,launch_retry_at,startup_retry_limit
+                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                        (job_id, self.workspace, self.owner, args, requested, label, timeout_seconds,
                         now, foreground_turn, detach_after_seconds, terminal, swarm_review, swarm_input,
                         verifier_edit_plan, spec_verifier_item, require_attachment, absolute_deadline,
-                        startup, None if defer_supervisor else now))
+                        startup, None if defer_supervisor else now, startup_retries))
         if not defer_supervisor:
             self._launch_supervisor(job_id, env=env, foreground_launch_at=now if foreground_turn is not None else None)
         return self._admission({"id": job_id, "owner": self.owner, "label": label, "terminal": terminal})
@@ -566,9 +581,13 @@ class ProcessJobs:
         return not self._alive(row["id"])
 
     def resume_foreground(self, job_id, turn, command, *, allow_launch, env=None, pipefail=False, before_launch=None,
-                          verifier_edit_plan_sha256=None, spec_verifier_item_sha256=None):
+                          verifier_edit_plan_sha256=None, spec_verifier_item_sha256=None, automatic=False):
         """Reissue an unstarted job if needed and return its admitted pipefail setting."""
-        with self._db(write=True) as db:
+        from wairu.sessions.turn_cancellation import require_no_cancel
+        from wairu.sessions.turn_pausing import require_no_pause
+
+        authorization = self.session_journal.transaction(write=True) if allow_launch else nullcontext()
+        with authorization as session_db, self._db(write=True) as db:
             row = self._row(db, job_id)
             if row["foreground_turn"] != turn:
                 raise JobError("The foreground command does not belong to this turn")
@@ -588,13 +607,23 @@ class ProcessJobs:
             admitted_pipefail = os.name != "nt" and shell == shell_command_argv(command, pipefail=True)
             if not self._foreground_launch_needed(row):
                 return admitted_pipefail
+            if automatic and self._supervisor_startup_exit(row) is None:
+                return admitted_pipefail
             if not allow_launch:
                 raise JobError("Current shell policy blocks launching the queued command")
             if shell != shell_command_argv(command, pipefail=pipefail):
                 raise JobError("Current shell policy differs from the queued command's shell")
+            if automatic and row["startup_retries_used"] >= row["startup_retry_limit"]:
+                raise JobError("Automatic supervisor startup retries are exhausted. Resume the turn to recover the job.")
+            if automatic and row["absolute_deadline"] is not None and row["absolute_deadline"] <= time.time():
+                raise JobError("The recorded turn deadline elapsed before the queued command started.")
+            require_no_cancel(session_db, self.workspace, turn, "effect.started")
+            require_no_pause(session_db, self.workspace, turn)
             if before_launch is not None:
-                before_launch(db)
+                before_launch(session_db)
             launch_at = self._requeue_supervisor(db, job_id)
+            if automatic:
+                db.execute("UPDATE local_jobs SET startup_retries_used=startup_retries_used+1 WHERE id=?", (job_id,))
         # The lease and the saved launch time let only this launch claim the queued row.
         self._launch_supervisor(job_id, env=env, foreground_launch_at=launch_at)
         return admitted_pipefail

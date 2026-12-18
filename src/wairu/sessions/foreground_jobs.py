@@ -33,6 +33,8 @@ def format_foreground_job(job_id, observation=None):
         parts.append(f"exit {observation['returncode']}")
     elif "supervisor_exit_code" in observation:
         parts.append(f"supervisor exit {observation['supervisor_exit_code']} before command start")
+    if used := observation.get("startup_retries_used"):
+        parts.append(f"startup retries used {used}")
     parts.append(f"stdout {observation['stdout_bytes']:,} B, stderr {observation['stderr_bytes']:,} B")
     return " · ".join(parts)
 
@@ -93,6 +95,7 @@ class ForegroundCommand:
         self.absolute_deadline = absolute_deadline
         self.spec_verifier_item_sha256 = contract_digest(spec_verifier_item) if spec_verifier_item is not None else None
         self._shell_invocation = None
+        self._startup_authority = None
 
     async def launch(self, command, timeout_seconds):
         admitted = await self._launch(
@@ -106,14 +109,16 @@ class ForegroundCommand:
         self._shell_invocation = command, self.pipefail
         return admitted
 
-    async def recover(self, command, *, allow_launch, before_launch=None):
+    async def recover(self, command, *, allow_launch, before_launch=None, automatic=False):
         pipefail = await self._launch(
             self.jobs.resume_foreground, self.job_id, self.turn_id, command,
             allow_launch=allow_launch, env=self.env, pipefail=self.pipefail, before_launch=before_launch,
             verifier_edit_plan_sha256=self.verifier_edit_plan_sha256,
             spec_verifier_item_sha256=self.spec_verifier_item_sha256,
+            automatic=automatic,
         )
         self._shell_invocation = command, pipefail
+        self._startup_authority = (command, before_launch) if allow_launch else None
 
     async def _launch(self, operation, *args, **kwargs):
         worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
@@ -133,7 +138,7 @@ class ForegroundCommand:
     def inspect(self):
         return self.jobs.foreground(self.job_id, self.turn_id)
 
-    async def collect(self, observe=None):
+    async def collect(self, observe=None, *, before_start_retry=None):
         start = time.monotonic()
         last_state, next_sample = None, start
         last_sample_at = None
@@ -159,8 +164,13 @@ class ForegroundCommand:
                     "message": "The command continues under this job ID. Use read_job for output and the final exit status.",
                 }
             if state["state"] == "unknown":
-                raise JobError(state["detail"] or "The foreground command lost its supervisor. Its exit status is unknown.")
-            if state["state"] not in ACTIVE_JOB_STATES:
+                if self._startup_authority is None or not state.get("startup_retries_remaining"):
+                    raise JobError(state["detail"] or "The foreground command lost its supervisor. Its exit status is unknown.")
+                command, before_launch = self._startup_authority
+                if before_start_retry is not None:
+                    await before_start_retry()
+                await self.recover(command, allow_launch=True, before_launch=before_launch, automatic=True)
+            elif state["state"] not in ACTIVE_JOB_STATES:
                 return await asyncio.to_thread(self._terminal_result, state)
             await asyncio.sleep(_POLL_INTERVAL)
 
