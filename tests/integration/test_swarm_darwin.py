@@ -1778,6 +1778,19 @@ main()
             batch = run(*launch)
         [member] = batch["members"]
         assert member["state"] == "completed" and len(writer.requests) == repair_phase + 1 + int(pinned_retry)
+        if external:
+            from wairu.sessions.swarm_timeline import format_swarm_timeline
+
+            timeline = run("swarm", "timeline", batch["batch_id"])
+            checks = [row["darwin_live_sources"] for row in timeline["worker_events"]
+                      if row.get("step") == 3 and row.get("darwin_live_sources")]
+            assert checks == [{"files": 2, "missing": 0, "reused": False}] + (
+                [{"files": 2, "missing": 0, "reused": True}] if pinned_retry else []
+            )
+            text = format_swarm_timeline(timeline)
+            assert "Live source check · 2 files · 0 missing" in text
+            if pinned_retry:
+                assert "Pinned source check reused · 2 files · 0 missing" in text
         assert (checkout / "source.txt").read_text() == (latest if pinned_retry else new) + "\n"
         assert (checkout / "neighbour.txt").read_text() == other + "\n"
         assert (origin / "source.txt").read_text() == old + "\n"

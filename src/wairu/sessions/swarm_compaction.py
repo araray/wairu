@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+from inspect import signature
 from collections.abc import Mapping
 
 from wairu.sessions.automatic_compaction import compaction_policy
 from wairu.sessions.headless_compaction import (
     DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS, ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE,
 )
+from wairu.sessions.summary_live_sources import live_limits, valid_live_limits
 from wairu.sessions.worktree_read_context import (
     BATCHED_WORKTREE_HISTORY,
     COALESCED_WORKTREE_HISTORY,
@@ -17,6 +19,8 @@ from wairu.sessions.worktree_read_context import (
 
 HISTORICAL_EVIDENCE = 1
 WORKTREE_CONTINUATION_EVIDENCE = 1
+WORKTREE_LIVE_LIMITS = "worktree_live_source_limits"
+WORKTREE_LIVE_SETTINGS = frozenset({"worktree_live_max_bytes", "worktree_live_max_paths"})
 DEFAULT_CONTINUATION_TOKENS = 6000
 DEFAULT_WORKTREE_ROLLING_TOKENS = 24000
 DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES = 8192
@@ -223,21 +227,28 @@ def worker_compaction_policy(settings):
         from wairu.sessions.swarm_feedback_reuse import PARTIAL_PAGE_REUSE
 
         policy["source_feedback_reuse_version"] = PARTIAL_PAGE_REUSE
+    if policy.get("worktree_retire_stale_sources") and (limits := live_limits(
+        settings, scope="worktree", section="wairu.swarm_compaction",
+    )):
+        policy[WORKTREE_LIVE_LIMITS] = limits
     return {**policy, "history_evidence": HISTORICAL_EVIDENCE, "worktree_continuation_evidence": continuation}
 
 
-def default_worker_compaction_policy(client, *, worktree=False, routes=()):
+def default_worker_compaction_policy(client, *, worktree=False, routes=(), source_settings=None):
     from wairu.sessions.coding_handoff import supports_handoff
 
     if not supports_handoff(client):
         return None
     settings = {"auto": "literal", "keep_recent": 1, "continuation_threshold_tokens": DEFAULT_CONTINUATION_TOKENS}
     if worktree:
+        settings.update({key: value for key, value in (source_settings or {}).items() if key in WORKTREE_LIVE_SETTINGS})
         settings["rolling_threshold_tokens"] = DEFAULT_WORKTREE_ROLLING_TOKENS
         settings["rolling_on_reported_pressure"] = True
         settings["worktree_continuation_page_bytes"] = DEFAULT_WORKTREE_CONTINUATION_PAGE_BYTES
         if routes and all(_uses_opted_in_tokenizer(client, route) for route in routes):
             settings["rolling_tokenizer"] = "provider"
+    else:
+        settings["worktree_live_max_paths"] = 0
     return worker_compaction_policy(settings)
 
 
@@ -259,6 +270,10 @@ def validate_worker_compaction_policy(policy):
     if not isinstance(policy, dict):
         raise ValueError("Invalid recorded swarm compaction policy")
     base = dict(policy)
+    if WORKTREE_LIVE_LIMITS in base:
+        limits = base.pop(WORKTREE_LIVE_LIMITS)
+        if base.get("worktree_retire_stale_sources") is not True or not valid_live_limits(limits):
+            raise ValueError("Invalid recorded worktree live-source policy")
     if "source_feedback_reuse_version" in base:
         from wairu.sessions.swarm_feedback_reuse import PARTIAL_PAGE_REUSE
 
@@ -306,6 +321,11 @@ def admit_worker_compaction(client, receipt, policy):
 
     if not supports_handoff(client):
         raise ValueError("Swarm compaction requires native llmcore history preparation")
+    methods = (client.chat, getattr(client, "chat_with_usage", None))
+    if WORKTREE_LIVE_LIMITS in policy and any(
+        "tool_result_projections" not in signature(method).parameters for method in methods if method is not None
+    ):
+        policy = {key: value for key, value in policy.items() if key != WORKTREE_LIVE_LIMITS}
     if _pins_context_reserves(policy) and "context_reserves" not in policy:
         defaults = getattr(client, "default_context_reserves", None)
         if defaults is not None:

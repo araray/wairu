@@ -12018,6 +12018,13 @@ source revisions to rebuild the input. In `[wairu.swarm_darwin]`,
 `source_live_max_bytes` and `source_live_max_paths` bound each check.
 Either value can be zero to disable live checks on new workers.
 
+Lite writers with the worktree's literal history policy also recheck
+previously delivered numbered reads, including those in a rolling
+handoff. Set `worktree_live_max_bytes` and `worktree_live_max_paths`
+under `[wairu.swarm_compaction]` to bound each check. Either value can be
+zero. `wairu swarm timeline` reports the Lite read receipts that were
+superseded and the file counts for Darwin's fresh and reused checks.
+
 When Darwin confirms an inner limit, Wairu can continue unfinished work
 within the remaining Swarm turns. A report that needs an operator decision
 still stops the worker. If the original checkout is unchanged and the

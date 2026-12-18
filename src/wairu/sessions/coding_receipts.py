@@ -2051,9 +2051,9 @@ class CodingReceipts(JournalWriter):
                         or max(proof["read_results"]) >= max(proof["edit_results"])):
                     raise ValueError("Invalid staged source retirement receipt")
             if "live_source_retirement" in body:
-                from wairu.sessions.live_native_sources import valid_live_retirement
+                from wairu.sessions.live_native_sources import live_native_source_limits, valid_live_retirement
 
-                if (not self.opened.get("recent_live_source_limits") or not body.get("replay_pin")
+                if (not live_native_source_limits(self.opened) or not body.get("replay_pin")
                         or not valid_live_retirement(body["live_source_retirement"], self, step)):
                     raise ValueError("Invalid live native source retirement receipt")
             if "live_search_edge_retirement" in body:
@@ -2064,15 +2064,19 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid live workspace search relationship receipt")
             if "live_handoff_source_retirement" in body:
                 from wairu.sessions.coding_handoff import _handoff
-                from wairu.sessions.live_native_sources import valid_live_handoff_retirement
+                from wairu.sessions.live_native_sources import live_native_source_limits, valid_live_handoff_retirement
                 from wairu.sessions.swarm_feedback_reuse import handoff_projection_digest
 
-                cut = (self.interactive_cut(step, apply_retry=True) if self.opened.get("interactive_compaction")
-                       else self.context_retry_handoff or self.rolling_cut)
+                worker_live = self.category == "swarm-turn" and live_native_source_limits(self.opened)
+                if self.opened.get("interactive_compaction"):
+                    cut = self.interactive_cut(step, apply_retry=True)
+                else:
+                    cut = (self.context_retry_handoff or {}).get("handoff") or self.rolling_cut or self.active_handoff
                 proof = body["live_handoff_source_retirement"]
                 reads = {int(key) for field in ("live_source_retirement", "live_search_edge_retirement")
                          for key in body.get(field, {})}
-                if (self.opened.get("live_rolling_source_history") is not True or not body.get("replay_pin") or not cut
+                if (not (worker_live or self.opened.get("live_rolling_source_history") is True)
+                        or not body.get("replay_pin") or not cut
                         or not valid_live_handoff_retirement(proof, reads)
                         or proof["base_sha256"] != handoff_projection_digest(_handoff(cut), cut["text"])):
                     raise ValueError("Invalid live rolling source retirement receipt")

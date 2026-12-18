@@ -6,6 +6,7 @@ from pathlib import Path
 
 from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.live_search_sources import LiveSearchUpdate, observe_live_search
+from wairu.sessions.saved_text_reads import saved_text_root
 from wairu.sessions.search_source_retirement import native_search_feedback, native_workspace_search
 from wairu.sessions.summary_live_sources import (
     LiveSourceChecks,
@@ -22,18 +23,32 @@ from wairu.sessions.swarm_source_retirement import (
 )
 
 
+def live_native_source_limits(opened):
+    from wairu.sessions.swarm_compaction import WORKTREE_LIVE_LIMITS
+
+    if opened.get("worker", {}).get("worktree"):
+        return (opened.get("compaction") or {}).get(WORKTREE_LIVE_LIMITS)
+    return opened.get("recent_live_source_limits")
+
+
 class LiveNativeSources:
-    def __init__(self, turn, allowed):
+    def __init__(self, turn, allowed, *, replay_revisions=None):
         self.turn = turn
-        self.root = Path(turn.workspace)
-        self.checks = LiveSourceChecks(self.root, turn.opened["recent_live_source_limits"], allowed)
+        self.root = Path(saved_text_root(turn))
+        self.checks = LiveSourceChecks(self.root, live_native_source_limits(turn.opened), allowed)
+        self.replay_revisions = replay_revisions
         self.retired = {}
         self.retired_edges = {}
 
     def _replace(self, tool, path, revision, sequence):
         if not _revision(revision):
             return None
-        observed = self.checks.revision(tool, path)
+        if self.replay_revisions is not None:
+            observed = self.replay_revisions.get(str(sequence), {}).get(path, "unavailable")
+            if observed != "unavailable" and not self.checks.allowed(tool, path):
+                return None
+        else:
+            observed = self.checks.revision(tool, path)
         if observed in (revision, "unavailable"):
             return None
         self.retired.setdefault(str(sequence), {})[path] = observed
@@ -194,13 +209,13 @@ def valid_live_retirement(record, turn, step):
     """Check the attribution against historical receipts without touching the current filesystem."""
     if not isinstance(record, dict) or not record:
         return False
-    limits = turn.opened["recent_live_source_limits"]
+    limits = live_native_source_limits(turn.opened)
     reads = {str(turn.result_sequences[key]): row["result"] for key, row in turn.results.items()
              if row["step"] < step and row.get("executed") is True and row["result"].get("success") is True
              and (row["result"].get("file_page") is True or row["result"].get("compact_range_feedback") is True
                   or (turn.opened.get("whole_file_source_history") and row["result"].get("local_text_observation"))
                   or (turn.opened.get("live_search_source_history") and native_workspace_search(row)))}
-    root, paths = Path(turn.workspace), set()
+    root, paths = Path(saved_text_root(turn)), set()
     for sequence, affected in record.items():
         if sequence not in reads or not isinstance(affected, dict) or not affected:
             return False

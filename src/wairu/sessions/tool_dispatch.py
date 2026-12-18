@@ -3155,6 +3155,33 @@ class ToolDispatcher:
         except (OSError, RuntimeError, ValueError):
             return False
 
+    def _allows_worktree_live_read(self, entries, checkout, name, path):
+        from wairu.subagents import ScopedToolSource
+
+        tool, source = self._resolve_tool(name, entries)
+        if (tool is None or tool.execution_target == "remote" or tool.requires_approval
+                or not self._tool_is_advertisable(tool)
+                or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
+                or (source is not None and (type(source) is not ScopedToolSource
+                                           or source.direct_handler(name) is not tool.handler))
+                or not ((name == "read_file_lines" and _is_builtin_file_reader(tool)) or _is_builtin_range_reader(tool))):
+            return False
+        reader = tool.handler.__self__
+        target = checkout.root / path
+        try:
+            return reader.worker_checkout is checkout and reader._resolve(str(target)) == target
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            return False
+
+    def _live_source_checker(self, receipts, entries):
+        from wairu.sessions.live_native_sources import live_native_source_limits
+
+        if not (receipts.opened.get("summary_live_limits") or live_native_source_limits(receipts.opened)):
+            return None
+        if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.checkout:
+            return partial(self._allows_worktree_live_read, entries, receipts.worker.checkout)
+        return partial(self._allows_live_source_read, entries, Path(receipts.workspace))
+
     def _saved_text_reader(self, receipts, entries, *, archive=None):
         policy = receipts.coding_rolling_policy if receipts else None
         worker = isinstance(receipts, RecordedWorkerTurn) and (archive or worker_saved_text_enabled(receipts))
@@ -4893,10 +4920,7 @@ class ToolDispatcher:
                             ),
                             **({"text_reader": saved_reader} if saved_reader else {}),
                             mcp_reader=mcp_reader if any(tool.name == READ_MCP_OUTPUT for tool in llmcore_tools or ()) else None,
-                            live_source_allowed=partial(
-                                self._allows_live_source_read, tool_entries, Path(receipts.workspace),
-                            ) if (receipts.opened.get("summary_live_limits")
-                                  or receipts.opened.get("recent_live_source_limits")) else None,
+                            live_source_allowed=self._live_source_checker(receipts, tool_entries),
                         )
                         if measure_context:
                             details = await read_live_context(self._llmcore, self._session_id)
@@ -6318,13 +6342,15 @@ class ToolDispatcher:
                     if projections:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}
             live_retirement = live_edge_retirement = live_handoff_retirement = None
-            if step and live_source_allowed and receipts.opened.get("recent_live_source_limits"):
-                from wairu.sessions.live_native_sources import LiveNativeSources
+            from wairu.sessions.live_native_sources import LiveNativeSources, live_native_source_limits
 
-                live = LiveNativeSources(receipts, live_source_allowed)
-                staged = await asyncio.to_thread(live.staged, step, prepared_options, self._session_id)
-                if staged:
-                    prepared_options = {**prepared_options, "required_staged_tool_result_projections": staged}
+            if step and live_source_allowed and live_native_source_limits(receipts.opened):
+                replay_revisions = previous.get("live_source_retirement", {}) if worker_turn and owner_retry else None
+                live = LiveNativeSources(receipts, live_source_allowed, replay_revisions=replay_revisions)
+                if not worker_turn:
+                    staged = await asyncio.to_thread(live.staged, step, prepared_options, self._session_id)
+                    if staged:
+                        prepared_options = {**prepared_options, "required_staged_tool_result_projections": staged}
                 history_tools = {"read_file", "read_file_lines", "read_file_ranges"}
                 if receipts.opened.get("live_search_source_history") is True:
                     history_tools.add("search_code")
@@ -6332,7 +6358,7 @@ class ToolDispatcher:
                        for row in receipts.results.values()):
                     if source_session is None:
                         source_session = await self._saved_source_session()
-                    if (receipts.opened.get("live_rolling_source_history") is True and retirement_key
+                    if ((worker_turn or receipts.opened.get("live_rolling_source_history") is True) and retirement_key
                             and (handoff := prepared_options.get(retirement_key))):
                         base = original_active_handoff if retirement_key == "active_history_handoff" else original_handoff
                         handoff, live_handoff_retirement = await asyncio.to_thread(
@@ -6346,9 +6372,8 @@ class ToolDispatcher:
                 live_retirement = live.retired
                 live_edge_retirement = live.retired_edges
                 if (live_retirement or live_edge_retirement) and (
-                    completion is None or not all(self._supports_chat_field(field) for field in (
-                        "tool_result_projections", "required_staged_tool_result_projections",
-                    ))
+                    completion is None or not self._supports_chat_field("tool_result_projections")
+                    or (not worker_turn and not self._supports_chat_field("required_staged_tool_result_projections"))
                 ):
                     raise UnsettledTurn("contract_changed", "Live source retirement requires pinned llmcore tool results")
             fingerprint_options = (

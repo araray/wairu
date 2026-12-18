@@ -2381,14 +2381,16 @@ class LocalSwarm:
                             reasoning_tokens=worker_generation_budget["reasoning_tokens"],
                         )
                 operator_worktree = bool(_operator_submission and checkout_mounts and (guarded or worker_checkpoint))
+                from wairu.sessions.swarm_compaction import WORKTREE_LIVE_SETTINGS, default_worker_compaction_policy
+
                 if engine_names and all(name == "darwin" for name in engine_names):
                     compaction_policy = None
-                elif (native_stream or operator_worktree) and not self._worker_compaction_config:
-                    from wairu.sessions.swarm_compaction import default_worker_compaction_policy
-
+                elif ((native_stream or operator_worktree)
+                      and not self._worker_compaction_config.keys() - WORKTREE_LIVE_SETTINGS):
                     compaction_policy = default_worker_compaction_policy(
                         self.dispatcher._llmcore, worktree=operator_worktree,
                         routes=tuple(route for route, engine in zip(routes, engine_names) if engine != "darwin"),
+                        source_settings=self._worker_compaction_config,
                     )
                 elif (operator_worktree and compaction_policy and compaction_policy["auto"] == "literal"
                         and "continuation_threshold_tokens" not in self._worker_compaction_config):

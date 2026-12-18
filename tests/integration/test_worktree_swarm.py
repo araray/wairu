@@ -6679,6 +6679,142 @@ main()
             assert route["prepared_handoff"]["source_ranges"] == []
 
 
+@pytest.mark.parametrize("storage", ["native", "literal", "exact-retry", "deleted"])
+def test_resumed_lite_writer_refreshes_delivered_worktree_reads(tmp_path, storage):
+    from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    original = "ORIGINAL-DELIVERED-ROW\n"
+    updated = "CURRENT-DELIVERED-ROW\n"
+    latest = "LATEST-OPERATOR-ROW\n"
+    sibling = "UNCHANGED-NEIGHBOUR\n"
+    padding = "".join(f"Line {line:02d} has retained padding. " + "x" * 95 + "\n" for line in range(1, 31))
+    tail = padding if storage == "literal" else ""
+    (origin / "source.txt").write_text(original + tail)
+    (origin / "neighbour.txt").write_text(sibling)
+    fixture.git(origin, "init", "-qb", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "base")
+    expected = byte_revision((updated + tail).encode())
+
+    class Worker:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            step = len(self.requests)
+            messages = body["messages"]
+            if step == 1:
+                return "source-pair", "read_file_ranges", {"ranges": [
+                    {"path": "source.txt", "limit": 31 if tail else 1}, {"path": "neighbour.txt", "limit": 1},
+                ]}
+            if step == 2:
+                assert original.strip() in fixture.native_feedback(messages, "source-pair")[-1][1]
+                return "neighbour", "read_file_lines", {"path": "neighbour.txt", "limit": 1}
+            if step == 3:
+                assert sibling.strip() in fixture.native_feedback(messages, "neighbour")[-1][1]
+                feedback = fixture.native_feedback(messages, "source-pair")
+                if feedback:
+                    assert storage != "literal"
+                    [changed, unaffected] = json.loads(feedback[-1][1])["results"]
+                    assert sibling.strip() in json.dumps(unaffected)
+                else:
+                    assert storage == "literal"
+                    [quote] = [row for message in messages
+                               if "Handoff from settled conversation history" in (message["content"] or "")
+                               for line in message["content"].splitlines()
+                               if line.startswith("{") and (row := json.loads(line)).get("result_for") == "source-pair"]
+                    if "text" in quote:
+                        [changed, unaffected] = json.loads(quote["text"])["results"]
+                        assert sibling.strip() in json.dumps(unaffected)
+                    else:
+                        assert "numbered_ranges" in quote, f"The retained read has no live projection: {quote}"
+                        [changed] = [row for row in quote["numbered_ranges"] if row["range"] == 1]
+                        [unaffected] = [row for row in quote["read_ranges_again"] if row["range"] == 2]
+                        assert unaffected["read_again"]["path"] == str(checkout / "neighbour.txt")
+                assert original.strip() not in json.dumps(changed)
+                if storage == "deleted":
+                    assert changed == {
+                        "path": str(checkout / "source.txt"), "source_revision_superseded": True, "source_state": "missing",
+                    }
+                    return "Checked that source.txt was removed and the neighbour remains current. GOAL_COMPLETE"
+                assert changed.get("read_current") == {
+                    "path": str(checkout / "source.txt"), "expected_revision": expected,
+                }
+                return "fresh", "read_file_lines", {"path": "source.txt", "limit": 1}
+            assert step == 4
+            current = latest if storage == "exact-retry" else updated
+            assert current.strip() in fixture.native_feedback(messages, "fresh")[-1][1]
+            return "Checked both current files. GOAL_COMPLETE"
+
+    stop = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+original = RecordedWorkerTurn.add
+async def add(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    if (kind, body.get('step')) == CUT:
+        os._exit(74)
+
+RecordedWorkerTurn.add = add
+main()
+"""
+    worker = Worker()
+    cli = Path(sys.executable).with_name("wairu")
+    with fixture.serve(worker) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = os.environ.get("PYTHONPATH", str(Path(wairu.__file__).resolve().parents[1]))
+        with Path(flags[1]).open("a") as profile:
+            profile.write("\n[wairu.plugins.files]\nbatch_reads=true\n")
+            if storage == "literal":
+                profile.write('\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=1\nrolling_threshold_bytes=1850\n'
+                              'rolling_reopen_text_reads=true\nrolling_reopen_batch_reads=true\n')
+            if storage == "native":
+                profile.write("\n[wairu.swarm_compaction]\nworktree_live_max_paths=2\n")
+
+        def run(*args):
+            code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, origin, 75)
+            assert (code, expired, worker.failures) == (0, False, []), (output, error, worker.failures)
+            return json.loads(output)
+
+        assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")["assignment"]
+        launch = ("swarm", "run", "--task", "Inspect the assigned workspace.", "--model", f"deepseek:{fixture.MODEL}",
+                  "--worktree", f"1={assignment}")
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-B", "-c", "CUT = ('tool.result', 1)\n" + stop, *flags[:2], *launch], env, origin, 75,
+        )
+        assert (code, expired, len(worker.requests)) == (74, False, 2), (output, error, worker.failures)
+        if storage == "deleted":
+            (checkout / "source.txt").unlink()
+        else:
+            (checkout / "source.txt").write_text(updated + tail)
+        [batch] = run("swarm", "list")
+        args = ("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown")
+        if storage == "exact-retry":
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-B", "-c", "CUT = ('attempt.started', 2)\n" + stop, *flags[:2], *args], env, origin, 75,
+            )
+            assert (code, expired, len(worker.requests)) == (74, False, 2), (output, error, worker.failures)
+            (checkout / "source.txt").write_text(latest)
+            args = ("swarm", "resume", batch["id"], "--generation", "2", "--member", "1", "--retry-unknown")
+        result = run(*args)
+        assert result["members"][0]["state"] == "completed"
+        assert len(worker.requests) == (3 if storage == "deleted" else 4)
+        timeline = run("swarm", "timeline", batch["id"])["worker_events"]
+        retired = [event for event in timeline if event.get("step") == 2 and event.get("live_source_retirement")]
+        assert len(retired) == 1 + int(storage == "exact-retry")
+        assert all(event["live_source_retirement"]["sources"] == 1 for event in retired)
+        if storage == "literal":
+            [projection] = retired
+            assert projection["live_handoff_source_retirement"]["read_results"] == projection["live_source_retirement"]["read_results"]
+    assert (origin / "source.txt").read_text() == original + tail
+
+
 @pytest.mark.parametrize("selection", ["explicit", "profile-default", "masked", "multi-failure", "multi-source"])
 def test_worktree_writer_rechecks_the_whole_pinned_profile_after_draft_recovery(tmp_path, selection):
     from benchmarks import replacement as fixture

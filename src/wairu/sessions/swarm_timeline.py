@@ -611,6 +611,13 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                     "receipt": repeat["receipt"], "previous_receipt": repeat["previous_receipt"],
                     "excerpt_chars": len(repeat["excerpt"]), "excerpt_clipped": repeat["excerpt_clipped"],
                 }
+        if (entry["kind"] == "attempt.started"
+                and isinstance(sources := body.get("darwin_live_source_revisions"), dict) and sources):
+            entry["darwin_live_sources"] = {
+                "files": len(sources),
+                "missing": sum(revision == "missing" for revision in sources.values()),
+                "reused": "owner_retry_sequence" in body,
+            }
         if body.get("darwin_provider_recovered") is True:
             entry["original_attempt_sequence"] = body["attempt_sequence"]
             entry["provider_reply_recovered"] = True
@@ -1218,6 +1225,9 @@ def format_swarm_worker_entry(entry):
             details += f" · {check['check']} {check['state']}"
         if repeat := revisions.get("repeated_read"):
             details += f" · unchanged reread #{repeat['receipt']} repeats #{repeat['previous_receipt']}"
+    if sources := entry.get("darwin_live_sources"):
+        state = "Pinned source check reused" if sources["reused"] else "Live source check"
+        details += ("\n" if details else "") + f"  {state} · {sources['files']} files · {sources['missing']} missing"
     if usage := entry.get("darwin_usage"):
         labels = {
             "prompt_tokens": "input", "completion_tokens": "output", "cached_tokens": "cached",
