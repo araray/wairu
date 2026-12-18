@@ -15243,7 +15243,9 @@ original shell result and report the number of affected paths.
 Set `finish_after_check = false` under `[wairu.protocol]` if more work
 should be possible after verification. This is the default for reserved
 turns without required edits. Set it to `true` to finish those turns on a
-current pass too.
+current pass too. Wairu still rechecks the approved file revisions
+before the next ordinary tool request when automatic finish is disabled
+or when the turn has no verifier reservation.
 
 In a recorded headless turn with this setting, an apparent final answer
 can trigger the exact verifier once while an ordinary round still remains
