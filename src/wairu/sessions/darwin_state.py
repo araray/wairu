@@ -16,7 +16,7 @@ _LEGACY_ACTIVITY_KEYS = frozenset({
     "pending_activities_text",
     "parsed_activity_requests",
 })
-_WORKSPACE_READS = frozenset({"read_file", "read_file_lines", "read_file_ranges", "list_dir", "glob", "grep"})
+_WORKSPACE_READS = frozenset({"read_file", "read_file_lines", "read_file_ranges", "list_dir", "glob", "grep", "search_code"})
 
 
 class WairuDarwinState(EnhancedAgentState):

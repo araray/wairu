@@ -1892,6 +1892,7 @@ async def _run_headless(
                     source_history_enabled,
                 )
                 from wairu.sessions.darwin_stream import reflection_context_enabled, supports_native_decision_stream
+                from wairu.sessions.darwin_workspace_search import SEARCH_POLICY, search_history_enabled
                 from wairu.sessions.patch_undo import reviewed_file_undo_bytes
 
                 recorded_config = dict(darwin_config or {})
@@ -1924,6 +1925,7 @@ async def _run_headless(
                     recorded_config, CognitiveCycle, recorded_config["retire_stale_tool_sources"],
                 ):
                     recorded_config[LIVE_SOURCE_LIMITS] = source_limits
+                recorded_config[SEARCH_POLICY] = search_history_enabled(recorded_config, bool(source_limits))
                 grouped = recorded_config.setdefault("headless_grouped_patches", recorded_config["headless_observe_file_edits"])
                 if type(grouped) is not bool or (grouped and not recorded_config["headless_observe_file_edits"]):
                     raise ValueError("headless_grouped_patches requires a boolean and headless_observe_file_edits.")

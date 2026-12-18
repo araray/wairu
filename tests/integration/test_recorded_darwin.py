@@ -2549,9 +2549,12 @@ def test_headless_darwin_retries_the_exact_unconfirmed_native_stream(tmp_path, m
     ("headless", "numbered-external"), ("interactive", "numbered-external"),
     ("headless", "plain-external"), ("headless", "grep-external"), ("headless", "numbered-observe-external"),
     ("headless", "numbered-delete-external"), ("headless", "numbered-repeat-external"),
+    ("headless", "search-external"), ("interactive", "search-external"),
+    ("headless", "search-dependency-external"),
 ], ids=["numbered-headless", "numbered-interactive", "plain-headless", "plain-interactive", "plain-recovered",
         "grep-lines", "grep-grouped", "grep-recovered", "external-headless", "external-avui",
-        "external-plain", "external-grep", "external-observe", "external-delete", "external-repeat"])
+        "external-plain", "external-grep", "external-observe", "external-delete", "external-repeat",
+        "external-search", "external-search-avui", "external-search-dependency"])
 def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_path, monkeypatch, surface, reader):
     import select
 
@@ -2560,6 +2563,8 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
     interactive = surface == "interactive"
     plain = reader.startswith("plain")
     grep = reader.startswith("grep")
+    search = reader.startswith("search")
+    dependency = reader == "search-dependency-external"
     external = reader.endswith("-external")
     recover_observe = reader == "numbered-observe-external"
     recover_read = reader.endswith("-recovered")
@@ -2572,19 +2577,29 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
         monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
         from replacement_interactive import Peer
 
+    if search:
+        pytest.importorskip("semantiscan")
+    if dependency:
+        pytest.importorskip("tree_sitter_javascript")
     workspace = tmp_path / "checkout"
     workspace.mkdir()
-    edited, neighbor = workspace / "candidate.txt", workspace / "neighbor.txt"
+    edited = workspace / ("candidate.js" if dependency else "candidate.txt")
+    neighbor = workspace / "neighbor.txt"
     old, new, other = "ORIGINAL-NUMBERED-ROW", "CURRENT-NUMBERED-ROW", "UNCHANGED-NEIGHBOR-ROW"
     ending = "\r\n" if plain else "\n"
     nearby = "EDITED-FILE-NEARBY-CONTEXT"
     original_bytes = (old + ending + (nearby + ending if grep else "")
                       + ("padding " * 85 + ending if not interactive else "")).encode()
+    if dependency:
+        original_bytes = b"import './dependency';\nimport './stable';\n"
+        (workspace / "dependency.js").write_text("export const dependency = 1;\n")
+        (workspace / "stable.js").write_text("export const stable = 1;\n")
     edited.write_bytes(original_bytes)
     neighbor.write_text(other + "\n" + ("EXTRA-LATER-MATCH-ROW\n" if grep else ""), encoding="utf-8")
     final = "Verified the revised numbered source."
     prompt = "Check the source, change the selected line, and read it again."
     seen, observations = [], []
+    dependency_query = {"query": "what does candidate.js import?", "strategy": "dependency"}
     edit_step = 2 if plain else 1
     reread_step = edit_step + int(not external)
 
@@ -2612,6 +2627,10 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
             if grep:
                 view = "lines" if reader == "grep-lines" else "grouped"
                 return "original", "grep", {"pattern": "-ROW", "view": view, "max_results": 2, "after": 1}
+            if search:
+                if dependency:
+                    return "original", "search_code", dependency_query
+                return "original", "search_code", {"query": "ROW", "strategy": "lexical", "top_k": 2}
             return "original", "read_file_ranges", {"ranges": [{"path": edited.name}, {"path": neighbor.name}]}
         prefix = '{"recent_iterations"'
         history, = [content[content.index(prefix):] for message in messages
@@ -2623,6 +2642,11 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
             return f"Final Answer: {final}"
         if step == reread_step + 1:
             [current] = [row for row in data["recent_iterations"] if (row.get("action") or {}).get("id") == "current"]
+            if dependency:
+                assert current["tool_result"]["execution_success"]
+                assert "import './stable';" in current["tool_result"]["content"]
+                assert "import './dependency';" not in current["tool_result"]["content"]
+                return f"Final Answer: {final}"
             assert current["tool_result"]["execution_success"] and new in current["tool_result"]["content"]
             assert "sha256:" + hashlib.sha256(edited.read_bytes()).hexdigest() in current["tool_result"]["content"]
             if repeat:
@@ -2630,6 +2654,14 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
             return f"Final Answer: {final}"
         [read] = [row for row in data["recent_iterations"] if (row.get("action") or {}).get("id") == "original"]
         result = read["tool_result"]["content"]
+        if dependency:
+            report = json.loads(result)
+            assert report["repeat_search"] is True
+            hits = report.get("results", report.get("search_results", []))
+            assert [edge["imported"] for hit in hits for edge in hit.get("relationships", [])] == ["stable.js"]
+            [stale] = [hit for hit in hits if hit.get("dependency_evidence_superseded")]
+            assert stale["file_path"] == edited.name and "source_revision_superseded" not in stale
+            return "current", "search_code", dependency_query
         if step == 1 and plain:
             assert old in result and "EXTERNAL-UNAPPROVED-EDIT" not in result
             if recover_read:
@@ -2650,15 +2682,24 @@ def test_foreground_darwin_refreshes_superseded_source_after_edit_recovery(tmp_p
             [unaffected] = [row for row in data["recent_iterations"] if (row.get("action") or {}).get("id") == "neighbor"]
             assert other in unaffected["tool_result"]["content"]
         elif grep:
-            search = json.loads(result)
-            assert "next_search" not in search and nearby not in result
-            [changed] = search["superseded_files"]
+            report = json.loads(result)
+            assert "next_search" not in report and nearby not in result
+            [changed] = report["superseded_files"]
             if interactive:
-                [unaffected] = search["files"]
+                [unaffected] = report["files"]
                 assert other in json.dumps(unaffected)
             else:
-                [read_again] = search["read_again"]
+                [read_again] = report["read_again"]
                 assert read_again["path"] == str(neighbor)
+        elif search:
+            report = json.loads(result)
+            assert report["repeat_search"] is True
+            rows = {row["file_path"]: row for row in report.get("results", report.get("search_results", []))}
+            changed, unchanged = rows[edited.name], rows[neighbor.name]
+            if "content" in unchanged:
+                assert other == unchanged["content"]
+            else:
+                assert unchanged["next_read"]["path"] == str(neighbor)
         else:
             changed, unaffected = json.loads(result)["results"]
             if "read_again" in unaffected:
@@ -2693,7 +2734,7 @@ async def stop_after_original_read(self, *, extra, **options):
     if os.environ.get("STOP_AFTER_READ") and saved.get("act", {}).get("action", {}).get("id") == "original":
         os._exit(75)
     if (os.environ.get("STOP_AFTER_COMPLETED_READ") == str(extra.get("iteration"))
-            and extra.get("numbered_source_history")):
+            and (extra.get("numbered_source_history") or os.environ.get("STOP_WITHOUT_SOURCE_HISTORY"))):
         os._exit(74)
 
 DarwinRecording.checkpoint = stop_after_original_read
@@ -2717,10 +2758,14 @@ main()
         if recover_read:
             before += "source_live_max_paths = 0\n"
         batch = "\n[wairu.plugins.files]\nbatch_reads = true\n"
+        if search:
+            batch += '\n[wairu.plugins.semantiscan]\nenabled = true\nstrategy = "lexical"\n'
         profile.write_text(before + batch)
         entry = Path(sys.executable).with_name("wairu")
         common = ["--config", str(profile)]
         initial_env = {**env, "STOP_AFTER_COMPLETED_READ": str(edit_step)} if external else env
+        if search:
+            initial_env["STOP_WITHOUT_SOURCE_HISTORY"] = "1"
         if interactive:
             command = [*common, "run", "--engine", "darwin", "--session", "source-history", "--tui-backend", "avui"]
             with Peer([*launcher, *command], initial_env, workspace, 75, tmp_path / "original.log") as peer:
@@ -2741,7 +2786,7 @@ main()
 
                 assert until(stopped, seconds=25) == (74,), provider.failures
         else:
-            initial_tool = "read_file" if plain else "grep" if grep else "read_file_ranges"
+            initial_tool = "read_file" if plain else "grep" if grep else "search_code" if search else "read_file_ranges"
             tools = f"{initial_tool},read_file_lines,patch_file"
             code, expired, output, error = replacement.invoke(launcher[0], [
                 *launcher[1:], *common, "--engine", "darwin", "--record-turn", "--output-format", "jsonl",
@@ -2761,12 +2806,19 @@ main()
         assert not observations
         if external:
             assert edited.read_bytes() == original_bytes
-            if deleted:
+            if dependency:
+                (workspace / "dependency.ts").write_text("export const dependency = 2;\n")
+            elif deleted:
                 edited.unlink()
             else:
                 edited.write_bytes(original_bytes.replace(old.encode(), new.encode()))
-        assert not edited.exists() if deleted else new in edited.read_text()
+        if dependency:
+            assert edited.read_bytes() == original_bytes
+        else:
+            assert not edited.exists() if deleted else new in edited.read_text()
         option = "retire_whole_file_sources" if plain else "retire_grep_sources" if grep else "retire_stale_tool_sources"
+        if search:
+            option = "retire_workspace_search_sources"
         profile.write_text(before + f"{option} = false\n" + ("source_live_max_paths = 0\n" if external else "") + batch)
         if interactive:
             with Peer([str(entry), *command], env, workspace, 75, tmp_path / "resumed.log") as peer:
@@ -2792,6 +2844,16 @@ main()
         )]
     [read] = next(row["numbered_source_history"] for row in checkpoints if row.get("numbered_source_history"))
     assert old not in json.dumps(read) and read["call"] == "original"
+    if search:
+        assert read["tool"] == "search_code"
+    if dependency:
+        def targets(receipt):
+            return [edge["imported"] for hit in receipt["cursors"] for edge in hit["relationships"]]
+
+        refreshed = next(receipt for row in checkpoints for receipt in (row.get("numbered_source_history") or [])
+                         if receipt["call"] == "current")
+        assert targets(read) == ["dependency.js", "stable.js"]
+        assert targets(refreshed) == ["stable.js"]
     if plain:
         assert read["cursors"] == [{"path": str(edited), "expected_revision": "sha256:" + hashlib.sha256(original_bytes).hexdigest()}]
         assert edited.read_bytes().startswith((new + ending).encode())
@@ -2808,7 +2870,7 @@ main()
     if grep and retain_raw:
         prefix = original_result["content"].removesuffix("...[truncated]")
         assert pending["result"]["content"].startswith(prefix)
-    else:
+    elif not dependency:
         assert old in original_result["content"]
     if test_reflection:
         original_reflection = next(row["state"]["iterations"][0]["reflection"] for row in checkpoints

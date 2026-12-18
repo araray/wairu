@@ -14653,6 +14653,14 @@ new turns. `source_live_max_bytes` and `source_live_max_paths` under
 disable live checks for new turns. Existing turns keep their recorded
 budget.
 
+Recorded Darwin also rechecks verified workspace `search_code` hits
+and dependency relationships before a new model request. A changed
+hit gets a current read cursor. A changed or shadowed dependency
+prompts a fresh search while retaining unaffected evidence. When the
+saved search is clipped, Darwin uses bounded read cursors and verified
+relationships. Set `[wairu.darwin].retire_workspace_search_sources = false`
+to turn this off for new turns.
+
 Set `[wairu.darwin].recover_read_decisions = true` to preserve the native
 file-read choice before the read returns. Use a positive
 `repl_read_observation_bytes` or `headless_read_observation_bytes` for the

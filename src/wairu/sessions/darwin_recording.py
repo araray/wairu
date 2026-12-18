@@ -455,6 +455,10 @@ class DarwinRecording:
 
                 if config.get("retire_stale_tool_sources") is not True or not valid_live_limits(config["live_source_limits"]):
                     raise ValueError("Invalid recorded Darwin live source policy.")
+            from wairu.sessions.darwin_workspace_search import SEARCH_POLICY, search_history_enabled
+
+            if SEARCH_POLICY in config:
+                search_history_enabled(config, checks_sources)
             limited_input = (recorded_version & ~_DARWIN_UNITTEST_OUTPUT_OFFSET) >= _DARWIN_INPUT_LIMIT_OFFSET
             if bool(phase_input_limit(config)) != limited_input:
                 raise ValueError("The Darwin recording version and native input limit disagree.")
@@ -595,6 +599,7 @@ class DarwinRecording:
         elif self.opening and self.pending:
             if kind == "darwin.checkpoint":
                 from wairu.sessions.darwin_source_history import (
+                    SEARCH_POLICY,
                     SOURCE_HISTORY,
                     validate_source_history,
                 )
@@ -608,9 +613,11 @@ class DarwinRecording:
                     workspace = Path(self.writer.workspace)
                     plain_root = workspace if config.get("retire_whole_file_sources") is True else None
                     grep_root = workspace if config.get("retire_grep_sources") is True else None
+                    search_root = workspace if config.get(SEARCH_POLICY) is True else None
                     if SOURCE_HISTORY in body:
                         validate_source_history(body[SOURCE_HISTORY], snapshot_limits(config)["max_iterations"],
-                                                sequence - 1, plain_root=plain_root, grep_root=grep_root)
+                                                sequence - 1, plain_root=plain_root, grep_root=grep_root,
+                                                search_root=search_root)
                     if plain_read:
                         if plain_root is None:
                             raise ValueError("Darwin whole-file observations require the recorded source policy.")

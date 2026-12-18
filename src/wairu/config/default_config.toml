@@ -224,6 +224,8 @@ repl_history_bytes = 8192
 # retire_whole_file_sources = true
 # Include built-in grep results in recorded Darwin source retirement.
 # retire_grep_sources = true
+# Recheck search_code hits and dependency links when Darwin live source checks are active.
+# retire_workspace_search_sources = true
 # Bounds for each live Darwin source check. Either zero disables the live checks on new turns.
 # source_live_max_bytes = 8388608
 # source_live_max_paths = 64

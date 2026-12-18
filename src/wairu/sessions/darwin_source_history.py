@@ -8,8 +8,16 @@ from pathlib import Path
 
 from wairu.plugins.line_reader import READ_FILE_RANGES_LIMIT, numbered_page_handoff
 from wairu.sessions.darwin_read_observation import SOURCE_READERS, is_observation_reader
+from wairu.sessions.darwin_workspace_search import (
+    SEARCH,
+    SEARCH_POLICY,
+    render_search_update,
+    search_coordinates,
+    validate_search_coordinates,
+)
 from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.live_search_sources import observe_verified_search
 from wairu.sessions.summary_live_sources import LiveSourceChecks, live_limits
 from wairu.sessions.swarm_source_retirement import (
     latest_native_revisions,
@@ -122,18 +130,21 @@ def _grep_cursors(payload, root):
     return list(files.values())
 
 
-def validate_source_history(rows, maximum, tail, *, plain_root=None, grep_root=None):
+def validate_source_history(rows, maximum, tail, *, plain_root=None, grep_root=None, search_root=None):
     readers = set(SOURCE_READERS)
     if plain_root is not None:
         readers.add(PLAIN_READER)
     if grep_root is not None:
         readers.add("grep")
+    if search_root is not None:
+        readers.add(SEARCH)
     if not isinstance(rows, list) or len(rows) > maximum:
         raise ValueError("Invalid Darwin source history")
     previous = 0
     for row in rows:
         if (not isinstance(row, dict)
-                or row.keys() != {"iteration", "call", "tool", "through", "digest", "cursors"}
+                or row.keys() != ({"iteration", "call", "tool", "through", "digest", "cursors"}
+                                  | ({"source_root"} if row.get("tool") == SEARCH else set()))
                 or type(row["iteration"]) is not int or row["iteration"] <= previous
                 or not isinstance(row["call"], str) or not row["call"]
                 or not isinstance(row["tool"], str) or row["tool"] not in readers
@@ -147,6 +158,8 @@ def validate_source_history(rows, maximum, tail, *, plain_root=None, grep_root=N
         elif row["tool"] == "grep":
             if not all(_valid_grep_cursor(cursor, grep_root) for cursor in cursors):
                 raise ValueError("Invalid Darwin grep source observation")
+        elif row["tool"] == SEARCH:
+            validate_search_coordinates(cursors, row["source_root"], search_root)
         elif (len(cursors) > READ_FILE_RANGES_LIMIT or (row["tool"] == "read_file_lines" and len(cursors) != 1)
               or not any(cursors) or any(cursor is not None and not _valid_cursor(cursor) for cursor in cursors)):
             raise ValueError("Invalid Darwin numbered source observation")
@@ -156,7 +169,7 @@ def validate_source_history(rows, maximum, tail, *, plain_root=None, grep_root=N
 class DarwinSourceHistory:
     def __init__(self, recording, tools, retained, *, live_readers=()):
         from wairu.sessions.darwin_source_guidance import workspace_read_resolver
-        from wairu.sessions.tool_dispatch import _is_builtin_whole_file_reader
+        from wairu.sessions.tool_dispatch import _is_builtin_code_tool, _is_builtin_whole_file_reader
 
         self._recording = recording
         self._retained = retained
@@ -172,24 +185,35 @@ class DarwinSourceHistory:
         )
         if self.plain_enabled:
             self._readers.add(PLAIN_READER)
+        live_readers = tuple(live_readers)
         self._limits = config.get(LIVE_SOURCE_LIMITS)
         self._resolvers = {
             tool.name: resolver for tool in live_readers
             if tool.name in self._readers and (resolver := workspace_read_resolver(tool)) is not None
         }
+        self._workspace_search = next((
+            tool.handler.__self__ for tool in live_readers
+            if tool.name == SEARCH and tool.idempotent and not tool.requires_approval and tool.execution_target != "remote"
+            and _is_builtin_code_tool(tool, SEARCH)
+            and tool.handler.__self__.allows_saved_workspace_excerpt(self._root, None)
+        ), None) if config.get(SEARCH_POLICY) is True and "read_file_lines" in self._resolvers else None
+        if self._workspace_search is not None:
+            self._readers.add(SEARCH)
         self._live_revisions = {}
+        self._live_searches = {}
+        self._superseded_edges = set()
         self._source_revisions = {}
         rows = recording.extra.get(SOURCE_HISTORY, ())
         self._reads = {row["iteration"]: row for row in rows if row["tool"] in self._readers}
         # Filter a full saved page before applying the model's history excerpt limit.
-        self._grep_results = {}
-        if "grep" in self._readers:
+        self._search_results = {}
+        if self._readers & {"grep", SEARCH}:
             for summary in (recording.extra.get("state") or {}).get("iterations", ()):
                 number = summary["iteration_number"]
                 result = summary.get("tool_result") or {}
-                if (self._reads.get(number, {}).get("tool") == "grep" and not result.get("truncated")
+                if (self._reads.get(number, {}).get("tool") in {"grep", SEARCH} and not result.get("truncated")
                         and isinstance(content := result.get("content"), str)):
-                    self._grep_results[number] = content
+                    self._search_results[number] = content
         self._pending_plain = None
         self._cache_tail = None
         self._latest = {}
@@ -231,10 +255,10 @@ class DarwinSourceHistory:
         if row is None:
             return {}
         self._reads[number] = row
-        if action.name == "grep":
-            self._grep_results[number] = result.content
-            if len(self._grep_results) > self._retained:
-                del self._grep_results[next(iter(self._grep_results))]
+        if action.name in {"grep", SEARCH}:
+            self._search_results[number] = result.content
+            if len(self._search_results) > self._retained:
+                del self._search_results[next(iter(self._search_results))]
         # Live history can retain more turns than the configured snapshot.
         return {SOURCE_HISTORY: list(self._reads.values())[-self._retained:]}
 
@@ -247,13 +271,24 @@ class DarwinSourceHistory:
             return row if row and (row["iteration"], row["call"], row["digest"]) == (number, action.id, digest) else None
         if (payload := _decode(result.content)) is None:
             return None
-        cursors = _grep_cursors(payload, self._root) if action.name == "grep" else _cursors(action.name, payload)
+        search = {}
+        if action.name == SEARCH:
+            cursors, source = search_coordinates(payload, self._root)
+            search["source_root"] = source
+        elif action.name == "grep":
+            cursors = _grep_cursors(payload, self._root)
+        else:
+            cursors = _cursors(action.name, payload)
         if not any(cursors):
             return None
         return {"iteration": number, "call": action.id, "tool": action.name, "through": self._recording.writer.tail,
-                "digest": digest, "cursors": list(cursors)}
+                "digest": digest, "cursors": list(cursors), **search}
 
     def _allowed_live_read(self, name, relative):
+        if name == SEARCH:
+            return (self._workspace_search is not None
+                    and self._workspace_search.allows_saved_workspace_excerpt(self._root, relative)
+                    and self._allowed_live_read("read_file_lines", relative))
         resolver = self._resolvers.get(name)
         target = self._root / relative
         try:
@@ -263,10 +298,16 @@ class DarwinSourceHistory:
 
     def _snapshot_sources(self, reads):
         checks = LiveSourceChecks(self._root, self._limits, self._allowed_live_read)
-        revisions, superseded = {}, set()
+        revisions, superseded, searches = {}, set(), {}
         for read in reads:
             observed = {}
-            for cursor in read["cursors"]:
+            cursors = read["cursors"]
+            if read["tool"] == SEARCH:
+                hits = {hit["rank"]: hit for hit in cursors}
+                if update := observe_verified_search(checks, hits, read["source_root"]):
+                    searches[read["iteration"]] = update
+                cursors = [hit["next_read"] for hit in cursors]
+            for cursor in cursors:
                 if not cursor or not _valid_grep_cursor({key: cursor[key] for key in ("path", "expected_revision")}, self._root):
                     continue
                 path = Path(cursor["path"])
@@ -277,24 +318,30 @@ class DarwinSourceHistory:
                         superseded.add(cursor["path"])
             if observed:
                 revisions[read["iteration"]] = observed
-        return revisions, superseded
+        return revisions, superseded, searches
 
-    def _check_read_scope(self, state, revisions, superseded):
+    def _check_read_scope(self, state, revisions, superseded, searches):
         current = {path: revision for row in revisions.values() for path, revision in row.items()}
-        if any(self._source_revisions.get(path) != revision for path, revision in current.items()
-               if path in self._source_revisions or path in superseded):
+        edges = {(number, rank, position) for number, update in searches.items() for rank, position in update.positions}
+        if edges - self._superseded_edges or any(
+            self._source_revisions.get(path) != revision for path, revision in current.items()
+            if path in self._source_revisions or path in superseded
+        ):
             state.invalidate_workspace_reads()
+        self._superseded_edges.update(edges)
         return current
 
     async def prepare(self, state, iteration_numbers):
         reads = [self._reads[number] for number in reversed(iteration_numbers) if number in self._reads]
         if not reads:
             self._live_revisions = {}
+            self._live_searches = {}
             self._source_revisions = {}
             return
-        revisions, superseded = await asyncio.to_thread(self._snapshot_sources, reads)
-        self._source_revisions = self._check_read_scope(state, revisions, superseded)
+        revisions, superseded, searches = await asyncio.to_thread(self._snapshot_sources, reads)
+        self._source_revisions = self._check_read_scope(state, revisions, superseded, searches)
         self._live_revisions = revisions
+        self._live_searches = searches
 
     async def project_observation(self, state, iteration, bound):
         """Recheck the pending ACT result before its observation is reflected to the model."""
@@ -302,13 +349,14 @@ class DarwinSourceHistory:
         result = iteration.act_output.tool_result
         if (read := self._read_receipt(iteration.iteration_number, action, result)) is None:
             return None
-        revisions, superseded = await asyncio.to_thread(self._snapshot_sources, (read,))
-        if not superseded:
+        revisions, superseded, searches = await asyncio.to_thread(self._snapshot_sources, (read,))
+        if not superseded and not searches:
             return None
         summary = {"tool_result": {"content": result.content}}
-        projected = self._project_read(summary, summary["tool_result"], read, {}, revisions[read["iteration"]], bound)
+        projected = self._project_read(summary, summary["tool_result"], read, {}, revisions.get(read["iteration"], {}),
+                                       bound, search=searches.get(read["iteration"]))
         if projected is not summary:
-            self._source_revisions.update(self._check_read_scope(state, revisions, superseded))
+            self._source_revisions.update(self._check_read_scope(state, revisions, superseded, searches))
             return projected["tool_result"]["content"]
         return None
 
@@ -333,13 +381,21 @@ class DarwinSourceHistory:
                 or action.get("name") != read["tool"] or not result.get("execution_success") or result.get("is_error")):
             return summary
         return self._project_read(summary, result, read, self._confirmed_edits(),
-                                  self._live_revisions.get(read["iteration"], {}), bound)
+                                  self._live_revisions.get(read["iteration"], {}), bound,
+                                  search=self._live_searches.get(read["iteration"]))
 
-    def _project_read(self, summary, result, read, current, live, bound):
+    def _project_read(self, summary, result, read, current, live, bound, *, search=None):
         cursors, tool = read["cursors"], read["tool"]
         if tool == "grep":
-            raw = self._grep_results.get(read["iteration"], result.get("content", ""))
+            raw = self._search_results.get(read["iteration"], result.get("content", ""))
             return _project_grep(summary, result, read, raw, current, bound, live=live)
+        if tool == SEARCH:
+            if search is None:
+                return summary
+            raw = self._search_results.get(read["iteration"], result.get("content", ""))
+            report = _decode(raw) if contract_digest(raw) == read["digest"] else None
+            return _project_summary(summary, result, render_search_update(search, report, bound), bound,
+                                    source="workspace search")
         markers = [_cursor_marker(cursor, read["through"], current, live) if cursor else None for cursor in cursors]
         if not any(markers):
             return summary

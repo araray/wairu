@@ -47,7 +47,13 @@ class LiveSearchUpdate:
 
 
 def observe_live_search(checks, report, released):
-    update = LiveSearchUpdate(hits=dict(verified_search_excerpts(report, checks.root)))
+    hits = dict(verified_search_excerpts(report, checks.root))
+    return observe_verified_search(checks, hits, report.get("source_root", "."), released=released["results"])
+
+
+def observe_verified_search(checks, hits, source_root, *, released=None):
+    """Check admitted hits even if a recorded engine retained only their coordinates."""
+    update = LiveSearchUpdate(hits=hits)
     for rank, hit in update.hits.items():
         path = hit["file_path"]
         observed = checks.revision("search_code", path)
@@ -65,11 +71,11 @@ def observe_live_search(checks, report, released):
             update.markers[rank] = marker
             continue
         update.current.add(rank)
-        row = released["results"][rank - 1]
+        row = hit if released is None else released[rank - 1]
         if not isinstance(row, dict) or not isinstance(edges := row.get("relationships"), list):
             continue
         for position, edge in enumerate(hit.get("relationships", ()), 1):
-            if edge in edges and checks.edge_state(edge, path, report.get("source_root", ".")) in ("changed", "missing"):
+            if edge in edges and checks.edge_state(edge, path, source_root) in ("changed", "missing"):
                 update.positions.append([rank, position])
                 update.edges.setdefault(rank, []).append(edge)
     return update if update.sources or update.positions else None
