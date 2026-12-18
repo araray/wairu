@@ -10,6 +10,7 @@ from wairu.sessions.coding_archive import (
     confirm_saved_completion_session,
     read_bound_saved_completion,
     recover_bound_card_completion,
+    recover_settled_openrouter_completion,
     saved_completion_spend,
     session_store_client,
 )
@@ -177,14 +178,25 @@ async def _retain_candidate(client, receipt, manifest, turns):
         return None
 
     reply = await read_bound_saved_completion(client, binding, worker.session)
-    if reply is None and turn.managed_budget_route is None:
+    if reply is None:
         ledger = BudgetLedger(receipt.journal, receipt.workspace)
         guard = await asyncio.to_thread(ledger.bind, turn.budget_id, turn.spend_owner_for_completion(key))
-        reply = await recover_bound_card_completion(
-            client, turn, binding, guard, pool=turn.pool, verify_reply=verified_spend,
-            adopt_if=lambda saved_reply: completed_answer(saved_reply) is not None,
-            settled_only=True,
-        )
+        if managed := turn.managed_budget_route:
+            def adopt_saved_reply(saved_reply):
+                if completed_answer(saved_reply) is None:
+                    return False
+                verified_spend(saved_reply)
+                return True
+
+            reply = await recover_settled_openrouter_completion(
+                client, binding, managed, guard, adopt_if=adopt_saved_reply,
+            )
+        else:
+            reply = await recover_bound_card_completion(
+                client, turn, binding, guard, pool=turn.pool, verify_reply=verified_spend,
+                adopt_if=lambda saved_reply: completed_answer(saved_reply) is not None,
+                settled_only=True,
+            )
     terminal = completed_answer(reply)
     if terminal is None:
         return False

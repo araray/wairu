@@ -1008,8 +1008,9 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
             return {"dispatch_state": SAVED_CONTEXT_PREFLIGHT, "context_preflight": {
                 "at": turn.last_preflight_sequence, **preflight,
             }}
-        if turn.pending_openrouter_reply_in(db) or turn.pending_card_reply_in(db):
-            return {"dispatch_state": SAVED_ACCOUNTING_REPLY}
+        if accounting := turn.pending_openrouter_reply_in(db) or turn.pending_card_reply_in(db):
+            return {"dispatch_state": SAVED_ACCOUNTING_REPLY,
+                    **({"saved_reply_charge_settled": True} if accounting == "settled" else {})}
         no_send = (turn.provider_no_send_source(db)
                    if turn.provider_retry_eligible or (worker.engine and turn.inflight is not None) else None)
         resumed_pool = (
@@ -1356,10 +1357,12 @@ def _mark_pending_guarded_replies(
             if not _unconfirmed_worker_charge(db, worker, generation, charge_ids):
                 continue
             # The provider may stage the reply between the two roster reads.
-            if ledger.native_request_reply_state_in(
+            if staged := ledger.native_request_reply_state_in(
                 db, worker.budget, worker.owner(generation), turn_id, attempt["seq"],
             ):
                 member["dispatch_state"] = SAVED_ACCOUNTING_REPLY
+                if "settled" in staged.values():
+                    member["saved_reply_charge_settled"] = True
             else:
                 member["pending_guarded_reply"] = {
                     "generation": generation, "attempt_sequence": attempt["seq"], "step": step,

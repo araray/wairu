@@ -130,6 +130,29 @@ async def recover_bound_card_completion(client, turn, binding, guard, *, pool, v
         raise UnsettledTurn("budget_unconfirmed", "The original native reply is awaiting a verified settlement") from exc
 
 
+async def recover_settled_openrouter_completion(client, binding, route, guard, *, adopt_if):
+    """Recover the original managed reply from an existing accounting receipt."""
+    from llmcore.exceptions import LLMCoreError, SessionInputChanged
+    from llmcore.providers.openrouter_spending import OpenRouterTextQuote
+    from llmcore.sessions import SessionInputPin
+
+    recover = getattr(client, "recover_openrouter_native_completion", None)
+    if not callable(recover) or not {"settled_only", "adopt_if"} <= inspect.signature(recover).parameters.keys():
+        return None
+    try:
+        return await recover(
+            SessionInputPin(**binding["session"]), binding["key"], spend_guard=guard,
+            quote=OpenRouterTextQuote.from_record(route.openrouter_quote), destination_revision=route.destination_revision,
+            settled_only=True, adopt_if=adopt_if,
+        )
+    except SessionInputChanged as exc:
+        raise UnsettledTurn("history_changed", "The pending reply no longer matches the saved session") from exc
+    except UnsettledTurn:
+        raise
+    except (OSError, ValueError, sqlite3.Error, LLMCoreError) as exc:
+        raise UnsettledTurn("budget_unconfirmed", "The original OpenRouter reply is awaiting a verified settlement") from exc
+
+
 def saved_completion_spend(reply, key, turn, *, pool, route):
     """Bind a saved completion to the exact charge and admitted destination."""
     if reply is None:

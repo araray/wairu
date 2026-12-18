@@ -1024,8 +1024,10 @@ def test_managed_openrouter_swarm_recovers_its_settled_read_proposal(coding, rou
 
 
 @_NEEDS_FORK
-def test_managed_swarm_settles_a_charged_terminal_reply_offline(coding, router_script, monkeypatch):
+@pytest.mark.parametrize("boundary", ["published", "charged-draft", "unsettled-draft", "charged-proposal"])
+def test_managed_swarm_settles_a_charged_terminal_reply_offline(coding, router_script, monkeypatch, boundary):
     from llmcore.providers.manager import ProviderManager
+    from llmcore.sessions.manager import SessionManager
 
     from wairu.sessions.spending import BudgetLedger
     from wairu.sessions.swarm_reads import read_receipts
@@ -1049,10 +1051,16 @@ def test_managed_swarm_settles_a_charged_terminal_reply_offline(coding, router_s
             return 200, [({"tool_calls": [call]}, "tool_calls")]
         [feedback] = [row for row in body["messages"] if row["role"] == "tool"]
         assert len(wire) == 2 and "answer = 0" in feedback["content"]
+        if boundary == "charged-proposal":
+            call = {"index": 0, "id": "inspect-again", "type": "function", "function": {
+                "name": "read_file_lines", "arguments": json.dumps({"path": "fixture.py", "offset": 1, "limit": 1}),
+            }}
+            return 200, [({"tool_calls": [call]}, "tool_calls")]
         return 200, [({"content": "The pinned line is verified. GOAL_COMPLETE"}, "stop")]
 
     router_script["respond"] = respond
     require = ToolDispatcher._require_coding_settlement
+    publish = SessionManager.save_session_if_input
 
     async def interrupt(self, spend, receipts):
         await require(self, spend, receipts)
@@ -1060,8 +1068,24 @@ def test_managed_swarm_settles_a_charged_terminal_reply_offline(coding, router_s
             assert len(wire) == len(accounting) == 2
             os._exit(74)
 
+    async def interrupt_publication(self, session, pin):
+        if session.id.startswith("swarm-") and any(message.role == "tool" for message in session.messages):
+            assert len(wire) == len(accounting) == 2
+            os._exit(74)
+        return await publish(self, session, pin)
+
+    def interrupt_accounting(generation):
+        if generation == "gen-tool-fixture-2":
+            assert len(wire) == len(accounting) == 2
+            os._exit(74)
+
     with monkeypatch.context() as cut:
-        cut.setattr(ToolDispatcher, "_require_coding_settlement", interrupt)
+        if boundary == "unsettled-draft":
+            router_script["on_accounting"] = interrupt_accounting
+        elif boundary == "published":
+            cut.setattr(ToolDispatcher, "_require_coding_settlement", interrupt)
+        else:
+            cut.setattr(SessionManager, "save_session_if_input", interrupt_publication)
         context = multiprocessing.get_context("fork")
         worker = context.Process(target=invoke, args=("swarm", "run", "--budget", budget, "--manifest", str(manifest)))
         worker.start()
@@ -1086,12 +1110,39 @@ def test_managed_swarm_settles_a_charged_terminal_reply_offline(coding, router_s
     assert read["confirmation"] is None and roster["state"] == "open"
     ledger = BudgetLedger(journal, workspace)
     charges = ledger.status(budget, attempts=True)
-    assert len(charges["attempts"]) == 2 and charges["settled"] == 714 and charges["held"] == 0
+    assert len(charges["attempts"]) == 2
+    if boundary == "unsettled-draft":
+        assert charges["settled"] == 357 and charges["held"] > 0
+    else:
+        assert charges["settled"] == 714 and charges["held"] == 0
+    with journal.transaction() as db:
+        drafts = db.execute("SELECT count(*) FROM openrouter_native_completions").fetchone()[0]
+    assert drafts == int(boundary != "published")
     args = ("swarm", "resume", stream["id"], "--generation", "1", "--settle", "--at", str(roster["through_seq"]))
+    recovery = invoke("swarm", "recovery", stream["id"])
+    assert recovery.exit_code == 0, recovery.output
+    offline = [choice for choice in json.loads(recovery.stdout)["choices"] if choice["action"] == "check_saved_reply"]
+    if boundary in {"charged-draft", "charged-proposal"}:
+        [choice] = offline
+        assert choice["members"] == [1] and choice["retry_unknown"] is False
+        assert choice["command"].split()[1:] == list(args)
+    else:
+        assert not offline
     settled = invoke(*args)
+    if boundary in {"unsettled-draft", "charged-proposal"}:
+        assert settled.exit_code == 2 and "unfinished results" in settled.output, (settled.output, settled.exception)
+        assert ledger.status(budget, attempts=True) == charges
+        assert read_swarm(journal, workspace, stream["id"]) == roster
+        assert read_receipts(journal, workspace, stream["id"]) == [read]
+        return
     assert settled.exit_code == 0, (settled.output, settled.exception)
     result = json.loads(settled.stdout)["members"][0]["result"]
     assert result["read_evidence"]["verified"] and result["summary"] == "The pinned line is verified."
     assert result["usage"]["reported_fees_usd"] == pytest.approx(0.0000007128)
+    if boundary == "charged-draft":
+        [draft] = [attempt for attempt in charges["attempts"] if attempt.get("completion_saved")]
+        del draft["completion_saved"]
+    with journal.transaction() as db:
+        assert db.execute("SELECT count(*) FROM openrouter_native_completions").fetchone()[0] == 0
     assert ledger.status(budget, attempts=True) == charges
     assert invoke(*args).stdout == settled.stdout

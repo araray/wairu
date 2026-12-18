@@ -458,6 +458,17 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=(), *, conv
                 "action": "settle", "members": recover_members, "retry_unknown": False,
                 "command": operator_settlement_command(batch, generation, cursor, repl=operator_conversation is not None),
             })
+        elif not selected and submission == "operator" and roster["state"] == "open":
+            charged_replies = [
+                member["ordinal"] for member in positions
+                if member["state"] == "started" and member.get("generation", 1) == generation
+                and member.get("saved_reply_charge_settled") and not (member.get("engine") or member.get("worktree"))
+            ]
+            if charged_replies:
+                choices.insert(0, {
+                    "action": "check_saved_reply", "members": charged_replies, "retry_unknown": False,
+                    "command": operator_settlement_command(batch, generation, cursor, repl=operator_conversation is not None),
+                })
         if parent_turn and not selected and (saved := [
             member["ordinal"] for member in roster["members"] if member.get("retained_completion")
         ]):
@@ -581,6 +592,8 @@ def format_swarm_recovery(report: dict) -> str:
             lines.append("Continue the generation already admitted by the original coding turn.")
         elif choice["action"] == "settle":
             lines.append("Close this generation from its saved results without starting a model client.")
+        elif choice["action"] == "check_saved_reply":
+            lines.append("Check the charged replies and publish any completed reviews without contacting their model providers.")
         elif choice["action"] == "settle_parent":
             lines.append("Publish the finished workers to their original turn without starting a model client."
                          " Refresh recovery to continue unfinished work.")
