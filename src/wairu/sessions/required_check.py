@@ -626,6 +626,10 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
         return report
     step, key = latest
     report.update(_shell_check_result(turn, step, key, detect_stale=True))
+    repair = getattr(turn, "check_repair_needed", None)
+    if repair and report["status"] == "passed" and report["result_sequence"] == repair["result_sequence"]:
+        return {**report, "status": "superseded",
+                "unconfirmed_edit_inputs": [row["path"] for row in repair["inputs"] if row["state"] != "after"]}
     if pending and (inputs := getattr(turn, "check_summary_inputs", None)):
         from wairu.sessions.required_edits import validate_final_check_edits
 

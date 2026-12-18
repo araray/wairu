@@ -1345,6 +1345,16 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 [verifier_tool] = tools
                 assert verifier_tool.name == name and verifier_tool.parameters["properties"]["command"]["enum"] == [args["command"]]
                 assert context[-1].content.startswith("The required check has no current passing result.")
+            elif last.tool_call_id == "read-drifted-candidate":
+                assert "value = 3" in last.content
+                name, args = "patch_file", {"path": "answer.py", "old_string": "value = 3", "new_string": "value = 2"}
+            elif finish_case == "repair-drift" and names[-2:] == ["read_file_lines", "patch_file"]:
+                assert '"replaced": 1' in last.content
+                name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
+            elif finish_case == "repair-drift" and names[-4:] == ["run_command", "read_file_lines", "patch_file", "run_command"]:
+                assert "Exit code: 0" in last.content and not tools
+                assert "passed on the current work" in context[-1].content
+                return {"message": {"role": "assistant", "content": "Repaired and verified the candidate."}}
             elif last.tool_call_id == "inspect-unpublished":
                 assert "value = 1" in last.content
                 return {"message": {"role": "assistant", "content": "", "tool_calls": [{
@@ -1548,6 +1558,15 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     if any("approved edits were unconfirmed" in (row.content or "") for row in context):
                         append_line("superseded-feedback", "unconfirmed approved edits")
                     return {"message": {"role": "assistant", "content": "The required check no longer covers this edit."}}
+                if finish_case == "repair-drift":
+                    assert {"read_file_lines", "patch_file"} <= {tool.name for tool in tools or ()}
+                    assert "approved edits were unconfirmed" in context[-1].content
+                    assert '["answer.py"]' in context[-1].content and "passed on the current work" not in context[-1].content
+                    return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "read-drifted-candidate", "type": "function", "function": {
+                            "name": "read_file_lines", "arguments": '{"path":"answer.py","limit":1}',
+                        },
+                    }]}}
                 if finish_case in {"stale-summary", "cancel-stale-summary"}:
                     assert not tools
                     guidance = context[-1].content
@@ -1752,7 +1771,7 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, ou
     from wairu.cli.main import app
 
     install_coding_provider(workspace, crash, reached, legacy_feedback=legacy_feedback)
-    if crash in {"check-reminder", "check-result", "check-checkpoint", "check-finish", "second-check-result",
+    if crash in {"check-reminder", "check-result", "check-checkpoint", "check-finish", "check.repair_needed", "second-check-result",
                  "check-text-read", "edit-reminder"}:
         original_add = CodingReceipts.add
 
@@ -1762,6 +1781,7 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback, *, ou
                     or (crash == "edit-reminder" and kind == "edit.reminder")
                     or (crash == "check-checkpoint" and kind == "check.checkpoint")
                     or (crash == "check-finish" and kind == "check.finish")
+                    or (crash == "check.repair_needed" and kind == crash)
                     or (crash == "check-text-read" and kind == "tool.result" and kwargs["result"].get("local_text_read"))
                     or (kind == "tool.result" and "shell_completion" in kwargs
                         and (crash == "check-result" or (crash == "second-check-result" and kwargs["step"] == 2)))):
@@ -6141,7 +6161,7 @@ def test_required_check_cannot_deliver_a_changed_implicitly_tracked_edit(workspa
     target = workspace / "answer.py"
     target.write_text("value = 3\n")
     profile.write_text(original + f"observe_required_check_edits={'false' if observe else 'true'}\n")
-    if cut == "shell-before-receipt":
+    if cut in {"shell-before-receipt", "check-result"} and observe:
         (workspace / "finish-after-check").write_text("superseded")
     elif observe:
         (workspace / "finish-after-check").write_text("stale-summary")
@@ -6153,12 +6173,12 @@ def test_required_check_cannot_deliver_a_changed_implicitly_tracked_edit(workspa
     if observe:
         assert check["unconfirmed_edit_inputs"] == ["answer.py"]
         assert result["response"] == "The required check no longer covers this edit."
-    if cut != "shell-before-receipt" and observe:
+    if cut == "check-finish" and observe:
         [observation] = result["required_check_final_inputs"]
         assert observation["path"] == "answer.py" and observation["state"] == "diverged"
     else:
         assert "required_check_final_inputs" not in result
-    if cut == "shell-before-receipt":
+    if cut in {"shell-before-receipt", "check-result"} and observe:
         assert (workspace / "superseded-feedback").read_text().splitlines() == ["unconfirmed approved edits"]
     assert target.read_text() == "value = 3\n" and (workspace / "checks").read_text() == "file checked\n"
     requests = (workspace / "requests").read_text()
@@ -6169,6 +6189,57 @@ def test_required_check_cannot_deliver_a_changed_implicitly_tracked_edit(workspa
     assert (workspace / "verifier-attempts").read_text() == "started\n"
     turn.load()
     assert required_check_report(turn) == check
+
+
+@pytest.mark.parametrize("cut_after_drift", [False, True])
+def test_recover_a_repairable_edit_changed_after_a_passing_check(workspace, cut_after_drift):
+    (workspace / "finish-after-check").write_text("repair-drift")
+    turn = interrupted(workspace, "check-result", launch_options=[
+        "--require-edit", "answer.py", "--require-check", shlex.join([sys.executable, "verify.py"]),
+        "--max-tool-rounds", "8",
+    ])
+    before = turn.status()["required_check"]
+    assert before["status"] == "passed" and turn.check_finish is None
+    target = workspace / "answer.py"
+    target.write_text("value = 3\n")
+    resume = ["--resume-turn", turn.id]
+    if cut_after_drift:
+        run_host(workspace, resume, crash="check.repair_needed")
+        turn.load()
+        pending = turn.status()["required_check"]
+        assert pending["status"] == "superseded" and pending["result_sequence"] == before["result_sequence"]
+        assert pending["unconfirmed_edit_inputs"] == ["answer.py"] and turn.inflight is None
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+        from wairu.sessions.trace_timeline import project_coding_timeline
+
+        events = turn.journal.events(str(workspace), "coding", turn.id)
+        entries, _, _ = project_coding_timeline(events)
+        [repair] = [entry for entry in entries.values() if entry["kind"] == "check.repair_needed"]
+        assert repair["result_sequence"] == before["result_sequence"] and repair["unconfirmed_edit_count"] == 1
+        assert "answer.py" not in str(repair)
+
+        [receipt] = [event for event in events if event["kind"] == "check.repair_needed"]
+        with turn.journal.transaction() as db:
+            turn.load_in(db, through=receipt["seq"] - 1)
+        with pytest.raises(ValueError, match="current passing result"):
+            turn._apply(receipt["kind"], {**receipt["body"], "result_sequence": before["result_sequence"] + 1},
+                        receipt["seq"])
+    code, result, stderr = run_host(workspace, resume)
+    assert code == 0, (result, stderr)
+    assert result["response"] == "Repaired and verified the candidate."
+    assert result["required_check"]["status"] == "passed"
+    assert result["required_check"]["result_sequence"] > before["result_sequence"]
+    assert result["required_edits"]["status"] == "passed"
+    turn.load()
+    assert turn.check_finish["step"] == 6
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"] * 2
+    assert target.read_text() == "value = 2\n"
+    assert (workspace / "handlers").read_text().splitlines() == [
+        "read_file_lines", "patch_file", "run_command", "read_file_lines", "patch_file", "run_command",
+    ]
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 7
+    assert run_host(workspace, resume)[:2] == (code, result)
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"] * 2
 
 
 @pytest.mark.parametrize("reserved", [False, True])

@@ -729,6 +729,7 @@ class CodingReceipts(JournalWriter):
         self.before_completion: int | None = None
         self.checkpoint_allocations: dict[int, dict[str, int]] = {}
         self.check_finish: dict[str, int] | None = None
+        self.check_repair_needed: dict | None = None
         self.check_summary_inputs: list[dict] | None = None
         self.opened: dict[str, Any] = {}
         self.participant_steps: dict[int, list[dict]] = {}
@@ -1838,6 +1839,19 @@ class CodingReceipts(JournalWriter):
                 self.before_completion = step
             else:
                 self.checkpoint_allocations[body.get("after_rounds", step)] = body
+        elif kind == "check.repair_needed":
+            step = body.get("step")
+            candidate = self.check_finish_candidate(step)
+            if (candidate is None or step >= self.ordinary_tool_round_limit or step in self.checkpoints
+                    or type(body.get("result_sequence")) is not int
+                    or set(body) != {"step", "result_sequence", "inputs"}
+                    or candidate["result_sequence"] != body["result_sequence"]):
+                raise ValueError("A verifier repair needs the current passing result and an ordinary tool round")
+            check = required_check_report(self)
+            inputs = body["inputs"]
+            if not isinstance(inputs, list) or validate_final_check_edits(self, check, inputs)["status"] != "superseded":
+                raise ValueError("A verifier repair needs a changed approved edit")
+            self.check_repair_needed = body
         elif kind == "check.finish":
             candidate = self.check_finish_candidate(body.get("step"))
             if (candidate is None or body != candidate or type(body.get("result_sequence")) is not int):
@@ -4582,6 +4596,7 @@ class CodingReceipts(JournalWriter):
 
     def check_checkpoint_candidate(self, step: object, *, observe_files: bool = False, recorded: dict | None = None) -> dict | None:
         if (type(step) is not int or step in self.checkpoints or self.check_reminder_step is not None
+                or step == (self.check_repair_needed or {}).get("step")
                 or self.inflight is not None or self.closed or self.cancelled or self.tool_stall
                 or step != max(self.steps, default=-1) + 1):
             return None

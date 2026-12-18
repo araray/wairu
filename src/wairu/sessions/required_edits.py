@@ -11,7 +11,7 @@ REQUIRED_EDIT_VERSION = 1
 REQUIRED_EDIT_CHECK_INPUTS_VERSION = 2
 REQUIRED_EDIT_CHECK_GUIDANCE_VERSION = 3
 REQUIRED_EDIT_VERIFIER_VERSIONS = (REQUIRED_EDIT_CHECK_INPUTS_VERSION, REQUIRED_EDIT_CHECK_GUIDANCE_VERSION)
-_LOCAL_FILE_TOOLS = frozenset({"patch_file", "edit_file", "write_file", PATCH_FILES})
+NATIVE_EDIT_TOOLS = frozenset({"patch_file", "edit_file", "write_file", PATCH_FILES})
 
 
 def _valid_edit_path(path):
@@ -54,7 +54,7 @@ def native_edit_images(turn, *, through_step=None):
 def approved_native_images(row, approval, effect):
     result = row["result"]
     name = result.get("tool_name")
-    if (row.get("executed") is not True or result.get("success") is not True or name not in _LOCAL_FILE_TOOLS
+    if (row.get("executed") is not True or result.get("success") is not True or name not in NATIVE_EDIT_TOOLS
             or (approval or {}).get("approved") is not True):
         return
     proof = (effect or {}).get("proof") or {}

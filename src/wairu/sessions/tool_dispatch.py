@@ -3766,10 +3766,12 @@ class ToolDispatcher:
         host_validation_policy = receipts.opened.get("host_tool_validation") if receipts else HOST_TOOL_VALIDATION_POLICY
         from wairu.plugins.builtin.files import symbol_suggestion_scope
         from wairu.sessions.required_edits import (
+            NATIVE_EDIT_TOOLS,
             REQUIRED_EDIT_CHECK_GUIDANCE_VERSION,
             edit_reminder,
             edit_reminder_paths,
             edit_requirement,
+            observe_final_check_edits,
             required_edits_report,
         )
         from wairu.sessions.required_check import (
@@ -5580,8 +5582,20 @@ class ToolDispatcher:
             )):
                 await receipts.add("check.checkpoint", str(_round + 1), **checkpoint)
             if reserves_check and tool_stall is None and (finish := receipts.check_finish_candidate(_round + 1)):
-                await receipts.add("check.finish", str(_round + 1), **finish)
-                check_finish_step = finish["step"]
+                if (receipts.opened.get("observe_required_check_edits")
+                        and check_step is None and finish["step"] < ordinary_round_limit
+                        and finish["step"] not in receipts.checkpoints
+                        and any(tool.name in NATIVE_EDIT_TOOLS and self._is_tool_allowed(tool.name)
+                                for tool in ordinary_tools or ())):
+                    check = required_check_report(receipts)
+                    inputs = await asyncio.to_thread(observe_final_check_edits, receipts, check)
+                else:
+                    inputs = None
+                if any(row["state"] != "after" for row in inputs or ()):
+                    await receipts.add("check.repair_needed", str(finish["step"]), **finish, inputs=inputs)
+                else:
+                    await receipts.add("check.finish", str(finish["step"]), **finish)
+                    check_finish_step = finish["step"]
             if reserves_check and check_step is None:
                 next_step = _round + 1
                 after_stall = check_follows_tool_stall(receipts, next_step)

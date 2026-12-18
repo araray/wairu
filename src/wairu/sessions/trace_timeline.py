@@ -138,6 +138,7 @@ _CODING_LABELS = {
     "check.reminder": "Required shell check requested",
     "check.checkpoint": "Early verification checkpoint requested",
     "check.finish": "Final answer requested after a passing check",
+    "check.repair_needed": "Approved edits changed after verification",
     "feedback.compacted": "Feedback compacted",
     "feedback.offloaded": "Feedback offloaded",
     **dict.fromkeys(TOOL_COMPACTION_EVENTS, "Tool descriptions shortened"),
@@ -428,10 +429,15 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
 
             if valid_summary_snapshot(snapshot):
                 entry["summary_source_snapshot"] = dict(Counter(row["state"] for row in snapshot["checks"].values()))
-        if kind == "check.finish" and type(source := body.get("result_sequence")) is int and (
+        if kind in {"check.finish", "check.repair_needed"} and type(source := body.get("result_sequence")) is int and (
             source < tail and entries.get(source, {}).get("kind") == "tool.result"
         ):
             entry["result_sequence"] = source
+            if kind == "check.repair_needed" and isinstance(inputs := body.get("inputs"), list):
+                entry["unconfirmed_edit_count"] = sum(
+                    isinstance(item, dict) and item.get("state") in ("before", "diverged")
+                    for item in inputs
+                )
         if kind == "review.source_invalidated" and type(source := body.get("result_sequence")) is int:
             read = entries.get(source, {})
             if (source < tail and read.get("kind") == "tool.result" and read.get("step") == step

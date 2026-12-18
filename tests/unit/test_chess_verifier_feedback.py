@@ -140,6 +140,20 @@ def test_summary_warning_exposes_counts_without_file_names():
     assert frame["replayed"] and ".py" not in str(frame)
 
 
+def test_chess_observer_links_verifier_repair_to_the_prior_result():
+    frames = []
+    projector = CodingFrames(lambda kind, **fields: frames.append({"type": kind, **fields}))
+    projector.receipt("check.repair_needed", {"step": 4, "result_sequence": 20, "inputs": [
+        {"path": "private.py", "result_sequence": 7, "state": "diverged"},
+    ]}, 21, replayed=True)
+    [verification] = report_activity(frames)["verification_steps"]
+    assert verification == {
+        "kind": "check.repair_needed", "step": 4, "result_sequence": 20, "unconfirmed_edit_count": 1,
+        "sequence": 21, "request_sequences": [], "calls": [],
+    }
+    assert "private.py" not in str(frames)
+
+
 def test_chess_observer_selects_only_distinct_capture_paths_inside_the_trial(tmp_path):
     root = tmp_path / "trial"
     first = root / "interrupted" / "trace.jsonl"

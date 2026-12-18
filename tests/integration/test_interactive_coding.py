@@ -75,12 +75,14 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
     from wairu.repl import session
 
     provider = install_coding_provider(root, crash, reached)
-    if crash == "change-before-summary":
+    if crash in {"change-before-summary", "change-before-finish"}:
         original_add = CodingReceipts.add
 
         async def change_after_verification(self, kind, key, **kwargs):
             await original_add(self, kind, key, **kwargs)
-            if kind == "check.finish":
+            if ((crash == "change-before-summary" and kind == "check.finish")
+                    or (crash == "change-before-finish" and kind == "tool.result"
+                        and "shell_completion" in kwargs and kwargs["step"] == 2)):
                 (root / "answer.py").write_text("value = 3\n")
 
         CodingReceipts.add = change_after_verification
@@ -3151,6 +3153,46 @@ def test_recorded_terminal_recovers_a_cancelled_summary_without_repeating_verifi
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
     assert (workspace / "verifier-attempts").read_text() == "started\n"
     assert (workspace / "checks").read_text() == "file checked\n"
+
+
+@pytest.mark.parametrize("backend", ["avui", "classic"])
+def test_terminal_approves_the_repair_when_a_passing_check_becomes_stale(workspace, monkeypatch, backend):
+    (workspace / "finish-after-check").write_text("repair-drift")
+    config = workspace / "fixture.toml"
+    config.write_text(config.read_text() + "\n[wairu.protocol]\nfinish_after_check=true\n")
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    with terminal("repair-drift.log", "--session", "owner", "--record-turns", "--max-tool-rounds", "8",
+                  backend=backend, fault="change-before-finish") as peer:
+        def operate(command):
+            peer.deadline = time.monotonic() + 40
+            peer.send(command)
+
+        peer.terminal(b"Enter sends" if backend == "avui" else b"wairu [owner]")
+        operate(f"/verify {command}\r".encode())
+        peer.terminal(b"Required shell check for new turns")
+        operate(b"/verify reserve\r")
+        peer.terminal(b"Final tool round reserved")
+        operate(PROMPT.encode() + b"\r")
+        for index, tool in enumerate(("patch_file", "run_command", "patch_file", "run_command"), start=1):
+            if backend == "avui":
+                peer.terminal(f"/allow {index}".encode())
+                operate(f"/allow {index}\r".encode())
+            else:
+                peer.terminal(f"Approve {tool}?".encode())
+                operate(b"y\r")
+        peer.terminal(b"Required shell check passed")
+        operate(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+
+    turn = _turn(workspace)
+    assert turn.closed["response"] == "Repaired and verified the candidate."
+    assert turn.closed["required_check"]["status"] == "passed"
+    assert turn.check_finish["step"] == 6
+    assert turn.check_repair_needed["step"] == 3
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"] * 2
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 7
 
 
 @pytest.mark.parametrize("gated", [False, True])

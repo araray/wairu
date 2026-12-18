@@ -15233,6 +15233,13 @@ The `check.finish` event and `check_finish` usage field link that request to
 the passing shell result. Early smoke checks, failed checks and superseded
 results leave the repair path available.
 
+If a tracked file changed after the passing exit and ordinary editing
+rounds are still available, Wairu keeps the editing tools available.
+It gives the model the original shell result and the affected paths.
+A repair and a new check each follow the original approval policy.
+JSONL and the trace timeline link the `check.repair_needed` event to the
+original shell result and report the number of affected paths.
+
 Set `finish_after_check = false` under `[wairu.protocol]` if more work
 should be possible after verification. This is the default for reserved
 turns without required edits. Set it to `true` to finish those turns on a

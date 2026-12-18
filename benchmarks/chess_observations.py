@@ -25,7 +25,7 @@ _CONTEXT_OUTCOMES = {
     "model.context_retry_stopped",
 }
 _CONTEXT_MARKS = _CONTEXT_OUTCOMES | {"model.context_retry_prepared", "model.retry_scheduled"}
-_CHECK_MARKS = {"check.checkpoint", "check.reminder", "check.finish"}
+_CHECK_MARKS = {"check.checkpoint", "check.reminder", "check.finish", "check.repair_needed"}
 _CHECK_SUFFIX = re.compile(r"[ \t]*(?:[012]?>&[012][ \t]*)*[|;&\n]")
 _TOOL_MARKS = {
     "tool.proposed", "tool.approval_requested", "tool.approval", "tool.started", "tool.settled",
@@ -354,9 +354,8 @@ def _verification_steps(marks, requests, tool_calls):
                "request_sequences": [at for at, _ in attempts], "calls": []}
         if turn is not None:
             row["turn_id"] = turn
-        if mark["type"] == "check.finish":
-            if "result_sequence" in mark:
-                row["result_sequence"] = mark["result_sequence"]
+        if mark["type"] in {"check.finish", "check.repair_needed"}:
+            row.update({key: mark[key] for key in ("result_sequence", "unconfirmed_edit_count") if key in mark})
         elif mark.get("tool_stall_at") is not None:
             row["tool_stall_at"] = mark["tool_stall_at"]
         elif mark["type"] == "check.checkpoint":

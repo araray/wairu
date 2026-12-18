@@ -498,6 +498,9 @@ class CodingFrames:
                       **origin)
         elif kind == "check.finish":
             self.emit(kind, step=body["step"], result_sequence=body["result_sequence"], **origin)
+        elif kind == "check.repair_needed":
+            self.emit(kind, step=body["step"], result_sequence=body["result_sequence"],
+                      unconfirmed_edit_count=sum(row["state"] != "after" for row in body["inputs"]), **origin)
         elif kind == "attempt.started":
             self._request_starts[body["step"]] = at
             unconfirmed = sum(row["state"] != "after" for row in body.get("check_summary_inputs", ()))
