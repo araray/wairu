@@ -1122,11 +1122,39 @@ def _saved_worker_boundary(db, worker, *, inspect_buffered_reply=False, prefligh
         return None
 
 
+def recorded_worker_for_inspection(journal, workspace, batch, opened, member, route, source_count, compaction, binding):
+    """Restore the immutable worker admission for reading a recorded turn."""
+    from wairu.sessions.tower_surveys import worker_context
+
+    ordinal = member["ordinal"]
+    engine = member_engine(opened, ordinal)
+    required_edit = member.get("required_edit") is True
+    return RecordedWorker(
+        journal, workspace, opened["session_id"], batch, ordinal,
+        member.get("generation", 1), member["stream_origin"], opened.get("budget_id"), route,
+        forked=bool(opened.get("fork")) or ordinal <= source_count,
+        compaction=None if engine else compaction, steering=opened.get("steering") == 1,
+        wake_inputs=opened.get("guarded_wake_inputs") == GUARDED_WAKE_INPUTS,
+        peer_effects=opened.get("guarded_peer_effects") == GUARDED_PEER_EFFECTS,
+        required_reads=tuple(member.get("required_reads", ())),
+        finding_policy=member_finding_policy(opened, ordinal),
+        native_stream=opened.get("worker_checkpoint", {}).get("transport") == OPERATOR_WORKER_STREAM,
+        checkout=WorkerCheckout(None, binding) if binding else None,
+        task_board=opened.get("task_board"),
+        tower_context=worker_context(opened.get("operator_submission", {}).get("tower"), ordinal),
+        draft_check=admitted_draft_check(opened, ordinal),
+        continued_draft_check=str(ordinal) in opened.get("continued_draft_checks", {}),
+        engine=engine,
+        required_edit_retry_turns=opened.get("required_edit_retry_turns", 0) if required_edit else 0,
+        required_edit_read_limit_turns=opened.get("required_edit_read_limit_turns", 0) if required_edit else 0,
+        required_edit_count_uncapped_turns=opened.get("required_edit_count_uncapped_turns", False) and required_edit,
+        required_edit_focus_read_rounds=opened.get("required_edit_focus_read_rounds") if required_edit else None,
+    )
+
+
 def _mark_saved_worker_requests(
     journal, workspace, batch, opened, members, routes, source_count, compaction, worktrees, *, preflight_only=False,
 ):
-    from wairu.sessions.tower_surveys import worker_context
-
     accounting_states = {WORKER_ACCOUNTING_PENDING, "budget_unconfirmed", BUDGET_ADMISSION_BUSY}
     context_states = {"context_feedback_overflow", "context_request_overflow", "context_instructions_overflow",
                       "context_images_overflow", "context_handoff_overflow"}
@@ -1150,38 +1178,11 @@ def _mark_saved_worker_requests(
         for member in candidates:
             ordinal = member["ordinal"]
             binding = worktrees[ordinal - 1] if worktrees else None
-            engine = member_engine(opened, ordinal)
-            guarded_lite = bool(opened.get("worker_transport") and not engine)
-            worker = RecordedWorker(
-                journal, workspace, opened["session_id"], batch, ordinal,
-                member.get("generation", 1), member["stream_origin"], opened.get("budget_id"),
-                routes[ordinal - 1] if routes else None,
-                forked=bool(opened.get("fork")) or ordinal <= source_count,
-                compaction=None if engine else compaction, steering=opened.get("steering") == 1,
-                wake_inputs=opened.get("guarded_wake_inputs") == GUARDED_WAKE_INPUTS,
-                peer_effects=opened.get("guarded_peer_effects") == GUARDED_PEER_EFFECTS,
-                required_reads=tuple(member.get("required_reads", ())),
-                finding_policy=member_finding_policy(opened, ordinal),
-                native_stream=opened.get("worker_checkpoint", {}).get("transport") == OPERATOR_WORKER_STREAM,
-                checkout=WorkerCheckout(None, binding) if binding else None,
-                task_board=opened.get("task_board"),
-                tower_context=worker_context(opened.get("operator_submission", {}).get("tower"), ordinal),
-                draft_check=admitted_draft_check(opened, ordinal),
-                continued_draft_check=str(ordinal) in opened.get("continued_draft_checks", {}),
-                engine=engine,
-                required_edit_retry_turns=(
-                    opened.get("required_edit_retry_turns", 0) if member.get("required_edit") else 0
-                ),
-                required_edit_read_limit_turns=(
-                    opened.get("required_edit_read_limit_turns", 0) if member.get("required_edit") else 0
-                ),
-                required_edit_count_uncapped_turns=(
-                    opened.get("required_edit_count_uncapped_turns", False) and member.get("required_edit") is True
-                ),
-                required_edit_focus_read_rounds=(
-                    opened.get("required_edit_focus_read_rounds") if member.get("required_edit") else None
-                ),
+            worker = recorded_worker_for_inspection(
+                journal, workspace, batch, opened, member, routes[ordinal - 1] if routes else None,
+                source_count, compaction, binding,
             )
+            guarded_lite = bool(opened.get("worker_transport") and not worker.engine)
             result = member.get("result") or {}
             inspect_buffered_reply = (buffered and not worker.engine and member["state"] == "failed"
                                       and result.get("session_id") == worker.session and not result.get("timed_out"))

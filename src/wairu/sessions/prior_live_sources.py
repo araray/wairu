@@ -30,6 +30,9 @@ def admitted_prior_live_turn_limit(opened):
 
 
 def _prior_turns(db, turn):
+    from wairu.sessions.swarm_copied_sources import copied_source_turns
+
+    limit = admitted_prior_live_turn_limit(turn.opened)
     worker = turn.opened.get("worker")
     if worker:
         scope = """
@@ -41,8 +44,9 @@ def _prior_turns(db, turn):
     else:
         scope = "AND json_extract(admitted.body,'$.parent_session')=origin.parent"
         parent = turn.opened["parent_session"]
-    return db.execute(f"""
-        SELECT origin.id, settled.seq AS through, json_extract(admitted.body,'$.worker.iteration') AS iteration
+    recent = db.execute(f"""
+        SELECT origin.id, settled.seq AS through, json_extract(admitted.body,'$.worker.iteration') AS iteration,
+               NULL AS copied_history
         FROM streams origin
         JOIN events admitted ON admitted.stream=origin.id AND admitted.seq=1 AND admitted.kind='turn.opened'
         JOIN events settled ON settled.stream=origin.id AND settled.kind='turn.closed'
@@ -53,7 +57,8 @@ def _prior_turns(db, turn):
           {scope}
         ORDER BY settled.rowid DESC LIMIT ?
     """, (turn.id, turn.workspace, parent, turn.stream_category, turn.opened["llmcore_session_id"],
-          admitted_prior_live_turn_limit(turn.opened))).fetchall()
+          limit)).fetchall()
+    return recent + copied_source_turns(db, turn, limit - len(recent)) if worker else recent
 
 
 def prior_source_turns(turn):
@@ -61,13 +66,14 @@ def prior_source_turns(turn):
         return _prior_turns(db, turn)
 
 
-def refresh_prior_native_sources(turn, session, options, live, candidates):
+def refresh_prior_native_sources(turn, session, options, live, candidates, copied, *, bounded_handoff=None):
     from llmcore.context.messages import tool_exchange_spans
 
     from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.swarm_copied_sources import copied_worker_receipts
 
     if session.id != turn.opened["llmcore_session_id"]:
-        return options, []
+        return options, [], {}
     keys = ("history_handoff", "active_history_handoff")
     if turn.opened.get("live_rolling_source_history") is not True:
         keys = ("history_handoff",)
@@ -77,9 +83,15 @@ def refresh_prior_native_sources(turn, session, options, live, candidates):
     exchanges = {session.messages[start].id: session.messages[start:end]
                  for start, end in tool_exchange_spans(session.messages)
                  if end > start + 1 and any(message.id not in excluded for message in session.messages[start + 1:end])}
-    if not exchanges:
-        return options, []
+    requests = set(exchanges).union(*(source.keys() for source in copied.values()))
+    if not requests:
+        return options, [], {}
 
+    by_session = {session.id: exchanges, **copied}
+    lookup = {
+        row["id"]: by_session[json.loads(row["copied_history"])["session_id"]] if row["copied_history"] else exchanges
+        for row in candidates
+    }
     origins = []
     with turn.journal.transaction() as db:
         db.execute("BEGIN")
@@ -88,15 +100,17 @@ def refresh_prior_native_sources(turn, session, options, live, candidates):
             WHERE kind='attempt.settled' AND stream IN (SELECT value FROM json_each(?))
               AND request_id IN (SELECT value FROM json_each(?))
             ORDER BY seq
-        """, (json.dumps([row["id"] for row in candidates]), json.dumps(list(exchanges)))).fetchall()
+        """, (json.dumps(list(lookup)), json.dumps(sorted(requests)))).fetchall()
         counts = Counter(match["request_id"] for match in matches)
         by_turn = {}
         for match in matches:
-            if counts[match["request_id"]] == 1:
-                by_turn.setdefault(match["stream"], []).extend(exchanges[match["request_id"]])
+            if counts[match["request_id"]] == 1 and (messages := lookup[match["stream"]].get(match["request_id"])):
+                by_turn.setdefault(match["stream"], []).extend(messages)
         for row in candidates:
             if messages := by_turn.get(row["id"]):
-                if turn.stream_category == "swarm-turn":
+                if row["copied_history"]:
+                    origin = copied_worker_receipts(turn, row)
+                elif turn.stream_category == "swarm-turn":
                     origin = turn.worker.turn(row["iteration"])
                     if origin.id != row["id"]:
                         raise ValueError("Prior source turn differs from its admitted worker iteration")
@@ -105,18 +119,20 @@ def refresh_prior_native_sources(turn, session, options, live, candidates):
                 origin.load_in(db, through=row["through"])
                 origins.append((origin, messages))
 
-    projected, retired = dict(options), []
+    projected, retired, bounded_observations = dict(options), [], {}
     for origin, messages in origins:
         source = LiveNativeSources(origin, live.checks.allowed, checks=live.checks, current_opening=turn.opened)
         if projections := source.history(messages, projected):
             projected["tool_result_projections"] = projections
         for key, base in handoffs.items():
-            handoff, proof = source.handoff(messages, projected[key], base)
+            handoff, proof = source.handoff(messages, projected[key], base, preserve_retry_size=key == bounded_handoff)
             if proof:
                 projected[key] = handoff
+                if key == bounded_handoff:
+                    bounded_observations[origin.id] = {"revisions": source.retired, "edges": source.retired_edges}
         if positions := sorted({int(key) for key in (*source.retired, *source.retired_edges)}):
             retired.append({"turn_id": origin.id, "read_results": positions})
-    return projected, retired
+    return projected, retired, bounded_observations
 
 
 def prior_handoff_projection(base, current):
@@ -145,7 +161,7 @@ def verify_prior_source_retirement(db, turn, rows):
     for row in rows:
         origin, results = row["turn_id"], row["read_results"]
         if origin not in origins or max(results) >= origins[origin]:
-            raise ValueError("Prior native sources must belong to a settled turn in this conversation")
+            raise ValueError("Prior native sources must belong to a settled turn in the admitted conversation lineage")
         reads = db.execute("""
             SELECT body FROM events WHERE stream=? AND kind='tool.result'
             AND seq IN (SELECT value FROM json_each(?))

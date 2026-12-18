@@ -6350,6 +6350,7 @@ class ToolDispatcher:
             live_retirement = live_edge_retirement = live_handoff_retirement = None
             prior_live_retirement = None
             prior_handoff_retirement = {}
+            bounded_prior_observations = {}
             retry_cut = receipts.context_retry_active_handoff or {}
             preserve_retry_handoff_size = bool(
                 (retirement_key == "active_history_handoff" and interactive_cut
@@ -6396,12 +6397,15 @@ class ToolDispatcher:
                         prior_source_turns,
                         refresh_prior_native_sources,
                     )
+                    from wairu.sessions.swarm_copied_sources import copied_exchanges
 
                     if origins := await asyncio.to_thread(prior_source_turns, receipts):
                         if source_session is None:
                             source_session = await self._saved_source_session()
-                        refreshed, prior_live_retirement = await asyncio.to_thread(
-                            refresh_prior_native_sources, receipts, source_session, prepared_options, live, origins,
+                        copied = await copied_exchanges(self._llmcore, source_session, origins)
+                        refreshed, prior_live_retirement, bounded_prior_observations = await asyncio.to_thread(
+                            refresh_prior_native_sources, receipts, source_session, prepared_options, live, origins, copied,
+                            bounded_handoff=retirement_key if preserve_retry_handoff_size else None,
                         )
                         if prior_live_retirement:
                             for key, base in (("history_handoff", original_handoff),
@@ -6434,7 +6438,8 @@ class ToolDispatcher:
                     })
             if replay_basis is not None and prior_handoff_retirement:
                 replay_basis["input"] = contract_digest(
-                    {"input": replay_basis["input"], "prior_handoffs": prior_handoff_retirement},
+                    {"input": replay_basis["input"], "prior_handoffs": prior_handoff_retirement,
+                     **({"prior_live_observations": bounded_prior_observations} if bounded_prior_observations else {})},
                 )
             if replay_basis is not None and summary_retirement:
                 replay_basis["input"] = contract_digest({"input": replay_basis["input"], "summary_retirement": summary_retirement})
