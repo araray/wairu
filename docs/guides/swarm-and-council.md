@@ -173,6 +173,13 @@ with `wairu swarm timeline BATCH_ID --member 1`. An exact quote
 with a wrong value counts as cited and leaves the check unverified. A
 passing computed answer appears as `checked_value` in the report.
 
+When the worker already cited the required literal in a retained,
+verified excerpt, the correction identifies the exact JSON `value`
+to copy from that excerpt. A malformed report receives JSON repair
+instructions and the parser location when available. Every corrected
+report goes through the same checks. An interrupted correction resumes
+with its saved instructions.
+
 The command prints a JSON report including `batch_id`. Follow and read it:
 
 ```sh
