@@ -15,6 +15,7 @@ from uuid import uuid4
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, MIXED_INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 from wairu.sessions.legacy_session import LEGACY_CATEGORY
+from wairu.sessions.portable import ARCHIVE_CATEGORY, ARCHIVE_IMPORTED
 from wairu.sessions.required_check import RequiredCheckOverride
 from wairu.sessions.session_forks import FORK_CATEGORY
 from wairu.sessions.transcript_tool_text import (
@@ -39,6 +40,7 @@ _VISIBLE = f"'turn.opened','darwin.opened',{_TERMINAL}"
 _TITLE_CATEGORY = "session-title"
 _CATALOG_EVENTS = f"""((s.category='{FORK_CATEGORY}' AND e.kind='fork.completed')
                   OR (s.category='{LEGACY_CATEGORY}' AND e.kind='legacy.imported')
+                  OR (s.category='{ARCHIVE_CATEGORY}' AND e.kind='{ARCHIVE_IMPORTED}')
                   OR (s.category='{_TITLE_CATEGORY}' AND e.kind='session.title'))"""
 _SCOPED = """
     FROM streams s
@@ -99,11 +101,13 @@ _TURNS = f"""
           AND (:parent IS NULL OR s.parent=:parent)
           AND e.rowid=(SELECT max(revision.rowid) FROM events revision
                        WHERE revision.stream=s.id AND revision.kind='session.title' AND revision.rowid<=:through)
-    ), legacy AS MATERIALIZED (
-        SELECT s.parent,e.rowid AS position,e.at,
+    ), imports AS MATERIALIZED (
+        SELECT s.parent,e.rowid AS position,e.at,e.kind,
                json_extract(e.body,'$.title') AS title,json_extract(e.body,'$.preview') AS preview
-        FROM streams s JOIN events e ON e.stream=s.id AND e.kind='legacy.imported'
-        WHERE s.workspace=:workspace AND s.category='{LEGACY_CATEGORY}' AND e.rowid<=:through
+        FROM streams s JOIN events e ON e.stream=s.id
+        WHERE s.workspace=:workspace AND e.rowid<=:through
+          AND ((s.category='{LEGACY_CATEGORY}' AND e.kind='legacy.imported')
+               OR (s.category='{ARCHIVE_CATEGORY}' AND e.kind='{ARCHIVE_IMPORTED}'))
           AND (:parent IS NULL OR s.parent=:parent)
     ), summaries AS (
         SELECT parents.parent AS session_id,head.stream AS latest_turn_id,head.rowid AS position,head.at AS updated_at,
@@ -112,28 +116,29 @@ _TURNS = f"""
                     WHEN head.kind IN ({_SETTLED}) THEN 'settled' ELSE 'archived' END AS state,
                CASE WHEN coalesce(pending.kind,head.kind) LIKE 'darwin.%' THEN 'darwin' ELSE 'lite' END AS resume_engine,
                parents.settled_turns,
-               coalesce(titles.title,forks.name,legacy.title,
+               coalesce(titles.title,forks.name,imports.title,
                         substr({_display_prompt("first")},1,500),
                         substr({_display_prompt("pending")},1,500)) AS title,
                CASE WHEN pending.stream IS NOT NULL THEN substr({_display_prompt("pending")},1,900)
                     WHEN head.kind IN ({_SETTLED}) THEN substr(json_extract(head.body,'$.response'),1,900) END AS preview,
-               forks.source_parent,forks.source_turn_id,legacy.position AS legacy_position,titles.title_source
+               forks.source_parent,forks.source_turn_id,imports.position AS import_position,imports.kind AS import_kind,titles.title_source
         FROM parents JOIN events head ON head.rowid=parents.latest
         LEFT JOIN events pending ON pending.rowid=parents.pending
         LEFT JOIN events first ON first.rowid=parents.first_settled
         LEFT JOIN forks ON forks.parent=parents.parent
         LEFT JOIN titles ON titles.parent=parents.parent
-        LEFT JOIN legacy ON legacy.parent=parents.parent
+        LEFT JOIN imports ON imports.parent=parents.parent
         UNION ALL
         SELECT forks.parent,NULL,forks.position,forks.at,NULL,'forked',NULL,0,coalesce(titles.title,forks.name),
-               NULL,forks.source_parent,forks.source_turn_id,NULL,titles.title_source
+               NULL,forks.source_parent,forks.source_turn_id,NULL,NULL,titles.title_source
         FROM forks LEFT JOIN titles ON titles.parent=forks.parent
         WHERE NOT EXISTS (SELECT 1 FROM parents WHERE parents.parent=forks.parent)
         UNION ALL
-        SELECT legacy.parent,NULL,legacy.position,legacy.at,NULL,'migrated',NULL,0,
-               coalesce(titles.title,legacy.title),legacy.preview,NULL,NULL,legacy.position,titles.title_source
-        FROM legacy LEFT JOIN titles ON titles.parent=legacy.parent
-        WHERE NOT EXISTS (SELECT 1 FROM parents WHERE parents.parent=legacy.parent)
+        SELECT imports.parent,NULL,imports.position,imports.at,NULL,
+               CASE imports.kind WHEN '{ARCHIVE_IMPORTED}' THEN 'imported' ELSE 'migrated' END,NULL,0,
+               coalesce(titles.title,imports.title),imports.preview,NULL,NULL,imports.position,imports.kind,titles.title_source
+        FROM imports LEFT JOIN titles ON titles.parent=imports.parent
+        WHERE NOT EXISTS (SELECT 1 FROM parents WHERE parents.parent=imports.parent)
     )
 """
 _STEERING_MATCHES = f"""
@@ -176,7 +181,7 @@ _SEARCH = f"""
                CASE WHEN json_extract(match.value,'$.role')='assistant'
                     THEN history_match(json_extract(match.value,'$.content'),:query) END,
                NULL,NULL,NULL
-        FROM legacy l JOIN events import ON import.rowid=l.position
+        FROM imports l JOIN events import ON import.rowid=l.position
         JOIN json_each(import.body,'$.history') match
           ON match.key=(
               SELECT max(row.key) FROM json_each(import.body,'$.history') row
@@ -311,8 +316,9 @@ def _has_inherited_title(db, workspace: str, parent: str) -> bool:
         SELECT 1 FROM streams s JOIN events e ON e.stream=s.id
         WHERE s.workspace=? AND s.parent=? AND (
             (s.category=? AND e.kind='fork.completed') OR (s.category=? AND e.kind='legacy.imported')
+            OR (s.category=? AND e.kind=?)
         ) LIMIT 1
-    """, (workspace, parent, FORK_CATEGORY, LEGACY_CATEGORY)).fetchone() is not None
+    """, (workspace, parent, FORK_CATEGORY, LEGACY_CATEGORY, ARCHIVE_CATEGORY, ARCHIVE_IMPORTED)).fetchone() is not None
 
 
 def publish_generated_title(journal, workspace: str, parent: str, turn_id: str, title: str) -> None:
@@ -403,8 +409,9 @@ def _summary(row) -> dict:
         value.pop("resume_engine", None)
     if value.get("title_source") is None:
         value.pop("title_source", None)
-    if value.pop("legacy_position", None) is not None:
-        value["migrated"] = True
+    value.pop("import_position", None)
+    if kind := value.pop("import_kind", None):
+        value["imported" if kind == ARCHIVE_IMPORTED else "migrated"] = True
     for key in ("match_tool_seq", "match_steering_position"):
         if value.get(key) is None:
             value.pop(key, None)
@@ -675,18 +682,23 @@ def show_session(journal, workspace: str, parent: str, *, limit: int = 8, cursor
                     if messages := steering.get(row["turn_id"]):
                         row["steering"] = messages
                 result = {**_summary(summary), "turns": selected, "next_cursor": next_cursor}
-                if summary["legacy_position"] is not None:
+                if summary["import_position"] is not None:
                     imported = json.loads(db.execute(
-                        "SELECT body FROM events WHERE rowid=?", (summary["legacy_position"],),
+                        "SELECT body FROM events WHERE rowid=?", (summary["import_position"],),
                     ).fetchone()[0])
-                    result["legacy"] = {
-                        key: imported[key] for key in ("source_session", "messages", "legacy_counters",
-                                                      "unsettled_messages_omitted", "historical_effects")
-                    }
-                    if harness := imported["scope"].get("harness"):
-                        result["legacy"].update(source_harness=harness, source_format=imported["scope"]["format"])
+                    if summary["import_kind"] == ARCHIVE_IMPORTED:
+                        result["archive"] = imported["archive"]
+                        history_key = "archive_history"
+                    else:
+                        result["legacy"] = {
+                            key: imported[key] for key in ("source_session", "messages", "legacy_counters",
+                                                          "unsettled_messages_omitted", "historical_effects")
+                        }
+                        if harness := imported["scope"].get("harness"):
+                            result["legacy"].update(source_harness=harness, source_format=imported["scope"]["format"])
+                        history_key = "legacy_history"
                     if limit and next_cursor is None:
-                        result["legacy_history"] = [
+                        result[history_key] = [
                             {**row, "content": row["content"][:4000]} for row in imported["history"][-(limit * 2):]
                         ]
                 return result

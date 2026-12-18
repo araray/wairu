@@ -503,6 +503,7 @@ class REPLSession:
         # llmcore session so /history shows restored turns.
         self._transcript: list[dict[str, Any]] = []
         self._legacy_import: dict | None = None
+        self._portable_import: dict | None = None
 
         # Data directory
         self._data_dir = Path.home() / ".local" / "share" / "wairu"
@@ -529,11 +530,13 @@ class REPLSession:
         await self._load_config()
         if self._requested_session:
             from wairu.sessions.legacy_session import validate_legacy_session
+            from wairu.sessions.portable import validate_portable_session
             from wairu.sessions.session_forks import validate_session_fork
 
             journal, workspace = default_journal(), str(Path.cwd().resolve())
             await validate_session_fork(journal, workspace, self.session_id, self._llmcore)
             self._legacy_import = await validate_legacy_session(self._llmcore, journal, workspace, self.session_id)
+            self._portable_import = await validate_portable_session(self._llmcore, journal, workspace, self.session_id)
 
         # Runtime engine toggle (task): resolve the concrete startup engine now
         # that config is loaded.  ``--engine`` (if valid) already pinned the
@@ -3809,6 +3812,10 @@ class REPLSession:
 
     async def _activate_route_client(self, client, route: "RouteChoice") -> None:
         """Complete startup when a route explicitly selects a usable provider."""
+        if getattr(self, "_portable_import", None):
+            from wairu.sessions.portable import validate_portable_session
+
+            await validate_portable_session(client, default_journal(), str(Path.cwd().resolve()), self.session_id)
         if self._hook_runner is not None:
             self._hook_runner.protect_provider_keys(getattr(client, "config", None))
         try:
@@ -5926,6 +5933,7 @@ class REPLSession:
         Args:
             llmcore_session_id: The llmcore session id to attach to.
         """
+        from wairu.sessions.portable import read_portable_import
         from wairu.sessions.session_forks import validate_session_fork
 
         if llmcore_session_id != self.llmcore_session_id:
@@ -5936,10 +5944,12 @@ class REPLSession:
                 queue is not None and await asyncio.to_thread(queue.entries)
             ):
                 raise ValueError("Queued follow-ups belong to this conversation. Open another conversation with /sessions.")
-        if llmcore_session_id != self.session_id and await validate_session_fork(
-            default_journal(), str(Path.cwd().resolve()), llmcore_session_id, self._llmcore,
-        ):
-            raise ValueError("Open the fork as its own conversation with /sessions or wairu run --session")
+        if llmcore_session_id != self.session_id:
+            journal, workspace = default_journal(), str(Path.cwd().resolve())
+            if await asyncio.to_thread(read_portable_import, journal, workspace, llmcore_session_id):
+                raise ValueError("Open the import as its own conversation with /sessions or wairu run --resume")
+            if await validate_session_fork(journal, workspace, llmcore_session_id, self._llmcore):
+                raise ValueError("Open the fork as its own conversation with /sessions or wairu run --session")
         if self._swarm is not None:
             self._swarm.set_enabled(False)
         self.llmcore_session_id = llmcore_session_id
@@ -5994,7 +6004,7 @@ class REPLSession:
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     logger.debug("Recorded display transcript unavailable (%s)", type(exc).__name__)
                 else:
-                    imported = getattr(self, "_legacy_import", None)
+                    imported = getattr(self, "_portable_import", None) or getattr(self, "_legacy_import", None)
                     history = imported["history"] if imported and self.llmcore_session_id == self.session_id else ()
                     self._transcript = [*history, *(row for turn in turns for row in recorded_turn_rows(turn))]
         elif messages := (getattr(chat_session, "messages", None) or [])[:limit]:

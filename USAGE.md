@@ -464,15 +464,17 @@ in the destination profile to continue working with the images.
 ```sh
 wairu session inspect ./conversation.json
 wairu --config "$destination" session import ./conversation.json
-wairu --config "$destination" run --engine lite --tui-backend avui --session "$imported_id"
+wairu --config "$destination" run --tui-backend avui --resume "$imported_id"
 ```
 
 Use the `session_id` printed by `session import`. Inspection verifies the file
 without opening a session store. Repeating the import in the same checkout and
-store returns the same session. The destination supplies its own system
-instructions, model settings and approvals. The archive can contain sensitive
-conversation and tool result text. The transfer requires an llmcore build with
-reserved archive imports.
+store returns the same session. Imported history appears immediately in
+`wairu session list`, `wairu session search`, and AVUI `/sessions`. In AVUI,
+press Right to preview a search result or Enter to reopen it. The destination
+supplies its own system instructions, model settings and approvals. The archive
+can contain sensitive conversation and tool result text. The transfer requires
+an llmcore build with reserved archive imports.
 
 #### Continue a Kimi Code or DeepSeek Harness conversation
 

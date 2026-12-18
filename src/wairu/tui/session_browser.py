@@ -182,7 +182,7 @@ class SessionBrowser(Stack):
                 if 0 <= index < len(self.transcript_cursors):
                     self._start(self._read_transcript, self.transcript["session_id"], index)
         elif key == "Right" and self.tree.focused_widget is self.list and (row := self.rows.get(self.list.cursor_key)):
-            match = row.get("match_turn_id") or (row.get("migrated") and row.get("excerpt"))
+            match = row.get("match_turn_id") or ((row.get("migrated") or row.get("imported")) and row.get("excerpt"))
             self._start(self._read_transcript, row["session_id"], 0, row if match else None)
         else:
             return
@@ -325,9 +325,11 @@ class SessionBrowser(Stack):
             self.transcript_cursors.append(cursor)
         self.heading.set_text(f"Transcript · {page['title']} · page {index + 1}")
         blocks = [self._turn_text(turn) for turn in page["turns"]]
-        if history := page.get("legacy_history"):
-            source = page.get("legacy", {}).get("source_harness")
-            heading = f"Imported from {source}" if source else "Migrated history"
+        if history := page.get("archive_history") or page.get("legacy_history"):
+            heading = "Imported archive"
+            if "legacy_history" in page:
+                source = page.get("legacy", {}).get("source_harness")
+                heading = f"Imported from {source}" if source else "Migrated history"
             blocks.insert(0, heading + "\n" + "\n\n".join(
                 f"{row['role'].capitalize()}\n{row['content']}" for row in history
             ))

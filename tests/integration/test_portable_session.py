@@ -18,9 +18,9 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     import llmcore
-    import wairu
     from llmcore.api import LLMCore
 
+    import wairu
     from tests.integration.test_interactive_coding import QUEUED_IMAGE
     from wairu.sessions.portable import IMAGE_SCHEMA, _checksum
 
@@ -179,9 +179,33 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
         assert {item["reused"] for item in imports} == {True, False}
         ident = imports[0]["session_id"]
         assert imports[1]["session_id"] == ident and ident != "original"
-        with terminal(destination, ident, "destination.log") as peer:
+
+        [listed] = cli(destination, "list")["sessions"]
+        assert listed["session_id"] == ident and listed["state"] == "imported" and listed["resume_turn_id"] is None
+        [matched] = cli(destination, "search", "Prepare a portable session", "--role", "user")["sessions"]
+        assert matched["session_id"] == ident and matched["excerpt"] == "Prepare a portable session."
+        details = cli(destination, "show", ident)
+        assert details["archive"] == summary and details["turns"] == []
+        assert [row["content"] for row in details["archive_history"]] == [
+            "Prepare a portable session.", "The source answer is settled.",
+        ]
+        assert all(term not in json.dumps(details) for term in (evidence, QUEUED_IMAGE, gif))
+        assert cli(source, "search", "Prepare a portable session", "--role", "user")["sessions"][0]["session_id"] == "original"
+        before = len(script.requests)
+        with terminal(destination, "browser", "destination.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/resume {ident}\r".encode())
+            peer.terminal(b"Open the import as its own conversation")
+            peer.send(b"/sessions Prepare a portable session\r")
+            peer.terminal(b"Prepare a portable session.")
+            peer.send(b"\x1b[C")
+            peer.terminal(b"Imported archive")
+            peer.terminal(b"The source answer is settled.")
+            peer.terminal(b"Esc sessions")
+            peer.send(b"\r")
             peer.terminal(b"The source answer is settled.")
             peer.terminal(b"Enter sends")
+            assert len(script.requests) == before
             peer.send(b"Continue the imported conversation.\r")
             result = peer.terminal(b"The imported conversation continues.", b"Agent error:")
             assert result != b"Agent error:", script.failures
@@ -190,6 +214,7 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
             assert peer.process.wait(timeout=15) == 0
         repeated = cli(destination, "import", archive)
         assert repeated["reused"] and repeated["session_id"] == ident
+        assert cli(destination, "show", ident)["settled_turns"] == 1
         if images:
             session = tmp_path / "destination" / "sessions" / f"{ident}.json"
             stored = json.loads(session.read_text())
@@ -198,7 +223,67 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
             attachments.reverse()
             session.write_text(json.dumps(stored))
             assert "no longer matches the imported history" in cli(destination, "import", archive, succeeds=False)
+            command, env, checkout = destination
+            before = len(script.requests)
+            refused = subprocess.run([*command, "run", "--resume", ident, "--no-tui"], input="/quit\n",
+                                     env=env, cwd=checkout, capture_output=True, text=True, timeout=25)
+            assert refused.returncode != 0
+            assert "no longer matches the imported history" in refused.stdout + refused.stderr
+            assert len(script.requests) == before
         text_only = cli(destination, "import", redacted)
         assert text_only["session_id"] != ident and text_only["tool_results"] == 0
         assert cli(destination, "import", redacted)["session_id"] == text_only["session_id"]
     assert not script.failures
+
+
+def test_repeat_import_publishes_history_after_interruption_between_store_and_catalog(tmp_path, monkeypatch):
+    import llmcore
+
+    import wairu
+    from wairu.sessions.portable import SCHEMA, _checksum
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+
+    env, _ = fixture.configure("wairu", tmp_path, "http://127.0.0.1:1")
+    env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(
+        str(Path(package.__file__).resolve().parents[1]) for package in (wairu, llmcore)
+    ))
+    stamp = "2026-01-01T00:00:00Z"
+    payload = {"schema": SCHEMA, "source": {"session": "source", "workspace_sha256": "a" * 64},
+               "chat": {"llmcore_export_version": "1.0", "messages": [
+                   {"role": "user", "content": "Inspect the imported boundary.", "timestamp": stamp},
+                   {"role": "assistant", "content": "Earlier answer.", "timestamp": stamp},
+               ]}}
+    payload["sha256"] = _checksum(payload)
+    archive = tmp_path / "archive.json"
+    archive.write_text(json.dumps(payload))
+    entry = str(Path(sys.executable).with_name("wairu"))
+    flags = ["--config", str(tmp_path / "wairu.toml"), "session"]
+    cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+from wairu.sessions.portable import ARCHIVE_IMPORTED
+record = JournalWriter.record
+async def cut(self, command, kind, body, **options):
+    if kind == ARCHIVE_IMPORTED:
+        os._exit(79)
+    return await record(self, command, kind, body, **options)
+JournalWriter.record = cut
+main()
+"""
+
+    def invoke(args):
+        return subprocess.run(args, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=25)
+
+    assert invoke([sys.executable, "-B", "-c", cut, *flags, "import", str(archive)]).returncode == 79
+    [stored] = (tmp_path / "sessions").glob("*.json")
+    assert json.loads(invoke([entry, *flags, "list"]).stdout)["sessions"] == []
+    result = invoke([entry, *flags, "import", str(archive)])
+    assert result.returncode == 0, result.stderr
+    recovered = json.loads(result.stdout)
+    assert recovered["session_id"] == stored.stem and recovered["reused"] is True
+    assert list((tmp_path / "sessions").glob("*.json")) == [stored]
+    [listed] = json.loads(invoke([entry, *flags, "list"]).stdout)["sessions"]
+    assert listed["session_id"] == stored.stem and listed["state"] == "imported"

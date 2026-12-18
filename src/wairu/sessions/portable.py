@@ -11,15 +11,22 @@ import stat
 from base64 import b64encode
 from itertools import pairwise
 from pathlib import Path
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from wairu.plugins.workspace import write_new_private_file
 from wairu.sessions.coding_archive import storage_binding
-from wairu.sessions.journal import JournalWriter, contract_digest, default_journal
+from wairu.sessions.journal import (
+    JournalWriter,
+    UninitializedJournal,
+    contract_digest,
+    default_journal,
+)
 
 SCHEMA = "wairu.session.archive.v1"
 IMAGE_SCHEMA = "wairu.session.archive.v2"
 REDACTED_SCHEMA = "wairu.session.archive.redacted.v1"
+ARCHIVE_CATEGORY = "session-import"
+ARCHIVE_IMPORTED = "archive.imported"
 _REDACTED_TIMESTAMP = "2000-01-01T00:00:00Z"
 MAX_BYTES = 16 * 1024 * 1024
 MAX_MESSAGES = 10_000
@@ -231,29 +238,103 @@ def export_redacted_archive(journal, workspace: str, parent: str, output: Path, 
     return describe_archive(payload)
 
 
+def _import_scope(client, journal, workspace):
+    return {"workspace": str(workspace), "local_store": str(journal.path.resolve()), "llmcore_store": storage_binding(client)}
+
+
+def _verify_imported_prefix(session, archive):
+    count = archive["messages"]
+    prefix = [message for message in session.messages if message.role != "system"][:count]
+    rows = [_project_message(message.model_dump(mode="json"), include_images=archive["schema"] == IMAGE_SCHEMA)
+            for message in prefix]
+    expected = {
+        "schema": archive["schema"],
+        "chat": {"llmcore_export_version": "1.0", "messages": rows},
+        **({"source": archive["source"]} if "source" in archive else {}),
+    }
+    if session.metadata.get("wairu_imported_archive") != archive["sha256"] or _checksum(expected) != archive["sha256"]:
+        raise ValueError("Reserved session no longer matches the imported history")
+
+
+def read_portable_import(journal, workspace, ident):
+    try:
+        stream = UUID(ident).hex
+    except (ValueError, TypeError, AttributeError):
+        return None
+    try:
+        with journal.transaction() as db:
+            owner = db.execute("SELECT workspace,parent FROM streams WHERE id=? AND category=?",
+                               (stream, ARCHIVE_CATEGORY)).fetchone()
+            if owner is None:
+                return None
+            if owner["workspace"] != workspace or owner["parent"] != ident:
+                raise ValueError("Open this imported conversation from its recorded workspace")
+            events = list(journal.replay_in(db, workspace, ARCHIVE_CATEGORY, stream))
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+    if len(events) != 1 or events[0]["kind"] != ARCHIVE_IMPORTED:
+        raise ValueError("Invalid portable conversation receipt")
+    receipt = events[0]["body"]
+    if (not _fields(receipt, {"session_id", "scope", "archive", "history", "title", "preview"})
+            or receipt["session_id"] != ident):
+        raise ValueError("Invalid portable conversation receipt")
+    return receipt
+
+
+async def validate_portable_session(client, journal, workspace, ident):
+    receipt = await asyncio.to_thread(read_portable_import, journal, workspace, ident)
+    if receipt is None or client is None:
+        return receipt
+    from llmcore.exceptions import SessionNotFoundError
+
+    if receipt["scope"] != _import_scope(client, journal, workspace):
+        raise ValueError("Open this imported conversation with its original llmcore session store")
+    try:
+        session = await client.get_session(ident)
+    except SessionNotFoundError as exc:
+        raise ValueError("The imported history is missing from its original llmcore session store") from exc
+    await asyncio.to_thread(_verify_imported_prefix, session, receipt["archive"])
+    return receipt
+
+
+def _import_display(payload):
+    from wairu.repl.transcript import imported_history_rows
+
+    history = imported_history_rows(payload["chat"]["messages"])
+    title = next((row["content"][:500] for row in history if row["role"] == "user" and row["content"].strip()),
+                 "Imported Wairu conversation")
+    preview = next((row["content"][:900] for row in reversed(history) if row["role"] == "assistant"), "")
+    return {"history": history, "title": title, "preview": preview}
+
+
 async def import_archive(client, payload: dict, workspace: Path) -> dict:
     from llmcore.exceptions import SessionNotFoundError
 
     await asyncio.to_thread(_validate, payload)
     _require_producer(client)
     journal = default_journal()
-    scope = {"workspace": str(workspace), "local_store": str(journal.path.resolve()), "llmcore_store": storage_binding(client)}
+    scope = _import_scope(client, journal, workspace)
     ident = str(uuid5(NAMESPACE_URL, _checksum({"schema": payload["schema"], "scope": scope, "archive": payload["sha256"]})))
     marker = {"wairu_imported_archive": payload["sha256"]}
-    writer = JournalWriter(journal, str(workspace), ident, "session-import", ident)
+    archive = describe_archive(payload)
+    writer = JournalWriter(journal, str(workspace), ident, ARCHIVE_CATEGORY, ident)
     with writer.claim(wait_seconds=5):
+        receipt = await asyncio.to_thread(read_portable_import, journal, str(workspace), ident)
         try:
             existing = await client.get_session(ident)
         except SessionNotFoundError:
             existing = None
+        reused = existing is not None
         if existing is None:
+            if receipt is not None:
+                raise ValueError("The imported history is missing from its original llmcore session store")
             await client.import_session(payload["chat"], format="dict", destination_id=ident,
                                         destination_metadata=marker, new_name="Imported Wairu conversation")
-        else:
-            count = len(payload["chat"]["messages"])
-            prefix = [message for message in existing.messages if message.role != "system"][:count]
-            rows = [_project_message(message.model_dump(mode="json"), include_images=payload["schema"] == IMAGE_SCHEMA)
-                    for message in prefix]
-            if existing.metadata.get("wairu_imported_archive") != payload["sha256"] or rows != payload["chat"]["messages"]:
-                raise ValueError("Reserved session no longer matches the imported history")
-    return {"session_id": ident, "reused": existing is not None, **describe_archive(payload)}
+            existing = await client.get_session(ident)
+        await asyncio.to_thread(_verify_imported_prefix, existing, archive)
+        if receipt is None:
+            display = await asyncio.to_thread(_import_display, payload)
+            await writer.record("import", ARCHIVE_IMPORTED, {"session_id": ident, "scope": scope, "archive": archive, **display})
+        elif receipt["scope"] != scope or receipt["archive"] != archive:
+            raise ValueError("The archive does not match its imported conversation receipt")
+    return {"session_id": ident, "reused": reused, **archive}

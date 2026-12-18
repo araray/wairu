@@ -162,6 +162,16 @@ def _prefix_digests(messages: list, ends: set[int]) -> dict[int, str]:
     return digests
 
 
+def imported_history_rows(rows):
+    """Project transferred native messages into the same visible text as the REPL."""
+    from llmcore.models import Message
+
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+
+    continuation = bundled_runtime().render("wairu/turn/continuation_direct_answer").strip()
+    return project_transcript([Message(**row) for row in rows], (), storage=None, continuations={continuation})
+
+
 def project_transcript(messages: list, ranges: Iterable[dict], *, storage: str | None,
                        continuations: set[str]) -> list[dict[str, Any]]:
     """Use journal prompts/replies only at their corresponding saved native positions."""

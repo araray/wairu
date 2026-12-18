@@ -85,19 +85,11 @@ def _verified_copy(child, scope):
     return marker, rows
 
 
-def _display(rows):
-    from llmcore.models import Message
-
-    from wairu.integrations.grimoire_runtime import bundled_runtime
-    from wairu.repl.transcript import project_transcript
-
-    continuation = bundled_runtime().render("wairu/turn/continuation_direct_answer").strip()
-    return project_transcript([Message(**row) for row in rows], (), storage=None, continuations={continuation})
-
-
 async def _publish_history(writer, child, scope, *, source_title=None):
+    from wairu.repl.transcript import imported_history_rows
+
     marker, rows = await asyncio.to_thread(_verified_copy, child, scope)
-    history = rows if "harness" in scope else await asyncio.to_thread(_display, rows)
+    history = rows if "harness" in scope else await asyncio.to_thread(imported_history_rows, rows)
     title = source_title or next((row["content"][:500] for row in history if row["role"] == "user"),
                                 "Migrated conversation")
     preview = next((row["content"][:900] for row in reversed(history) if row["role"] == "assistant"), "")
