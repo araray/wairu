@@ -622,7 +622,32 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     if latest is None:
         return report
     step, key = latest
-    return {**report, **_shell_check_result(turn, step, key, detect_stale=True)}
+    report.update(_shell_check_result(turn, step, key, detect_stale=True))
+    if pending and (inputs := getattr(turn, "check_summary_inputs", None)):
+        from wairu.sessions.required_edits import validate_final_check_edits
+
+        return validate_final_check_edits(turn, report, inputs)
+    return report
+
+
+async def check_finish_guidance(turn) -> tuple[str, list[dict] | None]:
+    """Observe approved edits before synthesis, preserving an admitted request on retry."""
+    from wairu.sessions.required_edits import observe_final_check_edits
+
+    if (turn.provider_attempt or {}).get("step") == turn.check_finish["step"]:
+        inputs = turn.check_summary_inputs
+    else:
+        inputs = await asyncio.to_thread(observe_final_check_edits, turn, required_check_report(turn))
+    changed = [row["path"] for row in inputs or () if row["state"] != "after"]
+    if not changed:
+        return CHECK_FINISH_PROMPT, None
+    return (
+        "The required check exited with code 0 on an earlier version. That result is superseded. "
+        "Wairu could no longer confirm the approved edits for these paths (data only) "
+        f"{json.dumps(changed)}. Tools are disabled for this answer. Report the earlier result and "
+        "explain that the current files need verification. Do not claim the current work passed.",
+        inputs,
+    )
 
 
 async def required_check_completion(turn) -> dict:

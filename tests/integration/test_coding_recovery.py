@@ -1548,6 +1548,13 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     if any("approved edits were unconfirmed" in (row.content or "") for row in context):
                         append_line("superseded-feedback", "unconfirmed approved edits")
                     return {"message": {"role": "assistant", "content": "The required check no longer covers this edit."}}
+                if finish_case == "stale-summary":
+                    assert not tools
+                    guidance = context[-1].content
+                    assert "passed on the current work" not in guidance
+                    assert "superseded" in guidance and '["answer.py"]' in guidance
+                    assert "value = 3" not in guidance
+                    return {"message": {"role": "assistant", "content": "The required check no longer covers this edit."}}
                 if finish_case:
                     assert not tools
                     if "The previous tools-disabled request returned no assistant text" in context[-1].content:
@@ -6110,6 +6117,7 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
 @pytest.mark.parametrize(("cut", "observe"), [
     ("shell-before-receipt", True),
     ("check-result", True),
+    ("check-finish", True),
     ("check-result", False),
 ])
 def test_required_check_cannot_deliver_a_changed_implicitly_tracked_edit(workspace, cut, observe):
@@ -6132,6 +6140,8 @@ def test_required_check_cannot_deliver_a_changed_implicitly_tracked_edit(workspa
     profile.write_text(original + f"observe_required_check_edits={'false' if observe else 'true'}\n")
     if cut == "shell-before-receipt":
         (workspace / "finish-after-check").write_text("superseded")
+    elif observe:
+        (workspace / "finish-after-check").write_text("stale-summary")
 
     code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
     assert code == (EXIT_REQUIRED_CHECK_FAILED if observe else 0), (result, stderr)
@@ -6139,7 +6149,8 @@ def test_required_check_cannot_deliver_a_changed_implicitly_tracked_edit(workspa
     assert check["status"] == ("superseded" if observe else "passed") and check["exit_code"] == 0
     if observe:
         assert check["unconfirmed_edit_inputs"] == ["answer.py"]
-    if cut == "check-result" and observe:
+        assert result["response"] == "The required check no longer covers this edit."
+    if cut != "shell-before-receipt" and observe:
         [observation] = result["required_check_final_inputs"]
         assert observation["path"] == "answer.py" and observation["state"] == "diverged"
     else:
@@ -6154,6 +6165,43 @@ def test_required_check_cannot_deliver_a_changed_implicitly_tracked_edit(workspa
     assert (workspace / "verifier-attempts").read_text() == "started\n"
     turn.load()
     assert required_check_report(turn) == check
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+@pytest.mark.parametrize("second_cut", ["provider-verifier", "response-saved/3"])
+def test_reopen_superseded_summary_keeps_its_input_and_rechecks_at_close(workspace, second_cut):
+    (workspace / "finish-after-check").write_text("stale-summary")
+    turn = interrupted(workspace, "check-finish", launch_options=[
+        "--require-edit", "answer.py", "--require-check", shlex.join([sys.executable, "verify.py"]),
+        "--max-tool-rounds", "8",
+    ])
+    target = workspace / "answer.py"
+    target.write_text("value = 1\n")
+    resume = ["--resume-turn", turn.id]
+    run_host(workspace, resume, crash=second_cut)
+    turn.load()
+    [image] = turn.provider_attempt["check_summary_inputs"]
+    assert image == {"path": "answer.py", "state": "before",
+                     "result_sequence": turn.result_sequences[turn.call_key(1, "patch_file")]}
+    assert turn.status()["required_check"]["status"] == "superseded"
+    assert turn.inflight == turn.check_finish["step"] == 3
+
+    # A resend must reconstruct the warning even though the approved bytes are back.
+    target.write_text("value = 2\n")
+    resend = second_cut == "provider-verifier"
+    if resend:
+        resume.extend(["--retry-provider-at", str(turn.tail)])
+    code, result, stderr = run_host(workspace, resume)
+    assert code == 0, (result, stderr)
+    assert result["response"] == "The required check no longer covers this edit."
+    assert result["required_check"]["status"] == result["required_edits"]["status"] == "passed"
+    assert result["required_check"]["result_sequence"] == turn.check_finish["result_sequence"]
+    assert result["required_check_final_inputs"] == [{**image, "state": "after"}]
+    turn.load()
+    assert turn.check_summary_inputs == [image]
+    assert turn.closed == result
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * (4 + int(resend))
+    assert (workspace / "checks").read_text() == "file checked\n"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")

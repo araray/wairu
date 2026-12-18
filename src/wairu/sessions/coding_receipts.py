@@ -729,6 +729,7 @@ class CodingReceipts(JournalWriter):
         self.before_completion: int | None = None
         self.checkpoint_allocations: dict[int, dict[str, int]] = {}
         self.check_finish: dict[str, int] | None = None
+        self.check_summary_inputs: list[dict] | None = None
         self.opened: dict[str, Any] = {}
         self.participant_steps: dict[int, list[dict]] = {}
         self.participant_source_steps: dict[int, dict] = {}
@@ -1896,6 +1897,13 @@ class CodingReceipts(JournalWriter):
             packet = body.get("review_notices")
             step = body["step"]
             previous = self.provider_attempt or {}
+            if "check_summary_inputs" in body:
+                inputs = body["check_summary_inputs"]
+                if (not self.check_finish or step != self.check_finish["step"] or not isinstance(inputs, list)
+                        or validate_final_check_edits(self, required_check_report(self), inputs)["status"] != "superseded"):
+                    raise ValueError("Summary drift requires a superseded verifier at the closing request")
+            if previous.get("step") == step and previous.get("check_summary_inputs") != body.get("check_summary_inputs"):
+                raise ValueError("A retry changed the closing request's verifier observations")
             if "review_notices" in body and (not self.interactive or self.planning or not valid_notice_selection(packet)):
                 raise ValueError("Invalid background reviewer notice selection")
             if previous.get("step") == step:
@@ -2171,6 +2179,8 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("The model step did not bind the recorded context retry")
             self.inflight = body["step"]
+            if "check_summary_inputs" in body:
+                self.check_summary_inputs = body["check_summary_inputs"]
             self.provider_attempt = {**body, "sequence": sequence}
             if not retry or retry.get("source") != "spend_ledger":
                 self.lite_pool_input_refusals.clear()

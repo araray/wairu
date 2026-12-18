@@ -3773,7 +3773,6 @@ class ToolDispatcher:
             required_edits_report,
         )
         from wairu.sessions.required_check import (
-            CHECK_FINISH_PROMPT,
             CHECK_REMINDER_PROMPT,
             CHECK_REMINDER_VERSIONS,
             CHECKPOINT_NO_RESULT_PROMPT,
@@ -3783,6 +3782,7 @@ class ToolDispatcher:
             STALL_CHECK_GUIDANCE,
             check_collection_guidance,
             check_conflict_detail,
+            check_finish_guidance,
             check_follows_rejected_proposal,
             check_follows_tool_stall,
             check_reminder_needed,
@@ -4690,6 +4690,7 @@ class ToolDispatcher:
         check_step = receipts.check_reminder_step if check_reminder_enabled else None
         check_after_rejection = reserves_check and check_follows_rejected_proposal(receipts, check_step)
         check_finish_step = receipts.check_finish["step"] if reserves_check and receipts.check_finish else None
+        check_summary_inputs = None
         saved_worker_step = max(receipts.steps, default=-1) if worker_turn else -1
         for _round in range(start, round_limit):
             input_changed = False
@@ -4915,6 +4916,7 @@ class ToolDispatcher:
                             mcp_catalog_names=mcp_catalog_names,
                             mcp_catalog_blocked_names=mcp_catalog_blocked_names,
                             verifier_cache=verifier_cache,
+                            check_summary_inputs=check_summary_inputs if _round == check_finish_step else None,
                             output_redraft=_round == redraft_step and not (worker_turn and worker_turn.checked_summary),
                             review_jobs=review_jobs if any(tool.name == WAIT_SWARM for tool in llmcore_tools or ()) else None,
                             **({"peer_input": peer_input} if peer_input is not None else {}),
@@ -5674,7 +5676,7 @@ class ToolDispatcher:
             elif tool_stall:
                 continuation = TOOL_STALL_CONTINUATIONS[tool_stall.get("reason", TOOL_STALLED)]
             elif _round + 1 == check_finish_step:
-                continuation = CHECK_FINISH_PROMPT
+                continuation, check_summary_inputs = await check_finish_guidance(receipts)
             elif check_reminder_enabled and _round + 1 in receipts.checkpoints:
                 continuation = CHECKPOINT_PROMPT
             elif limit_reached:
@@ -5695,6 +5697,7 @@ class ToolDispatcher:
                     continuation += f" {check_conflict_detail(smoke)}. The early checkpoint is incomplete."
             if (
                 check_reminder_enabled
+                and _round + 1 != check_finish_step
                 and (check := required_check_report(receipts, pending=True))
                 and check.get("step") == _round
             ):
@@ -5849,7 +5852,7 @@ class ToolDispatcher:
         mcp_catalog_names: list[str] | None = None,
         mcp_catalog_blocked_names: list[str] | None = None,
         review_jobs=None, mcp_reader=None, text_reader=None, output_redraft=False, verifier_cache=None,
-        live_source_allowed=None,
+        live_source_allowed=None, check_summary_inputs: list[dict] | None = None,
     ) -> Any:
         """Admit an exact request with its durable feedback projections."""
         if receipts.saved_answer_only:
@@ -6583,6 +6586,7 @@ class ToolDispatcher:
             try:
                 await receipts.add(
                     "attempt.started", attempt, step=step,
+                    **({"check_summary_inputs": check_summary_inputs} if check_summary_inputs is not None else {}),
                     **({"tool_schema_sequence": schema_recovery["sequence"]} if schema_recovery else {}),
                     **({"instruction_sequence": receipts.instruction_sequence} if receipts.tracks_file_instructions else {}),
                     **({"headless_prompt_sequence": receipts.headless_prompt_sequence}
