@@ -4,6 +4,20 @@ All notable changes to wairu are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); wairu adheres to semantic
 versioning.
 
+## [0.4.0] · Recorded work, reviewers and verified changes
+
+- Inspect approved edits and their verifier receipts at completion. Lite
+  rechecks the admitted file revisions before summarizing a passing check
+  and explains when a later edit superseded the result.
+- Resume eligible Darwin and Swarm work from recorded source and tool
+  evidence. Worktree reviews can preserve completed workers while another
+  assignment needs recovery.
+- Follow a question through personas, parallel Swarm reports and Council
+  ballots in the operator manual, illustrated guides and offline voting lab.
+- A base installation now requires llmcore 0.56.0, Confy 0.4.6 and
+  Grimoire 0.4.4 or later within the declared ranges. The normal terminal
+  entry point is `wairu`.
+
 ## [0.3.1] — Library floors and the PyPI install in the README
 
 ### Changed
