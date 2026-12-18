@@ -7010,9 +7010,13 @@ reach the parent. `structured_ballots = true` under `[wairu.council]` requests
 the corresponding JSON schema from a compatible provider.
 
 In recorded Lite turns without tool hooks, `wairu run --resume-turn TURN_ID`
-can deliver a memo that the Council sealed before Wairu exited. The resumed
-turn uses the same Council ID and model attempts. For an unfinished Council,
-Wairu reports the child ID and waits. Use `/council show ID` to see the saved
+restores a pending Council approval with its original question, budget, and
+roster. Approve it to start that Council, or deny it to return the denial to
+the parent. Recovery also delivers a memo that the Council sealed before
+Wairu exited, using its original Council ID and recorded model attempts.
+
+For a Council that started and still needs work, Wairu reports the child ID
+and waits. Use `/council show ID` to see the saved
 seat receipts. In the original conversation, `/council resume ID` finishes the
 admitted brief using the same roster and budget. Seats with saved results are
 reused. Retrying a seat with an unconfirmed outcome requires authorization at
