@@ -15,7 +15,7 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 
 
-@pytest.mark.parametrize("boundary", ["approval", "parent", "seat", "seal", "swarm-seal", "metered-swarm-seal", "denied",
+@pytest.mark.parametrize("boundary", ["approval", "approval-retired-role", "parent", "seat", "seal", "swarm-seal", "metered-swarm-seal", "denied",
                                       "guarded-parent-swarm-seal"])
 def test_headless_darwin_recovers_its_original_private_council(tmp_path, boundary):
     workspace = tmp_path / "checkout"
@@ -29,6 +29,9 @@ def test_headless_darwin_recovers_its_original_private_council(tmp_path, boundar
     final = "The recovered Council preferred SQLite."
     denied_final = "The Council consultation was denied."
     seats = ("council-analyst", "council-reviewer")
+    retired_role = boundary == "approval-retired-role"
+    approval_cut = boundary == "approval" or retired_role
+    role_instruction = "For each viable option, identify an observable acceptance condition."
     guarded_parent = boundary == "guarded-parent-swarm-seal"
     metered = guarded_parent or boundary == "metered-swarm-seal"
     mixed = metered or boundary == "swarm-seal"
@@ -44,6 +47,8 @@ def test_headless_darwin_recovers_its_original_private_council(tmp_path, boundar
         names = {tool["function"]["name"] for tool in body.get("tools", ())}
         if body["model"] in seats:
             assert question in wire and prompt not in wire and not names
+            if retired_role:
+                assert (role_instruction in wire) is (body["model"] == seats[0])
             assert all((finding in wire) is mixed for finding in evidence.values())
             assert body["model"] not in ballots
             ballots.append(body["model"])
@@ -103,7 +108,7 @@ async def checkpoint(self, command, kind, body, **kwargs):
     sequence = await record(self, command, kind, body, **kwargs)
     effect = body.get('darwin_effect') or {{}}
     approval = body.get('pending_approval') or {{}}
-    if ({boundary!r} == 'approval' and kind == 'darwin.checkpoint' and approval.get('kind') == 'coordination'
+    if ({approval_cut!r} and kind == 'darwin.checkpoint' and approval.get('kind') == 'coordination'
             and approval['decision'] == 'approved'
             or {boundary!r} == 'parent' and kind == 'darwin.checkpoint' and effect.get('private_council')
             and effect['state'] == 'started'
@@ -121,6 +126,19 @@ main()
         env, profile = profile_for(tmp_path, endpoint)
         if path := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = path
+        if retired_role:
+            from grimoire.personas import PersonaDraft
+
+            from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+            from wairu.sessions.coordination_roles import persona_catalog
+            from wairu.sessions.council_roles import BALLOT
+
+            pack = tmp_path / "roles"
+            catalog = persona_catalog(build_grimoire_runtime({"user_repo_path": str(pack)}))
+            persona = catalog.publish_persona(PersonaDraft.model_validate({
+                "display_name": "Storage verifier",
+                "modes": [{"purpose": "council_vote", "role_id": "wairu/council/roles/verifier", "output": BALLOT}],
+            }), operation_id="publish")
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         ledger = BudgetLedger(journal, str(workspace))
         budget = ledger.create(1_000_000, 256)
@@ -151,6 +169,10 @@ seats=["analyst=deepseek:{seats[0]}","reviewer=deepseek:{seats[1]}"]
 max_parallel=1
 allow_tools=["read_file_lines"]
 """)
+            if retired_role:
+                settings.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n'
+                               '\n[wairu.council.presets.recovery.roles]\n'
+                               f'analyst="persona:{persona.persona_id}@{persona.sha256}"\n')
         args = ["--engine", "darwin", "-p", prompt,
                 "--council-preset", "recovery", "--council-budget", budget]
 
@@ -206,10 +228,15 @@ allow_tools=["read_file_lines"]
             assert sealed["council_child"] == child and sealed["recovery"]["kind"] == "resume"
         else:
             assert status["recovery"]["kind"] == "resume"
-        if boundary == "approval":
+        if approval_cut:
             original = profile.read_bytes()
             profile.write_bytes(original.replace(b"revision=1", b"revision=2")
                                 .replace(b'analyst=deepseek:council-analyst', b'analyst=deepseek:unapproved-model'))
+        if retired_role:
+            assert not journal.streams(str(workspace), "council") and not ledger.status(budget, attempts=True)["attempts"]
+            retired = catalog.publish_persona(None, operation_id="retire", persona_id=persona.persona_id,
+                                              expected_sha256=persona.sha256, retire=True)
+            assert retired.retired
         if mixed:
             resume_trace = ["--trace-file", str(trace), "--trace-council"]
         else:

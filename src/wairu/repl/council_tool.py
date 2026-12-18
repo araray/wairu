@@ -9,7 +9,8 @@ from pathlib import Path
 
 def admit_private_council_scope(session, source):
     """Keep a stale catalog grant out of a fresh parent turn."""
-    from wairu.sessions.council_roles import voter_roles
+    from wairu.exceptions import ConfigurationError
+    from wairu.sessions.council_roles import private_council_role_runtime, voter_roles
     from wairu.sessions.journal import contract_digest
 
     scope = source.recorded_scope()
@@ -17,8 +18,9 @@ def admit_private_council_scope(session, source):
     if prompt := launch.get("voter_prompt"):
         message = "The private Council voting roles changed. Enable the Council tool again or use /council tool off."
         try:
-            live = voter_roles(session._require_grimoire_runtime(), launch["preset"]["roles"], prompt["base"])
-        except ValueError as exc:
+            runtime = private_council_role_runtime(session._wairu_config_section("grimoire"))
+            live = voter_roles(runtime, launch["preset"]["roles"], prompt["base"])
+        except (ConfigurationError, ValueError) as exc:
             raise ValueError(message) from exc
         if contract_digest(live) != contract_digest(prompt["roles"]):
             raise ValueError(message)
@@ -171,6 +173,7 @@ async def council_tool_command(session, arguments: list[str]) -> str:
     from wairu.sessions.council import council_generation_policy
     from wairu.sessions.council_consultation import consultation_contract
     from wairu.sessions.council_presets import council_presets_for_profile, resolve_preset
+    from wairu.sessions.council_roles import private_council_role_runtime
     from wairu.sessions.private_council import (
         PrivateCouncilCall,
         freeze_private_council_sources,
@@ -244,10 +247,14 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         limits, preset.seats, session.config_path, conversation=source_session, client=client,
     )
 
-    def run_options(question, options, consultation=None, *, recorded=False):
+    async def run_options(question, options, consultation=None, *, recorded=False):
         selected = preset if recorded else selector
-        return {**_consultation_options(session, question, options, budget, selected, seat_seconds, members,
-                                       consultation=consultation), "private_source_packet": packet}
+        call = _consultation_options(session, question, options, budget, selected, seat_seconds, members,
+                                     consultation=consultation)
+        call["private_source_packet"] = packet
+        if preset.roles and not recorded:
+            call["role_runtime"] = await asyncio.to_thread(private_council_role_runtime, session._wairu_config_section("grimoire"))
+        return call
 
     retain_findings = bool(packet and limits["council_tool_retain_verified_findings"])
     require_citations = limits["council_tool_require_source_citations"]
@@ -258,9 +265,8 @@ async def council_tool_command(session, arguments: list[str]) -> str:
                                               require_source_citations=require_citations,
                                               prompt_finding_words=limits["council_tool_prompt_finding_words"] if require_citations else 0)
                         if limits["council_tool_mode"] == "consultation" else None)
-    preview = await consult_options(
-        **run_options("Inspect the private Council admission.", ("proceed", "reconsider"), preview_contract), preview_only=True,
-    )
+    inspection = await run_options("Inspect the private Council admission.", ("proceed", "reconsider"), preview_contract)
+    preview = await consult_options(**inspection, preview_only=True)
     roster = preview["roster_preview"]
     generation = roster.get("generation_policy") or council_generation_policy(settings=settings())
 
@@ -269,8 +275,9 @@ async def council_tool_command(session, arguments: list[str]) -> str:
                 or session._tool_dispatcher is not dispatcher or session._llmcore is not client
                 or session.active_engine != engine):
             raise ValueError("The private Council admission belongs to a different session or workspace.")
+        invocation = await run_options(question, options, grant.consultation(options), recorded=effect is not None)
         return await consult_options(
-            **run_options(question, options, grant.consultation(options), recorded=effect is not None),
+            **invocation,
             expected_roster=grant.roster_sha256,
             **({"private_call": PrivateCouncilCall(effect, authorize), "private_generation_policy": generation}
                if effect is not None else {}),

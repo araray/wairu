@@ -1327,6 +1327,7 @@ async def consult_options(
     consultation: dict | None = None,
     private_source_packet: dict | None = None,
     private_generation_policy: dict | None = None,
+    role_runtime: GrimoireRuntime | None = None,
     require_recommendation: bool = False,
 ) -> dict:
     from wairu.sessions.council import council_generation_policy
@@ -1644,8 +1645,8 @@ async def consult_options(
         require_citation_sources(source_packet, (seat.name for seat in seats),
                                  max_citations=(generation_policy or {}).get("ballot_max_citations"))
     if preview_only:
-        runtime = None
-        if selectors or policy or decision_method:
+        runtime = role_runtime
+        if runtime is None and (selectors or policy or decision_method):
             runtime = session._require_grimoire_runtime() if session else build_grimoire_runtime(grimoire or {})
         if session is not None:
             client = await interactive_council_client(session, seats)
@@ -1733,7 +1734,7 @@ async def consult_options(
             return await _drive(
                 session, config, grimoire, seats, writer, trace_file,
                 trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
-                require_recommendation=require_recommendation, **options_for_run,
+                require_recommendation=require_recommendation, role_runtime=role_runtime, **options_for_run,
             )
     return await _continue_council(
         writer.id, None, None, trace_file, session, config, pinned_writer=writer,
@@ -1813,7 +1814,7 @@ async def interactive_council_client(session, seats, *, independent: bool = Fals
 async def _drive(
     session, config, grimoire, seats, writer, trace_file, *,
     trace_context=False, trace_http=False, trace_http_bodies=None, recorder: TraceRecorder | None = None,
-    require_recommendation=False, allow_route_deferrals=False, **round_options,
+    require_recommendation=False, allow_route_deferrals=False, role_runtime=None, **round_options,
 ) -> dict:
     from types import SimpleNamespace
 
@@ -1882,7 +1883,7 @@ async def _drive(
         else:
             llm = await _create_seat_client(config, first, runtime)
     else:
-        runtime = None if continuing else session._require_grimoire_runtime()
+        runtime = None if continuing else (role_runtime or session._require_grimoire_runtime())
         if independent:
             llm = await interactive_council_client(session, needed, independent=True)
         else:

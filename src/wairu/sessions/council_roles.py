@@ -33,6 +33,13 @@ RATIONALE_LINE_CITATION_INSTRUCTIONS = (
 )
 
 
+def private_council_role_runtime(settings):
+    """Read current role definitions without modifying the session's Grimoire."""
+    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+
+    return build_grimoire_runtime(settings, validate=False, overlay_writable=False)
+
+
 def voter_system(runtime, knowledge: str, *, evidence_requests: bool = False, decision_method: str | None = None,
                  require_citations: bool = False, line_citations: bool = False, consultation: bool = False,
                  sourced_consultation: bool = False, require_source_citations: bool = False) -> str:

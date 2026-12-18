@@ -20,7 +20,8 @@ from wairu.sessions.spending import BudgetLedger
 @pytest.mark.parametrize(("approve", "legacy", "edit_preset"), [
     (False, False, None), (True, False, None), (True, True, None),
     (True, False, "profile"), (True, False, "saved"), (True, False, "cold-role"), (True, False, "live-role"),
-], ids=["deny", "allow", "legacy-allow", "edited-preset", "live-edited-preset", "retired-persona", "live-retired-persona"])
+    (True, False, "edited-role"),
+], ids=["deny", "allow", "legacy-allow", "edited-preset", "live-edited-preset", "retired-persona", "live-retired-persona", "live-edited-role"])
 def test_cold_lite_terminal_reopens_private_council_approval(tmp_path, monkeypatch, approve, legacy, edit_preset):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -29,9 +30,11 @@ def test_cold_lite_terminal_reopens_private_council_approval(tmp_path, monkeypat
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     provider = Script()
-    role_change = edit_preset in {"cold-role", "live-role"}
-    saved_preset = edit_preset in {"saved", "cold-role", "live-role"}
-    live = edit_preset in {"saved", "live-role"}
+    retired = edit_preset in {"cold-role", "live-role"}
+    edited_role = edit_preset == "edited-role"
+    role_change = retired or edited_role
+    saved_preset = edit_preset == "saved" or role_change
+    live = edit_preset in {"saved", "live-role", "edited-role"}
     original_role = "Use the original crash-recovery review contract."
     updated_role = "Use the current schema-migration review contract."
     seats = ["council-analyst", "council-auditor"]
@@ -89,18 +92,24 @@ def test_cold_lite_terminal_reopens_private_council_approval(tmp_path, monkeypat
 
             pack = tmp_path / "roles"
             pack.mkdir()
-            for identifier, instruction in (("review/original", original_role), ("review/current", updated_role)):
+            def write_role(identifier, instruction, *, replace=False):
                 GrimoireRepo.load(pack).write_spell(Spell(
-                    id=identifier, name=identifier, version="1.0.0",
+                    id=identifier, name=identifier, version="1.1.0" if replace else "1.0.0",
                     attributes={"grimoire_role": {"schema": "grimoire.role.v1", "output": BALLOT, "effects": []}},
                     raw_blocks=[MessageBlock(role=MessageRole.SYSTEM, content=instruction)],
-                ))
-            catalog = Grimoire(pack).persona_catalog()
-            persona = catalog.publish_persona(PersonaDraft.model_validate({
-                "display_name": "Crash recovery analyst",
-                "modes": [{"purpose": "council_vote", "role_id": "review/original", "output": BALLOT}],
-            }), operation_id="publish")
-            role_selectors = {1: f"persona:{persona.persona_id}@{persona.sha256}", 2: "review/current"}
+                ), overwrite=replace)
+
+            write_role("review/original", original_role)
+            if retired:
+                write_role("review/current", updated_role)
+                catalog = Grimoire(pack).persona_catalog()
+                persona = catalog.publish_persona(PersonaDraft.model_validate({
+                    "display_name": "Crash recovery analyst",
+                    "modes": [{"purpose": "council_vote", "role_id": "review/original", "output": BALLOT}],
+                }), operation_id="publish")
+                role_selectors = {1: f"persona:{persona.persona_id}@{persona.sha256}", 2: "review/current"}
+            else:
+                role_selectors = {1: "review/original", 2: "review/original"}
         cards = tmp_path / "cards"
         (cards / "deepseek").mkdir(parents=True)
         for model in [*seats, replacement]:
@@ -167,7 +176,28 @@ CodingReceipts.open_interactive = save_legacy_opening
 REPLSession._recorded_binding = bind_legacy_config
 main()
 """]
-            return Peer([*launch, *command, *args], env, workspace, 95, tmp_path / f"{label}.log")
+            return Peer([*launch, *command, *args], env, workspace, 95, tmp_path / f"{label}.log", screen=edited_role)
+
+        def follow_up(peer):
+            peer.send(f"/council tool on recovery --budget {budget}\r".encode())
+            if edited_role:
+                peer.terminal(b"Running a command")
+            peer.terminal(b"Private Council tool enabled")
+            if edited_role:
+                while "Running a command" in peer.screen.plain_text():
+                    peer.read("the Council command to finish")
+            peer.send((followup + "\r").encode())
+            retry = b"Turn in progress. Press Enter to retry."
+            while (state := peer.terminal(b"/allow 2", retry, b"HTTP 400")) == retry:
+                peer.send(b"\r")
+            assert state == b"/allow 2"
+            peer.send(b"/allow 2\r")
+            peer.terminal(b"CURRENT_COUNCIL_VERIFIED")
+            [fresh] = [row for row in journal.streams(str(workspace), "coding") if row["id"] != turn.id]
+            while not any(event["kind"] == "turn.closed"
+                          for event in journal.replay(str(workspace), "coding", fresh["id"])):
+                assert peer.process.poll() is None and time.monotonic() < peer.deadline
+                time.sleep(0.05)
 
         with ExitStack() as terminals:
             peer = terminals.enter_context(tty("original", "--session", "owner", "--record-turns"))
@@ -182,10 +212,12 @@ main()
             [request] = list(turn.pending_approval_requests())
             assert request["tool"] == "agent_council" and not turn.effects
 
-            if role_change:
-                retired = catalog.publish_persona(None, operation_id="retire", persona_id=persona.persona_id,
-                                                  expected_sha256=persona.sha256, retire=True)
-                assert retired.retired
+            if retired:
+                tombstone = catalog.publish_persona(None, operation_id="retire", persona_id=persona.persona_id,
+                                                    expected_sha256=persona.sha256, retire=True)
+                assert tombstone.retired
+            if edited_role:
+                write_role("review/original", updated_role, replace=True)
             if edit_preset == "saved":
                 write_saved_preset(2, replacement)
             if not live:
@@ -210,13 +242,18 @@ main()
             expected = b"RECOVERED_COUNCIL_RESULT" if approve else b"RECOVERED_COUNCIL_DENIAL"
             assert peer.terminal(expected, b"LOST_COUNCIL_APPROVAL", b"HTTP 400") == expected
             peer.terminal(b"tokens: in")
-            if edit_preset == "live-role":
+            if live and role_change:
                 sent = len(provider.requests)
                 peer.send((followup + "\r").encode())
-                peer.terminal(b"The private Council voting roles changed")
+                stale = b"The private Council voting roles changed"
+                assert peer.terminal(stale, b"/allow 2", b"HTTP 400") == stale
                 assert len(provider.requests) == sent
-                peer.send(f"/council tool on recovery --budget {budget}\r".encode())
-                peer.terminal(b"Cannot bind voting role")
+                if retired:
+                    peer.send(f"/council tool on recovery --budget {budget}\r".encode())
+                    peer.terminal(b"Cannot bind voting role")
+                else:
+                    write_saved_preset(2, replacement)
+                    follow_up(peer)
 
         turn.load()
         assert turn.opened.get("frozen_council_preset", False) is (not legacy)
@@ -226,31 +263,22 @@ main()
         councils = journal.streams(str(workspace), "council")
         if approve:
             [effect] = turn.effects.values()
-            [council] = councils
-            assert council["id"] == effect["proof"]["private_council"]["child"]
-            assert sorted(seat_returns) == sorted(seats)
+            [council] = [row for row in councils if row["id"] == effect["proof"]["private_council"]["child"]]
+            assert len(councils) == (2 if edited_role else 1)
+            assert sorted(seat_returns[:2]) == sorted(seats)
             if role_change:
                 [opening] = journal.events(str(workspace), "council", council["id"], limit=1)
                 bound = opening["body"]["voter_roles"]["analyst"]
                 assert bound["instructions"] == original_role
-                assert bound["persona"]["sha256"] == persona.sha256
-                write_saved_preset(2, replacement)
+                if retired:
+                    assert bound["persona"]["sha256"] == persona.sha256
+                    write_saved_preset(2, replacement)
             sent = len(provider.requests)
             with tty("settled", "--resume-turn", turn.id) as peer:
                 peer.terminal(b"RECOVERED_COUNCIL_RESULT")
                 assert len(provider.requests) == sent and journal.streams(str(workspace), "council") == councils
-                if edit_preset:
-                    peer.send(f"/council tool on recovery --budget {budget}\r".encode())
-                    peer.terminal(b"Private Council tool enabled")
-                    peer.send((followup + "\r").encode())
-                    peer.terminal(b"/allow 2")
-                    peer.send(b"/allow 2\r")
-                    peer.terminal(b"CURRENT_COUNCIL_VERIFIED")
-                    [followup_turn] = [row for row in journal.streams(str(workspace), "coding") if row["id"] != turn.id]
-                    while not any(event["kind"] == "turn.closed"
-                                  for event in journal.replay(str(workspace), "coding", followup_turn["id"])):
-                        assert peer.process.poll() is None and time.monotonic() < peer.deadline
-                        time.sleep(0.05)
+                if edit_preset and not edited_role:
+                    follow_up(peer)
             if edit_preset:
                 assert sorted(seat_returns[2:]) == sorted([seats[0], replacement])
                 [fresh] = [row for row in journal.streams(str(workspace), "council") if row["id"] != council["id"]]
