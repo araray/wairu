@@ -5038,6 +5038,15 @@ class CodingReceipts(JournalWriter):
                 return None
         return sequence
 
+    def private_council_review_request(self, step, call) -> dict | None:
+        scope = self.opened.get("private_council_scope", {})
+        if (not self.interactive or not self.step_scoped or self.stream_category != "coding"
+                or "launch" not in scope or scope["automatic"] or call["name"] != "agent_council"
+                or self.closed or self.cancelled or self.archive_request):
+            return None
+        request = self.requests.get(self.call_key(step, call["id"]))
+        return request if request is not None and self._reviewed_call(request) == call else None
+
     @staticmethod
     def _matches_review_decision(request, decision, sequence):
         return (

@@ -2625,7 +2625,9 @@ class ToolDispatcher:
         skilldocs: Callable[[], list[tuple[SkillDoc, str]]] | None = None,
         tool_inventory_sources: Callable[[list[dict]], list[dict]] | None = None,
         detached_review_check: Callable[[Iterable[MemberRoute]], None] | None = None,
+        launch_recovered_council: Callable[[CodingReceipts, dict], Awaitable[dict]] | None = None,
     ) -> None:
+        self._launch_recovered_council = launch_recovered_council
         self._spend_guard = spend_guard
         self._worker_spend = worker_spend
         self._request_schedule = request_schedule
@@ -7812,6 +7814,8 @@ class ToolDispatcher:
         recorder = self._recorder
         ref = None
         definition, source = self._resolve_tool(call["name"], tool_entries)
+        recovered_council = (type(source) is LocalCouncilConsult and source.recovery_only
+                             and isinstance(receipts, CodingReceipts))
         if recorder:
             binding = {}
             if receipts.step_scoped and step in receipts.step_sequences:
@@ -8270,9 +8274,10 @@ class ToolDispatcher:
             executed.append(result)
         elif moderation_reason is not None:
             (result,) = await self._moderation_blocked_round([call], moderation_reason)
-        elif (type(source) is LocalCouncilConsult and source.recovery_only
-              and isinstance(receipts, CodingReceipts)
-              and (approval_at := receipts.private_council_approval_cursor(step, call)) is not None):
+        elif recovered_council and (
+            (approval_at := receipts.private_council_approval_cursor(step, call)) is not None
+            or receipts.private_council_review_request(step, call) is not None
+        ):
             scope = receipts.opened["private_council_scope"]
             if (source.activation_id != scope["activation"] or not self._is_tool_allowed(call["name"])
                     or call["name"] not in (advertised_names or ())
@@ -8280,18 +8285,11 @@ class ToolDispatcher:
                 raise UnsettledTurn("contract_changed", "Current policy blocks the saved private Council approval")
             if receipts.budget_id:
                 await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
-            effect = council_effect(receipts, step, call)
-            await receipts.add_call(
-                "effect.started", step, call_id, call_id=call_id, proof={"private_council": effect},
-                private_council_approval_at=approval_at,
+            result = await self._recover_private_council_approval(
+                receipts, step, call, definition, source, ref, approval_at,
             )
-            if recorder:
-                recorder.tool_event("effect.started", ref, journal_seq=receipts.effect_sequences[key], step=step,
-                                    tool=call["name"], proposal_sequence=receipts.step_sequences[step],
-                                    approval_sequence=approval_at)
-            result = {"tool_name": call["name"], "call_id": call_id,
-                      **await self._recorded_private_council_call(receipts, step, call, effect)}
-            executed.append(result)
+            if result["success"] or key in receipts.effects:
+                executed.append(result)
         else:
             with capture_provider_tool_usage(call["name"]) as provider_usage:
                 (result,) = await self._execute_tool_round(
@@ -8440,7 +8438,51 @@ class ToolDispatcher:
             raise UnsettledTurn("outcome_unknown", "Could not verify the reviewer inbox admission") from exc
         return {"success": True, "result": accepted}
 
-    async def _recorded_private_council_call(self, receipts, step, call, effect, *, source=None):
+    async def _recover_private_council_approval(self, receipts, step, call, definition, source, ref, approval_at):
+        name, call_id = call["name"], call["id"]
+        key = receipts.call_key(step, call_id)
+        result = {"tool_name": name, "call_id": call_id}
+        launch = None
+        request = receipts.private_council_review_request(step, call)
+        recorded_review = request.get("review_arguments") if request is not None else None
+        if approval_at is None or recorded_review is not None:
+            review = source.review_arguments(call["arguments"], saved=True)
+            if recorded_review is not None and recorded_review != review:
+                raise UnsettledTurn("approval_changed", "The saved private Council review changed")
+        if approval_at is None:
+            context = ApprovalContext(name, definition.risk_level, recorded_review=True, review_arguments=review)
+            if self._recorder:
+                self._recorder.tool_event("approval.requested", ref)
+            approved = await receipts.interactive_approval(
+                call, step, None, lambda: self._request_approval(definition, call["arguments"], context),
+                context=context, review_arguments=recorded_review,
+            )
+            if self._recorder:
+                self._recorder.tool_event(
+                    "approval.granted" if approved else "approval.denied", ref,
+                    journal_seq=receipts.approval_sequences[key], step=step, tool=name,
+                    proposal_sequence=receipts.step_sequences[step],
+                )
+            if not approved:
+                reason = receipts.approvals[key].get("denial_reason")
+                await self._emit_tool_activity(name, call["arguments"], "denied")
+                return {**result, **tool_failure("denied", OPERATOR_DENIED_ERROR),
+                        **({"denial_reason": reason} if reason is not None else {})}
+            approval_at = receipts.private_council_approval_cursor(step, call)
+            if approval_at is None:
+                raise UnsettledTurn("approval_changed", "The saved private Council approval could not be verified")
+            launch = self._launch_recovered_council
+        effect = council_effect(receipts, step, call)
+        await receipts.add_call(
+            "effect.started", step, call_id, call_id=call_id, proof={"private_council": effect},
+            private_council_approval_at=approval_at,
+        )
+        if self._recorder:
+            self._recorder.tool_event("effect.started", ref, journal_seq=receipts.effect_sequences[key], step=step,
+                                      tool=name, proposal_sequence=receipts.step_sequences[step], approval_sequence=approval_at)
+        return {**result, **await self._recorded_private_council_call(receipts, step, call, effect, launch=launch)}
+
+    async def _recorded_private_council_call(self, receipts, step, call, effect, *, source=None, launch=None):
         async def observe():
             try:
                 return await asyncio.to_thread(recorded_council_result, receipts, step, call, effect)
@@ -8455,6 +8497,9 @@ class ToolDispatcher:
             state, payload = await observe()
             if state == "unopened" and not outcome["success"]:
                 return outcome
+        elif state == "unopened" and launch is not None:
+            await _run_tool_invocation(lambda: launch(receipts, effect), call["name"])
+            state, payload = await observe()
         if state == "delivered":
             return {"success": True, "result": payload}
         if state == "withheld":
@@ -9075,11 +9120,16 @@ class ToolDispatcher:
                             and receipts.step_scoped and not receipts.planning and receipts.stream_category == "coding"
                             and str(Path.cwd().resolve()) == receipts.workspace):
                         shell_profile = self.remembered_shell_profile(tool_def, tool_source)
+                    recorded_review = swarm_review if swarm_review is not None else council_review
+                    if council_review is not None:
+                        saved = receipts.requests.get(receipts.call_key(step, call["id"]))
+                        if saved is not None and "review_arguments" not in saved:
+                            recorded_review = None
                     approved = await receipts.interactive_approval(
                         call, step, preview,
                         lambda: self._request_approval(tool_def, call["arguments"], context),
                         workspace_edits=workspace_edits, shell_profile=shell_profile, context=context,
-                        **({"review_arguments": swarm_review} if swarm_review is not None else {}),
+                        review_arguments=recorded_review,
                         swarm_routes_sha256=reviewed_worker_routes,
                         **review_binding,
                     )

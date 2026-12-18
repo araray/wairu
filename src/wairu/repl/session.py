@@ -3701,6 +3701,7 @@ class REPLSession:
             except Exception as e:
                 logger.debug(f"Undo manager unavailable: {e}")
                 self._undo_manager = None
+            from wairu.repl.council_tool import launch_reviewed_lite_council
             from wairu.sessions.coordination_roles import persona_catalog
             from wairu.sessions.participants import check_participant_persona
 
@@ -3715,6 +3716,7 @@ class REPLSession:
                 sources=(self._build_mcp_sources() + self._build_grimoire_sources())
                 or None,
                 approval_callback=self._repl_approve_tool,
+                launch_recovered_council=partial(launch_reviewed_lite_council, self),
                 workspace_edit_permission=self._permits_workspace_edits,
                 participant_check=lambda member: check_participant_persona(persona_catalog(self._require_grimoire_runtime()), member),
                 # Interactive mode: feed a denial back so the model can respond

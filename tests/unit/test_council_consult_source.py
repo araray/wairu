@@ -105,7 +105,7 @@ async def test_interactive_recovery_stages_only_the_exact_reviewed_council(admis
     call = {"name": COUNCIL_CONSULT_TOOL, "id": "reviewed", "arguments": REQUEST}
     await turn.add("attempt.settled", "0", step=0, calls=[call])
     assert turn.private_council_approval_cursor(0, call) is None
-    request, _ = await turn._offer_approval(call, 0, None)
+    request, _ = await turn._offer_approval(call, 0, None, review_arguments=source.review_arguments(REQUEST))
     allowed = decide_interactive_approval(journal, workspace, turn.id, turn.parent, request["request_id"],
                                          turn.tail, approved)
     turn.load()
@@ -117,6 +117,14 @@ async def test_interactive_recovery_stages_only_the_exact_reviewed_council(admis
     catalog = LocalCouncilConsult.recovery_catalog(scope)
     dispatcher = ToolDispatcher(None, admission.session_id, sources=[catalog])
     effect = council_effect(turn, 0, call)
+    turn.requests[turn.call_key(0, call["id"])]["review_arguments"]["budget"] = "another-budget"
+    with pytest.raises(UnsettledTurn, match="saved private Council review changed"):
+        await dispatcher._recorded_call(
+            turn, 0, call, dispatcher.list_tool_entries(), None, advertised_names={COUNCIL_CONSULT_TOOL},
+            tools_executed=[], pending_approvals=[],
+        )
+    assert not turn.effects and not journal.streams(workspace, "council")
+    turn.load()
     with pytest.raises(UnsettledTurn, match=effect["child"]):
         await dispatcher._recorded_call(
             turn, 0, call, dispatcher.list_tool_entries(), None, advertised_names={COUNCIL_CONSULT_TOOL},

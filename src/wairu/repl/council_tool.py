@@ -31,6 +31,17 @@ async def resume_unopened_council(session, pending, **trace_options):
     )
 
 
+async def launch_reviewed_lite_council(session, receipts, effect):
+    from wairu.sessions.private_council import unopened_private_council
+
+    pending = await asyncio.to_thread(
+        unopened_private_council, receipts.journal, receipts.workspace, session.session_id, effect["child"],
+    )
+    if pending is None or pending.call.effect != effect or effect["turn"] != receipts.id:
+        raise ValueError("The saved Council proposal has no matching unopened effect.")
+    return await resume_unopened_council(session, pending)
+
+
 class RecoveredDarwinCouncil:
     """Render the original scope and open only the new effect bound to it."""
 
