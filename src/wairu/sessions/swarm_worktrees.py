@@ -36,6 +36,7 @@ from wairu.sessions.worktrees import (
     BOUND_REVIEWER_WORKTREE_CATEGORY,
     REVIEWER_WORKTREE_CATEGORY,
     WORKTREE_CATEGORIES,
+    WorkerCheckoutChanged,
 )
 
 ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
@@ -296,6 +297,22 @@ def member_worktrees(manifest):
     return bindings
 
 
+def deferred_worktree_members(manifest, resume, *, bindings=None):
+    if "deferred_worktrees" not in resume:
+        return []
+    positions = resume["deferred_worktrees"]
+    bindings = member_worktrees(manifest) if bindings is None else bindings
+    operator = manifest.get("operator_submission")
+    if (not operator or operator.get("tower") or manifest.get("parent_effect")
+            or not isinstance(positions, list) or not positions
+            or any(type(n) is not int or not 1 <= n <= len(bindings) or not bindings[n - 1]
+                   or n in resume["ordinals"] for n in positions)
+            or positions != sorted(set(positions))):
+        raise ValueError("Invalid deferred worktree recovery positions")
+    return [{"ordinal": n, "assignment": bindings[n - 1]["assignment"],
+             "detail": "The worker's checkout changed after admission"} for n in positions]
+
+
 def _validate_foreground_required_edits(manifest, bindings):
     positions, effect = manifest["foreground_required_edits"], manifest.get("parent_effect")
     if ("operator_submission" in manifest or not isinstance(effect, dict) or "turn" not in effect
@@ -516,7 +533,7 @@ class WorkerCheckout:
         if self.baseline:
             manifest = self.worktrees._events(self.binding["assignment"])[0]["body"]
             if self.worktrees._ref(manifest["target"]) != checkpoint["head"]:
-                raise ValueError("The goal target changed after its baseline check")
+                raise WorkerCheckoutChanged("The goal target changed after its baseline check")
         current = self.worktrees.worker_checkpoint(self.binding)
         if current == checkpoint:
             return
@@ -534,7 +551,7 @@ class WorkerCheckout:
                 ORDER BY opening.rowid DESC, e.seq DESC LIMIT 1
             """, (workspace, parent, batch, member, origin)).fetchone()
         if review is None or current != json.loads(review["pin"]):
-            raise ValueError("The worker's checkout changed after admission")
+            raise WorkerCheckoutChanged("The worker's checkout changed after admission")
 
     def verify_review_drift(self, sources: dict[str, str]) -> dict | None:
         checkpoint = self.baseline or self.edit_baseline or self.binding.get("checkpoint")

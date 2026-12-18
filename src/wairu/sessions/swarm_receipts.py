@@ -115,6 +115,7 @@ from wairu.sessions.swarm_submissions import admitted_draft_check, bound_verific
 from wairu.sessions.swarm_wake import admit_wake, public_wake_ancestry, require_wake_ancestry
 from wairu.sessions.swarm_worktrees import (
     WorkerCheckout,
+    deferred_worktree_members,
     member_worktrees,
     required_edit_members,
     reserve_worktrees,
@@ -259,6 +260,7 @@ class SwarmReceipts(JournalWriter):
                         raise ValueError("The parent result exposes an owner-only Swarm.")
                 if kind == "batch.resumed":
                     worker_retry_timeout(body, manifest)
+                    deferred_worktree_members(manifest, body)
                     if "owner_recovery" in body:
                         require_parent_effect(db, self, validate_owner_recovery(body, manifest), opened=manifest)
                     fresh = resumed_fresh_members(body, manifest.get("worker_checkpoint", {}).get("version"))
@@ -1598,10 +1600,12 @@ def read_swarm(
     controls = opened.get("member_control")
     deadline = opened.get("generation_deadline")
     last_resume = None
+    deferred_worktrees = []
     for event in events[1:]:
         kind, body = event["kind"], event["body"]
         if kind == "batch.resumed":
             worker_retry_timeout(body, opened)
+            deferred_worktrees = deferred_worktree_members(opened, body, bindings=worktrees)
             last_resume = event
             owner_recovery = "owner_recovery" in body
             if owner_recovery:
@@ -1828,6 +1832,7 @@ def read_swarm(
         **({"code_index_grant": index} if index else {}),
         **({"review_commits": opened["review_commits"]} if "review_commits" in opened else {}),
         **({"submission": "tower" if operator.get("tower") else "operator"} if operator else {}),
+        **({"deferred_worktrees": deferred_worktrees} if deferred_worktrees else {}),
         **({"verification_feedback": operator["verification"]} if operator and "verification" in operator else {}),
         **({"draft_failure_feedback": operator["draft_failure"]["failure"]} if operator and "draft_failure" in operator else {}),
         **({"worker_preset": opened["worker_preset"]} if profiles else {}),

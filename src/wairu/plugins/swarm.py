@@ -158,6 +158,7 @@ from wairu.sessions.swarm_worktrees import (
     WorkerCheckout,
     bind_goal_handoff,
     count_worktree_writes,
+    deferred_worktree_members,
     member_worktrees,
     required_edit_baseline,
     required_edit_members,
@@ -2766,6 +2767,7 @@ class LocalSwarm:
         owner_recovery_effect: dict | None = None,
         goal_effect: dict | None = None,
         goal_at: int | None = None,
+        defer_changed_worktrees: bool = False,
         _tower_completed=None,
     ) -> dict[str, Any]:
         """Operator-only recovery. Finished members retain their original receipts."""
@@ -2932,14 +2934,13 @@ class LocalSwarm:
                         raise ValueError("Inspect the interrupted worker before authorizing another retry")
                 else:
                     selected = select_retry_members(roster, members, retry_unknown, fresh_members=fresh_members)
-                    if not retry_unknown:
-                        await require_saved_buffered_replies(self.dispatcher._llmcore, receipt, selected)
                 prior_stops = any(
                     "stop_requested_at" in m or m["state"] == "cancelled"
                     for m in roster["members"]
                 )
                 ordinals = [m["ordinal"] for m in selected]
                 bindings = member_worktrees(manifest)
+                deferred_worktrees: list[int] = []
                 checkouts, worktree_scope = {}, None
                 selected_bindings = [(n, bindings[n - 1]) for n in ordinals if bindings and bindings[n - 1]]
                 if selected_bindings:
@@ -2957,10 +2958,24 @@ class LocalSwarm:
                             edit_baseline=manifest.get("required_edit_baselines", {}).get(str(ordinal)),
                         )
                         origin = roster["members"][ordinal - 1].get("stream_origin", 1)
-                        await asyncio.to_thread(
-                            checkout.check_before_dispatch, receipt.workspace, receipt.parent, receipt.id, ordinal, origin,
-                        )
-                        checkouts[ordinal] = checkout
+                        try:
+                            await asyncio.to_thread(
+                                checkout.check_before_dispatch, receipt.workspace, receipt.parent, receipt.id, ordinal, origin,
+                            )
+                        except WorkerCheckoutChanged:
+                            if not defer_changed_worktrees or attached:
+                                raise
+                            deferred_worktrees.append(ordinal)
+                        else:
+                            checkouts[ordinal] = checkout
+                    if deferred_worktrees:
+                        deferred = set(deferred_worktrees)
+                        selected = [member for member in selected if member["ordinal"] not in deferred]
+                        if not selected:
+                            raise WorkerCheckoutChanged("The selected workers' checkouts changed after admission")
+                        ordinals = [member["ordinal"] for member in selected]
+                if not (attached or retry_unknown):
+                    await require_saved_buffered_replies(self.dispatcher._llmcore, receipt, selected)
                 pending = [
                     m
                     for m in roster["members"]
@@ -3070,6 +3085,9 @@ class LocalSwarm:
                         for inbox in inboxes:
                             await self.plugin.prepare_steering_retry(inbox)
                 owner_recovery = None
+                selection = {"ordinals": ordinals}
+                if deferred_worktrees:
+                    selection["deferred_worktrees"] = sorted(deferred_worktrees)
                 if not attached:
                     checkpoint_resume = {}
                     if checkpoint:
@@ -3084,7 +3102,7 @@ class LocalSwarm:
                         "resume",
                         "batch.resumed",
                         {
-                            "ordinals": ordinals,
+                            **selection,
                             "retry_unknown": retry_unknown,
                             **({"retry_read_timeout": timeout_pin} if timeout_pin else {}),
                             "generation_deadline": deadline,
@@ -3121,7 +3139,7 @@ class LocalSwarm:
                 await batch_scope.enter_async_context(
                     batch_provider_checkpoints(self.journal, self._provider_checkpoint_batch_size)
                 )
-                return await self._launch(
+                result = await self._launch(
                     receipt,
                     manifest["description"],
                     items,
@@ -3198,6 +3216,9 @@ class LocalSwarm:
                     tower_plan=manifest.get("operator_submission", {}).get("tower"),
                     tower_completed=_tower_completed,
                 )
+                if deferred_worktrees:
+                    result["deferred_worktrees"] = deferred_worktree_members(manifest, selection, bindings=bindings)
+                return result
         except CoordinatorBusy as exc:
             if workflow_effect is not None:
                 raise

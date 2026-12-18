@@ -6525,6 +6525,102 @@ main()
         assert (origin / "source.txt").read_text() == "original\n"
 
 
+def test_operator_resume_defers_only_the_writer_with_a_changed_checkout(tmp_path):
+    from benchmarks import replacement as fixture
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    for name in ("left.txt", "right.txt"):
+        (origin / name).write_text("original\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    dispatched = []
+
+    class Writers:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            path = "right.txt" if "Replace the right file" in json.dumps(messages) else "left.txt"
+            if fixture.native_feedback(messages, "edit"):
+                return "Wrote the assigned file. GOAL_COMPLETE"
+            if read := fixture.native_feedback(messages, "read"):
+                return "edit", "patch_file", {"path": path, "old_string": "original", "new_string": "verified",
+                                              "expected_revision": json.loads(read[-1][1])["revision"]}
+            dispatched.append(path)
+            return "read", "read_file_lines", {"path": path}
+
+    cli = Path(sys.executable).with_name("wairu")
+    provider = Writers()
+    with fixture.serve(provider) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+
+        def run(*args, expected=0):
+            code, expired, out, err = fixture.invoke(cli, [*flags[:2], *args], env, origin, 45)
+            assert not expired and not provider.failures, (err, provider.failures)
+            assert code == expected, (out, err)
+            return json.loads(out) if out else err.decode()
+
+        left, right = tmp_path / "left", tmp_path / "right"
+        a = run("worktree", "create", left, "--target", "main", "--owns", "left.txt")["assignment"]
+        b = run("worktree", "create", right, "--target", "main", "--owns", "right.txt")["assignment"]
+        cut = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+record = SwarmReceipts.record
+
+async def stop(self, command, kind, body, **kwargs):
+    await record(self, command, kind, body, **kwargs)
+    if kind == 'batch.opened':
+        os.killpg(os.getpid(), signal.SIGKILL)
+
+SwarmReceipts.record = stop
+main()
+"""
+        start = ("swarm", "run", "--task", "Replace the left file", "--task", "Replace the right file",
+                 "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={a}", "--worktree", f"2={b}",
+                 "--require-edit", "1", "--require-edit", "2")
+        code, expired, out, err = fixture.invoke(sys.executable, ["-B", "-c", cut, *flags[:2], *start], env, origin, 45)
+        assert code == -signal.SIGKILL and not expired and not provider.requests, (out, err, provider.failures)
+        [opened] = run("swarm", "list")
+        left_file = left / "left.txt"
+        left_file.write_text("changed by the owner\n")
+        resume = ("swarm", "resume", opened["id"], "--generation", "1")
+        assert "checkout changed after admission" in run(*resume, "--member", "1", expected=2)
+        assert not provider.requests and run("swarm", "status", opened["id"])["generation"] == 1
+
+        resumed = run(*resume, expected=1)
+        [deferred] = resumed["deferred_worktrees"]
+        assert deferred["ordinal"] == 1 and deferred["assignment"] == a
+        assert "checkout changed after admission" in deferred["detail"]
+        assert resumed["generation"] == 2
+        first, second = resumed["members"]
+        assert first["state"] == "queued" and second["state"] == "completed"
+        assert first.get("generation", 1) == 1 and second["generation"] == 2
+        assert dispatched == ["right.txt"] and (right / "right.txt").read_text() == "verified\n"
+        assert left_file.read_text() == "changed by the owner\n"
+        status = run("swarm", "status", opened["id"])
+        assert status["deferred_worktrees"] == resumed["deferred_worktrees"]
+        assert "checkouts changed after admission" in run(
+            "swarm", "resume", opened["id"], "--generation", "2", expected=2,
+        )
+        assert run("swarm", "status", opened["id"])["generation"] == 2
+
+        left_file.write_text("original\n")
+        completed = run("swarm", "resume", opened["id"], "--generation", "2", "--member", "1")
+        assert "deferred_worktrees" not in completed
+        assert [row["state"] for row in completed["members"]] == ["completed", "completed"]
+        assert dispatched == ["right.txt", "left.txt"] and left_file.read_text() == "verified\n"
+    assert (origin / "left.txt").read_text() == (origin / "right.txt").read_text() == "original\n"
+
+
 @pytest.mark.parametrize("locations", ["one-location", "multiple-locations", "msvc-locations"])
 def test_draft_check_quotes_an_earlier_edit_in_the_same_writer_turn(tmp_path, locations):
     from benchmarks import replacement as fixture

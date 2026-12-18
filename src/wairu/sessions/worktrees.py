@@ -891,7 +891,7 @@ class Worktrees:
         state, head, _ = self._live_tree(binding, status=False)
         expected = binding.get("checkpoint", {}).get("head", binding["base"])
         if binding["common"] != str(self.common) or state != "ready" or head != expected:
-            raise ValueError("The worker's registered checkout or base changed")
+            raise WorkerCheckoutChanged("The worker's registered checkout or base changed")
 
     def worker_checkpoint(self, binding: dict, *, advance: bool = False) -> dict:
         return self._worker_checkpoint(binding, advance=advance)[0]
@@ -908,17 +908,17 @@ class Worktrees:
         state, head, _ = self._live_tree(binding, status=False)
         expected = binding.get("checkpoint", {}).get("head", binding["base"])
         if binding["common"] != str(self.common) or state != "ready" or (head != expected and not advance):
-            raise ValueError("The worker's registered checkout or base changed")
+            raise WorkerCheckoutChanged("The worker's registered checkout or base changed")
         if head != expected:
             self._check_ancestry(binding, expected, head)
             self._changed_paths(binding, expected, head, require_changes=False)
         path = Path(binding["path"])
         index_check = ("diff", "--cached", *_PATH_DIFF, head, "--")
         if _git(path, *index_check).stdout:
-            raise ValueError("A writable continuation requires an unstaged or committed checkout")
+            raise WorkerCheckoutChanged("A writable continuation requires an unstaged or committed checkout")
         content, restored = _checkout_digests(path, sources or {})
         if self._live_tree(binding, status=False)[:2] != (state, head) or _git(path, *index_check).stdout:
-            raise ValueError("The worktree changed during inspection")
+            raise WorkerCheckoutChanged("The worktree changed during inspection")
         return {"version": 1, "head": head, "content_sha256": content}, restored
 
     def _writer_rebase_checkpoint(self, assignment, source, previous, head):

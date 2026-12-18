@@ -4309,6 +4309,15 @@ the selected saved excerpts.
 Run this from the workspace that admitted the batch. Get the batch ID from
 `wairu swarm list` or the active `/swarm status` display.
 
+`wairu swarm resume BATCH_ID --generation G` can resume eligible workers
+when another selected writer's managed checkout has changed. The command
+returns exit 1 for the partial retry. Its JSON and `swarm status` include
+`deferred_worktrees` with each affected ordinal and assignment. A deferred
+worker keeps its earlier attempt and makes no model request. Once its admitted
+checkout is available again, resume it from the current generation. A retry
+that explicitly selects `--member` or pins a reviewed roster checks every
+selected checkout before advancing.
+
 ```sh
 wairu swarm timeline BATCH_ID --tree
 wairu swarm timeline BATCH_ID --member 3

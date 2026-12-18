@@ -763,7 +763,8 @@ def resume_swarm(
                     attempted = [ordinal for ordinal in ordinals if ordinal not in blocked]
             result = await swarm.resume(batch, generation=generation, members=attempted,
                                         retry_unknown=retry_unknown, restart=restart, restart_members=restart_member,
-                                        reviewed_at=roster["through_seq"], retry_read_timeout=retry_read_timeout)
+                                        reviewed_at=roster["through_seq"], retry_read_timeout=retry_read_timeout,
+                                        defer_changed_worktrees=not exact_selection)
             return result, attempted, deferred
 
         result, attempted, deferred = asyncio.run(_coordinate_operator(
@@ -780,7 +781,11 @@ def resume_swarm(
         report = read_swarm(journal, workspace, batch)
         retry_generation = generation + 1
         incomplete = []
+        deferred_worktrees = result.get("deferred_worktrees", [])
+        blocked_worktrees = {row["ordinal"] for row in deferred_worktrees}
         for ordinal in attempted:
+            if ordinal in blocked_worktrees:
+                continue
             _, attempt = select_worker_attempt(report, ordinal, retry_generation)
             if attempt["state"] != "completed":
                 incomplete.append(f"Worker {ordinal} · {attempt['state'].replace('_', ' ')}")
@@ -789,12 +794,14 @@ def resume_swarm(
     if deferred:
         report["deferred_members"] = deferred
     typer.echo(json.dumps(report))
-    if incomplete or deferred:
+    if incomplete or deferred or deferred_worktrees:
         typer.echo(f"Swarm retry generation {retry_generation} did not complete all selected workers.", err=True)
         for line in incomplete:
             typer.echo(line, err=True)
         for row in deferred:
             typer.echo(f"Worker {row['ordinal']} · provider {row['instance']} unavailable", err=True)
+        for row in deferred_worktrees:
+            typer.echo(f"Worker {row['ordinal']} · {row['detail']}", err=True)
         typer.echo(f"wairu swarm status {batch}", err=True)
         raise typer.Exit(1)
 
