@@ -1886,12 +1886,16 @@ async def test_resume_rechecks_only_the_original_routes_that_will_run(pinned_rou
             "kimi-fixture",
             "kimi-fixture",
         ]
-        assert (
-            cli(["swarm", "status", batch])["members"][1]["history"][0]["result"]["last_service"][
-                "provider"
-            ]
-            == "kimi"
-        )
+        member = cli(["swarm", "status", batch])["members"][1]
+        assert member["requested_route"]["instance"] == "kimi"
+        [previous] = member["history"]
+        for result in (previous["result"], member["result"]):
+            assert result["error"].startswith("budget_unconfirmed:")
+            assert "last_service" not in result
+        charges = cli(["budget", "show", budget, "--attempts"])["attempts"]
+        assert sorted(
+            (charge["quote"]["configured_instance"], charge["state"]) for charge in charges
+        ) == [("deepseek", "settled"), ("kimi", "unknown"), ("kimi", "unknown")]
     finally:
         await client.close()
 
