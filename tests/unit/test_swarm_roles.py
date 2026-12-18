@@ -143,6 +143,41 @@ def test_reopening_a_saved_swarm_does_not_retarget_the_live_tool(tmp_path):
     assert catalog.handler_for(live_tool.rune_id).__self__ is source
 
 
+def test_terminal_swarm_grant_is_local_to_its_conversation_and_workspace(tmp_path, monkeypatch):
+    from wairu.plugins.swarm import LocalSwarm
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_history import ParentHistory
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
+    monkeypatch.chdir(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    original = LocalSwarm(ToolDispatcher(None, "owner"), object(), journal=journal)
+    original.set_enabled(True, allow_fork=True, roles=["wairu/subagents/roles/recovery"], archive_roles=True,
+                         accept_attached_retries=True)
+    original._history = ParentHistory("owner", ("message",), "0" * 64, "deepseek", "deepseek-flash")
+    grant = original.terminal_grant()
+    assert grant.scope["history"] is None
+    assert original.recorded_scope()["history"]["message_ids"] == ["message"]
+
+    other = LocalSwarm(ToolDispatcher(None, "other"), object(), journal=journal)
+    with pytest.raises(ValueError, match="different workspace or conversation"):
+        other.restore_terminal_grant(grant)
+    assert other.recorded_scope() is None
+
+    restored = LocalSwarm(ToolDispatcher(None, "owner"), object(), journal=journal)
+    alternate = tmp_path / "alternate"
+    alternate.mkdir()
+    with monkeypatch.context() as context:
+        context.chdir(alternate)
+        with pytest.raises(ValueError, match="different workspace or conversation"):
+            restored.restore_terminal_grant(grant)
+        assert restored.recorded_scope() is None
+
+    restored.restore_terminal_grant(grant)
+    assert restored.recorded_scope() == {**original.recorded_scope(), "history": None}
+    assert restored.accept_attached_retries
+
+
 def test_runtime_deferral_preserves_ordinary_pack_validation(tmp_path):
     from wairu.exceptions import GrimoireStartupError
 

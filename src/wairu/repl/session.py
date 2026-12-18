@@ -128,6 +128,7 @@ from wairu.tui.components import (
 
 if TYPE_CHECKING:
     from wairu.config.resolver import EffectiveConfig
+    from wairu.plugins.swarm import TerminalSwarmGrant
     from wairu.repl.route_picker import RouteChoice
     from wairu.repl.startup_route import StartupRoute
     from wairu.sessions.darwin_recording import DarwinRecording
@@ -305,6 +306,7 @@ class REPLSession:
         required_edit_paths: list[str] | None = None,
         route_sources: dict[str, str] | None = None,
         tool_schema_budget_override: int | None = None,
+        resume_swarm_grant: "TerminalSwarmGrant | None" = None,
     ):
         from wairu.repl.recovery import TurnRecovery
 
@@ -377,6 +379,7 @@ class REPLSession:
         self._reference_dirs: tuple[str, ...] = ()
         self._resume_coding_turn = resume_turn
         self._resume_darwin_turn = resume_darwin_turn
+        self._resume_swarm_grant = resume_swarm_grant
         self._recorded_budget = resume_turn.budget_id if resume_turn is not None else budget
         self.recorded_pool_name = resume_turn.pool_name if resume_turn is not None else pool
         self._recorded_pool = resume_turn.pool if resume_turn is not None else None
@@ -1201,9 +1204,12 @@ class REPLSession:
         if not self._record_coding_turns and getattr(self._ui, "has_waiting_followups", False) is True:
             raise ValueError("Unrecorded queued prompts belong to this terminal. Use /queue to send or remove them.")
 
-    def select_conversation(self, selection: "SessionSelection") -> None:
+    def select_conversation(self, selection: "SessionSelection", *, preserve_swarm: bool = False) -> None:
         """Reopen a workspace conversation through the terminal launcher."""
         self.check_conversation_switch()
+        if (preserve_swarm and selection.session_id == self.session_id and selection.turn_id is not None
+                and self._record_coding_turns and self._swarm is not None):
+            selection = replace(selection, swarm_grant=self._swarm.terminal_grant())
         self.session_selection = replace(selection, required_check_override=self._required_check_override)
 
     async def check_profile_reload(self) -> None:
@@ -3160,8 +3166,12 @@ class REPLSession:
 
     async def resume_recorded_turn(self) -> bool:
         receipts, self._resume_coding_turn = self._resume_coding_turn, None
+        grant, self._resume_swarm_grant = self._resume_swarm_grant, None
         if receipts is not None:
-            return await self._resume_recorded_turn(receipts)
+            resumed = await self._resume_recorded_turn(receipts)
+            if grant is not None:
+                await self._restore_resumed_swarm_grant(grant)
+            return resumed
         recording, self._resume_darwin_turn = self._resume_darwin_turn, None
         if recording is None:
             return False
@@ -3183,6 +3193,21 @@ class REPLSession:
         else:
             return self.present_darwin_recovery_reply(response, structured=recording.response_contract is not None)
         return False
+
+    async def _restore_resumed_swarm_grant(self, grant: "TerminalSwarmGrant") -> None:
+        from llmcore.exceptions import ConfigError
+
+        if self._swarm is None:
+            self._recorded_notice("The active Swarm grant could not be kept. The Swarm dispatcher is unavailable.")
+            return
+        try:
+            await asyncio.to_thread(self._swarm.restore_terminal_grant, grant)
+        except (ConfigError, ValueError, OSError, sqlite3.Error) as exc:
+            self._swarm.set_enabled(False)
+            self._recorded_notice(f"The active Swarm grant could not be kept. {exc}")
+        else:
+            self._swarm.start_peer_wakes()
+            self._recorded_notice("Swarm grant kept for future turns.")
 
     def present_darwin_recovery_reply(self, response: str, *, structured: bool = False) -> bool:
         if response:

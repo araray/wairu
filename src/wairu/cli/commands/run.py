@@ -41,6 +41,7 @@ from wairu.sessions.session_history import SessionSelection
 from wairu.tui.components import display_error, display_welcome
 
 if TYPE_CHECKING:
+    from wairu.plugins.swarm import TerminalSwarmGrant
     from wairu.repl.startup_route import StartupRoute
     from wairu.sessions.response_schema import ResponseSchema
 
@@ -440,7 +441,7 @@ async def _run_conversations(**options) -> None:
         from wairu.repl.config_reload import ProfileReloadRejected, check_prepared_reload
 
         next_options = {key: value for key, value in options.items()
-                        if key not in ("key_from_dotenv", "resume_route_override", "resume_draft")}
+                        if key not in ("key_from_dotenv", "resume_route_override", "resume_draft", "resume_swarm_grant")}
         next_options.update(session_id=selection.target_session, resume_turn=None, fresh=selection)
         candidate = None
         try:
@@ -467,6 +468,7 @@ async def _run_conversations(**options) -> None:
                                                prepared=ready, prepare_reload=prepare_reload)
             options.pop("key_from_dotenv", None)
             options.pop("resume_draft", None)
+            options.pop("resume_swarm_grant", None)
             options.pop("resume_route_override", None)
             if isinstance(selection, FreshConversation):
                 if selection.reloading and prepared is None:
@@ -484,6 +486,8 @@ async def _run_conversations(**options) -> None:
             options.pop("named_launch_route", None)
             if selection.draft:
                 options["resume_draft"] = selection.draft
+            if selection.swarm_grant is not None:
+                options["resume_swarm_grant"] = selection.swarm_grant
             if selection.turn_id is None:
                 options.update(launch_route)
     finally:
@@ -532,6 +536,7 @@ async def _prepare_interactive(
     required_check: RequiredCheckOverride = None,
     required_edit_paths: list[str] | None = None,
     staging: bool = False,
+    resume_swarm_grant: "TerminalSwarmGrant | None" = None,
 ) -> _ReadyConversation:
     """Build an interactive session before it takes over the terminal."""
     from wairu import __version__
@@ -862,6 +867,7 @@ async def _prepare_interactive(
         **({"tool_round_limit": tool_round_limit} if tool_round_limit is not None else {}),
         **({"tool_schema_budget_override": tool_schema_budget_override} if tool_schema_budget_override is not None else {}),
         **({"resume_turn": receipts} if receipts else {}),
+        **({"resume_swarm_grant": resume_swarm_grant} if resume_swarm_grant is not None else {}),
         **({"resume_darwin_turn": resume_darwin} if resume_darwin is not None else {}),
         **({"budget": budget} if budget is not None else {}),
         **({"pool": pool} if pool and receipts is None else {}),

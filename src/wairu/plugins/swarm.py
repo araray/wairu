@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from copy import copy, deepcopy
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -268,6 +268,15 @@ def _fresh_route_authority(route, fork, inherited) -> str:
     if inherited:
         return "inherited"
     return "grant" if route else "session"
+
+
+@dataclass(frozen=True)
+class TerminalSwarmGrant:
+    workspace: str
+    session: str
+    scope: dict = field(repr=False)
+    accept_attached_retries: bool = False
+    accept_worker_wakes: bool = False
 
 
 class LocalSwarm:
@@ -1094,11 +1103,38 @@ class LocalSwarm:
             **({"task_proposals": self.task_proposals} if self.task_proposals else {}),
         }
 
-    def restore_recorded_scope(self, scope: dict) -> None:
+    def terminal_grant(self) -> TerminalSwarmGrant | None:
+        scope = self.recorded_scope()
+        if scope is None:
+            return None
+        scope["history"] = None
+        return TerminalSwarmGrant(
+            str(Path.cwd().resolve()), self.dispatcher.session_id, scope,
+            self.accept_attached_retries, self.accept_worker_wakes,
+        )
+
+    def restore_terminal_grant(self, grant: TerminalSwarmGrant) -> None:
+        if (grant.workspace, grant.session) != (str(Path.cwd().resolve()), self.dispatcher.session_id):
+            raise ValueError("The Swarm grant belongs to a different workspace or conversation.")
+        scope = grant.scope
+        if bindings := scope.get("worker_role_bindings"):
+            current = archive_worker_roles(self.runtime, scope["roles"], worktrees=scope.get("worktree_grants"))
+            if current != bindings:
+                raise ValueError("Swarm roles changed. Grant the current revisions with /swarm on.")
+        self.restore_recorded_scope(
+            scope, accept_attached_retries=grant.accept_attached_retries, accept_worker_wakes=grant.accept_worker_wakes,
+        )
+
+    def restore_recorded_scope(
+        self, scope: dict, *, accept_attached_retries: bool = False, accept_worker_wakes: bool = False,
+    ) -> None:
         validate_swarm_scope(scope, self.dispatcher.session_id)
-        self.set_enabled(True, **{key: value for key, value in {"worker_tool_schema": {}, **scope}.items()
-                                 if key not in {"history", "worker_compaction", "nested_compaction", "nested_peers",
-                                                "nested_peer_group", "nested_peer_wakes"}})
+        self.set_enabled(
+            True, accept_attached_retries=accept_attached_retries, accept_worker_wakes=accept_worker_wakes,
+            **{key: value for key, value in {"worker_tool_schema": {}, **scope}.items()
+               if key not in {"history", "worker_compaction", "nested_compaction", "nested_peers",
+                              "nested_peer_group", "nested_peer_wakes"}},
+        )
         self.worker_compaction = scope.get("worker_compaction")
         self.nested_compaction = scope.get("nested_compaction")
         self.nested_peers = scope.get("nested_peers")

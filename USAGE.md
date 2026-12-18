@@ -2049,6 +2049,11 @@ roles, routes, worktrees, and tool catalog. You can use `/swarm on` to select a
 different grant before `/swarm recover`. The new grant applies to your next
 turn. Use F2 during recovery to inspect and control the batch being recovered.
 
+`/resume-turn` and the recovery picker also keep an active Swarm grant when
+reopening the same recorded Lite conversation. Wairu revalidates the grant
+after recovering the pending turn. A retired role or a changed route binding
+leaves the future Swarm disabled and reports the reason.
+
 When an entire native read round is saved and the next model request
 remains unsent, `swarm recovery` shows **saved read feedback**. Use its
 ordinary resume command. Wairu revalidates the saved reads, including

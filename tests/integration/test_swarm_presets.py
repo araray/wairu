@@ -2,6 +2,7 @@
 
 import json
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -79,6 +80,7 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
     if private:
         pytest.importorskip("semantiscan.memory.persona")
     marker = "VERMILION-DOVE-502"
+    followup = "Confirm the worker choices available for the next assignment."
     names = (["recovery", "regression", "regression"] if guarded else ["regression"] * len(ITEMS))
     assigned = dict(zip(ITEMS, names, strict=True))
     specialist = EXPLORE if guarded else REGRESSION
@@ -103,6 +105,15 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
             return answer
 
         def answer(self, body):
+            if body["messages"][-1]["content"] == followup:
+                swarm_tools = [item["function"] for item in body.get("tools", ())
+                               if item["function"]["name"] == "agent_swarm"]
+                if private:
+                    assert swarm_tools == []
+                else:
+                    [swarm] = swarm_tools
+                    assert swarm["parameters"]["properties"]["worker"]["description"].endswith("The default is recovery.")
+                return "CURRENT_PRESET_VERIFIED"
             if body["messages"][-1]["content"] == PROMPT:
                 [tool] = [item["function"] for item in body["tools"] if item["function"]["name"] == "agent_swarm"]
                 props = tool["parameters"]["properties"]
@@ -242,23 +253,43 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
                 peer.terminal(b"configured routes changed after admission")
             assert len(script.requests) == 1 and cli("swarm", "list") == []
         path.write_text(updated)
-        if private:
-            retired = catalog.publish_persona(
-                None, operation_id="retire", persona_id=persona.persona_id, expected_sha256=persona.sha256, retire=True,
-            )
-            assert retired.retired
-        with tty("recovered", *terminal, "--resume-turn", turn["id"]) as peer:
+        with tty("recovered", *terminal, "--record-turns", "--session", "owner") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/swarm on --preset audit{options}\r".encode())
+            peer.terminal(b"Worker preset audit (default recovery).")
+            if private:
+                retired = catalog.publish_persona(
+                    None, operation_id="retire", persona_id=persona.persona_id,
+                    expected_sha256=persona.sha256, retire=True,
+                )
+                assert retired.retired
+            if guarded and not private:
+                peer.send(b"/recovery pick\r")
+                peer.terminal(b"Resume saved turn")
+                peer.send(b"\r")
+            else:
+                peer.send(b"/resume-turn\r")
             peer.terminal(b"/allow 1")
             assert len(script.requests) == 1
             peer.send(b"/allow 1\r")
             peer.terminal(FINAL.encode())
-            # The answer streams before recovery releases the temporary swarm grant.
-            peer.terminal(b"tokens: in")
+            if private:
+                peer.terminal(b"The active Swarm grant could not be kept.")
+            else:
+                peer.terminal(b"Swarm grant kept for future turns.")
             peer.send(b"/swarm status\r")
-            peer.terminal(b"Local swarm off.")
+            assert peer.terminal(b"Local swarm off.", b"Worker preset audit (default recovery).") == (
+                b"Local swarm off." if private else b"Worker preset audit (default recovery)."
+            )
             peer.send(f"/swarm on --preset {selector}{options}\r".encode())
             peer.terminal(b"Cannot bind worker role" if private else b"Swarm preset changed since inspection")
-        assert len(script.requests) == 8 and not script.failures
+            peer.send((followup + "\r").encode())
+            peer.terminal(b"CURRENT_PRESET_VERIFIED")
+            [fresh] = [row for row in journal.streams(str(workspace), "coding") if row["id"] != turn["id"]]
+            while not any(event["kind"] == "turn.closed" for event in journal.replay(str(workspace), "coding", fresh["id"])):
+                assert peer.process.poll() is None and time.monotonic() < peer.deadline
+                time.sleep(0.05)
+        assert len(script.requests) == 9 and not script.failures
         [batch] = cli("swarm", "list")
         roster = cli("swarm", "status", batch["id"])
         assert roster["state"] == "completed" and roster["worker_preset"] == preset

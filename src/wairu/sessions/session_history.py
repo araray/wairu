@@ -9,6 +9,7 @@ import re
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import date
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, MIXED_INTERACTIVE_TURN
@@ -28,6 +29,9 @@ from wairu.sessions.turn_steering import (
     delivered_steering,
     has_steering_inbox,
 )
+
+if TYPE_CHECKING:
+    from wairu.plugins.swarm import TerminalSwarmGrant
 
 _SETTLED = "'turn.closed','darwin.completed'"
 _TERMINAL = f"{_SETTLED},'turn.archived','darwin.abandoned'"
@@ -222,6 +226,7 @@ class SessionSelection:
     draft: str = field(default="", repr=False)
     required_check_override: RequiredCheckOverride = field(default=None, repr=False, compare=False)
     engine: str | None = None
+    swarm_grant: TerminalSwarmGrant | None = field(default=None, repr=False, compare=False)
 
 
 class UnknownRecordedSession(ValueError):

@@ -496,7 +496,7 @@ class TurnRecovery:
                 raise ValueError("Another coordinator owns this turn.")
             if turn.archive_request and not turn.cancelled:
                 raise ValueError("Archive reserved. Use /archive-review to finish it.")
-            self._session.select_conversation(SessionSelection(self._session.session_id, turn.id, draft))
+            self._session.select_conversation(SessionSelection(self._session.session_id, turn.id, draft), preserve_swarm=True)
         except (OSError, ValueError, sqlite3.Error) as exc:
             if authorize_resend:
                 raise ValueError(f"Resend authorized at journal #{sequence}. {exc}") from exc
