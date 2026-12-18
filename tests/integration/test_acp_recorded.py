@@ -278,6 +278,183 @@ async def _wait_for_cut(work, path, *, timeout=20):
             await asyncio.sleep(0.05)
 
 
+@pytest.mark.parametrize("case", ["native", "literal-handoff", "literal-resend", "changed-resend"])
+async def test_acp_reopens_current_source_from_settled_history(tmp_path, case):
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    compacted = case != "native"
+    resend = case in ("literal-resend", "changed-resend")
+    source = workspace / "answer.py"
+    source.write_text("value = 0\n")
+    (workspace / "neighbor.txt").write_text(
+        "retain the neighboring constraint\n" + "A stable reference line for an independent file.\n" * 100,
+    )
+    original_revision = byte_revision(source.read_bytes())
+    current = "value = 1\n"
+    repaired = "value = 2\n"
+    initial, filler, repair = "Inspect both sources.", "Remember that the result was provisional.", "Repair the current source."
+    responses = []
+    quoted_source = None
+
+    class SourcePeer(Script):
+        def answer(self, body):
+            messages = body["messages"]
+            if replacement.TITLE in json.dumps(messages) and not body.get("tools"):
+                return "Review current source"
+            request = next(row["content"] for row in reversed(messages)
+                           if row["role"] == "user" and row["content"] in (initial, filler, repair))
+            if request == filler:
+                return "Recorded the provisional status."
+            fresh = replacement.native_feedback(messages, "fresh")
+            edited = replacement.native_feedback(messages, "repair")
+            if request == initial:
+                if not replacement.native_feedback(messages, "prior"):
+                    return [("prior", "read_file_lines", {"path": source.name}),
+                            ("stable", "read_file_lines", {"path": "neighbor.txt"})]
+                return "Inspected both sources."
+            assert request == repair
+            payload = json.dumps(messages)
+            assert "retain the neighboring constraint" in payload and "value = 0" not in payload
+            if compacted:
+                assert not replacement.native_feedback(messages, "prior")
+                excerpts = (json.loads(line) for row in messages if isinstance(row["content"], str)
+                            for line in row["content"].splitlines() if line.startswith('{"source":'))
+                [prior] = [entry for entry in excerpts if entry.get("source") == quoted_source]
+            else:
+                prior = json.loads(replacement.native_feedback(messages, "prior")[-1][1])
+            observed = repaired if edited else current
+            assert prior["source_revision_superseded"] is True
+            assert prior["read_current"] == {"path": str(source), "expected_revision": byte_revision(observed.encode())}
+            responses.append(prior)
+            if edited:
+                assert source.read_text() == repaired
+                return "Repaired the current source."
+            if fresh:
+                assert json.loads(fresh[-1][1])["lines"] == ["1|value = 1"]
+                return "repair", "patch_file", {"path": source.name, "old_string": current.strip(),
+                                                "new_string": repaired.strip()}
+            return "fresh", "read_file_lines", prior["read_current"]
+
+    script = SourcePeer()
+    with replacement.serve(script) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        env["TIKTOKEN_CACHE_DIR"] = str(Path(sys.prefix) / "share/tiktoken")
+        with Path(flags[1]).open("a") as profile:
+            profile.write(f'\n[wairu]\ndefault_provider="deepseek"\ndefault_model="{replacement.MODEL}"\n')
+            profile.write("\n[wairu.compaction]\nretire_summary_sources=false\n")
+        if pythonpath := os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = pythonpath
+        launcher = str(Path(sys.executable).with_name("wairu"))
+        traces = tmp_path / "traces"
+        command = [launcher, *flags[:2], "acp", "--trace-dir", str(traces), "--trace-context"]
+        async with acp.spawn_agent_process(EditorClient(workspace), *command, cwd=workspace, env=env) as (conn, _):
+            session = await _new(conn, workspace)
+            inspected = await _prompt(conn, session, initial)
+            if compacted:
+                last = await _prompt(conn, session, filler)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        origin = CodingReceipts(journal, str(workspace), inspected.field_meta["wairu.dev/turnId"], parent=session)
+        origin.load()
+        key = origin.call_key(0, "prior")
+        receipt = origin.results[key]
+        assert receipt["result"]["result"]["revision"] == original_revision
+        if compacted:
+            turn_id = last.field_meta["wairu.dev/turnId"]
+            handoff = [*flags[:2], "turn", "handoff", turn_id, "--session", session, "--keep-recent", "2"]
+
+            def review(*args):
+                code, expired, output, error = replacement.invoke(launcher, [*handoff, *args], env, workspace, 25)
+                if code != 0 or expired:
+                    pytest.fail((output + error).decode(), pytrace=False)
+                return json.loads(output)
+
+            proposal = await asyncio.to_thread(review)
+            published = await asyncio.to_thread(review, "--commit", proposal["proposal"])
+            [quoted_source] = [quote["source"] for line in published["text"].splitlines() if line.startswith("{")
+                               and (quote := json.loads(line)).get("role") == "tool"
+                               and "value = 0" in quote.get("text", "")]
+        source.write_text(current)
+        if resend:
+            stop_at_pin = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+record = CodingReceipts.add
+async def stop(self, kind, *args, **body):
+    await record(self, kind, *args, **body)
+    if kind == 'attempt.started' and body.get('prior_live_source_retirement'):
+        os._exit(74)
+
+CodingReceipts.add = stop
+main()
+"""
+            requests_before_cut = len(script.requests)
+            cut_command = [sys.executable, "-B", "-c", stop_at_pin, *command[1:]]
+            async with acp.spawn_agent_process(EditorClient(workspace), *cut_command, cwd=workspace,
+                                               env=env) as (conn, process):
+                await _initialize(conn)
+                await conn.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+                await asyncio.gather(_prompt(conn, session, repair), return_exceptions=True)
+                assert await asyncio.wait_for(process.wait(), timeout=5) == 74
+            stream = journal.streams(str(workspace), "coding")[0]
+            cut = CodingReceipts(journal, str(workspace), stream["id"], parent=session)
+            cut.load()
+            pin = cut.provider_attempt["replay_pin"]
+            authorize = [*flags[:2], "turn", "retry-provider", cut.id, "--at", str(cut.tail)]
+            code, expired, out, err = await asyncio.to_thread(
+                replacement.invoke, launcher, authorize, env, workspace, 20,
+            )
+            assert (code, expired) == (0, False), (out, err)
+        if case == "changed-resend":
+            source.write_text("value = 3\n")
+            async with acp.spawn_agent_process(EditorClient(workspace), *command, cwd=workspace, env=env) as (conn, _):
+                await _initialize(conn)
+                await conn.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+                stopped = await _prompt(conn, session, "/resume")
+            cut.load()
+            assert stopped.field_meta["wairu.dev/providerRecovery"]["blocked"] == "provider_retry_changed"
+            assert cut.provider_attempt["replay_pin"] == pin and len(script.requests) == requests_before_cut
+            assert not script.failures and not cut.closed and source.read_text() == "value = 3\n"
+            return
+        editor = EditorClient(workspace)
+        async with acp.spawn_agent_process(editor, *command, cwd=workspace, env=env) as (conn, _):
+            await _initialize(conn)
+            await conn.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+            try:
+                final = await _prompt(conn, session, "/resume" if resend else repair)
+            except acp.RequestError as exc:
+                pytest.fail(repr((exc.data, script.failures)))
+
+    assert not script.failures and len(responses) == 3, script.failures
+    assert [call.title for call in editor.permissions] == ["patch_file"]
+    finished = CodingReceipts(journal, str(workspace), final.field_meta["wairu.dev/turnId"], parent=session)
+    finished.load()
+    assert finished.closed["response"] == "Repaired the current source."
+    assert source.read_text() == repaired
+    origin.load()
+    assert origin.results[key] == receipt
+    expected = [{"turn_id": origin.id, "read_results": [origin.result_sequences[key]]}]
+    attempts = [row["body"] for row in journal.replay(str(workspace), "coding", finished.id)
+                if row["kind"] == "attempt.started"]
+    assert len(attempts) == (4 if resend else 3)
+    assert all(row["prior_live_source_retirement"] == expected for row in attempts)
+    if resend:
+        assert attempts[0]["replay_pin"] == attempts[1]["replay_pin"] == pin
+    if compacted:
+        from wairu.sessions.coding_handoff import CATEGORY
+        from wairu.sessions.trace_ancestry import inspect_ancestry
+
+        [stream] = journal.streams(str(workspace), CATEGORY)
+        [record] = journal.events(str(workspace), CATEGORY, stream["id"])
+        assert record["body"]["text"] == published["text"]
+        trace = inspect_trace(traces / final.field_meta["wairu.dev/trace"]["file"], include_context=True)
+        assert inspect_ancestry(trace, "1")["state"] == "matched_at_adapter_input"
+
+
 @pytest.mark.parametrize("engine", ["lite", "darwin"])
 async def test_acp_opens_a_session_without_importing_the_model_runtime(tmp_path, engine):
     launch = (
