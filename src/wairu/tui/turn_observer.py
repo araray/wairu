@@ -738,13 +738,14 @@ class TurnObserver:
             if steer or (command not in {"/quit", "/editor", "/notices", "/theme", "/history", "/text"}
                          and not receipt_command):
                 await connections.enter_async_context(self._operator_connection())
+            peer = self._operator_or_watcher()
+            darwin_jobs = peer is not None and peer.hello.get("darwin_jobs") == 1
             if self.include_darwin:
                 allowed = {"/history", "/text", "/theme", "/notices", "/quit"}
                 if receipt_command and self.receipt_available:
                     allowed.add("/tools")
-                peer = self._operator_or_watcher()
                 if peer is not None:
-                    if peer.hello.get("darwin_jobs") == 1:
+                    if darwin_jobs:
                         allowed.add("/jobs")
                     if peer.hello.get("question_conversation_mixed") == 1:
                         allowed.update(FORM_COMMANDS, ("/questions", "/question", "/withdraw"))
@@ -784,6 +785,7 @@ class TurnObserver:
             elif self.darwin and command not in ("/review", "/allow", "/deny", "/steer", "/pause", "/recovery", "/retry-provider", *FORM_COMMANDS) and not (
                 (self.darwin_transcript and command in ("/history", "/text"))
                 or (self.receipt_available and receipt_command)
+                or (darwin_jobs and command == "/jobs")
                 or (self.darwin_background_questions and command in ("/questions", "/question", "/withdraw"))
             ):
                 extra = ", /history, /text SEQUENCE" if self.darwin_transcript else ""
