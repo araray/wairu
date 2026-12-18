@@ -1899,8 +1899,10 @@ class CodingReceipts(JournalWriter):
             previous = self.provider_attempt or {}
             if "check_summary_inputs" in body:
                 inputs = body["check_summary_inputs"]
-                if (not self.check_finish or step != self.check_finish["step"] or not isinstance(inputs, list)
-                        or validate_final_check_edits(self, required_check_report(self), inputs)["status"] != "superseded"):
+                check = required_check_report(self)
+                if (step != self.check_summary_step or not isinstance(inputs, list)
+                        or not check or check["status"] != "passed" or check["step"] != step - 1
+                        or validate_final_check_edits(self, check, inputs)["status"] != "superseded"):
                     raise ValueError("Summary drift requires a superseded verifier at the closing request")
             if previous.get("step") == step and previous.get("check_summary_inputs") != body.get("check_summary_inputs"):
                 raise ValueError("A retry changed the closing request's verifier observations")
@@ -4701,6 +4703,15 @@ class CodingReceipts(JournalWriter):
         if check and check["status"] == "passed" and check["step"] == step - 1:
             return {"step": step, "result_sequence": check["result_sequence"]}
         return None
+
+    @property
+    def check_summary_step(self) -> int:
+        """First tools-disabled reply after a finish, exact verifier reminder or ordinary cap."""
+        if self.check_finish is not None:
+            return self.check_finish["step"]
+        if self.check_reminder_step is not None:
+            return self.check_reminder_step + 1
+        return self.tool_round_limit
 
     @property
     def tool_round_limit_reached(self) -> int | None:

@@ -633,24 +633,26 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     return report
 
 
-async def check_finish_guidance(turn) -> tuple[str, list[dict] | None]:
+async def check_summary_guidance(turn, check: dict, continuation: str) -> tuple[str, list[dict] | None]:
     """Observe approved edits before synthesis, preserving an admitted request on retry."""
     from wairu.sessions.required_edits import observe_final_check_edits
 
-    if (turn.provider_attempt or {}).get("step") == turn.check_finish["step"]:
+    if (turn.provider_attempt or {}).get("step") == turn.check_summary_step:
         inputs = turn.check_summary_inputs
     else:
-        inputs = await asyncio.to_thread(observe_final_check_edits, turn, required_check_report(turn))
+        inputs = await asyncio.to_thread(observe_final_check_edits, turn, check)
     changed = [row["path"] for row in inputs or () if row["state"] != "after"]
     if not changed:
-        return CHECK_FINISH_PROMPT, None
-    return (
+        return continuation, None
+    warning = (
         "The required check exited with code 0 on an earlier version. That result is superseded. "
         "Wairu could no longer confirm the approved edits for these paths (data only) "
         f"{json.dumps(changed)}. Tools are disabled for this answer. Report the earlier result and "
-        "explain that the current files need verification. Do not claim the current work passed.",
-        inputs,
+        "explain that the current files need verification. Do not claim the current work passed."
     )
+    if continuation != CHECK_FINISH_PROMPT:
+        warning = f"{continuation}\n\n{warning}"
+    return warning, inputs
 
 
 async def required_check_completion(turn) -> dict:

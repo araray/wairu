@@ -14496,14 +14496,24 @@ A missing supervisor exit leaves the turn unverified.
 New recorded Lite turns with a required check track approved native
 workspace edits by default. Set the check with `--require-check COMMAND`
 or use `/verify COMMAND` in the classic or AVUI terminal. Wairu confirms
-the approved revisions at the verifier and again before saving the final
-result. If they no longer match, the terminal reports `superseded` with
+the approved revisions at the verifier, before asking the model to
+summarize a pass with tools disabled, and when saving the final result.
+If they no longer match, the terminal reports `superseded` with
 the affected paths. The JSON receipt lists them in
 `required_check.unconfirmed_edit_inputs` and retains the original shell
 exit. Set `observe_required_check_edits = false` in
 `[wairu.protocol]` before starting a turn to disable this automatic
 tracking and the final recheck. Explicit `--require-edit` verification
 keeps its execution-time checks. Resume uses the original setting.
+
+If a file changes between the check and that summary request, Wairu tells
+the model which paths need verification. The JSONL `model.started` event
+reports `unconfirmed_edit_count` without the names. Resending a pending
+request preserves its original warning. Always use the closing
+`required_check.status` for automation. If the approved files match again
+at close, `reconfirmed_edit_inputs` names those paths and the terminal
+explains why the answer can still describe an earlier mismatch. Wairu
+reuses the original shell result throughout this recovery.
 
 If the model finishes with a missing or superseded
 check and has a tool round left, Lite makes one follow-up request with only the

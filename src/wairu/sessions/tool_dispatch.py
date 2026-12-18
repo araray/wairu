@@ -3773,6 +3773,7 @@ class ToolDispatcher:
             required_edits_report,
         )
         from wairu.sessions.required_check import (
+            CHECK_FINISH_PROMPT,
             CHECK_REMINDER_PROMPT,
             CHECK_REMINDER_VERSIONS,
             CHECKPOINT_NO_RESULT_PROMPT,
@@ -3782,10 +3783,10 @@ class ToolDispatcher:
             STALL_CHECK_GUIDANCE,
             check_collection_guidance,
             check_conflict_detail,
-            check_finish_guidance,
             check_follows_rejected_proposal,
             check_follows_tool_stall,
             check_reminder_needed,
+            check_summary_guidance,
             checkpoint_repair_prompt,
             readiness_guidance,
             reserved_round_notice,
@@ -4916,7 +4917,8 @@ class ToolDispatcher:
                             mcp_catalog_names=mcp_catalog_names,
                             mcp_catalog_blocked_names=mcp_catalog_blocked_names,
                             verifier_cache=verifier_cache,
-                            check_summary_inputs=check_summary_inputs if _round == check_finish_step else None,
+                            **({"check_summary_inputs": check_summary_inputs}
+                               if check_summary_inputs and _round == receipts.check_summary_step else {}),
                             output_redraft=_round == redraft_step and not (worker_turn and worker_turn.checked_summary),
                             review_jobs=review_jobs if any(tool.name == WAIT_SWARM for tool in llmcore_tools or ()) else None,
                             **({"peer_input": peer_input} if peer_input is not None else {}),
@@ -5676,7 +5678,7 @@ class ToolDispatcher:
             elif tool_stall:
                 continuation = TOOL_STALL_CONTINUATIONS[tool_stall.get("reason", TOOL_STALLED)]
             elif _round + 1 == check_finish_step:
-                continuation, check_summary_inputs = await check_finish_guidance(receipts)
+                continuation = CHECK_FINISH_PROMPT
             elif check_reminder_enabled and _round + 1 in receipts.checkpoints:
                 continuation = CHECKPOINT_PROMPT
             elif limit_reached:
@@ -5697,11 +5699,14 @@ class ToolDispatcher:
                     continuation += f" {check_conflict_detail(smoke)}. The early checkpoint is incomplete."
             if (
                 check_reminder_enabled
-                and _round + 1 != check_finish_step
                 and (check := required_check_report(receipts, pending=True))
                 and check.get("step") == _round
             ):
-                if ((receipts.opened.get("observe_required_check_edits")
+                if (not llmcore_tools and receipts.opened.get("observe_required_check_edits")
+                        and _round + 1 == receipts.check_summary_step
+                        and (check["status"] == "passed" or receipts.check_summary_inputs)):
+                    continuation, check_summary_inputs = await check_summary_guidance(receipts, check, continuation)
+                elif ((receipts.opened.get("observe_required_check_edits")
                      or receipts.opened.get("required_edit_version") == REQUIRED_EDIT_CHECK_GUIDANCE_VERSION)
                         and (paths := check.get("unconfirmed_edit_inputs"))):
                     continuation += (

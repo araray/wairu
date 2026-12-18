@@ -267,7 +267,7 @@ async def run_cancellable(receipts, work):
                     if step is not None and not (receipts.closed or receipts.cancelled or receipts.archived):
                         from wairu.sessions.coding_receipts import UnsettledTurn
 
-                        if receipts.check_finish and step >= receipts.check_finish["step"]:
+                        if receipts.check_summary_inputs or (receipts.check_finish and step >= receipts.check_finish["step"]):
                             verdict = ("The required check was superseded." if receipts.check_summary_inputs
                                        else "The required check passed.")
                             detail = f"{verdict} The closing model request was interrupted before Wairu recorded a reply."

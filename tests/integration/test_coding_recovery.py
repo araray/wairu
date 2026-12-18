@@ -6167,6 +6167,29 @@ def test_required_check_cannot_deliver_a_changed_implicitly_tracked_edit(workspa
     assert required_check_report(turn) == check
 
 
+@pytest.mark.parametrize("reserved", [False, True])
+def test_last_tool_round_warns_about_changed_verifier_inputs_without_early_finish(workspace, reserved):
+    from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
+
+    flags = ["--require-check", shlex.join([sys.executable, "verify.py"]), "--max-tool-rounds", "3"]
+    if reserved:
+        flags.append("--reserve-check-round")
+        (workspace / "check-reminder").write_text("resume")
+    turn = interrupted(workspace, "check-result", launch_options=flags)
+    assert turn.check_finish is None and turn.check_reminder_step == (2 if reserved else None)
+    (workspace / "answer.py").unlink()
+    (workspace / "finish-after-check").write_text("stale-summary")
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == EXIT_REQUIRED_CHECK_FAILED, (result, stderr)
+    assert result["tool_round_limit_reached"] == 3
+    assert result["response"] == "The required check no longer covers this edit."
+    assert result["required_check"]["unconfirmed_edit_inputs"] == ["answer.py"]
+    assert (workspace / "checks").read_text() == "file checked\n"
+    assert not (workspace / "answer.py").exists()
+    turn.load()
+    assert turn.closed == result and turn.check_finish is None
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
 @pytest.mark.parametrize("second_cut", ["provider-verifier", "response-saved/3"])
 def test_reopen_superseded_summary_keeps_its_input_and_rechecks_at_close(workspace, second_cut):
