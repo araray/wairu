@@ -1751,7 +1751,8 @@ main()
 
 @pytest.mark.parametrize("mode", ["direct", "observed", "resume-before-report", "inherited-history",
                                   "external-after-delivery", "external-pinned-retry",
-                                  "external-grep-grouped", "external-grep-retry", "external-grep-deleted"])
+                                  "external-grep-grouped", "external-grep-retry", "external-grep-deleted",
+                                  "external-owned-path-limit", "external-grep-owned-byte-limit"])
 def test_darwin_retires_superseded_native_source_in_the_next_phase(tmp_path, mode):
     import wairu
 
@@ -1769,7 +1770,8 @@ def test_darwin_retires_superseded_native_source_in_the_next_phase(tmp_path, mod
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "base")
     inherited = mode == "inherited-history"
     external = mode.startswith("external-")
-    pinned_retry = mode in ("external-pinned-retry", "external-grep-retry")
+    owned_limit = "-owned-" in mode
+    pinned_retry = mode in ("external-pinned-retry", "external-grep-retry", "external-owned-path-limit")
     deleted = mode == "external-grep-deleted"
     latest = "latest external source value"
     repair_phase = 5 if inherited else 3
@@ -1849,13 +1851,19 @@ def test_darwin_retires_superseded_native_source_in_the_next_phase(tmp_path, mod
             config.write_text(config.read_text().replace("retire_stale_tool_sources=true\n",
                                                          "retire_stale_tool_sources=true\nturn_history_bytes=8192\n")
                               + "\n[wairu.subagents]\nmax_iterations_per_child=2\n")
+        if owned_limit:
+            limit = "source_live_max_paths=1" if not grep else f"source_live_max_bytes={len(other.encode()) + 3}"
+            config.write_text(config.read_text().replace(
+                "retire_stale_tool_sources=true\n", f"retire_stale_tool_sources=true\n{limit}\n",
+            ))
 
         def run(*args):
             code, expired, output, error = fixture.invoke(cli, [*flags[:2], *args], env, origin, 75)
             assert not expired and code == 0 and not writer.failures, (error.decode(), output.decode(), writer.failures)
             return json.loads(output)
 
-        assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt", "--owns", "neighbour.txt")
+        additional_scope = () if owned_limit else ("--owns", "neighbour.txt")
+        assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt", *additional_scope)
         launch = ("swarm", "run", "--task", "Replace the assigned source value and retain its neighbour.",
                   "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
                   "--member-engine", "1=darwin")
@@ -1887,7 +1895,9 @@ main()
                     (checkout / "source.txt").write_text(new + "\n")
             if not deleted:
                 assert (checkout / "source.txt").read_text() == new + "\n"
-            config.write_text(config.read_text().replace("retire_stale_tool_sources=true", "retire_stale_tool_sources=false"))
+            config.write_text(config.read_text().replace(
+                "retire_stale_tool_sources=true", "retire_stale_tool_sources=false\nsource_live_prefer_owned_paths=false",
+            ))
             [interrupted] = run("swarm", "list")
             retry = ("swarm", "resume", interrupted["id"], "--generation", "1", "--member", "1", "--retry-unknown")
             if pinned_retry:
@@ -1909,13 +1919,14 @@ main()
             timeline = run("swarm", "timeline", batch["batch_id"])
             checks = [row["darwin_live_sources"] for row in timeline["worker_events"]
                       if row.get("step") == 3 and row.get("darwin_live_sources")]
-            assert checks == [{"files": 2, "missing": int(deleted), "reused": False}] + (
-                [{"files": 2, "missing": 0, "reused": True}] if pinned_retry else []
+            files_checked = 1 if owned_limit else 2
+            assert checks == [{"files": files_checked, "missing": int(deleted), "reused": False}] + (
+                [{"files": files_checked, "missing": 0, "reused": True}] if pinned_retry else []
             )
             text = format_swarm_timeline(timeline)
-            assert f"Live source check · 2 files · {int(deleted)} missing" in text
+            assert f"Live source check · {files_checked} files · {int(deleted)} missing" in text
             if pinned_retry:
-                assert "Pinned source check reused · 2 files · 0 missing" in text
+                assert f"Pinned source check reused · {files_checked} files · 0 missing" in text
         if deleted:
             assert not (checkout / "source.txt").exists()
         else:

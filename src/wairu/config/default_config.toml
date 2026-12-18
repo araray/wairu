@@ -679,6 +679,7 @@ recall_source_reads = false  # Let a Darwin worker reopen exact earlier numbered
 observe_source_reads = false  # Retain confirmed worktree read receipts for Council evidence.
 retire_stale_tool_sources = true  # Require hosted history projection for new Darwin workers.
 retire_grep_sources = true  # Recheck matched files when live worktree checks are enabled.
+source_live_prefer_owned_paths = true  # Spend the live check budget on assigned files first.
 # Cap each live worktree check for new Darwin writers. Zero disables live checks.
 # source_live_max_bytes = 8388608
 # source_live_max_paths = 64

@@ -20,6 +20,7 @@ from wairu.sessions.swarm_source_retirement import archived_numbered_source_path
 from wairu.sessions.worktree_read_context import native_numbered_pages
 
 LIVE_SOURCE_LIMITS = "live_source_limits"
+LIVE_SOURCE_OWNED_FIRST = "source_live_prefer_owned_paths"
 LIVE_SOURCE_RECEIPT = "darwin_live_source_revisions"
 OPENING_SOURCE_REVISIONS = "darwin_opening_source_revisions"
 ARCHIVE_SOURCE_REFRESH = "darwin_archive_source_refresh"
@@ -150,7 +151,11 @@ class WorktreeHistorySources:
     def _check(self, step):
         checks = LiveSourceChecks(self.root, self._limits, self._allowed)
         revisions = {}
-        for name, path in chain(_recorded_paths(self._turn, step), self._archives if step else ()):
+        sources = chain(_recorded_paths(self._turn, step), self._archives if step else ())
+        worker = self._turn.worker
+        if worker.engine.get(LIVE_SOURCE_OWNED_FIRST):
+            sources = sorted(sources, key=lambda source: not worker.checkout.owns(self.root / source[1]))
+        for name, path in sources:
             if path not in revisions and name in self._readers:
                 revision = checks.revision(name, path)
                 if revision != "unavailable":

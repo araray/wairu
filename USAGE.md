@@ -12061,6 +12061,9 @@ When you explicitly retry an admitted request, Wairu uses its recorded
 source revisions to rebuild the input. In `[wairu.swarm_darwin]`,
 `source_live_max_bytes` and `source_live_max_paths` bound each check.
 Either value can be zero to disable live checks on new workers.
+Darwin checks files the worktree assignment allows it to edit first.
+Set `source_live_prefer_owned_paths = false` to use recency order for new
+workers. A resumed worker uses the order it started with.
 
 Lite writers with the worktree's literal history policy also recheck
 previously delivered numbered reads, including those in a rolling

@@ -28,6 +28,7 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_darwin_live_sources import (
     ARCHIVE_SOURCE_REFRESH,
     LIVE_SOURCE_LIMITS,
+    LIVE_SOURCE_OWNED_FIRST,
     LIVE_SOURCE_RECEIPT,
     OPENING_SOURCE_REVISIONS,
     WorktreeHistorySources,
@@ -162,7 +163,7 @@ def read_darwin_binding(binding):
         "edit_correction_evidence", "scope_reserved_edit_decisions", "max_draft_repair_turns", "show_spend_availability",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "workflow_reader", "observe_source_reads", "recall_source_reads", "preserve_original_assignment",
-        LIVE_SOURCE_LIMITS, GREP_SOURCE_POLICY,
+        LIVE_SOURCE_LIMITS, LIVE_SOURCE_OWNED_FIRST, GREP_SOURCE_POLICY,
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -192,9 +193,8 @@ def read_darwin_binding(binding):
             or descriptor.get("prepare_history_results") is not True
             or descriptor.get("project_history_results") is not True
         ))
-        or (GREP_SOURCE_POLICY in binding and (
-            binding[GREP_SOURCE_POLICY] is not True or LIVE_SOURCE_LIMITS not in binding
-        ))
+        or any(binding[key] is not True or LIVE_SOURCE_LIMITS not in binding
+               for key in (GREP_SOURCE_POLICY, LIVE_SOURCE_OWNED_FIRST) if key in binding)
         or ("history_limits" in descriptor and (
             not descriptor["history_limits"] or not _valid_history_limits(descriptor["history_limits"])
             or ("retry_excerpt_chars" in descriptor["history_limits"] and not descriptor.get("retry_history_iterations"))
@@ -384,6 +384,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     retire_grep = config.get(GREP_SOURCE_POLICY, True)
     if type(retire_grep) is not bool:
         raise ValueError(f"Set wairu.swarm_darwin.{GREP_SOURCE_POLICY} to true or false")
+    prefer_owned = config.get(LIVE_SOURCE_OWNED_FIRST, True)
+    if type(prefer_owned) is not bool:
+        raise ValueError(f"Set wairu.swarm_darwin.{LIVE_SOURCE_OWNED_FIRST} to true or false")
     batch_limit = config.get("max_calls_per_reply", 1)
     if type(batch_limit) is not int or batch_limit < 1:
         raise ValueError("Set wairu.swarm_darwin.max_calls_per_reply to a positive integer")
@@ -543,6 +546,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
         **({LIVE_SOURCE_LIMITS: scope_limits} if scope_limits else {}),
+        **({LIVE_SOURCE_OWNED_FIRST: True} if scope_limits and prefer_owned else {}),
         **({GREP_SOURCE_POLICY: True} if scope_limits and retire_grep else {}),
         **({"recall_source_reads": True} if recall_source_reads else {}),
         **({"preserve_original_assignment": True} if preserve_assignment else {}),
