@@ -1230,6 +1230,10 @@ class CodingReceipts(JournalWriter):
                 or body.get("staged_search_source_history") is not True
             ):
                 raise ValueError("Invalid live workspace search policy")
+            if "live_grep_source_history" in body and (
+                body["live_grep_source_history"] is not True or not body.get("recent_live_source_limits")
+            ):
+                raise ValueError("Invalid live grep source policy")
             if "whole_file_source_history" in body and (
                 body["whole_file_source_history"] is not True or self.stream_category != "coding" or version == 1
                 or (body.get("retire_recent_sources") is not True and not (
@@ -3068,6 +3072,18 @@ class CodingReceipts(JournalWriter):
                         or (result["result"].get("revision_status") == "complete"
                             and source["revision"] != result["result"].get("revision"))):
                     raise ValueError("Invalid local whole-file source observation")
+            if "local_grep_observation" in result:
+                from wairu.sessions.darwin_source_history import grep_source_cursors, saved_grep_payload
+
+                payload = saved_grep_payload(body)
+                if (self.opened.get("live_grep_source_history") is not True
+                        or not self.step_scoped or key not in self.effects or key in self.results
+                        or (proof and proof != {"local_read": True}) or "recovery" in result
+                        or result["local_grep_observation"] is not True or body.get("pending") is not None
+                        or not payload or not grep_source_cursors(payload, Path(self.workspace))
+                        or not any(call["id"] == result["call_id"] and call["name"] == "grep"
+                                   for call in self.steps.get(body.get("step"), {}).get("calls", ()))):
+                    raise ValueError("Invalid local grep source observation")
             if "terminal_control" in proof or result.get("recovery") == TERMINAL_CONTROL_ADOPTED:
                 step = body.get("step")
                 call = next((row for row in self.steps.get(step, {}).get("calls", ()) if row["id"] == result["call_id"]), None)

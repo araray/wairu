@@ -32,10 +32,21 @@ def live_native_source_limits(opened):
     return opened.get("recent_live_source_limits")
 
 
-def live_worktree_grep(opened):
+def _live_worktree_grep(opened):
     from wairu.sessions.swarm_compaction import WORKTREE_LIVE_GREP
 
     return bool(opened.get("worker", {}).get("worktree") and (opened.get("compaction") or {}).get(WORKTREE_LIVE_GREP))
+
+
+def live_grep_enabled(opened):
+    return opened.get("live_grep_source_history") is True or _live_worktree_grep(opened)
+
+
+def _live_grep_payload(opened, saved):
+    if _live_worktree_grep(opened) or (opened.get("live_grep_source_history") is True
+                                     and saved.get("result", {}).get("local_grep_observation") is True):
+        return saved_grep_payload(saved)
+    return None
 
 
 class LiveNativeSources:
@@ -79,7 +90,7 @@ class LiveNativeSources:
                 continue
             key = self.turn.call_key(step, call["id"])
             saved = self.turn.results.get(key, {})
-            payload = saved_grep_payload(saved)
+            payload = _live_grep_payload(self.turn.opened, saved)
             if not payload or message.content != _saved_feedback(saved["result"]):
                 continue
             sequence = self.turn.result_sequences[key]
@@ -117,7 +128,7 @@ class LiveNativeSources:
                     continue
                 if marker := self._replace("read_file", source["path"], source["revision"], sequence):
                     yield message, sequence, marker
-        if live_worktree_grep(self.turn.opened):
+        if live_grep_enabled(self.turn.opened):
             yield from self._grep_updates(messages, selected, literal_quotes)
         if self.turn.opened.get("live_search_source_history") is True:
             for message, report, released, sequence in native_search_feedback(self.turn, messages, staged_at=staged_at):
@@ -244,12 +255,11 @@ def valid_live_retirement(record, turn, step):
     if not isinstance(record, dict) or not record:
         return False
     limits = live_native_source_limits(turn.opened)
-    grep = live_worktree_grep(turn.opened)
     reads = {str(turn.result_sequences[key]): row["result"] for key, row in turn.results.items()
              if row["step"] < step and row.get("executed") is True and row["result"].get("success") is True
              and (row["result"].get("file_page") is True or row["result"].get("compact_range_feedback") is True
                   or (turn.opened.get("whole_file_source_history") and row["result"].get("local_text_observation"))
-                  or (grep and saved_grep_payload(row))
+                  or _live_grep_payload(turn.opened, row)
                   or (turn.opened.get("live_search_source_history") and native_workspace_search(row)))}
     root, paths = Path(saved_text_root(turn)), set()
     for sequence, affected in record.items():

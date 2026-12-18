@@ -47,6 +47,9 @@ def recent_source_retirement_enabled(settings, client=None):
 
 
 def source_history_options(settings, recent, rolling, client=None):
+    live_grep = (settings or {}).get("recent_live_grep", True)
+    if type(live_grep) is not bool:
+        raise ValueError("wairu.compaction.recent_live_grep must be a boolean")
     enabled = recent or (rolling or {}).get("retire_stale_sources") is True
     options = {}
     for setting, field in (("retire_whole_file_sources", "whole_file_source_history"),
@@ -72,6 +75,8 @@ def source_history_options(settings, recent, rolling, client=None):
 
             if limits := live_limits(settings, scope="recent"):
                 options["recent_live_source_limits"] = limits
+                if live_grep:
+                    options["live_grep_source_history"] = True
                 if options.get("staged_search_source_history") is True:
                     options["live_search_source_history"] = True
                 if (rolling or {}).get("retire_stale_sources") is True:

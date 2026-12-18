@@ -971,7 +971,8 @@ def print_command(
                 offload_file_feedback = receipts.opened.get("offload_file_feedback")
                 recent_source_retirement = receipts.opened.get("retire_recent_sources") is True
                 source_fields = ("whole_file_source_history", "search_source_history", "staged_search_source_history",
-                                 "recent_live_source_limits", "live_rolling_source_history", "live_search_source_history")
+                                 "recent_live_source_limits", "live_rolling_source_history", "live_search_source_history",
+                                 "live_grep_source_history")
                 source_history = {field: receipts.opened[field] for field in source_fields if field in receipts.opened}
                 if capture_workers and not swarm_scope:
                     raise ValueError("Headless worker tracing requires a recorded swarm")

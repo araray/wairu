@@ -3146,8 +3146,11 @@ class ToolDispatcher:
             "read_file": _is_builtin_whole_file_reader,
             "read_file_lines": _is_builtin_file_reader,
             "read_file_ranges": _is_builtin_range_reader,
+            "grep": _is_builtin_grep,
         }
         if not native[name](tool) or getattr(tool.handler.__self__, "worker_checkout", None) is not None:
+            return False
+        if name == "grep" and not self._allows_live_source_read(entries, root, "read_file_lines", path):
             return False
         target = root / path
         try:
@@ -6345,7 +6348,7 @@ class ToolDispatcher:
                     if projections:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}
             live_retirement = live_edge_retirement = live_handoff_retirement = None
-            from wairu.sessions.live_native_sources import LiveNativeSources, live_native_source_limits, live_worktree_grep
+            from wairu.sessions.live_native_sources import LiveNativeSources, live_grep_enabled, live_native_source_limits
 
             if step and live_source_allowed and live_native_source_limits(receipts.opened):
                 replay_revisions = previous.get("live_source_retirement", {}) if worker_turn and owner_retry else None
@@ -6355,7 +6358,7 @@ class ToolDispatcher:
                     if staged:
                         prepared_options = {**prepared_options, "required_staged_tool_result_projections": staged}
                 history_tools = {"read_file", "read_file_lines", "read_file_ranges"}
-                if live_worktree_grep(receipts.opened):
+                if live_grep_enabled(receipts.opened):
                     history_tools.add("grep")
                 if receipts.opened.get("live_search_source_history") is True:
                     history_tools.add("search_code")
@@ -9910,6 +9913,14 @@ class ToolDispatcher:
             if exec_result.get("error_code") == "outcome_unknown":
                 await self._emit_tool_activity(call["name"], call["arguments"], "error")
                 raise _unconfirmed_mcp_tool(call["name"])
+            if (receipts and receipts.opened.get("live_grep_source_history") is True and tool_source is None
+                    and not (has_tool_hooks or planning_read) and tool_def.execution_target != "remote"
+                    and not tool_def.requires_approval and _is_builtin_grep(tool_def) and exec_result["success"]):
+                from wairu.sessions.darwin_source_history import grep_source_cursors
+
+                if (isinstance(grep_page := exec_result.get("result"), dict) and "error" not in grep_page
+                        and grep_source_cursors(grep_page, Path(receipts.workspace))):
+                    exec_result["local_grep_observation"] = True
             saved_worker_reads = receipts is not None and worker_saved_text_enabled(receipts)
             compact_worker_reads = (isinstance(receipts, RecordedWorkerTurn)
                                     and "compact_tool_annotations" in receipts.opened)

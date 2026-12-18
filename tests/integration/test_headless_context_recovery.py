@@ -1075,7 +1075,8 @@ main()
 
 @pytest.mark.parametrize("case", ["staged", "history", "batch", "deleted", "resend", "changed_resend",
                                   "search_staged", "search_history", "search_deleted", "search_edge", "search_shadow",
-                                  "search_resend", "search_changed_resend"])
+                                  "search_resend", "search_changed_resend", "grep_staged", "grep_history", "grep_deleted",
+                                  "grep_resend", "grep_changed_resend"])
 def test_foreground_rechecks_native_source_after_an_external_edit(tmp_path, case):
     from benchmarks import replacement as fixture
     from wairu.plugins.text_edits import byte_revision
@@ -1086,8 +1087,9 @@ def test_foreground_rechecks_native_source_after_an_external_edit(tmp_path, case
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     search = case.startswith("search_")
+    grep = case.startswith("grep_")
     edge = case in {"search_edge", "search_shadow"}
-    mode = case.removeprefix("search_")
+    mode = case.removeprefix("search_").removeprefix("grep_")
     delete = mode == "deleted"
     if search:
         pytest.importorskip("semantiscan")
@@ -1107,14 +1109,25 @@ def test_foreground_rechecks_native_source_after_an_external_edit(tmp_path, case
     elif search:
         original, updated = (b"# fixtureMarker " + row for row in (original, updated))
         stable = f"# fixtureMarker {stable}"
+    elif grep:
+        original, updated = (b"fixtureMarker " + row for row in (original, updated))
+        stable = f"fixtureMarker {stable}"
+        (workspace / "z-after.txt").write_text("fixtureMarker result beyond the first page\n")
     source.write_bytes(original)
     neighbor.write_text(stable + "\n")
     later = mode == "history"
     retry = mode in {"resend", "changed_resend"}
-    reader = "search_code" if search else {"deleted": "read_file", "batch": "read_file_ranges"}.get(mode, "read_file_lines")
+    edit_from_grep = grep and later
+    repaired = updated.replace(b"UPDATED-WORKSPACE-ROW", b"VERIFIED-REPAIR-ROW")
+    reader = "search_code" if search else "grep" if grep else {
+        "deleted": "read_file", "batch": "read_file_ranges",
+    }.get(mode, "read_file_lines")
     read = {"path": source.name}
     if search:
         read = {"query": "what does source.js import?", "strategy": "dependency"} if edge else {"query": "fixtureMarker", "top_k": 2}
+    if grep:
+        read = {"pattern": "fixtureMarker", "include": "*.txt", "max_results": 2,
+                "view": "lines" if later else "grouped"}
     if case == "batch":
         read = {"ranges": [read, {"path": neighbor.name}]}
     marker = ({"source_revision_superseded": True, "source_state": "missing", "path": str(source)} if delete
@@ -1139,6 +1152,8 @@ def test_foreground_rechecks_native_source_after_an_external_edit(tmp_path, case
             assert "UNCHANGED-WORKSPACE-ROW" in fixture.native_feedback(messages, "neighbor")[-1][1]
             if later and position == 2:
                 assert original.decode().strip() in content
+                if grep:
+                    assert "next_search" in json.loads(content)
                 return "checkpoint", "read_file_lines", {"path": neighbor.name}
             if case == "batch":
                 content = json.loads(content)["results"]
@@ -1156,16 +1171,33 @@ def test_foreground_rechecks_native_source_after_an_external_edit(tmp_path, case
                 assert stable == rows[neighbor.name]["content"]
                 assert original.decode().strip() not in content
                 content = json.dumps(rows[source.name])
+            if grep:
+                report = json.loads(content)
+                assert report.get("rerun_search") is True and "next_search" not in report, report
+                assert original.decode().strip() not in content
+                [unchanged] = report["matches" if later else "files"]
+                assert unchanged["file"] == str(neighbor) and stable in json.dumps(unchanged)
+                [replacement] = report["superseded_files"]
+                content = json.dumps(replacement)
             if position == 2 + int(later):
                 assert json.loads(content) == marker
                 if delete:
                     return "Verified the edited workspace."
                 return "fresh", "read_file_lines", marker["read_current"]
+            if edit_from_grep and position == 5:
+                feedback = fixture.native_feedback(messages, "repair")[-1][1]
+                assert json.loads(feedback)["revision"] == byte_revision(repaired)
+                assert json.loads(content)["read_current"]["expected_revision"] == byte_revision(repaired)
+                assert source.read_bytes() == repaired
+                return "Verified the edited workspace."
             assert json.loads(content) == marker
             assert updated.decode().strip() in fixture.native_feedback(messages, "fresh")[-1][1]
+            if edit_from_grep:
+                return "repair", "patch_file", {"path": source.name, "old_string": updated.decode().strip(),
+                                                "new_string": repaired.decode().strip()}
             return "Verified the edited workspace."
 
-    stop = "checkpoint" if later else "neighbor"
+    stop = ("checkpoint",) if later else ("evidence", "neighbor")
     cut = f"""
 import os
 from wairu.cli.main import main
@@ -1174,7 +1206,7 @@ from wairu.sessions.coding_receipts import CodingReceipts
 save = CodingReceipts.add
 async def record(self, kind, *args, **body):
     await save(self, kind, *args, **body)
-    if kind == 'tool.result' and args[0].rsplit('/', 1)[-1] == {stop!r}:
+    if kind == 'tool.result' and all(self.call_key({int(later)}, call) in self.results for call in {stop!r}):
         os._exit(74)
 
 CodingReceipts.add = record
@@ -1207,6 +1239,8 @@ main()
             with Path(flags[1]).open("a") as profile:
                 profile.write('\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="lexical"\n')
         tools = ",".join(dict.fromkeys(["read_file_lines", reader]))
+        if edit_from_grep:
+            tools += ",patch_file"
         common = [*flags[:2], "--engine", "lite", "--allowed-tools", tools, "--output-format", "jsonl"]
         code, expired, output, error = fixture.invoke(
             sys.executable, ["-B", "-c", cut, *common, "--record-turn", "-p", "Check the workspace files."],
@@ -1221,6 +1255,8 @@ main()
         assert turn.opened["recent_live_source_limits"] == {"paths": 64, "bytes": 8 * 1024 * 1024}
         with Path(flags[1]).open("a") as profile:
             profile.write("\n[wairu.compaction]\nrecent_live_max_paths=0\n")
+            if grep:
+                profile.write("recent_live_grep=false\n")
         if delete:
             source.unlink()
         elif case == "search_edge":
@@ -1249,9 +1285,12 @@ main()
             assert code != 0 and b"provider_retry_changed" in error and len(script.requests) == 1
         else:
             assert code == 0 and b"Verified the edited workspace." in output, (output, error)
-            assert len(script.requests) == (2 if delete or edge else 3 + int(later))
+            assert len(script.requests) == (2 if delete or edge else 3 + int(later) + int(edit_from_grep))
     turn.load()
     assert turn.results[turn.call_key(0, "evidence")] == original_result
+    if grep:
+        assert original_result["result"]["local_grep_observation"] is True
+        assert "next_search" in original_result["result"]["result"]
     assert (original.decode().splitlines()[0] if edge else original.decode().strip()) in json.dumps(original_result)
     sequence = turn.result_sequences[turn.call_key(0, "evidence")]
     expected = {str(sequence): {source.name: "missing" if delete else byte_revision(updated)}}
@@ -1349,7 +1388,7 @@ def test_avui_rechecks_native_source_during_the_same_turn(tmp_path, monkeypatch)
     for surface in ("headless", "interactive")
     for storage, readers in (("handoff", ("numbered", "plain", "search")),
                              ("native", ("numbered", "plain", "search")),
-                             ("external", ("numbered", "plain", "batch", "search")))
+                             ("external", ("numbered", "plain", "batch", "search", "grep")))
     for reader in readers
 ] + [("headless", "external_resend", "numbered"), ("headless", "external_refuse", "numbered")])
 def test_foreground_retires_a_source_read_after_an_edit(tmp_path, monkeypatch, surface, storage, reader):
@@ -1371,6 +1410,7 @@ def test_foreground_retires_a_source_read_after_an_edit(tmp_path, monkeypatch, s
     batch = reader == "batch"
     plain = reader == "plain"
     search = reader == "search"
+    grep = reader == "grep"
     if search:
         pytest.importorskip("semantiscan")
     if interactive:
@@ -1384,6 +1424,8 @@ def test_foreground_retires_a_source_read_after_an_edit(tmp_path, monkeypatch, s
     sibling = "UNCHANGED-NEIGHBOR-ROW"
     if search:
         old, new, sibling = (f"# fixtureMarker {marker}" for marker in (old, new, sibling))
+    elif grep:
+        old, new, sibling = (f"fixtureMarker {marker}" for marker in (old, new, sibling))
     suffix = ".py" if search else ".txt"
     target, neighbor = workspace / f"edited{suffix}", workspace / f"untouched{suffix}"
     ending = "\r\n" if plain else "\n"
@@ -1392,6 +1434,8 @@ def test_foreground_retires_a_source_read_after_an_edit(tmp_path, monkeypatch, s
     neighbor.write_text(sibling + "\n" + "y! " * 420 + "\n")
     (workspace / "notes.txt").write_text("x! " * 1300 + "\n")
     (workspace / "checkpoint.txt").write_text("CHECKPOINT\n")
+    if grep:
+        (workspace / "z-last.txt").write_text("fixtureMarker later match\n")
     task = "Read the numbered source, repair its first row, and inspect the live revision."
     final = "Verified the current row."
 
@@ -1410,6 +1454,10 @@ def test_foreground_retires_a_source_read_after_an_edit(tmp_path, monkeypatch, s
             if position == 1:
                 if search:
                     return [("old", "search_code", {"query": "fixtureMarker", "top_k": 2}),
+                            ("neighbor", "read_file_lines", {"path": neighbor.name, "limit": 2})]
+                if grep:
+                    return [("old", "grep", {"pattern": "fixtureMarker", "max_results": 2,
+                                             "view": "lines"}),
                             ("neighbor", "read_file_lines", {"path": neighbor.name, "limit": 2})]
                 if plain:
                     return [("old", "read_file", {"path": "edited.txt"}),
@@ -1434,7 +1482,7 @@ def test_foreground_retires_a_source_read_after_an_edit(tmp_path, monkeypatch, s
                     quotes[key] = {"text": content} if plain and content.startswith("File size:") else json.loads(content)
             assert sibling in json.dumps(quotes["neighbor"]), "The request lost the unchanged source row"
             if position == 3:
-                if not (search and rolling and quotes["old"].get("omitted_chars")):
+                if not ((search or grep) and rolling and quotes["old"].get("omitted_chars")):
                     assert old in json.dumps(quotes["old"]), "The request did not retain the original source row"
                 if external:
                     return "checkpoint", "read_file_lines", {"path": "checkpoint.txt", "limit": 1}
@@ -1454,6 +1502,15 @@ def test_foreground_retires_a_source_read_after_an_edit(tmp_path, monkeypatch, s
                     assert unaffected["read_again"]["path"] == str(neighbor)
                     assert unaffected["read_again"]["expected_revision"] == byte_revision(neighbor.read_bytes())
                 observation = affected
+            if grep:
+                assert observation.get("rerun_search") is True and "next_search" not in observation
+                if "matches" in observation:
+                    [retained] = observation["matches"]
+                    assert retained["file"] == str(neighbor) and sibling in json.dumps(retained)
+                else:
+                    assert observation["read_again"] == [{"path": str(neighbor),
+                                                          "expected_revision": byte_revision(neighbor.read_bytes())}]
+                [observation] = observation["superseded_files"]
             if search and not observation.get("search_evidence_superseded"):
                 projection = json.loads(observation["text"]) if "text" in observation else observation
                 by_path = {hit["file_path"]: hit for hit in projection["results"]}
@@ -1538,7 +1595,7 @@ CodingReceipts.add = stop_after_effect
                 assert until(stopped, seconds=25) == (74,), script.failures
         else:
             tools = "read_file_lines,patch_file" + {
-                "plain": ",read_file", "search": ",search_code", "batch": ",read_file_ranges",
+                "plain": ",read_file", "search": ",search_code", "batch": ",read_file_ranges", "grep": ",grep",
             }.get(reader, "")
             common += ["--engine", "lite", "--allowed-tools", tools, "--output-format", "jsonl"]
             code, expired, output, error = fixture.invoke(
@@ -1555,7 +1612,7 @@ CodingReceipts.add = stop_after_effect
         assert bool(original_cut) is rolling
         if external:
             assert target.read_bytes() == original_bytes
-            if not search:
+            if not (search or grep):
                 assert old in original_cut["text"]
             target.write_bytes(original_bytes.replace(old.encode(), new.encode()))
         assert new in target.read_text() and old not in target.read_text()
@@ -1566,6 +1623,8 @@ CodingReceipts.add = stop_after_effect
                 config.write("retire_whole_file_sources=false\n")
             if search:
                 config.write("retire_search_sources=false\n")
+            if grep:
+                config.write("recent_live_grep=false\n")
             if external:
                 config.write("recent_live_max_paths=0\n")
         resume = [*common, "--resume-turn", turn.id, "--trace-context"]
@@ -1628,11 +1687,14 @@ CodingReceipts.add = stop_after_effect
         assert turn.opened["search_source_history"] is True
         result = turn.results[turn.call_key(0, "old")]["result"]
         assert result["workspace_search"] is True and old in json.dumps(result["result"])
+    if grep:
+        result = turn.results[turn.call_key(0, "old")]["result"]
+        assert result["local_grep_observation"] is True and "next_search" in result["result"]
     capture = inspect_trace(trace, include_context=True)
     if rolling:
         cut_row = next(row for row in rows if row["seq"] == original_cut["sequence"])
         assert cut_row["body"]["text"] == original_cut["text"]
-        if not search:
+        if not (search or grep):
             assert old in cut_row["body"]["text"]
         if external:
             assert first["live_source_retirement"] == {"read_results": [read_sequence], "sources": 1}
