@@ -2171,6 +2171,31 @@ def test_saved_numbered_windows_use_absolute_lines_and_byte_limits():
     assert "error" in _numbered_window(evidence, 40, 8, None)
 
 
+def test_raw_saved_match_source_requires_a_match_inside_a_numbered_row():
+    from wairu.sessions.saved_text_reads import _batch_match_source, _feedback_json
+
+    first = {"path": "/work/TokenHeader.py", "revision": "sha256:" + "a" * 64, "offset": 40,
+             "lines": ["40|é TokenHeader", "41|next"]}
+    second = {"path": "/work/other.py", "revision": "sha256:" + "b" * 64, "offset": 53,
+              "lines": ["53|TokenHeader"]}
+    batch = {"results": [first, second]}
+    encoded = _feedback_json(batch)
+    field = b"TokenHeader"
+    first_source = encoded.index(field)
+    in_path = encoded.index(field, first_source + len(field))
+    second_source = encoded.rindex(field)
+    assert _batch_match_source(batch, encoded, first_source, first_source + len(field), {1, 2}) == {
+        "batch_index": 1, "path": first["path"], "revision": first["revision"], "line": 40,
+    }
+    assert _batch_match_source(batch, encoded, second_source, second_source + len(field), {1, 2}) == {
+        "batch_index": 2, "path": second["path"], "revision": second["revision"], "line": 53,
+    }
+    assert _batch_match_source(batch, encoded, in_path, in_path + len(field), {1, 2}) is None
+    assert _batch_match_source(batch, encoded, second_source, second_source + len(field), {1}) is None
+    assert _batch_match_source(batch, encoded, first_source, in_path + len(field), {1, 2}) is None
+    assert _batch_match_source(batch, encoded + b" ", first_source, first_source + len(field), {1, 2}) is None
+
+
 def test_saved_batch_source_binding_checks_every_native_windows_path(monkeypatch):
     from pathlib import PureWindowsPath
     from types import SimpleNamespace
@@ -2918,8 +2943,9 @@ async def test_invalid_rolling_cut_is_rejected_before_journaling(tmp_path, kind)
     (False, "read_file", False), (True, "read_file", False), (True, "read_file_lines", False),
     (True, "read_file_ranges", False), (True, "read_file_ranges", True), (True, "read_file_ranges", "mixed"),
     (True, "read_file_ranges", "legacy"), (True, "read_file_ranges", "mixed-v8"),
+    (True, "read_file_ranges", "raw-match-source"), (True, "read_file_ranges", "legacy-raw-match"),
 ], ids=["live-only", "whole-file", "numbered-page", "batch-pages", "indexed-batch-page", "mixed-batch-page",
-        "legacy-indexed-batch-page", "version-eight-mixed-batch"])
+        "legacy-indexed-batch-page", "version-eight-mixed-batch", "raw-match-source", "legacy-raw-match"])
 def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, reopen, reader, indexed):
     from benchmarks import replacement as fixture
     from benchmarks.chess_observations import report_trial
@@ -2937,6 +2963,9 @@ def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, re
     middle = "ORIGINAL-MIDDLE"
     original = "archived page " * 340 + middle + "-κ" + " archived page" * 330
     batched = reader == "read_file_ranges"
+    raw_match = indexed in ("raw-match-source", "legacy-raw-match")
+    match_source = indexed == "raw-match-source"
+    indexed = False if raw_match else indexed
     mixed = indexed in ("mixed", "mixed-v8")
     notes_index = 3 if mixed else 2
     archived_row = "3|Original second α field."
@@ -2994,6 +3023,14 @@ main()
                     assert page["data"].encode() == expected and middle in page["data"]
                     assert page["scope"] == f"historical {reader} feedback"
                     assert page["next_offset"] == self.offset + 160
+                    if match_source:
+                        original_page = json.loads(self.archived)["results"][0]
+                        assert page["match_source"] == {
+                            "batch_index": 1, "path": str(workspace / "evidence.txt"),
+                            "revision": original_page["revision"], "line": 1,
+                        }
+                    else:
+                        assert "match_source" not in page
                 assert page["ref"] == self.selector
                 return "current-lines", "read_file_lines", {"path": "evidence.txt", "limit": 1}
             if current := fixture.native_feedback(messages, "fresh-read"):
@@ -3001,7 +3038,12 @@ main()
                 return "Compared the recorded and current evidence."
             if invalid := fixture.native_feedback(messages, "foreign-ref"):
                 assert invalid[-1][1].startswith("Error:") and middle not in invalid[-1][1]
-                selection = {"batch_index": notes_index, "match": "SECOND Α"} if indexed else {"offset": self.offset}
+                if indexed:
+                    selection = {"batch_index": notes_index, "match": "SECOND Α"}
+                elif raw_match:
+                    selection = {"match": middle}
+                else:
+                    selection = {"offset": self.offset}
                 return "historical-range", "read_saved_text", {"ref": self.selector, **selection, "limit": 160}
             if fixture.native_feedback(messages, "latest-read"):
                 assert not fixture.native_feedback(messages, "original-read")
@@ -3029,7 +3071,7 @@ main()
                 return "fresh-read", "read_file", {"path": "evidence.txt"}
             if old := fixture.native_feedback(messages, "original-read"):
                 self.archived = old[-1][1]
-                self.offset = self.archived.encode().index(middle.encode()) - 15
+                self.offset = self.archived.encode().index(middle.encode()) - (0 if raw_match else 15)
                 if mixed:
                     first, missing, notes = json.loads(self.archived)["results"]
                     assert "error" in missing and first["lines"] and notes["lines"][0] == archived_row
@@ -3047,10 +3089,12 @@ main()
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         profile = Path(flags[1])
-        profile.write_text(profile.read_text() + '\n[wairu.compaction]\nheadless_threshold_bytes=6500\nkeep_recent=2\n'
+        profile.write_text(profile.read_text() + ('offload_file_feedback=true\n' if raw_match else '')
+                           + '\n[wairu.compaction]\nheadless_threshold_bytes=6500\nkeep_recent=2\n'
                            f'headless_reopen_text_reads={str(reopen).lower()}\n'
                            + ('headless_reopen_partial_batches=false\n' if indexed == "legacy" else '')
                            + ('headless_reopen_batch_bytes=false\n' if indexed == "mixed-v8" else '')
+                           + ('headless_reopen_batch_match_sources=false\n' if raw_match and not match_source else '')
                            + ('\n[wairu.plugins.files]\nbatch_reads=true\n' if batched else ''))
         common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--max-tool-rounds", "7"]
 
@@ -3077,6 +3121,9 @@ main()
         if indexed:
             profile.write_text(profile.read_text().replace("headless_reopen_text_reads=true\n",
                                                            "headless_reopen_text_reads=true\nheadless_reopen_batch_pages=false\n"))
+        if match_source:
+            profile.write_text(profile.read_text().replace("headless_reopen_text_reads=true\n",
+                                                           "headless_reopen_text_reads=true\nheadless_reopen_batch_match_sources=false\n"))
         if reopen:
             interrupted = run(resume, mode="range", expected=74)
             assert sum(row["type"] == "tool.settled" and row["name"] == "read_saved_text" for row in interrupted) == 2

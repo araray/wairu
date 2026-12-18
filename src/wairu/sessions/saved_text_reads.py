@@ -109,6 +109,12 @@ def saved_batch_bytes_enabled(turn):
                 and turn.opened["compaction"].get("rolling_reopen_batch_bytes") is True))
 
 
+def saved_batch_match_sources_enabled(turn):
+    if worker_saved_text_enabled(turn):
+        return turn.opened["compaction"].get("rolling_reopen_batch_match_sources") is True
+    return (turn.coding_rolling_policy or {}).get("reopen_batch_match_sources") is True
+
+
 def saved_text_root(turn):
     worktree = getattr(turn, "opened", {}).get("worker", {}).get("worktree")
     return worktree["path"] if worktree else turn.workspace
@@ -719,9 +725,46 @@ def _numbered_window(page, line, limit, match, *, batch_bytes=False):
     }
 
 
+def _feedback_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _feedback_member_start(value, member):
+    offset = 1
+    for key in sorted(value):
+        offset += len(_feedback_json(key)) + 1
+        if key == member:
+            return offset
+        offset += len(_feedback_json(value[key])) + 1
+    raise ValueError("Saved feedback is missing a required field")
+
+
+def _batch_match_source(result, original, match_start, match_end, verified):
+    """Map a raw byte match to a proved numbered row in compact batch JSON."""
+    if match_start is None or not verified or _feedback_json(result) != original:
+        return None
+    offset = _feedback_member_start(result, "results") + 1  # Opening array bracket.
+    for index, page in enumerate(result["results"], 1):
+        end = offset + len(_feedback_json(page))
+        if offset <= match_start < match_end <= end:
+            if index not in verified:
+                return None
+            cursor = offset + _feedback_member_start(page, "lines") + 1
+            for line, row in enumerate(page["lines"], page["offset"]):
+                size = len(_feedback_json(row))
+                begins = cursor + len(f"{line}|") + 1  # Opening JSON quote and numbered prefix.
+                if begins <= match_start < match_end <= cursor + size - 1:
+                    return {"batch_index": index, "path": page["path"], "revision": page["revision"], "line": line}
+                cursor += size + 1
+            return None
+        offset = end + 1
+    return None
+
+
 def _text_page(
     execution, entry, offset, limit, match=None, searchable=False, *, line=None, worker=False,
     batch_index=None, batch_pages=False, batch_byte_offset=None, batch_bytes=False, withheld_search_ranks=frozenset(),
+    match_source_pages=None,
 ):
     if "search_index_spans" in execution or "search_coordinates" in execution:
         if any(argument is not None for argument in (match, line, batch_index, batch_byte_offset)):
@@ -779,8 +822,14 @@ def _text_page(
             raise ValueError("Saved text match is not admitted")
         if not _valid_saved_text_match(match):
             raise ValueError("Invalid saved text match")
-        return {"ref": entry["ref"], "scope": f"historical {execution['tool_name']} feedback",
-                **_saved_text_match_page(text, offset, limit, match)}
+        page = _saved_text_match_page(text, offset, limit, match)
+        if match_source_pages:
+            source = _batch_match_source(
+                execution["result"], text, page["match_start"], page["match_end"], match_source_pages,
+            )
+            if source:
+                page["match_source"] = source
+        return {"ref": entry["ref"], "scope": f"historical {execution['tool_name']} feedback", **page}
     return {"ref": entry["ref"], "scope": f"historical {execution['tool_name']} feedback",
             **saved_text_page(text, offset, limit)}
 
@@ -815,7 +864,8 @@ def observe_saved_text_page(turn, body, sequence):
                           searchable=worker or searchable_file_feedback(file_feedback_policy(turn.opened)),
                           batch_index=arguments.get("batch_index"), batch_pages=saved_batch_pages_enabled(turn),
                           batch_byte_offset=arguments.get("batch_byte_offset"), batch_bytes=saved_batch_bytes_enabled(turn),
-                          withheld_search_ranks=frozenset(withheld))
+                          withheld_search_ranks=frozenset(withheld),
+                          match_source_pages=_match_source_pages(turn, source, arguments.get("match"), arguments.get("batch_index")))
     except ValueError:
         return None
     if page.get("error") or execution.get("result") != page:
@@ -827,6 +877,13 @@ def observe_saved_text_page(turn, body, sequence):
     if withheld:
         evidence.update(disclosed_bytes=page["disclosed_bytes"], withheld_hits=len(withheld))
     return evidence
+
+
+def _match_source_pages(turn, execution, match, batch_index):
+    if (match is not None and batch_index is None and execution["tool_name"] == "read_file_ranges"
+            and saved_batch_match_sources_enabled(turn)):
+        return _verified_batch_pages(turn, execution)
+    return None
 
 
 def _projected_cut(attempt):
@@ -954,7 +1011,8 @@ class SavedTextReader:
                               searchable=worker or searchable_file_feedback(file_feedback_policy(self.turn.opened)),
                               batch_index=batch_index, batch_pages=saved_batch_pages_enabled(self.turn),
                               batch_byte_offset=batch_byte_offset, batch_bytes=saved_batch_bytes_enabled(self.turn),
-                              withheld_search_ranks=withheld)
+                              withheld_search_ranks=withheld,
+                              match_source_pages=_match_source_pages(self.turn, execution, match, batch_index))
 
         if spans := execution.get("search_index_spans"):
             def withheld_paths():

@@ -3680,11 +3680,18 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
                 if batch_read:
                     assert page["data"].startswith("original answer 42") and "changed answer" not in feedback[-1][1]
                     assert page["data"].encode() == self.archive_bytes[page["start"]:page["end"]]
+                    batch = json.loads(self.archive_bytes)["results"]
+                    assert page["match_source"] == {
+                        "batch_index": 1, "path": batch[0]["path"], "revision": revision, "line": 71,
+                    }
                     if companion := replacement.native_feedback(messages, "opened-companion"):
                         companion_page = json.loads(companion[-1][1])
                         assert companion_page["data"].startswith("companion answer 17")
                         assert companion_page["ref"] == page["ref"] and "changed companion" not in companion[-1][1]
                         assert companion_page["data"].encode() == self.archive_bytes[companion_page["start"]:companion_page["end"]]
+                        assert companion_page["match_source"] == {
+                            "batch_index": 2, "path": batch[1]["path"], "revision": batch[1]["revision"], "line": 1,
+                        }
                         return "Reopened both archived ranges. GOAL_COMPLETE"
                     return "opened-companion", "read_saved_text", {"ref": page["ref"], "match": "companion answer 17", "limit": 128}
                 assert page["lines"] == ["71|original answer 42"]

@@ -4221,6 +4221,14 @@ With indexed saved batch reads enabled, an excerpt for a
 revision and line bounds of each verified range. An unavailable range
 keeps its position. Pass `batch_index` to reopen one range, using
 `line`, `match` or the admitted `batch_byte_offset` option.
+An unindexed `match` in a saved `read_file_ranges` result also includes
+`match_source` when the matched bytes belong to one verified numbered row.
+It gives the original `batch_index`, `path`, `revision` and `line` of the
+match. The returned `data` and byte cursor still use the entire saved batch.
+To omit these coordinates for new turns, set `headless_reopen_batch_match_sources`
+or `interactive_reopen_batch_match_sources` to `false` in `[wairu.compaction]`.
+For new Swarm workers, use `rolling_reopen_batch_match_sources = false`
+in `[wairu.swarm_compaction]`.
 Mid-turn cuts use local extracts in both modes. In `wairu swarm timeline BATCH`, find **Worker
 history compacted** and follow its cursor from each affected model request.
 Use `wairu swarm receipt BATCH TURN RECEIPT --output` to page the saved result.

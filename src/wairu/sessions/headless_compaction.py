@@ -116,6 +116,10 @@ def _coding_compaction_policy(settings, scope):
     batch_bytes = settings.get(byte_setting, partial_batches)
     if type(batch_bytes) is not bool or (batch_bytes and not partial_batches):
         raise ValueError(f"{byte_setting} requires a boolean and {partial_setting}")
+    match_setting = f"{scope}_reopen_batch_match_sources"
+    match_sources = settings.get(match_setting, batch_bytes)
+    if type(match_sources) is not bool or (match_sources and not batch_bytes):
+        raise ValueError(f"{match_setting} requires a boolean and {byte_setting}")
     shell_setting = f"{scope}_reopen_shell_commands"
     shell = settings.get(shell_setting, False)
     if type(shell) is not bool or (shell and not thresholds):
@@ -135,6 +139,7 @@ def _coding_compaction_policy(settings, scope):
         read_evidence = SAVED_BATCH_BYTE_POLICY
     policy = {**thresholds, "keep_recent": settings.get("keep_recent", DEFAULT_KEEP_RECENT),
               "rolling_read_evidence": read_evidence,
+              **({"reopen_batch_match_sources": True} if match_sources else {}),
               **({"retire_stale_sources": True} if retire else {}),
               **({"reopen_shell_commands": True} if shell else {})}
     if not valid_headless_compaction_policy(policy):
@@ -158,6 +163,10 @@ def valid_headless_compaction_policy(policy, *, provider_tokenizer=False, intera
             if not interactive or not isinstance(destination, str) or not _DIGEST.fullmatch(destination):
                 return False
     version = base.pop("rolling_read_evidence", ROLLING_READ_EVIDENCE)
+    if "reopen_batch_match_sources" in base and (
+        base.pop("reopen_batch_match_sources") is not True or version != SAVED_BATCH_BYTE_POLICY
+    ):
+        return False
     if base.pop("reopen_shell_commands", True) is not True:
         return False
     if base.pop("retire_stale_sources", True) is not True:
