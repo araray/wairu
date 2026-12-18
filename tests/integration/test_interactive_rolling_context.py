@@ -142,6 +142,7 @@ next_main()
         if pythonpath := os.environ.get("PYTHONPATH"):
             env["PYTHONPATH"] = pythonpath
         profile = Path(flags[1])
+        # Compare the measured prompt to the archived prompt sent after restart.
         with profile.open("a") as settings:
             settings.write('\n[providers.serving]\ntype="vllm"\ntransport="httpx"\n'
                            f'base_url="{endpoint}/v1"\ndefault_model="{fixture.MODEL}"\n'
@@ -149,7 +150,8 @@ next_main()
                            f'[context_management]\nreserved_response_tokens={reserve}\n'
                            '[wairu.plugins.files]\nbatch_reads=true\n'
                            '[wairu.compaction]\nkeep_recent=1\ninteractive_threshold_tokens=16000\n'
-                           'interactive_reopen_text_reads=true\ninteractive_tokenizer="provider"\n')
+                           'interactive_reopen_text_reads=true\ninteractive_tokenizer="provider"\n'
+                           'retire_recent_sources=false\ninteractive_retire_stale_sources=false\n')
         traces = workspace / "traces"
         traces.mkdir()
         command = [*flags[:2], "run", "--engine", "lite", "--tui-backend", "avui", "--trace-dir", str(traces), "--trace-context"]
@@ -1061,11 +1063,13 @@ next_main()
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
         profile = Path(flags[1])
         batch_setting = "batch_reads=true\n" if batched else ""
+        # Keep this fixture's original handoff available after the working copy changes.
         settings = ('\n[wairu.project]\nscoped_instructions=true\n'
                     '\n[wairu.plugins.files]\nallowed_dirs=["."]\n'
                     f'{batch_setting}'
                     f'\n[wairu.compaction]\ninteractive_threshold_bytes={watermark}\nkeep_recent=1\n'
-                    'interactive_reopen_text_reads=true\n')
+                    'interactive_reopen_text_reads=true\n'
+                    'retire_recent_sources=false\ninteractive_retire_stale_sources=false\n')
         profile.write_text(profile.read_text() + settings)
         traces = tmp_path / "trace"
         traces.mkdir()
