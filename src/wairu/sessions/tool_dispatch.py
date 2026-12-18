@@ -4988,9 +4988,14 @@ class ToolDispatcher:
             request_id = None
             rejected_round = bool(cached and cached.get("tool_round_rejected"))
             reply = saved or (self._stream_completion if not cached else None)
+            trace_settlement = (
+                receipts and not cached and self._recorder and self._recorder.captures_model_settlement
+            )
+            confirmation_started = time.monotonic_ns() if trace_settlement and reply else None
             # Verify the stored completion once. Use the same head to bind
             # the native call group and to record the settled history.
             saved_session = await self._confirmed_completion_session(reply) if receipts and not cached and reply else None
+            confirmation = (confirmation_started, time.monotonic_ns()) if confirmation_started is not None else None
             stream_finish = cached.get("stream_finish_reason") if cached else getattr(reply, "stream_finish_reason", None)
             buffered_finish = None
             if cached is not None:
@@ -5291,25 +5296,27 @@ class ToolDispatcher:
                     if boundary is not None:
                         binding["fork_boundary"] = boundary
                 try:
-                    await receipts.add(
-                        "attempt.reconciled" if saved else "attempt.settled",
-                        str(_round),
-                        step=_round,
-                        text=response_text,
-                        calls=tool_calls,
-                        **({"request_id": request_id} if receipts.step_scoped and request_id else {}),
-                        **({"before_insert": worker_turn.delivery(
-                            reply, binding.get("spend"), self._observed_results if not saved else (),
-                            recovered=saved is not None, session=saved_session,
-                        )} if worker_turn else {}),
-                        runtime=runtime_digest,
-                        history=history if (tool_calls or tool_rejection or worker_turn or follow_input
-                                            or response_schema or redraft or edit_repair or needs_check or checkpoint_round) else None,
-                        **({"tool_round_rejected": True} if rejected_round and (steering_enabled or tool_rejection) else {}),
-                        **({"tool_rejection": tool_rejection} if tool_rejection else {}),
-                        **({"unexpected_response_tool_call": True} if unexpected_response_call else {}),
-                        **binding,
-                    )
+                    with receipts.journal.measure_append() if trace_settlement else nullcontext() as marks:
+                        receipt_started = time.monotonic_ns() if trace_settlement else None
+                        await receipts.add(
+                            "attempt.reconciled" if saved else "attempt.settled",
+                            str(_round),
+                            step=_round,
+                            text=response_text,
+                            calls=tool_calls,
+                            **({"request_id": request_id} if receipts.step_scoped and request_id else {}),
+                            **({"before_insert": worker_turn.delivery(
+                                reply, binding.get("spend"), self._observed_results if not saved else (),
+                                recovered=saved is not None, session=saved_session,
+                            )} if worker_turn else {}),
+                            runtime=runtime_digest,
+                            history=history if (tool_calls or tool_rejection or worker_turn or follow_input
+                                                or response_schema or redraft or edit_repair or needs_check or checkpoint_round) else None,
+                            **({"tool_round_rejected": True} if rejected_round and (steering_enabled or tool_rejection) else {}),
+                            **({"tool_rejection": tool_rejection} if tool_rejection else {}),
+                            **({"unexpected_response_tool_call": True} if unexpected_response_call else {}),
+                            **binding,
+                        )
                 except UnsettledTurn:
                     raise
                 except (OSError, ValueError, sqlite3.Error) as exc:
@@ -5322,6 +5329,11 @@ class ToolDispatcher:
                         raise UnsettledTurn(WORKER_REPLY_PENDING, "The journal was busy settling the saved provider reply") from exc
                     state = "budget_unconfirmed" if guarded_worker else "worker_receipt_unavailable"
                     raise UnsettledTurn(state, "The worker could not commit its saved reply and read evidence") from exc
+                if receipt_started is not None:
+                    self._recorder.model_settlement(
+                        _round, receipts.tail, recovered=saved is not None, confirmation=confirmation,
+                        receipt=(receipt_started, time.monotonic_ns()), marks=marks,
+                    )
                 pending_usage, self._pending_recorded_usage = self._pending_recorded_usage, None
                 if reply and (saved or pending_usage is not None):
                     estimate = binding["worker_estimated_cost_usd"] if worker_turn else "current-card"

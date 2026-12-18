@@ -427,6 +427,53 @@ def test_trace_timing_pairs_model_return_with_the_first_observed_tool_proposal(t
     assert "Model return to first tool proposal · 30.0 ms wall" in format_trace_timing(report)
 
 
+@pytest.mark.asyncio
+async def test_recorded_model_receipt_timing_measures_sql_and_omits_grouped_commit_details(tmp_path):
+    import time
+
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+    from wairu.sessions.trace_export import export_shareable_trace
+    from wairu.sessions.trace_timing import inspect_trace_timing
+
+    journal = SessionJournal(tmp_path / "journal")
+    writer = JournalWriter(journal, str(tmp_path), "", "coding")
+    path = tmp_path / "private.jsonl"
+    capture = TraceRecorder(path, turn_id=writer.id)
+
+    with journal.measure_append() as marks:
+        start = time.monotonic_ns()
+        sequence = await writer.record(
+            "first", "attempt.settled", {"text": "private reply"},
+            before_insert=lambda _db: time.sleep(0.02),
+        )
+    capture.model_settlement(0, sequence, recovered=False, confirmation=None,
+                             receipt=(start, time.monotonic_ns()), marks=marks)
+    with journal.batch_appends(2), journal.measure_append() as marks:
+        start = time.monotonic_ns()
+        sequence = await writer.record("second", "attempt.reconciled", {})
+    capture.model_settlement(1, sequence, recovered=True, confirmation=None,
+                             receipt=(start, time.monotonic_ns()), marks=marks)
+    capture.close(0)
+
+    timing = inspect_trace_timing(path)["categories"]
+    assert timing["model_receipt"]["measured"] == 2
+    assert timing["journal_insert"]["measured"] == 1
+    assert timing["journal_insert"]["sum_ns"] >= 20_000_000
+    assert timing["journal_commit"]["measured"] == timing["journal_queue"]["measured"] == 1
+    assert any("recovered" in row["reference"] for row in timing["model_receipt"]["longest"])
+    assert "private reply" not in path.read_text()
+    export = tmp_path / "shareable.jsonl"
+    export_shareable_trace(path, export)
+    assert all(word not in export.read_text() for word in ('"windows"', '"journal_seq"', '"journal_commit"'))
+
+    capture_rows = [json.loads(line) for line in path.read_text().splitlines()]
+    first = next(row for row in capture_rows if row["kind"] == "model.settlement")
+    first["windows"]["journal_commit"][1] += 1
+    path.write_text("".join(json.dumps(row) + "\n" for row in capture_rows))
+    with pytest.raises(ValueError, match="model settlement timing order"):
+        inspect_trace_timing(path)
+
+
 @pytest.mark.parametrize(("scope", "basis", "error"), [
     ({"participant": "seat", "seat": 1}, {}, "admission boundary"),
     ({"round": 3}, {}, "different source round"),

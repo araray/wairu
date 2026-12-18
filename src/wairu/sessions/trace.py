@@ -28,6 +28,7 @@ from typing import BinaryIO
 
 from wairu.sessions.deferred_tools import TOOL_COMPACTION_EVENTS
 from wairu.sessions.managed_accounting import saved_reply_accounting_pending
+from wairu.sessions.trace_settlement import SETTLEMENT_EVENT, settlement_windows, validate_settlement
 from wairu.sessions.trace_accounting import (
     ACCOUNTING_LOOKUP, ACCOUNTING_PENDING, AccountingProjection, format_accounting, format_accounting_handoffs, lookup_fields,
 )
@@ -164,6 +165,7 @@ _COUNCIL_STATUSES = frozenset(
     }
 )
 _RECEIPT_KINDS = frozenset({
+    SETTLEMENT_EVENT,
     "attempt.reconciled", "effect.reconciled", "feedback.compacted", "feedback.offloaded", "tools.stalled",
     *TOOL_COMPACTION_EVENTS,
     "turn.replayed", "turn.suspended", "turn.cancelled", "turn.paused", "turn.resumed",
@@ -868,6 +870,19 @@ class TraceRecorder:
         if self._turn and kind in _RECEIPT_KINDS:
             self._event(kind, journal_seq=journal_seq)
 
+    @property
+    def captures_model_settlement(self) -> bool:
+        return self._turn is not None
+
+    def model_settlement(self, step, journal_seq, *, recovered, confirmation, receipt, marks):
+        windows = {
+            key: [start - self._start, end - self._start]
+            for key, (start, end) in settlement_windows(receipt, confirmation, marks).items()
+        }
+        attempt = {"attempt": self._attempt} if not recovered and self._attempt else {}
+        self._event(SETTLEMENT_EVENT, step=step, journal_seq=journal_seq, recovered=recovered,
+                    windows=windows, **attempt)
+
     def accounting_lookup(self, observation, *, step: int, journal_seq: int, source: str) -> None:
         if self._turn or self.council_id:
             self._event(ACCOUNTING_LOOKUP, step=step, journal_seq=journal_seq, **lookup_fields({
@@ -1081,6 +1096,8 @@ class TraceProjection:
             kind in _RECEIPT_KINDS or (self.council_id and "journal_seq" in row)
         ) and (type(row.get("journal_seq")) is not int or row["journal_seq"] < 1):
             raise ValueError("invalid trace journal cursor")
+        if kind == SETTLEMENT_EVENT:
+            validate_settlement(row)
         if kind == ACCOUNTING_PENDING and (type(row.get("attempt")) is not int or row["attempt"] < 1):
             raise ValueError("Invalid accounting handoff attempt")
         if "darwin_phase" in row:

@@ -37,6 +37,9 @@ _writer_locks_guard = threading.Lock()
 _async_writer_locks = WeakKeyDictionary()
 _append_batch: ContextVar[_AppendBatch | None] = ContextVar("journal_append_batch", default=None)
 _retained_wals: ContextVar[dict[Path, _RetainedWal] | None] = ContextVar("journal_retained_wals", default=None)
+_measured_append: ContextVar[tuple[SessionJournal, dict[str, int]] | None] = ContextVar(
+    "journal_measured_append", default=None,
+)
 
 
 def _local_writer_lock(path: Path):
@@ -290,10 +293,26 @@ class SessionJournal:
         finally:
             _append_batch.reset(token)
 
+    @contextmanager
+    def measure_append(self) -> Iterator[dict[str, int]]:
+        """Sample one unbatched append on the caller's monotonic clock."""
+        marks: dict[str, int] = {}
+        token = _measured_append.set((self, marks))
+        try:
+            yield marks
+        finally:
+            _measured_append.reset(token)
+
+    def _append_marks(self) -> dict[str, int] | None:
+        measurement = _measured_append.get()
+        return measurement[1] if measurement is not None and measurement[0] is self else None
+
     async def append_event(self, **event) -> int:
         batch = _append_batch.get()
         if batch is not None and batch.journal is self and batch.loop is asyncio.get_running_loop():
             return await batch.submit(partial(self.append_in_transaction, **event))
+        if (marks := self._append_marks()) is not None:
+            marks["queued"] = time.monotonic_ns()
         return await self.run_write(self.append, **event)
 
     async def commit_receipt(self, write: Callable[[sqlite3.Connection], Any]):
@@ -419,9 +438,18 @@ class SessionJournal:
                     reusable=writer_scope is not None,
                 )
                 kept = False
+                marks = self._append_marks()
+                if marks is not None and "worker_started" in marks:
+                    marks["acquired"] = time.monotonic_ns()
+                else:
+                    marks = None
                 try:
                     yield db
+                    if marks is not None:
+                        marks["commit_started"] = time.monotonic_ns()
                     db.commit()
+                    if marks is not None:
+                        marks["committed"] = time.monotonic_ns()
                     # A fresh journal has no idle connection until the schema commits.
                     # Attach before closing the writer so SQLite can defer the checkpoint.
                     if retention is not None:
@@ -610,6 +638,9 @@ class SessionJournal:
         before_insert: Callable[[sqlite3.Connection], None] | None = None,
     ) -> int:
         """Atomically admit, fence and persist a command or return its original sequence."""
+        marks = self._append_marks()
+        if marks is not None and "queued" in marks:
+            marks["worker_started"] = time.monotonic_ns()
         with self.write_receipts() as db:
             return self.append_in_transaction(
                 db, stream=stream, workspace=workspace, parent=parent, category=category,

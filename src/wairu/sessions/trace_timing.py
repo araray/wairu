@@ -8,6 +8,7 @@ from typing import BinaryIO
 
 from wairu.sessions.trace_accounting import ACCOUNTING_LOOKUP, ACCOUNTING_PENDING
 from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
+from wairu.sessions.trace_settlement import SETTLEMENT_EVENT, SETTLEMENT_LABELS
 from wairu.sessions.trace_tool_calls import TraceBoundary, ToolTraceCall, observed_call, observed_interval
 
 _HOST_ENDINGS = ("attempt.returned", "attempt.failed", ACCOUNTING_PENDING)
@@ -16,6 +17,8 @@ _LABELS = {
     "model_request": "Host model requests",
     "first_stream_text": "First streamed text",
     "reply_to_tool_proposal": "Model return to first tool proposal",
+    "reply_before_receipt": "Model return to receipt preparation",
+    **SETTLEMENT_LABELS,
     "provider_adapter": "Provider attempts from adapter entry",
     "scheduled_adapter": "Scheduled buffered adapter windows",
     "schedule_release": "Provider schedule releases",
@@ -52,6 +55,7 @@ class TraceTiming:
         self.host, self.provider, self.tools = {}, {}, {}
         self.first_tool_proposals = {}
         self.accounting_lookups, self.accounting_recoveries = [], {}
+        self.settlements = {}
 
     def observe(self, row):
         if self.clock_invalid:
@@ -74,6 +78,17 @@ class TraceTiming:
             _record_once(phases, row["phase"], boundary)
         elif kind == ACCOUNTING_LOOKUP:
             self._accounting_lookup(row, boundary)
+        elif kind == SETTLEMENT_EVENT:
+            reference = f"Step {row['step']} · receipt #{row['journal_seq']}"
+            if row["recovered"]:
+                reference += " · recovered"
+            for phase, span in row["windows"].items():
+                self.settlements.setdefault(phase, []).append((reference, span))
+            if "attempt" in row:
+                host = self.host.get(row["attempt"], {})
+                start = host.get("attempt.returned") if _closed_window(host, "attempt.started", _HOST_ENDINGS) else None
+                end = replace(boundary, elapsed_ns=row["windows"]["model_receipt"][0]) if boundary else None
+                self.settlements.setdefault("reply_before_receipt", []).append((reference, observed_interval(start, end)))
         elif kind in _HOST_ATTEMPT and type(attempt := row.get("attempt")) is int and attempt > 0:
             group = self.host.setdefault(attempt, {})
             _record_once(group, kind, boundary)
@@ -130,6 +145,11 @@ class TraceTiming:
                 groups["reply_to_tool_proposal"].append((f"Host attempt {attempt}", span))
         if not groups["reply_to_tool_proposal"]:
             del groups["reply_to_tool_proposal"]
+        for phase in ("reply_before_receipt", *SETTLEMENT_LABELS):
+            if phase in self.settlements:
+                groups[phase] = self.settlements[phase]
+            else:
+                del groups[phase]
         for number, row in enumerate(self.provider.values(), 1):
             reference = f"Provider attempt {number}"
             interval = _closed_window(row, "adapter_entered", ("finished",))

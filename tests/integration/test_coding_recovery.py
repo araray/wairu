@@ -3383,6 +3383,12 @@ def test_recorded_tool_effects_join_their_own_journal_and_export_without_private
     from wairu.sessions.tool_inventory_receipts import read_tool_inventory
 
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    events = journal.events(str(workspace), "coding", report["turn_id"])
+    settled = {row["seq"]: row["body"]["step"] for row in events if row["kind"] == "attempt.settled"}
+    timings = [json.loads(line) for line in trace.read_text().splitlines()]
+    timings = [row for row in timings if row["kind"] == "model.settlement"]
+    assert {row["journal_seq"]: row["step"] for row in timings} == settled
+    assert all("journal_commit" in row["windows"] for row in timings)
     attempts = {row["step"]: row["sequence"] for row in read_tool_inventory(
         journal, str(workspace), report["turn_id"],
     )["attempts"]}
