@@ -734,6 +734,9 @@ def test_recorded_darwin_does_not_repeat_an_unconfirmed_terminal_verifier(tmp_pa
 
 @pytest.mark.parametrize("boundary", ["queued", "running", "exited", "failed"])
 def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, boundary):
+    from base64 import b64decode
+
+    from tests.integration.test_process_jobs import until
     from wairu.host.protocol import HostError
     from wairu.host.service import HostService
     from wairu.sessions.journal import SessionJournal
@@ -744,8 +747,10 @@ def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, b
     (tmp_path / "verify.py").write_text(
         "import time\nfrom pathlib import Path\n"
         f"with Path({str(ledger)!r}).open('a') as out: print('verified', file=out)\n"
-        + (f"deadline = time.monotonic() + 15\nwhile not Path({str(release)!r}).exists() and time.monotonic() < deadline:\n"
-           "    time.sleep(0.05)\n" if boundary == "running" else "")
+        + ("print('before release', flush=True)\n"
+           f"deadline = time.monotonic() + 15\nwhile not Path({str(release)!r}).exists() and time.monotonic() < deadline:\n"
+           "    time.sleep(0.05)\n"
+           "print('after release', flush=True)\n" if boundary == "running" else "")
         + ("print('verifier diagnostic'); raise SystemExit(7)\n" if boundary == "failed" else "")
     )
     provider = Script()
@@ -774,12 +779,17 @@ def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, b
                 assert observation["returncode"] == (7 if boundary == "failed" else 0)
             else:
                 assert "returncode" not in observation
-            if boundary == "failed":
-                from base64 import b64decode
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            observer = HostService(journal, str(workspace), read_only=True)
+            scope = {"turn_id": turn, "job_id": snapshot["verifier_job_id"]}
+            if boundary == "running":
+                def first_output():
+                    page = observer.call("job.read", scope)
+                    return page if page["total_bytes"] else None
 
-                journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
-                observer = HostService(journal, str(workspace), read_only=True)
-                scope = {"turn_id": turn, "job_id": snapshot["verifier_job_id"]}
+                first = until(first_output, seconds=4)
+                assert b64decode(first["base64"]) == b"before release\n" and first["job"]["state"] == "running"
+            if boundary == "failed":
                 [job] = observer.call("job.list", {"turn_id": turn})["jobs"]
                 assert job["id"] == scope["job_id"] and job["returncode"] == 7
                 page = observer.call("job.read", {**scope, "offset": 9})
@@ -808,6 +818,10 @@ def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, b
         assert payload["response"] == "The synthesized answer."
         assert payload["required_check"]["status"] == ("failed" if boundary == "failed" else "passed")
         assert payload["required_check"]["exit_code"] == (7 if boundary == "failed" else 0)
+        if boundary == "running":
+            last = observer.call("job.read", {**scope, "offset": first["next_offset"]})
+            assert last["job"]["id"] == scope["job_id"] and last["job"]["returncode"] == 0
+            assert b64decode(last["base64"]) == b"after release\n" and last["next_offset"] == last["total_bytes"]
         assert payload["usage"]["model_attempts"] == len(provider.requests) == before and not provider.failures
         closed = json.loads(invoke(workspace, env, profile, "turn", "show", turn).stdout)
         assert closed["verifier_job_id"] == snapshot["verifier_job_id"] and closed["state"] == "completed"
