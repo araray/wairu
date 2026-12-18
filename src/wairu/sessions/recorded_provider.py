@@ -612,7 +612,7 @@ class _OpenCheckpointBatch:
         if not selected:
             return
         try:
-            with self.journal.transaction(write=True, timeout=_OPEN_CHECKPOINT_TIMEOUT) as db:
+            with self.journal.write_receipts(timeout=_OPEN_CHECKPOINT_TIMEOUT, reuse_with_timeout=True) as db:
                 for key, result, first_text_ns in selected:
                     db.execute("SAVEPOINT provider_checkpoint")
                     try:
@@ -806,7 +806,7 @@ def _write_first_stream_text(db, workspace, turn_id, sequence, elapsed, category
 def _record_first_stream_text(journal, workspace, turn_id, sequence, elapsed, *, category,
                               timeout=_OPEN_CHECKPOINT_TIMEOUT):
     try:
-        with journal.transaction(write=True, timeout=timeout) as db:
+        with journal.write_receipts(timeout=timeout, reuse_with_timeout=True) as db:
             _write_first_stream_text(db, workspace, turn_id, sequence, elapsed, category)
     except (OSError, sqlite3.Error, ValueError) as exc:
         logger.debug("First streamed text timing unavailable (%s)", type(exc).__name__)
@@ -891,7 +891,7 @@ def _record(journal, workspace, turn_id, sequence, result, *, category="coding",
     serialized = _serialize_outcome(result)
     try:
         timeout = _OPEN_CHECKPOINT_TIMEOUT if result.get("capture_open") else _FINAL_CHECKPOINT_TIMEOUT
-        with journal.transaction(write=True, timeout=timeout) as db:
+        with journal.write_receipts(timeout=timeout, reuse_with_timeout=True) as db:
             _write_outcome_in(
                 db, workspace, turn_id, sequence, result, category=category, start_kind=start_kind,
                 first_text_ns=first_text_ns, serialized=serialized,

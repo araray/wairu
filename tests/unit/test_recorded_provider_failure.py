@@ -28,6 +28,42 @@ from wairu.sessions.recorded_provider import (
 PRIVATE = "private provider response and account information"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retain", [True, False])
+async def test_ungrouped_provider_checkpoints_reuse_the_idle_receipt_writer(tmp_path, monkeypatch, retain):
+    from wairu.sessions import recorded_provider as provider
+
+    journal = SessionJournal(tmp_path / "journal")
+    writer = JournalWriter(journal, str(tmp_path), "", "coding")
+    connections = []
+    acquire = journal._acquire_write_transaction
+
+    def observe(timeout, **options):
+        db = acquire(timeout, **options)
+        assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
+        connections.append((timeout, db))
+        return db
+
+    monkeypatch.setattr(journal, "_acquire_write_transaction", observe)
+    async with journal.retain_wal(enabled=retain):
+        start = await writer.record("start", "attempt.started", {"step": 0})
+        result = {"step": 0, "attempt_sequence": start, "observed_routes": 1, "routes": [
+            {"instance": "fixture", "model": "test-model", "outcome": "returned", "duration_ns": 1000},
+        ]}
+        args = journal, writer.workspace, writer.id, start
+        await asyncio.to_thread(provider._record, *args, {**result, "capture_open": True})
+        await asyncio.to_thread(provider._record_first_stream_text, *args, 100, category="coding")
+        await asyncio.to_thread(provider._record, *args, result)
+        await writer.record("settle", "attempt.settled", {"step": 0})
+        assert [timeout for timeout, _ in connections[1:-1]] == [
+            provider._OPEN_CHECKPOINT_TIMEOUT, provider._OPEN_CHECKPOINT_TIMEOUT, provider._FINAL_CHECKPOINT_TIMEOUT,
+        ]
+        assert len({id(connection) for _, connection in connections}) == (1 if retain else 5)
+        with journal.transaction() as db:
+            assert provider_outcomes_in(db, writer.id, attempt_sequence=start, step=0) == result
+            assert provider.read_first_stream_text_in(db, writer.id, [start]) == {start: 100}
+
+
 @pytest.mark.parametrize(("error", "kind", "status"), [
     (ProviderError("fixture", PRIVATE, status_code=429), "rate_limit", 429),
     (ProviderError("fixture", PRIVATE, status_code=402), "quota", 402),
@@ -339,9 +375,9 @@ async def test_grouped_open_checkpoints_keep_newest_evidence_and_preserve_final_
 
     @contextmanager
     def counted(**kwargs):
-        if kwargs.get("timeout") == provider._OPEN_CHECKPOINT_TIMEOUT:
-            transactions.append("open")
         with transaction(**kwargs) as db:
+            if kwargs.get("timeout") == provider._OPEN_CHECKPOINT_TIMEOUT:
+                transactions.append(db)
             yield db
 
     def hold_async_writer():
@@ -357,18 +393,21 @@ async def test_grouped_open_checkpoints_keep_newest_evidence_and_preserve_final_
     monkeypatch.setattr(journal, "transaction", counted)
     blocker = asyncio.create_task(journal.run_write(hold_async_writer))
     await asyncio.wait_for(ready.wait(), timeout=5)
-    async with provider.batch_provider_checkpoints(journal, 4):
-        try:
-            queue = provider._checkpoint_batch.get()
-            queue.publish(keys[0], snapshot("old"), None)
-            queue.publish(keys[0], snapshot("new"), None)
-            queue.publish(keys[0], None, 23)
-            queue.publish(keys[1], snapshot("late"), None)
-            await asyncio.to_thread(provider._record, journal, "repo", second.id, two, snapshot("final", final=True))
-        finally:
-            release.set()
+    async with journal.retain_wal():
+        with journal.write_receipts() as retained:
+            pass
+        async with provider.batch_provider_checkpoints(journal, 4):
+            try:
+                queue = provider._checkpoint_batch.get()
+                queue.publish(keys[0], snapshot("old"), None)
+                queue.publish(keys[0], snapshot("new"), None)
+                queue.publish(keys[0], None, 23)
+                queue.publish(keys[1], snapshot("late"), None)
+                await asyncio.to_thread(provider._record, journal, "repo", second.id, two, snapshot("final", final=True))
+            finally:
+                release.set()
     await blocker
-    assert transactions == ["open"]
+    assert transactions == [retained]
     with journal.transaction() as db:
         assert provider_outcomes_in(db, first.id, attempt_sequence=one, step=0)["routes"][0]["model"] == "new"
         assert provider.read_first_stream_text_in(db, first.id, [one]) == {one: 23}
