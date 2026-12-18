@@ -1323,6 +1323,19 @@ class SubagentRunner:
                     retry_buffered = isinstance(self._llmcore.get_provider(instance), VLLMProvider)
                 scope_darwin_edit = False
                 engine = self._recorded_worker.engine or {}
+                darwin_opening_sources = None
+                if iteration and self._checkout is not None and (history := engine.get("turn_history")):
+                    from wairu.sessions.swarm_darwin_archive import snapshot_darwin_turn_sources
+                    from wairu.sessions.swarm_darwin_live_sources import LIVE_SOURCE_LIMITS
+
+                    if limits := engine.get(LIVE_SOURCE_LIMITS):
+                        try:
+                            darwin_opening_sources = await asyncio.to_thread(
+                                snapshot_darwin_turn_sources, self._recorded_worker, iteration,
+                                history.get("max_turns", 1), limits,
+                            )
+                        except ValueError as exc:
+                            raise UnsettledTurn("history_changed", str(exc)) from exc
                 if (focus_darwin_edit and engine.get("scope_limit_continuation")
                         and (self._checkout.edit_baseline or self._checkout.binding.get("checkpoint"))
                         and await asyncio.to_thread(self._checkout.matches_required_edit_baseline)):
@@ -1331,7 +1344,7 @@ class SubagentRunner:
                     history = engine["turn_history"]
                     _, _, scope_darwin_edit = await asyncio.to_thread(
                         darwin_turn_history, self._recorded_worker, iteration, prompt, history["max_bytes"],
-                        max_turns=history.get("max_turns", 1),
+                        max_turns=history.get("max_turns", 1), source_revisions=darwin_opening_sources,
                     )
                 from wairu.sessions.deferred_tools import compact_tool_annotations_from_config
 
@@ -1344,6 +1357,7 @@ class SubagentRunner:
                     output_limit=output_limit, response_token_reserve=reserve,
                     edit_focus_read_rounds=edit_focus_read_rounds,
                     darwin_limit_edit_focus=scope_darwin_edit,
+                    darwin_opening_sources=darwin_opening_sources,
                     required_edit_opening_read_rounds=opening_reads,
                     reasoning_tokens=generation["reasoning_tokens"] if generation is not None else 0,
                     compact_tool_annotations=(compact_tool_annotations_from_config(protocol)

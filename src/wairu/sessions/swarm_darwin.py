@@ -28,6 +28,7 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_darwin_live_sources import (
     LIVE_SOURCE_LIMITS,
     LIVE_SOURCE_RECEIPT,
+    OPENING_SOURCE_REVISIONS,
     WorktreeHistorySources,
     valid_live_source_receipt,
 )
@@ -2142,7 +2143,7 @@ async def run_darwin_worker(dispatcher, receipts):
         try:
             question, history, numbered_read = await asyncio.to_thread(
                 darwin_turn_history, worker, receipts.iteration, question, history_policy["max_bytes"],
-                max_turns=max_turns,
+                max_turns=max_turns, source_revisions=receipts.opened.get(OPENING_SOURCE_REVISIONS),
             )
         except ValueError as exc:
             raise UnsettledTurn("history_changed", str(exc)) from exc

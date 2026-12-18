@@ -231,11 +231,19 @@ def darwin_transcript_id(source_session: str, terminal_turn: str | None = None) 
     return str(uuid5(NAMESPACE_URL, key))
 
 
-def _follow_source_projection(messages, checkout, limits):
-    """Prepare a model-facing brief from the verified transcript and its mounted worktree."""
-    from wairu.sessions.handoff_summary import json_line
+def _archived_worktree_reads(messages, checkout):
+    for position, tool, pages in _transcript_reads(messages):
+        paths = {}
+        for _, page in pages:
+            if (isinstance(page, dict) and isinstance(raw := page.get("path"), str)
+                    and checkout.owns(path := Path(raw))):
+                paths[path] = None
+        if paths:
+            yield position, tool, paths
+
+
+def _snapshot_archived_sources(messages, checkout, limits):
     from wairu.sessions.summary_live_sources import LiveSourceChecks
-    from wairu.sessions.swarm_source_retirement import retire_native_read_payload
 
     def allowed(_tool, relative):
         path = checkout.root / relative
@@ -245,23 +253,27 @@ def _follow_source_projection(messages, checkout, limits):
             return False
 
     checks = LiveSourceChecks(checkout.root, limits, allowed)
+    for _, tool, paths in _archived_worktree_reads(messages, checkout):
+        for path in paths:
+            checks.revision(tool, path.relative_to(checkout.root).as_posix())
+    return {path: revision for path, revision in checks.revisions.items() if revision != "unavailable"}
+
+
+def _project_archived_sources(messages, checkout, revisions):
+    from wairu.sessions.handoff_summary import json_line
+    from wairu.sessions.swarm_source_retirement import retire_native_read_payload
+
     projected = list(messages)
-    changed = set()
-    for position, tool, pages in _transcript_reads(messages):
-        current = {}
-        for _, page in pages:
-            if isinstance(page, dict) and isinstance(raw_path := page.get("path"), str):
-                path = Path(raw_path)
-                if checkout.owns(path):
-                    relative = path.relative_to(checkout.root).as_posix()
-                    current[path] = (checks.revision(tool, relative), True)
-        if current:
-            index = position - 1
-            message = messages[index]
-            payload, retired = retire_native_read_payload(tool, json.loads(message.content), current, live_cursor=True)
-            if retired:
-                projected[index] = message.model_copy(update={"content": json_line(payload)})
-                changed.add(message.id)
+    changed = {}
+    for position, tool, paths in _archived_worktree_reads(messages, checkout):
+        current = {path: (revisions.get(path.relative_to(checkout.root).as_posix(), "unavailable"), True)
+                   for path in paths}
+        index = position - 1
+        message = messages[index]
+        payload, retired = retire_native_read_payload(tool, json.loads(message.content), current, live_cursor=True)
+        if retired:
+            projected[index] = message.model_copy(update={"content": json_line(payload)})
+            changed[message.id] = payload
     return projected, changed
 
 
@@ -281,7 +293,8 @@ async def darwin_follow_history(client, source, max_bytes, runtime=None, *, reca
     options = {"native_calls": True, "worker_evidence": True, "line_evidence": True, "alias_repeated_user_text": True}
     replaced = ()
     if checkout is not None and source_limits:
-        messages, replaced = await asyncio.to_thread(_follow_source_projection, messages, checkout, source_limits)
+        revisions = await asyncio.to_thread(_snapshot_archived_sources, messages, checkout, source_limits)
+        messages, replaced = await asyncio.to_thread(_project_archived_sources, messages, checkout, revisions)
     try:
         try:
             text, excerpts = await asyncio.to_thread(
@@ -312,53 +325,66 @@ def darwin_assignment(worker, question):
     return question
 
 
-def darwin_turn_history(worker, iteration, question, max_bytes, *, max_turns):
-    """Recover the original assignment and project a bounded window of settled turns."""
+def _settled_messages(worker, iteration, max_turns):
     from llmcore.models import Message
 
-    from wairu.sessions.coding_handoff import (
-        HandoffSizeExceeded,
-        _archive_extract,
-        _bounded_literal_extract,
-    )
-    from wairu.sessions.worktree_read_context import opening_worktree_read_evidence
-
-    question = darwin_assignment(worker, question)
-    start = max(0, iteration - max_turns)
     openings = []
-    rows, sources = _public_rows(worker, iteration, start=start, turn_openings=openings)
+    rows, sources = _public_rows(worker, iteration, start=max(0, iteration - max_turns), turn_openings=openings)
     # Each opening task already has a current slot. Use turn-local row numbers
     # so a retained observation keeps its ID as the window advances.
-    messages = [
+    return [
         Message.model_validate({**rows[index], "id": f"{source['id']}:{index - opening + 1}"})
         for source, opening, end in zip(sources, openings, [*openings[1:], len(rows)], strict=True)
         for index in range(opening + 1, end)
     ]
+
+
+def snapshot_darwin_turn_sources(worker, iteration, max_turns, limits):
+    """Capture worktree revisions once for a newly admitted Darwin iteration."""
+    return _snapshot_archived_sources(_settled_messages(worker, iteration, max_turns), worker.checkout, limits)
+
+
+def darwin_turn_history(worker, iteration, question, max_bytes, *, max_turns, source_revisions=None):
+    """Recover the original assignment and project a bounded window of settled turns."""
+    from wairu.sessions.coding_handoff import HandoffSizeExceeded, _archive_extract, _bounded_literal_extract
+    from wairu.sessions.worktree_read_context import opening_worktree_read_evidence
+
+    question = darwin_assignment(worker, question)
+    messages = _settled_messages(worker, iteration, max_turns)
     if not messages:
         return question, "", False
+    replaced = {}
+    if source_revisions is not None:
+        messages, replaced = _project_archived_sources(messages, worker.checkout, source_revisions)
     pages, excerpts, ranges = opening_worktree_read_evidence(
         worker.checkout, messages, messages, question, max_bytes // 2, batches=True,
     )
+    for source, reply in replaced.items():
+        if isinstance(results := reply.get("results"), list):
+            markers = [{"range": index, **page} for index, page in enumerate(results, 1) if isinstance(page, dict)
+                       and ("source_revision_superseded" in page or page.get("source_state") == "unavailable")]
+            ranges[source] = sorted([*ranges.get(source, ()), *markers], key=lambda page: page["range"])
     options = {
         "native_calls": True, "worker_evidence": True, "line_evidence": True, "alias_repeated_user_text": True,
         "worktree_read_pages": pages, "worktree_read_excerpts": excerpts, "worktree_read_ranges": ranges,
     }
     try:
-        history, retained = _bounded_literal_extract(messages, max_bytes, **options)
+        history, retained = _bounded_literal_extract(messages, max_bytes, exact_tool_feedback=replaced, **options)
     except HandoffSizeExceeded:
         try:
             history, retained = _archive_extract(
                 messages, max_bytes, prioritize_worktree_reads=True,
-                priority_sources=ranges if max_turns > 1 else (),
+                priority_sources=(*replaced, *ranges) if max_turns > 1 else replaced,
                 archive_notice="Earlier observations may be omitted from this continuation.", **options,
             )
         except HandoffSizeExceeded:
-            if iteration - start > 1:
-                return darwin_turn_history(worker, iteration, question, max_bytes, max_turns=1)
+            if min(iteration, max_turns) > 1:
+                return darwin_turn_history(worker, iteration, question, max_bytes, max_turns=1,
+                                           source_revisions=source_revisions)
             return question, "", False
     numbered_read = any("numbered_read" in quote or any("numbered_read" in item for item in quote.get("numbered_ranges", ()))
                         for quote in retained)
-    return question, history, numbered_read
+    return question, history, numbered_read and not replaced
 
 
 def _public_rows(worker, iterations, prefix=(), *, start=0, turn_openings=None):

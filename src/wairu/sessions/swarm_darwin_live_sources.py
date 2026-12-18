@@ -19,6 +19,7 @@ from wairu.sessions.worktree_read_context import native_numbered_pages
 
 LIVE_SOURCE_LIMITS = "live_source_limits"
 LIVE_SOURCE_RECEIPT = "darwin_live_source_revisions"
+OPENING_SOURCE_REVISIONS = "darwin_opening_source_revisions"
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 
 
@@ -57,6 +58,19 @@ def valid_live_source_receipt(turn, step, revisions, limits):
     paths = {path for _, path in _recorded_paths(turn, step)}
     return all(path in paths and isinstance(revision, str) and (revision == "missing" or _REVISION.fullmatch(revision))
                for path, revision in revisions.items())
+
+
+def valid_opening_source_revisions(turn, revisions):
+    worker = turn.worker
+    engine = worker.engine or {}
+    limits = engine.get(LIVE_SOURCE_LIMITS)
+    return (
+        turn.iteration > 0 and worker.checkout is not None and engine.get("turn_history") and limits
+        and isinstance(revisions, dict) and len(revisions) <= limits["paths"]
+        and all(valid_saved_text_source(path) and "\\" not in path and ":" not in path
+                and worker.checkout.owns(worker.checkout.root / path) and isinstance(revision, str)
+                and (revision == "missing" or _REVISION.fullmatch(revision)) for path, revision in revisions.items())
+    )
 
 
 class WorktreeHistorySources:

@@ -44,6 +44,7 @@ from wairu.sessions.signals import worker_escalation
 from wairu.sessions.spending import BudgetDispatchPaused, BudgetLedger, budget_denial, format_budget_denial, valid_budget_denial
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch, dispatch_hold_in
 from wairu.sessions.swarm_darwin import member_engine, project_phase, validate_batch_event, validate_darwin_close
+from wairu.sessions.swarm_darwin_live_sources import OPENING_SOURCE_REVISIONS, valid_opening_source_revisions
 from wairu.sessions.swarm_inbox import (
     QueuedInstructionWithdrawn,
     _cross_peer_fields,
@@ -653,6 +654,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 or not (self.worker.engine or {}).get("scope_limit_continuation")
             ):
                 raise ValueError("Darwin edit focus requires an admitted continuation scope")
+            if OPENING_SOURCE_REVISIONS in body and not valid_opening_source_revisions(self, body[OPENING_SOURCE_REVISIONS]):
+                raise ValueError("Invalid settled Darwin source revisions in the worker opening")
             if "checked_draft_summary_retry" in body and (
                 body["checked_draft_summary_retry"] is not True or not self.can_retry_checked_summary()
                 or body.get("record_buffered_finish_reason") is not True
@@ -1370,7 +1373,7 @@ class RecordedWorkerTurn(CodingReceipts):
                    retry_argument_at_boundary=False, focused_anchor_read_retry=True, focused_revision_read_retry=True,
                    focused_batch_anchor_read_retry=True,
                    focused_batch_revision_read_retry=True,
-                   required_edit_opening_read_rounds=None, darwin_limit_edit_focus=False,
+                   required_edit_opening_read_rounds=None, darwin_limit_edit_focus=False, darwin_opening_sources=None,
                    feedback_assignment_bytes=0, feedback_guidance_after_bytes=0,
                    compact_tool_annotations=None, require_guarded_opening_input=False,
                    require_guarded_feedback_input=False, retain_delivered_worker_steering=False,
@@ -1482,6 +1485,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 ),
             } if self.worker.engine is None else {}),
             **({"darwin_limit_edit_focus": True} if darwin_limit_edit_focus else {}),
+            **({OPENING_SOURCE_REVISIONS: darwin_opening_sources} if darwin_opening_sources is not None else {}),
             **({"darwin_continuation_admitted": True} if (
                 can_continue and self.worker.checkout is not None and (self.worker.engine or {}).get("continue_after_limit")
             ) else {}),
