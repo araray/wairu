@@ -1519,6 +1519,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     "node_tap-inconsistent": ("# fail 1", "Node TAP"),
                     "cargo-inconsistent": ("test result: FAILED.", "Cargo"),
                     "go_test-inconsistent": ("0.004s", "Go test"),
+                    "go_json-inconsistent": ('"Action":"fail"', "Go test"),
                     "vitest-inconsistent": ("Tests  1 failed (1)", "Vitest"),
                     "unittest-inconsistent": ("Ran 1 test", "Python unittest"),
                 }
@@ -1529,10 +1530,12 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                         assert f"The retained {runner} output reports unsuccessful tests." in last.content
                         scope = "package summary" if runner == "Go test" else "summary"
                         channel = "stderr" if runner == "Python unittest" else "stdout"
-                        passed = "" if runner == "Python unittest" else " · 0 passed"
-                        assert f"{runner} {scope} in {channel} · 1 total{passed} · 1 failed" in last.content
+                        total, passed = ((2, " · 1 passed") if finish_case == "go_json-inconsistent"
+                                         else (1, "" if runner == "Python unittest" else " · 0 passed"))
+                        assert f"{runner} {scope} in {channel} · {total} total{passed} · 1 failed" in last.content
                     assert f"{runner} reported failures with shell exit 0" in context[-1].content
-                    return {"message": {"role": "assistant", "content": "The required check remains incomplete."}}
+                    text = "All tests passed." if finish_case == "go_json-inconsistent" else "The required check remains incomplete."
+                    return {"message": {"role": "assistant", "content": text}}
                 if finish_case == "superseded":
                     if any("approved edits were unconfirmed" in (row.content or "") for row in context):
                         append_line("superseded-feedback", "unconfirmed approved edits")
@@ -4127,6 +4130,7 @@ def test_ordinary_shell_test_feedback_survives_resume(workspace, case):
     ("ctest", "full"), ("node_tap", "full"), ("legacy-ctest", "full"),
     ("ctest", "direct"), ("ctest", "supervised"), ("node_tap", "supervised"),
     ("cargo", "direct"), ("go_test", "supervised"),
+    ("go_json", "direct"), ("go_json", "supervised"), ("go_json", "full"),
     ("vitest", "direct"), ("vitest", "supervised"), ("unittest", "direct"), ("unittest", "supervised"),
 ])
 def test_required_check_keeps_native_test_failures_after_process_loss(workspace, runner, preview):
@@ -4174,6 +4178,11 @@ def test_required_check_keeps_native_test_failures_after_process_loss(workspace,
         )
         argv = [sys.executable, "-B", "-m", "unittest", "unittest_fixture"]
         failing_exit = 1
+    elif runner == "go_json":
+        terminal_output = (
+            '{"Action":"fail","Package":"example.org/fixture/broken","Elapsed":0.004}\n'
+            '{"Action":"pass","Package":"example.org/fixture/valid","Elapsed":0.004}'
+        )
     else:
         terminal_output = "FAIL\texample.org/fixture\t0.004s\nFAIL"
     with (workspace / "verify.py").open("a") as script:
@@ -4188,6 +4197,7 @@ def test_required_check_keeps_native_test_failures_after_process_loss(workspace,
         if preview == "direct":
             profile.write("supervise_required_check=false\n")
     clipped = preview != "full"
+    label = "go_test" if runner == "go_json" else runner
     channel = "stderr" if runner == "unittest" else "stdout"
     finish = "legacy-conflict" if legacy else f"{runner}-inconsistent"
     (workspace / "finish-after-check").write_text(finish + ("-clipped" if clipped else ""))
@@ -4201,15 +4211,15 @@ def test_required_check_keeps_native_test_failures_after_process_loss(workspace,
     check = turn.status()["required_check"]
     assert check["exit_code"] == 0
     assert check["status"] == ("passed" if legacy else "inconsistent")
-    assert check.get("test_summary_conflicts") == (None if legacy else [runner])
+    assert check.get("test_summary_conflicts") == (None if legacy else [label])
     if clipped:
         assert check["output_tail_lines"] == 1
         saved = next(row["result"] for row in turn.results.values() if row["result"]["tool_name"] == "run_command")
         payload = saved["result"]
         assert ("job_id" in payload) == (preview == "supervised")
-        assert payload["captured_test_counts"][runner][channel]["failed"] == 1
+        assert payload["captured_test_counts"][label][channel]["failed"] == 1
         assert not any(text in payload["stdout"] for text in (
-            "tests failed out of", "# fail ", "test result:", "0.004s", "Tests  1 failed", "Ran 1 test",
+            "tests failed out of", "# fail ", "test result:", "0.004s", "Tests  1 failed", "Ran 1 test", '"Action":"fail"',
         ))
         for record in saved["output_artifacts"].values():
             (turn.output_directory / f"{record['artifact_id']}.bin").unlink()
@@ -4230,8 +4240,8 @@ def test_required_check_keeps_native_test_failures_after_process_loss(workspace,
     summary = report_trial(trial, workspace, summary=True)
     [observed] = summary["test_output"]
     assert observed["result_sequence"] == check["result_sequence"] and observed["exit_code"] == 0
-    assert observed[runner]["shell_exit_conflict"]
-    assert observed[runner]["streams"][channel]["failed"] == 1
+    assert observed[label]["shell_exit_conflict"]
+    assert observed[label]["streams"][channel]["failed"] == 1
 
 
 @pytest.mark.parametrize("case", ["wrong", "denied", "already-passed"])

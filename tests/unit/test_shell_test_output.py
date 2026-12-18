@@ -33,6 +33,13 @@ TAP = """\
 
 CARGO = "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
 GO = "ok  \texample.org/project/lib\t(cached)\nFAIL\texample.org/project/cmd\t0.004s\nFAIL"
+GO_JSON = "\n".join((
+    '{"Action":"build-fail","ImportPath":"example.org/project/cmd"}',
+    '{"Action":"fail","Package":"example.org/project/cmd","Elapsed":0,"FailedBuild":"example.org/project/cmd"}',
+    '{"Action":"skip","Package":"example.org/project/empty","Elapsed":0}',
+    '{"Action":"pass","Package":"example.org/project/lib","Test":"TestQuote","Elapsed":0}',
+    '{"Action":"pass","Package":"example.org/project/lib","Elapsed":0.004}',
+))
 VITEST = """\
  Test Files  1 failed (1)
       Tests  1 failed | 1 passed (2)
@@ -175,6 +182,35 @@ def test_new_runners_survive_a_clipped_preview_and_can_be_excluded_on_replay(run
     assert observed_test_output("run_command", result)["test_output"][runner]["shell_exit_conflict"]
     assert not observed_test_output("run_command", result, test_policy=ShellTestPolicy.STANDARD)
     assert annotate_shell_test_result(payload, test_policy=ShellTestPolicy.STANDARD) is payload
+
+
+@pytest.mark.parametrize("clipped", [False, True])
+def test_go_json_capture_preserves_package_failures_and_shell_exit(clipped):
+    raw = GO_JSON.splitlines()[-1] if clipped else GO_JSON
+    result = shell(raw)
+    assert observed_test_output("run_command", result) == {}
+    payload = retain_test_observations(
+        result["result"], {"stdout": GO_JSON} if clipped else {}, test_policy=ShellTestPolicy.GO_CARGO,
+    )
+    counts = {"total": 3, "passed": 1, "failed": 1, "skipped": 1}
+    assert payload["captured_test_counts"] == {"go_test": {"stdout": counts}}
+    assert valid_captured_test_counts(payload["captured_test_counts"])
+    annotated = annotate_shell_test_result(payload, arguments={"command": "go test -json ./... | tail -n 8"})
+    assert annotated["returncode"] == 0 and annotated["test_summary_conflicts"] == ["go_test"]
+    assert annotated["test_retry_arguments"] == {"command": "go test -json ./...", "output_tail_lines": 8}
+
+
+@pytest.mark.parametrize("text", [
+    '{"Action":"fail","Package":"example.org/project","Test":"TestQuote","Elapsed":0.001}',
+    '{"Action":"fail","Package":"example.org/project","Elapsed":true}',
+    '{"Action":"fail","Package":"example.org/project","Elapsed":-1}',
+    '{"Action":"fail","Package":"example.org/project"}',
+    GO_JSON + "\nThe next verifier has started.",
+    GO_JSON + "\n" + GO_JSON.splitlines()[-1],
+])
+def test_go_json_capture_excludes_nonterminal_or_ambiguous_results(text):
+    payload = shell(text)["result"]
+    assert retain_test_observations(payload, {}, test_policy=ShellTestPolicy.GO_CARGO) is payload
 
 
 @pytest.mark.parametrize("runner,output,label", [
