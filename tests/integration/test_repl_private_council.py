@@ -114,6 +114,8 @@ main()
                 assert request["review_arguments"]["question"] == question
             assert len(provider.requests) == 1 and not journal.streams(str(workspace), "council")
             peer.send(b"/allow 1\r" if approve else b"/deny 1 Keep this change local\r")
+            if approve:
+                peer.terminal("agent_council · running".encode())
             peer.terminal(b"RECOVERED_COUNCIL_RESULT" if approve else b"RECOVERED_COUNCIL_DENIAL")
             peer.terminal(b"tokens: in")
 

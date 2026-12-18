@@ -8498,8 +8498,13 @@ class ToolDispatcher:
             if state == "unopened" and not outcome["success"]:
                 return outcome
         elif state == "unopened" and launch is not None:
-            await _run_tool_invocation(lambda: launch(receipts, effect), call["name"])
-            state, payload = await observe()
+            name, arguments = call["name"], call["arguments"]
+            await self._emit_tool_activity(name, arguments, "start")
+            try:
+                await _run_tool_invocation(lambda: launch(receipts, effect), name)
+                state, payload = await observe()
+            finally:
+                await self._emit_tool_activity(name, arguments, "success" if state == "delivered" else "error")
         if state == "delivered":
             return {"success": True, "result": payload}
         if state == "withheld":
