@@ -8068,7 +8068,6 @@ class ToolDispatcher:
               and call["name"] in {"todo_read", "todo_write"}
               and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ())):
             from wairu.sessions.session_tasks import TASK_READ, TASK_WRITE, record_task_call
-            from wairu.sessions.turn_cancellation import CancellationQueued
 
             expected = TASK_READ if call["name"] == TASK_READ.name else TASK_WRITE
             if source is not None or definition is not expected:
