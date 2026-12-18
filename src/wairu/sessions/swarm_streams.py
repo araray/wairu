@@ -447,6 +447,7 @@ class RecordedWorkerTurn(CodingReceipts):
         self._peer_inputs: dict[int, dict] = {}
         self.checked_summary: tuple[int, dict] | None = None
         self.darwin_context_rejection: dict | None = None
+        self.darwin_live_source_revisions: dict[int, dict[str, str]] = {}
         self.darwin_pool_input_refusals: dict[tuple[str, str], dict] = {}
 
     @property
@@ -502,6 +503,7 @@ class RecordedWorkerTurn(CodingReceipts):
             if any(key in body for key in ("darwin_input", "darwin_reply", "darwin_edit_evidence",
                                            "darwin_read_group", "darwin_context", "darwin_repair_of", "darwin_proposal_issue",
                                            "darwin_revision_context", "darwin_tool_limit", "darwin_read_redirect",
+                                           "darwin_live_source_revisions",
                                            "darwin_redirect_context", "darwin_edit_correction_source",
                                            "darwin_reserved_edit_tools",
                                            "darwin_steered_prompt_sha256", "darwin_spend_available")):

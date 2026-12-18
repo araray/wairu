@@ -671,6 +671,9 @@ preserve_original_assignment = true  # Keep the task when automatic turn history
 recall_source_reads = false  # Let a Darwin worker reopen exact earlier numbered reads in its assignment.
 observe_source_reads = false  # Retain confirmed worktree read receipts for Council evidence.
 retire_stale_tool_sources = true  # Require hosted history projection for new Darwin workers.
+# Cap each live worktree check for new Darwin writers. Zero disables live checks.
+# source_live_max_bytes = 8388608
+# source_live_max_paths = 64
 continue_after_limit = true  # Let a writer continue after a reported inner limit while a Swarm turn remains.
 scope_limit_continuation = true  # With owned numbered source, offer editors on the first decision after the limit.
 show_tool_budget = true  # Include the remaining allowances in each native tool decision.

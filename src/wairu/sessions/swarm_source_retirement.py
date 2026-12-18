@@ -199,6 +199,8 @@ def _retired_page(page, current, live_cursor):
         revision, _ = current[Path(path)]
         if isinstance(revision, str) and _REVISION.fullmatch(revision):
             marker["read_current"] = {"path": path, "expected_revision": revision}
+        elif revision == "missing":
+            marker.update(path=path, source_state="missing")
     return marker
 
 

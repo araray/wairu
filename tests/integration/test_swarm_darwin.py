@@ -1654,7 +1654,8 @@ main()
 """
 
 
-@pytest.mark.parametrize("mode", ["direct", "observed", "resume-before-report", "inherited-history"])
+@pytest.mark.parametrize("mode", ["direct", "observed", "resume-before-report", "inherited-history",
+                                  "external-after-delivery", "external-pinned-retry"])
 def test_darwin_retires_superseded_native_source_in_the_next_phase(tmp_path, mode):
     import wairu
 
@@ -1668,6 +1669,9 @@ def test_darwin_retires_superseded_native_source_in_the_next_phase(tmp_path, mod
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "base")
     inherited = mode == "inherited-history"
+    external = mode.startswith("external-")
+    pinned_retry = mode == "external-pinned-retry"
+    latest = "latest external source value"
     repair_phase = 5 if inherited else 3
 
     class Writer:
@@ -1689,11 +1693,22 @@ def test_darwin_retires_superseded_native_source_in_the_next_phase(tmp_path, mod
                 return "Final Answer: Read both files. The edit is still pending."
             if phase == repair_phase:
                 assert "1|" + old in text and "1|" + other in text
+                if external:
+                    return "neighbour", "read_file_lines", {"path": "neighbour.txt", "offset": 1, "limit": 1}
                 return "repair", "patch_file", {"path": "source.txt", "old_string": old, "new_string": new,
                                                "expected_revision": byte_revision((old + "\n").encode())}
+            if pinned_retry and phase == repair_phase + 2:
+                assert "1|" + latest in text and "1|" + old not in text
+                return "Final Answer: Checked the latest source. GOAL_COMPLETE"
             assert phase == repair_phase + 1 and "source_revision_superseded" in text, "Darwin kept the old numbered source after the edit"
             assert "1|" + old not in text and "1|" + other in text
             assert byte_revision((new + "\n").encode()) in text
+            if external:
+                assert "read_current" in text
+                if pinned_retry:
+                    assert byte_revision((latest + "\n").encode()) not in text
+                    return "fresh-read", "read_file_lines", {"path": "source.txt", "offset": 1, "limit": 1}
+                return "Final Answer: Checked the current source and kept the neighbouring file. GOAL_COMPLETE"
             return "Final Answer: Updated the assigned source and kept the neighbouring file. GOAL_COMPLETE"
 
     cli = Path(sys.executable).with_name("wairu")
@@ -1722,8 +1737,10 @@ def test_darwin_retires_superseded_native_source_in_the_next_phase(tmp_path, mod
         assignment = run("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt", "--owns", "neighbour.txt")
         launch = ("swarm", "run", "--task", "Replace the assigned source value and retain its neighbour.",
                   "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
-                  "--member-engine", "1=darwin", "--require-edit", "1")
-        if mode == "resume-before-report":
+                  "--member-engine", "1=darwin")
+        if not external:
+            launch += ("--require-edit", "1")
+        if mode == "resume-before-report" or external:
             cutoff = """
 import os
 from wairu.cli.main import main
@@ -1732,23 +1749,36 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 original = RecordedWorkerTurn.add
 async def add(self, kind, key, **body):
     await original(self, kind, key, **body)
-    if kind == 'attempt.started' and body['step'] == 3:
+    if (kind, body.get('step')) == CUT:
         os._exit(74)
 
 RecordedWorkerTurn.add = add
 main()
 """
+            cutoff = f"CUT = {('tool.result', 2) if external else ('attempt.started', 3)!r}\n" + cutoff
             code, expired, output, error = fixture.invoke(sys.executable, ["-B", "-c", cutoff, *flags[:2], *launch], env, origin, 75)
             assert code == 74 and not expired and len(writer.requests) == 3, (output.decode(), error.decode(), writer.failures)
+            if external:
+                assert (checkout / "source.txt").read_text() == old + "\n"
+                (checkout / "source.txt").write_text(new + "\n")
             assert (checkout / "source.txt").read_text() == new + "\n"
             config.write_text(config.read_text().replace("retire_stale_tool_sources=true", "retire_stale_tool_sources=false"))
             [interrupted] = run("swarm", "list")
-            batch = run("swarm", "resume", interrupted["id"], "--generation", "1", "--member", "1", "--retry-unknown")
+            retry = ("swarm", "resume", interrupted["id"], "--generation", "1", "--member", "1", "--retry-unknown")
+            if pinned_retry:
+                stop_after_pin = "CUT = ('attempt.started', 3)\n" + cutoff.split("\n", 1)[1]
+                code, expired, output, error = fixture.invoke(
+                    sys.executable, ["-B", "-c", stop_after_pin, *flags[:2], *retry], env, origin, 75,
+                )
+                assert code == 74 and not expired and len(writer.requests) == 3, (output, error, writer.failures)
+                (checkout / "source.txt").write_text(latest + "\n")
+                retry = ("swarm", "resume", interrupted["id"], "--generation", "2", "--member", "1", "--retry-unknown")
+            batch = run(*retry)
         else:
             batch = run(*launch)
         [member] = batch["members"]
-        assert member["state"] == "completed" and len(writer.requests) == repair_phase + 1
-        assert (checkout / "source.txt").read_text() == new + "\n"
+        assert member["state"] == "completed" and len(writer.requests) == repair_phase + 1 + int(pinned_retry)
+        assert (checkout / "source.txt").read_text() == (latest if pinned_retry else new) + "\n"
         assert (checkout / "neighbour.txt").read_text() == other + "\n"
         assert (origin / "source.txt").read_text() == old + "\n"
 

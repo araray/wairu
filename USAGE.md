@@ -12010,6 +12010,14 @@ turns or set `turn_history_bytes` to change the shared 16 KiB allowance.
 A byte allowance of `0` disables the projection. A resumed worker keeps
 the settings it started with.
 
+Before a new Darwin worker decision, Wairu checks previously delivered
+numbered reads against the admitted worktree. Changed files get
+revision-checked reread cursors, and removed files get missing markers.
+When you explicitly retry an admitted request, Wairu uses its recorded
+source revisions to rebuild the input. In `[wairu.swarm_darwin]`,
+`source_live_max_bytes` and `source_live_max_paths` bound each check.
+Either value can be zero to disable live checks on new workers.
+
 When Darwin confirms an inner limit, Wairu can continue unfinished work
 within the remaining Swarm turns. A report that needs an operator decision
 still stops the worker. If the original checkout is unchanged and the

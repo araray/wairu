@@ -21,8 +21,15 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.context_retry_evidence import record_context_rejection
 from wairu.sessions.journal import contract_bytes, contract_digest
 from wairu.sessions.spending import format_usd, valid_managed_charge_fields
+from wairu.sessions.summary_live_sources import live_limits, valid_live_limits
 from wairu.sessions.swarm_retry import WORKER_BUDGET_WAIT
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
+from wairu.sessions.swarm_darwin_live_sources import (
+    LIVE_SOURCE_LIMITS,
+    LIVE_SOURCE_RECEIPT,
+    WorktreeHistorySources,
+    valid_live_source_receipt,
+)
 from wairu.sessions.swarm_edit_evidence import post_edit_evidence, render_edit_evidence
 from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn
 from wairu.sessions.swarm_read_archive import READ_WORKER_HISTORY
@@ -65,7 +72,7 @@ _DESCRIPTOR_OPTIONS = (
     "max_proposal_repairs",
     "compact_observation_actions", "finalize_on_tool_limit", "allow_host_handoff",
     "retry_history_iterations",
-    "project_history_results", "project_history_context",
+    "project_history_results", "project_history_context", "prepare_history_results",
 )
 _LIMITS = ("max_iterations", "max_model_attempts", "max_tool_attempts")
 _ENGINE_ARGS = ("descriptor", "planning_mode", *_LIMITS)
@@ -152,6 +159,7 @@ def read_darwin_binding(binding):
         "edit_correction_evidence", "scope_reserved_edit_decisions", "max_draft_repair_turns", "show_spend_availability",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "workflow_reader", "observe_source_reads", "recall_source_reads", "preserve_original_assignment",
+        LIVE_SOURCE_LIMITS,
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -175,6 +183,12 @@ def read_darwin_binding(binding):
         ))
         or ("project_history_results" in descriptor and descriptor["project_history_results"] is not True)
         or ("project_history_context" in descriptor and descriptor["project_history_context"] is not True)
+        or (LIVE_SOURCE_LIMITS in binding) != ("prepare_history_results" in descriptor)
+        or (LIVE_SOURCE_LIMITS in binding and (
+            not valid_live_limits(binding[LIVE_SOURCE_LIMITS])
+            or descriptor.get("prepare_history_results") is not True
+            or descriptor.get("project_history_results") is not True
+        ))
         or ("history_limits" in descriptor and (
             not descriptor["history_limits"] or not _valid_history_limits(descriptor["history_limits"])
             or ("retry_excerpt_chars" in descriptor["history_limits"] and not descriptor.get("retry_history_iterations"))
@@ -352,10 +366,15 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     retire_history = config.get("retire_stale_tool_sources", history_supported)
     if type(retire_history) is not bool:
         raise ValueError("Set wairu.swarm_darwin.retire_stale_tool_sources to true or false")
+    scope_limits = None
     if retire_history:
         if not history_supported:
             raise ValueError("[wairu.swarm_darwin].retire_stale_tool_sources requires llmcore with hosted history projection")
         policy.update(project_history_results=True, project_history_context=True)
+        if "prepare_history_results" in inspect.signature(describe).parameters:
+            scope_limits = live_limits(config, scope="source", section="wairu.swarm_darwin")
+            if scope_limits:
+                policy["prepare_history_results"] = True
     batch_limit = config.get("max_calls_per_reply", 1)
     if type(batch_limit) is not int or batch_limit < 1:
         raise ValueError("Set wairu.swarm_darwin.max_calls_per_reply to a positive integer")
@@ -514,6 +533,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
     return read_darwin_binding({
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
+        **({LIVE_SOURCE_LIMITS: scope_limits} if scope_limits else {}),
         **({"recall_source_reads": True} if recall_source_reads else {}),
         **({"preserve_original_assignment": True} if preserve_assignment else {}),
         **({"observe_source_reads": True} if observe_reads else {}),
@@ -753,7 +773,7 @@ def _native_read_results(receipts, step):
             yield source, results
 
 
-def _history_source_projectors(receipts, archives):
+def _history_source_projectors(receipts, archives, live_sources=None):
     from wairu.sessions.handoff_summary import json_line
     from wairu.sessions.swarm_source_retirement import (
         coding_source_revisions,
@@ -763,13 +783,20 @@ def _history_source_projectors(receipts, archives):
 
     prepared_step = None
     current, observed, projections = {}, None, {}
+    saved_live = None
 
     def refresh(ordinal):
-        nonlocal prepared_step, current, observed, projections
+        nonlocal prepared_step, current, observed, projections, saved_live
         step = ordinal - 1
-        if step != prepared_step:
+        revisions = live_sources.revisions(step) if live_sources is not None else None
+        if step != prepared_step or revisions != saved_live:
             prepared_step = step
+            saved_live = revisions
             current = coding_source_revisions(receipts, step)
+            if live_sources is not None:
+                # These revisions are backed by the phase receipt, separate from native edit results.
+                current.update({live_sources.root / path: (revision, True)
+                                for path, revision in revisions.items()})
             observed = None
             projections = {}
         return step
@@ -795,7 +822,7 @@ def _history_source_projectors(receipts, archives):
                 return None
         if not isinstance(payload, dict):
             return None
-        projected, retired = retire_native_read_payload(tool, payload, current)
+        projected, retired = retire_native_read_payload(tool, payload, current, live_cursor=live_sources is not None)
         return json_line(projected) if retired else None
 
     def project_context(ordinal, field, text):
@@ -1092,6 +1119,11 @@ def project_phase(receipts, kind, body, sequence=None):
         raise ValueError("Darwin phase does not match its recorded worker turn")
     if kind == "attempt.started":
         completion = body.get("completion", {})
+        limits = binding.get(LIVE_SOURCE_LIMITS)
+        if bool(limits) != (LIVE_SOURCE_RECEIPT in body) or (
+            limits and not valid_live_source_receipt(receipts, step, body[LIVE_SOURCE_RECEIPT], limits)
+        ):
+            raise ValueError("Darwin phase has invalid worktree source revisions")
         guarded = receipts.worker.guarded
         retry = receipts.pending_provider_retry
         session = _phase_session(receipts.id, step)
@@ -1205,6 +1237,8 @@ def project_phase(receipts, kind, body, sequence=None):
             if retry is None or retry.get("source") != "spend_ledger":
                 receipts.darwin_pool_input_refusals.clear()
             receipts.provider_attempt = {**body, "sequence": sequence}
+            if limits:
+                receipts.darwin_live_source_revisions[step] = body[LIVE_SOURCE_RECEIPT]
             receipts.pending_provider_retry = None
             if steering:
                 receipts._step_inputs[step] = input_binding
@@ -1251,6 +1285,7 @@ def project_phase(receipts, kind, body, sequence=None):
             "darwin_edit_correction_source", "darwin_reserved_edit_tools", "darwin_redirect_context",
             "darwin_budget", "darwin_spend_available", "guarded_input",
             "darwin_steered_prompt_sha256",
+            LIVE_SOURCE_RECEIPT,
         ))
         or phase_identity(phase) != identity or body["attempt_sequence"] != prior["sequence"]
         or body["text"] != phase.text or body["calls"] != proposals
@@ -1702,6 +1737,13 @@ async def run_darwin_worker(dispatcher, receipts):
     if (scope_limit or (scope_edits and binding.get("apply_edit_tool_reserve"))) and not names & _WRITE_TOOLS:
         raise UnsettledTurn("tool_denied", "The required Darwin edit has no authorized editor")
     hooks = dispatcher._hooks
+    live_sources = None
+    if limits := binding.get(LIVE_SOURCE_LIMITS):
+        live_readers = (
+            td for td, source in entries if source is None and td.name in names
+            and not (hooks and (hooks.has_pre_tool or hooks.has_post_tool))
+        )
+        live_sources = WorktreeHistorySources(receipts, limits, live_readers)
     redirect_readers = {}
     if binding.get("read_redirect") and not (hooks and (hooks.has_pre_tool or hooks.has_post_tool)):
         redirect_readers = {
@@ -1871,6 +1913,7 @@ async def run_darwin_worker(dispatcher, receipts):
                         "attempt.started", f"{step}-after-{retry['sequence']}" if retry else str(step),
                         step=step, darwin_input=identity, completion=completion,
                         darwin_context=_phase_context(phase_input, request.tools),
+                        **({LIVE_SOURCE_RECEIPT: live_sources.revisions(step)} if live_sources is not None else {}),
                         **({"observe_results": reads} if observe_reads else {}),
                         **({"darwin_repair_of": repair_of} if repair_of is not None else {}),
                         **({"darwin_edit_evidence": evidence} if evidence else {}),
@@ -2114,9 +2157,10 @@ async def run_darwin_worker(dispatcher, receipts):
             question += archive
         archives.append(archive)
     provider, model = ("pool", route.name) if isinstance(route, CodingPool) else (route.instance or route.provider, route.model)
-    project_result, project_context = _history_source_projectors(receipts, archives)
+    project_result, project_context = _history_source_projectors(receipts, archives, live_sources)
     project_results = policy.pop("project_history_results", False)
     project_archives = policy.pop("project_history_context", False)
+    policy.pop("prepare_history_results", None)
     result = await dispatcher._llmcore.run_hosted_tool_engine(
         "darwin", **{key: binding[key] for key in _ENGINE_ARGS}, run_id=receipts.id, question=question,
         context=context, provider=provider, model=model,
@@ -2125,6 +2169,7 @@ async def run_darwin_worker(dispatcher, receipts):
         **({"request_handoff": request_handoff} if descriptor.get("allow_host_handoff") else {}), **policy,
         **({"project_history_result": project_result} if project_results else {}),
         **({"project_history_context": project_context} if project_archives else {}),
+        **({"prepare_history_results": live_sources.prepare} if live_sources is not None else {}),
     )
     if local_failure is not None:
         raise local_failure
