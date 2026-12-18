@@ -161,10 +161,16 @@ async def test_unopened_council_resume_checks_ownership_and_refuses_prior_spendi
     assert pending.call.resumed_parent_at == parent.tail and pending.launch == launch
     assert pending.question == REQUEST["question"] and pending.options == tuple(REQUEST["options"])
     child = JournalWriter(journal, workspace, f"session/{parent.parent}", "council", effect["child"])
+    opening = {"preset": preset, "roster_preview": {"sha256": admission.roster_sha256}}
+    with journal.transaction() as db:
+        for changed in ({**opening, "preset": {"sha256": "f" * 64}},
+                        {**opening, "roster_preview": {"sha256": "f" * 64}}):
+            with pytest.raises(ValueError, match="preset or roster differs"):
+                pending.call.require_opening(db, child, budget, opening=changed)
     quote = SpendQuote("fixture", "text", "price", 10, 5, 2, 3, "direct")
     ledger.reserve(budget, "council/unrelated/round/1/seat/reviewer", "unrelated", quote, dispatch=True)
     with journal.transaction() as db:
-        pending.call.require_opening(db, child, budget)
+        pending.call.require_opening(db, child, budget, opening=opening)
     ledger.reserve(budget, f"council/{child.id}/round/1/seat/reviewer", "original", quote, dispatch=True)
     with pytest.raises(ValueError, match="already has spending receipts"):
         await child.record("open", "council.opened", {},

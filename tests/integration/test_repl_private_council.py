@@ -2,6 +2,8 @@
 
 import json
 import sys
+import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -10,13 +12,15 @@ import wairu
 from benchmarks import replacement as fixture
 from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.council_presets import forget_council_preset, save_council_preset
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 
 
 @pytest.mark.parametrize(("approve", "legacy", "edit_preset"), [
-    (False, False, False), (True, False, False), (True, True, False), (True, False, True),
-], ids=["deny", "allow", "legacy-allow", "edited-preset"])
+    (False, False, None), (True, False, None), (True, True, None),
+    (True, False, "profile"), (True, False, "saved"),
+], ids=["deny", "allow", "legacy-allow", "edited-preset", "live-edited-preset"])
 def test_cold_lite_terminal_reopens_private_council_approval(tmp_path, monkeypatch, approve, legacy, edit_preset):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -48,7 +52,7 @@ def test_cold_lite_terminal_reopens_private_council_approval(tmp_path, monkeypat
             return "CURRENT_COUNCIL_VERIFIED"
         if feedback := fixture.native_feedback(messages, "journal-advice"):
             parent_feedback.append(feedback[-1][1])
-            if "No live Council consultation" in parent_feedback[-1]:
+            if "No live Council consultation" in parent_feedback[-1] or "failed while executing" in parent_feedback[-1]:
                 return "LOST_COUNCIL_APPROVAL"
             if approve:
                 assert "Use atomic commits." in parent_feedback[-1]
@@ -73,9 +77,23 @@ def test_cold_lite_terminal_reopens_private_council_approval(tmp_path, monkeypat
             }))
         with profile.open("a") as stream:
             stream.write(f'\n[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
-                         '\n[wairu.council]\nmax_output_tokens=256\n'
-                         '\n[wairu.council.presets.recovery]\nrevision=1\nmax_rounds=1\norder="fixed"\n'
-                         f'seats=["analyst=deepseek:{seats[0]}","auditor=deepseek:{seats[1]}"]\n')
+                         '\n[wairu.council]\nmax_output_tokens=256\n')
+            if edit_preset != "saved":
+                stream.write('\n[wairu.council.presets.recovery]\nrevision=1\nmax_rounds=1\norder="fixed"\n'
+                             f'seats=["analyst=deepseek:{seats[0]}","auditor=deepseek:{seats[1]}"]\n')
+
+        def write_saved_preset(revision, auditor):
+            with monkeypatch.context() as environment:
+                environment.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
+                if revision > 1:
+                    forget_council_preset(profile, "recovery")
+                save_council_preset(profile, "recovery", {
+                    "revision": revision, "max_rounds": 1, "order": "fixed",
+                    "seats": [f"analyst=deepseek:{seats[0]}", f"auditor=deepseek:{auditor}"],
+                })
+
+        if edit_preset == "saved":
+            write_saved_preset(1, seats[1])
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         budget = BudgetLedger(journal, str(workspace)).create(1_000_000, 256)
         entry = [str(Path(sys.executable).with_name("wairu"))]
@@ -114,43 +132,46 @@ main()
 """]
             return Peer([*launch, *command, *args], env, workspace, 95, tmp_path / f"{label}.log")
 
-        with tty("original", "--session", "owner", "--record-turns") as peer:
+        with ExitStack() as terminals:
+            peer = terminals.enter_context(tty("original", "--session", "owner", "--record-turns"))
             peer.terminal(b"Enter sends")
             peer.send(f"/council tool on recovery --budget {budget}\r".encode())
             peer.terminal(b"Private Council tool enabled")
             peer.send((prompt + "\r").encode())
             peer.terminal(b"/allow 1")
-            peer.kill()
-        [stream] = journal.streams(str(workspace), "coding")
-        turn = CodingReceipts(journal, str(workspace), stream["id"], parent="owner")
-        turn.load()
-        [request] = list(turn.pending_approval_requests())
-        assert request["tool"] == "agent_council" and not turn.effects
-        assert not journal.streams(str(workspace), "council") and len(provider.requests) == 1
+            [stream] = journal.streams(str(workspace), "coding")
+            turn = CodingReceipts(journal, str(workspace), stream["id"], parent="owner")
+            turn.load()
+            [request] = list(turn.pending_approval_requests())
+            assert request["tool"] == "agent_council" and not turn.effects
 
-        if edit_preset:
-            edited = profile.read_text().replace("revision=1", "revision=2").replace(seats[1], replacement)
-            profile.write_text(edited.replace("max_output_tokens=256", "max_output_tokens=257"))
-            with tty("changed-policy", "--resume-turn", turn.id) as peer:
-                assert peer.terminal(b"contract_changed", b"/allow 1") == b"contract_changed"
-            assert len(provider.requests) == 1 and not journal.streams(str(workspace), "council")
-            profile.write_text(edited)
-
-        with tty("reopened", "--resume-turn", turn.id) as peer:
-            assert peer.terminal(b"/allow 1", b"LOST_COUNCIL_APPROVAL", b"HTTP 400", b"contract_changed") == b"/allow 1"
+            if edit_preset == "saved":
+                write_saved_preset(2, replacement)
+            else:
+                peer.kill()
+                if edit_preset == "profile":
+                    edited = profile.read_text().replace("revision=1", "revision=2").replace(seats[1], replacement)
+                    profile.write_text(edited.replace("max_output_tokens=256", "max_output_tokens=257"))
+                    with tty("changed-policy", "--resume-turn", turn.id) as probe:
+                        assert probe.terminal(b"contract_changed", b"/allow 1") == b"contract_changed"
+                    assert len(provider.requests) == 1 and not journal.streams(str(workspace), "council")
+                    profile.write_text(edited)
+                peer = terminals.enter_context(tty("reopened", "--resume-turn", turn.id))
+                assert peer.terminal(b"/allow 1", b"LOST_COUNCIL_APPROVAL", b"HTTP 400", b"contract_changed") == b"/allow 1"
             assert ("review_arguments" in request) is not legacy
             if not legacy:
                 assert request["review_arguments"]["budget"] == budget
                 assert request["review_arguments"]["question"] == question
-            assert turn.opened.get("frozen_council_preset", False) is (not legacy)
             assert len(provider.requests) == 1 and not journal.streams(str(workspace), "council")
             peer.send(b"/allow 1\r" if approve else b"/deny 1 Keep this change local\r")
             if approve:
                 peer.terminal("agent_council · running".encode())
-            peer.terminal(b"RECOVERED_COUNCIL_RESULT" if approve else b"RECOVERED_COUNCIL_DENIAL")
+            expected = b"RECOVERED_COUNCIL_RESULT" if approve else b"RECOVERED_COUNCIL_DENIAL"
+            assert peer.terminal(expected, b"LOST_COUNCIL_APPROVAL", b"HTTP 400") == expected
             peer.terminal(b"tokens: in")
 
         turn.load()
+        assert turn.opened.get("frozen_council_preset", False) is (not legacy)
         [approval] = turn.approvals.values()
         assert approval["approved"] is approve and approval["request_id"] == request["request_id"]
         assert len(turn.requests) == 1 and len(parent_feedback) == 1 and not provider.failures
@@ -171,9 +192,14 @@ main()
                     peer.terminal(b"/allow 2")
                     peer.send(b"/allow 2\r")
                     peer.terminal(b"CURRENT_COUNCIL_VERIFIED")
+                    [followup_turn] = [row for row in journal.streams(str(workspace), "coding") if row["id"] != turn.id]
+                    while not any(event["kind"] == "turn.closed"
+                                  for event in journal.replay(str(workspace), "coding", followup_turn["id"])):
+                        assert peer.process.poll() is None and time.monotonic() < peer.deadline
+                        time.sleep(0.05)
             if edit_preset:
                 assert sorted(seat_returns[2:]) == sorted([seats[0], replacement])
-                [fresh] = [row for row in journal.streams(str(workspace), "council") if row != council]
+                [fresh] = [row for row in journal.streams(str(workspace), "council") if row["id"] != council["id"]]
                 [opening] = journal.events(str(workspace), "council", fresh["id"], limit=1)
                 assert opening["body"]["preset"]["revision"] == 2
             else:

@@ -1332,7 +1332,7 @@ async def consult_options(
     from wairu.sessions.council import council_generation_policy
 
     require_citations = require_citations or bool(required_cite)
-    if private_generation_policy is not None and (private_call is None or private_call.resumed_parent_at is None):
+    if private_generation_policy is not None and private_call is None:
         raise ValueError("Saved private generation settings require an approved parent invocation")
     if consultation is not None and required_cite:
         raise ValueError("Required rationale passages apply to Council ballots")
@@ -1440,7 +1440,7 @@ async def consult_options(
         if seat or rounds is not None or facilitator is not None or order is not None or knowledge is not None:
             raise ValueError("--preset supplies the seats, rounds, facilitator, order and knowledge together")
         if isinstance(preset, CouncilPreset):
-            if private_call is None or private_call.resumed_parent_at is None:
+            if private_call is None:
                 raise ValueError("A frozen private preset requires an approved parent effect")
             selected = preset
         else:

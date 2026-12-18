@@ -2789,7 +2789,9 @@ async def deliberate(
                         check_managed_charge(db, agenda, facilitator)
                 before_insert = check_seal
             if private_call and kind == "council.opened":
-                before_insert = partial(private_call.require_opening, writer=writer, budget=budget_id, source_packet=source_packet)
+                before_insert = partial(
+                    private_call.require_opening, writer=writer, budget=budget_id, source_packet=source_packet, opening=body,
+                )
                 body = private_call.with_owner_resume({**body, "private_council": private_call.effect})
             elif private_call and kind in {"seat.started", "seat.phase_started", "facilitator.started"}:
                 before_insert = partial(private_call.require_current, workspace=writer.workspace)

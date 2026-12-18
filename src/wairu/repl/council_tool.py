@@ -226,8 +226,9 @@ async def council_tool_command(session, arguments: list[str]) -> str:
         limits, preset.seats, session.config_path, conversation=source_session, client=client,
     )
 
-    def run_options(question, options, consultation=None):
-        return {**_consultation_options(session, question, options, budget, selector, seat_seconds, members,
+    def run_options(question, options, consultation=None, *, recorded=False):
+        selected = preset if recorded else selector
+        return {**_consultation_options(session, question, options, budget, selected, seat_seconds, members,
                                        consultation=consultation), "private_source_packet": packet}
 
     retain_findings = bool(packet and limits["council_tool_retain_verified_findings"])
@@ -251,8 +252,10 @@ async def council_tool_command(session, arguments: list[str]) -> str:
                 or session.active_engine != engine):
             raise ValueError("The private Council admission belongs to a different session or workspace.")
         return await consult_options(
-            **run_options(question, options, grant.consultation(options)), expected_roster=grant.roster_sha256,
-            **({"private_call": PrivateCouncilCall(effect, authorize)} if effect is not None else {}),
+            **run_options(question, options, grant.consultation(options), recorded=effect is not None),
+            expected_roster=grant.roster_sha256,
+            **({"private_call": PrivateCouncilCall(effect, authorize), "private_generation_policy": generation}
+               if effect is not None else {}),
         )
 
     source = private_council_source(

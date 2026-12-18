@@ -259,7 +259,7 @@ class PrivateCouncilCall:
             return {**body, "private_resumed_parent_at": self.resumed_parent_at}
         return body
 
-    def require_opening(self, db, writer, budget, *, source_packet=None):
+    def require_opening(self, db, writer, budget, *, source_packet=None, opening=None):
         self.require_current(db, writer.workspace)
         scope = _parent_council_scope(db, self.effect)
         if (scope is None or contract_digest(scope) != self.effect["scope"]
@@ -267,6 +267,11 @@ class PrivateCouncilCall:
             raise ValueError("The private Council source packet differs from its parent grant")
         if scope.get("budget_id") != budget:
             raise ValueError("The private Council budget differs from its parent grant")
+        if opening is not None and (
+            (opening.get("preset") or {}).get("sha256") != scope["preset_sha256"]
+            or (opening.get("roster_preview") or {}).get("sha256") != scope["roster_sha256"]
+        ):
+            raise ValueError("The private Council preset or roster differs from its parent grant")
         if self.resumed_parent_at is not None:
             from wairu.sessions.council_usage import council_owner_prefix
             from wairu.sessions.spending import BudgetLedger
