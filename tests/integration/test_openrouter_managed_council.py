@@ -341,6 +341,21 @@ async def test_managed_participant_recovers_original_training_reply(tmp_path, ma
                 await cold.initialize()
                 assert cold._llmcore is None
                 flag = " --continue" if cut == "offline_next_phase" else ""
+                if cut == "offline_published":
+                    from llmcore.api import LLMCore
+
+                    describe = LLMCore.describe_hosted_advice_engine
+
+                    def changed_engine(client, name, *, replayable=False, reflect_initial_context=False):
+                        descriptor = describe(client, name, replayable=replayable,
+                                              reflect_initial_context=reflect_initial_context)
+                        return {**descriptor, "version": "fixture-changed"}
+
+                    with monkeypatch.context() as changed:
+                        changed.setattr(LLMCore, "describe_hosted_advice_engine", changed_engine)
+                        refused = await participants_command(cold, f"recover {request_id}")
+                    assert "engine changed" in refused and not host.snapshot().outcomes
+                    assert host.snapshot().managed_phase_starts == prior_starts and calls == prior_calls
                 recovered = await participants_command(cold, f"recover {request_id}{flag}")
                 if cut == "offline_published":
                     assert "Created proposal" in recovered and "USD 0.000000714" in recovered

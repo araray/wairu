@@ -179,6 +179,8 @@ def _reply_text(result):
             detail += f"\nUse /participants recover {result['request_id']} --continue to run the next phase."
         if result["status"] == "provider_unavailable" and result.get("recoverable"):
             detail += "\nUse /provider or /auth to restore the participant's original route before continuing."
+        if result["status"] in {"engine_changed", "replay_changed"} and result.get("recoverable"):
+            detail += "\nRestore the original Darwin configuration before recovering this reply."
         return detail
     suffix = "\n[Reply clipped at the admitted limit]" if result["truncated"] else ""
     if (amount := result.get("charged_nusd")) is not None:

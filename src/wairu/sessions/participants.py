@@ -628,9 +628,10 @@ class ConversationParticipants:
             record = await run_participant_work(self, commands, member["limits"].get("discussion_stop_poll_ms"), work)
             if record is None:
                 record = {"status": "invitation_closed"}
-            if record["status"] in WAITING:
-                return _managed_pending(member, call, status=record["status"])
-            if record["status"] == "returned":
+            status = record["status"]
+            if status in WAITING or (recovering and status in {"engine_changed", "replay_changed"}):
+                return _managed_pending(member, call, status=status)
+            if status == "returned":
                 await asyncio.to_thread(check_persona)
                 record["completion_recovered"] = recovering
         except asyncio.CancelledError:
