@@ -837,10 +837,12 @@ def test_foreground_resume_rechecks_policy_and_keeps_stopped_and_started_jobs(tm
 @pytest.fixture
 def supervisor_launches(monkeypatch):
     launched = []
+    release = Event()
 
     class PendingSupervisor:
         @staticmethod
         def wait():
+            assert release.wait(30)
             return 0
 
     def spawn(argv, **_):
@@ -848,7 +850,10 @@ def supervisor_launches(monkeypatch):
         return PendingSupervisor()
 
     monkeypatch.setattr("wairu.sessions.process_jobs.subprocess.Popen", spawn)
-    return launched
+    try:
+        yield launched
+    finally:
+        release.set()
 
 
 def test_reopening_a_foreground_job_waits_for_its_first_supervisor(tmp_path, supervisor_launches):
@@ -898,11 +903,57 @@ def test_supervisor_startup_timeout_survives_a_new_profile(tmp_path, supervisor_
             "UPDATE local_jobs SET launch_retry_at=launch_retry_at-120,launch_confirmed_at=launch_confirmed_at-120 WHERE id=?",
             (job,),
         )
+        [expired_launch] = db.execute("SELECT launch_retry_at FROM local_jobs WHERE id=?", (job,)).fetchone()
+    worker = ProcessJobs.for_worker(jobs.journal.path.parent)
+    with worker.worker_lease(job):
+        assert worker.begin(job, foreground_launch_at=expired_launch) is None
     assert reopened.inspect(job)["state"] == "unknown"
     reopened.resume_foreground(job, turn, command, allow_launch=True)
     reopened.resume_foreground(job, turn, command, allow_launch=True)
     assert supervisor_launches == [job, job]
     assert reopened.inspect(job)["state"] == "queued"
+    assert worker.foreground_start_wait(job, expired_launch) is None
+    with worker.worker_lease(job):
+        assert worker.begin(job, foreground_launch_at=expired_launch) is None
+    assert reopened.inspect(job)["state"] == "queued"
+
+
+def test_foreground_recovery_observes_early_supervisor_exit_and_reuses_the_approved_job(tmp_path, monkeypatch):
+    from wairu.sessions.foreground_jobs import format_foreground_job
+
+    journal = SessionJournal(tmp_path / "journal")
+    jobs = ProcessJobs(journal, tmp_path, "owned", startup_timeout_seconds=120)
+    turn, command = "a" * 32, "printf 'once\\n' >> runs"
+    job = jobs.start_shell(command, foreground_turn=turn, defer_supervisor=True)["job_id"]
+    spawn = subprocess.Popen
+    launches = []
+
+    def exit_first_supervisor(argv, **kwargs):
+        if "wairu.sessions.job_worker" in argv:
+            launches.append(argv)
+            if len(launches) == 1:
+                return spawn([PYTHON, "-B", "-c", "raise SystemExit(23)"], **kwargs)
+        return spawn(argv, **kwargs)
+
+    monkeypatch.setattr("wairu.sessions.process_jobs.subprocess.Popen", exit_first_supervisor)
+    jobs.resume_foreground(job, turn, command, allow_launch=True)
+    reopened = ProcessJobs(journal, tmp_path, "owned")
+    observation = until(lambda: view if (view := reopened.observe_foreground(job, turn)).get("supervisor_exit_code") == 23 else None)
+    assert observation["job_state"] == "unknown" and "returncode" not in observation
+    assert "supervisor exit 23 before command start" in format_foreground_job(job, observation)
+    assert not (tmp_path / "runs").exists()
+    assert reopened.foreground_needs_launch(job, turn)
+    with pytest.raises(JobError, match="Current shell policy blocks"):
+        reopened.resume_foreground(job, turn, command, allow_launch=False)
+
+    confirmed = []
+    reopened.resume_foreground(job, turn, command, allow_launch=True, before_launch=confirmed.append)
+    reopened.resume_foreground(job, turn, command, allow_launch=True)
+    row = settled(reopened, job)
+    assert row["state"] == "exited" and row["returncode"] == 0 and "supervisor_exit_code" not in row
+    assert len(confirmed) == 1 and len(launches) == 2
+    assert launches[0][-1] == launches[1][-1] == job and launches[0][-2] != launches[1][-2]
+    assert (tmp_path / "runs").read_text() == "once\n"
 
 
 @pytest.mark.parametrize("hard_timeout", [1, 3])
