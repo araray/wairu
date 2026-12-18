@@ -1118,16 +1118,22 @@ main()
     assert reasons == expected[ending]
 
 
-@pytest.mark.parametrize("alter_transcript", [False, True], ids=["unchanged-transcript", "changed-transcript"])
-def test_darwin_follow_reopens_a_read_omitted_from_its_brief(tmp_path, alter_transcript):
+@pytest.mark.parametrize("history", ["omitted-read", "changed-transcript", "refreshed-brief", "source-budget"])
+def test_darwin_follow_recovers_historical_and_current_source(tmp_path, history):
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
     historical = "archive-key=historical-2471"
     current = "archive-key=current-5893"
     written = "archive-key=verified-8319"
+    neighbour = "neighbour-key=unchanged-3341"
+    limited = history == "source-budget"
+    large_brief = history in {"refreshed-brief", "source-budget"}
+    alter_transcript = history == "changed-transcript"
     filler = [(f"{index}: unchanged reference material for the shared review. " * 7).strip() for index in range(15)]
     original = "\n".join([*filler[:7], historical, *filler[7:]]) + "\n"
     (origin / "source.txt").write_text(original)
+    if large_brief:
+        (origin / "neighbour.txt").write_text(neighbour + "\n")
     fixture.git(origin, "init", "-qb", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "original")
@@ -1164,10 +1170,21 @@ main()
             phase = len(self.requests)
             if phase in (1, 5):
                 if phase == 5:
-                    assert follow_task in text and historical not in text
+                    assert follow_task in text
+                    assert historical not in text, "The opening request reused a superseded source page"
+                    if large_brief:
+                        if limited:
+                            assert "source_revision_superseded" not in text and "read_current" not in text
+                            assert "source_state" in text and "unavailable" in text and neighbour not in text
+                        else:
+                            assert "source_revision_superseded" in text
+                            assert "read_current" in text and live_revision in text and neighbour in text
                 return "Plan:\n1. Check the source evidence and update the assigned reference."
             if phase == 2:
-                return "original-page", "read_file_ranges", {"ranges": [{"path": "source.txt", "limit": 16}]}
+                ranges = [{"path": "source.txt", "limit": 16}]
+                if large_brief:
+                    ranges = [{"path": "source.txt", "offset": 8, "limit": 1}, {"path": "neighbour.txt", "limit": 1}]
+                return "original-page", "read_file_ranges", {"ranges": ranges}
             if phase == 3:
                 assert f"8|{historical}" in text and initial_revision in text
                 return "edit-first", "patch_file", {
@@ -1190,7 +1207,9 @@ main()
                     "prior": True, "receipt": int(receipt), "batch_index": 1, "line": 8, "limit": 60,
                 }
             if phase == 8:
-                assert f"8|{historical}" in text and initial_revision in text and current not in text
+                assert f"8|{historical}" in text and initial_revision in text
+                if not large_brief:
+                    assert current not in text
                 return "current-file", "read_file_lines", {"path": "source.txt", "offset": 8, "limit": 1}
             if phase == 9:
                 assert f"8|{current}" in text and live_revision in text
@@ -1207,8 +1226,11 @@ main()
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         profile = Path(flags[1])
         with profile.open("a") as stream:
-            stream.write("\n[wairu.swarm_darwin]\nfollow_history_bytes=1024\nrecall_source_reads=true\n"
-                         "[wairu.plugins.files]\nbatch_reads=true\n")
+            stream.write(f"\n[wairu.swarm_darwin]\nfollow_history_bytes={16384 if large_brief else 1024}\n"
+                         "recall_source_reads=true\n")
+            if limited:
+                stream.write("source_live_max_bytes=1\n")
+            stream.write("[wairu.plugins.files]\nbatch_reads=true\n")
 
         def command(*args, interrupted=False, expected=0):
             runner = (sys.executable, ["-c", cut]) if interrupted else (entry, [])
@@ -1219,7 +1241,8 @@ main()
                 return (out + err).decode(errors="replace")
             return None if interrupted else json.loads(out)
 
-        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")
+        owned = ("--owns", "neighbour.txt") if large_brief else ()
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt", *owned)
         initial = command("swarm", "run", "--task", "Inspect and update the assigned archive reference.",
                           "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment['assignment']}",
                           "--member-engine", "1=darwin", "--require-edit", "1")
