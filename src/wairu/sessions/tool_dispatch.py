@@ -5178,6 +5178,11 @@ class ToolDispatcher:
                 usage_fields = {}
                 if reply:
                     history = history_receipt(saved_session.messages)["digest"]
+                    if guarded_worker and worker_turn.worker.engine is None:
+                        binding["worker_output_session"] = {
+                            "session": asdict(reply.output_pin),
+                            "store": receipts.provider_attempt["completion"]["store"],
+                        }
                     if receipts.stream_category == "coding" or worker_turn:
                         from wairu.sessions.turn_usage import capture_model_usage
 
@@ -7058,13 +7063,20 @@ class ToolDispatcher:
                 store = storage_binding(self._llmcore)
             except ValueError:
                 return None
-            try:
-                session = await self._llmcore.get_session(self._session_id)
-            except LLMCoreError as exc:
-                raise UnsettledTurn("history_unavailable", "The prior saved tool request disappeared") from exc
-            if history_receipt(session.messages)["digest"] != receipts.steps[step - 1]["history"]:
-                raise UnsettledTurn("history_changed", "The saved session changed before sending tool feedback")
-            pin = asdict(SessionInputPin.from_session(self._session_id, session))
+            binding = receipts.feedback_session_binding(step) if isinstance(receipts, RecordedWorkerTurn) else None
+            if binding is not None:
+                # llmcore compares this verified output pin with the session it loads for feedback.
+                pin = binding["session"]
+                if store != binding["store"] or self._session_id != pin["session_id"]:
+                    raise UnsettledTurn("history_changed", "The saved worker reply belongs to a different session or store")
+            else:
+                try:
+                    session = await self._llmcore.get_session(self._session_id)
+                except LLMCoreError as exc:
+                    raise UnsettledTurn("history_unavailable", "The prior saved tool request disappeared") from exc
+                if history_receipt(session.messages)["digest"] != receipts.steps[step - 1]["history"]:
+                    raise UnsettledTurn("history_changed", "The saved session changed before sending tool feedback")
+                pin = asdict(SessionInputPin.from_session(self._session_id, session))
         return {
             "key": uuid.uuid4().hex, "session": pin, "store": store, "runtime": runtime,
             **({"stream": True} if streams else {}),

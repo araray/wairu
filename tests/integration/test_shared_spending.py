@@ -4710,6 +4710,96 @@ async def test_recorded_swarm_worker_runs_reads_in_parallel_and_recovers(
         await client.close()
 
 
+async def test_guarded_swarm_feedback_requires_the_settled_session(pinned_routes, monkeypatch):
+    from llmcore.sessions import SessionInputPin
+
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_streams import RecordedWorkerTurn
+    from wairu.sessions.swarm_submissions import OperatorSubmission, operator_parent
+
+    config, calls = pinned_routes
+    workspace = str(config.parent)
+    (config.parent / "source.txt").write_text("Original evidence\n")
+    journal = default_journal()
+    ledger = BudgetLedger(journal, workspace)
+    budget = create("0.0004")
+    calls.stream_workers = True
+
+    async def respond(payload, default):
+        if feedback := [m for m in payload["messages"] if m["role"] == "tool"]:
+            [result] = feedback
+            assert result["tool_call_id"] == "source"
+            assert json.loads(result["content"])["lines"] == ["1|Original evidence"]
+            return {"role": "assistant", "content": "Read the source. GOAL_COMPLETE"}
+        return {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "source", "type": "function", "function": {
+                "name": "read_file_lines", "arguments": '{"path":"source.txt","limit":1}',
+            },
+        }]}
+
+    calls.scripted_reply = respond
+    bind = ToolDispatcher._bind_saved_completion
+    original_session = None
+
+    async def change_metadata_before_feedback(self, receipts, step, *args, **kwargs):
+        nonlocal original_session
+        if isinstance(receipts, RecordedWorkerTurn) and step == 1 and original_session is None:
+            original_session = await self._llmcore.get_session(self._session_id)
+            changed = original_session.model_copy(update={"name": "Changed after settlement"})
+            await self._llmcore._session_manager.save_session(changed)
+        return await bind(self, receipts, step, *args, **kwargs)
+
+    monkeypatch.setattr(ToolDispatcher, "_bind_saved_completion", change_metadata_before_feedback)
+
+    async def controller(client):
+        swarm = await make_guarded_swarm(config, client, journal, budget, operator_parent(workspace), "deepseek")
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, budget_id=budget, routes=[DEEP], guarded_streams=True)
+        return swarm
+
+    args = dict(description="read", prompt_template="Inspect {{item}}", items=["source.txt"], member_models=[DEEP])
+    submission = OperatorSubmission.bind(workspace, None, args, budget)
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await controller(client)
+        outcome = await swarm.run(**args, _operator_submission=submission)
+        [member] = outcome["members"]
+        assert original_session is not None
+        assert not member["ok"] and member["error"].startswith("history_changed:"), member
+        assert len(calls) == 1
+        balance = ledger.status(budget, attempts=True)
+        assert balance["held"] == 0
+        assert [a["state"] for a in balance["attempts"]] == ["settled"]
+        await client._session_manager.save_session(original_session)
+    finally:
+        await client.close()
+
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await controller(client)
+        outcome = await swarm.resume(submission.batch, members=[1], generation=1)
+        assert "members" in outcome, outcome
+        [member] = outcome["members"]
+        assert member["ok"], member
+        assert len(calls) == 2
+        balance = ledger.status(budget, attempts=True)
+        assert balance["held"] == 0
+        assert [a["state"] for a in balance["attempts"]] == ["settled", "settled"]
+        [turn] = journal.streams(workspace, "swarm-turn")
+        events = journal.events(workspace, "swarm-turn", turn["id"])
+        assert sum(row["kind"] == "tool.result" for row in events) == 1
+        assert sum(row["kind"] == "attempt.feedback_input_changed" for row in events) == 1
+        [first] = [row["body"] for row in events if row["kind"] == "attempt.settled" and row["body"]["step"] == 0]
+        saved = first["worker_output_session"]
+        assert SessionInputPin(**saved["session"]) == SessionInputPin.from_session(original_session.id, original_session)
+        feedback_attempts = [row["body"]["completion"] for row in events
+                             if row["kind"] == "attempt.started" and row["body"]["step"] == 1]
+        assert len(feedback_attempts) == 2
+        assert all({key: attempt[key] for key in saved} == saved for attempt in feedback_attempts)
+    finally:
+        await client.close()
+
+
 @pytest.mark.parametrize(("guarded", "pattern"), [(False, "failure"), (True, "failure"),
                                                  (True, "mixed"), (True, "cycle")],
                          ids=["buffered", "recorded", "unchanged-read", "failure-cycle"])

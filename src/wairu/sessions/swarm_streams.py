@@ -33,6 +33,7 @@ from wairu.sessions.coding_receipts import (
     POOLED_CODING_RECEIPT_VERSION,
     CodingReceipts,
     UnsettledTurn,
+    _valid_digest,
     guarded_worker_context_version,
 )
 from wairu.sessions.deferred_tools import FIND_TOOLS, SWARM_TOOL_SCHEMA_TURN_VERSION, TOOL_SCHEMA_FIELDS, member_tool_schema
@@ -465,6 +466,9 @@ class RecordedWorkerTurn(CodingReceipts):
             return POOLED_CODING_RECEIPT_VERSION
         return BUDGETED_CODING_RECEIPT_VERSION if self.worker.guarded else CODING_RECEIPT_VERSION
 
+    def feedback_session_binding(self, step: int) -> dict | None:
+        return self.steps.get(step - 1, {}).get("worker_output_session")
+
     def _apply(self, kind, body, sequence):
         if kind == "recovery.blocked" and body.get("state") == WORKER_BUDGET_WAIT:
             self._budget_wait_attempt(body)
@@ -713,6 +717,9 @@ class RecordedWorkerTurn(CodingReceipts):
                 or len(set(feedback)) != len(feedback)
             ):
                 raise ValueError("Invalid recorded worker attempt scope")
+            if binding := self.feedback_session_binding(body["step"]):
+                if any(body["completion"].get(field) != binding[field] for field in ("session", "store")):
+                    raise ValueError("Worker feedback must reuse the settled session pin")
             if body.get("worker_synthesis") != self.synthesis_phase(body["step"]):
                 raise ValueError("The request differs from the saved worker synthesis boundary")
             if "feedback_guidance_bytes" in body:
@@ -753,6 +760,20 @@ class RecordedWorkerTurn(CodingReceipts):
                 raise ValueError("Invalid recorded buffered worker usage")
         if kind in {"attempt.settled", "attempt.reconciled"}:
             recorded_worker_cost_estimate(body)
+            if "worker_output_session" in body:
+                binding = body["worker_output_session"]
+                attempt = self.provider_attempt or {}
+                completion = attempt.get("completion") or {}
+                pin = binding.get("session") if isinstance(binding, dict) else None
+                if (
+                    not self.worker.guarded or self.worker.engine is not None
+                    or completion.get("tool_stream") is not True or attempt.get("step") != body["step"]
+                    or not isinstance(pin, dict) or set(pin) != {"session_id", "digest"}
+                    or set(binding) != {"session", "store"} or binding["store"] != completion["store"]
+                    or pin["session_id"] != completion["session"]["session_id"] or not _valid_digest(pin["digest"])
+                    or not _valid_digest(body.get("history"))
+                ):
+                    raise ValueError("Invalid settled worker session pin")
             if "checked_draft_summary" in body:
                 from wairu.sessions.swarm_draft_checks import valid_draft_check_summary
 
