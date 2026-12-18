@@ -897,15 +897,19 @@ def test_required_darwin_edit_reserves_a_tool_position_from_inspections(tmp_path
 
 
 @pytest.mark.parametrize("ending", ["ordinary", "step-limit", "unmarked-step-limit", "tool-limit", "operator-blocker",
-                                     "model-claimed-limit", "inspection-only", "historical-archive", "archive-scope-withdrawn"])
+                                     "model-claimed-limit", "inspection-only", "historical-archive", "archive-scope-withdrawn",
+                                     "refreshed-iteration"])
 def test_darwin_continuation_reuses_the_assignment_and_prior_read_across_a_cut(tmp_path, ending):
     continuation_at_limit = ending in {"step-limit", "unmarked-step-limit", "tool-limit"}
     should_escalate = ending in {"operator-blocker", "model-claimed-limit"}
     withdraw_scope = ending == "archive-scope-withdrawn"
-    archive = ending == "historical-archive" or withdraw_scope
+    refreshed = ending == "refreshed-iteration"
+    archive = ending == "historical-archive" or withdraw_scope or refreshed
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
     (origin / "source.txt").write_text("state=pending\n")
+    if refreshed:
+        (origin / "neighbour.txt").write_text("neighbour=unchanged\n")
     fixture.git(origin, "init", "-qb", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "source")
@@ -919,6 +923,10 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 original = RecordedWorkerTurn.add
 async def add(self, kind, key, **options):
     settled = await original(self, kind, key, **options)
+    if os.environ.get("CUT_AFTER_DARWIN_FIRST_TURN") == "1" and self.iteration == 0 and kind == "turn.closed":
+        os.kill(os.getpid(), signal.SIGKILL)
+    if os.environ.get("CUT_AFTER_DARWIN_NEXT_START") == "1" and self.iteration == 1 and kind == "attempt.started":
+        os.kill(os.getpid(), signal.SIGKILL)
     if os.environ.get("CUT_AFTER_DARWIN_ARCHIVE") == "1" and kind == "tool.result":
         result = options["result"]
         if result["tool_name"] == "read_worker_history" and (result.get("result") or {}).get("scope") == "historical worker source":
@@ -938,6 +946,7 @@ main()
                        "Change the state in source.txt from pending to approved.")
     original_revision = byte_revision(b"state=pending\n")
     revised_revision = byte_revision(b"state=reviewed\n")
+    latest_revision = byte_revision(b"state=revised-again\n") if refreshed else revised_revision
 
     class Writer:
         def __init__(self):
@@ -966,10 +975,16 @@ main()
                 self.history = read
             if phase in (1, 4):
                 if archive and phase == 4:
-                    assert "1|state=pending" not in text
+                    assert "1|state=pending" not in text, "The settled archive reused the original edit preimage"
+                    if refreshed:
+                        assert "read_current" in text and revised_revision in text and latest_revision not in text
+                        assert "1|neighbour=unchanged" in text
                 return "Plan:\n1. Advance the assigned state.\nReasoning:\nUse the recorded source."
             if phase == 2:
-                return "read-in-first-turn", "read_file_ranges", {"ranges": [{"path": "source.txt", "offset": 1, "limit": 1}]}
+                ranges = [{"path": "source.txt", "offset": 1, "limit": 1}]
+                if refreshed:
+                    ranges.append({"path": "neighbour.txt", "offset": 1, "limit": 1})
+                return "read-in-first-turn", "read_file_ranges", {"ranges": ranges}
             if phase == 3:
                 if ending != "ordinary" and not archive:
                     if ending != "model-claimed-limit":
@@ -995,13 +1010,14 @@ main()
                     }
                 if phase == 7:
                     assert "historical worker source" in text and "1|state=pending" in text
-                    assert original_revision in text and revised_revision not in text
+                    assert original_revision in text and latest_revision not in text
                     return "current-file", "read_file_lines", {"path": "source.txt"}
                 if phase == 8:
-                    assert "1|state=reviewed" in text and revised_revision in text
+                    current = "state=revised-again" if refreshed else "state=reviewed"
+                    assert f"1|{current}" in text and latest_revision in text
                     return "finish-edit", "patch_file", {
-                        "path": "source.txt", "old_string": "state=reviewed", "new_string": "state=approved",
-                        "expected_revision": revised_revision,
+                        "path": "source.txt", "old_string": current, "new_string": "state=approved",
+                        "expected_revision": latest_revision,
                     }
                 assert phase == 9
                 return "Final Answer: Updated the current state after comparing the historical page. GOAL_COMPLETE"
@@ -1029,11 +1045,14 @@ main()
         if "PYTHONPATH" in os.environ:
             env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         env["CUT_AFTER_DARWIN_LIMIT"] = str(int(continuation_at_limit))
+        env["CUT_AFTER_DARWIN_FIRST_TURN"] = str(int(refreshed))
         config = Path(flags[1])
         with config.open("a") as stream:
             stream.write("\n[wairu.swarm_darwin]\ncontinue_after_limit=true\nscope_limit_continuation=true\n")
-            stream.write("retire_stale_tool_sources=false\n")
-            stream.write("turn_history_bytes=0\nrecall_source_reads=true\n" if archive else "turn_history_bytes=8192\n")
+            stream.write(f"retire_stale_tool_sources={str(refreshed).lower()}\n")
+            stream.write(f"turn_history_bytes={0 if archive and not refreshed else 8192}\n")
+            if archive:
+                stream.write("recall_source_reads=true\n")
             if ending in {"step-limit", "unmarked-step-limit", "inspection-only"}:
                 stream.write("max_iterations=2\n")
             if ending in {"tool-limit", "operator-blocker"}:
@@ -1050,12 +1069,13 @@ main()
             assert not writer.failures, writer.failures
             return None if interrupted else json.loads(out)
 
-        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt")
+        owned = ("--owns", "neighbour.txt") if refreshed else ()
+        assignment = command("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt", *owned)
         required = () if inspection_only else ("--require-edit", "1")
         launch = command("swarm", "run", "--task", assignment_text, "--model", f"deepseek:{fixture.MODEL}",
                          "--worktree", f"1={assignment['assignment']}", "--member-engine", "1=darwin", *required,
                          interrupted=not should_escalate)
-        at_cut = 4 if ending == "ordinary" or inspection_only or archive else 3
+        at_cut = 4 if not refreshed and (ending == "ordinary" or inspection_only or archive) else 3
         assert len(writer.requests) == at_cut and (checkout / "source.txt").read_text() == "state=pending\n"
         if should_escalate:
             [member] = launch["members"]
@@ -1074,9 +1094,27 @@ main()
             writer.archive_receipt = original_read["sequence"]
         [recovery] = command("swarm", "recovery", batch["id"])["workers"]
         assert recovery["action"] == "resume" and recovery["retry_unknown"] is False
-        assert "phase is settled" in recovery["reason"] and len(writer.requests) == at_cut
+        assert ("turn is settled" if refreshed else "phase is settled") in recovery["reason"]
+        assert len(writer.requests) == at_cut
         generation = 1
-        if archive:
+        if refreshed:
+            env["CUT_AFTER_DARWIN_NEXT_START"] = "1"
+            command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", interrupted=True)
+            env.pop("CUT_AFTER_DARWIN_NEXT_START")
+            assert len(writer.requests) == 3
+            (checkout / "source.txt").write_text("state=revised-again\n")
+            report = command("swarm", "resume", batch["id"], "--generation", "2", "--member", "1", "--retry-unknown")
+            turns = (list(journal.replay(str(origin), "swarm-turn", row["id"]))
+                     for row in journal.streams(str(origin), "swarm-turn"))
+            [events] = [turn for turn in turns if "darwin_opening_source_revisions" in turn[0]["body"]]
+            assert events[0]["body"]["darwin_opening_source_revisions"] == {
+                "source.txt": revised_revision, "neighbour.txt": byte_revision(b"neighbour=unchanged\n"),
+            }
+            first, second = [row["body"]["darwin_input"] for row in events
+                             if row["kind"] == "attempt.started" and row["body"]["step"] == 0]
+            assert first == second
+            generation = None
+        elif archive:
             env["CUT_AFTER_DARWIN_ARCHIVE"] = "1"
             command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", interrupted=True)
             assert len(writer.requests) == 6
@@ -1089,14 +1127,15 @@ main()
             outside.write_text("outside the worktree\n")
             (checkout / "source.txt").unlink()
             (checkout / "source.txt").symlink_to(outside)
-        report = command("swarm", "resume", batch["id"], "--generation", str(generation), "--member", "1",
-                         expected=int(withdraw_scope))
+        if generation is not None:
+            report = command("swarm", "resume", batch["id"], "--generation", str(generation), "--member", "1",
+                             expected=int(withdraw_scope))
         [member] = report["members"]
         if withdraw_scope:
             assert member["state"] == "failed" and member["result"]["recovery_state"] == "worker_source_changed"
             assert len(writer.requests) == 6 and outside.read_text() == "outside the worktree\n"
             return
-        assert member["engine_policy"].get("turn_history_bytes", 0) == (0 if archive else 8192)
+        assert member["engine_policy"].get("turn_history_bytes", 0) == (0 if archive and not refreshed else 8192)
         if archive:
             assert member["engine_policy"]["recall_source_reads"] is True
             assert member["engine_policy"]["preserve_original_assignment"] is True
@@ -1112,7 +1151,7 @@ main()
         (0, "read_file_ranges"), *additional, (1, "read_file_lines" if inspection_only else "patch_file"),
     ]
     reasons = [row["darwin_limit_reason"] for row in timeline["worker_events"] if "darwin_limit_reason" in row]
-    expected = {"ordinary": [], "historical-archive": [], "step-limit": ["forced_finalize"] * 2, "unmarked-step-limit": ["forced_finalize"] * 2,
+    expected = {"ordinary": [], "historical-archive": [], "refreshed-iteration": [], "step-limit": ["forced_finalize"] * 2, "unmarked-step-limit": ["forced_finalize"] * 2,
                 "inspection-only": ["forced_finalize"] * 2,
                 "tool-limit": ["tool_attempt_limit"] * 2}
     assert reasons == expected[ending]
