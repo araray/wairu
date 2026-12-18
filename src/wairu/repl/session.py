@@ -5016,7 +5016,10 @@ class REPLSession:
     def _reserved_check_fields(self, rounds: int) -> dict:
         if rounds < 2:
             raise ValueError("A reserved check needs at least two tool rounds. Use /tools limit to raise the cap or /verify unreserve.")
-        return reserved_check_fields(self._wairu_config_section("protocol"), rounds, self.required_check)
+        return reserved_check_fields(
+            self._wairu_config_section("protocol"), rounds, self.required_check,
+            required_edits=bool(self._required_edit_paths),
+        )
 
     def draft_editor_command(self):
         return self._wairu_config_section("editor").get("command")

@@ -398,9 +398,11 @@ def reserve_final_check_after_edits(protocol: object, tool_round_limit: int) -> 
     return reserve
 
 
-def reserved_check_fields(protocol: object, tool_round_limit: int, required_command: str | None = None) -> dict:
+def reserved_check_fields(
+    protocol: object, tool_round_limit: int, required_command: str | None = None, *, required_edits: bool = False,
+) -> dict:
     if not isinstance(protocol, dict):
-        return {}
+        protocol = {}
     fields = {}
     if "checkpoints" in protocol:
         if _SINGLE_CHECKPOINT_FIELDS & protocol.keys():
@@ -430,7 +432,9 @@ def reserved_check_fields(protocol: object, tool_round_limit: int, required_comm
         if command == required_command:
             raise ValueError("Omit check_checkpoint_command to run the required check at the checkpoint.")
         fields["check_checkpoint_command"] = command
-    finish = protocol.get("finish_after_check", False)
+    # A required edit gives the verifier a concrete completion target. An
+    # unscoped check can also be a baseline for work the model has yet to do.
+    finish = protocol.get("finish_after_check", required_edits)
     if type(finish) is not bool:
         raise ValueError("[wairu.protocol] finish_after_check must be true or false.")
     if finish:

@@ -4004,6 +4004,44 @@ def test_terminal_tool_rejection_uses_only_the_reserved_check(workspace, case, c
     assert (workspace / "handlers").read_text().splitlines() == handlers
 
 
+@pytest.mark.parametrize("reserve, opt_out", [(False, False), (True, False), (False, True)])
+def test_resume_after_verified_required_edit(workspace, reserve, opt_out):
+    config = workspace / "fixture.toml"
+    base = config.read_text()
+    if opt_out:
+        config.write_text(base + "\n[wairu.protocol]\nfinish_after_check=false\n")
+        (workspace / "after-check").write_text("read")
+    else:
+        (workspace / "finish-after-check").write_text("passed")
+    flags = [
+        "--require-edit", "answer.py", "--require-check", shlex.join([sys.executable, "verify.py"]),
+        "--max-tool-rounds", "8",
+    ]
+    if reserve:
+        flags.append("--reserve-check-round")
+    turn = interrupted(workspace, "check-result", launch_options=flags)
+    assert turn.check_finish is None
+    passed = turn.status()["required_check"]
+    assert passed["status"] == "passed"
+    # Change the live preference between the saved exit and the next request.
+    config.write_text(base + f"\n[wairu.protocol]\nfinish_after_check={str(opt_out).lower()}\n")
+    resume = ["--resume-turn", turn.id]
+    code, result, stderr = run_host(workspace, resume)
+    assert code == 0, (result, stderr)
+    turn.load()
+    assert result["required_check"]["result_sequence"] == passed["result_sequence"]
+    assert result["required_edits"]["status"] == "passed"
+    if opt_out:
+        assert turn.check_finish is None
+        assert turn.steps[3]["calls"][0]["name"] == "read_file_lines"
+    else:
+        assert turn.check_finish["result_sequence"] == passed["result_sequence"]
+        assert turn.check_finish["step"] == 3 and len(turn.steps) == 4
+        assert result["response"] == "Verified the edit."
+    assert run_host(workspace, resume)[:2] == (code, result)
+    assert (workspace / "checks").read_text() == "file checked\n"
+
+
 @pytest.mark.parametrize("case", ["passed", "resume", "redraft", "failed", "inconsistent", "legacy-conflict"])
 def test_finish_after_check_preserves_the_current_verifier_result(workspace, case):
     from benchmarks.chess_observations import report_trial

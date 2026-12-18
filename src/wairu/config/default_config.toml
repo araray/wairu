@@ -406,7 +406,9 @@ interactive_native_response_repair = false
 # A scheduled check may specify ready_after to use a passing readiness command or its round deadline.
 # checkpoints = [{after_rounds = 8, ready_after = "python3 scripts/ready.py", command = "python3 scripts/smoke.py"}]
 
-# Finish with a summary after a passing required check in a reserved-check turn.
+# End tool use after the required edits and a current passing verification.
+# Defaults to true for reserved turns with required edits, false for check-only turns.
+# Set false to allow further work after the check passes.
 # finish_after_check = true
 
 # Bind recorded Lite checks and recorded Darwin final checks to approved

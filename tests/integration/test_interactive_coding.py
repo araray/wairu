@@ -1494,6 +1494,7 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
                 return "verify-patch", "run_command", {"command": "python3 -B verify.py"}
             if last["tool_call_id"] == "verify-patch":
                 assert "BATCH_PATCH_VERIFIED" in last["content"]
+                assert bool(body.get("tools")) is not required_check
                 return "Applied and verified the refreshed patch."
             refreshed = last["tool_call_id"] == "read-current"
             read_id = "read-current" if refreshed else "read-original"
@@ -1567,6 +1568,7 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
     }
     if required_check:
         key = settled.call_key(5, "verify-patch")
+        assert settled.check_finish["result_sequence"] == settled.result_sequences[key]
         expected = [{**row, "state": "after"} for row in settled.closed["required_edits"]["edits"]]
         assert settled.effects[key]["required_edit_inputs"] == settled.results[key]["required_edit_inputs"] == expected
         assert settled.closed["required_check"]["status"] == "passed"

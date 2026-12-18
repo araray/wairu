@@ -15206,14 +15206,18 @@ run while a browser check is still waiting. Wairu checks the first pending entry
 considers later independent entries in schedule order. Usage and trace
 events show which checks ran under the independent setting.
 
-When the selected verifier covers the whole task, set
-`finish_after_check = true` under `[wairu.protocol]` and reserve the final
-round. An early checkpoint still leaves ordinary tools available. A later
-current passing result sends its tool feedback to one final summary request
-with tools disabled. Further changes can start in a new turn. A failed or
-superseded result leaves the repair path available. The `check.finish` event
-and `check_finish` usage field link the summary step to the passing shell
-receipt, including after resume.
+In a reserved Lite turn with `--require-edit`, Wairu switches to a
+tools-disabled summary once all required paths have edits and the final
+verifier passes on that work. Wairu saves the decision for the turn, so a
+restart after the recorded pass can proceed directly to the summary.
+The `check.finish` event and `check_finish` usage field link that request to
+the passing shell result. Early smoke checks, failed checks and superseded
+results leave the repair path available.
+
+Set `finish_after_check = false` under `[wairu.protocol]` if more work
+should be possible after verification. This is the default for reserved
+turns without required edits. Set it to `true` to finish those turns on a
+current pass too.
 
 In a recorded headless turn with this setting, an apparent final answer
 can trigger the exact verifier once while an ordinary round still remains
