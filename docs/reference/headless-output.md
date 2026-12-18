@@ -96,7 +96,7 @@ you have its ID.
 | Model | `model.started`, `model.progress`, `model.settled`, `model.retry_scheduled`, `model.preflight_refused`, `model.context_rejected`, `model.context_retry_prepared`, `model.context_retry_stopped`, `response.delta`, `response.repair_requested` | `(turn_id, attempt_at)`; `model.started.at` equals the later `attempt_at` |
 | Tools | `tool.proposed`, `tool.approval_requested`, `tool.approval`, `tool.started`, `tool.progress`, `tool.shell_progress`, `tool.settled`, `tool.activity`, `tool.hook.started`, `tool.hook.settled`, `tools.rejected`, `tools.stalled`, `tools.stall_closed` | `(turn_id, step, call_id)` |
 | Context | `context.pressure`, `context.feedback_compacted`, `context.feedback_offloaded`, `context.memory_recall`, plus headless compaction events | `step` |
-| Checks | `check.checkpoint`, `check.reminder`, `check.finish` | `step` |
+| Checks | `check.checkpoint`, `check.reminder`, `check.repair_needed`, `check.finish` | `step` |
 | Programs | `program.admitted` | |
 | Swarm (with `--swarm`) | `swarm.batch.*`, `swarm.member.*`, `swarm.turn.*`, `swarm.model.*`, `swarm.tool.*`, `swarm.tools.*`, `swarm.reads.checked`, `swarm.findings.checked`, `swarm.context.*`, `swarm.replay_unavailable` | `batch_id`, `worker_turn_id`, `at`, `generation` |
 
@@ -106,6 +106,10 @@ Notes:
   answer is `result.result.response`.
 - A resumed turn can emit an earlier `model.started` frame with
   `replayed: true`. Count a live model start only when replay is false.
+- `check.repair_needed` marks the next ordinary model step after an
+  approved edit changed. Join `result_sequence` to the earlier
+  `tool.settled.at` to find the original passing check.
+  `unconfirmed_edit_count` reports the number of affected paths.
 - During recorded model progress, `activity: "settling_reply"` means the
   producer confirmed the stream drain. `stream_drain.at_ns` is an offset
   from the host's monotonic request start. `finish_ns` appears when the
