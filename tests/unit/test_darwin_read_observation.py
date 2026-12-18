@@ -1,6 +1,5 @@
 """Boundary validation for private source-read recovery and context."""
 
-import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -16,6 +15,7 @@ from wairu.sessions.darwin_source_history import (
     plain_source_history_enabled,
     source_history_enabled,
 )
+from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.saved_commands import approval_evidence_allowed
 
 
@@ -46,16 +46,16 @@ def test_clipped_grep_projection_retains_whole_coordinates_within_budget(tmp_pat
     }}
     retained = [{"path": str(tmp_path / f"unchanged_{i}.py"), "expected_revision": "sha256:" + "b" * 64}
                 for i in range(100)]
-    bound = len(json.dumps({
+    bound = len(json_line({
         "source_revision_superseded": True, "rerun_search": True, "superseded_files": [affected],
         "read_again": retained[:1], "omitted_file_coordinates": True,
-    }, ensure_ascii=False))
+    }))
     projected = _bounded_grep_coordinates([affected], retained, bound)
-    data = json.loads(projected)
 
-    assert len(projected) <= bound and data["omitted_file_coordinates"] and data["rerun_search"]
-    assert data["superseded_files"] == [affected]
-    assert data["read_again"] == retained[:1]
+    assert len(json_line(projected)) <= bound
+    assert projected["omitted_file_coordinates"] and projected["rerun_search"]
+    assert projected["superseded_files"] == [affected]
+    assert projected["read_again"] == retained[:1]
 
 
 @pytest.fixture
