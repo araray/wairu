@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from grimoire.models import SkillDoc
 
     from wairu.plugins.sources import ToolSource
+    from wairu.plugins.swarm import LocalSwarm
     from wairu.repl.provider_attempt import LastProviderAttempt
     from wairu.sessions.hooks import HookRunner
     from wairu.sessions.moderation import ModerationGuard
@@ -3008,6 +3009,7 @@ class ToolDispatcher:
     def _aggregate_tools(
         self, *, guarded_peers: bool = False, local_only: bool = False,
         preview_omissions: list[str] | None = None, cached_only: bool = False,
+        swarm_recovery: tuple[LocalSwarm, LocalSwarm] | None = None,
     ) -> list[tuple[Any, Optional["ToolSource"]]]:
         """Aggregate tool definitions from the direct list and all sources.
 
@@ -3035,7 +3037,9 @@ class ToolDispatcher:
             return entries
         seen: set[str] = {td.name for td in self._tools}
 
-        for source in self._sources:
+        for live_source in self._sources:
+            recovery = swarm_recovery[1] if swarm_recovery and live_source is swarm_recovery[0] else None
+            source = recovery or live_source
             label = getattr(source, "name", None) or type(source).__name__
             try:
                 if preview:
@@ -3068,7 +3072,11 @@ class ToolDispatcher:
             if (self._rune_catalog is not None and definitions and not preview
                     and type(source) is not LocalCouncilConsult):
                 try:
-                    definitions = self._rune_catalog.sync(label, definitions)
+                    if recovery is not None:
+                        definitions = [self._rune_catalog.inspect_plugin_tool(label, td, version="1.0.0")
+                                       for td in definitions]
+                    else:
+                        definitions = self._rune_catalog.sync(label, definitions)
                 except Exception as e:
                     logger.warning("Rune catalog sync failed for %s: %s", label, e)
             for td in definitions:
@@ -3677,6 +3685,7 @@ class ToolDispatcher:
         worker_inbox: WorkerInbox | None = None,
         iteration: int = 0,
         swarm_retry: tuple[str, dict[str, Any]] | None = None,
+        swarm_recovery: tuple[LocalSwarm, LocalSwarm] | None = None,
         question_prompt=None,
         response_schema: ResponseSchema | None = None,
         response_repair_instruction: str = "",
@@ -3943,6 +3952,7 @@ class ToolDispatcher:
         tool_entries = await asyncio.to_thread(
             self._aggregate_tools, **({"guarded_peers": True} if guarded_peers else {}),
             **({"local_only": True} if planning or advice_turn else {}),
+            **({"swarm_recovery": swarm_recovery} if swarm_recovery else {}),
         )
         if receipts and (lookup := receipts.opened.get("dialogue_lookup")):
             from wairu.sessions.dialogue_lookup import DIALOGUE_LOOKUP_TOOL, dialogue_lookup_definition

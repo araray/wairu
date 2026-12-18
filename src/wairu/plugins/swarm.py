@@ -1112,6 +1112,8 @@ class LocalSwarm:
     def copy_for_recorded_scope(self, scope: dict) -> LocalSwarm:
         recovery = copy(self)
         recovery._tool = replace(self._tool, parameters=deepcopy(self._tool.parameters), handler=recovery._model_run)
+        recovery._peer_wake_task = None
+        recovery._peer_wake_requested = False
         recovery._active_peers = False
         recovery._active_batch = None
         recovery.restore_recorded_scope(scope)

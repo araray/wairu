@@ -1,7 +1,6 @@
 """Coverage for the durable role format and the actual parent-to-worker schema boundary."""
 
 from copy import deepcopy
-from types import SimpleNamespace
 
 import pytest
 
@@ -114,10 +113,16 @@ def test_worker_catalog_isolated_and_receipt_rejects_damaged_instructions():
 
 
 def test_reopening_a_saved_swarm_does_not_retarget_the_live_tool(tmp_path):
+    from wairu.plugins.rune_catalog import RuneCatalog
     from wairu.plugins.swarm import LocalSwarm
     from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.tool_dispatch import ToolDispatcher
 
-    source = LocalSwarm(SimpleNamespace(session_id="session"), object(), journal=SessionJournal(tmp_path))
+    runtime = build_grimoire_runtime({"user_repo_path": str(tmp_path / "roles")})
+    catalog = RuneCatalog(runtime)
+    dispatcher = ToolDispatcher(None, "session", rune_catalog=catalog)
+    source = LocalSwarm(dispatcher, object(), journal=SessionJournal(tmp_path / "journal"))
+    dispatcher.add_source(source)
     source.set_enabled(True, roles=["wairu/subagents/roles/recovery"], archive_roles=True)
     earlier = source.admit_recorded_scope()
     source.set_enabled(True, roles=["wairu/subagents/roles/explore"], archive_roles=True)
@@ -129,6 +134,13 @@ def test_reopening_a_saved_swarm_does_not_retarget_the_live_tool(tmp_path):
         [tool] = instance.get_tool_definitions()
         assert tool.handler.__self__ is instance
         assert tool.parameters["properties"]["role"]["enum"] == scope["roles"]
+    [(saved_tool, saved_owner)] = dispatcher._aggregate_tools(swarm_recovery=(source, recovery))
+    assert saved_owner is recovery and saved_tool.handler.__self__ is recovery
+    assert catalog.entry_for(saved_tool.name) is None
+    [(live_tool, live_owner)] = dispatcher._aggregate_tools()
+    assert live_owner is source and live_tool.handler.__self__ is source
+    assert saved_tool.rune_id == live_tool.rune_id == "wairu/plugins/subagents/agent_swarm"
+    assert catalog.handler_for(live_tool.rune_id).__self__ is source
 
 
 def test_runtime_deferral_preserves_ordinary_pack_validation(tmp_path):

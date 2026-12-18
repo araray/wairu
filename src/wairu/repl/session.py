@@ -407,6 +407,7 @@ class REPLSession:
         self._tool_dispatcher: Optional[ToolDispatcher] = None
         self._side_usage = UsageTally()
         self._swarm = None
+        self._recovering_swarm = None
         self.worker_route: str | None = None
         self._worker_route_preference: StartupRoute | None = None
         self._goal_driver = None
@@ -2893,20 +2894,16 @@ class REPLSession:
             raise UnsettledTurn("runtime_unavailable", "The recorded Lite runtime is unavailable. Check its profile and provider settings.")
         if dispatcher.session_id != opened["llmcore_session_id"]:
             raise UnsettledTurn("session_changed", "The admitted llmcore session is unavailable")
+        swarm_recovery = None
         if resume_scope is not None and (scope := opened.get("swarm_scope")):
             if self._swarm is None:
                 raise UnsettledTurn("contract_changed", "The recorded swarm dispatcher is unavailable")
-            if not self._swarm.enabled:
-                resume_scope.callback(self._swarm.set_enabled, False)
-                await asyncio.to_thread(self._swarm.restore_recorded_scope, scope)
-            else:
-                current = self._swarm.recorded_scope()
-                frozen = {key: scope[key] for key in ("worker_tool_schema", "darwin_worker_policy") if key in scope}
-                if current != scope and {**current, **frozen} == scope:
-                    resume_scope.callback(self._swarm.restore_recorded_scope, current)
-                    await asyncio.to_thread(self._swarm.restore_recorded_scope, scope)
             if self._swarm.recorded_scope() != scope:
-                raise UnsettledTurn("contract_changed", "The recorded swarm grant changed")
+                recovery = await asyncio.to_thread(self._swarm.copy_for_recorded_scope, scope)
+                swarm_recovery = (self._swarm, recovery)
+                self._recovering_swarm = recovery
+                resume_scope.push_async_callback(recovery.stop_peer_wakes)
+                resume_scope.callback(setattr, self, "_recovering_swarm", None)
         await self._validate_recorded_turn(receipts, self._llmcore)
         if receipts.pool:
             if spending is None:
@@ -2944,6 +2941,7 @@ class REPLSession:
                 turn = await dispatcher.run_turn(
                     opened["prompt"], opened["system_prompt"], receipts=receipts, **opened["options"],
                     **response_options,
+                    **({"swarm_recovery": swarm_recovery} if swarm_recovery else {}),
                     **({"swarm_retry": swarm_retry} if swarm_retry else {}),
                     **({"question_prompt": self._prompt_recorded_question} if receipts.interactive_questions else {}),
                 )

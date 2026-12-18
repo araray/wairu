@@ -1176,7 +1176,7 @@ class WairuAvui:
             ["/swarm", "revoke-peer-group"], ["/swarm", "revoke-peer-wake"],
         ):
             tokens = command.split(maxsplit=3)
-            swarm = getattr(self.session, "_swarm", None)
+            swarm = self._active_swarm()
             try:
                 if swarm is None:
                     raise ValueError("Local swarm unavailable")
@@ -1226,7 +1226,7 @@ class WairuAvui:
         elif command.split()[:2] == ["/swarm", "stop"]:
             from wairu.sessions.swarm_control import prepare_active_stop
 
-            swarm = getattr(self.session, "_swarm", None)
+            swarm = self._active_swarm()
             try:
                 if swarm is None:
                     raise ValueError("Local swarm unavailable")
@@ -2910,7 +2910,7 @@ class WairuAvui:
         cursor = None
         while True:
             self._show_live_activity()
-            swarm = getattr(self.session, "_swarm", None) if self.swarm_roster is None else None
+            swarm = self._active_swarm() if self.swarm_roster is None else None
             refresh = getattr(swarm, "active_progress", None)
             try:
                 cursor, text = await refresh(cursor) if callable(refresh) else (None, "")
@@ -3903,15 +3903,18 @@ class WairuAvui:
     async def _inspect_swarm(self) -> None:
         # Read receipts directly. Capturing the shared REPL console during a
         # running turn could intercept other output or disturb a pending approval.
-        swarm = getattr(self.session, "_swarm", None)
+        swarm = self._active_swarm()
         try:
             text = await swarm.status_text() if swarm else "Local swarm unavailable."
             self._show_report(text)
         except Exception as exc:
             self._show_report(f"Could not inspect swarm: {exc}", TranscriptStatus.FAILED)
 
+    def _active_swarm(self):
+        return getattr(self.session, "_recovering_swarm", None) or getattr(self.session, "_swarm", None)
+
     def _active_swarm_scope(self):
-        read_scope = getattr(getattr(self.session, "_swarm", None), "active_batch_scope", None)
+        read_scope = getattr(self._active_swarm(), "active_batch_scope", None)
         return read_scope() if callable(read_scope) else None
 
     async def _open_swarm_roster(self, args="", *, scope=None, history=None, finding=None):
@@ -3936,7 +3939,7 @@ class WairuAvui:
                 )
             if scope is None:
                 scope = active
-            owner = self.session._swarm if scope == active else None
+            owner = self._active_swarm() if scope == active else None
             follow = None
             verifier_follow = None
             hold_dispatch = None

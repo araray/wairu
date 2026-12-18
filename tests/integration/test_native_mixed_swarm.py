@@ -20,6 +20,7 @@ from wairu.sessions.swarm_receipts import read_swarm
 
 REVIEW_INSTRUCTION = "Check for REVIEWER_SCOPE_ORIGINAL in your assignment."
 WRITER_INSTRUCTION = "Keep the edit within WRITER_SCOPE_ORIGINAL."
+NEXT_PROMPT = "Confirm the current Swarm assignment options."
 
 
 CUT_HOST = """
@@ -72,6 +73,14 @@ class MixedSwarm(Script):
         messages = body["messages"]
         raw = " ".join(message["content"] or "" for message in messages)
         tools = {tool["function"]["name"] for tool in body.get("tools") or ()}
+        latest_user = next((message["content"] for message in reversed(messages) if message["role"] == "user"), None)
+        if latest_user == NEXT_PROMPT:
+            entry = next(tool["function"] for tool in body["tools"] if tool["function"]["name"] == "agent_swarm")
+            properties = entry["parameters"]["properties"]
+            [selector] = properties["role"]["enum"]
+            assert selector.partition("@")[0] == "wairu/subagents/roles/recovery"
+            assert "member_engines" not in properties and "member_worktrees" not in properties
+            return "CURRENT_SWARM_GRANT_VERIFIED"
         if any(message["role"] == "user" and self.prompt in message["content"] for message in messages):
             if self.darwin_parent and "strategic planning agent" in raw:
                 return "1. Delegate the two assignments.\n2. Report their results."
@@ -314,10 +323,18 @@ def test_foreground_mixed_swarm_recovers_pinned_engine_and_writer(tmp_path, monk
             with tty("reopened", [str(entry)], "--resume-turn", parent["id"]) as peer:
                 if boundary == "edit":
                     peer.terminal(b"swarm_pending")
+                    peer.send(b"/swarm on --role wairu/subagents/roles/recovery\r")
+                    peer.terminal(b"Local swarm on.")
                     peer.send(f"/swarm recover {batch_id} --generation 1 --member 2\r".encode())
                 assert peer.terminal(b"MIXED_WORKERS_VERIFIED", b"contract_changed",
                                      b"Cannot bind worker role") == b"MIXED_WORKERS_VERIFIED"
                 peer.terminal(b"tokens: in")
+                if boundary == "edit":
+                    peer.send(b"/swarm status\r")
+                    peer.terminal(b"Granted roles: wairu/subagents/roles/recovery@")
+                    peer.send((NEXT_PROMPT + "\r").encode())
+                    peer.terminal(b"CURRENT_SWARM_GRANT_VERIFIED")
+                    peer.terminal(b"tokens: in")
 
         check_completed(model, journal, workspace, checkout, batch_id)
         assert scope["roles"] == list(model.selectors)

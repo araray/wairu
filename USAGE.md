@@ -2044,9 +2044,10 @@ numbers. In the reopened AVUI, enter the following with your inspected values.
 Use `--retry-unknown` only to authorize retrying started work whose provider
 outcome could not be confirmed. Omit `--member` to select all eligible work.
 Once the batch seals, the same AVUI delivers the full report, including the
-settled findings, to the original parent turn. Its restored swarm grant expires
-when the turn exits. Use `/swarm TASK` for another turn or `/swarm on` for a
-session-wide grant.
+settled findings, to the original parent turn. Recovery uses that turn's saved
+roles, routes, worktrees, and tool catalog. You can use `/swarm on` to select a
+different grant before `/swarm recover`. The new grant applies to your next
+turn. Use F2 during recovery to inspect and control the batch being recovered.
 
 When an entire native read round is saved and the next model request
 remains unsent, `swarm recovery` shows **saved read feedback**. Use its
