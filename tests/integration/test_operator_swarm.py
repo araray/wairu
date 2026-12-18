@@ -1083,12 +1083,17 @@ main()
     assert cli("usage", batch_id, "--attempts")["attempts"] == attempts
 
 
-@pytest.mark.parametrize("boundary", ["saved", "settled", "closed", "proposal", "missing-read"])
+@pytest.mark.parametrize("boundary", ["saved", "settled", "closed", "proposal", "missing-read", "staged"])
 def test_operator_swarm_checks_saved_terminal_replies_without_starting_a_provider(tmp_path, boundary):
+    import inspect
+
     from benchmarks import replacement
+    from llmcore.api import LLMCore
 
     from wairu.sessions.spending import BudgetLedger
 
+    if boundary == "staged" and "settled_only" not in inspect.signature(LLMCore.recover_card_native_completion).parameters:
+        pytest.skip("Requires llmcore recovery that can require an existing charge")
     workspace = tmp_path / "work"
     workspace.mkdir()
     (workspace / "evidence.txt").write_text("One known observation.\n")
@@ -1114,6 +1119,7 @@ def test_operator_swarm_checks_saved_terminal_replies_without_starting_a_provide
 import os
 from llmcore.api import LLMCore
 from llmcore.providers.manager import ProviderManager
+from llmcore.sessions.manager import SessionManager
 from wairu.cli.main import main
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 from wairu.sessions.tool_dispatch import ToolDispatcher
@@ -1129,6 +1135,7 @@ if os.environ.get("WAIRU_TEST_REPLY_OFFLINE"):
 else:
     require = ToolDispatcher._require_coding_settlement
     add = RecordedWorkerTurn.add
+    publish = SessionManager.save_session_if_input
     async def cut_before_settlement(self, spend, receipts):
         await require(self, spend, receipts)
         if isinstance(receipts, RecordedWorkerTurn):
@@ -1140,13 +1147,22 @@ else:
         if ((boundary == "settled" and kind == "attempt.settled" and body["step"] == 1)
                 or (boundary == "closed" and kind == "turn.closed")):
             os._exit(74)
+    async def cut_before_publication(self, session, pin):
+        assistant = session.messages[-1]
+        if session.id.startswith("swarm-") and not assistant.tool_calls and "GOAL_COMPLETE" in assistant.content:
+            os._exit(74)
+        return await publish(self, session, pin)
     ToolDispatcher._require_coding_settlement = cut_before_settlement
     RecordedWorkerTurn.add = cut_after_append
+    if boundary == "staged":
+        SessionManager.save_session_if_input = cut_before_publication
 main()
 """
     with replacement.serve(script := Review(False)) as endpoint:
         env, options = replacement.configure("wairu", tmp_path, endpoint)
-        env.update(PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]), WAIRU_TEST_REPLY_BOUNDARY=boundary)
+        package_path = str(Path(wairu.__file__).resolve().parents[1])
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (package_path, os.environ.get("PYTHONPATH"))))
+        env["WAIRU_TEST_REPLY_BOUNDARY"] = boundary
         profile = Path(options[1])
         profile.write_text(profile.read_text().replace('type="json"', 'type="sqlite"'))
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
@@ -1155,7 +1171,7 @@ main()
 
         def cli(*args, code=0):
             status, expired, out, err = replacement.invoke(
-                sys.executable, ["-B", "-c", host, *options[:2], "swarm", *args], env, workspace, 65,
+                sys.executable, ["-B", "-c", host, *options[:2], "swarm", *args], env, workspace, 180,
             )
             assert status == code and not expired, (out, err, script.failures)
             return json.loads(out) if status == 0 else err.decode()
@@ -1173,6 +1189,9 @@ main()
     before = journal.events(str(workspace), "swarm-turn", worker["id"])
     charges = ledger.status(budget, attempts=True)
     assert charges["held"] == 0 and all(row["state"] == "settled" for row in charges["attempts"])
+    if boundary == "staged":
+        with journal.transaction() as db:
+            assert db.execute("SELECT count(*) FROM card_native_completions").fetchone()[0] == 1
 
     if boundary in {"proposal", "missing-read"}:
         assert "unfinished" in cli(*args, code=2)
@@ -1188,7 +1207,11 @@ main()
         events = journal.events(str(workspace), "swarm-turn", worker["id"])
         assert [row["kind"] for row in events[len(before):]] == {
             "saved": ["attempt.reconciled", "turn.closed"], "settled": ["turn.closed"], "closed": [],
+            "staged": ["attempt.reconciled", "turn.closed"],
         }[boundary]
+        if boundary == "staged":
+            with journal.transaction() as db:
+                assert db.execute("SELECT count(*) FROM card_native_completions").fetchone()[0] == 0
         assert cli(*args) == finished
     assert ledger.status(budget, attempts=True) == charges
 

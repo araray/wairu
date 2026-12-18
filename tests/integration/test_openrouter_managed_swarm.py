@@ -1021,3 +1021,77 @@ def test_managed_openrouter_swarm_recovers_its_settled_read_proposal(coding, rou
     assert completed["members"][0]["state"] == "completed", completed["members"][0].get("result")
     [read] = read_receipts(journal, workspace, batch)
     assert read["confirmation"]["spend_attempt"] and len(wire) == len(accounting) == 2
+
+
+@_NEEDS_FORK
+def test_managed_swarm_settles_a_charged_terminal_reply_offline(coding, router_script, monkeypatch):
+    from llmcore.providers.manager import ProviderManager
+
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_reads import read_receipts
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_streams import RecordedWorkerTurn
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
+    invoke, _, budget, source, wire, accounting, _ = coding
+    manifest = source.with_name("offline-review.json")
+    manifest.write_text(json.dumps({
+        "description": "Check the pinned line", "prompt_template": "Review {{item}}.",
+        "items": ["fixture.py"], "model": f"router-fixture:{MODEL}",
+        "member_required_reads": [[{"path": "fixture.py", "start": 1, "end": 1}]],
+    }))
+
+    def respond(body):
+        if len(wire) == 1:
+            call = {"index": 0, "id": "inspect", "type": "function", "function": {
+                "name": "read_file_lines", "arguments": json.dumps({"path": "fixture.py", "offset": 1, "limit": 1}),
+            }}
+            return 200, [({"tool_calls": [call]}, "tool_calls")]
+        [feedback] = [row for row in body["messages"] if row["role"] == "tool"]
+        assert len(wire) == 2 and "answer = 0" in feedback["content"]
+        return 200, [({"content": "The pinned line is verified. GOAL_COMPLETE"}, "stop")]
+
+    router_script["respond"] = respond
+    require = ToolDispatcher._require_coding_settlement
+
+    async def interrupt(self, spend, receipts):
+        await require(self, spend, receipts)
+        if isinstance(receipts, RecordedWorkerTurn) and receipts.provider_attempt["step"] == 1:
+            assert len(wire) == len(accounting) == 2
+            os._exit(74)
+
+    with monkeypatch.context() as cut:
+        cut.setattr(ToolDispatcher, "_require_coding_settlement", interrupt)
+        context = multiprocessing.get_context("fork")
+        worker = context.Process(target=invoke, args=("swarm", "run", "--budget", budget, "--manifest", str(manifest)))
+        worker.start()
+        try:
+            worker.join(90)
+            assert worker.exitcode == 74
+        finally:
+            if worker.is_alive():
+                worker.kill()
+                worker.join(10)
+
+    def unavailable(*args, **kwargs):
+        raise AssertionError("Offline settlement contacted the serving or accounting provider")
+
+    monkeypatch.delenv("WAIRU_FIXTURE_TOOL_KEY")
+    monkeypatch.setattr(ProviderManager, "_initialize_configured_provider", unavailable)
+    router_script.update(respond=unavailable, on_catalog=unavailable, on_model_catalog=unavailable, on_accounting=unavailable)
+    journal, workspace = default_journal(), str(Path.cwd())
+    [stream] = journal.streams(workspace, "swarm")
+    roster = read_swarm(journal, workspace, stream["id"])
+    [read] = read_receipts(journal, workspace, stream["id"])
+    assert read["confirmation"] is None and roster["state"] == "open"
+    ledger = BudgetLedger(journal, workspace)
+    charges = ledger.status(budget, attempts=True)
+    assert len(charges["attempts"]) == 2 and charges["settled"] == 714 and charges["held"] == 0
+    args = ("swarm", "resume", stream["id"], "--generation", "1", "--settle", "--at", str(roster["through_seq"]))
+    settled = invoke(*args)
+    assert settled.exit_code == 0, (settled.output, settled.exception)
+    result = json.loads(settled.stdout)["members"][0]["result"]
+    assert result["read_evidence"]["verified"] and result["summary"] == "The pinned line is verified."
+    assert result["usage"]["reported_fees_usd"] == pytest.approx(0.0000007128)
+    assert ledger.status(budget, attempts=True) == charges
+    assert invoke(*args).stdout == settled.stdout

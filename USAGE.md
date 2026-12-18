@@ -2323,6 +2323,20 @@ is paused,
 run `wairu swarm continue BATCH_ID --generation N` and inspect recovery
 again before settling. To continue work that still needs a worker, use
 the separate selective resume command.
+
+For a standalone guarded Lite reviewer, `--settle` also checks the
+original llmcore session when the worker stopped before recording its
+result. Run `wairu swarm status BATCH_ID` for the generation and
+`through_seq`, then use the same configuration as the original launch.
+
+```bash
+wairu --config PROFILE swarm resume BATCH_ID --generation G --settle --at SEQ
+```
+
+Wairu checks the saved final answer, its original settled charge and any
+required evidence. A saved tool proposal, an unconfirmed charge, or a
+reply that still owes work remains pending for selective resume.
+
 An interrupted batch can also settle this way from a Lite worker's saved
 local context stop, including when the host exited before writing the
 member result. Every worker in the batch needs a terminal result or a saved

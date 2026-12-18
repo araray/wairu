@@ -9,12 +9,14 @@ from dataclasses import asdict
 from wairu.sessions.coding_archive import (
     confirm_saved_completion_session,
     read_bound_saved_completion,
+    recover_bound_card_completion,
     saved_completion_spend,
     session_store_client,
 )
 from wairu.sessions.coding_receipts import history_receipt
 from wairu.sessions.journal import JournalConflict
 from wairu.sessions.recorded_answer import recorded_answer_attempt, saved_terminal_answer
+from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_completed_members import (
     retain_completed_member_in,
     validate_member_result_in,
@@ -161,17 +163,39 @@ async def _retain_candidate(client, receipt, manifest, turns):
     worker = turn.worker
     attempt = _eligible_attempt(turn)
     binding = attempt["completion"]
+    key = binding["key"]
+
+    def verified_spend(saved_reply):
+        return saved_completion_spend(saved_reply, key, turn, pool=turn.pool, route=worker.route)
+
+    def completed_answer(saved_reply):
+        terminal = saved_terminal_answer(turn, saved_reply)
+        if terminal is not None:
+            summary = finding_completion(terminal[0], worker.finding_policy)
+            if summary is not None:
+                return terminal[0], summary
+        return None
+
     reply = await read_bound_saved_completion(client, binding, worker.session)
-    terminal = saved_terminal_answer(turn, reply)
-    if terminal is None or (summary := finding_completion(terminal[0], worker.finding_policy)) is None:
+    if reply is None and turn.managed_budget_route is None:
+        ledger = BudgetLedger(receipt.journal, receipt.workspace)
+        guard = await asyncio.to_thread(ledger.bind, turn.budget_id, turn.spend_owner_for_completion(key))
+        reply = await recover_bound_card_completion(
+            client, turn, binding, guard, pool=turn.pool, verify_reply=verified_spend,
+            adopt_if=lambda saved_reply: completed_answer(saved_reply) is not None,
+            settled_only=True,
+        )
+    terminal = completed_answer(reply)
+    if terminal is None:
         return False
+    answer, summary = terminal
     session = await confirm_saved_completion_session(client, worker.session, reply)
-    spend = saved_completion_spend(reply, binding["key"], turn, pool=turn.pool, route=worker.route)
+    spend = verified_spend(reply)
     usage = capture_model_usage(reply)
     fields = usage["fields"]
     route = UsageRoute.observed(fields.get("provider"), fields.get("model"), fields.get("configured_instance"))
     body = {
-        "step": attempt["step"], "text": terminal[0], "calls": [], "runtime": binding["runtime"],
+        "step": attempt["step"], "text": answer, "calls": [], "runtime": binding["runtime"],
         "attempt_sequence": attempt["sequence"], "assistant_id": reply.assistant.id,
         "history": history_receipt(session.messages)["digest"], "spend": spend, "model_usage": usage,
         "stream_finish_reason": reply.stream_finish_reason,

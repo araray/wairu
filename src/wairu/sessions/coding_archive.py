@@ -99,13 +99,18 @@ async def confirm_saved_completion_session(client, session_id, reply):
     return session
 
 
-async def recover_bound_card_completion(client, turn, binding, guard, *, pool, verify_reply, adopt_if=None):
+async def recover_bound_card_completion(client, turn, binding, guard, *, pool, verify_reply, adopt_if=None, settled_only=False):
     """Recover only the original card-priced charge for a pinned native request."""
     from llmcore.exceptions import LLMCoreError, SessionInputChanged
     from llmcore.sessions import SessionInputPin
 
     recover = getattr(client, "recover_card_native_completion", None)
-    if not callable(recover) or (adopt_if is not None and "adopt_if" not in inspect.signature(recover).parameters):
+    options = {}
+    if adopt_if is not None:
+        options["adopt_if"] = adopt_if
+    if settled_only:
+        options["settled_only"] = True
+    if not callable(recover) or (options and not options.keys() <= inspect.signature(recover).parameters.keys()):
         return None
     key = binding["key"]
     attempts = pool.attempt_ids(key) if pool else [key]
@@ -115,7 +120,7 @@ async def recover_bound_card_completion(client, turn, binding, guard, *, pool, v
             guard = guard.ledger.bind(guard.budget, owner)
         return await recover(
             SessionInputPin(**binding["session"]), key, spend_guard=guard, attempts=attempts, verify_reply=verify_reply,
-            **({"adopt_if": adopt_if} if adopt_if is not None else {}),
+            **options,
         )
     except SessionInputChanged as exc:
         raise UnsettledTurn("history_changed", "The pending reply no longer matches the saved session") from exc
