@@ -10,8 +10,10 @@ from llmcore.models import Message
 from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.saved_text_reads import _saved_feedback
 from wairu.sessions.swarm_source_retirement import (
+    archived_numbered_source_paths,
     recent_source_projections,
     recorded_source_revisions,
+    retire_archived_source_text,
     retire_handoff_sources,
     valid_source_retirement,
     whole_file_retirements,
@@ -78,6 +80,33 @@ def test_retirement_keeps_current_siblings_and_historical_archive(tmp_path):
         {"path": "current.txt", "revision": before, "lines": [1, 1]},
     ]
     assert retire_handoff_sources(original, {changed: (before, 18)}) == (original, None)
+
+
+def test_archive_refresh_replaces_cursors_and_tracks_a_removed_source_that_returns(tmp_path):
+    changed, missing, neighbour = (tmp_path / name for name in ("changed", "missing", "neighbour"))
+    before, after = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+    proposal = {"source": "p", "role": "assistant", "calls": [{"id": "batch", "name": "read_file_ranges"}]}
+    reply = {"source": "r", "role": "tool", "result_for": "batch", "numbered_ranges": [
+        {"range": 1, "source_revision_superseded": True, "read_current": {"path": str(changed), "expected_revision": before}},
+        {"range": 2, "source_revision_superseded": True, "path": str(missing), "source_state": "missing"},
+    ], "read_ranges_again": [
+        {"range": 3, "read_again": {"path": str(neighbour), "expected_revision": before},
+         "next_read": {"path": str(neighbour), "expected_revision": before, "offset": 2}},
+    ]}
+    unpaired = {**reply, "source": "unpaired"}
+    text = "\n".join(map(json_line, (proposal, reply, unpaired)))
+    current = {changed: (after, 1), missing: (after, 1), neighbour: ("missing", 1)}
+    assert list(archived_numbered_source_paths(text)) == [("read_file_ranges", path) for path in current]
+    assert retire_archived_source_text(text, current) == text
+    first, projected, untouched = map(json.loads, retire_archived_source_text(text, current, refresh_cursors=True).splitlines())
+    assert first == proposal and untouched == unpaired
+    assert projected["numbered_ranges"] == [
+        {"range": index, "source_revision_superseded": True, "read_current": {"path": str(path), "expected_revision": after}}
+        for index, path in enumerate((changed, missing), 1)
+    ]
+    assert projected["read_ranges_again"] == [
+        {"range": 3, "source_revision_superseded": True, "path": str(neighbour), "source_state": "missing"},
+    ]
 
 
 def test_recorded_source_revisions_adopt_latest_approved_edit_even_with_reused_wire_id(tmp_path):

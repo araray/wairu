@@ -925,7 +925,8 @@ async def add(self, kind, key, **options):
     settled = await original(self, kind, key, **options)
     if os.environ.get("CUT_AFTER_DARWIN_FIRST_TURN") == "1" and self.iteration == 0 and kind == "turn.closed":
         os.kill(os.getpid(), signal.SIGKILL)
-    if os.environ.get("CUT_AFTER_DARWIN_NEXT_START") == "1" and self.iteration == 1 and kind == "attempt.started":
+    if (self.iteration == 1 and kind == "attempt.started"
+            and os.environ.get("CUT_AFTER_DARWIN_NEXT_START") == str(options["step"])):
         os.kill(os.getpid(), signal.SIGKILL)
     if os.environ.get("CUT_AFTER_DARWIN_ARCHIVE") == "1" and kind == "tool.result":
         result = options["result"]
@@ -935,7 +936,8 @@ async def add(self, kind, key, **options):
         if self.iteration == 0 and kind == "turn.closed":
             assert options["darwin_limit_reason"] in {"tool_attempt_limit", "forced_finalize", "synthesis_fallback"}
             os.kill(os.getpid(), signal.SIGKILL)
-    elif self.iteration == 1 and kind == "attempt.settled" and options["darwin_input"]["operation"] == "cognitive.plan":
+    elif (not os.environ.get("CUT_AFTER_DARWIN_NEXT_START") and self.iteration == 1 and kind == "attempt.settled"
+            and options["darwin_input"]["operation"] == "cognitive.plan"):
         os.kill(os.getpid(), signal.SIGKILL)
     return settled
 RecordedWorkerTurn.add = add
@@ -946,7 +948,8 @@ main()
                        "Change the state in source.txt from pending to approved.")
     original_revision = byte_revision(b"state=pending\n")
     revised_revision = byte_revision(b"state=reviewed\n")
-    latest_revision = byte_revision(b"state=revised-again\n") if refreshed else revised_revision
+    decision_revision = byte_revision(b"state=revised-again\n") if refreshed else revised_revision
+    latest_revision = byte_revision(b"state=checked-after-retry\n") if refreshed else revised_revision
 
     class Writer:
         def __init__(self):
@@ -977,7 +980,7 @@ main()
                 if archive and phase == 4:
                     assert "1|state=pending" not in text, "The settled archive reused the original edit preimage"
                     if refreshed:
-                        assert "read_current" in text and revised_revision in text and latest_revision not in text
+                        assert "read_current" in text and revised_revision in text and decision_revision not in text
                         assert "1|neighbour=unchanged" in text
                 return "Plan:\n1. Advance the assigned state.\nReasoning:\nUse the recorded source."
             if phase == 2:
@@ -1002,6 +1005,9 @@ main()
                 if phase == 5:
                     assert "read_worker_history" in {tool["function"]["name"] for tool in wire["tools"]}
                     assert "1|state=pending" not in text
+                    if refreshed:
+                        seen = (decision_revision in text, latest_revision in text, revised_revision in text)
+                        assert seen == (True, False, False), "The new decision offered the cursor pinned by the earlier plan"
                     return "archive-list", "read_worker_history", {"iteration": 0, "path": "source.txt"}
                 if phase == 6:
                     assert original_revision in text and "1|state=pending" not in text
@@ -1010,10 +1016,10 @@ main()
                     }
                 if phase == 7:
                     assert "historical worker source" in text and "1|state=pending" in text
-                    assert original_revision in text and latest_revision not in text
+                    assert original_revision in text and (latest_revision in text) == refreshed
                     return "current-file", "read_file_lines", {"path": "source.txt"}
                 if phase == 8:
-                    current = "state=revised-again" if refreshed else "state=reviewed"
+                    current = "state=checked-after-retry" if refreshed else "state=reviewed"
                     assert f"1|{current}" in text and latest_revision in text
                     return "finish-edit", "patch_file", {
                         "path": "source.txt", "old_string": current, "new_string": "state=approved",
@@ -1063,10 +1069,10 @@ main()
         def command(*args, interrupted=False, expected=0):
             launch = (sys.executable, ["-c", cut]) if interrupted else (entry, [])
             code, expired, out, err = fixture.invoke(launch[0], [*launch[1], *flags[:2], *args], env, origin, 60)
-            assert not expired and code == (-signal.SIGKILL if interrupted else expected), (
-                (out + err).decode(errors="replace"), writer.failures,
-            )
             assert not writer.failures, writer.failures
+            assert not expired and code == (-signal.SIGKILL if interrupted else expected), (
+                (out + err).decode(errors="replace"),
+            )
             return None if interrupted else json.loads(out)
 
         owned = ("--owns", "neighbour.txt") if refreshed else ()
@@ -1098,21 +1104,29 @@ main()
         assert len(writer.requests) == at_cut
         generation = 1
         if refreshed:
-            env["CUT_AFTER_DARWIN_NEXT_START"] = "1"
+            env["CUT_AFTER_DARWIN_NEXT_START"] = "0"
             command("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", interrupted=True)
-            env.pop("CUT_AFTER_DARWIN_NEXT_START")
             assert len(writer.requests) == 3
             (checkout / "source.txt").write_text("state=revised-again\n")
-            report = command("swarm", "resume", batch["id"], "--generation", "2", "--member", "1", "--retry-unknown")
+            env["CUT_AFTER_DARWIN_NEXT_START"] = "1"
+            command("swarm", "resume", batch["id"], "--generation", "2", "--member", "1", "--retry-unknown", interrupted=True)
+            env.pop("CUT_AFTER_DARWIN_NEXT_START")
+            assert len(writer.requests) == 4
+            (checkout / "source.txt").write_text("state=checked-after-retry\n")
+            report = command("swarm", "resume", batch["id"], "--generation", "3", "--member", "1", "--retry-unknown")
             turns = (list(journal.replay(str(origin), "swarm-turn", row["id"]))
                      for row in journal.streams(str(origin), "swarm-turn"))
             [events] = [turn for turn in turns if "darwin_opening_source_revisions" in turn[0]["body"]]
             assert events[0]["body"]["darwin_opening_source_revisions"] == {
                 "source.txt": revised_revision, "neighbour.txt": byte_revision(b"neighbour=unchanged\n"),
             }
-            first, second = [row["body"]["darwin_input"] for row in events
-                             if row["kind"] == "attempt.started" and row["body"]["step"] == 0]
-            assert first == second
+            for step in (0, 1):
+                first, second = [row["body"] for row in events
+                                 if row["kind"] == "attempt.started" and row["body"]["step"] == step]
+                assert first["darwin_input"] == second["darwin_input"]
+                assert first["darwin_live_source_revisions"] == second["darwin_live_source_revisions"]
+                if step:
+                    assert first["darwin_live_source_revisions"]["source.txt"] == decision_revision
             generation = None
         elif archive:
             env["CUT_AFTER_DARWIN_ARCHIVE"] = "1"
@@ -1157,7 +1171,7 @@ main()
     assert reasons == expected[ending]
 
 
-@pytest.mark.parametrize("history", ["omitted-read", "changed-transcript", "refreshed-brief", "source-budget"])
+@pytest.mark.parametrize("history", ["omitted-read", "changed-transcript", "refreshed-brief", "source-budget", "refreshed-phase"])
 def test_darwin_follow_recovers_historical_and_current_source(tmp_path, history):
     origin, checkout = tmp_path / "origin", tmp_path / "checkout"
     origin.mkdir()
@@ -1166,7 +1180,9 @@ def test_darwin_follow_recovers_historical_and_current_source(tmp_path, history)
     written = "archive-key=verified-8319"
     neighbour = "neighbour-key=unchanged-3341"
     limited = history == "source-budget"
-    large_brief = history in {"refreshed-brief", "source-budget"}
+    recheck_phase = history == "refreshed-phase"
+    latest = "archive-key=latest-4793" if recheck_phase else current
+    large_brief = history in {"refreshed-brief", "source-budget", "refreshed-phase"}
     alter_transcript = history == "changed-transcript"
     filler = [(f"{index}: unchanged reference material for the shared review. " * 7).strip() for index in range(15)]
     original = "\n".join([*filler[:7], historical, *filler[7:]]) + "\n"
@@ -1178,6 +1194,7 @@ def test_darwin_follow_recovers_historical_and_current_source(tmp_path, history)
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "original")
     initial_revision = byte_revision(original.encode())
     live_revision = byte_revision(original.replace(historical, current).encode())
+    latest_revision = byte_revision(original.replace(historical, latest).encode())
     follow_task = "Recover the old reference from the saved reads, verify the current file, and update the reference."
     entry = Path(sys.executable).with_name("wairu")
     cut = """
@@ -1203,6 +1220,7 @@ main()
             self.lock = threading.Lock()
             self.requests, self.failures = [], []
             self.following = False
+            self.prior_receipt = None
 
         def answer(self, wire):
             text = "\n".join(message["content"] or "" for message in wire["messages"])
@@ -1218,6 +1236,8 @@ main()
                         else:
                             assert "source_revision_superseded" in text
                             assert "read_current" in text and live_revision in text and neighbour in text
+                    if recheck_phase:
+                        assert latest_revision not in text
                 return "Plan:\n1. Check the source evidence and update the assigned reference."
             if phase == 2:
                 ranges = [{"path": "source.txt", "limit": 16}]
@@ -1233,17 +1253,27 @@ main()
             if phase == 4:
                 return "Final Answer: Updated the first recorded reference. GOAL_COMPLETE"
             assert self.following
+            if recheck_phase:
+                if phase == 6:
+                    return "check-neighbour", "read_file_ranges", {"ranges": [{"path": "neighbour.txt", "limit": 1}]}
+                phase -= 1
             if phase == 6:
                 offered = {tool["function"]["name"]: tool["function"]["parameters"] for tool in wire["tools"]}
                 assert "prior" in offered["read_worker_history"]["properties"]
                 assert historical not in text
+                if recheck_phase:
+                    assert latest_revision not in text and neighbour in text
+                    (checkout / "source.txt").write_text(original.replace(historical, latest))
                 return "prior-list", "read_worker_history", {"prior": True, "path": "source.txt"}
             if phase == 7:
                 assert initial_revision in text, "The prior read listing lost its revision"
                 assert historical not in text, "The archive listing included the raw page"
-                [receipt] = set(re.findall(r'"receipt"\s*:\s*(\d+)', text.replace(r'\"', '"')))
+                if recheck_phase:
+                    assert latest_revision in text and neighbour in text, "The decision retained the planning cursor"
+                receipts = set(re.findall(r'"receipt"\s*:\s*(\d+)', text.replace(r'\"', '"')))
+                assert str(self.prior_receipt) in receipts, "The archived source receipt was absent from the listing"
                 return "prior-file", "read_worker_history", {
-                    "prior": True, "receipt": int(receipt), "batch_index": 1, "line": 8, "limit": 60,
+                    "prior": True, "receipt": self.prior_receipt, "batch_index": 1, "line": 8, "limit": 60,
                 }
             if phase == 8:
                 assert f"8|{historical}" in text and initial_revision in text
@@ -1251,9 +1281,9 @@ main()
                     assert current not in text
                 return "current-file", "read_file_lines", {"path": "source.txt", "offset": 8, "limit": 1}
             if phase == 9:
-                assert f"8|{current}" in text and live_revision in text
+                assert f"8|{latest}" in text and latest_revision in text
                 return "edit-followed", "patch_file", {
-                    "path": "source.txt", "old_string": current, "new_string": written, "expected_revision": live_revision,
+                    "path": "source.txt", "old_string": latest, "new_string": written, "expected_revision": latest_revision,
                 }
             assert phase == 10
             return "Final Answer: Updated the reference after verifying the archived and live text. GOAL_COMPLETE"
@@ -1287,16 +1317,19 @@ main()
                           "--member-engine", "1=darwin", "--require-edit", "1")
         assert initial["state"] == "completed" and len(writer.requests) == 4
         [member] = initial["members"]
+        transcript = tmp_path / "sessions" / f"{member['result']['transcript']['session_id']}.json"
+        messages = [message for message in json.loads(transcript.read_text())["messages"] if message["role"] != "system"]
+        [writer.prior_receipt] = [index for index, message in enumerate(messages, 1)
+                                  if message["role"] == "tool" and historical in message["content"]]
         writer.following = True
         command("swarm", "follow", member["agent_id"], follow_task, "--engine", "darwin", "--require-edit", interrupted=True)
-        assert len(writer.requests) == 7 and current in (checkout / "source.txt").read_text()
+        assert len(writer.requests) == 7 + recheck_phase and latest in (checkout / "source.txt").read_text()
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         [successor] = [row for row in journal.streams(str(origin), "swarm") if row["id"] != initial["batch_id"]]
         batch = successor["id"]
         [recovery] = command("swarm", "recovery", batch)["workers"]
         assert recovery["action"] == "resume" and recovery["retry_unknown"] is False
         if alter_transcript:
-            transcript = tmp_path / "sessions" / f"{member['result']['transcript']['session_id']}.json"
             saved = transcript.read_text()
             assert historical in saved
             transcript.write_text(saved.replace(historical, "archive-key=forged-0000"))
@@ -1313,9 +1346,9 @@ main()
         assert worker["result"]["transcript"]["messages"] > member["result"]["transcript"]["messages"]
         timeline = command("swarm", "timeline", batch, "--member", "1")
     assert [row["tool"] for row in timeline["worker_events"] if row["kind"] == "tool.result"] == [
-        "read_worker_history", "read_worker_history", "read_file_lines", "patch_file",
+        *(["read_file_ranges"] if recheck_phase else []), "read_worker_history", "read_worker_history", "read_file_lines", "patch_file",
     ]
-    assert len(writer.requests) == 10 and written in (checkout / "source.txt").read_text()
+    assert len(writer.requests) == 10 + recheck_phase and written in (checkout / "source.txt").read_text()
     assert (origin / "source.txt").read_text() == original
 
 
