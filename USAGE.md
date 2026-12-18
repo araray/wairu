@@ -12025,6 +12025,15 @@ under `[wairu.swarm_compaction]` to bound each check. Either value can be
 zero. `wairu swarm timeline` reports the Lite read receipts that were
 superseded and the file counts for Darwin's fresh and reused checks.
 
+Both engines also recheck files in previously delivered built-in
+`grep` results. When a matched file changes or disappears, its old
+matches and the page's continuation are removed. The worker can keep
+using verified sibling matches, reopen a result at its current revision
+or repeat the search for a new page. Set
+`[wairu.swarm_compaction].worktree_live_grep` or
+`[wairu.swarm_darwin].retire_grep_sources` to `false` to disable the
+grep checks for new workers.
+
 When Darwin confirms an inner limit, Wairu can continue unfinished work
 within the remaining Swarm turns. A report that needs an operator decision
 still stops the worker. If the original checkout is unchanged and the

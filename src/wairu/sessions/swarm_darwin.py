@@ -19,6 +19,7 @@ from wairu.sessions.batch_patch import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.context_retry_evidence import record_context_rejection
+from wairu.sessions.darwin_source_history import GREP_SOURCE_POLICY
 from wairu.sessions.journal import contract_bytes, contract_digest
 from wairu.sessions.spending import format_usd, valid_managed_charge_fields
 from wairu.sessions.summary_live_sources import live_limits, valid_live_limits
@@ -159,7 +160,7 @@ def read_darwin_binding(binding):
         "edit_correction_evidence", "scope_reserved_edit_decisions", "max_draft_repair_turns", "show_spend_availability",
         "max_phase_input_tokens", "pool_input_fallback", "turn_history", "continue_after_limit", "scope_limit_continuation",
         "workflow_reader", "observe_source_reads", "recall_source_reads", "preserve_original_assignment",
-        LIVE_SOURCE_LIMITS,
+        LIVE_SOURCE_LIMITS, GREP_SOURCE_POLICY,
     } != set(_ENGINE_ARGS):
         raise ValueError("Invalid recorded Darwin worker binding")
     descriptor = binding["descriptor"]
@@ -188,6 +189,9 @@ def read_darwin_binding(binding):
             not valid_live_limits(binding[LIVE_SOURCE_LIMITS])
             or descriptor.get("prepare_history_results") is not True
             or descriptor.get("project_history_results") is not True
+        ))
+        or (GREP_SOURCE_POLICY in binding and (
+            binding[GREP_SOURCE_POLICY] is not True or LIVE_SOURCE_LIMITS not in binding
         ))
         or ("history_limits" in descriptor and (
             not descriptor["history_limits"] or not _valid_history_limits(descriptor["history_limits"])
@@ -375,6 +379,9 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
             scope_limits = live_limits(config, scope="source", section="wairu.swarm_darwin")
             if scope_limits:
                 policy["prepare_history_results"] = True
+    retire_grep = config.get(GREP_SOURCE_POLICY, True)
+    if type(retire_grep) is not bool:
+        raise ValueError(f"Set wairu.swarm_darwin.{GREP_SOURCE_POLICY} to true or false")
     batch_limit = config.get("max_calls_per_reply", 1)
     if type(batch_limit) is not int or batch_limit < 1:
         raise ValueError("Set wairu.swarm_darwin.max_calls_per_reply to a positive integer")
@@ -534,6 +541,7 @@ def admit_darwin_binding(client, config, runtime=None, *, guarded=False, pooled=
         **{key: config.get(key) for key in (*_LIMITS, "planning_mode")},
         "descriptor": descriptor,
         **({LIVE_SOURCE_LIMITS: scope_limits} if scope_limits else {}),
+        **({GREP_SOURCE_POLICY: True} if scope_limits and retire_grep else {}),
         **({"recall_source_reads": True} if recall_source_reads else {}),
         **({"preserve_original_assignment": True} if preserve_assignment else {}),
         **({"observe_source_reads": True} if observe_reads else {}),
@@ -782,28 +790,33 @@ def _history_source_projectors(receipts, archives, live_sources=None):
     )
 
     prepared_step = None
-    current, observed, projections = {}, None, {}
+    current, checked_edits, observed, projections = {}, {}, None, {}
     saved_live = None
 
     def refresh(ordinal):
-        nonlocal prepared_step, current, observed, projections, saved_live
+        nonlocal prepared_step, current, checked_edits, observed, projections, saved_live
         step = ordinal - 1
         revisions = live_sources.revisions(step) if live_sources is not None else None
         if step != prepared_step or revisions != saved_live:
             prepared_step = step
             saved_live = revisions
-            current = coding_source_revisions(receipts, step)
-            if live_sources is not None:
-                # These revisions are backed by the phase receipt, separate from native edit results.
-                current.update({live_sources.root / path: (revision, True)
-                                for path, revision in revisions.items()})
+            checked_edits = coding_source_revisions(receipts, step)
+            # These revisions are backed by the phase receipt, separate from native edit results.
+            current = checked_edits if live_sources is None else checked_edits | {
+                live_sources.root / path: (revision, True) for path, revision in revisions.items()
+            }
             observed = None
             projections = {}
         return step
 
     def project_result(ordinal, tool, result):
         nonlocal observed
-        if tool not in {"read_file_lines", "read_file_ranges"} or result.is_error:
+        if result.is_error:
+            return None
+        if tool == "grep" and live_sources is not None:
+            step = refresh(ordinal)
+            return live_sources.project_grep(step, result, checked_edits)
+        if tool not in {"read_file_lines", "read_file_ranges"}:
             return None
         step = refresh(ordinal)
         if not current:

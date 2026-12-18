@@ -4,9 +4,10 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
+from wairu.sessions.darwin_source_history import grep_source_cursors, project_grep_sources, saved_grep_payload
 from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.live_search_sources import LiveSearchUpdate, observe_live_search
-from wairu.sessions.saved_text_reads import saved_text_root
+from wairu.sessions.saved_text_reads import _saved_feedback, covered_tool_results, saved_text_root
 from wairu.sessions.search_source_retirement import native_search_feedback, native_workspace_search
 from wairu.sessions.summary_live_sources import (
     LiveSourceChecks,
@@ -29,6 +30,12 @@ def live_native_source_limits(opened):
     if opened.get("worker", {}).get("worktree"):
         return (opened.get("compaction") or {}).get(WORKTREE_LIVE_LIMITS)
     return opened.get("recent_live_source_limits")
+
+
+def live_worktree_grep(opened):
+    from wairu.sessions.swarm_compaction import WORKTREE_LIVE_GREP
+
+    return bool(opened.get("worker", {}).get("worktree") and (opened.get("compaction") or {}).get(WORKTREE_LIVE_GREP))
 
 
 class LiveNativeSources:
@@ -66,7 +73,30 @@ class LiveNativeSources:
             return self._replace(tool, target.relative_to(self.root).as_posix(), page.get("revision"), sequence)
         return None
 
-    def _updates(self, messages, selected, *, staged_at=None):
+    def _grep_updates(self, messages, selected, literal_quotes):
+        for message, _, step, call in covered_tool_results(self.turn, messages, "grep"):
+            if message.id not in selected:
+                continue
+            key = self.turn.call_key(step, call["id"])
+            saved = self.turn.results.get(key, {})
+            payload = saved_grep_payload(saved)
+            if not payload or message.content != _saved_feedback(saved["result"]):
+                continue
+            sequence = self.turn.result_sequences[key]
+            cursors = grep_source_cursors(payload, self.root)
+            live = {}
+            for cursor in cursors:
+                path = Path(cursor["path"])
+                relative = path.relative_to(self.root).as_posix()
+                if self._replace("grep", relative, cursor["expected_revision"], sequence):
+                    live[str(path)] = self.retired[str(sequence)][relative]
+            if live:
+                if literal_quotes is not None and literal_quotes[message.id][1].get("text") != message.content:
+                    payload = None
+                if update := project_grep_sources(cursors, payload, sequence, {}, live):
+                    yield message, sequence, update
+
+    def _updates(self, messages, selected, *, staged_at=None, literal_quotes=None):
         for message, tool, sequence in native_numbered_feedback(self.turn, messages):
             if message.id not in selected:
                 continue
@@ -87,6 +117,8 @@ class LiveNativeSources:
                     continue
                 if marker := self._replace("read_file", source["path"], source["revision"], sequence):
                     yield message, sequence, marker
+        if live_worktree_grep(self.turn.opened):
+            yield from self._grep_updates(messages, selected, literal_quotes)
         if self.turn.opened.get("live_search_source_history") is True:
             for message, report, released, sequence in native_search_feedback(self.turn, messages, staged_at=staged_at):
                 if message.id not in selected or not (update := observe_live_search(self.checks, report, released)):
@@ -146,7 +178,7 @@ class LiveNativeSources:
         selected = {message.id for message in messages if message.role == "tool" and message.id in quotes
                     and quotes[message.id][1]["result_for"] == (message.tool_call_id or message.metadata.get("tool_call_id"))}
         changed = {}
-        for message, sequence, update in self._updates(messages, selected):
+        for message, sequence, update in self._updates(messages, selected, literal_quotes=quotes):
             index, quote = quotes[message.id]
             envelope = {key: quote[key] for key in ("source", "role", "result_for") if key in quote}
             superseded = {**envelope, "source_revision_superseded": True}
@@ -157,6 +189,8 @@ class LiveNativeSources:
                 superseded = {**envelope, "search_evidence_superseded": True, "repeat_search": True}
             else:
                 revised = {**envelope, **update}
+                if update.get("rerun_search"):
+                    superseded["rerun_search"] = True
             rendered = json_line(revised)
             if rendered != lines[index]:
                 changed[index] = (sequence, rendered, json_line(superseded))
@@ -210,18 +244,28 @@ def valid_live_retirement(record, turn, step):
     if not isinstance(record, dict) or not record:
         return False
     limits = live_native_source_limits(turn.opened)
+    grep = live_worktree_grep(turn.opened)
     reads = {str(turn.result_sequences[key]): row["result"] for key, row in turn.results.items()
              if row["step"] < step and row.get("executed") is True and row["result"].get("success") is True
              and (row["result"].get("file_page") is True or row["result"].get("compact_range_feedback") is True
                   or (turn.opened.get("whole_file_source_history") and row["result"].get("local_text_observation"))
+                  or (grep and saved_grep_payload(row))
                   or (turn.opened.get("live_search_source_history") and native_workspace_search(row)))}
     root, paths = Path(saved_text_root(turn)), set()
     for sequence, affected in record.items():
         if sequence not in reads or not isinstance(affected, dict) or not affected:
             return False
+        execution = reads[sequence]
+        if execution["tool_name"] == "grep":
+            cursors = grep_source_cursors(execution["result"], root)
         for path, observed in affected.items():
-            if (not _relative_path(path) or not (observed == "missing" or _revision(observed))
-                    or not cursor_matches_observation(root, {"path": path, "expected_revision": observed}, reads[sequence])):
+            if not _relative_path(path) or not (observed == "missing" or _revision(observed)):
+                return False
+            if execution["tool_name"] == "grep":
+                matches = any(cursor["path"] == str(root / path) and observed != cursor["expected_revision"] for cursor in cursors)
+            else:
+                matches = cursor_matches_observation(root, {"path": path, "expected_revision": observed}, execution)
+            if not matches:
                 return False
             paths.add(path)
     return len(paths) <= limits["paths"]

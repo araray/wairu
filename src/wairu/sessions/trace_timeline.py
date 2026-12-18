@@ -394,7 +394,8 @@ def project_coding_timeline(rows, needed=(), *, extra_tool_labels=()):
                     entry[field] = retired
             checked_reads = set()
             for field, tools, items, label in (
-                ("live_source_retirement", {"read_file", "read_file_lines", "read_file_ranges", "search_code"}, dict, "sources"),
+                ("live_source_retirement",
+                 {"read_file", "read_file_lines", "read_file_ranges", "search_code", "grep"}, dict, "sources"),
                 ("live_search_edge_retirement", {"search_code"}, list, "edges"),
             ):
                 if not isinstance(live := body.get(field), dict) or not live:

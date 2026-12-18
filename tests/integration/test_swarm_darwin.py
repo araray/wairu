@@ -1655,22 +1655,27 @@ main()
 
 
 @pytest.mark.parametrize("mode", ["direct", "observed", "resume-before-report", "inherited-history",
-                                  "external-after-delivery", "external-pinned-retry"])
+                                  "external-after-delivery", "external-pinned-retry",
+                                  "external-grep-grouped", "external-grep-retry", "external-grep-deleted"])
 def test_darwin_retires_superseded_native_source_in_the_next_phase(tmp_path, mode):
     import wairu
 
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     old, new = "pending source value", "verified source value"
-    other = "a still current neighbouring file"
+    other = "a still current neighbouring source file"
     (origin / "source.txt").write_text(old + "\n")
     (origin / "neighbour.txt").write_text(other + "\n")
+    grep = mode.startswith("external-grep-")
+    if grep:
+        (origin / "tail.txt").write_text("source outside the first match page\n")
     fixture.git(origin, "init", "-qb", "main")
     fixture.git(origin, "add", ".")
     fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "base")
     inherited = mode == "inherited-history"
     external = mode.startswith("external-")
-    pinned_retry = mode == "external-pinned-retry"
+    pinned_retry = mode in ("external-pinned-retry", "external-grep-retry")
+    deleted = mode == "external-grep-deleted"
     latest = "latest external source value"
     repair_phase = 5 if inherited else 3
 
@@ -1685,6 +1690,9 @@ def test_darwin_retires_superseded_native_source_in_the_next_phase(tmp_path, mod
             if phase == 1 or (inherited and phase == 4):
                 return "Plan:\n1. Read both files.\n2. Update the assigned source.\nReasoning:\nRetain the neighbouring file."
             if phase == 2:
+                if grep:
+                    return "search", "grep", {"pattern": "source", "include": "*.txt", "max_results": 2,
+                                               "view": "lines" if pinned_retry else "grouped"}
                 return "read", "read_file_ranges", {"ranges": [
                     {"path": "source.txt", "offset": 1, "limit": 1}, {"path": "neighbour.txt", "offset": 1, "limit": 1},
                 ]}
@@ -1692,7 +1700,10 @@ def test_darwin_retires_superseded_native_source_in_the_next_phase(tmp_path, mod
                 assert "1|" + old in text and "1|" + other in text
                 return "Final Answer: Read both files. The edit is still pending."
             if phase == repair_phase:
-                assert "1|" + old in text and "1|" + other in text
+                if grep:
+                    assert old in text and other in text and "next_search" in text
+                else:
+                    assert "1|" + old in text and "1|" + other in text
                 if external:
                     return "neighbour", "read_file_lines", {"path": "neighbour.txt", "offset": 1, "limit": 1}
                 return "repair", "patch_file", {"path": "source.txt", "old_string": old, "new_string": new,
@@ -1700,8 +1711,23 @@ def test_darwin_retires_superseded_native_source_in_the_next_phase(tmp_path, mod
             if pinned_retry and phase == repair_phase + 2:
                 assert "1|" + latest in text and "1|" + old not in text
                 return "Final Answer: Checked the latest source. GOAL_COMPLETE"
-            assert phase == repair_phase + 1 and "source_revision_superseded" in text, "Darwin kept the old numbered source after the edit"
-            assert "1|" + old not in text and "1|" + other in text
+            if phase != repair_phase + 1 or "source_revision_superseded" not in text:
+                raise ValueError("Darwin kept old source evidence after the edit")
+            assert ("1|" + old) not in text and ("1|" + other) in text
+            if grep:
+                if old in text or "rerun_search" not in text or "next_search" in text:
+                    raise ValueError("Darwin did not replace the obsolete grep page and cursor")
+                history = re.search(r'\{\s*"recent_iterations":', text)
+                summaries = json.JSONDecoder().raw_decode(text[history.start():])[0]["recent_iterations"]
+                [report] = [json.loads(row["tool_result"]["content"]) for row in summaries
+                            if "rerun_search" in row.get("tool_result", {}).get("content", "")]
+                assert report["count"] == 1
+                [match] = report["matches"] if pinned_retry else report["files"]
+                assert match["file"] == str(checkout / "neighbour.txt")
+                assert other in json.dumps(match)
+            if deleted:
+                assert "missing" in text and "read_current" not in text
+                return "Final Answer: The old search page was invalidated. GOAL_COMPLETE"
             assert byte_revision((new + "\n").encode()) in text
             if external:
                 assert "read_current" in text
@@ -1760,8 +1786,12 @@ main()
             assert code == 74 and not expired and len(writer.requests) == 3, (output.decode(), error.decode(), writer.failures)
             if external:
                 assert (checkout / "source.txt").read_text() == old + "\n"
-                (checkout / "source.txt").write_text(new + "\n")
-            assert (checkout / "source.txt").read_text() == new + "\n"
+                if deleted:
+                    (checkout / "source.txt").unlink()
+                else:
+                    (checkout / "source.txt").write_text(new + "\n")
+            if not deleted:
+                assert (checkout / "source.txt").read_text() == new + "\n"
             config.write_text(config.read_text().replace("retire_stale_tool_sources=true", "retire_stale_tool_sources=false"))
             [interrupted] = run("swarm", "list")
             retry = ("swarm", "resume", interrupted["id"], "--generation", "1", "--member", "1", "--retry-unknown")
@@ -1784,14 +1814,17 @@ main()
             timeline = run("swarm", "timeline", batch["batch_id"])
             checks = [row["darwin_live_sources"] for row in timeline["worker_events"]
                       if row.get("step") == 3 and row.get("darwin_live_sources")]
-            assert checks == [{"files": 2, "missing": 0, "reused": False}] + (
+            assert checks == [{"files": 2, "missing": int(deleted), "reused": False}] + (
                 [{"files": 2, "missing": 0, "reused": True}] if pinned_retry else []
             )
             text = format_swarm_timeline(timeline)
-            assert "Live source check · 2 files · 0 missing" in text
+            assert f"Live source check · 2 files · {int(deleted)} missing" in text
             if pinned_retry:
                 assert "Pinned source check reused · 2 files · 0 missing" in text
-        assert (checkout / "source.txt").read_text() == (latest if pinned_retry else new) + "\n"
+        if deleted:
+            assert not (checkout / "source.txt").exists()
+        else:
+            assert (checkout / "source.txt").read_text() == (latest if pinned_retry else new) + "\n"
         assert (checkout / "neighbour.txt").read_text() == other + "\n"
         assert (origin / "source.txt").read_text() == old + "\n"
 

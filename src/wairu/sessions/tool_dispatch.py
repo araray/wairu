@@ -3164,7 +3164,10 @@ class ToolDispatcher:
                 or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
                 or (source is not None and (type(source) is not ScopedToolSource
                                            or source.direct_handler(name) is not tool.handler))
-                or not ((name == "read_file_lines" and _is_builtin_file_reader(tool)) or _is_builtin_range_reader(tool))):
+                or not ((name == "read_file_lines" and _is_builtin_file_reader(tool))
+                        or _is_builtin_range_reader(tool) or _is_builtin_grep(tool))):
+            return False
+        if name == "grep" and not self._allows_worktree_live_read(entries, checkout, "read_file_lines", path):
             return False
         reader = tool.handler.__self__
         target = checkout.root / path
@@ -6342,7 +6345,7 @@ class ToolDispatcher:
                     if projections:
                         prepared_options = {**prepared_options, "tool_result_projections": projections}
             live_retirement = live_edge_retirement = live_handoff_retirement = None
-            from wairu.sessions.live_native_sources import LiveNativeSources, live_native_source_limits
+            from wairu.sessions.live_native_sources import LiveNativeSources, live_native_source_limits, live_worktree_grep
 
             if step and live_source_allowed and live_native_source_limits(receipts.opened):
                 replay_revisions = previous.get("live_source_retirement", {}) if worker_turn and owner_retry else None
@@ -6352,6 +6355,8 @@ class ToolDispatcher:
                     if staged:
                         prepared_options = {**prepared_options, "required_staged_tool_result_projections": staged}
                 history_tools = {"read_file", "read_file_lines", "read_file_ranges"}
+                if live_worktree_grep(receipts.opened):
+                    history_tools.add("grep")
                 if receipts.opened.get("live_search_source_history") is True:
                     history_tools.add("search_code")
                 if any(row["step"] < step - 1 and row["result"]["tool_name"] in history_tools

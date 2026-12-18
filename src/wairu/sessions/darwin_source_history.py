@@ -118,7 +118,7 @@ def _grep_rows(payload):
     return field, rows if isinstance(rows, list) else ()
 
 
-def _grep_cursors(payload, root):
+def grep_source_cursors(payload, root):
     _, rows = _grep_rows(payload)
     files = {}
     for row in rows:
@@ -128,6 +128,15 @@ def _grep_cursors(payload, root):
         if _valid_grep_cursor(cursor, root):
             files.setdefault((cursor["path"], cursor["expected_revision"]), cursor)
     return list(files.values())
+
+
+def saved_grep_payload(saved):
+    result = saved.get("result", {})
+    payload = result.get("result")
+    if (saved.get("executed") is True and result.get("success") is True and result.get("tool_name") == "grep"
+            and isinstance(payload, dict) and "error" not in payload):
+        return payload
+    return None
 
 
 def validate_source_history(rows, maximum, tail, *, plain_root=None, grep_root=None, search_root=None):
@@ -276,7 +285,7 @@ class DarwinSourceHistory:
             cursors, source = search_coordinates(payload, self._root)
             search["source_root"] = source
         elif action.name == "grep":
-            cursors = _grep_cursors(payload, self._root)
+            cursors = grep_source_cursors(payload, self._root)
         else:
             cursors = _cursors(action.name, payload)
         if not any(cursors):
@@ -426,32 +435,42 @@ def _cursor_marker(cursor, through, current, live):
 
 
 def _project_grep(summary, result, read, raw, current, bound, *, live=None):
+    payload = _decode(raw) if contract_digest(raw) == read["digest"] else None
+    projected = project_grep_sources(read["cursors"], payload, read["through"], current, live or {}, bound=bound)
+    return _project_summary(summary, result, json_line(projected), bound, source="grep") if projected else summary
+
+
+def project_grep_sources(cursors, payload, through, current, live, *, bound=None):
+    """Keep unchanged matches and drop the continuation of a superseded page."""
     superseded, retained = {}, []
-    for cursor in read["cursors"]:
+    for cursor in cursors:
         path, revision = cursor["path"], cursor["expected_revision"]
-        if marker := _cursor_marker(cursor, read["through"], current, live or {}):
+        if marker := _cursor_marker(cursor, through, current, live):
             superseded[path, revision] = marker if "read_current" in marker else {"path": path, **marker}
         else:
             retained.append(cursor)
     if not superseded:
-        return summary
+        return None
 
     # The old continuation depends on the original ordered match prefix.
     affected = list(superseded.values())
-    metadata = {"superseded_files": affected, "rerun_search": True}
-    if contract_digest(raw) == read["digest"] and (payload := _decode(raw)) is not None:
+    metadata = {"rerun_search": True, "superseded_files": affected}
+    if bound is not None:
+        # Preserve the existing recorded foreground encoding on replay.
+        metadata = {"superseded_files": affected, "rerun_search": True}
+    if payload is not None:
         field, rows = _grep_rows(payload)
         kept = [row for row in rows if (row["file"], row["revision"]) not in superseded]
         count = sum(len(row["matches"]) for row in kept) if field == "files" else len(kept)
         projected = {**metadata, field: kept, "count": count}
         if "read_defaults" in payload:
             projected["read_defaults"] = payload["read_defaults"]
-        if len(rendered := json_line(projected)) <= bound:
-            return _project_summary(summary, result, rendered, bound, source="grep")
-    fallback = json_line(metadata | {"read_again": retained})
-    if len(fallback) > bound:
-        fallback = _bounded_grep_coordinates(affected, retained, bound)
-    return _project_summary(summary, result, fallback, bound, source="grep")
+        if bound is None or len(json_line(projected)) <= bound:
+            return projected
+    fallback = metadata | {"read_again": retained}
+    if bound is not None and len(json_line(fallback)) > bound:
+        return _bounded_grep_coordinates(affected, retained, bound)
+    return fallback
 
 
 def _bounded_grep_coordinates(affected, retained, bound):
@@ -459,7 +478,7 @@ def _bounded_grep_coordinates(affected, retained, bound):
     summary = {**signal, "superseded_files": [], "read_again": [], "omitted_file_coordinates": True}
     remaining = bound - len(json_line(summary))
     if remaining <= 0:
-        return json_line(signal)
+        return signal
     for field, candidates in (("superseded_files", affected), ("read_again", retained)):
         selected = summary[field]
         for cursor in candidates:
@@ -467,7 +486,7 @@ def _bounded_grep_coordinates(affected, retained, bound):
             if size <= remaining:
                 selected.append(cursor)
                 remaining -= size
-    return json_line(summary)
+    return summary
 
 
 def _project_summary(summary, result, text, bound, *, source):
