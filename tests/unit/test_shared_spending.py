@@ -6,12 +6,13 @@ import signal
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 
 import pytest
 
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.spending import BudgetLedger, budget_denial, usd_limit, valid_budget_denial
+from wairu.sessions.spending import BudgetLedger, batch_card_settlements, budget_denial, usd_limit, valid_budget_denial
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,96 @@ class Quote:
 
 def ledger(path):
     return BudgetLedger(SessionJournal(path), "workspace")
+
+
+@pytest.mark.parametrize("wait", [None, 3], ids=["batched", "fixed-wait"])
+async def test_ready_card_settlements_share_commits_without_losing_retained_replies(tmp_path, monkeypatch, wait):
+    store = ledger(tmp_path)
+    journal = store.journal
+    budget = store.create(105, 5, settlement_wait_seconds=wait)
+    quote = Quote()
+    guards = [store.bind(budget, f"swarm/batch/generation/1/member/{member}") for member in (1, 2, 3)]
+    keys = ("first", "second", "third")
+    for guard, key in zip(guards, keys, strict=True):
+        await guard.admit(key, quote)
+
+    usage = {"prompt_tokens": 4, "completion_tokens": 2}
+    drafts = [{"version": 1, "attempt": key, "key": key, "quote": asdict(quote), "usage": usage} for key in keys]
+
+    async def stage(guard, key, draft):
+        assert await guard.stage_card_native_completion(key, draft) is True
+        assert await guard.read_card_native_completion([key]) == (draft, False)
+
+    async def settle(guard, key, draft):
+        await guard.finish(key, usage=usage, model=quote.model)
+        assert await guard.read_card_native_completion([key]) == (draft, True)
+
+    original = journal.transaction
+    settlements = []
+
+    @contextmanager
+    def count_settlements(**options):
+        statements = []
+        with original(**options) as db:
+            if options.get("write"):
+                db.set_trace_callback(statements.append)
+            try:
+                yield db
+            finally:
+                if options.get("write"):
+                    db.set_trace_callback(None)
+        if count := sum(sql.startswith("UPDATE spend_attempts SET state=") for sql in statements):
+            settlements.append(count)
+
+    monkeypatch.setattr(journal, "transaction", count_settlements)
+    async with journal.retain_wal():
+        with batch_card_settlements(journal, 8):
+            await asyncio.gather(*(stage(guard, key, draft) for guard, key, draft in zip(guards, keys, drafts, strict=True)))
+            results = await asyncio.gather(
+                settle(guards[0], keys[0], drafts[0]),
+                guards[2].finish(keys[2], usage=usage, model="wrong-model"),
+                settle(guards[1], keys[1], drafts[1]),
+                return_exceptions=True,
+            )
+            assert results[0] is results[2] is None
+            assert isinstance(results[1], ValueError) and str(results[1]) == "Invalid provider usage receipt"
+            assert settlements == ([2] if wait is None else [1, 1])
+            await asyncio.gather(*(guard.discard_card_native_completion(key) for guard, key in zip(guards, keys, strict=True)))
+            assert await guards[0].read_card_native_completion([keys[0]]) is None
+            assert await guards[1].read_card_native_completion([keys[1]]) is None
+            assert await guards[2].read_card_native_completion([keys[2]]) == (drafts[2], False)
+    balance = store.status(budget)
+    assert balance["settled"] == 28 and balance["held"] == 35
+
+
+async def test_cancelled_card_staging_still_retains_the_verified_reply(tmp_path, monkeypatch):
+    store = ledger(tmp_path)
+    quote = Quote()
+    budget = store.create(35, 5)
+    guard = store.bind(budget, "swarm/batch/generation/1/member/1")
+    await guard.admit("attempt", quote)
+    draft = {"version": 1, "attempt": "attempt", "key": "request", "quote": asdict(quote)}
+    encode = store._encode_card_native_completion
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    proceed = threading.Event()
+
+    def hold_encoding(*args):
+        loop.call_soon_threadsafe(started.set)
+        assert proceed.wait(5)
+        return encode(*args)
+
+    monkeypatch.setattr(store, "_encode_card_native_completion", hold_encoding)
+    with batch_card_settlements(store.journal, 8):
+        request = asyncio.create_task(guard.stage_card_native_completion("attempt", draft))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            request.cancel()
+        finally:
+            proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    assert await guard.read_card_native_completion(["attempt"]) == (draft, False)
 
 
 def contend(path, budget, attempt, start, results):

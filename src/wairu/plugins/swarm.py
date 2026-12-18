@@ -24,7 +24,9 @@ from wairu.plugins.base import ToolDefinition
 from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.deferred_tools import member_tool_schema, normalize_member_eager_tools, worker_tool_schema_from_config
 from wairu.sessions.journal import CoordinatorBusy, SessionJournal, contract_digest, default_journal
-from wairu.sessions.spending import BudgetLedger, format_usd, prepare_managed_coding_quote
+from wairu.sessions.spending import (
+    DEFAULT_CARD_SETTLEMENT_BATCH_SIZE, BudgetLedger, batch_card_settlements, format_usd, prepare_managed_coding_quote,
+)
 from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message
 from wairu.sessions.swarm_broadcast import broadcast_message
 from wairu.sessions.swarm_completed_members import keeps_member_completions
@@ -333,6 +335,7 @@ class LocalSwarm:
         self.plugin = plugin
         self._keep_journal_open = getattr(plugin, "keep_journal_open", True)
         self._journal_append_batch_size = getattr(plugin, "journal_append_batch_size", 1)
+        self._card_settlement_batch_size = getattr(plugin, "card_settlement_batch_size", DEFAULT_CARD_SETTLEMENT_BATCH_SIZE)
         self._provider_checkpoint_batch_size = getattr(
             plugin, "provider_checkpoint_batch_size", DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE,
         )
@@ -2653,6 +2656,7 @@ class LocalSwarm:
                     },
                 )
                 batch_scope.enter_context(self.journal.batch_appends(self._journal_append_batch_size))
+                batch_scope.enter_context(batch_card_settlements(self.journal, self._card_settlement_batch_size))
                 await batch_scope.enter_async_context(
                     batch_provider_checkpoints(self.journal, self._provider_checkpoint_batch_size)
                 )
@@ -3105,6 +3109,7 @@ class LocalSwarm:
                     )
                 await batch_scope.enter_async_context(self.journal.retain_wal(enabled=self._keep_journal_open))
                 batch_scope.enter_context(self.journal.batch_appends(self._journal_append_batch_size))
+                batch_scope.enter_context(batch_card_settlements(self.journal, self._card_settlement_batch_size))
                 await batch_scope.enter_async_context(
                     batch_provider_checkpoints(self.journal, self._provider_checkpoint_batch_size)
                 )

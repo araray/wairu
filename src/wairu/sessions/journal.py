@@ -308,8 +308,8 @@ class SessionJournal:
 
         return await self.run_write(commit)
 
-    def receipt_batch_writer(self, limit: int, *, timeout: float):
-        """Give a receipt producer a shared queue with its own acquisition deadline."""
+    def receipt_batch_writer(self, limit: int, *, timeout: float | None = None):
+        """Give a receipt producer a shared queue and an optional fixed acquisition deadline."""
         return _AppendBatch(self, limit, timeout=timeout).submit
 
     def _idle_wal_connection(self):

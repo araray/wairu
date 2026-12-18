@@ -47,7 +47,7 @@ from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.recorded_provider import DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE
-from wairu.sessions.spending import BudgetGuard
+from wairu.sessions.spending import DEFAULT_CARD_SETTLEMENT_BATCH_SIZE, BudgetGuard
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute, pool_grant, split_worker_route, worker_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS, WORKTREE_SEARCHES, WORKTREE_TOOLS
@@ -127,6 +127,9 @@ class SubagentsPlugin(WairuPlugin):
         self.journal_append_batch_size = self.config.get("journal_append_batch_size", 1)
         if type(self.journal_append_batch_size) is not int or self.journal_append_batch_size < 1:
             raise ValueError("Set wairu.subagents.journal_append_batch_size to a positive integer")
+        self.card_settlement_batch_size = self.config.get("card_settlement_batch_size", DEFAULT_CARD_SETTLEMENT_BATCH_SIZE)
+        if type(self.card_settlement_batch_size) is not int or self.card_settlement_batch_size < 1:
+            raise ValueError("Set wairu.subagents.card_settlement_batch_size to a positive integer")
         self.provider_checkpoint_batch_size = self.config.get(
             "provider_checkpoint_batch_size", DEFAULT_PROVIDER_CHECKPOINT_BATCH_SIZE,
         )

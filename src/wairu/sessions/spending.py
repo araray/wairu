@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 _MAX = 2**63 - 1
 MAX_PENDING_NATIVE_REPLY_BYTES = 2 * 1024 * 1024
 MAX_SETTLEMENT_WAIT_SECONDS = 900
+DEFAULT_CARD_SETTLEMENT_BATCH_SIZE = 8
 _HOLD_STATES = ("reserved", "started", "unknown")
 BUDGET_CHANGES = "budget-changes"
 BUDGET_ADMISSION_BUSY = "budget_admission_busy"
@@ -39,6 +40,7 @@ _RESERVATION_AMOUNTS = ("required_nusd", "available_nusd", "held_nusd", "settled
 _OPENROUTER_ACCOUNTING: ContextVar[tuple[str, Callable | None, bool] | None] = ContextVar(
     "wairu_openrouter_accounting", default=None,
 )
+_CARD_SETTLEMENTS: ContextVar[tuple[SessionJournal, Callable] | None] = ContextVar("swarm_card_settlements", default=None)
 SPEND_WORKLOAD_LABELS = {
     "coding": "Coding turns",
     "darwin-parent": "Darwin parent turns",
@@ -63,6 +65,16 @@ def openrouter_accounting_scope(attempt, observer, *, defer=False):
         yield
     finally:
         _OPENROUTER_ACCOUNTING.reset(token)
+
+
+@contextmanager
+def batch_card_settlements(journal: SessionJournal, limit: int):
+    """Share card reply and charge writes among workers in one Swarm batch."""
+    token = _CARD_SETTLEMENTS.set((journal, journal.receipt_batch_writer(limit)) if limit > 1 else None)
+    try:
+        yield
+    finally:
+        _CARD_SETTLEMENTS.reset(token)
 
 
 @dataclass
@@ -923,29 +935,39 @@ class BudgetLedger:
 
     def stage_card_native_completion(self, budget, owner, attempt, pending, *, write_timeout=None):
         """Keep one bounded private session delta for the actual dispatched card charge."""
-        encoded = json.dumps(pending, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        if len(encoded) > MAX_PENDING_NATIVE_REPLY_BYTES:
+        encoded = self._encode_card_native_completion(budget, owner, attempt, pending)
+        if encoded is None:
             return False
         with self.journal.write_receipts(timeout=write_timeout, reuse_with_timeout=True) as db:
-            row = self._dispatched_attempt(db, budget, owner, attempt)
-            quote = json.loads(row["quote"])
-            if (row["state"] not in {"started", "unknown"} or "charge_basis" in quote
-                    or pending.get("version") != 1 or pending.get("attempt") != attempt
-                    or pending.get("quote") != quote):
-                raise ValueError("The pending native reply differs from its card-priced attempt")
-            fingerprint = contract_digest([budget, owner, attempt, pending])
-            db.execute("""CREATE TABLE IF NOT EXISTS card_native_completions (
-                budget TEXT NOT NULL, attempt TEXT NOT NULL, request TEXT NOT NULL, draft TEXT NOT NULL, digest TEXT NOT NULL,
-                PRIMARY KEY(budget, attempt),
-                FOREIGN KEY(budget, attempt) REFERENCES spend_attempts(budget, attempt) ON DELETE CASCADE)""")
-            db.execute("""CREATE INDEX IF NOT EXISTS card_native_completion_request
-                ON card_native_completions(budget,request)""")
-            db.execute("INSERT INTO card_native_completions VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",
-                       (budget, attempt, pending["key"], encoded, fingerprint))
-            row = db.execute("SELECT digest FROM card_native_completions WHERE budget=? AND attempt=?",
-                             (budget, attempt)).fetchone()
-            if row["digest"] != fingerprint:
-                raise ValueError("The attempt already has a different pending native reply")
+            return self._stage_card_native_completion_in(db, budget, owner, attempt, pending, encoded)
+
+    @staticmethod
+    def _encode_card_native_completion(budget, owner, attempt, pending):
+        encoded = json.dumps(pending, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        if len(encoded) > MAX_PENDING_NATIVE_REPLY_BYTES:
+            return None
+        return encoded, contract_digest([budget, owner, attempt, pending])
+
+    def _stage_card_native_completion_in(self, db, budget, owner, attempt, pending, encoded_reply):
+        row = self._dispatched_attempt(db, budget, owner, attempt)
+        quote = json.loads(row["quote"])
+        if (row["state"] not in {"started", "unknown"} or "charge_basis" in quote
+                or pending.get("version") != 1 or pending.get("attempt") != attempt
+                or pending.get("quote") != quote):
+            raise ValueError("The pending native reply differs from its card-priced attempt")
+        encoded, fingerprint = encoded_reply
+        db.execute("""CREATE TABLE IF NOT EXISTS card_native_completions (
+            budget TEXT NOT NULL, attempt TEXT NOT NULL, request TEXT NOT NULL, draft TEXT NOT NULL, digest TEXT NOT NULL,
+            PRIMARY KEY(budget, attempt),
+            FOREIGN KEY(budget, attempt) REFERENCES spend_attempts(budget, attempt) ON DELETE CASCADE)""")
+        db.execute("""CREATE INDEX IF NOT EXISTS card_native_completion_request
+            ON card_native_completions(budget,request)""")
+        db.execute("INSERT INTO card_native_completions VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",
+                   (budget, attempt, pending["key"], encoded, fingerprint))
+        row = db.execute("SELECT digest FROM card_native_completions WHERE budget=? AND attempt=?",
+                         (budget, attempt)).fetchone()
+        if row["digest"] != fingerprint:
+            raise ValueError("The attempt already has a different pending native reply")
         return True
 
     def read_card_native_completion(self, budget, owner, attempts):
@@ -974,10 +996,14 @@ class BudgetLedger:
 
     def discard_card_native_completion(self, budget, owner, attempt):
         with self.journal.write_receipts() as db:
-            if _has_table(db, "card_native_completions"):
-                db.execute("""DELETE FROM card_native_completions WHERE budget=? AND attempt=?
-                    AND EXISTS (SELECT 1 FROM spend_attempts WHERE budget=? AND attempt=? AND owner=? AND state='settled')""",
-                           (budget, attempt, budget, attempt, owner))
+            self._discard_card_native_completion_in(db, budget, owner, attempt)
+
+    @staticmethod
+    def _discard_card_native_completion_in(db, budget, owner, attempt):
+        if _has_table(db, "card_native_completions"):
+            db.execute("""DELETE FROM card_native_completions WHERE budget=? AND attempt=?
+                AND EXISTS (SELECT 1 FROM spend_attempts WHERE budget=? AND attempt=? AND owner=? AND state='settled')""",
+                (budget, attempt, budget, attempt, owner))
 
     def card_native_completion_state_in(self, db, budget, owner, key):
         """Inspect recovery metadata without reading the private reply."""
@@ -1266,55 +1292,59 @@ class BudgetLedger:
 
     def finish(self, budget, owner, attempt, usage, model, *, charge=None, write_timeout=None, allow_cancelled=False):
         with self.journal.write_receipts(timeout=write_timeout, reuse_with_timeout=True) as db:
-            row = self._dispatched_attempt(db, budget, owner, attempt)
-            q = json.loads(row["quote"])
-            record, amount = {"usage": usage, "model": model}, None
-            if "charge_basis" in q or charge is not None:
-                from llmcore.providers.openrouter_spending import OPENROUTER_MANAGED_BILLING, managed_charge_receipt
+            self._finish_in(db, budget, owner, attempt, usage, model, charge=charge, allow_cancelled=allow_cancelled)
 
-                if q.get("charge_basis") != OPENROUTER_MANAGED_BILLING or usage is not None or model is not None:
-                    raise ValueError("A managed OpenRouter attempt requires its verified charge")
-                saved = json.loads(row["receipt"] or "{}")
-                generation = saved.get("openrouter_generation_sha256")
-                if charge is not None:
-                    if not generation:
-                        raise ValueError("No OpenRouter generation is bound to this attempt")
-                    record, amount = managed_charge_receipt(
-                        q, generation, charge, **({"allow_cancelled": True} if allow_cancelled else {}),
-                    )
-                elif row["state"] in {"settled", "overrun"}:
-                    return
-                elif generation:
-                    record.update(charge_basis=OPENROUTER_MANAGED_BILLING, openrouter_generation_sha256=generation)
-                if "openrouter_rejection_status" in saved:
-                    record["openrouter_rejection_status"] = saved["openrouter_rejection_status"]
-            elif usage is not None:
-                if (
-                    model != q["model"]
-                    or set(usage) != {"prompt_tokens", "completion_tokens"}
-                    or any(type(v) is not int or v < 0 for v in usage.values())
-                ):
-                    raise ValueError("Invalid provider usage receipt")
-                amount = (
-                    usage["prompt_tokens"] * q["input_nusd"]
-                    + usage["completion_tokens"] * q["output_nusd"]
+    def _finish_in(self, db, budget, owner, attempt, usage, model, *, charge=None, allow_cancelled=False):
+        row = self._dispatched_attempt(db, budget, owner, attempt)
+        q = json.loads(row["quote"])
+        record, amount = {"usage": usage, "model": model}, None
+        if "charge_basis" in q or charge is not None:
+            from llmcore.providers.openrouter_spending import OPENROUTER_MANAGED_BILLING, managed_charge_receipt
+
+            if q.get("charge_basis") != OPENROUTER_MANAGED_BILLING or usage is not None or model is not None:
+                raise ValueError("A managed OpenRouter attempt requires its verified charge")
+            saved = json.loads(row["receipt"] or "{}")
+            generation = saved.get("openrouter_generation_sha256")
+            if charge is not None:
+                if not generation:
+                    raise ValueError("No OpenRouter generation is bound to this attempt")
+                record, amount = managed_charge_receipt(
+                    q, generation, charge, **({"allow_cancelled": True} if allow_cancelled else {}),
                 )
-            receipt = json.dumps(record, sort_keys=True, separators=(",", ":"))
-            if receipt == row["receipt"]:
+            elif row["state"] in {"settled", "overrun"}:
                 return
-            if row["state"] in {"settled", "overrun"}:
-                raise ValueError("Conflicting settlement receipt")
-            state = "unknown"
-            if amount is not None:
-                usage = record["usage"]
-                state = ("overrun" if amount > row["ceiling"] or usage["prompt_tokens"] > q["input_limit"]
-                         or usage["completion_tokens"] > q["output_limit"] else "settled")
-            db.execute(
-                "UPDATE spend_attempts SET state=?, receipt=?, amount=? WHERE budget=? AND attempt=?",
-                (state, receipt, str(amount) if amount is not None else None, budget, attempt),
+            elif generation:
+                record.update(charge_basis=OPENROUTER_MANAGED_BILLING, openrouter_generation_sha256=generation)
+            if "openrouter_rejection_status" in saved:
+                record["openrouter_rejection_status"] = saved["openrouter_rejection_status"]
+        elif usage is not None:
+            if (
+                model != q["model"]
+                or set(usage) != {"prompt_tokens", "completion_tokens"}
+                or any(type(v) is not int or v < 0 for v in usage.values())
+            ):
+                raise ValueError("Invalid provider usage receipt")
+            amount = (
+                usage["prompt_tokens"] * q["input_nusd"]
+                + usage["completion_tokens"] * q["output_nusd"]
             )
-            if charge is not None and _has_table(db, "openrouter_pending_charges"):
-                db.execute("DELETE FROM openrouter_pending_charges WHERE budget=? AND attempt=?", (budget, attempt))
+        receipt = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        if receipt == row["receipt"]:
+            return
+        if row["state"] in {"settled", "overrun"}:
+            raise ValueError("Conflicting settlement receipt")
+        state = "unknown"
+        if amount is not None:
+            usage = record["usage"]
+            state = ("overrun" if amount > row["ceiling"] or usage["prompt_tokens"] > q["input_limit"]
+                     or usage["completion_tokens"] > q["output_limit"] else "settled")
+        db.execute(
+            "UPDATE spend_attempts SET state=?, receipt=?, amount=? WHERE budget=? AND attempt=?",
+            (state, receipt, str(amount) if amount is not None else None, budget, attempt),
+        )
+        if charge is not None and _has_table(db, "openrouter_pending_charges"):
+            db.execute("DELETE FROM openrouter_pending_charges WHERE budget=? AND attempt=?", (budget, attempt))
+
 
 
     def require_settled(self, budget, owner, attempt, model, usage, *, quote=None, generation_sha256=None, reported_fee_usd=None):
@@ -1401,6 +1431,13 @@ class BudgetGuard:
     @property
     def settlement_wait_seconds(self):
         return self._settlement_wait_seconds
+
+    def _card_receipt_writer(self):
+        batch = _CARD_SETTLEMENTS.get()
+        if (batch is not None and batch[0] is self.ledger.journal and self.owner.startswith("swarm/")
+                and self._settlement_wait_seconds is None):
+            return batch[1]
+        return None
 
     @property
     def requires_admission_before_input(self) -> bool:
@@ -1566,10 +1603,26 @@ class BudgetGuard:
         await asyncio.to_thread(self.ledger.discard_openrouter_native_completion, self.budget, self.owner, key)
 
     async def stage_card_native_completion(self, attempt, pending):
-        retained, cancelled = await drain_write(self.ledger.journal.run_write(
-            self.ledger.stage_card_native_completion, self.budget, self.owner, attempt, pending,
-            write_timeout=self._settlement_wait_seconds,
-        ))
+        journal = self.ledger.journal
+
+        async def stage_batched(write):
+            encoded = await asyncio.to_thread(
+                self.ledger._encode_card_native_completion, self.budget, self.owner, attempt, pending,
+            )
+            if encoded is None:
+                return False
+            return await write(lambda db: self.ledger._stage_card_native_completion_in(
+                db, self.budget, self.owner, attempt, pending, encoded,
+            ))
+
+        if write := self._card_receipt_writer():
+            operation = stage_batched(write)
+        else:
+            operation = journal.run_write(
+                self.ledger.stage_card_native_completion, self.budget, self.owner, attempt, pending,
+                write_timeout=self._settlement_wait_seconds,
+            )
+        retained, cancelled = await drain_write(operation)
         if cancelled:
             raise cancelled
         return retained
@@ -1578,16 +1631,27 @@ class BudgetGuard:
         return await asyncio.to_thread(self.ledger.read_card_native_completion, self.budget, self.owner, attempts)
 
     async def discard_card_native_completion(self, attempt):
-        await self.ledger.journal.run_write(self.ledger.discard_card_native_completion, self.budget, self.owner, attempt)
+        journal = self.ledger.journal
+        if write := self._card_receipt_writer():
+            await write(lambda db: self.ledger._discard_card_native_completion_in(
+                db, self.budget, self.owner, attempt,
+            ))
+        else:
+            await journal.run_write(self.ledger.discard_card_native_completion, self.budget, self.owner, attempt)
 
     async def finish(self, attempt, *, usage, model, charge=None):
         options = {"charge": charge} if charge is not None else {}
         if self._settlement_wait_seconds is not None and (usage is not None or charge is not None):
             options["write_timeout"] = self._settlement_wait_seconds
+        journal = self.ledger.journal
         try:
-            _, cancelled = await drain_write(self.ledger.journal.run_write(
-                self.ledger.finish, self.budget, self.owner, attempt, usage, model, **options,
-            ))
+            if not options and usage is not None and (write := self._card_receipt_writer()):
+                operation = write(lambda db: self.ledger._finish_in(
+                    db, self.budget, self.owner, attempt, usage, model,
+                ))
+            else:
+                operation = journal.run_write(self.ledger.finish, self.budget, self.owner, attempt, usage, model, **options)
+            _, cancelled = await drain_write(operation)
         finally:
             self._peer_attempts.discard(attempt)
             if peers := self.ledger._peer_reservations:
