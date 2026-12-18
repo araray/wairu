@@ -35,6 +35,8 @@ MAX_SAVED_TEXT_MATCH_CHARS = 128
 MAX_SAVED_TEXT_MATCH_BYTES = 4 * MAX_SAVED_TEXT_MATCH_CHARS
 RETAINED_SAVED_PAGE_BYTES = 4096
 RETAINED_SAVED_PAGES = 8
+DEFAULT_SAVED_TEXT_GUIDANCE_BYTES = 1024
+MAX_SAVED_TEXT_GUIDANCE_BYTES = 4096
 FILE_FEEDBACK_MIN_BYTES = 4096
 FILE_FEEDBACK_EXCERPT_CHARS = 300
 _DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -578,18 +580,22 @@ def inherited_saved_text_roster(previous, cut):
     return [*inherited, *current]
 
 
+def rendered_saved_text_refs(text):
+    try:
+        quotes = [json.loads(line) for line in text.split("\n") if line.startswith("{")]
+    except (ValueError, RecursionError):
+        return None
+    return [(quote.get("source"), quote["saved_text"]) for quote in quotes
+            if isinstance(quote, dict) and "saved_text" in quote]
+
+
 def valid_saved_text_roster(turn, cut):
     from wairu.sessions.saved_search_reads import SEARCH_INDEX, saved_search_index, search_index_digest
 
     roster = cut.get("saved_text_reads")
     if not isinstance(roster, list) or len(roster) > MAX_SAVED_TEXT_READS:
         return False
-    try:
-        quotes = [json.loads(line) for line in cut["text"].split("\n") if line.startswith("{")]
-    except (ValueError, RecursionError):
-        return False
-    rendered = [(quote.get("source"), quote["saved_text"]) for quote in quotes
-                if isinstance(quote, dict) and "saved_text" in quote]
+    rendered = rendered_saved_text_refs(cut["text"])
     fields = {"ref", "source", "assistant", "step", "call_id", "receipt", "sha256"}
     positions = {source: index for index, source in enumerate(cut["source_ids"])}
     seen, last = set(), -1
@@ -977,6 +983,20 @@ def saved_text_tool_definition(handler, *, numbered=False, batches=False, file_f
     )
 
 
+async def saved_text_request_guidance(reader, tools, cut, limit, guidance=None):
+    """Add a bounded cue to the request that actually carries the saved cut."""
+    if (not limit or not (cut or {}).get("saved_text_reads") or not isinstance(reader, SavedTextReader)
+            or not any(tool.name == SAVED_TEXT_READ_TOOL for tool in tools or ())):
+        return guidance
+    from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
+
+    available = MAX_GUIDANCE_BYTES - (len(guidance.encode()) + 2 if guidance else 0)
+    cue = await asyncio.to_thread(reader.continuation_cue, cut, min(limit, available))
+    if not cue:
+        return guidance
+    return f"{guidance}\n\n{cue}" if guidance else cue
+
+
 class SavedTextReader:
     def __init__(self, turn, allowed):
         self.turn = turn
@@ -993,6 +1013,39 @@ class SavedTextReader:
             batch_pages=saved_batch_pages_enabled(self.turn), partial_batches=partial_saved_batches_enabled(self.turn),
             batch_bytes=saved_batch_bytes_enabled(self.turn),
         )
+
+    def continuation_cue(self, cut, limit):
+        header = ("Archived file results remain available. If the task needs missing evidence from an archived "
+                  "read, call read_saved_text with its ref before answering. Use match where the tool supports it. "
+                  "File names in the list are source labels.")
+        size = len(header.encode())
+        if size >= limit:
+            return ""
+        rows = [header]
+        for item in reversed(cut["saved_text_reads"]):
+            execution = _verified_result(self.turn, item["step"], item["call_id"])
+            if execution is None or not self.allowed(execution["tool_name"], None):
+                continue
+            name = execution["tool_name"]
+            row = {"ref": item["ref"], "from": name}
+            if name == "read_file_ranges" and saved_batch_pages_enabled(self.turn):
+                ranges = [{"batch_index": index, "path": path}
+                          for index, (path, _) in _verified_batch_pages(self.turn, execution).items()
+                          if self.allowed(name, path)]
+                if not ranges:
+                    continue
+                row["ranges"] = ranges
+            else:
+                paths = _source_paths(self.turn, execution)
+                if not paths or not all(self.allowed(name, path) for path in paths):
+                    continue
+                row["paths"] = paths
+            line = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+            length = len(line.encode()) + 1
+            if size + length <= limit:
+                size += length
+                rows.append(line)
+        return "\n".join(rows) if len(rows) > 1 else ""
 
     async def read(self, ref: str, offset: int = 0, limit: int = 1024, match: str | None = None,
                    line: int | None = None, batch_index: int | None = None, batch_byte_offset: int | None = None):

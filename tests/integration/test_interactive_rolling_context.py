@@ -1024,6 +1024,9 @@ next_main()
                 assert self.cut["text"] in [m["content"] for m in messages]
                 assert secret_middle not in self.cut["text"]
                 [reference] = self.cut["saved_text_reads"]
+                [cue] = [json.loads(line) for line in messages[-1]["content"].splitlines() if line.startswith('{"ref":')]
+                assert cue["ref"] == reference["ref"] and cue["from"] == reader
+                assert secret_middle not in messages[-1]["content"]
                 assert fixture.native_feedback(messages, "current-edit")[0] == ("call", self.steps[1][0])
                 assert fixture.NEW in workspace.joinpath("quote.py").read_text()
                 if mixed:
@@ -1035,6 +1038,7 @@ next_main()
                 offset = self.archived.encode().index(secret_middle.encode())
                 return "saved-history", "read_saved_text", {"ref": reference["ref"], "offset": offset, "limit": 120}
             if step == 3:
+                assert "Archived file results remain available" not in messages[-1]["content"]
                 result = json.loads(fixture.native_feedback(messages, "saved-history")[-1][1])
                 if mixed:
                     assert result["scope"] == "historical numbered range bytes" and result["batch_index"] == 2

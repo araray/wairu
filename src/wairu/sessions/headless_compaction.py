@@ -17,6 +17,8 @@ from wairu.sessions.saved_commands import (
     saved_commands_enabled,
 )
 from wairu.sessions.saved_text_reads import (
+    DEFAULT_SAVED_TEXT_GUIDANCE_BYTES,
+    MAX_SAVED_TEXT_GUIDANCE_BYTES,
     MAX_SAVED_TEXT_READS,
     PARTIAL_SAVED_BATCH_POLICY,
     RETAIN_SAVED_TEXT_PAGES_POLICY,
@@ -27,9 +29,12 @@ from wairu.sessions.saved_text_reads import (
     SAVED_TEXT_READ_POLICY,
     SAVED_TEXT_READ_TOOL,
     match_saved_text_reads,
+    rendered_saved_text_refs,
     retained_saved_text_pages,
     saved_text_prefix,
     saved_text_reads_enabled,
+    saved_text_request_guidance,
+    worker_saved_text_enabled,
 )
 
 HEADLESS_COMPACTION_EVENT = "context.headless_compacted"
@@ -120,6 +125,12 @@ def _coding_compaction_policy(settings, scope):
     match_sources = settings.get(match_setting, batch_bytes)
     if type(match_sources) is not bool or (match_sources and not batch_bytes):
         raise ValueError(f"{match_setting} requires a boolean and {byte_setting}")
+    guidance_setting = f"{scope}_saved_text_guidance_bytes"
+    guidance_bytes = settings.get(guidance_setting, DEFAULT_SAVED_TEXT_GUIDANCE_BYTES if reopen else 0)
+    if type(guidance_bytes) is not int or not 0 <= guidance_bytes <= MAX_SAVED_TEXT_GUIDANCE_BYTES or (
+        guidance_bytes and not reopen
+    ):
+        raise ValueError(f"{guidance_setting} requires a byte limit from 0 to {MAX_SAVED_TEXT_GUIDANCE_BYTES} and {reopen_setting}")
     shell_setting = f"{scope}_reopen_shell_commands"
     shell = settings.get(shell_setting, False)
     if type(shell) is not bool or (shell and not thresholds):
@@ -139,6 +150,7 @@ def _coding_compaction_policy(settings, scope):
         read_evidence = SAVED_BATCH_BYTE_POLICY
     policy = {**thresholds, "keep_recent": settings.get("keep_recent", DEFAULT_KEEP_RECENT),
               "rolling_read_evidence": read_evidence,
+              **({"saved_text_guidance_bytes": guidance_bytes} if guidance_bytes else {}),
               **({"reopen_batch_match_sources": True} if match_sources else {}),
               **({"retire_stale_sources": True} if retire else {}),
               **({"reopen_shell_commands": True} if shell else {})}
@@ -163,6 +175,11 @@ def valid_headless_compaction_policy(policy, *, provider_tokenizer=False, intera
             if not interactive or not isinstance(destination, str) or not _DIGEST.fullmatch(destination):
                 return False
     version = base.pop("rolling_read_evidence", ROLLING_READ_EVIDENCE)
+    if "saved_text_guidance_bytes" in base:
+        limit = base.pop("saved_text_guidance_bytes")
+        if (type(limit) is not int or not 0 < limit <= MAX_SAVED_TEXT_GUIDANCE_BYTES
+                or not saved_text_reads_enabled(policy)):
+            return False
     if "reopen_batch_match_sources" in base and (
         base.pop("reopen_batch_match_sources") is not True or version != SAVED_BATCH_BYTE_POLICY
     ):
@@ -201,6 +218,8 @@ def worker_rolling_policy(opened, *, reactive=False):
             **({"coalesce_worktree_history": True} if coalesce else {}),
             **({"worktree_archive_overflow": True} if preserve and policy.get("worktree_archive_overflow") else {}),
             **({"reopen_worker_reads": True} if policy.get("rolling_reopen_text_reads") else {}),
+            **({"saved_text_guidance_bytes": policy["rolling_saved_text_guidance_bytes"]}
+               if not reactive and policy.get("rolling_saved_text_guidance_bytes") else {}),
             **({"research_reference_bytes": policy["research_reference_bytes"]} if "research_reference_bytes" in policy else {}),
             **({"required_read_excerpt_bytes": policy["required_read_excerpt_bytes"]}
                if "required_read_excerpt_bytes" in policy else {}),
@@ -425,7 +444,7 @@ def rolling_after_context_retry(receipts, step, *, worker=False, interactive=Fal
 
 async def rolling_compaction_options(client, receipts, step, request, options, policy, *, worker=False, interactive=False,
                                      assignment_pinned=False, reserved_output_tokens=0, prepare_feedback=None,
-                                     project_feedback=None):
+                                     project_feedback=None, text_reader=None):
     """Bind a compacted prefix to this and later requests without rewriting saved history."""
     from llmcore.exceptions import LLMCoreError
 
@@ -489,6 +508,7 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
             worker=worker, interactive=interactive, checkout=checkout, diagnose_skip=diagnostic, receipts=receipts,
             prior_prompt_tokens=prior_worker_prompt_tokens(receipts, receipts.steps[step - 1], policy) if worker else None,
             worker_task_id=task_id, assignment_pinned=assignment_pinned,
+            text_reader=text_reader,
         )
         native = None
         reason = None
@@ -554,8 +574,33 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
     if adaptive:
         prepared = await _fit_serving_feedback(client, receipts, step, request, prepared, prepare_feedback,
                                                project_feedback, deadline=feedback_deadline, worker=worker,
-                                               candidate=candidate if worker and should_measure else None)
+                                               candidate=candidate if worker and should_measure else None,
+                                               cut=current, guidance_bytes=policy.get("saved_text_guidance_bytes", 0),
+                                               text_reader=text_reader)
     return prepared
+
+
+async def guide_saved_text_request(receipts, step, options, text_reader):
+    """Offer reopening arguments for the rolling cut still present at dispatch."""
+    cut = receipts.rolling_cut
+    if not cut or cut["step"] > step:
+        return options
+    if worker_saved_text_enabled(receipts):
+        limit = receipts.opened["compaction"].get("rolling_saved_text_guidance_bytes", 0)
+    else:
+        limit = (receipts.coding_rolling_policy or {}).get("saved_text_guidance_bytes", 0)
+    handoff_key = "active_history_handoff" if receipts.opened.get("interactive_compaction") else "history_handoff"
+    handoff = options.get(handoff_key)
+    if (not limit or handoff is None or handoff.source_digest != cut["source_digest"]
+            or handoff.source_message_ids != tuple(cut["source_ids"])):
+        return options
+    if handoff.text != cut["text"]:
+        visible = rendered_saved_text_refs(handoff.text) or ()
+        cut = {**cut, "saved_text_reads": [item for item in cut.get("saved_text_reads", ())
+                                          if (item["source"], item["ref"]) in visible]}
+    current = options.get("request_guidance")
+    guidance = await saved_text_request_guidance(text_reader, options.get("tools"), cut, limit, current)
+    return {**options, "request_guidance": guidance} if guidance != current else options
 
 
 def worker_feedback_pressure(policy, decision, *, before_cut=False):
@@ -591,7 +636,7 @@ def valid_serving_feedback(turn, step, evidence):
 
 
 async def _fit_serving_feedback(client, receipts, step, request, options, prepare_feedback, project_feedback, *, deadline,
-                                worker=False, candidate=None):
+                                worker=False, candidate=None, cut=None, guidance_bytes=0, text_reader=None):
     from llmcore.context.history_handoff import resolve_history_handoffs
     from llmcore.exceptions import ContextError
 
@@ -616,8 +661,10 @@ async def _fit_serving_feedback(client, receipts, step, request, options, prepar
             if history_receipt(session.messages)["digest"] != receipts.steps[step - 1]["history"]:
                 raise UnsettledTurn("history_changed", "The settled history changed before serving feedback measurement")
             prior, active = resolve_history_handoffs(session, options.get("history_handoff"), options.get("active_history_handoff"))
+            guidance = await saved_text_request_guidance(text_reader, options.get("tools"), cut, guidance_bytes,
+                                                         options.get("request_guidance"))
             inputs = _rolling_request_messages(_project_replay(session.messages, prior, active),
-                                               _measured_extras(prepared)[1:], request, options.get("request_guidance"))
+                                               _measured_extras(prepared)[1:], request, guidance)
             count = await count_worker_projection(tokenizer, inputs)
     except NativeRollingMeasurementUnavailable:
         return options
@@ -778,7 +825,8 @@ def _replay_bytes(messages):
 
 async def _prepare_cut(session, policy, current, task, request, options, *, worker=False, interactive=False,
                        checkout=None, diagnose_skip=False, receipts=None, reactive_step=None, native_tokenizer=None,
-                       prior_prompt_tokens=None, worker_task_id=None, assignment_pinned=False, tokenizer_reserve=None):
+                       prior_prompt_tokens=None, worker_task_id=None, assignment_pinned=False, tokenizer_reserve=None,
+                       text_reader=None):
     from llmcore.context.history_handoff import (
         MAX_HANDOFF_BYTES,
         history_handoff_digest,
@@ -866,6 +914,9 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     guidance = options.get("request_guidance")
     before_guidance = (worker_assignment_guidance(guidance, task)
                        if (current or {}).get("retain_assignment") and not assignment_pinned else guidance)
+    guidance_bytes = policy.get("saved_text_guidance_bytes", 0)
+    tools = options.get("tools")
+    before_guidance = await saved_text_request_guidance(text_reader, tools, current, guidance_bytes, before_guidance)
     counter = LocalMessageCounter()
     watermarks = _rolling_watermarks(policy)
     tokenizer_window = None
@@ -1056,7 +1107,8 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             # comparison. Some rendering variants produce identical text.
             after = candidate_measurements.get(cut["text"])
             if after is None:
-                after = await measures(_project_replay(messages, prior_range, candidate), after_guidance)
+                prepared_guidance = await saved_text_request_guidance(text_reader, tools, cut, guidance_bytes, after_guidance)
+                after = await measures(_project_replay(messages, prior_range, candidate), prepared_guidance)
                 candidate_measurements[cut["text"]] = after
             reduced = (after["tokens"] < before["tokens"] and after["bytes"] < before["bytes"] if retrying else
                        _reduces_pressure(before, after, watermarks, refresh=bool(retired_reads), reported=reported))

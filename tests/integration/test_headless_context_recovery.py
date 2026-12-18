@@ -3012,6 +3012,8 @@ main()
             messages = body["messages"]
             if current := fixture.native_feedback(messages, "current-lines"):
                 assert "CHANGED-WORKING-COPY" in current[-1][1]
+                assert all("Archived file results remain available" not in (msg["content"] or "")
+                           for msg in messages[:-1] if msg["role"] == "user")
                 return "Compared the recorded and current evidence."
             if historic := fixture.native_feedback(messages, "historical-range"):
                 page = json.loads(historic[-1][1])
@@ -3058,6 +3060,16 @@ main()
                     self.selector = quote["saved_text"]
                     names = {tool["function"]["name"] for tool in body["tools"]}
                     assert "read_saved_text" in names
+                    continuation = messages[-1]["content"]
+                    if raw_match and not match_source:
+                        assert self.selector not in continuation
+                    else:
+                        cue, = [json.loads(line) for line in continuation.splitlines() if line.startswith('{"ref":')]
+                        assert cue["ref"] == self.selector and cue["from"] == reader
+                        if match_source:
+                            assert cue["ranges"] == [{"batch_index": 1, "path": "evidence.txt"},
+                                                    {"batch_index": 2, "path": "notes.txt"}]
+                            assert middle not in continuation
                     if indexed:
                         definition, = [tool["function"]["parameters"] for tool in body["tools"]
                                        if tool["function"]["name"] == "read_saved_text"]
@@ -3096,7 +3108,8 @@ main()
                            f'headless_reopen_text_reads={str(reopen).lower()}\n'
                            + ('headless_reopen_partial_batches=false\n' if indexed == "legacy" else '')
                            + ('headless_reopen_batch_bytes=false\n' if indexed == "mixed-v8" else '')
-                           + ('headless_reopen_batch_match_sources=false\n' if raw_match and not match_source else '')
+                           + ('headless_reopen_batch_match_sources=false\nheadless_saved_text_guidance_bytes=0\n'
+                              if raw_match and not match_source else '')
                            + ('\n[wairu.plugins.files]\nbatch_reads=true\n' if batched else ''))
         common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--max-tool-rounds", "7"]
 
@@ -3124,8 +3137,10 @@ main()
             profile.write_text(profile.read_text().replace("headless_reopen_text_reads=true\n",
                                                            "headless_reopen_text_reads=true\nheadless_reopen_batch_pages=false\n"))
         if match_source:
-            profile.write_text(profile.read_text().replace("headless_reopen_text_reads=true\n",
-                                                           "headless_reopen_text_reads=true\nheadless_reopen_batch_match_sources=false\n"))
+            profile.write_text(profile.read_text().replace(
+                "headless_reopen_text_reads=true\n",
+                "headless_reopen_text_reads=true\nheadless_reopen_batch_match_sources=false\nheadless_saved_text_guidance_bytes=0\n",
+            ))
         if reopen:
             interrupted = run(resume, mode="range", expected=74)
             assert sum(row["type"] == "tool.settled" and row["name"] == "read_saved_text" for row in interrupted) == 2
@@ -3191,6 +3206,10 @@ main()
         assert calls == expected_calls
         if mixed:
             saved_reader = SavedTextReader(turn, lambda name, path: path in (None, "notes.txt"))
+            cue = saved_reader.continuation_cue(turn.rolling_cut, 1024)
+            entry = json.loads(cue.splitlines()[-1])
+            assert entry["ranges"] == [{"batch_index": notes_index, "path": "notes.txt"}]
+            assert saved_reader.continuation_cue(turn.rolling_cut, 16) == ""
             reopened = asyncio.run(saved_reader.read(script.selector, batch_index=notes_index, line=3, limit=160))
             assert reopened["lines"] == [archived_row]
             if indexed == "mixed-v8":

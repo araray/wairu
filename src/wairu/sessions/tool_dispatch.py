@@ -5908,6 +5908,7 @@ class ToolDispatcher:
         from wairu.sessions.recorded_provider import record_provider_outcomes
         from wairu.sessions.recorded_throttle import ThrottleProbe, can_observe_direct_throttle, wait_for_throttle_retry
         from wairu.sessions.headless_compaction import (
+            guide_saved_text_request,
             rolling_compaction_options,
             worker_assignment_guidance,
             worker_rolling_policy,
@@ -6006,7 +6007,8 @@ class ToolDispatcher:
             if not self.supports_planning() or not supports_handoff(self._llmcore):
                 raise UnsettledTurn("context_recovery_unavailable", "Headless compaction needs native tool feedback and handoffs")
             if not headless_rolling.get("native_tokenizer"):
-                options = await rolling_compaction_options(self._llmcore, receipts, step, request_text, options, headless_rolling)
+                options = await rolling_compaction_options(self._llmcore, receipts, step, request_text, options,
+                                                           headless_rolling, text_reader=text_reader)
                 headless_rolling = None
         interactive_compaction = receipts.opened.get("interactive_compaction")
         if interactive_compaction and not self.supports_interactive_compaction():
@@ -6205,19 +6207,19 @@ class ToolDispatcher:
             if headless_rolling:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, headless_rolling,
-                    reserved_output_tokens=self._spend_guard.output_limit if self._spend_guard else 0,
+                    reserved_output_tokens=self._spend_guard.output_limit if self._spend_guard else 0, text_reader=text_reader,
                     **adaptive_feedback,
                 )
             if worker_compaction:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, worker_compaction, worker=True,
-                    assignment_pinned=pinned_assignment is not None,
+                    assignment_pinned=pinned_assignment is not None, text_reader=text_reader,
                     **adaptive_feedback,
                 )
             if interactive_compaction:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, interactive_compaction, interactive=True,
-                    reserved_output_tokens=self._spend_guard.output_limit if self._spend_guard else 0,
+                    reserved_output_tokens=self._spend_guard.output_limit if self._spend_guard else 0, text_reader=text_reader,
                     **adaptive_feedback,
                 )
             if self._recorder and not offloaded and (measured_offload := receipts.offloaded_feedback.get(step)):
@@ -6467,6 +6469,8 @@ class ToolDispatcher:
                     or (not worker_turn and not self._supports_chat_field("required_staged_tool_result_projections"))
                 ):
                     raise UnsettledTurn("contract_changed", "Live source retirement requires pinned llmcore tool results")
+            if step and text_reader and supports_request_guidance(self._llmcore):
+                prepared_options = await guide_saved_text_request(receipts, step, prepared_options, text_reader)
             fingerprint_options = (
                 {**prepared_options, "disabled_tool_catalog_sha256": disabled_tool_catalog_sha256}
                 if verifier_cache else prepared_options

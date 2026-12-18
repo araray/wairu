@@ -3704,6 +3704,11 @@ def test_worker_reopens_exact_numbered_lines_after_cut_and_source_edit(tmp_path,
                 [archive] = [quote for message in messages if message["role"] == "assistant"
                              for line in (message["content"] or "").splitlines() if line.startswith("{")
                              and (quote := json.loads(line)).get("result_for") == "archive"]
+                if batch_read:
+                    [cue] = [json.loads(line) for line in messages[-1]["content"].splitlines() if line.startswith('{"ref":')]
+                    assert cue["ref"] == archive["saved_text"] and cue["from"] == "read_file_ranges"
+                    assert cue["ranges"] == [{"batch_index": 1, "path": "archive.txt"},
+                                             {"batch_index": companion_index, "path": "extra.txt"}]
                 if protected:
                     [excerpt] = archive["required_read_excerpts"]
                     assert excerpt["lines"] == ["71|original answer 42"]

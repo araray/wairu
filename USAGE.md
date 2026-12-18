@@ -4229,6 +4229,14 @@ To omit these coordinates for new turns, set `headless_reopen_batch_match_source
 or `interactive_reopen_batch_match_sources` to `false` in `[wairu.compaction]`.
 For new Swarm workers, use `rolling_reopen_batch_match_sources = false`
 in `[wairu.swarm_compaction]`.
+When rolling compaction archives a file read, Wairu can present its
+`read_saved_text` arguments alongside the next model request. The cue
+names the saved selector and authorized relative paths or batch indexes.
+Set `headless_saved_text_guidance_bytes` or
+`interactive_saved_text_guidance_bytes` in `[wairu.compaction]`, or
+`rolling_saved_text_guidance_bytes` in `[wairu.swarm_compaction]`.
+The default is 1,024 bytes when archived reads are enabled. Use `0` to
+disable the cue for new turns, or choose a limit up to 4,096 bytes.
 Mid-turn cuts use local extracts in both modes. In `wairu swarm timeline BATCH`, find **Worker
 history compacted** and follow its cursor from each affected model request.
 Use `wairu swarm receipt BATCH TURN RECEIPT --output` to page the saved result.

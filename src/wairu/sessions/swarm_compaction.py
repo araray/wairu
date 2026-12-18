@@ -11,6 +11,7 @@ from wairu.sessions.headless_compaction import (
     DEFAULT_ROLLING_TOKENIZER_TIMEOUT_MS, ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE,
 )
 from wairu.sessions.prior_live_sources import MAX_PRIOR_TURNS, WORKTREE_PRIOR_LIVE_TURNS, prior_live_turn_limit
+from wairu.sessions.saved_text_reads import DEFAULT_SAVED_TEXT_GUIDANCE_BYTES, MAX_SAVED_TEXT_GUIDANCE_BYTES
 from wairu.sessions.summary_live_sources import live_limits, valid_live_limits
 from wairu.sessions.worktree_read_context import (
     BATCHED_WORKTREE_HISTORY,
@@ -70,6 +71,14 @@ def _base_policy(settings):
         raise ValueError("rolling_reopen_batch_reads requires a boolean and rolling_reopen_text_reads")
     if reopen_batches:
         policy["rolling_reopen_batch_reads"] = True
+    guidance_bytes = settings.get("rolling_saved_text_guidance_bytes", 0)
+    if type(guidance_bytes) is not int or not 0 <= guidance_bytes <= MAX_SAVED_TEXT_GUIDANCE_BYTES or (
+        guidance_bytes and not reopen
+    ):
+        raise ValueError(f"rolling_saved_text_guidance_bytes requires a byte limit from 0 to {MAX_SAVED_TEXT_GUIDANCE_BYTES} "
+                         "and rolling_reopen_text_reads")
+    if guidance_bytes:
+        policy["rolling_saved_text_guidance_bytes"] = guidance_bytes
     batch_pages = settings.get("rolling_reopen_batch_pages", False)
     if type(batch_pages) is not bool or (batch_pages and not reopen_batches):
         raise ValueError("rolling_reopen_batch_pages requires a boolean and rolling_reopen_batch_reads")
@@ -214,6 +223,8 @@ def worker_compaction_policy(settings):
         settings = {**settings, "rolling_reopen_batch_bytes": True}
     if settings.get("rolling_reopen_batch_bytes") is True and "rolling_reopen_batch_match_sources" not in settings:
         settings = {**settings, "rolling_reopen_batch_match_sources": True}
+    if settings.get("rolling_reopen_text_reads") is True and "rolling_saved_text_guidance_bytes" not in settings:
+        settings = {**settings, "rolling_saved_text_guidance_bytes": DEFAULT_SAVED_TEXT_GUIDANCE_BYTES}
     policy = _base_policy(settings)
     share_cursors = settings.get("worktree_coalesce_batch_cursors", True)
     if type(share_cursors) is not bool or (
