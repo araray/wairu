@@ -14154,7 +14154,7 @@ outcomes without issuing another provider request.
 A recorded Lite turn can finish after a crash from a terminal OpenRouter
 draft whose provider charge already settled. Resume headless with
 `wairu --resume-turn TURN_ID`, or reopen the terminal with
-`wairu run --resume-turn TURN_ID` or its saved session. Wairu uses the
+`wairu run --resume-turn TURN_ID` or `wairu run --record-turns --session NAME`. Wairu uses the
 original configuration and checks the retained reply, charge, and recorded
 work. Recovery needs no model credential. Drafts with pending accounting
 or another tool proposal continue through ordinary recovery.

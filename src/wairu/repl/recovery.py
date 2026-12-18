@@ -78,6 +78,20 @@ def _pending(workspace: str, parent: str) -> CodingReceipts | None:
     return None
 
 
+def pending_conversation_draft(workspace: str, parent: str) -> CodingReceipts | None:
+    """Select a retained reply before resolving the terminal's startup route."""
+    from wairu.sessions.recorded_answer import has_recoverable_answer_draft, recorded_answer_attempt
+
+    try:
+        turn = _pending(workspace, parent)
+        if turn is None or not recorded_answer_attempt(turn) or turn.claimed() or not has_recoverable_answer_draft(turn):
+            return None
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    turn.saved_answer_only = True
+    return turn
+
+
 def _archive_draft(turn: CodingReceipts) -> ArchivedDraft | None:
     """Return an owner prompt that can be submitted afresh without repeating tool work."""
     opened = turn.opened

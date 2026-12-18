@@ -646,13 +646,22 @@ async def _prepare_interactive(
     route_source = "recorded turn" if saved_darwin_route else "previous chat" if fresh is not None else "launch option"
     provider_source = model_source = route_source
     receipts = None
+    if (resume_turn is None and fresh is None and session_id is not None and record_turns and darwin is None
+            and not resume_route_override and key_from_dotenv is None
+            and all(value is None for value in (provider, model, launch_effort, named_launch_route, persona, budget, pool))):
+        from wairu.repl.recovery import pending_conversation_draft
+
+        receipts = await asyncio.to_thread(pending_conversation_draft, str(Path.cwd().resolve()), session_id)
+        if receipts is not None:
+            resume_turn = receipts.id
     if resume_turn and darwin is None:
         from wairu.sessions.coding_receipts import CodingReceipts
         from wairu.sessions.journal import default_journal
 
         workspace, journal = str(Path.cwd().resolve()), default_journal()
-        receipts = CodingReceipts(journal, workspace, resume_turn)
-        await asyncio.to_thread(receipts.load)
+        if receipts is None:
+            receipts = CodingReceipts(journal, workspace, resume_turn)
+            await asyncio.to_thread(receipts.load)
         if not receipts.interactive:
             raise ConfigurationError("Resume a headless turn with wairu --resume-turn ID.")
         if engine is not None and not engine_is_default and normalize_engine(engine) not in ("lite", "auto"):
