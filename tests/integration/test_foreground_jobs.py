@@ -920,6 +920,7 @@ def test_supervisor_startup_timeout_survives_a_new_profile(tmp_path, supervisor_
 
 def test_foreground_recovery_observes_early_supervisor_exit_and_reuses_the_approved_job(tmp_path, monkeypatch):
     from wairu.sessions.foreground_jobs import format_foreground_job
+    from wairu.sessions.shell_grants import ShellGrantExpired, remember_shell_grant, require_current_shell_grant, revoke_shell_grant
 
     journal = SessionJournal(tmp_path / "journal")
     jobs = ProcessJobs(journal, tmp_path, "owned", startup_timeout_seconds=120)
@@ -946,14 +947,91 @@ def test_foreground_recovery_observes_early_supervisor_exit_and_reuses_the_appro
     with pytest.raises(JobError, match="Current shell policy blocks"):
         reopened.resume_foreground(job, turn, command, allow_launch=False)
 
-    confirmed = []
-    reopened.resume_foreground(job, turn, command, allow_launch=True, before_launch=confirmed.append)
+    grant = remember_shell_grant(journal, str(tmp_path), "owned", command, "c" * 64)
+
+    def check_grant(db):
+        require_current_shell_grant(db, str(tmp_path), "owned", grant)
+
+    revoke_shell_grant(journal, str(tmp_path), "owned", grant["id"])
+    with pytest.raises(ShellGrantExpired, match="revoked"):
+        reopened.resume_foreground(job, turn, command, allow_launch=True, before_launch=check_grant)
+    grant = remember_shell_grant(journal, str(tmp_path), "owned", command, "c" * 64)
+    reopened.resume_foreground(job, turn, command, allow_launch=True, before_launch=check_grant)
     reopened.resume_foreground(job, turn, command, allow_launch=True)
     row = settled(reopened, job)
     assert row["state"] == "exited" and row["returncode"] == 0 and "supervisor_exit_code" not in row
-    assert len(confirmed) == 1 and len(launches) == 2
+    assert len(launches) == 2
     assert launches[0][-1] == launches[1][-1] == job and launches[0][-2] != launches[1][-2]
     assert (tmp_path / "runs").read_text() == "once\n"
+
+
+@pytest.mark.parametrize("retries", [0, 1])
+async def test_automatic_foreground_startup_retry_keeps_the_recorded_limit_across_resume(tmp_path, monkeypatch, retries):
+    from wairu.sessions.foreground_jobs import ForegroundCommand
+
+    journal = SessionJournal(tmp_path / "journal")
+    jobs = ProcessJobs(journal, tmp_path, "owned", foreground_start_retries=retries)
+    turn, job, command = "a" * 32, "b" * 32, "printf 'once\\n' >> runs"
+    runner = ForegroundCommand(jobs, job, turn, 4096, env=None, defer_supervisor=True)
+    await runner.launch(command, 10)
+    spawn = subprocess.Popen
+    launches = []
+
+    def exit_supervisors_before_start(argv, **kwargs):
+        if "wairu.sessions.job_worker" in argv:
+            launches.append(argv)
+            if len(launches) <= retries + 1:
+                return spawn([PYTHON, "-B", "-c", "raise SystemExit(23)"], **kwargs)
+        return spawn(argv, **kwargs)
+
+    monkeypatch.setattr("wairu.sessions.process_jobs.subprocess.Popen", exit_supervisors_before_start)
+    await runner.recover(command, allow_launch=True)
+    with pytest.raises(JobError, match="before the foreground command started"):
+        await asyncio.wait_for(runner.collect(), 15)
+    assert len(launches) == retries + 1 and not (tmp_path / "runs").exists()
+    assert runner.inspect().get("startup_retries_used", 0) == retries
+
+    reopened = ProcessJobs(journal, tmp_path, "owned", foreground_start_retries=12)
+    replacement = ForegroundCommand(reopened, job, turn, 4096, env=None, defer_supervisor=True)
+    assert replacement.inspect()["startup_retries_remaining"] == 0
+    await replacement.recover(command, allow_launch=True)
+    result = await asyncio.wait_for(replacement.collect(), 15)
+    assert result["returncode"] == 0 and result["job_id"] == job
+    assert replacement.inspect().get("startup_retries_used", 0) == retries
+    assert (tmp_path / "runs").read_text() == "once\n"
+
+
+async def test_automatic_foreground_startup_retry_rechecks_a_revoked_shell_grant(tmp_path, monkeypatch):
+    from wairu.sessions.foreground_jobs import ForegroundCommand
+    from wairu.sessions.shell_grants import ShellGrantExpired, remember_shell_grant, require_current_shell_grant, revoke_shell_grant
+
+    journal = SessionJournal(tmp_path / "journal")
+    jobs = ProcessJobs(journal, tmp_path, "owned")
+    turn, job, command = "a" * 32, "b" * 32, "printf 'once\\n' >> runs"
+    runner = ForegroundCommand(jobs, job, turn, 4096, env=None, defer_supervisor=True)
+    grant = remember_shell_grant(journal, str(tmp_path), "owned", command, "c" * 64)
+    await runner.launch(command, 10)
+    spawn = subprocess.Popen
+    launches = []
+
+    def exit_supervisor_before_start(argv, **kwargs):
+        if "wairu.sessions.job_worker" in argv:
+            launches.append(argv)
+            return spawn([PYTHON, "-B", "-c", "raise SystemExit(23)"], **kwargs)
+        return spawn(argv, **kwargs)
+
+    def check_grant(db):
+        require_current_shell_grant(db, str(tmp_path), "owned", grant)
+
+    async def revoke():
+        await asyncio.to_thread(revoke_shell_grant, journal, str(tmp_path), "owned", grant["id"])
+
+    monkeypatch.setattr("wairu.sessions.process_jobs.subprocess.Popen", exit_supervisor_before_start)
+    await runner.recover(command, allow_launch=True, before_launch=check_grant)
+    with pytest.raises(ShellGrantExpired, match="revoked"):
+        await asyncio.wait_for(runner.collect(before_start_retry=revoke), 15)
+    assert len(launches) == 1 and not (tmp_path / "runs").exists()
+    assert runner.inspect()["startup_retries_remaining"] == 1
 
 
 @pytest.mark.parametrize("hard_timeout", [1, 3])
