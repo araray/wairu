@@ -10,6 +10,67 @@ from threading import Event, Lock
 import pytest
 
 
+def test_poll_reusing_evidence_preserves_the_parent_rationale_requirement(tmp_path):
+    pytest.importorskip("semantiscan.indexing.passages")
+    from types import SimpleNamespace
+
+    import wairu
+    from benchmarks import replacement
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = workspace / "evidence.md"
+    source.write_text("The cancellation check passed.\nA production trial is still open.\n")
+    parent_question = "What does the cancellation test establish?"
+    child_question = "Does the evidence support the next check?"
+
+    def answer(wire):
+        brief = json.loads(next(row["content"] for row in wire["messages"] if row["role"] == "user"))
+        [passage] = brief["source_passages"]
+        ballot = {"choice": "A", "rationale": "The check supports A.",
+                  "strongest_objection": "The source is narrow.", "verification": "Repeat the test."}
+        if brief["question"] == parent_question:
+            ballot["citations"] = [{"field": "rationale", "entry_id": passage["entry_id"], "line": 1}]
+        else:
+            assert brief["question"] == child_question
+            assert "replaced" not in json.dumps(passage)
+        return json.dumps(ballot)
+
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[], answer=answer)
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        entry = Path(sys.executable).with_name("wairu")
+        root = ["--config", str(tmp_path / "wairu.toml"), "council"]
+
+        def cli(*args, expected=0):
+            code, expired, out, err = replacement.invoke(entry, [*root, *args], env, workspace, 35)
+            assert not expired and code == expected, (out, err, script.failures)
+            return json.loads(out)
+
+        parent = cli("run", "--record", "--question", parent_question, "--option", "A", "--option", "B",
+                     "--seat", f"reader=deepseek:{replacement.MODEL}", "--seat", "skeptic=deepseek:deepseek-reasoner",
+                     "--cite", "reader=evidence.md:1-1", "--cite", "skeptic=evidence.md:2-2",
+                     "--source-workspace", "--require-citations", "--line-citations")
+        assert parent["votes"] == {"A": 2, "B": 0}
+        args = ("poll", parent["council_id"], "confirm", "--question", child_question,
+                "--option", "A", "--option", "B", "--reuse-evidence")
+        preview = cli(*args, "--preview")
+        assert preview["poll"]["citation_policy"] == parent["citation_policy"]
+        assert len(script.requests) == 2
+        source.write_text("The live evidence was replaced after admission.\n")
+        launch = (*args, "--expect-plan", preview["poll"]["sha256"])
+        child = cli(*launch, expected=1)
+        assert child["status"] == "unresolved" and child["recommendation"] is None
+        assert child["votes"] == {"A": 0, "B": 0}
+        assert {row["completion_issue"] for row in child["seats"]} == {"citation_required"}
+        assert child["citation_policy"] == parent["citation_policy"]
+        kept = cli("show", child["council_id"])
+        assert kept["seats"] == child["seats"]
+        assert cli(*launch, expected=1)["seats"] == kept["seats"]
+        assert len(script.requests) == 4 and not script.failures
+
+
 def test_named_poll_keeps_the_original_electorate_and_read_scope_across_restart(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     pytest.importorskip("openai")

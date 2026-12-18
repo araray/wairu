@@ -34,9 +34,12 @@ computes the plan without contacting a provider.
 `--reuse-evidence` selects the source packet at the parent's sealed round.
 Each voter keeps exactly its original passages and related source receipts.
 The child applies the existing search-grant admission checks if the packet
-contains ranked search results. Parent ballot text stays in its memo. The
-child memo records the parent, sealed revision, current ballots, dissent, and
-verification proposals.
+contains ranked search results. When the parent required verified rationale
+citations, the preview pins that requirement for the poll. Each retained
+voter needs a passage and every counted ballot needs a verified rationale
+citation. Any surviving requirements for particular passages still apply.
+Parent ballot text stays in its memo. The child memo records the parent,
+sealed revision, current ballots, dissent, and verification proposals.
 
 Use the council citation options to supply a fresh packet. `--answer-request`
 links the packet to a sealed request and requires an explicit grant for the

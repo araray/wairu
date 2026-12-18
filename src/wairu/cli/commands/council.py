@@ -1016,7 +1016,8 @@ async def poll_options(
         raise ValueError("The named poll differs from its preview. Run --preview again.")
     child = poll_id(plan["parent"], plan["name"])
     required_rationale = (packet or {}).get("required_rationale")
-    if required_rationale:
+    require_citations = bool(required_rationale or plan.get("citation_policy"))
+    if require_citations:
         from wairu.sessions.council_sources import require_citation_sources
 
         require_citation_sources(packet, (seat.name for seat in seats))
@@ -1037,7 +1038,7 @@ async def poll_options(
             question=question, options=options, seat_seconds=plan["seat_seconds"], rounds=1, evidence=None,
             source_packet=packet, budget_id=plan["budget"], role_selectors=plan["roles"],
             guarded_stream=plan["guarded_stream"], order="fixed", poll=plan, evidence_requests=True,
-            require_citations=bool(required_rationale),
+            require_citations=require_citations,
         )
 
 
