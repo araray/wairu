@@ -36,7 +36,8 @@ def function_arguments(arguments):
 def responses_completion(body, answer, *, truncate_edit=False, stream_fault=None, partial_arguments=False):
     truncated = False
     if isinstance(answer, str):
-        output = [{"type": "message", "id": "msg_answer", "role": "assistant", "status": "completed",
+        output = [{"type": "message", "id": "msg_answer", "role": "assistant",
+                   "status": "in_progress" if stream_fault == "unfinished-text" else "completed",
                    "content": [{"type": "output_text", "text": answer, "annotations": []}]}]
     else:
         call_id, name, arguments = answer
@@ -55,6 +56,8 @@ def responses_completion(body, answer, *, truncate_edit=False, stream_fault=None
         "output": output, "usage": {"input_tokens": 20, "output_tokens": output_tokens, "total_tokens": 20 + output_tokens},
         **({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}} if truncated else {}),
     }
+    if isinstance(answer, str) and stream_fault == "queued-text":
+        response["status"] = "queued"
     if not body.get("stream"):
         return "application/json", json.dumps(response)
     events = [{"type": "response.created", "response": {**response, "status": "in_progress", "output": []}}]
@@ -62,6 +65,11 @@ def responses_completion(body, answer, *, truncate_edit=False, stream_fault=None
     if isinstance(answer, str):
         events.extend({"type": "response.output_text.delta", "output_index": 0, "content_index": 0,
                        "item_id": "msg_answer", "delta": piece} for piece in (answer[:8], answer[8:]))
+        events.extend((
+            {"type": "response.output_text.done", "output_index": 0, "content_index": 0,
+             "item_id": "msg_answer", "text": answer + " More remains." if stream_fault == "conflicting-text-done" else answer},
+            {"type": "response.output_item.done", "output_index": 0, "item": output[0]},
+        ))
     else:
         function = output[1]
         events.append({"type": "response.output_item.added", "output_index": 0, "item": output[0]})
@@ -1015,6 +1023,60 @@ def test_incomplete_responses_edit_is_rejected_before_repair(tmp_path, monkeypat
     assert settled[1]["tool_rejection"] == {"issue": {"call": 1, "code": "output_limit"},
                                                "reason": "rejected", "repair": True}
     assert sum(event["kind"] == "effect.started" for event in events) == 1
+
+
+@pytest.mark.parametrize("transport,stream,fault", [
+    ("sdk", False, "unfinished-text"),
+    ("httpx", False, "queued-text"),
+    ("sdk", True, "conflicting-text-done"),
+    ("httpx", True, "conflicting-text-done"),
+])
+def test_responses_keeps_unverified_final_text_pending(tmp_path, transport, stream, fault):
+    from wairu.cli.commands.print_cmd import EXIT_PROVIDER_UNAVAILABLE
+
+    entry = Path(sys.executable).with_name("wairu")
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[])
+    answer_text = "Recorded value: verified."
+
+    def answer(body):
+        assert bool(body.get("stream")) is stream
+        if len(script.requests) == 1:
+            return "read", "read_file_lines", {"path": "quote.py"}
+        assert len(script.requests) == 2
+        [feedback] = [item for item in body["input"] if item.get("type") == "function_call_output"]
+        assert feedback["call_id"] == "read" and "quote.py" in feedback["output"]
+        return answer_text
+
+    script.answer = answer
+    with replacement.serve(script, responses=partial(responses_completion, stream_fault=fault)) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, transport=transport, stream=stream)
+        command = ["--config", str(profile), "--engine", "lite", "--provider", "openai", "--model", MODEL,
+                   "--output-format", "jsonl" if stream else "json"]
+        code, expired, output, error = replacement.invoke(
+            entry, [*command, "--record-turn", "-p", "Read quote.py and report its recorded value."], env, workspace, 50,
+        )
+        assert not expired and code in (1, EXIT_PROVIDER_UNAVAILABLE), (output, error)
+        if stream:
+            first_final = json.loads(output.splitlines()[-1])
+            assert first_final["type"] == "result" and "result" not in first_final
+            assert answer_text not in json.dumps(first_final)
+        else:
+            assert answer_text.encode() not in output
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(workspace.resolve()), "coding")
+        code, expired, output, error = replacement.invoke(
+            entry, [*command, "--resume-turn", turn["id"]], env, workspace, 50,
+        )
+        assert not expired and code == 1, (output, error)
+        assert json.loads(output.splitlines()[-1] if stream else output)["state"] == "provider_outcome_unknown"
+    assert not script.failures and len(script.requests) == 2
+    assert (workspace / "quote.py").read_text() == replacement.ORIGINAL
+    events = journal.events(str(workspace.resolve()), "coding", turn["id"])
+    assert not any(event["kind"] == "turn.closed" for event in events)
+    assert sum(event["kind"] == "effect.started" for event in events) == 1
+    assert [event["body"]["step"] for event in events if event["kind"] == "attempt.settled"] == [0]
 
 
 @pytest.mark.parametrize("transport", ["sdk", "httpx"])
