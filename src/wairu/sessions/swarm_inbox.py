@@ -455,6 +455,15 @@ def next_queued_message(db, batch, member):
     ).fetchone()
 
 
+def close_idle_inbox_in(db, batch, member, generation) -> bool:
+    if _stopped(db, batch, member, generation):
+        raise StopBeforeDispatch
+    if next_queued_message(db, batch, member):
+        return False
+    db.execute("INSERT OR IGNORE INTO swarm_inbox_closed VALUES(?,?,?)", (batch, member, generation))
+    return True
+
+
 class WorkerInbox:
     """One original member ordinal in one coordinator generation.
 
@@ -480,15 +489,7 @@ class WorkerInbox:
 
     def close_if_empty(self) -> bool:
         with self.journal.write_receipts() as db:
-            if _stopped(db, self.batch, self.member, self.generation):
-                raise StopBeforeDispatch
-            if next_queued_message(db, self.batch, self.member):
-                return False
-            db.execute(
-                "INSERT OR IGNORE INTO swarm_inbox_closed VALUES(?,?,?)",
-                (self.batch, self.member, self.generation),
-            )
-            return True
+            return close_idle_inbox_in(db, self.batch, self.member, self.generation)
 
     def _record_dispatch(self, sequence, checkpoint):
         with self.journal.write_receipts() as db:

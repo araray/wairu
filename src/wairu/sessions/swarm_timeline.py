@@ -304,6 +304,9 @@ def _request_admission(starts, worker, body):
 
 def replay_worker_turn(worker, iteration, manifest, generation):
     """Restore the recorded worker policy for a journal read without opening its checkout."""
+    from wairu.sessions.deferred_tools import member_tool_schema
+    from wairu.sessions.swarm_memory import member_memory
+
     worktrees = member_worktrees(manifest)
     binding = worktrees[worker.member - 1] if worktrees else None
     roles = manifest_roles(manifest)
@@ -325,7 +328,11 @@ def replay_worker_turn(worker, iteration, manifest, generation):
         compaction=None if worker.engine else manifest.get("worker_compaction"),
         nested_reviewers=manifest.get("nested_reviewers"),
         nested_depth=manifest.get("nested_depth"), nested_parent=parent if "root_batch" in parent else None,
+        nested_compaction=manifest.get("nested_compaction"), nested_peers=manifest.get("nested_peers"),
+        nested_peer_group=manifest.get("nested_peer_group"), nested_peer_wakes=manifest.get("nested_peer_wakes"),
         role_reader_tools=tuple(role["reader_tools"]) if role and "reader_tools" in role else None,
+        owner_memory=member_memory(manifest, worker.member), generation_budget=manifest.get("worker_generation_budget"),
+        tool_schema=member_tool_schema(manifest["worker_tool_schema"], worker.member) if "worker_tool_schema" in manifest else None,
     ).turn(iteration)
 
 

@@ -193,7 +193,7 @@ def _worker_instruction(session: Any) -> str:
     return systems[0]
 
 
-async def review_transcript(client: Any, result: dict, *, output_pin: dict | None = None) -> dict:
+async def review_transcript(client: Any, result: dict, *, output_pin: dict | None = None, verified_session=None) -> dict:
     """Identify a closed worker prefix by its actual messages and its terminal receipt."""
     from llmcore.context.messages import sanitize_tool_message_pairs
 
@@ -210,7 +210,7 @@ async def review_transcript(client: Any, result: dict, *, output_pin: dict | Non
     session_id = result.get("session_id")
     if not isinstance(session_id, str) or not session_id:
         raise ValueError("Worker receipt has no saved conversation")
-    session = await _review_session(client, session_id)
+    session = verified_session if verified_session is not None else await _review_session(client, session_id)
     instruction = _worker_instruction(session)
     messages = conversation(session)
     if (

@@ -1083,6 +1083,116 @@ main()
     assert cli("usage", batch_id, "--attempts")["attempts"] == attempts
 
 
+@pytest.mark.parametrize("boundary", ["saved", "settled", "closed", "proposal", "missing-read"])
+def test_operator_swarm_checks_saved_terminal_replies_without_starting_a_provider(tmp_path, boundary):
+    from benchmarks import replacement
+
+    from wairu.sessions.spending import BudgetLedger
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("One known observation.\n")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({
+        "description": "Verify a local observation",
+        "prompt_template": "Review {{item}}.",
+        "items": ["the evidence"],
+        "model": f"deepseek:{replacement.MODEL}",
+        "member_required_reads": [[{"path": "evidence.txt", "start": 1, "end": 1}]],
+    }))
+
+    class Review(DirectReviews):
+        def answer(self, body):
+            if boundary == "missing-read":
+                return "The observation is ready. GOAL_COMPLETE"
+            if len(self.requests) == 1:
+                return "read-observation", "read_file_lines", {"path": "evidence.txt", "offset": 1, "limit": 1}
+            assert "1|One known observation." in replacement.native_feedback(body["messages"], "read-observation")[-1][1]
+            return "The observation is ready. GOAL_COMPLETE"
+
+    host = """
+import os
+from llmcore.api import LLMCore
+from llmcore.providers.manager import ProviderManager
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+from wairu.sessions.tool_dispatch import ToolDispatcher
+
+boundary = os.environ["WAIRU_TEST_REPLY_BOUNDARY"]
+if os.environ.get("WAIRU_TEST_REPLY_OFFLINE"):
+    def provider_started(*args, **kwargs):
+        raise AssertionError("Saved reply settlement started a provider")
+    async def model_started(*args, **kwargs):
+        raise AssertionError("Saved reply settlement requested another response")
+    ProviderManager._initialize_configured_provider = provider_started
+    LLMCore.chat = LLMCore.chat_with_usage = model_started
+else:
+    require = ToolDispatcher._require_coding_settlement
+    add = RecordedWorkerTurn.add
+    async def cut_before_settlement(self, spend, receipts):
+        await require(self, spend, receipts)
+        if isinstance(receipts, RecordedWorkerTurn):
+            final = receipts.provider_attempt["step"] == 1
+            if (boundary == "saved" and final) or boundary in ("proposal", "missing-read"):
+                os._exit(74)
+    async def cut_after_append(self, kind, key, **body):
+        await add(self, kind, key, **body)
+        if ((boundary == "settled" and kind == "attempt.settled" and body["step"] == 1)
+                or (boundary == "closed" and kind == "turn.closed")):
+            os._exit(74)
+    ToolDispatcher._require_coding_settlement = cut_before_settlement
+    RecordedWorkerTurn.add = cut_after_append
+main()
+"""
+    with replacement.serve(script := Review(False)) as endpoint:
+        env, options = replacement.configure("wairu", tmp_path, endpoint)
+        env.update(PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]), WAIRU_TEST_REPLY_BOUNDARY=boundary)
+        profile = Path(options[1])
+        profile.write_text(profile.read_text().replace('type="json"', 'type="sqlite"'))
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        ledger = BudgetLedger(journal, str(workspace))
+        budget = ledger.create(1_000_000_000, 256)
+
+        def cli(*args, code=0):
+            status, expired, out, err = replacement.invoke(
+                sys.executable, ["-B", "-c", host, *options[:2], "swarm", *args], env, workspace, 65,
+            )
+            assert status == code and not expired, (out, err, script.failures)
+            return json.loads(out) if status == 0 else err.decode()
+
+        cli("run", "--manifest", str(manifest), "--budget", budget, code=74)
+        assert not script.failures and len(script.requests) == (1 if boundary in {"proposal", "missing-read"} else 2)
+
+    profile.write_text(profile.read_text().replace(f'api_key="{replacement.KEY}"', 'api_key=""'))
+    env["WAIRU_TEST_REPLY_OFFLINE"] = "1"
+    [batch] = journal.streams(str(workspace), "swarm")
+    batch_id = batch["id"]
+    roster = read_swarm(journal, str(workspace), batch_id)
+    args = ("resume", batch_id, "--generation", "1", "--settle", "--at", str(roster["through_seq"]))
+    [worker] = journal.streams(str(workspace), "swarm-turn")
+    before = journal.events(str(workspace), "swarm-turn", worker["id"])
+    charges = ledger.status(budget, attempts=True)
+    assert charges["held"] == 0 and all(row["state"] == "settled" for row in charges["attempts"])
+
+    if boundary in {"proposal", "missing-read"}:
+        assert "unfinished" in cli(*args, code=2)
+        assert read_swarm(journal, str(workspace), batch_id) == roster
+        assert journal.events(str(workspace), "swarm-turn", worker["id"]) == before
+    else:
+        finished = cli(*args)
+        [member] = finished["members"]
+        result = member["result"]
+        assert finished["state"] == "completed" and finished["generation"] == 1
+        assert result["read_evidence"]["verified"] and result["summary"] == "The observation is ready."
+        assert result["tools_used"] == ["read_file_lines"] and result["transcript"]["messages"] >= 4
+        events = journal.events(str(workspace), "swarm-turn", worker["id"])
+        assert [row["kind"] for row in events[len(before):]] == {
+            "saved": ["attempt.reconciled", "turn.closed"], "settled": ["turn.closed"], "closed": [],
+        }[boundary]
+        assert cli(*args) == finished
+    assert ledger.status(budget, attempts=True) == charges
+
+
 @pytest.mark.skipif(os.name != "posix", reason="exercises a worker coordinator killed before dispatch")
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
 def test_operator_swarm_resumes_available_routes_without_resending_other_workers(tmp_path, guarded):

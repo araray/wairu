@@ -1,0 +1,221 @@
+"""Settle stored terminal replies from standalone guarded Lite reviewers."""
+
+import asyncio
+import logging
+import sqlite3
+from collections import defaultdict
+from dataclasses import asdict
+
+from wairu.sessions.coding_archive import (
+    confirm_saved_completion_session,
+    read_bound_saved_completion,
+    saved_completion_spend,
+    session_store_client,
+)
+from wairu.sessions.coding_receipts import history_receipt
+from wairu.sessions.journal import JournalConflict
+from wairu.sessions.recorded_answer import recorded_answer_attempt, saved_terminal_answer
+from wairu.sessions.swarm_completed_members import (
+    retain_completed_member_in,
+    validate_member_result_in,
+)
+from wairu.sessions.swarm_control import (
+    StopBeforeDispatch,
+    dispatch_hold_in,
+    ensure_dispatch_control,
+)
+from wairu.sessions.swarm_findings import finding_completion, finding_summary, findings_pass
+from wairu.sessions.swarm_history import review_transcript
+from wairu.sessions.swarm_inbox import close_idle_inbox_in
+from wairu.sessions.swarm_job_notices import notice_tip
+from wairu.sessions.swarm_offline_settlement import tally_saved_worker_turn
+from wairu.sessions.swarm_timeline import (
+    replay_worker_turn,
+    require_worker_result_admission,
+    swarm_batch_events,
+    swarm_worker_turns,
+)
+from wairu.sessions.turn_cancellation import cancellation_requested_in
+from wairu.sessions.turn_usage import capture_model_usage
+from wairu.sessions.usage import UsageRoute, UsageTally, estimate_usage_cost
+
+logger = logging.getLogger(__name__)
+
+
+class _UnfinishedReply(ValueError):
+    """A saved assistant needs another turn or an owner decision."""
+
+
+def _eligible_attempt(turn):
+    if (turn.worker.engine is not None or turn.worker.checkout or not turn.worker.guarded
+            or turn.review_invalidation or turn.response_schema or turn.context_retry
+            or turn.effects.keys() - turn.results.keys()
+            or (turn.closed and (turn.closed.get("tool_stop") or turn.closed.get("output_truncated")))):
+        return None
+    attempt = recorded_answer_attempt(turn, category="swarm-turn", allow_closed=True)
+    if attempt and attempt["completion"].get("tool_stream") and attempt["completion"].get("spend"):
+        return attempt
+    return None
+
+
+def _candidates(receipt, roster):
+    pending = {member["ordinal"]: member["stream_origin"] for member in roster["members"]
+               if member["state"] == "started" and member.get("generation", 1) == receipt.generation
+               and "stop_requested_at" not in member and not member.get("retained_completion")}
+    if not pending:
+        return None, []
+    grouped = defaultdict(list)
+    with receipt.journal.transaction() as db:
+        db.execute("BEGIN")
+        _, manifest, _, starts = swarm_batch_events(db, receipt, None)
+        for ordinal, origin, iteration, _, _, worker in swarm_worker_turns(
+            receipt.journal, db, receipt, manifest, starts, None, {},
+        ):
+            if pending.get(ordinal) == origin and worker.guarded and worker.engine is None:
+                turn = replay_worker_turn(worker, iteration, manifest, receipt.generation)
+                turn.load_in(db)
+                require_worker_result_admission(db, turn, starts, turn.tail)
+                grouped[ordinal].append(turn)
+    candidates = [turns for turns in grouped.values()
+                  if all(turn.iteration == i for i, turn in enumerate(turns))
+                  and all(turn.closed for turn in turns[:-1]) and _eligible_attempt(turns[-1])]
+    return manifest, candidates
+
+
+def _append_turn(receipt, db, turn, kind, key, body):
+    sequence = receipt.journal.append_in_transaction(
+        db, stream=turn.id, workspace=turn.workspace, parent=turn.parent, category=turn.category,
+        expected_tail=turn.tail, command=f"{kind}/{key}", kind=kind, body=body,
+    )
+    turn._apply(kind, body, sequence)
+    turn.tail = sequence
+
+
+def _retain(receipt, manifest, turns, reply, session, step_body, result):
+    with receipt.journal.write_receipts() as db:
+        batch = db.execute("SELECT tail FROM streams WHERE id=?", (receipt.id,)).fetchone()
+        if batch is None or batch["tail"] != receipt.tail:
+            raise JournalConflict("The reviewed roster has changed")
+        ensure_dispatch_control(db)
+        if dispatch_hold_in(db, receipt.id) is not None:
+            raise JournalConflict("The Swarm dispatch hold changed before reply settlement")
+        for iteration in turns:
+            expected = iteration.tail
+            iteration.load_in(db)
+            if expected != iteration.tail:
+                raise JournalConflict("The reviewed worker turn has changed")
+        turn = turns[-1]
+        worker = turn.worker
+        worker.require_current(db, publishing_saved_reply=True)
+        if turn.cancellation_enabled and cancellation_requested_in(db, turn.workspace, turn.id):
+            raise _UnfinishedReply("The worker has a pending cancellation")
+        step, spend = step_body["step"], step_body["spend"]
+        pin, answer = step_body["worker_output_session"]["session"], step_body["text"]
+        if settled := turn.steps.get(step):
+            if (any(settled.get(field) != step_body[field] for field in ("spend", "text", "runtime", "history"))
+                    or settled.get("worker_output_session", step_body["worker_output_session"]) != step_body["worker_output_session"]):
+                raise JournalConflict("The saved reply differs from the settled worker step")
+        else:
+            turn.delivery(reply, spend, (), recovered=True, session=session)(db)
+            _append_turn(receipt, db, turn, "attempt.reconciled", str(step), step_body)
+        if worker.required_reads:
+            result.read_evidence = turn._read_evidence_in(db)
+            if not result.read_evidence["verified"]:
+                raise _UnfinishedReply("The saved reply did not complete the required reads")
+        if worker.finding_policy is not None:
+            result.finding_evidence = turn._finding_evidence_in(db, answer)
+            if not findings_pass(result.finding_evidence):
+                raise _UnfinishedReply("The saved reply did not complete the required findings")
+            result.summary = finding_summary(result.finding_evidence)
+            if result.summary != finding_completion(answer, worker.finding_policy):
+                result.transcript = None
+        if worker.steering and not close_idle_inbox_in(db, worker.batch, worker.member, worker.generation):
+            raise _UnfinishedReply("The worker has a newer queued instruction")
+        close = {"response": answer, "output_pin": pin}
+        if (reached := turn.tool_round_limit_reached) is not None:
+            close["tool_round_limit_reached"] = reached
+        for key in ("read_evidence", "finding_evidence"):
+            if (evidence := getattr(result, key)) is not None:
+                close[key] = evidence
+        if turn.closed:
+            if any(turn.closed.get(key) != expected for key, expected in close.items()):
+                raise JournalConflict("The saved reply differs from the closed worker turn")
+        else:
+            _append_turn(receipt, db, turn, "turn.closed", "", close)
+        tally = UsageTally()
+        for iteration in turns:
+            result.tools_used.extend(tool["tool_name"] for tool in iteration.executed_tool_results())
+            tally_saved_worker_turn(db, iteration, tally)
+        result.input_tokens, result.output_tokens, result.cost_usd = tally.input_tokens, tally.output_tokens, tally.cost_usd
+        result.metered_calls, result.unmetered_calls, result.priced_calls = tally.calls, tally.unmetered_calls, tally.priced_calls
+        result.reported_fees_usd, result.fee_calls = tally.reported_fees_usd, tally.fee_calls
+        body = {"ordinal": worker.member, "generation": receipt.generation, "result": result.to_dict()}
+        validate_member_result_in(db, receipt, manifest, body)
+        retain_completed_member_in(db, receipt, body)
+
+
+async def _retain_candidate(client, receipt, manifest, turns):
+    from wairu.subagents import SubagentResult
+
+    turn = turns[-1]
+    worker = turn.worker
+    attempt = _eligible_attempt(turn)
+    binding = attempt["completion"]
+    reply = await read_bound_saved_completion(client, binding, worker.session)
+    terminal = saved_terminal_answer(turn, reply)
+    if terminal is None or (summary := finding_completion(terminal[0], worker.finding_policy)) is None:
+        return False
+    session = await confirm_saved_completion_session(client, worker.session, reply)
+    spend = saved_completion_spend(reply, binding["key"], turn, pool=turn.pool, route=worker.route)
+    usage = capture_model_usage(reply)
+    fields = usage["fields"]
+    route = UsageRoute.observed(fields.get("provider"), fields.get("model"), fields.get("configured_instance"))
+    body = {
+        "step": attempt["step"], "text": terminal[0], "calls": [], "runtime": binding["runtime"],
+        "attempt_sequence": attempt["sequence"], "assistant_id": reply.assistant.id,
+        "history": history_receipt(session.messages)["digest"], "spend": spend, "model_usage": usage,
+        "stream_finish_reason": reply.stream_finish_reason,
+        "worker_output_session": {"session": asdict(reply.output_pin), "store": binding["store"]},
+        "worker_estimated_cost_usd": estimate_usage_cost(client, route, fields) if route else None,
+    }
+    if "review_notices" in attempt:
+        body["review_notice_cursor"] = notice_tip(attempt["review_notices"])
+    result = SubagentResult(ok=True, summary=summary, iterations=len(turns), session_id=worker.session,
+                            last_service={key: getattr(reply.usage, key) for key in (
+                                "provider", "model", "configured_instance", "reported_model", "adapter_provider",
+                            )})
+    if worker.owner_memory is None:
+        try:
+            result.transcript = await review_transcript(
+                client, result.to_dict(), output_pin=body["worker_output_session"]["session"], verified_session=session,
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.debug("No closed worker history (%s)", type(exc).__name__)
+    await receipt.journal.run_write(_retain, receipt, manifest, turns, reply, session, body, result)
+    return True
+
+
+async def retain_saved_worker_answers(receipt, roster, *, config_path):
+    """Use only the pinned local session store and already settled charges."""
+    from llmcore.api import LLMCore
+    from llmcore.exceptions import LLMCoreError
+
+    if (roster["state"] != "open" or "dispatch_paused_at" in roster
+            or getattr(LLMCore, "supports_optional_default_provider", False) is not True
+            or getattr(LLMCore, "supports_scoped_provider_startup", False) is not True):
+        return False
+    manifest, candidates = await asyncio.to_thread(_candidates, receipt, roster)
+    if not candidates:
+        return False
+    retained = False
+    try:
+        async with session_store_client(config_path) as client:
+            for turns in candidates:
+                try:
+                    with turns[-1].claim():
+                        retained |= await _retain_candidate(client, receipt, manifest, turns)
+                except (ValueError, StopBeforeDispatch) as exc:
+                    logger.debug("Saved worker reply remains pending (%s)", type(exc).__name__)
+    except (LLMCoreError, OSError) as exc:
+        logger.debug("Cannot open the saved worker sessions (%s)", type(exc).__name__)
+    return retained

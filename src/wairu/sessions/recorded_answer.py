@@ -20,10 +20,11 @@ from wairu.sessions.turn_steering import queued_steering
 from wairu.sessions.turn_usage import capture_model_usage
 
 
-def recorded_answer_attempt(turn):
+def recorded_answer_attempt(turn, *, category="coding", allow_closed=False):
     """Return the pinned candidate only when the journal needs no further work."""
-    if (turn is None or not turn.opened or turn.stream_category != "coding" or not turn.step_scoped or turn.paused
-            or turn.archived or turn.archive_request or turn.cancelled or turn.closed or turn.context_retry_stop
+    if (turn is None or not turn.opened or turn.stream_category != category or not turn.step_scoped or turn.paused
+            or turn.archived or turn.archive_request or turn.cancelled or (turn.closed and not allow_closed)
+            or turn.context_retry_stop
             or turn.tool_stall or turn.planning or turn.session_hook == "session_hook.started"):
         return None
     attempt = turn.recoverable_provider_attempt
@@ -95,7 +96,8 @@ def has_retained_card_reply(turn):
         return turn.pending_card_reply_in(db) is not None
 
 
-def _final_answer(turn, reply):
+def saved_terminal_answer(turn, reply):
+    """Return the saved final text and its optional structured result."""
     if (reply is None or reply.assistant.tool_calls or reply.assistant.metadata.get("llmcore_tool_proposal_rejection")
             or (reply.stream_finish_reason or reply.usage.finish_reason) != "stop"):
         return None
@@ -134,9 +136,9 @@ async def recover_recorded_answer(client, turn, attempt, session_id, *, provider
         reply = await recover_bound_card_completion(
             client, turn, completion, guard, pool=turn.pool,
             verify_reply=lambda saved: _recorded_charge(turn, saved, completion["key"], provider, model),
-            adopt_if=lambda saved: _final_answer(turn, saved) is not None,
+            adopt_if=lambda saved: saved_terminal_answer(turn, saved) is not None,
         )
-    final = _final_answer(turn, reply)
+    final = saved_terminal_answer(turn, reply)
     if final is None:
         return None
     answer, structured = final

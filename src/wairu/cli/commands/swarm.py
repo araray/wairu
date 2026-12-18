@@ -665,7 +665,9 @@ def resume_swarm(
             if any((member, failed, retry_unknown, retry_read_timeout, restart, restart_member,
                     key_from_dotenv, trace_dir, trace_http_bodies)):
                 raise ValueError("Use --settle without worker selections, retry options, credentials or tracing")
-            report = asyncio.run(settle_saved_swarm(journal, workspace, batch, generation, reviewed_at))
+            report = asyncio.run(settle_saved_swarm(
+                journal, workspace, batch, generation, reviewed_at, config_path=(ctx.obj or {}).get("config_path"),
+            ))
             typer.echo(json.dumps(report))
             return
         opening = operator_manifest(journal, workspace, batch)
@@ -712,7 +714,10 @@ def resume_swarm(
             if (roster["state"] in {"open", "completed"} and operator_settlement_state(roster) == "completed") or (
                 retained and operator_settlement_offer(roster)
             ):
-                report = asyncio.run(settle_operator_swarm(journal, workspace, batch, generation, roster["through_seq"]))
+                report = asyncio.run(settle_operator_swarm(
+                    journal, workspace, batch, generation, roster["through_seq"],
+                    config_path=(ctx.obj or {}).get("config_path"),
+                ))
                 typer.echo(json.dumps(report))
                 return
         if restart and not member:

@@ -231,7 +231,7 @@ class RecordedWorker:
         except StopBeforeDispatch as exc:
             raise InterruptedError("The worktree worker was stopped") from exc
 
-    def require_current(self, db) -> None:
+    def require_current(self, db, *, publishing_saved_reply=False) -> None:
         admission = _scope(db, self.workspace, self.parent, self.batch, require_steering=False)
         if (
             admission["generation"] != self.generation
@@ -240,7 +240,7 @@ class RecordedWorker:
             or admission.get("guarded_peer_effects") != (GUARDED_PEER_EFFECTS if self.peer_effects else None)
             or admission.get("guarded_wake_inputs") != (GUARDED_WAKE_INPUTS if self.wake_inputs else None)
             or admission.get("task_board") != self.task_board
-            or time.time() >= admission["generation_deadline"]
+            or (not publishing_saved_reply and time.time() >= admission["generation_deadline"])
         ):
             raise ValueError("This recorded worker no longer has the current generation")
         if _stopped(db, self.batch, self.member, self.generation):

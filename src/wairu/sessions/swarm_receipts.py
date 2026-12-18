@@ -712,13 +712,13 @@ async def _replayed_member_publication(journal, workspace, batch, roster, review
     ))
 
 
-async def settle_saved_swarm(journal, workspace, batch, generation, reviewed_at):
-    """Publish saved worker outcomes without loading any model client."""
+async def settle_saved_swarm(journal, workspace, batch, generation, reviewed_at, *, config_path=None):
+    """Publish saved worker outcomes without starting a provider."""
     events = await asyncio.to_thread(journal.events, workspace, "swarm", batch, limit=1)
     opening = events[0]["body"] if events and events[0]["kind"] == "batch.opened" else {}
     effect = opening.get("parent_effect")
     if not (is_foreground_swarm_effect(effect) and keeps_member_completions(opening)):
-        return await settle_operator_swarm(journal, workspace, batch, generation, reviewed_at)
+        return await settle_operator_swarm(journal, workspace, batch, generation, reviewed_at, config_path=config_path)
 
     receipt = SwarmReceipts(journal, workspace, opening["session_id"], batch)
     with receipt.claim():
@@ -735,9 +735,10 @@ async def settle_saved_swarm(journal, workspace, batch, generation, reviewed_at)
         return settled
 
 
-async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_at):
-    """Publish retained results and close a finished batch without worker clients."""
+async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_at, *, config_path=None):
+    """Publish saved results and close a finished batch without starting workers."""
     from wairu.sessions.swarm_offline_settlement import commit_offline_swarm_settlement
+    from wairu.sessions.swarm_saved_answers import retain_saved_worker_answers
     from wairu.sessions.swarm_submissions import operator_manifest
 
     opening = await asyncio.to_thread(operator_manifest, journal, workspace, batch)
@@ -760,9 +761,11 @@ async def settle_operator_swarm(journal, workspace, batch, generation, reviewed_
             if await _replayed_member_publication(journal, workspace, batch, roster, reviewed_at):
                 return roster
             raise JournalConflict("The reviewed roster has changed")
+        receipt.generation, receipt.tail = generation, cursor
+        if await retain_saved_worker_answers(receipt, roster, config_path=config_path):
+            roster = await asyncio.to_thread(read_swarm, journal, workspace, batch)
         if (offer := operator_settlement_offer(roster)) is None:
             raise ValueError("Swarm has unfinished results or cannot settle in its current state. Inspect swarm recovery.")
-        receipt.generation, receipt.tail = generation, cursor
         recover = set(offer.get("recover_members", []))
         members = [member for member in roster["members"] if member["ordinal"] in recover]
         await journal.run_write(commit_offline_swarm_settlement, receipt, offer["state"], members)

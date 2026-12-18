@@ -356,7 +356,9 @@ class ConversationTasks:
     async def settle_background_swarm(self, batch, generation, cursor):
         if not await asyncio.to_thread(self.owns_background_swarm, batch):
             raise ValueError("No matching background swarm in this conversation")
-        return await settle_operator_swarm(self.journal, self.workspace, batch, generation, cursor)
+        return await settle_operator_swarm(
+            self.journal, self.workspace, batch, generation, cursor, config_path=self.config_path,
+        )
 
     def reviewer_at(self, ref: WorkerResultRef):
         if not self.owns_background_swarm(ref.batch):

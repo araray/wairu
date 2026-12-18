@@ -25,6 +25,18 @@ from wairu.sessions.turn_usage import model_step_receipts_in
 from wairu.sessions.usage import UsageTally
 
 
+def tally_saved_worker_turn(db, turn, usage):
+    for step, observed, _ in model_step_receipts_in(db, turn, turn.steps):
+        fields = observed.get("fields") or turn.steps[step].get("worker_usage", {})
+        prompt, completion = fields.get("prompt_tokens"), fields.get("completion_tokens")
+        usage.record_reported_fee(fields.get("reported_cost_usd"))
+        if prompt is None and completion is None:
+            usage.record_unmetered()
+        else:
+            usage.record_call(prompt or 0, completion or 0, complete=prompt is not None and completion is not None,
+                              cost_usd=turn.steps[step].get("worker_estimated_cost_usd"))
+
+
 def _stopped_member_result(db, receipt, manifest, starts, member):
     from wairu.subagents import SubagentResult
 
@@ -55,15 +67,7 @@ def _stopped_member_result(db, receipt, manifest, starts, member):
             tools_used.append(name)
             if name in WORKTREE_EDITS | {PATCH_FILES} and result.get("success") is True:
                 writes += 1
-        for step, observed, _ in model_step_receipts_in(db, turn, turn.steps):
-            fields = observed.get("fields") or turn.steps[step].get("worker_usage", {})
-            prompt, completion = fields.get("prompt_tokens"), fields.get("completion_tokens")
-            usage.record_reported_fee(fields.get("reported_cost_usd"))
-            if prompt is None and completion is None:
-                usage.record_unmetered()
-            else:
-                usage.record_call(prompt or 0, completion or 0, complete=prompt is not None and completion is not None,
-                                  cost_usd=turn.steps[step].get("worker_estimated_cost_usd"))
+        tally_saved_worker_turn(db, turn, usage)
 
     stop = saved_context_stop(turn)
     if (turn.closed or not stop or not turn.context_retry_stop.get("not_sent")
