@@ -92,7 +92,7 @@ def saved_worker_candidates(receipt, roster, parent_effect):
         if parent_effect is not None:
             if manifest.get("parent_effect") != parent_effect:
                 raise JournalConflict("The saved workers do not belong to the recorded parent effect")
-            opening = manifest if {"workflow", "goal"}.intersection(parent_effect) else None
+            opening = manifest if {"workflow", "goal", "root_batch"}.intersection(parent_effect) else None
             require_parent_effect(db, receipt, parent_effect, opened=opening)
         for ordinal, origin, iteration, _, _, worker in swarm_worker_turns(
             receipt.journal, db, receipt, manifest, starts, None, {},
@@ -124,7 +124,7 @@ def _retain(receipt, manifest, turns, reply, session, step_body, result, checkou
         if batch is None or batch["tail"] != receipt.tail:
             raise JournalConflict("The reviewed roster has changed")
         if parent_effect is not None:
-            opening = manifest if {"workflow", "goal"}.intersection(parent_effect) else None
+            opening = manifest if {"workflow", "goal", "root_batch"}.intersection(parent_effect) else None
             require_parent_effect(db, receipt, parent_effect, opened=opening)
         ensure_dispatch_control(db)
         if dispatch_hold_in(db, receipt.id) is not None:

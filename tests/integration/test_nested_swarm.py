@@ -43,6 +43,8 @@ import asyncio
 import os
 from pathlib import Path
 
+from llmcore.sessions.manager import SessionManager
+
 from wairu.cli.main import main
 from wairu.plugins.swarm import LocalSwarm
 from wairu.sessions.swarm_receipts import SwarmReceipts
@@ -51,6 +53,7 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 record = SwarmReceipts.record
 add = RecordedWorkerTurn.add
 finish_wake = LocalSwarm._complete_tree_wake
+save_session = SessionManager.save_session_if_input
 cut = os.environ['WAIRU_FIXTURE_NESTED_CUT']
 retry_cut = os.environ.get('WAIRU_FIXTURE_ATTACHED_CUT')
 competing = 0
@@ -105,9 +108,17 @@ async def pause_before_wake(self, request, **kwargs):
             await asyncio.sleep(.02)
     return await finish_wake(self, request, **kwargs)
 
+async def pause_leaf_reply(self, session, pin):
+    if cut in {'charged-leaf', 'charged-leaf-stopped'} and any(
+        msg.role == 'tool' and msg.tool_call_id == 'read-leaf' for msg in session.messages
+    ):
+        await stop_after_receipt()
+    return await save_session(self, session, pin)
+
 SwarmReceipts.record = pause
 RecordedWorkerTurn.add = pause_request
 LocalSwarm._complete_tree_wake = pause_before_wake
+SessionManager.save_session_if_input = pause_leaf_reply
 main()
 """
 
@@ -388,7 +399,8 @@ class NestedScript:
      ("undispatched", None, None), ("sent", None, None), ("stop", None, None),
      ("sent", 3, None), ("stop", 3, None), ("race", 1, None),
      ("sent", 3, "admitted"), ("sent", 3, "prepared"), ("sent", 3, "sent"), ("compacted", 2, None),
-     ("ancestor_stopped", 2, None), ("peer_compacted", 2, None), ("owner_wake", 2, None)],
+     ("ancestor_stopped", 2, None), ("peer_compacted", 2, None), ("owner_wake", 2, None),
+     ("charged-leaf", None, None), ("charged-leaf", 3, None), ("charged-leaf-stopped", 3, None)],
 )
 def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut, depth, retry_cut):
     if retry_cut and not hasattr(socket, "SO_PEERCRED"):
@@ -403,6 +415,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
     workspace.mkdir()
     sample = workspace / "sample.txt"
     script = NestedScript(cut, depth or 1, retry_cut)
+    charged_leaf = cut in {"charged-leaf", "charged-leaf-stopped"}
     sample.write_text(ORIGINAL + "\n" + ("Archived leaf evidence. " * 120 if script.compacts else ""))
     limit = (depth or 1) + int(script.peer_compaction)
     with fixture.serve(script) as endpoint:
@@ -498,7 +511,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
 
         with Peer([sys.executable, "-c", PAUSE_CHILD, *launch, "--record-turns", "--session", "owner"],
                   {**env, "WAIRU_FIXTURE_NESTED_CUT": cut}, workspace,
-                  65 if cut in {"owner_wake", "sealed", "retained", "retained-stopped"} else 40,
+                  65 if charged_leaf or cut in {"owner_wake", "sealed", "retained", "retained-stopped"} else 40,
                   tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             if depth == 3 and cut == "sent":
@@ -606,6 +619,36 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
         report = inspect_swarm_timeline(journal, str(workspace), nested["id"])
         original = cli("swarm", "status", nested["id"])
         assert original["budget_id"] == budget and report["parent"]["root_batch"] == root["id"]
+        if charged_leaf:
+            from wairu.sessions.swarm_reads import read_receipts
+
+            [member] = original["members"]
+            assert original["state"] == "open" and member["state"] == "started" and script.child_sends == 2
+            assert "retained_completion" not in member and "result" not in member
+            original_sibling = cli("swarm", "status", root["id"])["members"][1]
+            [leaf_read] = read_receipts(journal, str(workspace), nested["id"])
+            assert leaf_read["confirmation"] is None
+            original_charges = cli("budget", "show", budget, "--attempts")["attempts"]
+            [leaf_reply] = [row for row in original_charges if row.get("completion_saved")]
+            assert leaf_reply["state"] == "settled" and leaf_reply["owner"].startswith(f"swarm/{nested['id']}/")
+            if cut == "charged-leaf-stopped":
+                from functools import partial
+
+                from wairu.sessions.coding_archive import session_store_client
+                from wairu.sessions.swarm_control import StopBeforeDispatch
+                from wairu.sessions.swarm_receipts import SwarmReceipts
+
+                [opening] = journal.events(str(workspace), "swarm", nested["id"], limit=1)
+                cli("swarm", "stop", root["id"], "--member", "1", "--generation", "1")
+                receipt = SwarmReceipts(journal, str(workspace), "owner", nested["id"])
+                with pytest.raises(StopBeforeDispatch):
+                    asyncio.run(receipt.reconcile_parent(
+                        opening["body"]["parent_effect"], open_sessions=partial(session_store_client, tmp_path / "wairu.toml"),
+                    ))
+                assert cli("swarm", "status", nested["id"]) == original and script.child_sends == 2
+                assert cli("budget", "show", budget, "--attempts")["attempts"] == original_charges
+                return
+            sample.write_text("Changed sample content.\n")
         if cut in {"retained", "retained-stopped"}:
             from wairu.sessions.swarm_recovery_view import format_swarm_recovery
             from wairu.sessions.swarm_tree import format_swarm_tree
@@ -739,7 +782,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             [summary_charge] = cli("budget", "show", summary_budget, "--attempts")["attempts"]
             assert summary_charge["state"] == "settled"
             sample.write_text("Changed sample content.\n")
-        elif cut != "retained":
+        elif cut != "retained" and not charged_leaf:
             assert script.child_sends == int(cut == "sent")
         [turn] = journal.streams(str(workspace), "coding", limit=1)
         generation = 1
@@ -822,6 +865,19 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             [publication] = [row for row in settled["batch_events"] if "retained_completion" in row]
             assert publication["retained_completion"]["settled_from"] == original["through_seq"]
             assert publication["member"] == 1 and publication["generation"] == 1
+        elif charged_leaf:
+            assert child["generation"] == 1 and child["coding_result_sealed"]
+            [reconciled] = [event for event in settled["worker_events"] if event["kind"] == "attempt.reconciled"]
+            [attempt] = [event for event in settled["worker_events"] if event["kind"] == "attempt.started"
+                         and event["sequence"] == reconciled["original_attempt_sequence"]]
+            assert attempt["generation"] == 1
+            [publication] = [row for row in settled["batch_events"] if "retained_completion" in row]
+            assert publication["retained_completion"]["settled_from"] == original["through_seq"]
+            [confirmed] = read_receipts(journal, str(workspace), nested["id"])
+            assert confirmed["id"] == leaf_read["id"] and confirmed["confirmation"]["confirmed_generation"] == 1
+            del leaf_reply["completion_saved"]
+            attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+            assert all(row in attempts for row in original_charges)
         elif cut == "undispatched":
             assert child["generation"] == 2
             assert sum(row["kind"] == "attempt.undispatched_retry" for row in settled["worker_events"]) == 1
@@ -858,6 +914,8 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
         root_result = cli("swarm", "status", root["id"])
         assert root_result["state"] == "completed" and root_result["generation"] == generation + 1 + additional_send
         assert root_result["members"][0]["result"]["summary"] == "Lead retained the exact original review."
+        if charged_leaf:
+            assert root_result["members"][1] == original_sibling
         if retry_cut:
             assert root_result["members"][1] == root_admission["members"][1]
         status = cli("budget", "show", budget, "--attempts")
