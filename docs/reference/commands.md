@@ -230,7 +230,7 @@ to that database revision.
 | Invocation | Purpose |
 |---|---|
 | `session browse [QUERY] --socket SOCKET_PATH` | Find, inspect and attach to a shared conversation from the terminal |
-| `session export SESSION_ID OUTPUT` | Write a private full archive or a redacted transcript archive |
+| `session export SESSION_ID OUTPUT` | Write a private conversation archive. Add `--include-images` to preserve inline images or `--redacted` for redacted text. |
 | `session fork TURN_ID` | Create an independent conversation through a settled turn |
 | `session import ARCHIVE` | Import history into a new session and print its ID |
 | `session inspect ARCHIVE` | Validate an archive and show its provenance and message counts |

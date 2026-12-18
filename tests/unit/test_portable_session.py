@@ -9,7 +9,7 @@ from typer.testing import CliRunner
 from tests.unit.test_session_history import add_turn
 from wairu.cli.commands.session import app
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.portable import REDACTED_SCHEMA, _checksum, read_archive
+from wairu.sessions.portable import IMAGE_SCHEMA, REDACTED_SCHEMA, SCHEMA, _checksum, read_archive
 
 
 def test_redacted_archive_exports_settled_display_text_offline(tmp_path, monkeypatch):
@@ -61,4 +61,28 @@ def test_redacted_archive_exports_settled_display_text_offline(tmp_path, monkeyp
     payload["sha256"] = _checksum(payload)
     path.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="synthetic timestamps"):
+        read_archive(path)
+
+
+@pytest.mark.parametrize(("schema", "image", "error"), [
+    (IMAGE_SCHEMA, {"url": "https://example.invalid/image.png"}, "self-contained saved bytes"),
+    (IMAGE_SCHEMA, {"data": "%%%", "media_type": "image/png"}, "saved image encoding is invalid"),
+    (IMAGE_SCHEMA, {"data": "iVBORw0KGgo=", "media_type": "image/gif"}, "matching media type"),
+    (SCHEMA, {"data": "iVBORw0KGgo=", "media_type": "image/png"}, "unsupported fields"),
+])
+def test_archive_image_schema_rejects_external_or_mismatched_attachments(tmp_path, schema, image, error):
+    when = "2026-01-01T00:00:00Z"
+    payload = {
+        "schema": schema,
+        "source": {"session": "fixture", "workspace_sha256": "a" * 64},
+        "chat": {"llmcore_export_version": "1.0", "messages": [
+            {"role": "user", "content": "Inspect this image.", "timestamp": when,
+             "metadata": {"inline_images": [image]}},
+            {"role": "assistant", "content": "Inspected.", "timestamp": when},
+        ]},
+    }
+    payload["sha256"] = _checksum(payload)
+    path = tmp_path / "archive.json"
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match=error):
         read_archive(path)

@@ -114,7 +114,7 @@ commands. For shell syntax, see the [CLI](cli.md).
 | `/schema` | — | Show, set or clear the response schema for new turns. `/schema` [FILE\|off] |
 | `/search` | — | Search verified workspace code. `/search` QUERY [--path PATH] [--strategy STRATEGY] [--collection NAME] [--generation ID] [--top N] |
 | `/secondary-model` | — | Choose the model for fresh independent swarm workers |
-| `/session` | — | Show session info or export history with `/session` export [--redacted [--redact-file FILE]] PATH |
+| `/session` | — | Show session info or export history. Use `--include-images` for a private image archive or `--redacted` for shareable text. |
 | `/sessions` | — | Browse workspace conversations with `/sessions` [SEARCH], `/sessions` --pending or `/sessions` --turns SEARCH |
 | `/settings` | — | Inspect session route and effective settings. `/settings` [--disk\|--diff] [KEY] |
 | `/shell` | — | Open a local terminal or run one command. `/shell` [COMMAND] (shortcut: ![COMMAND]) |

@@ -455,6 +455,12 @@ From another terminal, `wairu session export SESSION ./conversation.json`
 uses the conversation ID displayed by `/session`. Wairu writes a private
 archive at a new path with the text and complete native tool exchanges.
 
+Use `--include-images` on `session export` to transfer the original bytes
+of saved inline images too. In the REPL or AVUI, run
+`/session export --include-images ./conversation.json`. Image archives
+are private and share the 16 MiB archive limit. Use a vision-capable model
+in the destination profile to continue working with the images.
+
 ```sh
 wairu session inspect ./conversation.json
 wairu --config "$destination" session import ./conversation.json

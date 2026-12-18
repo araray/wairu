@@ -5,6 +5,7 @@ import os
 import stat
 import subprocess
 import sys
+from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Lock
@@ -12,14 +13,16 @@ from threading import Lock
 import pytest
 
 
-def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, monkeypatch):
+@pytest.mark.parametrize("images", [False, True], ids=["text", "images"])
+def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, monkeypatch, images):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     import llmcore
     import wairu
     from llmcore.api import LLMCore
 
-    from wairu.sessions.portable import _checksum
+    from tests.integration.test_interactive_coding import QUEUED_IMAGE
+    from wairu.sessions.portable import IMAGE_SCHEMA, _checksum
 
     if not getattr(LLMCore, "supports_portable_session_imports", False):
         pytest.skip("requires llmcore with reserved archive destinations")
@@ -31,6 +34,9 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
     destination_guidance = "Synthetic guidance for destination checkout only."
     evidence = "A focused archive fixture with a durable result."
     wire_id = "transfer-read"
+    provider, model = ("openai", "gpt-4o-mini") if images else ("deepseek", fixture.MODEL)
+    gif = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+    expected_urls = [f"data:image/png;base64,{QUEUED_IMAGE}", f"data:image/gif;base64,{gif}"] if images else []
 
     class Script:
         def __init__(self):
@@ -43,6 +49,10 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
             history = json.dumps(messages)
             if fixture.TITLE in history and not request.get("tools"):
                 return "Portable session fixture"
+            urls = [part["image_url"]["url"] for message in messages
+                    if isinstance(message["content"], list)
+                    for part in message["content"] if part["type"] == "image_url"]
+            assert urls == expected_urls
             reply = fixture.native_feedback(messages, wire_id)
             if "Continue the imported conversation." in history:
                 if destination_guidance not in history or source_guidance in history:
@@ -71,6 +81,12 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
             env.update(TERM="xterm-256color", PYTHONPATH=os.pathsep.join(dict.fromkeys(
                 str(Path(package.__file__).resolve().parents[1]) for package in (wairu, llmcore)
             )))
+            if images:
+                config = root / "wairu.toml"
+                config.write_text(config.read_text().replace('default_provider="deepseek"', 'default_provider="openai"')
+                                  .replace("[providers.deepseek]", '[providers.openai]\nresponses_api="never"')
+                                  .replace(f'default_model="{fixture.MODEL}"', f'default_model="{model}"')
+                                  .replace('thinking="disabled"\n', ""))
             checkout = root / "checkout"
             checkout.mkdir()
             (checkout / "WAIRU.md").write_text(guidance)
@@ -79,7 +95,7 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
         def terminal(profile, session, log):
             command, env, checkout = profile
             args = ["run", "--session", session, "--engine", "lite", "--record-turns", "--tui-backend", "avui",
-                    "--provider", "deepseek", "--model", fixture.MODEL]
+                    "--provider", provider, "--model", model]
             return Peer([*command, *args], env, checkout, 60, tmp_path / log)
 
         def cli(profile, *args, succeeds=True):
@@ -97,10 +113,16 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
         (source[2] / "evidence.txt").write_text(evidence + "\n")
         with terminal(source, "original", "source.log") as peer:
             peer.terminal(b"Enter sends")
+            if images:
+                for name, data in (("fixture.png", QUEUED_IMAGE), ("fixture.gif", gif)):
+                    (source[2] / name).write_bytes(b64decode(data))
+                    peer.send(f"/image {name}\r".encode())
+                    peer.terminal(b"Image staged")
             peer.send(b"Prepare a portable session.\r")
             peer.terminal(b"The source answer is settled.")
             peer.terminal(b"turn 1")
-            peer.send(f"/session export {archive}\r".encode())
+            export = f'/session export --include-images "{archive}"' if images else f"/session export {archive}"
+            peer.send(f"{export}\r".encode())
             peer.terminal(b"messages to the private archive.")
             peer.send(f'/session export --redacted --redact-file "{rules}" "{redacted}"\r'.encode())
             peer.terminal(b"messages to the redacted archive.")
@@ -110,16 +132,22 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
         data = archive.read_text()
         assert source_guidance not in data and fixture.KEY not in data
         summary = cli(destination, "inspect", archive)
-        assert summary["messages"] == 5 and summary["tool_results"] == 1
-        assert cli(source, "export", "original", alternate) == summary
-        assert cli(source, "export", "original", alternate, succeeds=False)
+        assert summary["messages"] == (6 if images else 5) and summary["tool_results"] == 1
+        export_options = ["--include-images"] if images else []
+        assert cli(source, "export", "original", alternate, *export_options) == summary
+        assert cli(source, "export", "original", alternate, *export_options, succeeds=False)
         assert alternate.read_bytes() == archive.read_bytes()
+        if images:
+            assert summary["schema"] == IMAGE_SCHEMA and summary["inline_images"] == 2 and QUEUED_IMAGE in data and gif in data
+            omitted = tmp_path / "text-default.json"
+            cli(source, "export", "original", omitted)
+            assert QUEUED_IMAGE not in omitted.read_text()
         shared = cli(destination, "inspect", redacted)
         assert shared["schema"] == "wairu.session.archive.redacted.v1"
         assert shared["messages"] == 2 and shared["tool_results"] == 0 and "source" not in shared
         shared_text = redacted.read_text()
         assert "Prepare a [REDACTED]." in shared_text and "The source answer is settled." in shared_text
-        assert all(term not in shared_text for term in (evidence, wire_id, source_guidance, "evidence.txt"))
+        assert all(term not in shared_text for term in (evidence, wire_id, source_guidance, "evidence.txt", QUEUED_IMAGE, gif))
 
         forged = tmp_path / "forged.json"
         forged.write_text(data.replace(evidence, "A changed result."))
@@ -136,6 +164,14 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
         envelope["sha256"] = _checksum(envelope)
         forged.write_text(json.dumps(envelope))
         assert "incomplete native tool exchange" in cli(destination, "import", forged, succeeds=False)
+        if images:
+            envelope = json.loads(data)
+            attachment = next(row for row in envelope["chat"]["messages"] if "metadata" in row)
+            attachment["metadata"]["content_parts"] = [{"type": "text", "text": "Altered attachment routing"}]
+            envelope.pop("sha256")
+            envelope["sha256"] = _checksum(envelope)
+            forged.write_text(json.dumps(envelope))
+            assert "unsupported fields" in cli(destination, "import", forged, succeeds=False)
         assert not (tmp_path / "destination" / "sessions").exists()
 
         with ThreadPoolExecutor(max_workers=2) as workers:
@@ -154,6 +190,14 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
             assert peer.process.wait(timeout=15) == 0
         repeated = cli(destination, "import", archive)
         assert repeated["reused"] and repeated["session_id"] == ident
+        if images:
+            session = tmp_path / "destination" / "sessions" / f"{ident}.json"
+            stored = json.loads(session.read_text())
+            attachments = next(row["metadata"]["inline_images"] for row in stored["messages"]
+                               if row.get("metadata", {}).get("inline_images"))
+            attachments.reverse()
+            session.write_text(json.dumps(stored))
+            assert "no longer matches the imported history" in cli(destination, "import", archive, succeeds=False)
         text_only = cli(destination, "import", redacted)
         assert text_only["session_id"] != ident and text_only["tool_results"] == 0
         assert cli(destination, "import", redacted)["session_id"] == text_only["session_id"]
