@@ -125,6 +125,7 @@ class HostConnection:
                     "mixed_turn_controls": 1,
                     "mixed_turn_submissions": 1,
                     "darwin_live": 1,
+                    "darwin_jobs": 1,
                     "response_schema": 1,
                 }
                 self.negotiated = True

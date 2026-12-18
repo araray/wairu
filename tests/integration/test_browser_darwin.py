@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+from base64 import b64decode
 from contextlib import AsyncExitStack
 from pathlib import Path
 from urllib.parse import urldefrag
@@ -19,6 +20,9 @@ from tests.integration.test_companion_socket import local_host, ready_socket
 from tests.integration.test_darwin_background_questions import _ANSWER, _FOLLOWUP, _ORIGIN, _profile, _provider
 from tests.integration.test_recorded_darwin import invoke, profile_for
 from tests.integration.test_repl_route_picker import Script
+from tests.integration.test_process_jobs import settled
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.process_jobs import ProcessJobs
 
 
 async def test_browser_darwin_renders_timeline_and_answers_then_approves(tmp_path, monkeypatch):
@@ -227,6 +231,30 @@ async def test_browser_darwin_renders_timeline_and_answers_then_approves(tmp_pat
                                       data={**offer["review"], "approved": False}, status=409)
                         saved = await request(session, link, address)
                         assert saved["state"] == "answered" and "answer" not in saved
+
+                        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+                        jobs = ProcessJobs(journal, workspace, turn["parent"])
+                        payload = b"<b>Darwin diagnostic</b>"
+                        row = jobs.start([sys.executable, "-c", f"import os; os.write(2,{payload!r}); raise SystemExit(7)"],
+                                         label="Fixture verifier", foreground_turn=identifier)
+                        job = row["job_id"]
+                        await asyncio.to_thread(settled, jobs, job)
+                        [listed_job] = (await request(session, link, path + "/jobs"))["jobs"]
+                        assert listed_job["id"] == job and listed_job["returncode"] == 7
+                        output = f"{path}/jobs/{job}?stream=stderr&offset=3"
+                        page = await request(session, link, output)
+                        assert page["offset"] == 3 and b64decode(page["base64"]) == payload[3:]
+                        assert remote["jobs_view"] is False
+                        await request(relay, share, path + "/jobs", status=404)
+                        await request(relay, share, output, status=404)
+                        await browser_expect(evaluate, '!document.querySelector(\'[data-view="jobs"]\').hidden')
+                        await asyncio.to_thread(evaluate, 'document.querySelector(\'[data-view="jobs"]\').click()')
+                        await browser_expect(evaluate, "document.querySelector('#inspector .panel')?.innerText.includes('exited')")
+                        await asyncio.to_thread(evaluate, "[...document.querySelectorAll('#inspector .panel button')]"
+                                                ".find(b => b.textContent === 'stderr').click()")
+                        await browser_expect(evaluate, "document.querySelector('#inspector pre')?.textContent"
+                                             ".includes('<b>Darwin diagnostic</b>')")
+                        assert await asyncio.to_thread(evaluate, "!document.querySelector('#inspector pre b')")
     assert proposals == ["question", "edit"] and len(carrying_requests) == 1 and not provider.failures
 
 

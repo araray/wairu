@@ -734,6 +734,10 @@ def test_recorded_darwin_does_not_repeat_an_unconfirmed_terminal_verifier(tmp_pa
 
 @pytest.mark.parametrize("boundary", ["queued", "running", "exited", "failed"])
 def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, boundary):
+    from wairu.host.protocol import HostError
+    from wairu.host.service import HostService
+    from wairu.sessions.journal import SessionJournal
+
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     ledger, barrier, release = (tmp_path / name for name in ("verification", "checkpoint", "release"))
@@ -742,7 +746,7 @@ def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, b
         f"with Path({str(ledger)!r}).open('a') as out: print('verified', file=out)\n"
         + (f"deadline = time.monotonic() + 15\nwhile not Path({str(release)!r}).exists() and time.monotonic() < deadline:\n"
            "    time.sleep(0.05)\n" if boundary == "running" else "")
-        + ("raise SystemExit(7)\n" if boundary == "failed" else "")
+        + ("print('verifier diagnostic'); raise SystemExit(7)\n" if boundary == "failed" else "")
     )
     provider = Script()
     provider.answer = lambda body: ("1. Answer the fixture." if "strategic planning agent" in json.dumps(body)
@@ -770,6 +774,22 @@ def test_recorded_darwin_recovers_the_original_terminal_verifier_job(tmp_path, b
                 assert observation["returncode"] == (7 if boundary == "failed" else 0)
             else:
                 assert "returncode" not in observation
+            if boundary == "failed":
+                from base64 import b64decode
+
+                journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+                observer = HostService(journal, str(workspace), read_only=True)
+                scope = {"turn_id": turn, "job_id": snapshot["verifier_job_id"]}
+                [job] = observer.call("job.list", {"turn_id": turn})["jobs"]
+                assert job["id"] == scope["job_id"] and job["returncode"] == 7
+                page = observer.call("job.read", {**scope, "offset": 9})
+                assert b64decode(page["base64"]) == b"diagnostic\n" and page["offset"] == 9
+                with pytest.raises(HostError) as denied:
+                    observer.call("job.stop", scope)
+                assert denied.value.error["code"] == "forbidden"
+                with pytest.raises(HostError) as foreign:
+                    HostService(journal, str(tmp_path), read_only=True).call("job.read", scope)
+                assert foreign.value.error["code"] == "not_found"
             if boundary == "queued":
                 assert not ledger.exists()
                 original = profile.read_text()

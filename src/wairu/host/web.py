@@ -287,6 +287,8 @@ class BrowserCompanion:
         async with self.attach() as host:
             turn = UUID(request.match_info["turn"]).hex
             view = await host.turn_transcript_snapshot(turn, **options)
+            view["jobs_view"] = (request.get(_GRANT) is None and "job.list" in host.hello["capabilities"]
+                                 and (view.get("engine") != "darwin" or host.hello.get("darwin_jobs") == 1))
             steering_at = view.pop("steering_at", None)
             if view.get("engine") == "darwin" and host.hello.get("browser_darwin") == 1:
                 target = await self.darwin_transcript(request, host, view, current=current)

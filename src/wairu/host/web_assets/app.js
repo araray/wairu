@@ -595,9 +595,8 @@ async function pollTurn() {
   state.cursor = page.next_after;
   state.control = page.control;
   const darwin = page.engine === "darwin";
-  for (const item of byId("views").querySelectorAll('[data-view="plan"], [data-view="diff"], [data-view="jobs"]')) {
-    item.hidden = (darwin || state.shared === true) && item.dataset.view !== "diff";
-  }
+  byId("views").querySelector('[data-view="plan"]').hidden = darwin || state.shared === true;
+  byId("views").querySelector('[data-view="jobs"]').hidden = state.shared === true || !page.jobs_view;
   byId("views").querySelector('[data-view="recovery"]').hidden = !page.provider_recovery;
   if (byId("views").querySelector('button[hidden][aria-pressed="true"]')) await showView("transcript");
   if (state.generation !== generation) return;
@@ -924,14 +923,20 @@ async function showJobs(panel, turn) {
   const {jobs} = await api(code(turn, "jobs"));
   const list = element("ul", undefined, "list");
   const output = element("div");
+  const summary = row => [row.label || row.id.slice(0, 12), row.state.replaceAll("_", " "),
+    row.attachment, Number.isInteger(row.returncode) ? "exit " + row.returncode : null].filter(Boolean).join(" · ");
   for (const job of jobs) {
     const line = element("li", undefined, "row");
-    line.append(element("span", (job.label || job.id.slice(0, 12)) + " · " + job.state));
+    const detail = element("span", summary(job));
+    line.append(detail);
     for (const stream of ["stdout", "stderr"]) line.append(button(stream, async () => {
       const range = element("div");
       output.replaceChildren(element("h3", stream), range);
-      await rangeReader(range, offset => api(code(turn, "jobs/" + job.id) + "?stream=" + stream + "&offset=" + offset),
-        {more: page => page.next_offset < page.total_bytes ? page.next_offset : null});
+      await rangeReader(range, async offset => {
+        const page = await api(code(turn, "jobs/" + job.id) + "?stream=" + stream + "&offset=" + offset);
+        if (detail.isConnected && page.job) detail.textContent = safe(summary(page.job));
+        return page;
+      }, {more: page => page.next_offset < page.total_bytes ? page.next_offset : null});
     }));
     list.append(line);
   }

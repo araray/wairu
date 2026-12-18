@@ -15922,6 +15922,14 @@ attach TURN_ID --socket PATH`, `/history` opens the saved transcript and
 activity and shared approval requests when the owner enables them. Headless
 Darwin attachments show activity and saved text with read access.
 
+To inspect a supervised verifier after the owner exits, copy its job ID
+from `wairu turn recovery TURN_ID`. From the original workspace, start
+`wairu host --socket PATH --read-only` and attach with
+`wairu turn attach TURN_ID --socket PATH`. Use `/jobs` to list the jobs or
+`/jobs follow JOB_ID stderr` to follow retained diagnostics. Omit `stderr`
+for stdout. The local browser companion also offers a **Jobs** tab with
+both streams and the recorded exit code.
+
 `HostClient.conversation_pages(anchor_turn_id, after_position=cursor,
 follow=True)` continues across turns until cancelled. Save the latest
 `next_after` as a conversation cursor. Each record also carries its source

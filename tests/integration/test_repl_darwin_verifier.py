@@ -1,5 +1,6 @@
 """Verify an interactive Darwin edit at the terminal model boundary."""
 
+import asyncio
 import json
 import os
 import re
@@ -228,7 +229,8 @@ repl_max_iterations = 2
 @pytest.mark.parametrize("drift", [False, True], ids=["without-edits", "changed-edit"])
 def test_recorded_avui_adopts_the_supervised_darwin_verifier_after_exit(tmp_path, monkeypatch, drift):
     pytest.importorskip("avui")
-    from tests.integration.test_recorded_darwin import hold_verifier_job_checkpoint, profile_for
+    from tests.integration.test_companion_socket import local_host, ready_socket
+    from tests.integration.test_recorded_darwin import hold_verifier_job_checkpoint, invoke, profile_for
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
@@ -243,6 +245,7 @@ def test_recorded_avui_adopts_the_supervised_darwin_verifier_after_exit(tmp_path
     (workspace / "verify.py").write_text(
         "from pathlib import Path\n"
         f"with Path({str(ledger)!r}).open('a') as out: print('verified', file=out)\n"
+        "print('Original verifier output')\n"
         + ("assert Path('candidate.txt').read_text() == 'AFTER\\n'\n" if drift else "")
     )
     provider = Script()
@@ -289,6 +292,29 @@ def test_recorded_avui_adopts_the_supervised_darwin_verifier_after_exit(tmp_path
             assert barrier.is_file()
             peer.kill()
         attempts = len(provider.requests)
+        [saved] = json.loads(invoke(workspace, env, profile, "turn", "list").stdout)
+        turn = saved["id"]
+        endpoint = tmp_path / "host.sock"
+        mixed = ["--conversation", "--include-darwin"] if drift else []
+        with local_host(workspace, env["HOME"], endpoint, "--read-only", command=(str(entry), "host"), env=env) as listener:
+            async def job_id():
+                async with ready_socket(listener, endpoint, workspace) as client:
+                    assert client.hello["darwin_jobs"] == 1
+                    [job] = await client.list_jobs(turn, conversation=drift)
+                    assert job["state"] == "exited" and job["returncode"] == 0
+                    return job["id"]
+
+            job = asyncio.run(job_id())
+            command = [str(entry), "turn", "attach", turn, "--socket", str(endpoint), *mixed]
+            connected = "Mixed transcript connected" if drift else "Shared Darwin"
+            with Peer(command, env, workspace, 35, tmp_path / "companion.log", screen=True) as observer:
+                observer.visible(connected)
+                observer.send(f"/jobs follow {job}\r".encode())
+                observer.visible("Original verifier output", "exited · exit 0")
+                observer.send(b"\x1b")
+                observer.visible(connected)
+                observer.send(b"/quit\r")
+                assert observer.process.wait(timeout=10) == 0
         if drift:
             assert target.read_text() == "AFTER\n"
             target.write_text("CHANGED\n")

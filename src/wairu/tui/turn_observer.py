@@ -528,6 +528,8 @@ class TurnObserver:
             hint = f"Alt+R or /review · {hint}"
         if questions and "question.background.list" in methods:
             hint = f"/questions · {hint}"
+        if client.hello.get("darwin_jobs") == 1:
+            hint = f"/jobs · {hint}"
         if client.hello.get("mixed_turn_submissions") == 1 and "turn.submit" in methods:
             hint = f"Enter sends · {hint}"
         self.help.set_text(hint)
@@ -624,6 +626,8 @@ class TurnObserver:
             hint = f"/tools receipt SEQUENCE · {hint}"
         if client.hello.get("darwin_provider_retry") == 1:
             hint = f"/recovery · Ctrl+Q · {hint.removesuffix(' · Ctrl+Q')}"
+        if client.hello.get("darwin_jobs") == 1:
+            hint = f"/jobs · {hint}"
         self.help.set_text(hint)
         while True:
             dialogue = {}
@@ -740,6 +744,8 @@ class TurnObserver:
                     allowed.add("/tools")
                 peer = self._operator_or_watcher()
                 if peer is not None:
+                    if peer.hello.get("darwin_jobs") == 1:
+                        allowed.add("/jobs")
                     if peer.hello.get("question_conversation_mixed") == 1:
                         allowed.update(FORM_COMMANDS, ("/questions", "/question", "/withdraw"))
                     if "conversation.approvals" in peer.hello["capabilities"]:

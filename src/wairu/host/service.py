@@ -1764,7 +1764,19 @@ class HostService:
             raise HostError("invalid_params", "Supply a turn ID or conversation anchor for local jobs")
         field = scope[0]
         turn = _stream_id(params[field], field)
-        owner = self._parent(turn) if field == "anchor_turn_id" else self._scope("coding", turn)["parent"] or f"headless-{turn}"
+        if field == "anchor_turn_id":
+            owner = self._parent(turn, include_darwin=True)
+        else:
+            with self.journal.transaction() as db:
+                selected = db.execute("""
+                    SELECT parent FROM streams WHERE workspace=? AND id=? AND (
+                        category='coding' OR (category='darwin-interactive' AND parent<>'')
+                        OR (category='darwin-headless' AND parent='')
+                    )
+                """, (self.workspace, turn)).fetchone()
+            if selected is None:
+                raise HostError("not_found", "Unknown recorded turn in this workspace")
+            owner = selected["parent"] or f"headless-{turn}"
         jobs = ProcessJobs(self.journal, self.workspace, owner)
         if method == "job.list":
             return {"jobs": jobs.list(include_sample=True)}
