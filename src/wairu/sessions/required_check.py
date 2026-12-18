@@ -879,6 +879,20 @@ def check_reminder_needed(turn) -> bool:
     return status in {"missing", "superseded"} or (can_recheck and _later_effect(turn, report["result_sequence"]))
 
 
+async def check_still_needs_repair(turn) -> bool:
+    """A verifier-only follow-up cannot confirm a file that still differs from the approved edit."""
+    if not turn.opened.get("observe_required_check_edits"):
+        return False
+    report = required_check_report(turn)
+    if (not report or not report.get("unconfirmed_edit_inputs")
+            or _later_effect(turn, report["result_sequence"])):
+        return False
+    from wairu.sessions.required_edits import observe_verifier_edits
+
+    observations = await asyncio.to_thread(observe_verifier_edits, turn)
+    return any(row["state"] != "after" for row in observations)
+
+
 def check_follows_rejected_proposal(turn, step: int | None) -> bool:
     """Whether an exact verifier may follow this settled ordinary rejection."""
     if (base_check_evidence_policy(turn.opened) not in POST_REJECTION_CHECK_EVIDENCE_VERSIONS

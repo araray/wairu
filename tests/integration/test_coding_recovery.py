@@ -6159,9 +6159,10 @@ def test_required_check_cannot_deliver_a_changed_implicitly_tracked_edit(workspa
     else:
         assert "required_check_final_inputs" not in result
     if cut == "shell-before-receipt":
-        assert (workspace / "superseded-feedback").read_text().splitlines()
+        assert (workspace / "superseded-feedback").read_text().splitlines() == ["unconfirmed approved edits"]
     assert target.read_text() == "value = 3\n" and (workspace / "checks").read_text() == "file checked\n"
     requests = (workspace / "requests").read_text()
+    assert requests.splitlines() == ["request"] * 4
     target.write_text("value = 2\n")
     assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
     assert (workspace / "requests").read_text() == requests

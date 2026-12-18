@@ -3786,6 +3786,7 @@ class ToolDispatcher:
             check_follows_rejected_proposal,
             check_follows_tool_stall,
             check_reminder_needed,
+            check_still_needs_repair,
             check_summary_guidance,
             checkpoint_repair_prompt,
             readiness_guidance,
@@ -5181,6 +5182,12 @@ class ToolDispatcher:
                            and check_step in (None, _round + 1) and not tool_calls
                            and not rejected_round and not tool_stall and not redraft and not tool_rejection
                            and llmcore_tools and _round + 1 < max_tool_rounds and check_reminder_needed(receipts))
+            if (needs_check and check_step is None and receipts.before_completion != _round + 1
+                    and (response_text or "").strip() and not output_limited_answer(candidate)
+                    and await check_still_needs_repair(receipts)):
+                # The model already saw the mismatch with repair tools available.
+                # Keep its answer and the unsuccessful verdict instead of forcing another shell pass.
+                needs_check = False
             if saved_answer_only and (tool_calls or rejected_round or tool_rejection or redraft
                                       or edit_repair or needs_check or checkpoint_round):
                 raise SavedAnswerNeedsReview

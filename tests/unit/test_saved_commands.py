@@ -451,6 +451,30 @@ def preview_call(arguments):
     return {"name": "run_command", "id": "preview", "arguments": arguments}
 
 
+@pytest.mark.asyncio
+async def test_automatic_verification_needs_a_repair_only_while_the_candidate_is_still_changed(monkeypatch):
+    from wairu.sessions import required_edits
+    from wairu.sessions.required_check import check_still_needs_repair
+
+    turn, _ = recorded_commands(["make check"])
+    turn.opened.update(version=HEADLESS_CHECKPOINT_TURN_VERSION, observe_required_check_edits=True)
+    turn.ordinary_tool_round_limit = 4
+    key = (0, "repeat")
+    approved = {"path": "answer.py", "result_sequence": 8, "state": "after"}
+    changed = {**approved, "state": "diverged"}
+    turn.effects[key] = {"required_edit_inputs": [approved]}
+    turn.results[key]["required_edit_inputs"] = [changed]
+    current = [changed]
+    monkeypatch.setattr(required_edits, "observe_verifier_edits", lambda _turn: current)
+    assert check_reminder_needed(turn)
+    assert await check_still_needs_repair(turn)
+    current[0] = approved
+    assert not await check_still_needs_repair(turn)
+    current[0] = changed
+    turn.effect_sequences[1, "edit"] = turn.result_sequences[key] + 1
+    assert not await check_still_needs_repair(turn)
+
+
 def test_timeout_recheck_uses_the_admitted_policy_and_a_later_effect():
     turn, _ = recorded_commands(["make check"])
     turn.ordinary_tool_round_limit = 4
