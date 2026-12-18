@@ -14,7 +14,6 @@ from wairu.sessions.coding_archive import (
     recover_bound_card_completion,
     recover_settled_openrouter_completion,
     saved_completion_spend,
-    session_store_client,
 )
 from wairu.sessions.coding_receipts import history_receipt
 from wairu.sessions.journal import JournalConflict
@@ -83,7 +82,7 @@ def _candidates(receipt, roster, parent_effect):
         if parent_effect is not None:
             if manifest.get("parent_effect") != parent_effect:
                 raise JournalConflict("The saved workers do not belong to the recorded parent effect")
-            require_parent_effect(db, receipt, parent_effect)
+            require_parent_effect(db, receipt, parent_effect, opened=manifest if "workflow" in parent_effect else None)
         for ordinal, origin, iteration, _, _, worker in swarm_worker_turns(
             receipt.journal, db, receipt, manifest, starts, None, {},
         ):
@@ -114,7 +113,7 @@ def _retain(receipt, manifest, turns, reply, session, step_body, result, checkou
         if batch is None or batch["tail"] != receipt.tail:
             raise JournalConflict("The reviewed roster has changed")
         if parent_effect is not None:
-            require_parent_effect(db, receipt, parent_effect)
+            require_parent_effect(db, receipt, parent_effect, opened=manifest if "workflow" in parent_effect else None)
         ensure_dispatch_control(db)
         if dispatch_hold_in(db, receipt.id) is not None:
             raise JournalConflict("The Swarm dispatch hold changed before reply settlement")
@@ -267,7 +266,7 @@ async def _retain_candidate(client, receipt, manifest, turns, parent_effect):
     return True
 
 
-async def retain_saved_worker_answers(receipt, roster, *, config_path=None, client=None, parent_effect=None):
+async def retain_saved_worker_answers(receipt, roster, *, open_sessions, parent_effect=None):
     """Use only the pinned local session store and already settled charges."""
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
@@ -281,8 +280,7 @@ async def retain_saved_worker_answers(receipt, roster, *, config_path=None, clie
         return False
     retained = False
     try:
-        store = session_store_client(config_path) if client is None else nullcontext(client)
-        async with store as sessions:
+        async with open_sessions() as sessions:
             for turns in candidates:
                 try:
                     with turns[-1].claim():

@@ -376,7 +376,7 @@ async def _review_client(client_factory, routes, *, recovering, scoped_client):
 
 async def run_review(
     client_factory, journal, workspace, host, run_id, step, call_id, request, *, worker_capture=None, retry_member=None,
-    scoped_client=None,
+    scoped_client=None, saved_client=None,
 ):
     from llmcore.exceptions import LLMCoreError
 
@@ -400,7 +400,9 @@ async def run_review(
     try:
         if admitted:
             receipt = SwarmReceipts(journal, workspace, parent, call_id)
-            if (sealed := await receipt.reconcile_parent(effect)) is not None:
+            provider, model, _ = split_worker_route(review["route"]["grant"])
+            open_sessions = partial(saved_client, provider, model) if saved_client is not None else None
+            if (sealed := await receipt.reconcile_parent(effect, open_sessions=open_sessions)) is not None:
                 return await asyncio.to_thread(_report, journal, workspace, review, sealed, True)
             roster, members = await asyncio.to_thread(
                 _review_recovery_members, journal, workspace, call_id, review, retry_member,

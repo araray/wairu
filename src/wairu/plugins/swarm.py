@@ -11,7 +11,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -2738,7 +2738,8 @@ class LocalSwarm:
             on_receipt=self._on_batch_receipt,
         )
         return await receipt.reconcile_parent(
-            effect, generation=generation, reviewed_at=reviewed_at, client=self.dispatcher._llmcore,
+            effect, generation=generation, reviewed_at=reviewed_at,
+            open_sessions=partial(nullcontext, self.dispatcher._llmcore),
         )
 
     async def resume(

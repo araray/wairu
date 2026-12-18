@@ -19,11 +19,18 @@ _NEEDS_FORK = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("changed_tariff", [False, True], ids=["pinned-tariff", "changed-tariff"])
-def test_workflow_swarm_pins_the_managed_route_before_approval(coding, router_script, changed_tariff):
+@pytest.mark.parametrize("boundary", [
+    "pinned-tariff", "changed-tariff",
+    pytest.param("charged-draft", marks=_NEEDS_FORK), pytest.param("published-reply", marks=_NEEDS_FORK),
+])
+def test_workflow_swarm_pins_the_managed_route_before_approval(coding, router_script, monkeypatch, boundary):
+    changed_tariff = boundary == "changed-tariff"
+    interrupted = boundary in {"charged-draft", "published-reply"}
     invoke, _, budget, source, wire, accounting, _ = coding
     root = source.parent
     (root / "second.py").write_text("answer = 2\n")
+    report = root / "report.txt"
+    report.write_text("Pending\n")
     pack = root / "grimoire"
     (pack / "rituals").mkdir(parents=True)
     (pack / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
@@ -40,12 +47,21 @@ steps:
         items: [fixture.py, second.py]
         route: {grant}
       exports: [batch, count, text]
+  - id: save
+    wairu:
+      tool: files.patch_file
+      arguments:
+        path: report.txt
+        old_string: Pending
+        new_string: {{step: review, output: text}}
 """
     if changed_tariff:
         ritual = ritual.replace(f"        route: {grant}\n", "")
     (pack / "rituals" / "review.ritual.yaml").write_text(ritual)
     with (root / "wairu.toml").open("a") as config:
         config.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n")
+        if interrupted:
+            config.write("\n[wairu.subagents]\nmax_parallel=1\n")
 
     def answer(body):
         user = next(message["content"] for message in body["messages"] if message["role"] == "user")
@@ -71,6 +87,90 @@ steps:
     assert left == right and left["openrouter_quote"]["endpoint"] == ENDPOINT
     assert left["openrouter_quote"]["output_limit"] == 64 and not wire
     cli("workflow", "decide", run, offer["approval"], "approve")
+    if interrupted:
+        from llmcore.providers.manager import ProviderManager
+        from llmcore.sessions.manager import SessionManager
+
+        from wairu.sessions.swarm_streams import RecordedWorkerTurn
+        from wairu.sessions.tool_dispatch import ToolDispatcher
+
+        batch = offer["call_id"]
+        publish = SessionManager.save_session_if_input
+        verify = ToolDispatcher._require_coding_settlement
+
+        async def cut_before_publication(self, session, pin):
+            if (len(wire) == 4 and session.id.startswith("swarm-")
+                    and any(message.role == "tool" for message in session.messages)):
+                assert len(accounting) == 4
+                os._exit(74)
+            return await publish(self, session, pin)
+
+        async def cut_after_publication(self, spend, receipts):
+            await verify(self, spend, receipts)
+            if len(wire) == 4 and isinstance(receipts, RecordedWorkerTurn) and receipts.provider_attempt["step"] == 1:
+                assert len(accounting) == 4
+                os._exit(74)
+
+        def start_review():
+            result = invoke("workflow", "run", run)
+            pytest.fail(f"Workflow did not reach the cut: {result.output}")
+
+        with monkeypatch.context() as cut:
+            if boundary == "charged-draft":
+                cut.setattr(SessionManager, "save_session_if_input", cut_before_publication)
+            else:
+                cut.setattr(ToolDispatcher, "_require_coding_settlement", cut_after_publication)
+            worker = multiprocessing.get_context("fork").Process(target=start_review)
+            worker.start()
+            try:
+                worker.join(90)
+                assert worker.exitcode == 74
+            finally:
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join(10)
+
+        before = cli("swarm", "status", batch)
+        assert before["generation"] == 1
+        assert [member["state"] for member in before["members"]] == ["completed", "started"]
+        assert "retained_completion" not in before["members"][1]
+        charges = cli("budget", "show", budget, "--attempts")
+        assert charges["settled"] == 1428 and charges["held"] == 0
+        assert len(charges["attempts"]) == 4
+
+        def unavailable(*args, **kwargs):
+            pytest.fail("Offline workflow recovery contacted a provider")
+
+        monkeypatch.delenv("WAIRU_FIXTURE_TOOL_KEY")
+        monkeypatch.setattr(ProviderManager, "_initialize_configured_provider", unavailable)
+        router_script.update(respond=unavailable, on_catalog=unavailable, on_model_catalog=unavailable,
+                             on_accounting=unavailable)
+        if boundary == "charged-draft":
+            cli("swarm", "pause", batch, "--generation", "1")
+            paused = cli("workflow", "run", run, exit_code=1)["steps"]["review"]
+            assert paused["reason"] == "swarm_dispatch_paused" and paused["approval"] == offer["approval"]
+            assert cli("swarm", "status", batch)["through_seq"] == before["through_seq"]
+            assert cli("budget", "show", budget, "--attempts") == charges
+            cli("swarm", "continue", batch, "--generation", "1")
+        settled = cli("workflow", "run", run)
+        assert settled["steps"]["review"]["state"] == "succeeded"
+        assert settled["steps"]["review"]["approval"] == offer["approval"]
+        assert settled["steps"]["save"]["state"] == "awaiting_approval"
+        assert report.read_text() == "Pending\n"
+        after = cli("swarm", "status", batch)
+        assert after["generation"] == 1 and after["coding_result_sealed"]
+        assert after["members"][0] == before["members"][0]
+        assert after["members"][1]["result"]["summary"] == "Reviewed the assigned line."
+        members = json.loads(settled["steps"]["review"]["outputs"]["text"])
+        assert [member["item"] for member in members] == ["fixture.py", "second.py"]
+        assert all(member["read_receipts"] for member in members)
+        observed = cli("budget", "show", budget, "--attempts")
+        if boundary == "charged-draft":
+            [draft_charge] = [row for row in charges["attempts"] if row.get("completion_saved")]
+            del draft_charge["completion_saved"]
+        assert observed == charges and not wire and not accounting
+        return
+
     if changed_tariff:
         router_script["prompt_price"] = "0.0000000456"
     finished = cli("workflow", "run", run, exit_code=int(changed_tariff))["steps"]["review"]

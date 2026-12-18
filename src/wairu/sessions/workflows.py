@@ -964,6 +964,7 @@ class Workflows:
                         request,
                         worker_capture=worker_capture,
                         scoped_client=review_client,
+                        saved_client=saved_model_client,
                         **({"retry_member": review_retry[1]} if review_retry and step["id"] == review_retry[0] else {}),
                     )
                 ordinal = None
