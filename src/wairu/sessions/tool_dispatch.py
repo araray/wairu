@@ -6564,8 +6564,11 @@ class ToolDispatcher:
                         completion, step, receipts.tail, source="dispatch",
                         defer=self._supports_deferred_accounting() and receipts.managed_budget_route is not None,
                     )
+                    cutoff = worker_turn.cutoff if worker_turn else None
                     with tracked_capacity, throttle.tracking() if throttle else nullcontext(), accounting:
-                        async with live, record_provider_outcomes(receipts, step, receipts.tail):
+                        async with live, record_provider_outcomes(
+                            receipts, step, receipts.tail, on_stream_drain=cutoff.received if cutoff is not None else None,
+                        ):
                             dispatch_options = prepared_options
                             if verifier_cache:
                                 # The provider receives the exact preceding declarations

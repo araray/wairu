@@ -4710,6 +4710,99 @@ async def test_recorded_swarm_worker_runs_reads_in_parallel_and_recovers(
         await client.close()
 
 
+@pytest.mark.parametrize("tool_proposal", [False, True], ids=["final-reply", "tool-proposal"])
+async def test_guarded_swarm_gives_verified_drain_time_to_settle(pinned_routes, monkeypatch, tool_proposal):
+    from llmcore.api import LLMCore
+    from llmcore.routing.observations import ResolvedObservation
+
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_submissions import OperatorSubmission, operator_parent
+    from wairu.subagents import _MemberCutoff
+
+    config, calls = pinned_routes
+    workspace = str(config.parent)
+    (config.parent / "source.txt").write_text("Evidence for the review\n")
+    journal = default_journal()
+    budget = create("0.0004")
+    calls.stream_workers = True
+
+    async def respond(payload, default):
+        if tool_proposal and len(calls) == 1:
+            return {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "review-source", "type": "function", "function": {
+                    "name": "read_file_lines", "arguments": '{"path":"source.txt","limit":1}',
+                },
+            }]}
+        if tool_proposal:
+            [feedback] = [message for message in payload["messages"] if message["role"] == "tool"]
+            assert feedback["tool_call_id"] == "review-source"
+            assert json.loads(feedback["content"])["lines"] == ["1|Evidence for the review"]
+        return {"role": "assistant", "content": "Review completed. GOAL_COMPLETE"}
+
+    calls.scripted_reply = respond
+    cutoffs = []
+    original_init = _MemberCutoff.__init__
+    original_drain = ResolvedObservation.mark_stream_drained
+    original_stage = LLMCore._stage_card_native_reply
+    deadline_set = False
+    staging_after_deadline = False
+
+    def capture_cutoff(self, timeout, grace_s):
+        original_init(self, timeout, grace_s)
+        cutoffs.append(self)
+
+    def drain_near_deadline(self):
+        nonlocal deadline_set
+        if not deadline_set:
+            [cutoff] = cutoffs
+            # Bring the operator clock to its final second only after the SDK
+            # has validated the terminal stream, independent of startup I/O.
+            cutoff._deadline = cutoff._loop.time() + 1
+            cutoff._timeout.reschedule(cutoff._deadline)
+            deadline_set = True
+        return original_drain(self)
+
+    async def delay_staging(self, *args, **kwargs):
+        nonlocal staging_after_deadline
+        if not staging_after_deadline:
+            [cutoff] = cutoffs
+            assert deadline_set
+            await asyncio.sleep(max(0, cutoff._deadline - cutoff._loop.time()) + .05)
+            staging_after_deadline = True
+        return await original_stage(self, *args, **kwargs)
+
+    monkeypatch.setattr(_MemberCutoff, "__init__", capture_cutoff)
+    monkeypatch.setattr(ResolvedObservation, "mark_stream_drained", drain_near_deadline)
+    monkeypatch.setattr(LLMCore, "_stage_card_native_reply", delay_staging)
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, journal, budget, operator_parent(workspace), "deepseek")
+        swarm.dispatcher.coding_loop = True
+        swarm.plugin._member_settle_grace_s = 90
+        swarm.set_enabled(True, budget_id=budget, routes=[DEEP], guarded_streams=True)
+        args = dict(description="read", prompt_template="Inspect {{item}}", items=["source"],
+                    member_models=[DEEP], member_timeout_seconds=120)
+        submission = OperatorSubmission.bind(workspace, None, args, budget)
+        result = await swarm.run(**args, _operator_submission=submission)
+        [member] = result["members"]
+        assert staging_after_deadline and len(calls) == 1, member
+        [turn] = journal.streams(workspace, "swarm-turn")
+        kinds = [row["kind"] for row in journal.events(workspace, "swarm-turn", turn["id"])]
+        if tool_proposal:
+            assert member["timed_out"] and kinds == ["turn.opened", "attempt.started", "attempt.settled"]
+            resumed = await swarm.resume(submission.batch, members=[1], generation=1)
+            assert "members" in resumed, resumed
+            [member] = resumed["members"]
+        else:
+            assert kinds == ["turn.opened", "attempt.started", "attempt.settled", "turn.closed"]
+        assert member["ok"] and member["summary"] == "Review completed.", member
+        assert len(calls) == 1 + tool_proposal
+        balance = BudgetLedger(journal, workspace).status(budget, attempts=True)
+        assert balance["held"] == 0 and [attempt["state"] for attempt in balance["attempts"]] == ["settled"] * len(calls)
+    finally:
+        await client.close()
+
+
 async def test_guarded_swarm_feedback_requires_the_settled_session(pinned_routes, monkeypatch):
     from llmcore.sessions import SessionInputPin
 

@@ -106,11 +106,12 @@ class RecordedProviderAttempt:
 class ProviderObservation:
     """Collect bounded observations for one dispatched model request."""
 
-    def __init__(self, checkpoint, *, first_text=None, prepared_counts=False, started_ns=None):
+    def __init__(self, checkpoint, *, first_text=None, on_stream_drain=None, prepared_counts=False, started_ns=None):
         self.resolved = None
         self._current = None
         self._checkpoint = checkpoint
         self.first_text = first_text
+        self._on_stream_drain = on_stream_drain
         self.prepared_counts = prepared_counts
         self.started_ns = started_ns
         self.routes = deque(maxlen=_LIMIT)
@@ -252,6 +253,8 @@ class ProviderObservation:
                    and "stream_drain" not in self._current)
         if drained:
             self._current["stream_drain"] = {"at_ns": monotonic_ns() - self.started_ns}
+            if self._on_stream_drain is not None:
+                self._on_stream_drain()
         sample = {key: getattr(event, key) for key in (*_STREAM_COUNTS, "latest_payload")}
         previous = self._current.get("stream_activity")
         if not _valid_stream_activity(sample) or (previous and (
@@ -646,7 +649,9 @@ async def batch_provider_checkpoints(journal: SessionJournal, limit: int):
 
 
 @asynccontextmanager
-async def record_provider_outcomes(writer, step, sequence, *, start_kind="attempt.started", prepared_counts=False):
+async def record_provider_outcomes(
+    writer, step, sequence, *, start_kind="attempt.started", on_stream_drain=None, prepared_counts=False,
+):
     """Persist the latest boundary without making the provider callback wait for disk."""
     pending = task = first_text_ns = None
     deferred = transfer_timer = None
@@ -729,7 +734,8 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
             queue(None)
 
     observation = ProviderObservation(checkpoint, first_text=first_text if start_kind == "attempt.started" else None,
-                                      prepared_counts=prepared_counts, started_ns=started_ns)
+                                      on_stream_drain=on_stream_drain, prepared_counts=prepared_counts,
+                                      started_ns=started_ns)
     token = _active.set(observation)
     failure = None
     live_wait = getattr(activity, "route_wait", None)

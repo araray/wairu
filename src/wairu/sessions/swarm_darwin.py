@@ -1440,7 +1440,11 @@ async def _complete_phase(dispatcher, receipts, request, attempt, phase_input, r
                     defer=dispatcher._supports_deferred_accounting(),
                 ))
             try:
-                async with record_provider_outcomes(receipts, attempt["step"], attempt["sequence"]):
+                cutoff = receipts.cutoff
+                async with record_provider_outcomes(
+                    receipts, attempt["step"], attempt["sequence"],
+                    on_stream_drain=cutoff.received if cutoff is not None else None,
+                ):
                     observation = dispatcher._provider_trace_options(client.chat, {"tools": request.tools})
                     guard = (
                         attach_stream_idle_watchdog(
