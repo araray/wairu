@@ -61,7 +61,8 @@ from wairu.sessions.council_memo import (
 from wairu.sessions.council_plan import council_plan
 from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read_poll_question
 from wairu.sessions.council_presets import (
-    CouncilPreset, council_presets_for_profile, forget_council_preset, preset_names, resolve_preset, restore_preset,
+    CouncilPreset, council_presets_for_profile, forget_council_preset, format_preset_sources,
+    preset_names, preset_sources, resolve_preset, restore_preset,
 )
 from wairu.sessions.council_research import RESEARCH_SELECTOR, research_receipt
 from wairu.sessions.council_review import (
@@ -1083,9 +1084,16 @@ def poll(
         raise typer.Exit(council_exit_code(report))
 
 
-def _preset_rows(section: dict, selector: str | None) -> list[dict]:
+def _preset_rows(section: dict, selector: str | None, configured: dict, effective) -> list[dict]:
     names = [selector] if selector is not None else preset_names(section)
-    return [resolve_preset(section, name).snapshot() for name in names]
+    rows = []
+    for name in names:
+        preset = resolve_preset(section, name)
+        view = preset.snapshot()
+        if origins := preset_sources(preset, configured, effective):
+            view["preset_sources"] = origins
+        rows.append(view)
+    return rows
 
 
 @app.command("presets")
@@ -1103,8 +1111,12 @@ def presets(
             forget_council_preset(profile, forget)
             typer.echo(json.dumps({"forgotten": forget}))
         else:
-            section = cfg.get("early_config", {}).get("wairu", {}).get("council", {})
-            typer.echo(json.dumps(_preset_rows(council_presets_for_profile(profile, section), name), indent=2))
+            from wairu.config.resolver import resolve_config
+
+            effective = resolve_config(profile, track_provenance=True)
+            section = effective.values.get("wairu", {}).get("council", {})
+            rows = _preset_rows(council_presets_for_profile(profile, section), name, section, effective)
+            typer.echo(json.dumps(rows, indent=2))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -1330,6 +1342,7 @@ async def consult_options(
     private_generation_policy: dict | None = None,
     role_runtime: GrimoireRuntime | None = None,
     require_recommendation: bool = False,
+    profile_snapshot=None,
 ) -> dict:
     from wairu.sessions.council import council_generation_policy
 
@@ -1432,6 +1445,7 @@ async def consult_options(
     if member and not swarm:
         raise ValueError("--member requires --swarm-evidence")
     selected = None
+    origins = None
     moderator = None
     if policy:
         selected = restore_preset(policy["preset"])
@@ -1447,10 +1461,12 @@ async def consult_options(
             selected = preset
         else:
             profile = getattr(session, "config_path", None) if session is not None else config
+            configured = council_config if council_config is not None else {}
             section = await asyncio.to_thread(
-                council_presets_for_profile, profile, council_config if council_config is not None else {},
+                council_presets_for_profile, profile, configured,
             )
             selected = resolve_preset(section, preset)
+            origins = preset_sources(selected, configured, profile_snapshot)
         seats, rounds, moderator = list(selected.seats), selected.rounds, selected.facilitator
     else:
         seats = parse_seats(seat, minimum=1 if decision_method is not None else 2, settings=council_config)
@@ -1678,6 +1694,7 @@ async def consult_options(
         return {
             "roster_preview": result, "question": brief, "options": options,
             **({"preset": selected.snapshot()} if selected is not None else {}),
+            **({"preset_sources": origins} if origins else {}),
             **({"evidence_preview": evidence_preview} if evidence_preview else {}),
         }
     if worktrees is not None:
@@ -1715,7 +1732,8 @@ async def consult_options(
     options_for_run = dict(
         question=brief, options=options, seat_seconds=seat_seconds, rounds=rounds, evidence=evidence,
         source_packet=source_packet, budget_id=budget, facilitator=moderator,
-        preset=selected.snapshot() if selected else None, expected_roster=expected_roster, role_selectors=selectors,
+        preset=selected.snapshot() if selected else None, preset_sources=origins,
+        expected_roster=expected_roster, role_selectors=selectors,
         review_between_rounds=review_between_rounds, guarded_stream=guarded_stream,
         order=order, knowledge=knowledge, blind_swarm=anonymous_sources, quorum=quorum,
         evidence_requests=evidence_requests, decision_method=decision_method,
@@ -3003,12 +3021,19 @@ def run(
     try:
         cfg = ctx.obj or {}
         required = _recommendation_requirement(ctx, require_recommendation)
+        profile = cfg.get("config_path")
+        effective = None
+        settings = cfg.get("early_config", {}).get("wairu", {})
+        if preset is not None:
+            from wairu.config.resolver import resolve_config
+
+            effective = resolve_config(profile, track_provenance=True)
+            settings = effective.values.get("wairu", {})
         report = asyncio.run(
             consult_options(
                 **{**ctx.params, "require_recommendation": required},
-                config=cfg.get("config_path"),
-                grimoire=cfg.get("early_config", {}).get("wairu", {}).get("grimoire", {}),
-                council_config=cfg.get("early_config", {}).get("wairu", {}).get("council", {}),
+                config=profile, grimoire=settings.get("grimoire", {}),
+                council_config=settings.get("council", {}), profile_snapshot=effective,
             )
         )
     except (ValueError, OSError, sqlite3.Error) as exc:
@@ -3144,6 +3169,8 @@ def format_memo(report: dict) -> str:
         heading.append(f"Concurrent voting request limit · {parallel}")
     if report.get("citation_policy") or (report.get("roster_preview") or {}).get("citation_policy"):
         heading.append("Voting requires a verified rationale citation")
+    if origins := report.get("preset_sources"):
+        heading.append(format_preset_sources(origins))
     if report["status"] in {"incomplete", "running", "paused"}:
         lines = [*heading, f"Council {report['council_id']} · {report['status']}"]
         if report.get("order") == "fixed":
@@ -3799,20 +3826,22 @@ async def council_command(
             return format_memo(report)
         if verb == "review":
             return format_memo(await review_options(session=session, **context.params))
-        section = {}
+        section, effective = {}, None
         if verb in {"presets", "run"}:
-            from wairu.cli.main import _load_toml_config
+            from wairu.config.resolver import resolve_config
 
-            config = await asyncio.to_thread(_load_toml_config, getattr(session, "config_path", None))
-            section = config.get("wairu", {}).get("council", {})
+            effective = await asyncio.to_thread(
+                resolve_config, getattr(session, "config_path", None), track_provenance=True,
+            )
+            section = effective.values.get("wairu", {}).get("council", {})
         if verb == "presets":
             if (name := context.params["forget"]) is not None:
                 if context.params["name"] is not None:
                     raise ValueError("Use /council presets NAME or /council presets --forget NAME.")
                 await asyncio.to_thread(forget_council_preset, session.config_path, name)
                 return f"Forgot local council preset {name}."
-            section = await asyncio.to_thread(council_presets_for_profile, session.config_path, section)
-            rows = _preset_rows(section, context.params["name"])
+            catalog = await asyncio.to_thread(council_presets_for_profile, session.config_path, section)
+            rows = _preset_rows(catalog, context.params["name"], section, effective)
             lines = []
             for row in rows:
                 lines.append(
@@ -3827,11 +3856,13 @@ async def council_command(
                     lines.append("  Ballot visibility · earlier voters in this round")
                 for name, role_id in row.get("roles", {}).items():
                     lines.append(f"  {name} · {role_id}")
+                if origins := row.get("preset_sources"):
+                    lines.append(f"  {format_preset_sources(origins)}")
                 if row["facilitator"]:
                     lines.append(f"  Facilitator · {row['facilitator']}")
                 lines.append(f"  --preset {row['name']}@{row['sha256']}")
             return "\n".join(lines) or "No council presets configured."
-        report = await consult_options(session=session, council_config=section, **context.params)
+        report = await consult_options(session=session, council_config=section, profile_snapshot=effective, **context.params)
         if context.params["preview_only"]:
             if on_run_preview:
                 return on_run_preview(report, _preview_run_draft(context, report))

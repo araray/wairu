@@ -358,7 +358,9 @@ def read_council_usage(journal, workspace: str, council_id: str, *, number=None,
         db.execute("BEGIN")
         council = db.execute(
             "SELECT stream.tail, tip.kind, json_extract(opening.body,'$.budget_id') AS budget, "
-            "json_extract(opening.body,'$.decision_method') AS method FROM streams AS stream "
+            "json_extract(opening.body,'$.decision_method') AS method, "
+            "json_extract(opening.body,'$.preset_sources') AS origins, "
+            "json_extract(opening.body,'$.preset') AS preset FROM streams AS stream "
             "JOIN events AS opening ON opening.stream=stream.id AND opening.seq=1 AND opening.kind='council.opened' "
             "JOIN events AS tip ON tip.stream=stream.id AND tip.seq=stream.tail "
             "WHERE stream.workspace=? AND stream.category='council' AND stream.id=?",
@@ -370,10 +372,17 @@ def read_council_usage(journal, workspace: str, council_id: str, *, number=None,
         rows = council_attempts_in(db, journal, workspace, council_id, budget)
         usage = _summarize(rows, budget, number=number, details=details)
         timing = _council_timing_in(db, council_id, number)
+    origins = None
+    if council["origins"] is not None:
+        from wairu.sessions.council_presets import validate_preset_sources
+
+        origins = json.loads(council["origins"])
+        validate_preset_sources(json.loads(council["preset"]) if council["preset"] else None, origins)
     return {
         "council_id": council_id, "through_seq": council["tail"],
         "closed": council["kind"] == "council.closed", "round": number,
         **({"decision_method": council["method"]} if council["method"] else {}),
+        **({"preset_sources": origins} if origins else {}),
         **({"provider_latency": coordination_provider_latency(timing)} if timing else {}),
         **usage,
     }
@@ -441,6 +450,10 @@ def format_council_usage(report: dict) -> str:
     lines = [f"Council usage · {report['council_id']}", f"Journal #{report['through_seq']} · {state}"]
     if report["round"] is not None:
         lines.append(f"Round {report['round']}")
+    if origins := report.get("preset_sources"):
+        from wairu.sessions.council_presets import format_preset_sources
+
+        lines.append(format_preset_sources(origins))
     lines.append(spend_line(report) if report["metered"] else "Cost unavailable · no metered budget")
     if report["usage_samples"]:
         lines.append(f"Known tokens · {_tokens(report)}")

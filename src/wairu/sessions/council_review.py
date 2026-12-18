@@ -212,6 +212,13 @@ class CouncilReview:
             or self.opened.get("version") not in OWNER_VERSIONS
         ):
             raise ValueError("This council was not opened for owner review")
+        if "preset_sources" in self.opened:
+            from wairu.sessions.council_presets import validate_preset_sources
+
+            validate_preset_sources(self.opened.get("preset"), self.opened["preset_sources"])
+            last = self.events[-1]
+            if last["kind"] == "council.closed" and last["body"].get("preset_sources") != self.opened["preset_sources"]:
+                raise ValueError("The Council memo changed the admitted preset sources")
         if "pause_between_rounds" in self.opened and type(self.opened["pause_between_rounds"]) is not bool:
             raise ValueError("Invalid recorded council round policy")
         if self.opened["version"] == BALLOT_RETRY_VERSION:
@@ -1012,7 +1019,7 @@ class CouncilReview:
         result = {**history[-1], "council_id": self.council_id, "rounds": history}
         if "evidence_requests" in self.opened:
             result["evidence_requests"] = sealed_requests(self.council_id, seals)
-        for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport",
+        for key in ("preset", "preset_sources", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport",
                     "workflow", "finding_review", "poll", "ballot_retry", "decision_method", "blind_swarm", "citation_policy",
                     "generation_policy", "generation_output_limit", "council_output_token_limit", "max_parallel"):
             if key in self.opened:
@@ -1042,6 +1049,7 @@ class CouncilReview:
         active = self.active_boundary()
         report = {
             "council_id": self.council_id,
+            **({"preset_sources": self.opened["preset_sources"]} if "preset_sources" in self.opened else {}),
             **({"consultation": self.opened["consultation"]} if "consultation" in self.opened else {}),
             **({"poll": self.opened["poll"]} if "poll" in self.opened else {}),
             **({"ballot_retry": self.opened["ballot_retry"]} if "ballot_retry" in self.opened else {}),

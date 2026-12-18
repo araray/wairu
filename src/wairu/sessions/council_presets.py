@@ -22,6 +22,73 @@ from wairu.sessions.journal import UninitializedJournal, contract_digest, defaul
 
 _CATEGORY = "council-preset"
 _OWNER = "@wairu-operator"
+_SOURCE_SCHEMA = "wairu.council.preset-sources.v1"
+_SOURCE_LAYERS = frozenset({"default", "user", "workspace", "cli"})
+_SOURCE_FIELDS = frozenset({
+    "revision", "seats", "max_rounds", "facilitator", "roles", "order", "knowledge", "quorum", "seat_memory",
+})
+
+
+def _source_paths(fields, prefix=()):
+    for key, value in sorted(fields.items()):
+        if not prefix and key not in _SOURCE_FIELDS:
+            continue
+        path = (*prefix, key)
+        if isinstance(value, dict):
+            yield from _source_paths(value, path)
+        elif value is not None:
+            yield path
+
+
+def preset_sources(preset: CouncilPreset, configured: dict, snapshot) -> dict | None:
+    """Record only winning layer names for settings actually used by this preset."""
+    if snapshot is None or snapshot.provenance is None:
+        return None
+    prefix = ("wairu", "council", "presets", preset.name)
+    defined, value = snapshot.lookup(prefix)
+    configured_presets = configured.get("presets", {})
+    contract = preset.snapshot()
+    source = {"schema": _SOURCE_SCHEMA, "preset_sha256": contract["sha256"], "fields": []}
+    if preset.name not in configured_presets:
+        return None if defined else {**source, "basis": "saved-preset"}
+    if not defined or value != configured_presets[preset.name]:
+        return None
+    for path in _source_paths(contract):
+        entries = snapshot.history((*prefix, *path))
+        if entries and entries[-1].source in _SOURCE_LAYERS:
+            source["fields"].append({"path": list(path), "source": entries[-1].source})
+    return {**source, "basis": "resolved-files"}
+
+
+def validate_preset_sources(preset, source) -> None:
+    if (
+        not isinstance(preset, dict) or not isinstance(source, dict)
+        or set(source) != {"schema", "preset_sha256", "basis", "fields"}
+        or source["schema"] != _SOURCE_SCHEMA or not isinstance(source["preset_sha256"], str)
+        or not re.fullmatch(r"[0-9a-f]{64}", source["preset_sha256"])
+        or source["preset_sha256"] != preset.get("sha256")
+        or source["basis"] not in ("resolved-files", "saved-preset") or not isinstance(source["fields"], list)
+        or (source["basis"] == "saved-preset" and source["fields"])
+    ):
+        raise ValueError("Council preset sources differ from the admitted preset")
+    allowed = set(_source_paths(preset))
+    previous = ()
+    for field in source["fields"]:
+        if (
+            not isinstance(field, dict) or set(field) != {"path", "source"}
+            or not isinstance(field["path"], list) or not all(isinstance(key, str) for key in field["path"])
+            or not isinstance(field["source"], str) or field["source"] not in _SOURCE_LAYERS
+            or (path := tuple(field["path"])) not in allowed or path <= previous
+        ):
+            raise ValueError("Invalid council preset source field")
+        previous = path
+
+
+def format_preset_sources(source: dict) -> str:
+    if source["basis"] == "saved-preset":
+        return "Preset source · saved roster"
+    fields = [f"{'.'.join(row['path'])} ({row['source']})" for row in source["fields"]]
+    return "Preset sources · " + (", ".join(fields) or "unavailable")
 
 
 @dataclass(frozen=True)

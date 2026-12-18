@@ -1109,6 +1109,70 @@ def test_effort_is_bound_to_the_preview_without_creating_another_model_identity(
     assert {target for _, target, _ in provider.calls} == set(outcomes)
 
 
+def test_preset_file_sources_stay_with_the_admitted_roster(tmp_path, monkeypatch):
+    from llmcore.model_cards.schema import ModelCard
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    user = tmp_path / "home" / ".config" / "wairu" / "config.toml"
+    user.parent.mkdir(parents=True)
+    user.write_text('[wairu.council.presets.review]\nrevision = 1\nseats = ["lead=p:m", "peer=q:n"]\n'
+                    '[wairu.council.presets.review.roles]\nlead = "wairu/council/roles/maintainer"\n')
+    profile = tmp_path / "review.toml"
+    canary = "C6_SYNTHETIC_PROVIDER_KEY"
+    profile.write_text('[wairu.council.presets.review]\nrevision = 2\n'
+                       'seats = ["lead=p:m?effort=high", "peer=q:n"]\n'
+                       f'[providers.unrelated]\napi_key = "{canary}"\n')
+    provider = Provider({"p:m#p?effort=high": ("A", "m"), "q:n#q": ("A", "n")})
+    backend = SimpleNamespace(get_name=lambda: "p", get_supported_parameters=lambda _: {"effort": {"enum": ["high", "low"]}})
+    card = ModelCard(provider="p", model_id="m", model_type="chat", capabilities={"reasoning": True})
+    monkeypatch.setattr(provider, "get_available_providers", lambda: ["p", "q"], raising=False)
+    monkeypatch.setattr(provider, "get_provider", lambda *_: backend, raising=False)
+    monkeypatch.setattr(provider, "get_model_card", lambda *_: card, raising=False)
+
+    async def create(*args, **kwargs):
+        return provider
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", create)
+    runner = CliRunner()
+
+    def invoke(*args):
+        run = runner.invoke(app, ["--config", str(profile), "council", *args])
+        assert run.exit_code == 0, (run.output, run.exception)
+        assert canary not in run.output and str(user) not in run.output
+        return json.loads(run.stdout)
+
+    [preset] = invoke("presets", "review")
+    origins = preset["preset_sources"]
+    assert origins["preset_sha256"] == preset["sha256"]
+    assert origins["fields"] == [
+        {"path": ["revision"], "source": "cli"},
+        {"path": ["roles", "lead"], "source": "user"},
+        {"path": ["seats"], "source": "cli"},
+    ]
+    flags = ("run", "--preset", "review", "--question", "Which migration?", "--option", "A", "--option", "B", "--record")
+    preview = invoke(*flags, "--preview-roster")
+    assert preview["preset_sources"] == origins and not provider.calls
+    result = invoke(*flags, "--expect-roster", preview["roster_preview"]["sha256"])
+    ident = result["council_id"]
+    assert result["preset_sources"] == origins
+    assert [target for _, target, _ in provider.calls] == ["p:m#p?effort=high", "q:n#q"]
+    from wairu.sessions.council_presets import validate_preset_sources
+
+    with pytest.raises(ValueError, match="Invalid council preset source field"):
+        validate_preset_sources(result["preset"], {**origins, "fields": [
+            {"path": ["providers", "unrelated", "api_key"], "source": "cli"},
+        ]})
+    profile.write_text("")
+    [changed] = invoke("presets", "review")
+    assert changed["sha256"] != origins["preset_sha256"]
+    assert all(field["source"] == "user" for field in changed["preset_sources"]["fields"])
+    assert invoke("show", ident)["preset_sources"] == origins
+    assert invoke("usage", ident, "--attempts")["preset_sources"] == origins
+    assert invoke("resume", ident)["preset_sources"] == origins
+    assert len(provider.calls) == 2
+
+
 def test_invalid_roster_makes_no_calls(tmp_path, monkeypatch):
     result, provider = run_council(tmp_path, monkeypatch, ["one=p/a", "one=p/b"], {})
     assert result.exit_code != 0 and not provider.calls

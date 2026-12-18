@@ -1915,6 +1915,7 @@ async def deliberate(
     facilitator: Seat | None = None,
     *,
     preset: dict | None = None,
+    preset_sources: dict | None = None,
     trace: TraceRecorder | None = None,
     review_between_rounds: bool = False,
     previous: CouncilReview | None = None,
@@ -2007,6 +2008,11 @@ async def deliberate(
     if previous:
         consultation = previous.opened.get("consultation")
     admitted_preset = previous.opened.get("preset") if previous else preset
+    preset_sources = previous.opened.get("preset_sources") if previous else preset_sources
+    if preset_sources is not None:
+        from wairu.sessions.council_presets import validate_preset_sources
+
+        validate_preset_sources(admitted_preset, preset_sources)
     memory_policy = (admitted_preset or {}).get("seat_memory")
     if memory_policy and not (consultation and private_call and writer and budget_id):
         raise ValueError("Council seat memory requires a budgeted, recorded private consultation.")
@@ -2953,6 +2959,7 @@ async def deliberate(
                 ),
                 **({"source_protocol": review_version} if (git_revisions or research_sources) and not owner_review else {}),
                 **({"preset": preset} if preset else {}),
+                **({"preset_sources": preset_sources} if preset_sources else {}),
                 **({"voter_roles": roles, "ballot_instructions": system,
                     "voter_roles_sha256": contract_digest(roles)} if roles else {}),
                 **({"roster_preview": preview} if preview is not None else {}),
@@ -3815,6 +3822,8 @@ async def deliberate(
         report["transport"] = transport
     if preset is not None:
         report["preset"] = preset
+    if preset_sources is not None:
+        report["preset_sources"] = preset_sources
     if len(history) > 1:
         report["rounds"] = history
     if budget_id:
