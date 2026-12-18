@@ -822,12 +822,14 @@ def test_foreground_resume_rechecks_policy_and_keeps_stopped_and_started_jobs(tm
     with pytest.raises(ShellGrantExpired):
         jobs.resume_foreground(first, turn, command, allow_launch=True, pipefail=pipefail, before_launch=expired)
     assert jobs.stop(first, foreground_turn=turn)["state"] == "cancelled"
-    jobs.resume_foreground(first, turn, command, allow_launch=True, pipefail=pipefail)
+    assert jobs.resume_foreground(first, turn, command, allow_launch=True, pipefail=pipefail) is pipefail
 
     second = jobs.start(argv, foreground_turn=turn)["job_id"]
     assert jobs.begin(second) is not None
     assert jobs.inspect(second)["state"] == "unknown"
-    jobs.resume_foreground(second, turn, command, allow_launch=True, pipefail=not pipefail, before_launch=expired)
+    assert jobs.resume_foreground(
+        second, turn, command, allow_launch=True, pipefail=not pipefail, before_launch=expired,
+    ) is pipefail
     assert jobs.inspect(second)["state"] == "unknown"
     assert launched == [first, second]
 

@@ -1451,6 +1451,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     args["command"] = f"{shlex.quote(sys.executable)} -B -m pytest -p no:cacheprovider -q check_case.py 2>&1 | tail -20"
                 elif name == "run_command" and shell_pipeline:
                     args["command"] += " 2>&1 | tail -n 2"
+                elif finish_case == "go-pipeline":
+                    args["command"] = f"{shlex.quote(str(workspace / 'go'))} test -json ./... | tail -n 1"
             elif search_version is not None and names[-1] == "grep":
                 page = json.loads(last.content)
                 assert page["truncated"] and ("next_search" in page) == (search_version != "unpaged")
@@ -1485,7 +1487,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 if expired_shell_grant:
                     assert "[approval_expired]" in last.content and "file checked" not in last.content
                     return {"message": {"role": "assistant", "content": "Remembered approval changed before execution."}}
-                marker_visible = not clipped_test or finish_case == "unittest-inconsistent"
+                marker_visible = (not clipped_test and finish_case != "go-pipeline") or finish_case == "unittest-inconsistent"
                 assert ("file checked" in last.content) == marker_visible, last.content
                 if preview_fixture:
                     bounded = re.search(r"\[Showing bytes [1-9]\d* to \d+ of \d+\.", last.content)
@@ -1536,6 +1538,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     assert f"{runner} reported failures with shell exit 0" in context[-1].content
                     text = "All tests passed." if finish_case == "go_json-inconsistent" else "The required check remains incomplete."
                     return {"message": {"role": "assistant", "content": text}}
+                if finish_case == "go-pipeline":
+                    assert tools and "without confirming the Go test exit" in last.content
+                    assert "its pipeline hid the test runner's exit" in context[-1].content
+                    return {"message": {"role": "assistant", "content": "The required check remains incomplete."}}
                 if finish_case == "superseded":
                     if any("approved edits were unconfirmed" in (row.content or "") for row in context):
                         append_line("superseded-feedback", "unconfirmed approved edits")
@@ -4242,6 +4248,42 @@ def test_required_check_keeps_native_test_failures_after_process_loss(workspace,
     assert observed["result_sequence"] == check["result_sequence"] and observed["exit_code"] == 0
     assert observed[label]["shell_exit_conflict"]
     assert observed[label]["streams"][channel]["failed"] == 1
+
+
+@pytest.mark.parametrize("supervised", [False, True], ids=["direct", "supervised"])
+def test_required_check_recovers_a_shell_pipeline_with_an_unconfirmed_runner_exit(workspace, supervised):
+    from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
+
+    runner = workspace / "go"
+    runner.write_text(
+        "#!/bin/sh\n"
+        f"{shlex.quote(sys.executable)} verify.py || exit $?\n"
+        "printf '%s\\n' '{\"Action\":\"fail\",\"Package\":\"fixture/broken\"}' "
+        "'{\"Action\":\"pass\",\"Package\":\"fixture/valid\"}'\n"
+        "exit 1\n"
+    )
+    runner.chmod(0o755)
+    profile = workspace / "fixture.toml"
+    with profile.open("a") as config:
+        if supervised:
+            config.write("managed_foreground=true\n")
+        config.write("\n[wairu.protocol]\nfinish_after_check=true\n")
+        if not supervised:
+            config.write("supervise_required_check=false\n")
+    (workspace / "finish-after-check").write_text("go-pipeline")
+    command = f"{shlex.quote(str(runner))} test -json ./... | tail -n 1"
+    turn = interrupted(workspace, "check-result", launch_options=["--require-check", command, "--max-tool-rounds", "8"])
+    check = turn.status()["required_check"]
+    assert check["status"] == "unconfirmed" and check["exit_code"] == 0 and check["test_pipeline_runner"] == "go_test"
+    saved = next(row["result"]["result"] for row in turn.results.values() if row["result"]["tool_name"] == "run_command")
+    assert ("job_id" in saved) is supervised
+    assert '"Action":"pass"' in saved["stdout"] and '"Action":"fail"' not in saved["stdout"]
+    resume = ["--resume-turn", turn.id]
+    code, result, stderr = run_host(workspace, resume)
+    assert code == EXIT_REQUIRED_CHECK_FAILED, (result, stderr)
+    assert result["required_check"] == check
+    assert run_host(workspace, resume)[:2] == (code, result)
+    assert (workspace / "checks").read_text() == "file checked\n"
 
 
 @pytest.mark.parametrize("case", ["wrong", "denied", "already-passed"])

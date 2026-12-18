@@ -1,9 +1,10 @@
 import pytest
 
-from wairu.sessions.required_check import ShellTestPolicy
+from wairu.cli.turn_watch import watch_completion_fields
+from wairu.sessions.required_check import ShellTestPolicy, required_check_summary, settled_shell_verdict
 from wairu.sessions.test_output import (
-    annotate_shell_test_result, format_test_output_rows, observed_test_output, retain_test_observations,
-    valid_captured_test_counts,
+    annotate_shell_test_result, format_test_output_rows, observed_test_output, record_test_pipeline_exit,
+    retain_test_observations, valid_captured_test_counts,
 )
 from wairu.sessions.tool_dispatch import format_tool_result_content
 from wairu.sessions.tool_outcomes import shell_activity_details, successful_shell_feedback
@@ -198,6 +199,41 @@ def test_go_json_capture_preserves_package_failures_and_shell_exit(clipped):
     annotated = annotate_shell_test_result(payload, arguments={"command": "go test -json ./... | tail -n 8"})
     assert annotated["returncode"] == 0 and annotated["test_summary_conflicts"] == ["go_test"]
     assert annotated["test_retry_arguments"] == {"command": "go test -json ./...", "output_tail_lines": 8}
+
+
+def test_test_pipeline_without_pipefail_keeps_shell_exit_but_cannot_pass_verification():
+    arguments = {"command": "go test -json ./... | tail -n 1", "timeout": 90}
+    result = {**shell(GO_JSON.splitlines()[-1]), "tool_name": "run_command"}
+    payload = record_test_pipeline_exit(result["result"], arguments, pipefail=False)
+    execution = {**result, "result": payload}
+    report = settled_shell_verdict(execution, test_policy=ShellTestPolicy.GO_CARGO)
+    assert report == {"status": "unconfirmed", "exit_code": 0, "timed_out": False, "test_pipeline_runner": "go_test"}
+    assert not successful_shell_feedback(execution)
+    assert required_check_summary(report) == "unconfirmed (Go test exit unavailable, shell exit 0)"
+    assert watch_completion_fields({"required_check": report})["completion"]["required_check"] == {
+        "status": "unconfirmed", "exit_code": 0, "test_pipeline_runner": "go_test",
+    }
+    assert payload["test_retry_arguments"] == {"command": "go test -json ./...", "output_tail_lines": 1, "timeout": 90}
+    feedback = format_tool_result_content(execution)
+    assert feedback.startswith("Exit code: 0\nThe shell pipeline exited 0 without confirming the Go test exit.")
+    assert '"command": "go test -json ./..."' in feedback
+    activity = shell_activity_details("run_command", execution)
+    assert tool_activity_label("run_command", activity, "success") == "run_command · exit 0 · test runner exit unconfirmed"
+
+    conflict = {**execution, "result": retain_test_observations(
+        payload, {"stdout": GO_JSON}, test_policy=ShellTestPolicy.GO_CARGO,
+    )}
+    assert settled_shell_verdict(conflict, test_policy=ShellTestPolicy.GO_CARGO)["status"] == "inconsistent"
+    assert record_test_pipeline_exit(result["result"], arguments, pipefail=True) is result["result"]
+    assert settled_shell_verdict(result)["status"] == "passed"
+
+
+def test_test_pipeline_without_a_bounded_retry_still_marks_the_unconfirmed_exit():
+    result = shell("")["result"]
+    command = {"command": "go test ./... | tail -n 0"}
+    assert record_test_pipeline_exit(result, command, pipefail=False) == {**result, "test_pipeline_runner": "go_test"}
+    for other in ("go test ./...", "printf ok | tail -n 1"):
+        assert record_test_pipeline_exit(result, {"command": other}, pipefail=False) is result
 
 
 @pytest.mark.parametrize("text", [
