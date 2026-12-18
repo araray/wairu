@@ -48,6 +48,10 @@ _GO_PACKAGE = re.compile(
     r"(?P<detail>[0-9]+(?:\.[0-9]+)?s|\(cached\)|\[(?:build failed|setup failed|no test files)\])"
     r"(?:\tcoverage: [0-9]+(?:\.[0-9]+)?% of statements)?[ \t]*$"
 )
+_GO_IMPORT_PATH = re.compile(r"[A-Za-z0-9_./~+-]+")
+_GO_JSON_VERDICTS = {"pass": "passed", "fail": "failed", "skip": "skipped"}
+_GO_JSON_TEST_ACTIONS = {"start", "run", "pause", "cont", "bench", "output", *_GO_JSON_VERDICTS}
+_GO_JSON_BUILD_ACTIONS = {"build-output", "build-fail"}
 _VITEST_SUMMARY = re.compile(
     r"(?m)^[ \t]*Test Files[ \t]+(?P<files>[^\n]{1,160})\n"
     r"[ \t]*Tests[ \t]+(?P<tests>[^\n]{1,160})\n"
@@ -140,6 +144,43 @@ def go_test_summary_counts(tail: str) -> dict[str, int]:
         counts[labels[row["outcome"]]] += 1
     if trailer not in ("", "FAIL") or (trailer == "FAIL" and not counts["failed"]):
         return {}
+    return counts
+
+
+def _go_json_package_counts(text: str) -> dict[str, int]:
+    """Read the package verdicts in a complete retained Go event suffix."""
+    tail = text[-_TAIL_CHARS:]
+    if '"Action"' not in tail:
+        return {}
+    packages = {}
+    for line in reversed(tail.splitlines()):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            break
+        if not isinstance(event, dict) or not isinstance(action := event.get("Action"), str):
+            break
+        if action in _GO_JSON_BUILD_ACTIONS and packages:
+            continue
+        if (action not in _GO_JSON_TEST_ACTIONS or not isinstance(package := event.get("Package"), str)
+                or not _GO_IMPORT_PATH.fullmatch(package)):
+            break
+        verdict = _GO_JSON_VERDICTS.get(action) if "Test" not in event else None
+        if not verdict:
+            if not packages:
+                return {}
+            continue
+        elapsed = event.get("Elapsed")
+        if type(elapsed) not in (int, float) or not 0 <= elapsed < float("inf") or package in packages:
+            return {}
+        packages[package] = verdict
+    if not packages:
+        return {}
+    counts = {"total": len(packages), **dict.fromkeys(_GO_JSON_VERDICTS.values(), 0)}
+    for verdict in packages.values():
+        counts[verdict] += 1
     return counts
 
 
@@ -271,10 +312,19 @@ def retain_test_observations(
         return payload
     output = {**payload, **captured}
     evidence = {}
-    if captured and (counts := _summary_counts(output, test_policy=test_policy)) != _summary_counts(
-        payload, test_policy=test_policy,
-    ):
-        evidence[CAPTURED_TEST_COUNTS] = counts
+    # Record structured Go results at capture time. Older receipts keep their
+    # original interpretation when an observer only has the saved preview.
+    go_json = {}
+    if test_policy >= ShellTestPolicy.GO_CARGO:
+        go_json = {stream: counts for stream in ("stdout", "stderr")
+                   if isinstance(text := output.get(stream), str) and (counts := _go_json_package_counts(text))}
+    if captured or go_json:
+        preview_counts = _summary_counts(payload, test_policy=test_policy)
+        counts = _summary_counts(output, test_policy=test_policy) if captured else dict(preview_counts)
+        if go_json:
+            counts["go_test"] = {**counts.get("go_test", {}), **go_json}
+        if counts != preview_counts:
+            evidence[CAPTURED_TEST_COUNTS] = counts
     if capture_pytest_failures and payload.get("returncode") in (1, 2):
         if details := captured_pytest_failure_details(output):
             evidence[PYTEST_FAILURE_DETAILS] = details
