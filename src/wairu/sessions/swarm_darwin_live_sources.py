@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from itertools import chain
 from pathlib import Path
 
 from wairu.sessions.darwin_source_history import (
@@ -15,11 +16,13 @@ from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.journal import contract_bytes
 from wairu.sessions.saved_text_reads import valid_saved_text_source
 from wairu.sessions.summary_live_sources import LiveSourceChecks
+from wairu.sessions.swarm_source_retirement import archived_numbered_source_paths
 from wairu.sessions.worktree_read_context import native_numbered_pages
 
 LIVE_SOURCE_LIMITS = "live_source_limits"
 LIVE_SOURCE_RECEIPT = "darwin_live_source_revisions"
 OPENING_SOURCE_REVISIONS = "darwin_opening_source_revisions"
+ARCHIVE_SOURCE_REFRESH = "darwin_archive_source_refresh"
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 
 
@@ -48,6 +51,24 @@ def _recorded_paths(turn, step):
                 yield saved["result"]["tool_name"], relative
 
 
+def _owned_archive_paths(text, checkout):
+    for reader, path in archived_numbered_source_paths(text):
+        if checkout.owns(path):
+            relative = path.relative_to(checkout.root).as_posix()
+            if valid_saved_text_source(relative) and "\\" not in relative and ":" not in relative:
+                yield reader, relative
+
+
+def _admitted_archive_paths(turn):
+    opening = turn.opened or {}
+    if not opening.get(ARCHIVE_SOURCE_REFRESH):
+        return set()
+    paths = set(opening.get(OPENING_SOURCE_REVISIONS, ()))
+    if history := turn.worker.engine.get("follow_history"):
+        paths.update(path for _, path in _owned_archive_paths(history["text"], turn.worker.checkout))
+    return paths
+
+
 def valid_live_source_receipt(turn, step, revisions, limits):
     if not isinstance(revisions, dict) or len(revisions) > limits["paths"]:
         return False
@@ -56,6 +77,8 @@ def valid_live_source_receipt(turn, step, revisions, limits):
     if turn.worker.checkout is None:
         return False
     paths = {path for _, path in _recorded_paths(turn, step)}
+    if step:
+        paths.update(_admitted_archive_paths(turn))
     return all(path in paths and isinstance(revision, str) and (revision == "missing" or _REVISION.fullmatch(revision))
                for path, revision in revisions.items())
 
@@ -71,6 +94,12 @@ def valid_opening_source_revisions(turn, revisions):
                 and worker.checkout.owns(worker.checkout.root / path) and isinstance(revision, str)
                 and (revision == "missing" or _REVISION.fullmatch(revision)) for path, revision in revisions.items())
     )
+
+
+def can_refresh_archives(worker, opening_revisions):
+    engine = worker.engine or {}
+    return bool(worker.checkout is not None and engine.get(LIVE_SOURCE_LIMITS)
+                and (opening_revisions is not None or engine.get("follow_history")))
 
 
 class WorktreeHistorySources:
@@ -94,6 +123,21 @@ class WorktreeHistorySources:
         }
         self._prepared_step = None
         self._prepared = {}
+        self._archives = ()
+
+    def attach_archives(self, archives):
+        if not (self._turn.opened or {}).get(ARCHIVE_SOURCE_REFRESH):
+            return
+        checkout = self._turn.worker.checkout
+        admitted = _admitted_archive_paths(self._turn)
+        self._archives = tuple(dict.fromkeys((name, path) for text in archives
+                                              for name, path in _owned_archive_paths(text, checkout) if path in admitted))
+
+    def archived_revisions(self, step):
+        if not step or not self._archives:
+            return {}
+        revisions = self.revisions(step)
+        return {self.root / path: (revisions.get(path, "unavailable"), True) for _, path in self._archives}
 
     def _allowed(self, name, relative):
         reader = self._readers.get(name)
@@ -106,7 +150,7 @@ class WorktreeHistorySources:
     def _check(self, step):
         checks = LiveSourceChecks(self.root, self._limits, self._allowed)
         revisions = {}
-        for name, path in _recorded_paths(self._turn, step):
+        for name, path in chain(_recorded_paths(self._turn, step), self._archives if step else ()):
             if path not in revisions and name in self._readers:
                 revision = checks.revision(name, path)
                 if revision != "unavailable":

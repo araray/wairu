@@ -277,6 +277,17 @@ def _project_archived_sources(messages, checkout, revisions):
     return projected, changed
 
 
+def _owned_read_ids(messages, checkout):
+    return {messages[position - 1].id for position, _, _ in _archived_worktree_reads(messages, checkout)}
+
+
+def _prepare_follow_sources(messages, checkout, limits):
+    exact = _owned_read_ids(messages, checkout)
+    revisions = _snapshot_archived_sources(messages, checkout, limits)
+    projected, replaced = _project_archived_sources(messages, checkout, revisions)
+    return projected, exact, replaced
+
+
 async def darwin_follow_history(client, source, max_bytes, runtime=None, *, recall_source_reads=False,
                                 checkout=None, source_limits=None):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES
@@ -292,13 +303,13 @@ async def darwin_follow_history(client, source, max_bytes, runtime=None, *, reca
     _, messages = await read_review_prefix(client, source)
     options = {"native_calls": True, "worker_evidence": True, "line_evidence": True, "alias_repeated_user_text": True}
     replaced = ()
+    exact = ()
     if checkout is not None and source_limits:
-        revisions = await asyncio.to_thread(_snapshot_archived_sources, messages, checkout, source_limits)
-        messages, replaced = await asyncio.to_thread(_project_archived_sources, messages, checkout, revisions)
+        messages, exact, replaced = await asyncio.to_thread(_prepare_follow_sources, messages, checkout, source_limits)
     try:
         try:
             text, excerpts = await asyncio.to_thread(
-                _bounded_literal_extract, messages, max_bytes, exact_tool_feedback=replaced, **options,
+                _bounded_literal_extract, messages, max_bytes, exact_tool_feedback=exact, **options,
             )
         except HandoffSizeExceeded:
             text, excerpts = await asyncio.to_thread(
@@ -344,7 +355,7 @@ def snapshot_darwin_turn_sources(worker, iteration, max_turns, limits):
     return _snapshot_archived_sources(_settled_messages(worker, iteration, max_turns), worker.checkout, limits)
 
 
-def darwin_turn_history(worker, iteration, question, max_bytes, *, max_turns, source_revisions=None):
+def darwin_turn_history(worker, iteration, question, max_bytes, *, max_turns, source_revisions=None, exact_numbered=False):
     """Recover the original assignment and project a bounded window of settled turns."""
     from wairu.sessions.coding_handoff import HandoffSizeExceeded, _archive_extract, _bounded_literal_extract
     from wairu.sessions.worktree_read_context import opening_worktree_read_evidence
@@ -353,6 +364,7 @@ def darwin_turn_history(worker, iteration, question, max_bytes, *, max_turns, so
     messages = _settled_messages(worker, iteration, max_turns)
     if not messages:
         return question, "", False
+    exact = _owned_read_ids(messages, worker.checkout) if exact_numbered else ()
     replaced = {}
     if source_revisions is not None:
         messages, replaced = _project_archived_sources(messages, worker.checkout, source_revisions)
@@ -369,7 +381,7 @@ def darwin_turn_history(worker, iteration, question, max_bytes, *, max_turns, so
         "worktree_read_pages": pages, "worktree_read_excerpts": excerpts, "worktree_read_ranges": ranges,
     }
     try:
-        history, retained = _bounded_literal_extract(messages, max_bytes, exact_tool_feedback=replaced, **options)
+        history, retained = _bounded_literal_extract(messages, max_bytes, exact_tool_feedback=exact or replaced, **options)
     except HandoffSizeExceeded:
         try:
             history, retained = _archive_extract(
@@ -380,7 +392,7 @@ def darwin_turn_history(worker, iteration, question, max_bytes, *, max_turns, so
         except HandoffSizeExceeded:
             if min(iteration, max_turns) > 1:
                 return darwin_turn_history(worker, iteration, question, max_bytes, max_turns=1,
-                                           source_revisions=source_revisions)
+                                           source_revisions=source_revisions, exact_numbered=exact_numbered)
             return question, "", False
     numbered_read = any("numbered_read" in quote or any("numbered_read" in item for item in quote.get("numbered_ranges", ()))
                         for quote in retained)

@@ -1345,6 +1345,7 @@ class SubagentRunner:
                     _, _, scope_darwin_edit = await asyncio.to_thread(
                         darwin_turn_history, self._recorded_worker, iteration, prompt, history["max_bytes"],
                         max_turns=history.get("max_turns", 1), source_revisions=darwin_opening_sources,
+                        exact_numbered=darwin_opening_sources is not None,
                     )
                 from wairu.sessions.deferred_tools import compact_tool_annotations_from_config
 

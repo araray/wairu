@@ -14,6 +14,7 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _SOURCE_FIELDS = {"numbered_read", "numbered_excerpt", "numbered_read_from", "retained_numbered_ranges",
                   "read_again", "next_read", "row_head", "row_tail", "text"}
+_ARCHIVE_SOURCE_FIELDS = _SOURCE_FIELDS | {"read_current", "source_state", "source_revision_superseded", "path"}
 
 
 def latest_native_revisions(images):
@@ -187,20 +188,31 @@ def _object(text):
     return value if isinstance(value, dict) else {}
 
 
-def _superseding_result(page, current):
+def _source_coordinate(page, *, refresh_cursors=False):
     if not isinstance(page, dict):
-        return None
+        return None, None
+    if refresh_cursors and isinstance(cursor := page.get("read_current"), dict):
+        page = cursor
     path, revision = page.get("path"), page.get("revision", page.get("expected_revision"))
-    if isinstance(path, str) and isinstance(revision, str) and _REVISION.fullmatch(revision):
-        if (latest := current.get(Path(path))) and latest[0] != revision:
-            return latest[1]
+    if isinstance(path, str):
+        if isinstance(revision, str) and _REVISION.fullmatch(revision):
+            return path, revision
+        if refresh_cursors and page.get("source_state") in ("missing", "unavailable"):
+            return path, page["source_state"]
+    return None, None
+
+
+def _superseding_result(page, current, *, refresh_cursors=False):
+    path, revision = _source_coordinate(page, refresh_cursors=refresh_cursors)
+    if path is not None and (latest := current.get(Path(path))) and latest[0] != revision:
+        return latest[1]
     return None
 
 
-def _retired_page(page, current, live_cursor):
+def _retired_page(page, current, live_cursor, *, refresh_cursors=False):
     marker = {"source_revision_superseded": True}
     if live_cursor:
-        path = page["path"]
+        path = _source_coordinate(page, refresh_cursors=True)[0] if refresh_cursors else page["path"]
         revision, _ = current[Path(path)]
         if isinstance(revision, str) and _REVISION.fullmatch(revision):
             marker["read_current"] = {"path": path, "expected_revision": revision}
@@ -211,42 +223,53 @@ def _retired_page(page, current, live_cursor):
     return marker
 
 
-def _retire_quote(quote, current, raw=None, *, live_cursor=False):
-    pages = (quote.get("numbered_read"), quote.get("numbered_excerpt"), quote.get("read_again"), raw)
-    for page in pages:
-        if sequence := _superseding_result(page, current):
+def _numbered_quote_pages(quote, raw):
+    return (quote.get("numbered_read"), quote.get("numbered_excerpt"), quote.get("read_again"), raw, quote)
+
+
+def _retire_quote(quote, current, raw=None, *, live_cursor=False, refresh_cursors=False):
+    pages = _numbered_quote_pages(quote, raw)
+    for page in pages if refresh_cursors else pages[:-1]:
+        if sequence := _superseding_result(page, current, refresh_cursors=refresh_cursors):
             break
     else:
         return quote, None
-    retained = {key: value for key, value in quote.items() if key not in _SOURCE_FIELDS}
-    return retained | _retired_page(page, current, live_cursor), sequence
+    fields = _ARCHIVE_SOURCE_FIELDS if refresh_cursors else _SOURCE_FIELDS
+    retained = {key: value for key, value in quote.items() if key not in fields}
+    return retained | _retired_page(page, current, live_cursor, refresh_cursors=refresh_cursors), sequence
 
 
-def _retire_batch(quote, current, *, live_cursor=False):
-    if isinstance(ranges := quote.get("numbered_ranges"), list):
-        replaced = [_retire_quote(item, current, live_cursor=live_cursor) if isinstance(item, dict) else (item, None)
-                    for item in ranges]
-        return {**quote, "numbered_ranges": [item for item, _ in replaced]}, [seq for _, seq in replaced if seq]
+def _retire_batch(quote, current, *, live_cursor=False, refresh_cursors=False):
+    fields = ("numbered_ranges", "read_ranges_again") if refresh_cursors else ("numbered_ranges",)
+    projected, retired = {}, []
+    for field in fields:
+        if isinstance(ranges := quote.get(field), list):
+            replaced = [_retire_quote(item, current, live_cursor=live_cursor, refresh_cursors=refresh_cursors)
+                        if isinstance(item, dict) else (item, None) for item in ranges]
+            projected[field] = [item for item, _ in replaced]
+            retired.extend(seq for _, seq in replaced if seq)
+    if projected:
+        return {**quote, **projected}, retired
     raw = _object(quote.get("text"))
-    payload, retired = retire_native_read_payload("read_file_ranges", raw, current, live_cursor=live_cursor)
+    payload, retired = retire_native_read_payload("read_file_ranges", raw, current, live_cursor=live_cursor,
+                                                  refresh_cursors=refresh_cursors)
     return ({**quote, "text": json_line(payload)}, retired) if retired else (quote, [])
 
 
-def retire_native_read_payload(tool, payload, current, *, live_cursor=False):
-    if tool == "read_file_lines" and (sequence := _superseding_result(payload, current)):
-        return _retired_page(payload, current, live_cursor), [sequence]
+def retire_native_read_payload(tool, payload, current, *, live_cursor=False, refresh_cursors=False):
+    if tool == "read_file_lines" and (sequence := _superseding_result(payload, current, refresh_cursors=refresh_cursors)):
+        return _retired_page(payload, current, live_cursor, refresh_cursors=refresh_cursors), [sequence]
     if tool == "read_file_ranges" and isinstance(pages := payload.get("results"), list):
-        results = [_superseding_result(page, current) for page in pages]
+        results = [_superseding_result(page, current, refresh_cursors=refresh_cursors) for page in pages]
         if any(results):
-            pages = [_retired_page(page, current, live_cursor) if sequence else page
+            pages = [_retired_page(page, current, live_cursor, refresh_cursors=refresh_cursors) if sequence else page
                      for page, sequence in zip(pages, results, strict=True)]
             return {**payload, "results": pages}, [seq for seq in results if seq]
     return payload, []
 
 
-def _retire_source_text(text, current, sources=None, *, live_cursor=False, whole_files=None, searches=None):
-    lines = text.split("\n")
-    calls, edits, pages = {}, set(), 0
+def _archive_tool_quotes(lines, sources):
+    calls = {}
     for position, line in enumerate(lines):
         if not line.startswith("{"):
             continue
@@ -263,11 +286,40 @@ def _retire_source_text(text, current, sources=None, *, live_cursor=False, whole
             continue
         result_for = quote.get("result_for")
         name = calls.pop(result_for, None) if isinstance(result_for, str) else None
+        if name is not None:
+            yield position, name, source, quote
+
+
+def archived_numbered_source_paths(text):
+    """Locate path observations in numbered output paired to a native archive call."""
+    for _, tool, _, quote in _archive_tool_quotes(text.split("\n"), None):
+        raw = _object(quote.get("text"))
+        if tool == "read_file_lines":
+            pages = _numbered_quote_pages(quote, raw)
+        elif tool == "read_file_ranges":
+            pages = [page for name in ("numbered_ranges", "read_ranges_again") if isinstance(items := quote.get(name), list)
+                     for item in items if isinstance(item, dict) for page in _numbered_quote_pages(item, None)]
+            if isinstance(items := raw.get("results"), list):
+                pages.extend(items)
+        else:
+            continue
+        for page in pages:
+            path, _ = _source_coordinate(page, refresh_cursors=True)
+            if path is not None:
+                yield tool, Path(path)
+
+
+def _retire_source_text(text, current, sources=None, *, live_cursor=False, whole_files=None, searches=None,
+                        refresh_cursors=False):
+    lines = text.split("\n")
+    edits, pages = set(), 0
+    for position, name, source, quote in _archive_tool_quotes(lines, sources):
         if name == "read_file_lines":
-            edited, sequence = _retire_quote(quote, current, _object(quote.get("text")), live_cursor=live_cursor)
+            edited, sequence = _retire_quote(quote, current, _object(quote.get("text")), live_cursor=live_cursor,
+                                             refresh_cursors=refresh_cursors)
             retired = [sequence] if sequence else []
         elif name == "read_file_ranges":
-            edited, retired = _retire_batch(quote, current, live_cursor=live_cursor)
+            edited, retired = _retire_batch(quote, current, live_cursor=live_cursor, refresh_cursors=refresh_cursors)
         elif name == "read_file" and whole_files and (plain := whole_files.get(source)):
             replacement, _, edit_at = plain
             content_fields = {"text", "head", "tail", "omitted_chars", "same_text_as"}
@@ -280,7 +332,7 @@ def _retire_source_text(text, current, sources=None, *, live_cursor=False, whole
             edited = {**envelope, "search_evidence_superseded": True, "repeat_search": True}
             if quote.get("text") == original:
                 full = {**envelope, "text": json_line(payload)}
-                if len(json_line(full).encode()) <= len(line.encode()):
+                if len(json_line(full).encode()) <= len(lines[position].encode()):
                     edited = full
         else:
             continue
@@ -291,9 +343,9 @@ def _retire_source_text(text, current, sources=None, *, live_cursor=False, whole
     return ("\n".join(lines) if edits else text), edits, pages
 
 
-def retire_archived_source_text(text, current):
+def retire_archived_source_text(text, current, *, refresh_cursors=False):
     """Refresh a host-built literal archive whose tool occurrences are already bound."""
-    return _retire_source_text(text, current)[0] if current else text
+    return _retire_source_text(text, current, live_cursor=refresh_cursors, refresh_cursors=refresh_cursors)[0] if current else text
 
 
 def retire_handoff_sources(handoff, current, *, live_cursor=False, whole_files=None, searches=None):

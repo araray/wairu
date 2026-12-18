@@ -26,6 +26,7 @@ from wairu.sessions.summary_live_sources import live_limits, valid_live_limits
 from wairu.sessions.swarm_retry import WORKER_BUDGET_WAIT
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_darwin_live_sources import (
+    ARCHIVE_SOURCE_REFRESH,
     LIVE_SOURCE_LIMITS,
     LIVE_SOURCE_RECEIPT,
     OPENING_SOURCE_REVISIONS,
@@ -842,13 +843,16 @@ def _history_source_projectors(receipts, archives, live_sources=None):
     def project_context(ordinal, field, text):
         if not archives:
             return None
-        refresh(ordinal)
-        if not current:
+        step = refresh(ordinal)
+        inherited = live_sources.archived_revisions(step) if live_sources is not None else {}
+        if not (current or inherited):
             return None
         for archive in archives:
             if archive in text:
                 if archive not in projections:
-                    projections[archive] = retire_archived_source_text(archive, current)
+                    projections[archive] = retire_archived_source_text(
+                        archive, inherited | current, refresh_cursors=bool(inherited),
+                    )
                 text = text.replace(archive, projections[archive])
         return text
 
@@ -2144,6 +2148,7 @@ async def run_darwin_worker(dispatcher, receipts):
             question, history, numbered_read = await asyncio.to_thread(
                 darwin_turn_history, worker, receipts.iteration, question, history_policy["max_bytes"],
                 max_turns=max_turns, source_revisions=receipts.opened.get(OPENING_SOURCE_REVISIONS),
+                exact_numbered=receipts.opened.get(ARCHIVE_SOURCE_REFRESH) is True,
             )
         except ValueError as exc:
             raise UnsettledTurn("history_changed", str(exc)) from exc
@@ -2170,6 +2175,8 @@ async def run_darwin_worker(dispatcher, receipts):
             archive = "\n\nVerified public history from the previous assignment:\n" + history["text"]
             question += archive
         archives.append(archive)
+    if live_sources is not None:
+        live_sources.attach_archives(archives)
     provider, model = ("pool", route.name) if isinstance(route, CodingPool) else (route.instance or route.provider, route.model)
     project_result, project_context = _history_source_projectors(receipts, archives, live_sources)
     project_results = policy.pop("project_history_results", False)
