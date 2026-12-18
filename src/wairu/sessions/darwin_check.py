@@ -86,6 +86,10 @@ class DarwinCompletionCheck:
             return self._active_report.get("test_summary_conflicts", [])
         return []
 
+    @property
+    def active_pipeline_runner(self) -> str | None:
+        return self._active_report.get("test_pipeline_runner") if self._active_report is not None else None
+
     def bind_native_shell(self, tools):
         from wairu.sessions.tool_dispatch import _is_builtin_shell
 
@@ -205,11 +209,13 @@ class DarwinCompletionCheck:
             if report["status"] == "passed":
                 report["status"] = "superseded"
         conflicts = report.get("test_summary_conflicts", [])
+        runner = report.get("test_pipeline_runner")
         return {
             "name": "run_command", "approved": True,
             "ok": report["status"] == "passed",
             **shell_result_summary("run_command", execution),
             **({"test_summary_conflicts": conflicts} if conflicts else {}),
+            **({"test_pipeline_runner": runner} if runner else {}),
         }
 
     def observe_outcome(self, outcome: dict, *, denied: bool) -> None:
@@ -303,12 +309,14 @@ class DarwinCompletionCheck:
                 raise DarwinStop("effect_checkpoint_failed", "Could not save the Darwin verifier receipt.") from exc
 
         async def save_verdict(feedback: str, observed_calls: list[dict]) -> None:
+            nonlocal pending
             await save({
                 "pending_verifier": False, "check_report": deepcopy(self.report), "tool_calls": observed_calls,
                 **(self.post_hook_job.post_hook_settlement if self.post_hook_job is not None else {}),
                 **({VERIFIER_PRE_HOOK: None} if recording is not None and recording.extra.get(VERIFIER_PRE_HOOK) else {}),
                 **({"terminal_verified": True} if iteration is None else {"check_feedback": feedback}),
             })
+            pending = False
 
         async def admit_effect(job: dict | None) -> None:
             nonlocal pending, direct_inputs

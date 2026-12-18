@@ -1479,7 +1479,8 @@ def _emit_outcome(
     usage = _usage_observer.get()
     check = usage.required_check if usage is not None else None
     conflicts = check.active_conflicts if check is not None and name == "run_command" else []
-    ok = ok and not conflicts
+    pipeline_runner = check.active_pipeline_runner if check is not None and name == "run_command" else None
+    ok = ok and not (conflicts or pipeline_runner)
     active = _host_tool_outcome.get()
     if active is not None and active.name == name:
         detached = execution is not None and shell_detached(name, execution)
@@ -1517,6 +1518,8 @@ def _emit_outcome(
             outcome["state"] = "unconfirmed"
         if conflicts:
             outcome["test_summary_conflicts"] = conflicts
+        if pipeline_runner:
+            outcome["test_pipeline_runner"] = pipeline_runner
         if check is not None:
             check.observe_outcome(outcome, denied=denied)
         if observer is not None:
