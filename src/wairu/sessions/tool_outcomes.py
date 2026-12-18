@@ -911,13 +911,17 @@ def shell_exit_details(tool_name: str, execution: dict) -> dict:
 
 def successful_shell_feedback(result):
     details = shell_exit_details(result.get("tool_name"), result)
-    return details == {"exit_code": 0, "timed_out": False} and not result["result"].get("test_summary_conflicts")
+    return details == {"exit_code": 0, "timed_out": False} and not any(
+        result["result"].get(field) for field in ("test_summary_conflicts", "test_pipeline_runner")
+    )
 
 
 def shell_activity_details(tool_name: str, execution: dict) -> dict:
     details = shell_exit_details(tool_name, execution)
-    if details and execution["result"].get("test_summary_conflicts"):
-        details["test_summary_conflicts"] = execution["result"]["test_summary_conflicts"]
+    if details:
+        for field in ("test_summary_conflicts", "test_pipeline_runner"):
+            if value := execution["result"].get(field):
+                details[field] = value
     return details
 
 
@@ -925,6 +929,8 @@ def shell_exit_label(details: dict) -> str:
     label = f"exit {details['exit_code']}"
     if details.get("test_summary_conflicts"):
         label += " · test output conflicts"
+    elif details.get("test_pipeline_runner"):
+        label += " · test runner exit unconfirmed"
     return f"timed out ({label})" if details.get("timed_out") is True else label
 
 

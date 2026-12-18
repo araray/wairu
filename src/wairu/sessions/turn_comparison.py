@@ -357,7 +357,8 @@ def _darwin_observation_in(db, journal, workspace, parent, turn_id):
             metrics[f"native_first_content_{key}"] = _sample(first[key], first["measured"], streams["streams"])
     route = FlyDarwinRoute.from_extra(turn.opening)
     check = (turn.completed or {}).get("required_check")
-    verification = {key: check[key] for key in ("status", "exit_code", "test_summary_conflicts") if key in check} if check else None
+    verification = {key: check[key] for key in ("status", "exit_code", "test_summary_conflicts", "test_pipeline_runner")
+                    if key in check} if check else None
     return {
         "turn_id": turn_id, "engine": "darwin", "through_seq": turn.writer.tail,
         "phase": "abandoned" if turn.abandoned else ("open" if turn.pending else "completed"),

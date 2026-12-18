@@ -430,13 +430,9 @@ def _test_runner(words: list[str]) -> str | None:
     return None
 
 
-def _direct_test_retry(arguments: dict, conflicts: list[str]) -> dict | None:
+def _literal_test_tail(arguments: dict) -> tuple[str, dict | None] | None:
     command = arguments.get("command", "")
     if not isinstance(command, str) or len(command) > 2048 or not (pipe := _TAIL_PIPE.fullmatch(command)):
-        return None
-    lines = int(pipe[2] or pipe[3] or "10")
-    preview = arguments.get("output_tail_lines", 0)
-    if not lines or not valid_output_tail_lines(lines) or not valid_output_tail_lines(preview):
         return None
     statement, *after_cd = re.split(r" +&& +", pipe[1].strip(), maxsplit=1)
     prefix = ""
@@ -447,9 +443,23 @@ def _direct_test_retry(arguments: dict, conflicts: list[str]) -> dict | None:
         prefix = f"{shlex.join(cd)} && "
         statement = after_cd[0]
     words = _literal_words(statement)
-    if not words or _test_runner(words) not in conflicts:
+    if not words or (runner := _test_runner(words)) is None:
         return None
-    return {**arguments, "command": prefix + shlex.join(words), "output_tail_lines": min(lines, preview or lines)}
+    lines = int(pipe[2] or pipe[3] or "10")
+    preview = arguments.get("output_tail_lines", 0)
+    if not lines or not valid_output_tail_lines(lines) or not valid_output_tail_lines(preview):
+        return runner, None
+    return runner, {**arguments, "command": prefix + shlex.join(words), "output_tail_lines": min(lines, preview or lines)}
+
+
+def record_test_pipeline_exit(payload: dict, arguments: dict, *, pipefail: bool) -> dict:
+    """Record when a literal test-and-tail pipeline did not expose the runner exit."""
+    if pipefail or type(payload.get("returncode")) is not int or payload["returncode"] != 0 or payload.get("timed_out"):
+        return payload
+    if tail := _literal_test_tail(arguments):
+        runner, retry = tail
+        return {**payload, "test_pipeline_runner": runner, **({"test_retry_arguments": retry} if retry else {})}
+    return payload
 
 
 def annotate_shell_test_result(
@@ -460,25 +470,27 @@ def annotate_shell_test_result(
         return payload
     report = observed_test_output("run_command", {"success": True, "result": payload}, test_policy=test_policy)
     if conflicts := conflicting_test_summaries(report):
-        retry = _direct_test_retry(arguments, conflicts) if arguments is not None else None
+        tail = _literal_test_tail(arguments) if arguments is not None else None
+        retry = tail[1] if tail and tail[0] in conflicts else None
         return {**payload, "test_summary_conflicts": conflicts, **({"test_retry_arguments": retry} if retry else {})}
     return payload
 
 
 def shell_test_result_hint(payload: dict) -> str | None:
     conflicts = payload.get("test_summary_conflicts")
-    if not isinstance(conflicts, list):
-        return None
-    labels = [label for runner, label in RUNNER_LABELS.items() if runner in conflicts]
+    labels = [label for runner, label in RUNNER_LABELS.items() if runner in conflicts] if isinstance(conflicts, list) else []
     if labels:
         hint = (
             f"The retained {' and '.join(labels)} output reports unsuccessful tests. "
             "The shell exited 0. Verify using the test runner's own exit status."
         )
-        if isinstance(retry := payload.get("test_retry_arguments"), dict):
-            return f"{hint}\nUse this exact run_command input for verification.\n{json.dumps(retry, sort_keys=True)}"
-        return f"{hint} Use output_tail_lines to shorten the output while keeping that status."
-    return None
+    elif isinstance(runner := payload.get("test_pipeline_runner"), str) and runner in RUNNER_LABELS:
+        hint = f"The shell pipeline exited 0 without confirming the {RUNNER_LABELS[runner]} exit."
+    else:
+        return None
+    if isinstance(retry := payload.get("test_retry_arguments"), dict):
+        return f"{hint}\nUse this exact run_command input for verification.\n{json.dumps(retry, sort_keys=True)}"
+    return f"{hint} Use output_tail_lines to shorten the output while keeping that status."
 
 
 def format_test_output_rows(report: dict, *, include_conflicts: bool = True) -> list[str]:

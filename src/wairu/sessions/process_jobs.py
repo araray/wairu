@@ -537,7 +537,7 @@ class ProcessJobs:
 
     def resume_foreground(self, job_id, turn, command, *, allow_launch, env=None, pipefail=False, before_launch=None,
                           verifier_edit_plan_sha256=None, spec_verifier_item_sha256=None):
-        """Reissue the supervisor launch for a scoped job that never began."""
+        """Reissue an unstarted job if needed and return its admitted pipefail setting."""
         with self._db(write=True) as db:
             row = self._row(db, job_id)
             if row["foreground_turn"] != turn:
@@ -555,8 +555,9 @@ class ProcessJobs:
                 shell = admitted
             if not matches:
                 raise JobError("The queued job differs from the approved command")
+            admitted_pipefail = os.name != "nt" and shell == shell_command_argv(command, pipefail=True)
             if not self._foreground_launch_needed(row):
-                return
+                return admitted_pipefail
             if not allow_launch:
                 raise JobError("Current shell policy blocks launching the queued command")
             if shell != shell_command_argv(command, pipefail=pipefail):
@@ -567,6 +568,7 @@ class ProcessJobs:
         # A delayed first supervisor and this one must both acquire the job lease
         # and atomically change queued to running before they can run the command.
         self._launch_supervisor(job_id, env=env, foreground_launch_at=launch_at)
+        return admitted_pipefail
 
     def relaunch_swarm(self, job_id, batch):
         """Reissue the same scoped job only when no supervisor began execution."""

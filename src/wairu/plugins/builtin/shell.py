@@ -230,21 +230,23 @@ class ShellPlugin(WairuPlugin):
 
         effective_timeout = timeout if timeout > 0 else self.timeout
         from wairu.sessions.foreground_jobs import foreground_command
+        from wairu.sessions.test_output import record_test_pipeline_exit
 
         if runner := foreground_command.get():
             return await runner.launch(command, effective_timeout)
 
         receipt = shell_exit_receipt.get()
         receipt_started = False
+        arguments = {"command": command, "timeout": timeout, "output_tail_lines": output_tail_lines}
 
         async def commit_exit(result: dict[str, Any]) -> None:
             nonlocal receipt_started
             if receipt is not None:
                 receipt_started = True
-                await receipt(result)
+                await receipt(record_test_pipeline_exit(result, arguments, pipefail=self.pipefail))
 
         try:
-            return await run_local_command(
+            result = await run_local_command(
                 shell_command_argv(command, pipefail=True) if self.pipefail else command,
                 timeout_seconds=effective_timeout, output_limit=self.max_output,
                 output_excerpt=shell_output_excerpt.get(), output_tail_lines=output_tail_lines,
@@ -253,6 +255,7 @@ class ShellPlugin(WairuPlugin):
                 on_usage=shell_resource_usage.get(), on_process_sample=shell_process_sample.get(),
                 on_exit=commit_exit if receipt is not None else None,
             )
+            return record_test_pipeline_exit(result, arguments, pipefail=self.pipefail)
         except Exception as e:
             if receipt_started:
                 # Let the recorded dispatcher handle an uncommitted receipt.

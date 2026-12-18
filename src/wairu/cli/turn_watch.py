@@ -75,6 +75,9 @@ def watch_completion_fields(closing):
             supported = [runner for runner in RUNNER_LABELS if runner in runners]
             if supported:
                 summary["test_summary_conflicts"] = supported
+        if check["status"] == "unconfirmed" and isinstance(runner := check.get("test_pipeline_runner"), str):
+            if runner in RUNNER_LABELS:
+                summary["test_pipeline_runner"] = runner
         completion["required_check"] = summary
     edits = closing.get("required_edits")
     if isinstance(edits, dict) and edits.get("status") in ("passed", "missing"):

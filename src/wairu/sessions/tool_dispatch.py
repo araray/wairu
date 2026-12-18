@@ -2311,7 +2311,7 @@ def _format_result_value(tool_name: str, result: Any) -> str:
 
                 if hint := pytest_target_failure_hint(target_failure):
                     lines.append(hint)
-            if tool_name == "run_command" and "test_summary_conflicts" in result:
+            if tool_name == "run_command" and ("test_summary_conflicts" in result or "test_pipeline_runner" in result):
                 from wairu.sessions.test_output import shell_test_result_hint
 
                 if hint := shell_test_result_hint(result):
@@ -5707,6 +5707,11 @@ class ToolDispatcher:
                     )
                 elif check["status"] == "inconsistent":
                     continuation += f"\n\n{check_conflict_detail(check)}. The required check is incomplete."
+                elif check.get("test_pipeline_runner"):
+                    continuation += (
+                        "\n\nThe required check is incomplete because its pipeline hid the test runner's exit. "
+                        "Report that the required command needs a direct test invocation or a shell with pipefail."
+                    )
                 elif (receipts.opened.get("repeated_tool_failure", 0) >= PYTEST_COLLECTION_FAILURE_POLICY
                       and (check_hint := check_collection_guidance(receipts, check))):
                     continuation += f"\n\n{check_hint}"

@@ -515,6 +515,11 @@ def required_check_summary(report: dict) -> str:
     if report["status"] == "inconsistent":
         detail = check_conflict_detail(report).replace("Pytest", "pytest", 1)
         return f"inconsistent ({detail})"
+    if isinstance(runner := report.get("test_pipeline_runner"), str):
+        from wairu.sessions.test_output import RUNNER_LABELS
+
+        if runner in RUNNER_LABELS and report.get("exit_code") == 0:
+            return f"unconfirmed ({RUNNER_LABELS[runner]} exit unavailable, shell exit 0)"
     state = report["status"].replace("_", " ")
     if "exit_code" in report:
         state += f" (exit {report['exit_code']})"
@@ -731,7 +736,7 @@ def settled_shell_verdict(
 ) -> dict:
     """Interpret a trusted local exit and its observed test summaries."""
     from wairu.sessions.pytest_output import observed_pytest_output
-    from wairu.sessions.test_output import conflicting_test_summaries, observed_test_output
+    from wairu.sessions.test_output import RUNNER_LABELS, conflicting_test_summaries, observed_test_output
     from wairu.sessions.tool_outcomes import shell_exit_details
 
     outcome = shell_exit_details("run_command", result)
@@ -745,6 +750,9 @@ def settled_shell_verdict(
             evidence = observed_test_output("run_command", result, test_policy=test_policy)
             if conflicts := conflicting_test_summaries(evidence):
                 return {**report, "status": "inconsistent", "test_summary_conflicts": conflicts}
+            runner = result["result"].get("test_pipeline_runner")
+            if isinstance(runner, str) and runner in RUNNER_LABELS:
+                return {**report, "test_pipeline_runner": runner}
         elif summaries == "pytest" and observed_pytest_output(
             "run_command", result,
         ).get("pytest_output", {}).get("shell_exit_conflict"):

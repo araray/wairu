@@ -5415,6 +5415,12 @@ Shell control flow still determines the final status. An unconditional
 such as `head` can cause an upstream command to exit on SIGPIPE. Run a
 required verifier directly when possible.
 
+When `pipefail` is off, a recognized test command such as
+`go test -json ./... | tail -n 1` can return a shell exit of `0` with only
+a passing package in view. Wairu reports that required check as
+`unconfirmed` and preserves the original shell exit. Any failure Wairu
+can still see takes precedence and produces an `inconsistent` result.
+
 For compact build or test feedback, call the command directly with
 `output_tail_lines`. For example, `run_command` accepts
 `{"command":"python -m pytest -q","output_tail_lines":20}`. Wairu returns the
