@@ -4570,10 +4570,12 @@ main()
 
 
 @pytest.mark.parametrize("mode", [
-    "literal", "literal-tuned", "literal-relative", "model", "provider", "provider-fit", "provider-refuse",
+    "literal", "literal-tuned", "literal-relative", "literal-live-drift", "native-live-drift", "model", "provider", "provider-fit",
+    "provider-refuse",
 ])
 def test_writer_continuation_keeps_exact_pages_after_process_cut(tmp_path, mode):
     from benchmarks import replacement as fixture
+    from wairu.plugins.text_edits import byte_revision
 
     from wairu.sessions.journal import SessionJournal
 
@@ -4581,6 +4583,10 @@ def test_writer_continuation_keeps_exact_pages_after_process_cut(tmp_path, mode)
     origin.mkdir()
     anchor = "    parameter = 'uncompacted middle of the owned page'"
     source = "line of code\n" * 16 + anchor + "\n" + "another line\n" * 16
+    live_drift = mode.endswith("-live-drift")
+    native_drift = mode == "native-live-drift"
+    current_anchor = "    parameter = 'changed by the operator between worker turns'"
+    current_source = source.replace(anchor, current_anchor)
     (origin / "owned.txt").write_text(source)
     for i in range(5):
         (origin / f"reference-{i}.txt").write_text(f"{i} " + "long reference line " * 650 + "\n")
@@ -4636,6 +4642,12 @@ def test_writer_continuation_keeps_exact_pages_after_process_cut(tmp_path, mode)
                 return partial
             if step == 7:
                 assert messages[-2]["content"] == partial
+                if native_drift:
+                    prior = json.loads(fixture.native_feedback(messages, "read-0")[-1][1])
+                    assert prior == {"source_revision_superseded": True, "read_current": {
+                        "path": str(checkout / "owned.txt"), "expected_revision": byte_revision(current_source.encode()),
+                    }}
+                    return "fresh", "read_file_lines", {**prior["read_current"], "offset": 17, "limit": 1}
                 if rendered:
                     assert messages[-1]["content"].startswith("Continue working toward the task.")
                 else:
@@ -4644,6 +4656,13 @@ def test_writer_continuation_keeps_exact_pages_after_process_cut(tmp_path, mode)
                              in (row.get("content") or "").lower()]
                 assert handoff.startswith("Automatic handoff" if mode == "model" else "Handoff from settled")
                 assert task in handoff
+                if live_drift:
+                    [quote] = [json.loads(line) for line in handoff.splitlines() if line.startswith('{"source":')
+                               and json.loads(line).get("result_for") == "read-0"]
+                    assert anchor not in handoff and quote["source_revision_superseded"] is True
+                    assert quote["read_current"] == {"path": str(checkout / "owned.txt"),
+                                                     "expected_revision": byte_revision(current_source.encode())}
+                    return "fresh", "read_file_lines", {**quote["read_current"], "offset": 17, "limit": 1}
                 [quote] = [json.loads(line) for line in handoff.splitlines() if line.startswith('{"source":')
                            and "numbered_read" in json.loads(line)]
                 assert quote["result_for"] == "read-0"
@@ -4651,6 +4670,13 @@ def test_writer_continuation_keeps_exact_pages_after_process_cut(tmp_path, mode)
                 assert page["lines"] == [f"{i}|{line}" for i, line in enumerate(source.splitlines(), 1)]
                 return "patch", "patch_file", {"path": "owned.txt", "old_string": anchor, "new_string": "updated",
                                               "expected_revision": page["revision"]}
+            if live_drift and step == 8:
+                [_, read] = fixture.native_feedback(messages, "fresh")
+                page = json.loads(read[1])
+                assert page["lines"] == [f"17|{current_anchor}"]
+                return "patch", "patch_file", {"path": "owned.txt", "old_string": current_anchor,
+                                              "new_string": "updated", "expected_revision": page["revision"]}
+            step -= int(live_drift)
             if literal and step == 9:
                 pair = fixture.native_feedback(messages, "verify-patch")
                 assert "17|updated" in json.loads(pair[-1][1])["lines"]
@@ -4676,6 +4702,9 @@ async def stop_after_pressure(self, kind, *args, **kwargs):
 RecordedWorkerTurn.add = stop_after_pressure
 main()
 """
+    if native_drift:
+        cutoff = cutoff.replace("kwargs.get('outcome') == 'compacted'",
+                                "kwargs.get('outcome') == 'below_watermark' and self.iteration == 1")
     def tokenize(body):
         messages = body["messages"]
         assert messages[-1]["content"].startswith("Continue working toward the task.")
@@ -4715,6 +4744,8 @@ main()
             settings += 'opening_tokenizer="provider"\n'
             if mode == "provider-refuse":
                 settings += 'opening_fit_attempts=1\n'
+        elif native_drift:
+            settings += "continuation_threshold_tokens=false\n"
         else:
             settings += "continuation_threshold_tokens=1500\n"
         if mode == "model":
@@ -4757,13 +4788,15 @@ main()
             assert not recovery["choices"] and "larger window" in recovery["workers"][0]["reason"]
             return
         assert code == 74, (error, output)
+        pressure_outcome = "below_watermark" if native_drift else "compacted"
         [(turn_id, cut)] = [(turn["id"], row) for turn in turns
                             for row in journal.replay(str(origin), "swarm-turn", turn["id"])
-                            if row["kind"] == "context.pressure" and row["body"]["outcome"] == "compacted"]
-        assert cut["body"]["exact_read_pages"] == 1
-        assert cut["body"]["after_tokens"] < cut["body"]["before_tokens"]
-        assert cut["body"]["handoff_bytes"] > 0 and cut["body"]["handoff_source_messages"] > 0
-        assert "continuation_handoff_limit_bytes" not in cut["body"]
+                            if row["kind"] == "context.pressure" and row["body"]["outcome"] == pressure_outcome]
+        if not native_drift:
+            assert cut["body"]["exact_read_pages"] == 1
+            assert cut["body"]["after_tokens"] < cut["body"]["before_tokens"]
+            assert cut["body"]["handoff_bytes"] > 0 and cut["body"]["handoff_source_messages"] > 0
+            assert "continuation_handoff_limit_bytes" not in cut["body"]
         if rendered:
             expected_counts = [34_464, 33_200, 4_800] if mode == "provider-fit" else [34_464, 4_800]
             assert tokenizer_counts == expected_counts
@@ -4776,13 +4809,17 @@ main()
             assert cut["body"]["budget"]["tool_schema_tokens"] == 0
             assert cut["body"]["budget"]["prompt_tokens_available"] < 32_768
             config.write_text(config.read_text().replace('opening_tokenizer="provider"', 'opening_tokenizer="local"'))
+        if live_drift:
+            (checkout / "owned.txt").write_text(current_source)
+            with config.open("a") as settings_file:
+                settings_file.write("worktree_prior_live_max_turns=0\n")
         code, expired, output, error = fixture.invoke(
             cli, [*flags[:2], "swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown"],
             env, origin, 45,
         )
         assert code == 0 and not expired and not script.failures, (error.decode(), output.decode(), script.failures)
         recovered = json.loads(output)
-        assert recovered["state"] == "completed" and script.worker_calls == (10 if literal else 9)
+        assert recovered["state"] == "completed" and script.worker_calls == (10 if literal else 9) + int(live_drift)
         assert script.summary_calls == (1 if mode == "model" else 0)
         if rendered:
             assert tokenizer_counts == expected_counts
@@ -4790,6 +4827,22 @@ main()
         assert next(row["body"]["pressure_sequence"] for row in rows if row["kind"] == "attempt.started") == cut["seq"]
         assert (checkout / "owned.txt").read_text() == source.replace(anchor, "updated")
         assert (origin / "owned.txt").read_text() == source
+        if live_drift:
+            [original_turn] = [turn for turn in turns if turn["id"] != turn_id]
+            original_rows = list(journal.replay(str(origin), "swarm-turn", original_turn["id"]))
+            [read] = [row for row in original_rows if row["kind"] == "tool.result"
+                      and row["body"]["result"]["call_id"] == "read-0"]
+            assert anchor in json.dumps(read["body"])
+            if not native_drift:
+                from wairu.sessions.coding_handoff import CATEGORY
+
+                [handoff_stream] = journal.streams(str(origin), CATEGORY)
+                [handoff] = journal.events(str(origin), CATEGORY, handoff_stream["id"])
+                assert anchor in handoff["body"]["text"]
+            expected = [{"turn_id": original_turn["id"], "read_results": [read["seq"]]}]
+            assert all(row["body"]["prior_live_source_retirement"] == expected
+                       for row in rows if row["kind"] == "attempt.started")
+            return
         if mode.startswith("literal"):
             from wairu.sessions.swarm_compaction import DEFAULT_CONTINUATION_TOKENS
 
