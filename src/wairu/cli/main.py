@@ -2195,6 +2195,7 @@ def host_command(
 
 @app.command("web")
 def web_command(
+    ctx: typer.Context,
     socket_path: Path = typer.Option(..., "--socket", help="Attach to an owner-private host in this workspace."),
     port: int = typer.Option(0, min=0, max=65535, help="Loopback port. Zero selects a free port."),
     control: bool = typer.Option(False, "--control", help="Enable reviewed operator actions on a writable host."),
@@ -2207,8 +2208,12 @@ def web_command(
     from wairu.host.web import serve_web
 
     try:
+        settings = (ctx.obj or {}).get("early_config", {}).get("wairu", {}).get("web", {})
+        if not isinstance(settings, dict):
+            raise ValueError("[wairu.web] must be a table")
+        job_output = {key: settings[key] for key in ("job_poll_ms", "job_output_chars") if key in settings}
         asyncio.run(serve_web(socket_path, Path.cwd().resolve(), port, control, typer.echo,
-                              share_origin=share_origin, share_port=share_port))
+                              share_origin=share_origin, share_port=share_port, job_output=job_output))
     except KeyboardInterrupt:
         raise typer.Exit(130) from None
     except (OSError, ValueError) as exc:

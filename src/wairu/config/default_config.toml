@@ -1322,6 +1322,16 @@ default_format = "markdown"
 directory = "~/.local/share/wairu/transcripts"
 
 # -----------------------------------------------------------------------------
+# Local Browser Companion
+# -----------------------------------------------------------------------------
+[wairu.web]
+# Delay between job output polls when caught up, including during reconnect.
+job_poll_ms = 750
+
+# Maximum number of rendered output characters kept for the selected stream.
+job_output_chars = 131072
+
+# -----------------------------------------------------------------------------
 # LLMCore Settings (passed through to llmcore)
 # -----------------------------------------------------------------------------
 [llmcore]

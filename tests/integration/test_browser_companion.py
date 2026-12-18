@@ -54,10 +54,11 @@ _ENTRY = Path(sys.executable).with_name("wairu")
 
 
 @contextmanager
-def browser_bridge(workspace_path, endpoint, *flags, on_share=None):
+def browser_bridge(workspace_path, endpoint, *flags, on_share=None, config=None):
     assert _ENTRY.is_file(), "Install Wairu in the test environment"
+    config_args = ["--config", str(config)] if config is not None else []
     with subprocess.Popen(
-        [str(_ENTRY), "web", "--socket", str(endpoint), *flags], cwd=workspace_path,
+        [str(_ENTRY), *config_args, "web", "--socket", str(endpoint), *flags], cwd=workspace_path,
         env={**os.environ, "HOME": str(workspace_path)}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
     ) as process:
         try:

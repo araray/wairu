@@ -15927,8 +15927,11 @@ from `wairu turn recovery TURN_ID`. From the original workspace, start
 `wairu host --socket PATH --read-only` and attach with
 `wairu turn attach TURN_ID --socket PATH`. Use `/jobs` to list the jobs or
 `/jobs follow JOB_ID stderr` to follow retained diagnostics. Omit `stderr`
-for stdout. The local browser companion also offers a **Jobs** tab with
-both streams and the recorded exit code.
+for stdout. In the local browser companion, open **Jobs** and select
+stdout or stderr. The browser follows that stream through a host
+reconnect and shows the recorded exit code when the job finishes.
+Use `[wairu.web].job_poll_ms` and `[wairu.web].job_output_chars` to
+adjust the idle poll interval and the displayed output window.
 
 `HostClient.conversation_pages(anchor_turn_id, after_position=cursor,
 follow=True)` continues across turns until cancelled. Save the latest

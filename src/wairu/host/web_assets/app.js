@@ -919,6 +919,63 @@ async function showDiff(panel, turn, operation, page = 1) {
     current.reviewed_diff == null ? element("p", "No reviewed patch for this operation.") : element("pre", current.reviewed_diff));
 }
 
+async function followJobOutput(container, load, updateJob, {poll_ms, max_chars}) {
+  const progress = element("p", "Waiting for output");
+  const gapNote = element("p");
+  gapNote.hidden = true;
+  const pre = element("pre");
+  pre.tabIndex = 0;
+  container.replaceChildren(progress, gapNote, pre);
+  let decoder = new TextDecoder();
+  let offset = 0;
+  let text = "";
+  let clipped = false;
+  const wait = () => new Promise(resolve => setTimeout(resolve, poll_ms));
+  while (token && container.isConnected) {
+    let page;
+    try {
+      page = await load(offset);
+    } catch (error) {
+      if (!container.isConnected || !token) return;
+      if (error.status && error.status < 500) {
+        progress.textContent = safe(error.message);
+        return;
+      }
+      progress.textContent = `Waiting for the host · byte ${offset.toLocaleString()}`;
+      await wait();
+      continue;
+    }
+    if (!container.isConnected) return;
+    updateJob(page.job);
+    const final = page.next_offset === page.total_bytes && !["queued", "running", "stopping"].includes(page.job.state);
+    if (page.gap) {
+      decoder = new TextDecoder();
+      const [start, end] = page.gap;
+      const gap = `Bytes ${start.toLocaleString()} to ${end.toLocaleString()} are unavailable.`;
+      gapNote.textContent = gap;
+      gapNote.hidden = false;
+      if (text) text += `\n[${gap}]\n`;
+    }
+    const next = safe(decoder.decode(bytes(page.base64), {stream: !final}));
+    if (next || page.gap) {
+      const nearEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 4;
+      text += next;
+      const excess = text.length - max_chars;
+      if (excess > 0) {
+        const start = text.charCodeAt(excess);
+        text = text.slice(excess + (start >= 0xdc00 && start <= 0xdfff ? 1 : 0));
+        clipped = true;
+      }
+      pre.textContent = (clipped ? "[Earlier text omitted from this view]\n" : "") + text;
+      if (nearEnd) pre.scrollTop = pre.scrollHeight;
+    }
+    offset = page.next_offset;
+    progress.textContent = `${pretty(page.job.state)} · byte ${offset.toLocaleString()} of ${page.total_bytes.toLocaleString()}`;
+    if (final) return;
+    if (offset === page.total_bytes) await wait();
+  }
+}
+
 async function showJobs(panel, turn) {
   const {jobs} = await api(code(turn, "jobs"));
   const list = element("ul", undefined, "list");
@@ -932,11 +989,9 @@ async function showJobs(panel, turn) {
     for (const stream of ["stdout", "stderr"]) line.append(button(stream, async () => {
       const range = element("div");
       output.replaceChildren(element("h3", stream), range);
-      await rangeReader(range, async offset => {
-        const page = await api(code(turn, "jobs/" + job.id) + "?stream=" + stream + "&offset=" + offset);
-        if (detail.isConnected && page.job) detail.textContent = safe(summary(page.job));
-        return page;
-      }, {more: page => page.next_offset < page.total_bytes ? page.next_offset : null});
+      await followJobOutput(range,
+        offset => api(code(turn, "jobs/" + job.id) + "?stream=" + stream + "&offset=" + offset),
+        row => { detail.textContent = safe(summary(row)); }, state.jobOutput);
     }));
     list.append(line);
   }
@@ -1298,6 +1353,7 @@ byId("share-form").addEventListener("submit", async event => {
 
 async function connectAccess() {
   const access = await api("access");
+  state.jobOutput = access.job_output;
   byId("share-panel").hidden = !access.share_enabled;
   if (!access.scope) return;
   state.shared = true;

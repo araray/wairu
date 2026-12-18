@@ -93,7 +93,12 @@ def _artifact_scope(request):
 
 
 class BrowserCompanion:
-    def __init__(self, socket_path: Path, workspace: Path, *, control: bool, share_origin: str | None = None):
+    def __init__(self, socket_path: Path, workspace: Path, *, control: bool, share_origin: str | None = None,
+                 job_poll_ms: int = 750, job_output_chars: int = 131072):
+        if type(job_poll_ms) is not int or not 100 <= job_poll_ms <= 10000:
+            raise ValueError("[wairu.web].job_poll_ms must be an integer from 100 to 10000")
+        if type(job_output_chars) is not int or not 8192 <= job_output_chars <= 1048576:
+            raise ValueError("[wairu.web].job_output_chars must be an integer from 8192 to 1048576")
         self.socket_path = socket_path
         self.workspace = workspace
         self.control = control
@@ -102,6 +107,7 @@ class BrowserCompanion:
         self.origin = ""
         self.authority = ""
         self.share = share_address(share_origin) if share_origin is not None else None
+        self.job_output = {"poll_ms": job_poll_ms, "max_chars": job_output_chars}
         self.grants = BrowserGrants()
         self.artifact_slots = asyncio.Semaphore(4)
 
@@ -233,7 +239,8 @@ class BrowserCompanion:
     async def access(self, request):
         grant = request.get(_GRANT)
         return web.json_response({"share_enabled": grant is None and self.share is not None,
-                                  "scope": grant.view() if grant is not None else None})
+                                  "scope": grant.view() if grant is not None else None,
+                                  **({"job_output": self.job_output} if grant is None else {})})
 
     async def list_grants(self, request):
         return web.json_response({"grants": self.grants.list()})
@@ -849,10 +856,10 @@ async def _listen(stack, app, port):
     return f"{_LOCAL}:{runner.addresses[0][1]}"
 
 
-async def serve_web(socket_path, workspace, port, control, announce, *, share_origin=None, share_port=0):
+async def serve_web(socket_path, workspace, port, control, announce, *, share_origin=None, share_port=0, job_output=None):
     if share_port and share_origin is None:
         raise ValueError("Use --share-origin with --share-port")
-    companion = BrowserCompanion(socket_path, workspace, control=control, share_origin=share_origin)
+    companion = BrowserCompanion(socket_path, workspace, control=control, share_origin=share_origin, **(job_output or {}))
     async with companion.attach():
         pass
     async with AsyncExitStack() as stack:
